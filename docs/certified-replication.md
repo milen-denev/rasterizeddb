@@ -221,6 +221,20 @@ the leader:
 5. At the next start, before anything reads the directory, the old data
    moves aside and the copy moves in, two phases each redone after a crash.
    The node keeps its own `raft/` directory and `rasterizeddb.conf`.
+6. The files of ledgers and vaults are put in place next, once the node knows
+   where it keeps them (`RDB_LEDGER_DIR` or the data directory): the leader's
+   chain, audit log and acknowledged rollbacks, its vaults' keyrings and its
+   registry of encrypted columns. Keys travel wrapped, as they are stored;
+   the leader writes no copy of them, and the node writes them only where it
+   keeps its own. The key that signs anchors stays with its node.
+
+What the node had of those files itself is not deleted. Keys only it has go
+into the leader's keyring. A chain, an audit log or a keyring that cannot be
+joined with the leader's stays beside it as `<file>.before-<unix time>`.
+
+The log does not carry keys. A vault key or an encrypted column made after the
+snapshot is on the leader that made it only, until the next snapshot. Every
+member must be able to open the vaults' key provider.
 
 A copy may hold entries past its index, and replay sorts them out exactly
 once:

@@ -2385,6 +2385,16 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     }
+    // Where the ledgers' files are is known now, and nothing has read one.
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some()
+        && !rasterizeddb_core::handover::taking_over()
+        && let Some(root) = args.location.as_deref()
+        && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::adopt_ledgers(std::path::Path::new(root))
+    {
+        eprintln!("the ledger files of the raft snapshot just installed: {e}");
+        std::process::exit(2);
+    }
 
     // Before the database opens: a shard's directory is marked, its map
     // epoch checked and its ownership installed, so no statement ever runs

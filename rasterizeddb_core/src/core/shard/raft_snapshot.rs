@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use rasterizeddb_raft::{Index, NodeId};
 use crate::core::fips::Sha256;
+use crate::core::ledger_hooks::{SIDECAR_SUBDIR, SidecarPart, is_key_file, sidecar_dir};
 
 /// The tag of a chunk request on the Raft link: never a Raft message's
 /// first byte (the codec's tags are small).
@@ -61,6 +62,10 @@ pub const INSTALLED: &str = "installed";
 /// An install whose copied prepared transactions are still to be dropped.
 const FRESH: &str = "installed.fresh";
 const RETIRED_DIR: &str = "retired";
+/// An install whose ledger files are still to be put in place
+/// ([`adopt_ledgers`]), and what this node's own data had of them.
+const ADOPT: &str = "installed.ledgers";
+const OWN_LEDGERS: &str = "ledgers.own";
 const COMPLETE: &str = ".complete";
 /// In a snapshot, beside the databases: which snapshot, and where the leader's
 /// own transaction ids begin in each database ([`Installed::floors`]).
@@ -232,12 +237,15 @@ fn io_err(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 }
 
 fn sha_of(path: &Path) -> Result<(u64, [u8; 32]), String> {
-    let mut f = std::fs::File::open(path).map_err(io_err(path))?;
+    sha_of_reader(std::fs::File::open(path).map_err(io_err(path))?).map_err(io_err(path))
+}
+
+fn sha_of_reader(mut f: impl Read) -> std::io::Result<(u64, [u8; 32])> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut len = 0u64;
     loop {
-        let n = f.read(&mut buf).map_err(io_err(path))?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -288,9 +296,17 @@ fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 // ------------------------------------------------------------ the leader
 
-/// Snapshots this node built and serves, by id: the directory and the
-/// files it may hand out.
-static BUILT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (PathBuf, HashMap<String, u64>)>>> =
+/// A snapshot this node built: its directory, the files it may hand out, and
+/// those handed out that are not in it (wrapped keys, which are not copied
+/// onto another disk for this).
+struct Built {
+    dir: PathBuf,
+    files: HashMap<String, u64>,
+    beside: HashMap<String, SidecarPart>,
+}
+
+/// Snapshots this node built and serves, by id.
+static BUILT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Built>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Builds a snapshot of every database of `catalog` at least as of `index`
@@ -322,6 +338,7 @@ pub async fn build(
     std::fs::create_dir_all(&out).map_err(io_err(&out))?;
     let mut names = catalog.names();
     names.sort();
+    let mut beside: HashMap<String, SidecarPart> = HashMap::new();
     for name in &names {
         #[cfg(feature = "tde")]
         if crate::core::tde::is_customer_controlled(&root, name) {
@@ -334,9 +351,15 @@ pub async fn build(
         let rel = if name == catalog.default_name() { PathBuf::new() } else { PathBuf::from(name) };
         let dest = out.join(&rel);
         std::fs::create_dir_all(&dest).map_err(io_err(&dest))?;
+        let store = src.to_string_lossy();
+        let mut parts = crate::core::ledger_hooks::member_logs(&store)?;
         crate::core::database::catalog::branch::copy_for_snapshot(&src, &dest)
             .await
             .map_err(|e| format!("copying database {name} for a raft snapshot: {e}"))?;
+        // After the rows, or a row could come without its key.
+        parts.extend(crate::core::ledger_hooks::member_keys(&store)?);
+        let under = if rel.as_os_str().is_empty() { String::new() } else { format!("{name}/") };
+        beside.extend(parts.into_iter().map(|(file, part)| (format!("{under}{SIDECAR_SUBDIR}/{file}"), part)));
     }
     // An older build's replica left the file among its data, and it came along
     // with the copy: written over, or the next one reads it.
@@ -347,19 +370,34 @@ pub async fn build(
     w.marks(&own);
     std::fs::write(out.join(FLOORS), &w.0).map_err(io_err(&out))?;
     let (out2, id2) = (out.clone(), id.clone());
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>, String> {
+    let (files, beside) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut files = Vec::new();
         for path in walk(&out2)? {
             let (len, sha256) = sha_of(&out2.join(&path))?;
             files.push(FileEntry { path, len, sha256 });
         }
-        Ok(files)
+        for (path, part) in &beside {
+            let (len, sha256) = match part {
+                SidecarPart::Bytes(b) => (b.len() as u64, sha_of_reader(b.as_slice()).map_err(|e| e.to_string())?.1),
+                SidecarPart::Start(file, len) => {
+                    let f = std::fs::File::open(file).map_err(io_err(file))?;
+                    let (read, sha256) = sha_of_reader(f.take(*len)).map_err(io_err(file))?;
+                    if read != *len {
+                        return Err(format!("{}: it was cut while a raft snapshot was made", file.display()));
+                    }
+                    (read, sha256)
+                }
+            };
+            files.push(FileEntry { path: path.clone(), len, sha256 });
+        }
+        Ok((files, beside))
     })
     .await
     .map_err(|e| e.to_string())??;
     let bytes: u64 = files.iter().map(|f| f.len).sum();
     log::info!("raft snapshot {id2} built at index {index}: {} databases, {} files, {bytes} bytes", names.len(), files.len());
-    BUILT.lock().unwrap().insert(id.clone(), (out, files.iter().map(|f| (f.path.clone(), f.len)).collect()));
+    let served = files.iter().map(|f| (f.path.clone(), f.len)).collect();
+    BUILT.lock().unwrap().insert(id.clone(), Built { dir: out, files: served, beside });
     Ok(SnapData::Transfer { id, source: node, source_root: root.to_string_lossy().into_owned(), point, files }.encode())
 }
 
@@ -375,8 +413,8 @@ pub async fn build(
 
 fn retire_built(base: &Path) {
     let mut built = BUILT.lock().unwrap();
-    for (_, (dir, _)) in built.drain() {
-        let _ = std::fs::remove_dir_all(dir);
+    for (_, b) in built.drain() {
+        let _ = std::fs::remove_dir_all(b.dir);
     }
     // And any a previous run left.
     if let Ok(rd) = std::fs::read_dir(base) {
@@ -398,17 +436,20 @@ pub fn serve_chunk(req: &[u8]) -> Vec<u8> {
         let path = r.string()?;
         let offset = r.u64()?;
         let len = r.u64()?.min(CHUNK);
-        let (dir, size) = {
+        let (full, n) = {
             let built = BUILT.lock().unwrap();
-            let (dir, files) = built.get(&id).ok_or_else(|| format!("snapshot {id} is no longer served here"))?;
-            let size = *files.get(&path).ok_or_else(|| format!("{path} is not part of snapshot {id}"))?;
-            (dir.clone(), size)
+            let b = built.get(&id).ok_or_else(|| format!("snapshot {id} is no longer served here"))?;
+            let size = *b.files.get(&path).ok_or_else(|| format!("{path} is not part of snapshot {id}"))?;
+            if offset > size {
+                return Err(format!("{path}: offset {offset} past its end"));
+            }
+            let n = len.min(size - offset) as usize;
+            match b.beside.get(&path) {
+                Some(SidecarPart::Bytes(all)) => return Ok(all[offset as usize..][..n].to_vec()),
+                Some(SidecarPart::Start(file, _)) => (file.clone(), n),
+                None => (b.dir.join(&path), n),
+            }
         };
-        if offset > size {
-            return Err(format!("{path}: offset {offset} past its end"));
-        }
-        let n = len.min(size - offset) as usize;
-        let full = dir.join(&path);
         let mut f = std::fs::File::open(&full).map_err(io_err(&full))?;
         f.seek(SeekFrom::Start(offset)).map_err(io_err(&full))?;
         let mut buf = vec![0u8; n];
@@ -448,6 +489,33 @@ fn incoming(root: &Path, id: &str) -> PathBuf {
     raft_dir(root).join(INCOMING_DIR).join(id)
 }
 
+/// Where another member's wrapped keys for the database at `store` wait for
+/// the restart, when this node keeps such files outside its data
+/// (`RDB_LEDGER_DIR`): beside them, not with the data.
+fn keys_outside(store: &Path) -> Option<PathBuf> {
+    let dir = sidecar_dir(&store.to_string_lossy());
+    if dir.starts_with(store) {
+        return None;
+    }
+    let mut name = dir.file_name()?.to_os_string();
+    name.push(".incoming");
+    Some(dir.with_file_name(name))
+}
+
+/// Where the fetched file `path` of a snapshot goes: into `dir`, but keys.
+fn place(root: &Path, dir: &Path, path: &str) -> PathBuf {
+    let parts: Vec<&str> = path.split('/').collect();
+    let (store, name) = match parts[..] {
+        [SIDECAR_SUBDIR, name] => (root.to_path_buf(), name),
+        [db, SIDECAR_SUBDIR, name] => (root.join(db), name),
+        _ => return dir.join(path),
+    };
+    match keys_outside(&store) {
+        Some(outside) if is_key_file(name) => outside.join(name),
+        _ => dir.join(path),
+    }
+}
+
 /// Fetches every file `data` names from `from` into this node's incoming
 /// directory, verifying each, then points the copies' storage at this
 /// node's own root. Idempotent: a file already held whole is kept.
@@ -470,8 +538,17 @@ pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) ->
     let total: u64 = files.iter().map(|f| f.len).sum();
     log::info!("raft snapshot {id}: fetching {} files, {total} bytes, from node {from}", files.len());
     let started = std::time::Instant::now();
+    // Keys of a fetch that came to nothing: not this snapshot's.
+    let stores: std::collections::BTreeSet<PathBuf> = files
+        .iter()
+        .map(|f| f.path.split_once('/').map_or_else(|| root.to_path_buf(), |(db, _)| root.join(db)))
+        .chain([root.to_path_buf()])
+        .collect();
+    for old in stores.iter().filter_map(|s| keys_outside(s)).filter(|d| d.is_dir()) {
+        std::fs::remove_dir_all(&old).map_err(io_err(&old))?;
+    }
     for f in &files {
-        let dest = dir.join(&f.path);
+        let dest = place(root, &dir, &f.path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(io_err(parent))?;
         }
@@ -655,6 +732,9 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
         }
         sync_dir(root)?;
     }
+    // Before the old data goes: keys may be in it that are nowhere else.
+    keep_own_ledgers(&rdir, &retired)?;
+    write_durably(&rdir, ADOPT, b"")?;
     // The record of what came in. The horizons are settled here, before a
     // database opens: read after, a crash in between had the next start take
     // a higher one, and ids this node had used itself went as the source's.
@@ -668,6 +748,65 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(rdir.join(INCOMING_DIR));
     log::info!("raft snapshot {id} from node {source} installed (index {index})");
     Ok(true)
+}
+
+/// Moves the ledger files of this node's old data (`retired`, on its way
+/// out) under [`OWN_LEDGERS`], for [`adopt_ledgers`]. Those of an earlier
+/// install that nobody took from there stay: `<n>/<database>/rdb_ledger`.
+fn keep_own_ledgers(rdir: &Path, retired: &Path) -> Result<(), String> {
+    let mut found = vec![(PathBuf::new(), retired.join(SIDECAR_SUBDIR))];
+    if let Ok(rd) = std::fs::read_dir(retired) {
+        found.extend(rd.flatten().map(|e| (PathBuf::from(e.file_name()), e.path().join(SIDECAR_SUBDIR))));
+    }
+    for (db, from) in found.into_iter().filter(|(_, from)| from.is_dir()) {
+        let own = rdir.join(OWN_LEDGERS);
+        let to = (0u32..)
+            .map(|n| own.join(n.to_string()).join(&db).join(SIDECAR_SUBDIR))
+            .find(|to| !to.exists())
+            .expect("a free name");
+        let parent = to.parent().expect("a directory of ours");
+        std::fs::create_dir_all(parent).map_err(io_err(parent))?;
+        std::fs::rename(&from, &to).map_err(io_err(&from))?;
+        for dir in parent.ancestors().take_while(|d| d.starts_with(rdir)) {
+            sync_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// After an install, once it is known where ledger files live and before a
+/// database opens: the other member's chains and wrapped keys go there, and
+/// this node's own keys back with them. `finish_install` runs too early for
+/// it. Left for a later start by a build that has no ledgers.
+pub fn adopt_ledgers(root: &Path) -> Result<(), String> {
+    let rdir = raft_dir(root);
+    if !rdir.join(ADOPT).is_file() || !crate::core::ledger_hooks::installed() {
+        return Ok(());
+    }
+    let own = rdir.join(OWN_LEDGERS);
+    let mut stores = vec![PathBuf::new()];
+    for e in std::fs::read_dir(root).map_err(io_err(root))?.flatten() {
+        if e.path().is_dir() && e.file_name() != "raft" {
+            stores.push(PathBuf::from(e.file_name()));
+        }
+    }
+    for db in stores {
+        // Not `join("")`, which ends in a slash: the store's name is its path.
+        let store = if db.as_os_str().is_empty() { root.to_path_buf() } else { root.join(&db) };
+        let mut shipped = vec![store.join(SIDECAR_SUBDIR)];
+        shipped.extend(keys_outside(&store));
+        let had: Vec<PathBuf> =
+            (0u32..).map(|n| own.join(n.to_string())).take_while(|d| d.is_dir()).map(|d| d.join(&db).join(SIDECAR_SUBDIR)).filter(|d| d.is_dir()).collect();
+        if had.is_empty() && !shipped.iter().any(|d| d.is_dir()) {
+            continue;
+        }
+        crate::core::ledger_hooks::adopt_sidecars(&store.to_string_lossy(), &shipped, &had)?;
+    }
+    if own.is_dir() {
+        std::fs::remove_dir_all(&own).map_err(io_err(&own))?;
+    }
+    std::fs::remove_file(rdir.join(ADOPT)).map_err(io_err(&rdir.join(ADOPT)))?;
+    sync_dir(&rdir)
 }
 
 /// The leader's [`FLOORS`]; none from an older build's, or left by another
@@ -1009,9 +1148,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.db"), b"hello world").unwrap();
         std::fs::write(dir.path().join("secret"), b"no").unwrap();
-        BUILT.lock().unwrap().insert("t-serve".into(), (dir.path().to_path_buf(), [("a.db".to_string(), 11u64)].into()));
+        let log = dir.path().join("grows");
+        std::fs::write(&log, b"one line and more").unwrap();
+        let sizes = [("a.db", 11u64), ("rdb_ledger/k", 4), ("rdb_ledger/l", 8)];
+        let beside = [
+            ("rdb_ledger/k".to_string(), SidecarPart::Bytes(b"keys".to_vec())),
+            ("rdb_ledger/l".to_string(), SidecarPart::Start(log, 8)),
+        ];
+        let files = sizes.map(|(n, len)| (n.to_string(), len)).into();
+        BUILT.lock().unwrap().insert("t-serve".into(), Built { dir: dir.path().to_path_buf(), files, beside: beside.into() });
         let got = serve_chunk(&chunk_request("t-serve", "a.db", 6));
         assert_eq!(got, b"\0world");
+        assert_eq!(serve_chunk(&chunk_request("t-serve", "rdb_ledger/k", 1)), b"\0eys");
+        assert_eq!(serve_chunk(&chunk_request("t-serve", "rdb_ledger/l", 4)), b"\0line");
+        assert_eq!(serve_chunk(&chunk_request("t-serve", "rdb_ledger/k", 5))[0], 1);
         assert_eq!(serve_chunk(&chunk_request("t-serve", "secret", 0))[0], 1);
         assert_eq!(serve_chunk(&chunk_request("nope", "a.db", 0))[0], 1);
         BUILT.lock().unwrap().remove("t-serve");
@@ -1033,7 +1183,11 @@ mod tests {
         }
         BUILT.lock().unwrap().insert(
             "t-install".into(),
-            (leader.path().to_path_buf(), files.iter().map(|f| (f.path.clone(), f.len)).collect()),
+            Built {
+                dir: leader.path().to_path_buf(),
+                files: files.iter().map(|f| (f.path.clone(), f.len)).collect(),
+                beside: HashMap::new(),
+            },
         );
         let data = SnapData::Transfer {
             id: "t-install".into(),
@@ -1205,6 +1359,31 @@ mod tests {
         std::fs::create_dir_all(root.join("raft")).unwrap();
         assert_eq!(finish_detach(root).unwrap(), Some(off));
         assert!(root.join("raft").exists());
+    }
+
+    /// The keys in a node's old data may be nowhere else (made while it led):
+    /// an install does not delete them, however often it is cut short. They
+    /// wait for the start that knows where ledger files go.
+    #[test]
+    fn an_install_keeps_this_nodes_own_ledger_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for run in 0..2 {
+            for db in ["", "shop"] {
+                let own = root.join(db).join(SIDECAR_SUBDIR);
+                std::fs::create_dir_all(&own).unwrap();
+                std::fs::write(own.join("vault-1.keys"), format!("{db}{run}")).unwrap();
+            }
+            staged_copy(root, "s", 3, None, &HashMap::new());
+            assert!(finish_install(root, false).unwrap());
+            assert!(root.join("raft").join(ADOPT).is_file() && !root.join("raft").join(RETIRED_DIR).exists());
+        }
+        for run in 0..2 {
+            for db in ["", "shop"] {
+                let kept = root.join("raft").join(OWN_LEDGERS).join(run.to_string()).join(db).join(SIDECAR_SUBDIR);
+                assert_eq!(std::fs::read_to_string(kept.join("vault-1.keys")).unwrap(), format!("{db}{run}"));
+            }
+        }
     }
 
     /// A clone's install keeps the clone's own place in the cluster; a

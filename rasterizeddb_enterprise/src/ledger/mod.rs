@@ -11,6 +11,7 @@
 pub mod anchor;
 pub mod clauses;
 pub mod clock;
+pub mod member;
 pub mod policy;
 #[cfg(feature = "pqc")]
 pub mod sign;
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
-use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
+use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, SidecarPart, WriteKind};
 use rasterizeddb_core::core::mvcc::TxId;
 use rasterizeddb_core::core::row::schema::{SpecialTable, TableSchema};
 
@@ -505,6 +506,18 @@ impl LedgerHooks for LedgerGuard {
 
     fn copy_chain(&self, store_key: &str, into: &std::path::Path) -> Result<(), String> {
         store::copy_chain(store_key, into)
+    }
+
+    fn member_logs(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::logs(store_key)
+    }
+
+    fn member_keys(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::keys(store_key)
+    }
+
+    fn adopt_sidecars(&self, store_key: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+        member::adopt(store_key, shipped, own)
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {

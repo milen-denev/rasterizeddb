@@ -192,6 +192,27 @@ pub trait LedgerHooks: Send + Sync + 'static {
         Ok(())
     }
 
+    /// For a member of `store`'s Raft group that takes a snapshot of it: the
+    /// logs beside the chain, asked for before the chain is copied, so that
+    /// no line of them lacks its entry.
+    fn member_logs(&self, _store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// The same for the wrapped keys its rows are sealed with, asked for
+    /// after the rows were copied. Nothing that is not wrapped.
+    fn member_keys(&self, _store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Before the database at `store` opens, whose data a Raft snapshot just
+    /// replaced: what came with it (in the directories `shipped`) goes where
+    /// this node keeps such files, and of what this node had (`own`, moved
+    /// away with its data) nothing is lost. Run again after a crash.
+    fn adopt_sidecars(&self, _store: &str, _shipped: &[std::path::PathBuf], _own: &[std::path::PathBuf]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The highest transaction id `store`'s chain names, read by
     /// [`Self::database_opened`]. The database never hands that id or one
     /// below it out again: a point-in-time restore or a promoted standby
@@ -227,6 +248,25 @@ pub fn default_sidecar_dir(store: &str) -> std::path::PathBuf {
 
 /// The sidecar directory's name inside a database directory, by default.
 pub const SIDECAR_SUBDIR: &str = "rdb_ledger";
+
+/// A sidecar file as another member of the group is given it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidecarPart {
+    /// Its bytes: keys, which are not written anywhere on the way.
+    Bytes(Vec<u8>),
+    /// The first so many bytes of a file that is only appended to.
+    Start(std::path::PathBuf, u64),
+}
+
+/// Whether `name` is a sidecar file of wrapped keys: a vault's keyring, or
+/// the registry of the encrypted columns.
+pub fn is_key_file(name: &str) -> bool {
+    name == "encrypted_columns"
+        || name
+            .strip_prefix("vault-")
+            .and_then(|n| n.strip_suffix(".keys"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// One set of hooks installed here and kept by its crate too (a leaked
 /// `&'static`), so the crate's other hooks share its state.
@@ -290,6 +330,15 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
     fn copy_chain(&self, store: &str, into: &std::path::Path) -> Result<(), String> {
         (**self).copy_chain(store, into)
+    }
+    fn member_logs(&self, store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        (**self).member_logs(store)
+    }
+    fn member_keys(&self, store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        (**self).member_keys(store)
+    }
+    fn adopt_sidecars(&self, store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+        (**self).adopt_sidecars(store, shipped, own)
     }
     fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
         (**self).highest_chained_tx(store)
@@ -475,6 +524,21 @@ pub fn copy_chain(store: &str, into: &std::path::Path) -> Result<(), String> {
         Some(h) => h.copy_chain(store, into),
         None => Ok(()),
     }
+}
+
+/// [`LedgerHooks::member_logs`]; none without installed hooks.
+pub fn member_logs(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+    HOOKS.get().map_or(Ok(Vec::new()), |h| h.member_logs(store))
+}
+
+/// [`LedgerHooks::member_keys`]; none without installed hooks.
+pub fn member_keys(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+    HOOKS.get().map_or(Ok(Vec::new()), |h| h.member_keys(store))
+}
+
+/// [`LedgerHooks::adopt_sidecars`]; a no-op without installed hooks.
+pub fn adopt_sidecars(store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+    HOOKS.get().map_or(Ok(()), |h| h.adopt_sidecars(store, shipped, own))
 }
 
 /// [`LedgerHooks::highest_chained_tx`]; `None` without installed hooks.

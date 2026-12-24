@@ -953,7 +953,9 @@ async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
-            t.insert_row_in_txn(w, tx).await.map_err(|e| format!("{table}: {e}"))
+            // A vault takes rows from its own statements only. This one was:
+            // it ran on the leader.
+            crate::core::ledger_hooks::as_vault_write(t.insert_row_in_txn(w, tx)).await.map_err(|e| format!("{table}: {e}"))
         }
         Some(Relation::Partitioned(pt)) => {
             let w = write_of(Relation::Partitioned(pt.clone()).schema(), img)?;
