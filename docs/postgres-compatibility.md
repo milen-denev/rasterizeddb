@@ -1051,8 +1051,8 @@ those before it wrote.) What differs:
 - An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
   into one, may be any part, unless it reads or changes what another part of
   the same `WITH` writes, or is held to row-level security policies (0A000).
-- Over the library's own statement interface, without a server's session, the
-  parts still run in the order they are written.
+
+The embedded library's own statement interface runs a `WITH` the same way.
 
 ### Triggers of the tables a statement reaches
 
