@@ -90,6 +90,8 @@ async fn a_case_insensitive_column_compares_without_case_everywhere() {
             // An explicit collation outranks the column's.
             (r#"SELECT id, a = 'q' COLLATE "C" FROM ci ORDER BY id"#, "1|f;2|t;3|f;4|NULL"),
             (r#"SELECT id FROM ci WHERE a = 'q' COLLATE "C" OR b = 'x' ORDER BY id"#, "1;2"),
+            (r#"SELECT id FROM ci WHERE a IN ('q' COLLATE "C", 'w') ORDER BY id"#, "2"),
+            (r#"SELECT id FROM ci WHERE lower(a) = 'q' COLLATE "C" ORDER BY id"#, "1;2"),
             (r#"SELECT id FROM ci ORDER BY a COLLATE "C" NULLS FIRST"#, "4;1;2;3"),
             (
                 r#"SELECT a COLLATE "C", count(*) FROM ci GROUP BY a COLLATE "C" ORDER BY 2, 1 NULLS LAST"#,
@@ -109,6 +111,8 @@ async fn a_case_insensitive_column_compares_without_case_everywhere() {
             assert_eq!(said(&db, &mut s, "SELECT id, b, n FROM ci ORDER BY id").await, "1|hit|11;2|hit|12;3|Z|3;4|NULL|4", "{stored}");
             ok(&db, &mut s, r#"UPDATE ci SET b = 'bytes' WHERE a = 'q' COLLATE "C""#).await;
             assert_eq!(said(&db, &mut s, "SELECT id, b FROM ci WHERE b = 'bytes'").await, "2|bytes", "{stored}");
+            ok(&db, &mut s, r#"DELETE FROM ci WHERE a IN ('Q' COLLATE "C", 'w')"#).await;
+            assert_eq!(said(&db, &mut s, "SELECT id FROM ci ORDER BY id").await, "2;3;4", "{stored}");
         }
         ok(&db, &mut s, "DROP TABLE ci").await;
     }
@@ -602,12 +606,14 @@ async fn a_correlated_subquery_is_compared_with_any_operand() {
     let db = db().await;
     let mut s = session(&db);
     for stored in READ_FROM {
+        // A column-only table takes no key.
+        let key = if stored.contains("only") { "" } else { " PRIMARY KEY" };
         for sql in [
-            format!("CREATE TABLE ia (id int PRIMARY KEY, k int, t text){stored}"),
+            format!("CREATE TABLE ia (id int{key}, k int, t text){stored}"),
             "INSERT INTO ia VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, 'c'), (4, 5, 'd')".to_string(),
-            format!("CREATE TABLE ib (id int PRIMARY KEY, k int, aid int, t text){stored}"),
+            format!("CREATE TABLE ib (id int{key}, k int, aid int, t text){stored}"),
             "INSERT INTO ib VALUES (1, 1, 1, 'a'), (2, 3, 2, 'b'), (3, 2, 2, 'bb'), (4, NULL, 4, NULL), (5, 9, 1, 'xa')".to_string(),
-            format!("CREATE TABLE ic (cid int PRIMARY KEY, aid2 int){stored}"),
+            format!("CREATE TABLE ic (cid int{key}, aid2 int){stored}"),
             "INSERT INTO ic VALUES (10, 1), (11, 2), (12, 4)".to_string(),
         ] {
             ok(&db, &mut s, &sql).await;
@@ -650,12 +656,14 @@ async fn a_name_is_the_column_it_spells() {
     let db = db().await;
     let mut s = session(&db);
     for stored in READ_FROM {
+        // A column-only table takes no key.
+        let key = if stored.contains("only") { "" } else { " PRIMARY KEY" };
         for sql in [
             format!("CREATE TABLE cx (\"ID\" int, v int){stored}"),
             "INSERT INTO cx VALUES (1, 10)".to_string(),
             format!("CREATE TABLE ct (id int, w int){stored}"),
             "INSERT INTO ct VALUES (2, 20)".to_string(),
-            format!("CREATE TABLE lo (a int PRIMARY KEY, \"B\" int){stored}"),
+            format!("CREATE TABLE lo (a int{key}, \"B\" int){stored}"),
             "INSERT INTO lo VALUES (5, 6)".to_string(),
             "CREATE VIEW lov AS SELECT a, \"B\" FROM lo".to_string(),
         ] {
@@ -710,6 +718,11 @@ async fn a_name_is_the_column_it_spells() {
             (r#"SELECT "A", "B" FROM (SELECT a AS "A", "B" FROM lo) s WHERE "A" = 5"#, "5|6"),
             (r#"SELECT a "A" FROM lo UNION SELECT id FROM ct ORDER BY "A""#, "2;5"),
             (r#"SELECT "A".a FROM lo "A" WHERE "A"."B" = 6"#, "5"),
+            // A key's name in the answer is not the column it hides.
+            (
+                "SELECT w % 2 AS w, w * 10 FROM ct GROUP BY w % 2",
+                "42803 column \"w\" must appear in the GROUP BY clause or be used in an aggregate function",
+            ),
         ] {
             assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
         }
