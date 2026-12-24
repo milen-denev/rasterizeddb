@@ -13775,6 +13775,9 @@ where
     }
     // `EXPLAIN EXECUTE p(1)` is an `EXPLAIN` of what `p` runs with it.
     if let Some((explain, execute)) = sql_prepare::explained(stmt) {
+        if crate::core::stack_limit::low_for_a_statement() {
+            return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
+        }
         let text = match sql_prepare::parse(execute) {
             Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => bound_statement(state, &name, &args),
             Some(Err(e)) => Err(("42601", e)),
@@ -20466,6 +20469,10 @@ where
             send_command_complete(stream, "DEALLOCATE").await
         }
         SqlPrepare::Execute { name, args } => {
+            // What it runs may run a prepared statement in its turn.
+            if crate::core::stack_limit::low_for_a_statement() {
+                return fail_statement(state, stream, crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE).await;
+            }
             let text = match bound_statement(state, &name, &args) {
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,

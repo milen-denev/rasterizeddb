@@ -577,4 +577,10 @@ async fn an_explained_execute_is_the_prepared_statements() {
     assert!(json.contains("\"Actual Rows\": 1"), "{json}");
     fails(&db, &mut s, "EXPLAIN EXECUTE nosuch", "26000").await;
     fails(&db, &mut s, "EXPLAIN EXECUTE q", "42601").await;
+    // Only a query or a write is prepared, so none runs itself.
+    for body in ["EXECUTE own", "EXPLAIN EXECUTE own", "/* a */ EXECUTE own", "COPY (EXECUTE own) TO STDOUT"] {
+        fails(&db, &mut s, &format!("PREPARE own AS {body}"), "42601").await;
+        fails(&db, &mut s, "EXECUTE own", "26000").await;
+        fails(&db, &mut s, "EXPLAIN EXECUTE own", "26000").await;
+    }
 }
