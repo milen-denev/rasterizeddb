@@ -275,7 +275,7 @@ pub(crate) fn given_in_the_list(sql: &str) -> Option<String> {
 
 /// Where a `COLLATE` of a nondeterministic collation stands before `to`, where
 /// its name ends, and the collation.
-fn nondeterministic(sql: &str, to: usize) -> Option<(usize, usize, Strength)> {
+pub(super) fn nondeterministic(sql: &str, to: usize) -> Option<(usize, usize, Strength)> {
     use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_quoted, starts_with_keyword};
     let bytes = sql.as_bytes();
     let mut i = 0usize;

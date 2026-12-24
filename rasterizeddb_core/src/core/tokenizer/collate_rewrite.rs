@@ -894,6 +894,9 @@ pub(crate) trait Columns {
     /// reads instead, and the collation; `None` when it is no column with a
     /// nondeterministic one.
     fn ci(&self, raw: &str) -> Option<(String, Strength)>;
+
+    /// Whether the columns `a` and `b` are of one relation.
+    fn of_one_relation(&self, a: &str, b: &str) -> bool;
 }
 
 impl Columns for SmallVec<[SchemaField; 20]> {
@@ -906,6 +909,10 @@ impl Columns for SmallVec<[SchemaField; 20]> {
             _ => "",
         };
         Some((format!("{qualifier}{}", collation::ident(&companion.name)), strength))
+    }
+
+    fn of_one_relation(&self, a: &str, b: &str) -> bool {
+        resolve_column(a, self).is_some() && resolve_column(b, self).is_some()
     }
 }
 
@@ -930,6 +937,20 @@ impl Columns for Relations<'_> {
         let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
         let (companion, strength) = collation::companion(&field.name, fields)?;
         Some((format!("{}.{}", collation::ident(label), collation::ident(&companion.name)), strength))
+    }
+
+    fn of_one_relation(&self, a: &str, b: &str) -> bool {
+        let of = |raw: &str| {
+            let (qualifier, column) = match raw.rsplit_once('.') {
+                Some((q, c)) => (Some(q.trim_matches('"')), c.trim_matches('"')),
+                None => (None, raw.trim_matches('"')),
+            };
+            self.0.iter().position(|(label, fields)| {
+                qualifier.is_none_or(|q| q.eq_ignore_ascii_case(label))
+                    && fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))
+            })
+        };
+        of(a).is_some_and(|at| of(b) == Some(at))
     }
 }
 
@@ -1266,6 +1287,17 @@ fn casts_to_text(toks: &[Tok]) -> bool {
         .is_some_and(|name| ["text", "varchar", "char", "bpchar"].iter().any(|t| name.eq_ignore_ascii_case(t)))
 }
 
+/// The comparison `toks` as a `CASE`, which the evaluator reads whole.
+fn evaluated(toks: &[Tok]) -> Vec<String> {
+    let written = render(toks);
+    let mut out = vec!["CASE WHEN (".to_string()];
+    out.extend(written.iter().cloned());
+    out.push(") THEN TRUE WHEN NOT (".to_string());
+    out.extend(written);
+    out.push(") THEN FALSE END = TRUE".to_string());
+    out
+}
+
 /// One comparison, on keys when an operand is a nondeterministic column.
 fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Result<Vec<String>, String> {
     // A regular expression over such a column, as `lower_regex_operators`
@@ -1337,13 +1369,7 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         };
         if followed(left) || followed(right) {
             touched.set(true);
-            let written = render(toks);
-            let mut out = vec!["CASE WHEN (".to_string()];
-            out.extend(written.iter().cloned());
-            out.push(") THEN TRUE WHEN NOT (".to_string());
-            out.extend(written);
-            out.push(") THEN FALSE END = TRUE".to_string());
-            return Ok(out);
+            return Ok(evaluated(toks));
         }
         return Ok(render(toks));
     }
@@ -1376,6 +1402,20 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         // matches without case (or accents) as the collation does (T-SQL's
         // bracket LIKE, `SIMILAR TO` here). Any other form is refused.
         return Err(regex_refused());
+    }
+    // Compared with a column of its own row that has no key (`name = code`,
+    // `name IN (code, 'x')`): no scan reads that, and the evaluator does.
+    if !orders_only && l.is_some() != r.is_some() {
+        let (column, other) = if l.is_some() { (left, right) } else { (right, left) };
+        let selects = matches!(other, [Tok::LPar, first, ..] if first.is_keyword("select") || first.is_keyword("with"));
+        let beside = |t: &Tok| {
+            matches!((unwrapped(column), t), ([Tok::Word(own)], Tok::Word(w)) if schema.of_one_relation(own, w))
+        };
+        let listed = matches!(op.as_str(), "in" | "between");
+        if !selects && (listed || unwrapped(other).len() == 1) && other.iter().any(beside) {
+            touched.set(true);
+            return Ok(evaluated(toks));
+        }
     }
     touched.set(true);
     let mut out = Vec::new();
@@ -1443,6 +1483,11 @@ fn other_side(right: &[Tok], op: &str, strength: Strength) -> Result<Vec<String>
                     Some(at) if at > 0 => &item[..at],
                     _ => item,
                 };
+                // Its column is by its bytes, and this one by its key:
+                // neither was given for the comparison, and neither wins.
+                if explicitly_bytes(item)? {
+                    return Err("could not determine which collation to use for string hashing".to_string());
+                }
                 let mut out = vec!["(".to_string()];
                 out.extend(render(&inner[..start]));
                 out.extend(folded(item, strength));
@@ -1554,6 +1599,12 @@ mod tests {
         assert_eq!(r("name = upper(code)"), "__ci_name = __rdb_ci_key( upper ( code ) )");
         assert_eq!(r("name IS NOT DISTINCT FROM 'X'"), "__ci_name IS NOT DISTINCT FROM 'x'");
         assert_eq!(r("name IS NULL"), "name IS NULL");
+        // With a column of its own row that has no key.
+        for piece in ["name = code", "t.code LIKE t.name", "name IN ( code , 'x' )"] {
+            let whole = format!("CASE WHEN ( {piece} ) THEN TRUE WHEN NOT ( {piece} ) THEN FALSE END = TRUE");
+            assert_eq!(r(piece), whole);
+            assert_eq!(r(&whole), whole);
+        }
         // What a CASE compares is the evaluator's, and one of the column's
         // text is compared there whole.
         assert_eq!(r("CASE WHEN name = 'Q' AND code = 'x' THEN 1 ELSE 0 END = 1"), "CASE WHEN name = 'Q' AND code = 'x' THEN 1 ELSE 0 END = 1");
@@ -1660,6 +1711,8 @@ mod tests {
             "__ci_name NOT IN ( SELECT DISTINCT __rdb_ci_key( u.n ) FROM t u WHERE u.k = 1 )"
         );
         assert!(rewrite("name = tag", &s).unwrap_err().contains("could not determine which collation"));
+        let hashed = rewrite("name IN (SELECT (CASE WHEN TRUE THEN u.n END) AS n FROM t u)", &s).unwrap_err();
+        assert_eq!(hashed, "could not determine which collation to use for string hashing");
     }
 }
 

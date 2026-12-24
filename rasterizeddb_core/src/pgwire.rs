@@ -8193,6 +8193,15 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
     Some(names)
 }
 
+/// `join_on` over the tables of `database`.
+fn joined_operands(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::rql::collation;
+    crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
+        let view = database.schema_view(table.trim_matches('"'))?;
+        Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
+    })
+}
+
 /// The box hides the future's type, as `executor::execute_attempt`'s does: a
 /// describe reads views and subqueries down to a table's counters, and
 /// spelled out that nests past the compiler's recursion limit where a
@@ -8268,6 +8277,7 @@ async fn describe_query_text(
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
     let flat = crate::core::rql::collated::given_in_the_list(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::collation_given::given(&flat).ok().flatten().unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -8598,7 +8608,7 @@ async fn describe_query_text(
         each(stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     let stmt = nested_join.as_deref().unwrap_or(stmt);
     let join_on =
-        each(stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
+        each(stmt, &|sql| joined_operands(database, sql));
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = each(stmt, &crate::core::rql::distinct_on::rewrite_statement);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
@@ -13709,6 +13719,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::collated::given_in_the_list(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // The same of a condition, an `ORDER BY` or a `GROUP BY`
+    // (`rql::collation_given`).
+    if let Some(text) = crate::core::rql::collation_given::given(&stmt).map_err(|e| ("0A000", e))? {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -14083,7 +14098,7 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
         each(&stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     take(&mut stmt, nested_join);
     let join_on =
-        each(&stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
+        each(&stmt, &|sql| joined_operands(database, sql));
     take(&mut stmt, join_on);
     // `DISTINCT ON` over a join or with an aggregate or a window: the same
     // statement over a derived table, before anything reads its table set

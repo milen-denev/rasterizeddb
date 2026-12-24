@@ -4061,7 +4061,8 @@ pub async fn substitute_in_subqueries(
         }
 
         if let Some(spec) = subquery::multi_correlated_exists(&clause, &outer) {
-            let spec = spec?;
+            let mut spec = spec?;
+            crate::core::rql::collation_given::exists_on_keys(&current, &mut spec, database);
             let rows = run_subquery(&spec.inner_sql, database, tx).await?;
             let exact: Vec<bool> = crate::core::rql::cte::blank_padded_columns(&spec.inner_sql, database)
                 .into_iter()
@@ -4147,6 +4148,10 @@ pub async fn substitute_in_subqueries(
             break;
         };
         let found = found?;
+        if let Some(text) = crate::core::rql::collation_given::quantified_on_keys(&current, &found, database) {
+            current = text;
+            continue;
+        }
         let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Membership).await?;
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
             .first()
@@ -4446,6 +4451,7 @@ pub async fn substitute_in_subqueries(
         } else {
             literal
         };
+        let value = found.start..found.start + literal.len();
         let literal = match scalar_subquery_label(&current, found.start, found.end, &found.inner_sql) {
             Some(label) => format!("{} AS \"{}\"", typed(literal), label.replace('"', "\"\"")),
             None if aliased_select_item(&current, found.start, found.end) => typed(literal),
@@ -4457,6 +4463,12 @@ pub async fn substitute_in_subqueries(
             literal,
             &current[found.end..]
         );
+        // Text of a column with a nondeterministic collation says it no more.
+        if !null
+            && let Some(text) = crate::core::rql::collation_given::value_on_keys(&current, value, &found.inner_sql, database)
+        {
+            current = text;
+        }
         scalars_replaced = true;
     }
     // `attnum = ANY((SELECT conkey …)::int2[])`, pgAdmin's primary key query,
@@ -4485,6 +4497,10 @@ pub async fn substitute_in_subqueries(
         let Some(found) = subquery::find_in_subquery(&current) else {
             return Ok(current);
         };
+        if let Some(text) = crate::core::rql::collation_given::in_on_keys(&current, &found, database)? {
+            current = text;
+            continue;
+        }
 
         // The inner query is executed exactly once, with no outer row in scope.
         // A correlated subquery would reference an outer column, which the

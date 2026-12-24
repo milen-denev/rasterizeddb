@@ -1064,6 +1064,41 @@ fn is_collated(database: &Arc<Database>, relation: &str, column: &str) -> bool {
         })
 }
 
+/// `body` with what it compares with an outer column of a nondeterministic
+/// collation compared by its keys (`rql::collation_given`); `None` when there
+/// is nothing to change.
+fn outer_text_on_keys(body: &str, every: &[(String, String, Vec<String>)], database: &Arc<Database>) -> Option<String> {
+    use crate::core::rql::{collation, collation_given};
+    let aliases: Vec<String> = every.iter().map(|(alias, _, _)| alias.clone()).collect();
+    let mut text: Option<String> = None;
+    for (alias, relation, columns) in every {
+        let relation = relation.trim();
+        // A derived table's columns, by its query's.
+        let derived = relation.starts_with('(').then(|| {
+            let query = relation[1..relation.len() - 1].trim();
+            (crate::core::rql::cte::output_names(query), collation_given::output_strengths(query, database))
+        });
+        for column in columns {
+            let strength = match &derived {
+                Some((names, strengths)) => {
+                    let at = names.iter().position(|n| n.as_deref().is_some_and(|n| n.trim_matches('"').eq_ignore_ascii_case(column.trim_matches('"'))));
+                    at.and_then(|at| strengths.get(at).copied().flatten())
+                }
+                None => database
+                    .schema_view(relation.trim_matches('"'))
+                    .map(|view| collation::of(column.trim_matches('"'), &view.schema().fields))
+                    .filter(|strength| !strength.is_binary()),
+            };
+            let Some(strength) = strength else { continue };
+            let read = text.as_deref().unwrap_or(body);
+            if let Some(next) = collation_given::outer_column_on_keys(read, alias, column, strength, &aliases, database) {
+                text = Some(next);
+            }
+        }
+    }
+    text
+}
+
 /// The text of `alias.column`, compared by its bytes though it is `collated`.
 fn by_its_bytes(alias: &str, column: &str, collated: bool) -> String {
     match collated {
@@ -2175,9 +2210,12 @@ pub(crate) async fn materialize(
     for index in 0..16usize {
         let Some(item) = next_item(&current) else { break };
         let item = qualify_outer_columns(&current, &item?, database).await?;
-        let item = fold_inner_join_keys(&current, item, database);
+        let mut item = fold_inner_join_keys(&current, item, database);
         found = true;
         let mut every = every_outer_reference(&current, &item)?;
+        if let Some(body) = outer_text_on_keys(&item.body, &every, database) {
+            item.body = body;
+        }
         // `SELECT s.*` over the item: its columns by name, so the keys it
         // is joined back on are not shown with them. A bare `*` first reads
         // as the columns of each item.

@@ -82,3 +82,109 @@ async fn an_upsert_of_many_rows_by_other_keys() {
     assert_eq!(refused(&db, &mut s, broken).await, "23514");
     assert_eq!(cells(&db, &mut s, all).await, ["1,11,1", "2,1,2", "3,3,3", "4,2,4"]);
 }
+
+/// The tables of the collation tests: `n` is case-insensitive, `t` is not.
+async fn collated(db: &Arc<Database>, s: &mut Session) {
+    for sql in [
+        "CREATE TABLE q1 (id INT PRIMARY KEY, n TEXT COLLATE rdb_ci, t TEXT)",
+        "CREATE TABLE q2 (id INT PRIMARY KEY, n TEXT COLLATE rdb_ci, t TEXT)",
+        "INSERT INTO q1 VALUES (1, 'x', 'x'), (2, 'X', 'X'), (3, 'y', 'y'), (4, NULL, NULL)",
+        "INSERT INTO q2 VALUES (1, 'X', 'X'), (2, 'z', 'z')",
+    ] {
+        ok(db, s, sql).await;
+    }
+}
+
+/// An outer column with a case-insensitive collation is compared under it in
+/// a correlated subquery, whatever it is compared with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outer_columns_collation_holds_in_a_subquery() {
+    let db = db().await;
+    let mut s = session(&db);
+    collated(&db, &mut s).await;
+    for (sql, rows) in [
+        ("SELECT id FROM q1 WHERE EXISTS (SELECT 1 FROM q2 WHERE q2.id = 1 AND q1.n = 'X') ORDER BY id", &["1", "2"][..]),
+        ("SELECT id FROM q1 WHERE NOT EXISTS (SELECT 1 FROM q2 WHERE q2.id = 1 AND q1.n <> 'X') ORDER BY id", &["1", "2", "4"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.n = 'X') FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.n LIKE 'X%') FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.n IN ('X', 'q')) FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.n BETWEEN 'X' AND 'X') FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.n || 'a' = 'XA') FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE upper(q1.n) = 'x') FROM q1 ORDER BY id", &["1,2", "2,2", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q2.t = q1.n) FROM q1 ORDER BY id", &["1,1", "2,1", "3,0", "4,0"]),
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q2.n = q1.n) FROM q1 ORDER BY id", &["1,1", "2,1", "3,0", "4,0"]),
+        (
+            "SELECT id, (SELECT CASE WHEN q1.n = 'X' THEN 1 ELSE 0 END FROM q2 WHERE q2.id = 1) FROM q1 ORDER BY id",
+            &["1,1", "2,1", "3,0", "4,0"],
+        ),
+        (
+            "SELECT id, (SELECT CASE q1.n WHEN 'X' THEN 1 ELSE 0 END FROM q2 WHERE q2.id = 1) FROM q1 ORDER BY id",
+            &["1,1", "2,1", "3,0", "4,0"],
+        ),
+        ("SELECT q1.id, l.c FROM q1, LATERAL (SELECT q2.id AS c FROM q2 WHERE q1.n = 'X') l ORDER BY 1, 2", &["1,1", "1,2", "2,1", "2,2"]),
+        (
+            "SELECT x.id, (SELECT count(*) FROM q2 WHERE x.n = 'X') FROM (SELECT id, n FROM q1) x ORDER BY 1",
+            &["1,2", "2,2", "3,0", "4,0"],
+        ),
+        // By its bytes, as `t` is.
+        ("SELECT id, (SELECT count(*) FROM q2 WHERE q1.t = 'X') FROM q1 ORDER BY id", &["1,0", "2,2", "3,0", "4,0"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}
+
+/// A column without a collation of its own is compared under that of the
+/// column beside it: in its row, over a join, and in a subquery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comparison_takes_the_collation_of_either_side() {
+    let db = db().await;
+    let mut s = session(&db);
+    collated(&db, &mut s).await;
+    for (sql, rows) in [
+        ("SELECT id FROM q1 WHERE n = t ORDER BY id", &["1", "2", "3"][..]),
+        ("SELECT id FROM q1 WHERE n > t ORDER BY id", &[]),
+        ("SELECT id FROM q1 WHERE t LIKE n ORDER BY id", &["1", "2", "3"]),
+        ("SELECT id FROM q1 WHERE n IN (t, 'q') ORDER BY id", &["1", "2", "3"]),
+        ("SELECT id FROM q1 WHERE t IN (SELECT n FROM q2) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t NOT IN (SELECT n FROM q2) ORDER BY id", &["3"]),
+        ("SELECT id FROM q1 WHERE t = ANY (SELECT n FROM q2) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t = (SELECT n FROM q2 WHERE id = 1) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE EXISTS (SELECT 1 FROM q2 WHERE q2.n = q1.t) ORDER BY id", &["1", "2"]),
+        ("SELECT id, t IN (SELECT n FROM q2) FROM q1 WHERE id < 4 ORDER BY id", &["1,t", "2,t", "3,f"]),
+        ("SELECT q1.id, q2.id FROM q1 JOIN q2 ON q1.n = q2.t ORDER BY 1, 2", &["1,1", "2,1"]),
+        ("SELECT q1.id, q2.id FROM q1 LEFT JOIN q2 ON q2.n = q1.t ORDER BY 1, 2", &["1,1", "2,1", "3,NULL", "4,NULL"]),
+        // By the bytes, on either side.
+        ("SELECT q1.id, q2.id FROM q1 JOIN q2 ON q1.n = q2.n COLLATE \"C\" ORDER BY 1, 2", &["2,1"]),
+        ("SELECT q1.id, q2.id FROM q1 JOIN q2 ON q1.n COLLATE \"C\" = q2.n ORDER BY 1, 2", &["2,1"]),
+        ("SELECT id FROM q1 WHERE n COLLATE \"C\" IN (SELECT n FROM q2) ORDER BY id", &["2"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    // A value a subquery gives is set as it is.
+    ok(&db, &mut s, "UPDATE q1 SET t = (SELECT n FROM q2 WHERE id = 1) WHERE id = 3").await;
+    assert_eq!(cells(&db, &mut s, "SELECT t FROM q1 WHERE id = 3").await, ["X"]);
+    assert_eq!(refused(&db, &mut s, "SELECT id FROM q1 WHERE n IN (SELECT n COLLATE \"C\" FROM q2)").await, "42P22");
+}
+
+/// `COLLATE` of a case-insensitive collation over a column that has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collation_given_in_a_statement_is_followed() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gp (id INT, t TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO gp VALUES (1, 'a'), (2, 'A'), (3, 'b')").await;
+    for (sql, rows) in [
+        ("SELECT id FROM gp WHERE t COLLATE rdb_ci = 'a' ORDER BY id", &["1", "2"][..]),
+        ("SELECT id FROM gp WHERE t = 'A' COLLATE rdb_ci ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM gp WHERE id = 3 OR t COLLATE rdb_ci LIKE 'A%' ORDER BY id", &["1", "2", "3"]),
+        ("SELECT id FROM gp WHERE t COLLATE rdb_ci NOT IN ('A', 'q') ORDER BY id", &["3"]),
+        ("SELECT id FROM gp ORDER BY t COLLATE rdb_ci DESC, id", &["3", "1", "2"]),
+        ("SELECT count(*) FROM gp GROUP BY t COLLATE rdb_ci ORDER BY 1", &["1", "2"]),
+        ("SELECT a.id, b.id FROM gp a JOIN gp b ON a.t = b.t COLLATE rdb_ci AND a.id < b.id ORDER BY 1, 2", &["1,2"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    ok(&db, &mut s, "UPDATE gp SET id = id + 10 WHERE t COLLATE rdb_ci = 'A'").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM gp ORDER BY id").await, ["3", "11", "12"]);
+    assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
+}
