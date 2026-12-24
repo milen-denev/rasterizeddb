@@ -597,3 +597,54 @@ async fn a_computed_column_of_a_new_table_keeps_its_enum() {
     .await;
     assert_eq!(code(&c, "INSERT INTO c4 VALUES ('nope', 1)").await, "22P02");
 }
+
+/// The enum columns of a temporary table go by their labels' order, however
+/// the table was made, and not by a permanent table of its name. Mutation:
+/// `with_temporaries` left out of the statement path, each goes by its text
+/// or by the hidden table's types.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_table_orders_its_enums() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE en (id INT, m mood)",
+        "INSERT INTO en VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE TEMP TABLE b1 (l mood)",
+        "INSERT INTO b1 SELECT m FROM en",
+        "CREATE TEMP TABLE b2 AS SELECT id, m FROM en",
+        // A text column hidden by an enum, and an enum by a text.
+        "CREATE TABLE sh (l TEXT)",
+        "INSERT INTO sh VALUES ('zz'), ('aa'), ('ok')",
+        "CREATE TEMP TABLE sh (l mood)",
+        "INSERT INTO sh SELECT m FROM en",
+        "CREATE TABLE sh2 (l mood)",
+        "INSERT INTO sh2 SELECT m FROM en",
+        "CREATE TEMP TABLE sh2 (l TEXT)",
+        "INSERT INTO sh2 VALUES ('zz'), ('aa'), ('ok')",
+        "CREATE TABLE made AS SELECT least(l, 'ok') AS l FROM b1",
+        "PREPARE p AS SELECT l FROM b1 ORDER BY l DESC",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT l FROM b1 ORDER BY l", &["sad", "ok", "happy"]),
+            ("SELECT min(l), max(l) FROM b1", &["sad|happy"]),
+            ("SELECT count(*) FROM b1 WHERE l > 'sad'", &["2"]),
+            ("SELECT x.l FROM b1 x ORDER BY x.l", &["sad", "ok", "happy"]),
+            ("WITH w AS (SELECT l FROM b1) SELECT l FROM w ORDER BY l", &["sad", "ok", "happy"]),
+            ("EXECUTE p", &["happy", "ok", "sad"]),
+            ("SELECT id FROM b2 o WHERE m = (SELECT max(m) FROM b2)", &["1"]),
+            ("SELECT id, row_number() OVER (ORDER BY m) FROM b2 ORDER BY m", &["2|1", "3|2", "1|3"]),
+            ("SELECT l FROM made ORDER BY l", &["sad", "ok", "ok"]),
+            ("SELECT l FROM sh ORDER BY l", &["sad", "ok", "happy"]),
+            ("SELECT max(l) FROM pg_temp.sh", &["happy"]),
+            ("SELECT l FROM public.sh ORDER BY l", &["aa", "ok", "zz"]),
+            ("SELECT l FROM sh2 ORDER BY l", &["aa", "ok", "zz"]),
+            ("SELECT l FROM public.sh2 ORDER BY l", &["sad", "ok", "happy"]),
+        ],
+    )
+    .await;
+}

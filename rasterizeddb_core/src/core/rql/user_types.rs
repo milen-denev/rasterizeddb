@@ -716,8 +716,42 @@ impl Relations {
     }
 }
 
+tokio::task_local! {
+    /// The session's temporary tables, as it writes them and by their own
+    /// names, while its statement is rewritten ([`with_temporaries`]).
+    static TEMPORARIES: Vec<(String, String)>;
+}
+
+/// Runs `work`, the [`rewrite`] of a session's statement, with its temporary
+/// tables known: the statement names one as the session does, and what has
+/// that name in the database is another table or none, so a temporary
+/// table's enum columns went by their text.
+pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work: impl std::future::Future<Output = T>) -> T {
+    TEMPORARIES.scope(temporaries, work).await
+}
+
+/// The own names of the temporary tables that `sql` reads or writes, by the
+/// name in the text. `public.t` is the permanent table; `t` and `pg_temp.t`
+/// are the temporary one.
+fn temporaries_in(sql: &str, references: &[crate::core::rql::lock_set::RelationRef]) -> std::collections::HashMap<String, String> {
+    let known = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    let permanent = |r: &crate::core::rql::lock_set::RelationRef| {
+        let written = &sql[r.span.clone()];
+        written.contains('.') && !written.to_ascii_lowercase().starts_with("pg_temp.")
+    };
+    known
+        .into_iter()
+        .filter(|(name, _)| {
+            let mut named = references.iter().filter(|r| r.name == *name).peekable();
+            named.peek().is_none() || named.any(|r| !permanent(r))
+        })
+        .collect()
+}
+
 async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
-    let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
+    let references = crate::core::rql::lock_set::relation_references(sql);
+    let temporaries = temporaries_in(sql, &references);
+    let mut names: Vec<String> = references.into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
     if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(sql) {
         names.push(merge.target);
@@ -729,7 +763,11 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
         // The views named, then the views and tables those read.
         let mut from = 0;
         loop {
-            let views: Vec<String> = names[from..].iter().filter(|n| database.views.contains(n.as_str())).cloned().collect();
+            let views: Vec<String> = names[from..]
+                .iter()
+                .filter(|n| !temporaries.contains_key(*n) && database.views.contains(n.as_str()))
+                .cloned()
+                .collect();
             from = names.len();
             if views.is_empty() {
                 break;
@@ -751,7 +789,7 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
         if out.views.iter().any(|v| v.name == name) {
             continue;
         }
-        let Some(view) = database.schema_view(&name) else { continue };
+        let Some(view) = database.schema_view(temporaries.get(&name).unwrap_or(&name)) else { continue };
         let schema = view.schema();
         let enums: Vec<(String, String)> = schema
             .checks
