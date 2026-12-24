@@ -3846,17 +3846,22 @@ pub fn after_leading_comments(sql: &str) -> &str {
     }
 }
 
-/// A `CREATE`, `ALTER` or `DROP` without its comments; `None` for any other
-/// statement and for one that holds none.
+/// A `CREATE`, `ALTER` or `DROP` without its comments and with one space
+/// between its first keywords; `None` for any other statement and for one
+/// that is written so.
 ///
 /// What a schema change is and which tables it names is asked of its words in
 /// many places (a block's undo and its deferred drops, a group's log): one
-/// behind a comment was no schema change to them, and stayed when its block
-/// was rolled back. A block comment ends at its first `*/`, as in
-/// [`after_leading_comments`].
-pub(crate) fn schema_change_without_comments(sql: &str) -> Option<String> {
+/// behind a comment, or `DROP  TABLE t`, was no schema change to them, and
+/// stayed when its block was rolled back. A block comment ends at its first
+/// `*/`, as in [`after_leading_comments`].
+pub(crate) fn plain_schema_change(sql: &str) -> Option<String> {
+    const FIRST: &[&str] = &[
+        "CREATE", "ALTER", "DROP", "OR", "REPLACE", "GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "UNIQUE", "TABLE", "INDEX",
+        "CONCURRENTLY", "IF", "NOT", "EXISTS", "ONLY",
+    ];
     let head = after_leading_comments(sql);
-    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| starts_with_keyword(head, verb)) {
+    if !FIRST[..3].iter().any(|verb| starts_with_keyword(head, verb)) {
         return None;
     }
     let bytes = head.as_bytes();
@@ -3877,17 +3882,41 @@ pub(crate) fn schema_change_without_comments(sql: &str) -> Option<String> {
             }
         };
         out.push_str(&head[kept..i]);
-        out.push(' ');
+        if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
+            out.push(' ');
+        }
         i = end.unwrap_or(bytes.len());
+        while bytes.get(i) == Some(&b' ') {
+            i += 1;
+        }
         kept = i;
     }
-    if kept == 0 {
-        // None but before its first word.
-        return (head.len() != sql.trim_start().len()).then(|| head.to_string());
+    let bare = if kept == 0 {
+        head
+    } else {
+        out.push_str(&head[kept..]);
+        out.trim_end()
+    };
+    let bytes = bare.as_bytes();
+    let mut first = String::new();
+    let mut at = 0;
+    loop {
+        let word = bytes[at..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        let gap = bytes[at + word..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if gap == 0 || !FIRST.iter().any(|w| bare[at..at + word].eq_ignore_ascii_case(w)) {
+            break;
+        }
+        first.push_str(&bare[at..at + word]);
+        first.push(' ');
+        at += word + gap;
     }
-    out.push_str(&head[kept..]);
-    out.truncate(out.trim_end().len());
-    Some(out)
+    let spaced = first != bare[..at];
+    // (Nor a comment before its first word.)
+    if !spaced && kept == 0 && head.len() == sql.trim_start().len() {
+        return None;
+    }
+    first.push_str(&bare[at..]);
+    Some(first)
 }
 
 /// If a comment opens at `i`, the index just past it (a line comment ends
@@ -6609,7 +6638,7 @@ mod upsert_xmax_tests {
 /// Whether `sql` is an `ALTER TABLE` with more than one action (a comma at
 /// its top level): one statement that must apply all of them or none.
 pub(crate) fn is_multi_action_alter(sql: &str) -> bool {
-    let plain = schema_change_without_comments(sql);
+    let plain = plain_schema_change(sql);
     let t = plain.as_deref().unwrap_or(sql).trim_start();
     t.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ALTER"))
         && t[5..].trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
@@ -8567,6 +8596,25 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(super::after_leading_comments(sql), rest, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_schema_change_is_read_without_its_comments() {
+        for (sql, plain) in [
+            ("/* n */ ALTER TABLE t ADD a int", "ALTER TABLE t ADD a int"),
+            ("DROP/* n */TABLE t", "DROP TABLE t"),
+            ("DROP /* n */ TABLE t", "DROP TABLE t"),
+            ("drop\n  table t", "drop table t"),
+            ("DROP TABLE -- n\n IF  EXISTS t -- n", "DROP TABLE IF EXISTS t"),
+            ("ALTER TABLE t -- n\n ADD a text DEFAULT '-- /* n'", "ALTER TABLE t \n ADD a text DEFAULT '-- /* n'"),
+            ("CREATE TABLE é /* n */ (a int)", "CREATE TABLE é (a int)"),
+            ("ALTER TABLE t /* open", "ALTER TABLE t"),
+        ] {
+            assert_eq!(super::plain_schema_change(sql).as_deref(), Some(plain), "{sql}");
+        }
+        for sql in ["DROP TABLE t", "CREATE VIEW v AS\n SELECT  1", "/* n */ SELECT 1", "DROPS  TABLE", "DROP", "", "COMMENT  ON TABLE t IS '/* n */'"] {
+            assert_eq!(super::plain_schema_change(sql), None, "{sql}");
         }
     }
 

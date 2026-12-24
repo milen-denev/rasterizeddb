@@ -484,7 +484,8 @@ async fn a_named_oid_is_grouped_by() {
     .await;
 }
 
-/// A schema change is undone with its block wherever a comment stands in it.
+/// A schema change is undone with its block wherever a comment, or more than
+/// one space, stands in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_schema_change_with_a_comment_is_undone_with_its_block() {
     let changes = [
@@ -496,6 +497,8 @@ async fn a_schema_change_with_a_comment_is_undone_with_its_block() {
         "-- n\nDROP TABLE co",
         "DROP/* n */TABLE co",
         "DROP TABLE /* n */ co",
+        "DROP  TABLE co",
+        "DO $$ BEGIN DROP\nTABLE co; END $$",
         "/* n */ -- n\n CREATE TABLE cn (a int)",
         "CREATE TABLE -- n\n cn (a int)",
         "/* n */ CREATE INDEX co_i ON co (a)",
@@ -513,6 +516,11 @@ async fn a_schema_change_with_a_comment_is_undone_with_its_block() {
             ("SELECT a FROM co ORDER BY a", "1 / 2"),
         ]);
     }
+    // One that no block may hold is given none.
+    steps.extend([
+        ("CREATE TABLE rp (id int PRIMARY KEY, v int) PARTITION BY HASH (id) PARTITIONS 4", ""),
+        ("-- n\nALTER TABLE rp MERGE PARTITIONS FOR (id = 1), FOR (id = 2)", ""),
+    ]);
     // Kept as written where it is a value.
     steps.extend([
         ("/* n */ ALTER TABLE co -- n\n ADD COLUMN q text DEFAULT '-- /* n'", ""),

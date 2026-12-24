@@ -11255,7 +11255,7 @@ where
     // A schema change is known by its words from here on. An error's place is
     // still told in what the client wrote.
     let commented = stmt;
-    let without_comments = crate::core::sql_scan::schema_change_without_comments(stmt);
+    let without_comments = crate::core::sql_scan::plain_schema_change(stmt);
     let stmt = without_comments.as_deref().unwrap_or(stmt);
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
@@ -20227,7 +20227,7 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
 /// The table of `sql`, where that is an `ALTER TABLE` of more than one change
 /// that a block may hold.
 pub(crate) fn several_changes(sql: &str) -> Option<String> {
-    let plain = crate::core::sql_scan::schema_change_without_comments(sql);
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
     let sql = plain.as_deref().unwrap_or(sql);
     if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
         || crate::core::partition::reshape::restructure_verb(sql).is_some()

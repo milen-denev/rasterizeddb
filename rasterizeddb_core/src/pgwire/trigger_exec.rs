@@ -1553,7 +1553,7 @@ async fn run_statements(
                 if dynamic && let Some(refusal) = dynamic_refusal(&text) {
                     return Ok(Err(refusal));
                 }
-                let text = crate::core::sql_scan::schema_change_without_comments(&text).unwrap_or(text);
+                let text = crate::core::sql_scan::plain_schema_change(&text).unwrap_or(text);
                 if let Some(refusal) = body_refusal(database, state, ctx, &text, dynamic, dynamic) {
                     return Ok(Err(refusal));
                 }
