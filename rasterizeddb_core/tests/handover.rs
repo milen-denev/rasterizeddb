@@ -314,11 +314,17 @@ fn a_replaced_server_refuses_nobody_and_loses_nothing() {
         held.query(&format!("INSERT INTO held VALUES ({round})")).unwrap();
         let began = Instant::now();
         kill(old, libc::SIGUSR2);
-        // The transaction goes on while the server closes, and commits.
-        s.wait("the handover", |s| s.log().matches("closing (sessions have").count() as u64 == round + 1);
+        // The server serves on while the transaction is open, and closes
+        // only once it has committed.
+        s.wait("the wait", |s| s.log().matches("serving on until they end").count() as u64 == round + 1);
         std::thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        Pg::connect(s.pg).unwrap().query("SELECT 1").unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "it serves on: {:?}", asked.elapsed());
+        assert_eq!(s.log().matches("closing (sessions have").count() as u64, round, "{}", s.log());
         held.query(&format!("INSERT INTO held VALUES ({round} + 1000)")).unwrap();
         held.query("COMMIT").unwrap();
+        s.wait("the handover", |s| s.log().matches("closing (sessions have").count() as u64 == round + 1);
         s.wait("the new server", |s| s.servers().len() as u64 == round + 2);
         eprintln!("round {round}: the new process served {:?} after the signal", began.elapsed());
         if round == 0 {
@@ -422,10 +428,17 @@ fn a_new_process_that_fails_late_brings_the_old_server_back() {
     assert_eq!(Pg::connect(s.pg).unwrap().query("SELECT count(*) FROM t").unwrap()[0][0], "2");
 }
 
-/// A transaction nobody ends is closed at the deadline, not waited for.
+/// Without a wait, or with one that is over and `--handover-overrun end`, a
+/// transaction nobody ends is closed at the deadline.
 #[test]
 fn the_deadline_ends_an_open_transaction() {
-    let s = Server::start(&["--handover-drain-secs", "1"]);
+    for wait in [&["--handover-wait-secs", "0"][..], &["--handover-wait-secs", "1", "--handover-overrun", "end"]] {
+        ends_an_open_transaction(wait);
+    }
+}
+
+fn ends_an_open_transaction(wait: &[&str]) {
+    let s = Server::start(&[wait, &["--handover-drain-secs", "1"]].concat());
     let mut c = Pg::connect(s.pg).unwrap();
     c.query("CREATE TABLE t (id BIGINT)").unwrap();
     c.query("BEGIN").unwrap();
@@ -443,7 +456,7 @@ fn the_deadline_ends_an_open_transaction() {
 /// Told to stop while it hands over, everything stops.
 #[test]
 fn a_stop_during_a_handover_stops_both() {
-    let mut s = Server::start(&["--handover-drain-secs", "60"]);
+    let mut s = Server::start(&["--handover-wait-secs", "0", "--handover-drain-secs", "60"]);
     let mut c = Pg::connect(s.pg).unwrap();
     c.query("BEGIN").unwrap();
     kill(s.first.id(), libc::SIGUSR2);
@@ -451,6 +464,11 @@ fn a_stop_during_a_handover_stops_both() {
     kill(s.first.id(), libc::SIGTERM);
     s.wait("the new process given up", |s| s.log().contains("given up"));
     drop(c);
+    all_stopped(&mut s);
+}
+
+/// The process started first ends, and nothing it started is left.
+fn all_stopped(s: &mut Server) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while s.first.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "{}", s.log());
@@ -563,4 +581,164 @@ fn a_stopping_server_says_so_and_keeps_its_deadline() {
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(c);
+}
+
+/// An update that cannot wait for a transaction is called off: the same
+/// session goes on and commits, and the next update works.
+#[test]
+fn an_update_gives_up_on_a_transaction_that_does_not_end() {
+    let s = Server::start(&["--handover-wait-secs", "1"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the refusal", |s| s.log().contains("refused, still serving: 1 transaction(s) did not end within 1s"));
+    assert!(!s.log().contains("closing (sessions have"), "{}", s.log());
+    c.query("INSERT INTO t VALUES (2)").unwrap();
+    c.query("COMMIT").unwrap();
+    assert_eq!(Pg::connect(s.pg).unwrap().query("SELECT count(*) FROM t").unwrap()[0][0], "2");
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the new server", |s| s.servers().len() == 2);
+    assert_eq!(Pg::connect(s.pg).unwrap().query("SELECT count(*) FROM t").unwrap()[0][0], "2");
+}
+
+/// Told to stop while it still serves and waits for a transaction.
+#[test]
+fn a_stop_during_the_wait_stops_both() {
+    let mut s = Server::start(&["--handover-wait-secs", "60"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("BEGIN").unwrap();
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the wait", |s| s.log().contains("serving on until they end"));
+    kill(s.first.id(), libc::SIGTERM);
+    s.wait("the new process given up", |s| s.log().contains("given up"));
+    drop(c);
+    all_stopped(&mut s);
+}
+
+/// The new process ends while the old one waits: the old one serves on.
+#[test]
+fn a_new_process_that_ends_during_the_wait_leaves_the_server_serving() {
+    let s = Server::start(&["--handover-wait-secs", "60"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    s.replace_program("#!/bin/bash\n[ \"$1\" = --supports ] && exit 0\nl=${RDB_SERVER_HANDOVER%%;*}\necho S >&$l\nsleep 1\nexit 3\n");
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the refusal", |s| s.log().contains("the new process ended while it waited"));
+    c.query("COMMIT").unwrap();
+    assert_eq!(c.query("SELECT count(*) FROM t").unwrap()[0][0], "1");
+}
+
+/// Whether `/readyz` answers with `status`.
+fn ready_is(s: &Server, status: &str) -> bool {
+    ops(s, "/readyz").is_some_and(|a| a.starts_with(&format!("HTTP/1.1 {status}")))
+}
+
+/// With a stop delay the server is not ready at once, and serves on.
+#[test]
+fn a_stop_delay_is_served_through() {
+    let mut s = Server::start(&["--stop-delay-secs", "3"]);
+    // Once every listener accepts, a moment after the first one does.
+    s.wait("ready", |s| ready_is(s, "200"));
+    kill(s.first.id(), libc::SIGTERM);
+    let told = Instant::now();
+    s.wait("503", |s| ready_is(s, "503"));
+    Pg::connect(s.pg).unwrap().query("SELECT 1").unwrap();
+    all_stopped(&mut s);
+    assert!(told.elapsed() >= Duration::from_secs(3), "{:?}", told.elapsed());
+}
+
+/// Told to stop, with a stop delay, while an update waits for a transaction:
+/// the update is off at once, the server serves on for the delay, and nothing
+/// follows it. An update asked for within the delay does not begin.
+#[test]
+fn a_stop_delay_calls_an_update_off_and_begins_none() {
+    let mut s = Server::start(&["--stop-delay-secs", "4", "--handover-wait-secs", "60"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the wait", |s| s.log().contains("serving on until they end"));
+    kill(s.first.id(), libc::SIGTERM);
+    let told = Instant::now();
+    s.wait("the update given up", |s| s.log().contains("given up, the server was told to stop"));
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the second refusal", |s| s.log().matches("given up, the server was told to stop").count() == 2);
+    c.query("COMMIT").unwrap();
+    assert_eq!(c.query("SELECT count(*) FROM t").unwrap()[0][0], "1");
+    drop(c);
+    all_stopped(&mut s);
+    assert!(told.elapsed() >= Duration::from_secs(4), "{:?}", told.elapsed());
+    assert!(!s.log().contains("closing (sessions have"), "{}", s.log());
+    assert_eq!(s.log().matches("starting the server at this path").count(), 1, "{}", s.log());
+}
+
+/// A new process that never gets ready is ended by the first stop signal, and
+/// the second ends the server at once: neither leaves a process behind.
+#[test]
+fn a_second_stop_signal_leaves_no_new_process() {
+    // Hanging before it is ready, and waiting for the directory.
+    for (wait, script) in [("60", "#!/bin/bash\n[ \"$1\" = --supports ] && exit 0\nexec sleep 600\n"), ("0", "")] {
+        let mut s = Server::start(&["--handover-wait-secs", wait, "--handover-drain-secs", "60", "--stop-deadline-secs", "0"]);
+        let mut c = Pg::connect(s.pg).unwrap();
+        c.query("BEGIN").unwrap();
+        if !script.is_empty() {
+            s.replace_program(script);
+        }
+        kill(s.first.id(), libc::SIGUSR2);
+        if script.is_empty() {
+            s.wait("the handover", |s| s.log().contains("closing (sessions have"));
+        } else {
+            s.wait("the start", |s| s.log().contains("starting the server at this path"));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        kill(s.first.id(), libc::SIGTERM);
+        s.wait("the new process given up", |s| s.log().contains("given up"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(alive(s.first.id()), "the open transaction has its time: {}", s.log());
+        let told = Instant::now();
+        kill(s.first.id(), libc::SIGTERM);
+        all_stopped(&mut s);
+        assert_eq!(s.first.wait().unwrap().code(), Some(130), "{}", s.log());
+        assert!(told.elapsed() < Duration::from_secs(5), "{:?}", told.elapsed());
+        drop(c);
+    }
+}
+
+/// `--update-running` says what became of the update, in its exit code too.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_from_the_command_line_says_what_became_of_it() {
+    let mut s = Server::start(&["--handover-wait-secs", "1"]);
+    let update = |s: &Server| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rasterizeddb_core")).args(["--update-running", &s.servers().last().unwrap().to_string()]).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    // A transaction in its way.
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("BEGIN").unwrap();
+    let (code, said) = update(&s);
+    assert_eq!(code, Some(1), "{said}\n{}", s.log());
+    assert!(said.contains("did not end within"), "{said}");
+    c.query("COMMIT").unwrap();
+
+    let (code, said) = update(&s);
+    assert_eq!(code, Some(0), "{said}\n{}", s.log());
+    assert!(s.first.wait().unwrap().success());
+    s.wait("the new server", |s| s.servers().len() == 2);
+    assert!(said.contains(&format!("process {} serves", s.servers()[1])), "{said}");
+
+    // A version that cannot take over: only a restart does it.
+    s.replace_program("#!/bin/sh\nexit 1\n");
+    let (code, said) = update(&s);
+    assert_eq!(code, Some(3), "{said}\n{}", s.log());
+    Pg::connect(s.pg).unwrap().query("SELECT 1").unwrap();
+
+    // No server.
+    let gone = Command::new(env!("CARGO_BIN_EXE_rasterizeddb_core")).args(["--update-running", &s.first.id().to_string()]).output().unwrap();
+    assert_eq!(gone.status.code(), Some(2));
 }

@@ -1764,6 +1764,15 @@ impl Session {
         }
     }
 
+    /// The server stops before the transaction ended: what SQL Server says,
+    /// at a severity that has the driver close its end too.
+    async fn say_goodbye(&mut self) {
+        let out = self.wire.reply();
+        tds::message(out, true, 6005, 1, 20, "SHUTDOWN is in progress.", SERVER_NAME, 1);
+        tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.wire.send(tds::PT_REPLY)).await;
+    }
+
     async fn request_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
         let end = self.end.clone();
@@ -1779,7 +1788,16 @@ impl Session {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
+                _ = stopping.wait_for(|s| *s >= close_at) => {
+                    // Only a session cut in its transaction is told. SqlClient
+                    // finds an idle connection closed and opens another without
+                    // a word; with a message waiting in it, the application's
+                    // next command failed instead.
+                    if in_block {
+                        self.say_goodbye().await;
+                    }
+                    return Ok(());
+                }
             };
             self.last_done = None;
             if message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0

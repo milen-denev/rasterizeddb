@@ -129,6 +129,24 @@ returns only once its entry is applied there.
 The leader-only refusals of the sharding group (`serving`,
 `statement_barrier`) do not apply in certified mode.
 
+**With no leader.** A commit goes through the leader. While the group has
+none (one has stopped, the next is not elected yet) a COMMIT waits for one,
+up to `--raft-leader-wait-ms` (5000; 0: it fails at once), and then fails
+with `40001`: nothing was sent, so the transaction may be run again. It keeps
+its row locks while it waits; a commit from another node that writes the
+same rows dooms it (§5) and ends the wait. A commit that was sent is never
+sent again. When its leader goes away before it answers, the commit waits
+about 5 s for the entry to be applied under the next leader, and is
+reported as `08007` when it is not.
+
+**A planned stop.** A member that gets `SIGTERM` hands leadership to the
+voter whose log is furthest (not a witness; one that does not take it within
+about a second is passed over), and again if it comes back to it while its
+own sessions end. This takes one round trip where an election takes a second
+or two. When no voter can take it, the member stops all the same after 5 s
+at most, and the others elect a leader when they can. Both modes do this;
+in leader mode it happens after the last session has ended.
+
 ## 7. Sequences
 
 `nextval` on two nodes must not hand out the same value, and the sequence row
@@ -253,6 +271,8 @@ rasterizeddb_core --location /data --raft-mode certified \
 - `--raft-fsync on|off` (default on): off skips the log's sync before a
   node acknowledges an entry (etcd's `--unsafe-no-fsync`). A commit is then
   lost only when a majority of the nodes lose power at once.
+- `--raft-leader-wait-ms N` (default 5000; 0: no wait): how long a COMMIT
+  waits for a leader while the group has none (§6).
 - `--raft-log-keep N` (default 50000; 0 never cuts the log), `--raft-witness
   ID`, `--raft-preferred-leader ID`: §7c.
 
@@ -308,6 +328,9 @@ Tests:
   - serial: concurrent SERIAL inserts with no collision;
   - restart: a node restarts and catches up, and each node in turn is
     killed while writes go on;
+  - planned-stop: each node in turn, the leader first, stopped with
+    `SIGTERM` and started again under load; clients of the others see no
+    error;
   - leader mode: leader-replicates, leader-failover;
   - witness-failover: primary + standby + witness, failover in about 2 s
     and handback in about 3.5 s, `/readyz` on the serving leader only;

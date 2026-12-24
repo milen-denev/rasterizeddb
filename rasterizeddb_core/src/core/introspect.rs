@@ -3680,8 +3680,8 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         key: "mode",
         hot: true,
         set_with: "SET CONFIG replication.mode = 'quorum:1'",
-        options: "async|sync|all|quorum:N",
-        help: "async | sync | quorum:N | all",
+        options: "async|sync|majority|all|quorum:N",
+        help: "async | sync | majority | quorum:N | all",
     },
     ConfigKey {
         section: "replication",

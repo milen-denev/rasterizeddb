@@ -13,10 +13,12 @@
 //! **A proposal is answered only once its entry is applied here**, with the
 //! entry's own index and term: an entry replaced by a new leader's (same
 //! index, other term) fails its proposer, never succeeds it. On step-down
-//! every proposal still waiting fails (`NotLeader`); its entry may still
-//! commit under the next leader, and the state machine applies it then,
-//! which is why commands carry their origin (the plan's "outcomes are
-//! decided by log id, never TxId").
+//! a proposal still waiting fails (`Lost`); its entry may still commit under
+//! the next leader, and the state machine applies it then, which is why
+//! commands carry their origin (the plan's "outcomes are decided by log id,
+//! never TxId"). One that any member may make ([`Group::propose_any`]) waits
+//! through the change instead, for [`FORWARD_TICKS`]: the next leader has
+//! the entry after a planned step-down ([`Group::step_down`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -252,6 +254,9 @@ pub struct Group {
     status: Arc<std::sync::Mutex<Status>>,
     reads: Arc<ReadView>,
     witnesses: Arc<Vec<NodeId>>,
+    /// Held by a [`Group::step_down`]: the stop asks from two places, and one
+    /// transfer goes on at a time.
+    stepping_down: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// How many queued events one turn of the loop takes in before driving.
@@ -341,7 +346,11 @@ impl Group {
             reads: BTreeMap::new(),
             next_read: 1,
             forwarded: BTreeMap::new(),
-            next_forward: 1,
+            // Not from 1 again after a restart: an answer to the process
+            // before would be taken for one to this process's proposal.
+            next_forward: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64),
             ticks: 0,
             status: status.clone(),
             halted: resumed.err().map(|e| format!("could not resume from the raft snapshot: {e}")),
@@ -362,7 +371,7 @@ impl Group {
             leadership.preferred.map_or(String::new(), |p| format!(", preferred leader {p}"))
         );
         tokio::spawn(runner.run(rx, tx.clone()));
-        Group { events: tx, status, reads: view, witnesses: Arc::new(leadership.witnesses) }
+        Group { events: tx, status, reads: view, witnesses: Arc::new(leadership.witnesses), stepping_down: Default::default() }
     }
 
     /// A peer's message.
@@ -420,6 +429,76 @@ impl Group {
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
+
+    /// Hands leadership to another voter before this node stops: to the one
+    /// whose log is furthest, and when it does not take it within about a
+    /// second (it may be down), to the next. Witnesses hold no data and are
+    /// not asked. Returns whether this node does not lead any more, after
+    /// `limit` at the latest; at once when it does not lead, or when no
+    /// voter can take over.
+    pub async fn step_down(&self, limit: std::time::Duration) -> bool {
+        /// Raft gives a transfer up after its shortest election timeout, ten
+        /// ticks; a little more, so that the next one is taken.
+        const ONE_TRY: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+        let deadline = tokio::time::Instant::now() + limit;
+        let Ok(_one) = tokio::time::timeout_at(deadline, self.stepping_down.lock()).await else {
+            return self.status().role != Some(Role::Leader);
+        };
+        let mut asked: Vec<NodeId> = Vec::new();
+        loop {
+            let status = self.status();
+            if status.role != Some(Role::Leader) {
+                return true;
+            }
+            let next = successor(&status, self.witnesses(), &asked);
+            let Some(next) = next.filter(|_| tokio::time::Instant::now() < deadline) else {
+                return false;
+            };
+            asked.push(next);
+            log::info!("raft group {}: this node stops; handing leadership to {next}", status.id);
+            match tokio::time::timeout_at(deadline, self.transfer_leader(next)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::warn!("raft group {}: leadership could not be handed to {next}: {e:?}", status.id);
+                    continue;
+                }
+                Err(_) => return false,
+            }
+            let until = deadline.min(tokio::time::Instant::now() + ONE_TRY);
+            while tokio::time::Instant::now() < until {
+                if self.status().role != Some(Role::Leader) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+/// The voter to hand leadership to: of those not asked yet, the one whose
+/// log is known to match furthest. Not a witness, and not one nothing is
+/// known of (it has not answered this leader).
+fn successor(status: &Status, witnesses: &[NodeId], asked: &[NodeId]) -> Option<NodeId> {
+    status
+        .voters
+        .iter()
+        .filter(|v| **v != status.id && !witnesses.contains(v) && !asked.contains(v))
+        .filter_map(|v| status.matched.get(v).filter(|m| **m > 0).map(|m| (*m, *v)))
+        .max()
+        .map(|(_, v)| v)
+}
+
+/// A proposal whose entry has its place in the log.
+struct Waiter {
+    /// The term the entry was appended in.
+    term: Term,
+    /// Waits through a change of leader (`propose_any`).
+    stays: bool,
+    /// The tick it is given up at; set when this node's role or its term
+    /// changed.
+    until: Option<u64>,
+    answer: oneshot::Sender<Result<Index, GroupError>>,
 }
 
 struct Runner {
@@ -435,8 +514,8 @@ struct Runner {
     /// reads are answered by (the core's own applied index runs ahead of it).
     machine_applied: Index,
     transport: Arc<dyn Transport>,
-    /// Proposals by index, with the term their entry was appended in.
-    waiting: BTreeMap<Index, (Term, oneshot::Sender<Result<Index, GroupError>>)>,
+    /// Proposals by index.
+    waiting: BTreeMap<Index, Waiter>,
     /// Reads by context, answered once the machine applied through their index.
     reads: BTreeMap<u64, (Option<Index>, oneshot::Sender<Result<Index, GroupError>>)>,
     next_read: u64,
@@ -508,8 +587,8 @@ impl Runner {
             if let Err(e) = self.drive().await {
                 log::error!("raft group {} halted: {e}", self.node.id());
                 self.halted = Some(e.clone());
-                for (_, (_, w)) in std::mem::take(&mut self.waiting) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
+                for (_, w) in std::mem::take(&mut self.waiting) {
+                    let _ = w.answer.send(Err(GroupError::Halted(e.clone())));
                 }
                 for (_, (_, w)) in std::mem::take(&mut self.reads) {
                     let _ = w.send(Err(GroupError::Halted(e.clone())));
@@ -546,8 +625,8 @@ impl Runner {
                 log::error!("raft group {} halted: {e}", self.node.id());
                 self.halted = Some(e.clone());
                 self.publish_view();
-                for (_, (_, w)) in std::mem::take(&mut self.waiting) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
+                for (_, w) in std::mem::take(&mut self.waiting) {
+                    let _ = w.answer.send(Err(GroupError::Halted(e.clone())));
                 }
                 for (_, (_, w)) in std::mem::take(&mut self.reads) {
                     let _ = w.send(Err(GroupError::Halted(e.clone())));
@@ -574,6 +653,28 @@ impl Runner {
                 for c in expired {
                     if let Some((_, w)) = self.forwarded.remove(&c) {
                         let _ = w.send(Err(GroupError::Lost));
+                    }
+                }
+                // One that waited for the next leader to commit its entry. A
+                // later term is such a change too: a follower that hears of
+                // the next leader stays a follower, so no change of its own
+                // role tells it, and where that leader's log is shorter
+                // nothing may come to the entry's place for ever.
+                let (ticks, term) = (self.ticks, self.node.term());
+                for w in self.waiting.values_mut().filter(|w| w.term < term) {
+                    w.until.get_or_insert(ticks + FORWARD_TICKS);
+                }
+                // A committed one only waits for the apply, which answers it.
+                let committed = self.node.log().committed();
+                let expired: Vec<Index> = self
+                    .waiting
+                    .iter()
+                    .filter(|(i, w)| **i > committed && w.until.is_some_and(|t| ticks > t))
+                    .map(|(i, _)| *i)
+                    .collect();
+                for i in expired {
+                    if let Some(w) = self.waiting.remove(&i) {
+                        let _ = w.answer.send(Err(GroupError::Lost));
                     }
                 }
                 if self.ticks % 50 == 0 {
@@ -654,7 +755,7 @@ impl Runner {
             Event::Propose(cmd, w) => match self.node.propose(cmd) {
                 Ok(index) => {
                     let term = self.node.term();
-                    self.waiting.insert(index, (term, w));
+                    self.waiting.insert(index, Waiter { term, stays: false, until: None, answer: w });
                 }
                 Err(e) => {
                     let _ = w.send(Err(not_leader(e)));
@@ -675,7 +776,7 @@ impl Runner {
             Event::ChangeConfig(c, w) => match self.node.change_config(c) {
                 Ok(index) => {
                     let term = self.node.term();
-                    self.waiting.insert(index, (term, w));
+                    self.waiting.insert(index, Waiter { term, stays: false, until: None, answer: w });
                 }
                 Err(e) => {
                     let _ = w.send(Err(not_leader(e)));
@@ -719,8 +820,16 @@ impl Runner {
         if let Some(role) = ready.role_changed
             && role != Role::Leader
         {
-            for (_, (_, w)) in std::mem::take(&mut self.waiting) {
-                let _ = w.send(Err(GroupError::Lost));
+            let until = self.ticks + FORWARD_TICKS;
+            for (index, mut w) in std::mem::take(&mut self.waiting) {
+                if w.stays {
+                    // Applied under the next leader, or replaced by it: both
+                    // are seen here (`applied`).
+                    w.until.get_or_insert(until);
+                    self.waiting.insert(index, w);
+                } else {
+                    let _ = w.answer.send(Err(GroupError::Lost));
+                }
             }
             for (_, (_, w)) in std::mem::take(&mut self.reads) {
                 let _ = w.send(Err(GroupError::NotLeader { leader: self.node.leader() }));
@@ -771,8 +880,12 @@ impl Runner {
                 // Already applied here before the answer arrived.
                 let ours = self.node.log().term(p.index) == Some(p.term);
                 let _ = w.send(if ours { Ok(p.index) } else { Err(GroupError::Lost) });
+            } else if self.waiting.get(&p.index).is_some_and(|w| w.term > p.term) {
+                // A later leader has put another entry there.
+                let _ = w.send(Err(GroupError::Lost));
             } else {
-                self.waiting.insert(p.index, (p.term, w));
+                let stays = !super::certified::leader_wait().is_zero();
+                self.waiting.insert(p.index, Waiter { term: p.term, stays, until: None, answer: w });
             }
         }
         // 3. Then the committed entries, in order, to the apply task.
@@ -963,14 +1076,14 @@ impl Runner {
     /// waiting for it are answered.
     fn applied(&mut self, index: Index, term: Term) {
         self.machine_applied = self.machine_applied.max(index);
-        if let Some((t, w)) = self.waiting.remove(&index) {
-            let _ = w.send(if t == term { Ok(index) } else { Err(GroupError::Lost) });
+        if let Some(w) = self.waiting.remove(&index) {
+            let _ = w.answer.send(if w.term == term { Ok(index) } else { Err(GroupError::Lost) });
         }
         // Anything waiting below an applied index whose entry was replaced.
         let stale: Vec<Index> = self.waiting.range(..index).map(|(i, _)| *i).collect();
         for i in stale {
-            if let Some((_, w)) = self.waiting.remove(&i) {
-                let _ = w.send(Err(GroupError::Lost));
+            if let Some(w) = self.waiting.remove(&i) {
+                let _ = w.answer.send(Err(GroupError::Lost));
             }
         }
         self.answer_reads();
@@ -1014,5 +1127,191 @@ impl Runner {
         s.witness = self.node.is_witness();
         s.serves = self.node.serves();
         s.lease_ms = self.view.until.load(Ordering::SeqCst).checked_sub(clock_ms()).filter(|ms| *ms > 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// Applies nothing, and says how far it came.
+    struct Counts(Arc<AtomicU64>);
+
+    impl StateMachine for Counts {
+        fn apply(&mut self, _index: Index, _command: &[u8]) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            (0, Vec::new())
+        }
+
+        fn checkpoint(&mut self, _at_most: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+
+        fn restore(&mut self, _meta: &SnapshotMeta, _data: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Delivers in order, on a task per member; a member cut off gets and
+    /// sends nothing.
+    struct Wire {
+        from: NodeId,
+        cut: Arc<Vec<AtomicBool>>,
+        to: Arc<OnceLock<Vec<mpsc::UnboundedSender<Message>>>>,
+    }
+
+    impl Transport for Wire {
+        fn send(&self, to: NodeId, message: Message) {
+            let cut = |id: NodeId| self.cut[id as usize - 1].load(Ordering::SeqCst);
+            if cut(self.from) || cut(to) {
+                return;
+            }
+            if let Some(all) = self.to.get() {
+                let _ = all[to as usize - 1].send(message);
+            }
+        }
+    }
+
+    struct Three {
+        groups: Vec<Group>,
+        applied: Vec<Arc<AtomicU64>>,
+        cut: Arc<Vec<AtomicBool>>,
+        _dirs: Vec<tempfile::TempDir>,
+    }
+
+    fn three() -> Three {
+        let cut = Arc::new((0..3).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
+        let wires = Arc::new(OnceLock::new());
+        let (mut groups, mut applied, mut dirs, mut senders) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for id in 1..=3u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, restored) = RaftStore::open(dir.path()).unwrap();
+            let count = Arc::new(AtomicU64::new(0));
+            let group = Group::start(
+                id,
+                store,
+                restored,
+                Config::new([1, 2, 3]),
+                Timing::default(),
+                Box::new(Counts(count.clone())),
+                Arc::new(Wire { from: id, cut: cut.clone(), to: wires.clone() }),
+                Options::default(),
+            );
+            let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+            let to = group.clone();
+            tokio::spawn(async move {
+                while let Some(m) = rx.recv().await {
+                    to.deliver(m).await;
+                }
+            });
+            senders.push(tx);
+            groups.push(group);
+            applied.push(count);
+            dirs.push(dir);
+        }
+        assert!(wires.set(senders).is_ok());
+        Three { groups, applied, cut, _dirs: dirs }
+    }
+
+    impl Three {
+        /// The member every member not cut off follows, which serves.
+        async fn leader(&self) -> usize {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let at = |i: usize| self.groups[i].status();
+                let live: Vec<usize> = (0..3).filter(|i| !self.cut[*i].load(Ordering::SeqCst)).collect();
+                if let Some(&l) = live.iter().find(|i| at(**i).role == Some(Role::Leader) && at(**i).serves)
+                    && live.iter().all(|i| at(*i).leader == Some(l as u64 + 1))
+                {
+                    return l;
+                }
+                assert!(Instant::now() < deadline, "no leader");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    async fn within<T>(what: &str, secs: u64, f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(secs), f).await.unwrap_or_else(|_| panic!("{what} took over {secs} s"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leader_that_steps_down_is_followed_and_loses_no_proposal() {
+        let three = three();
+        let first = three.leader().await;
+        let g = &three.groups[first];
+        within("a proposal", 10, g.propose_any(b"one".to_vec())).await.unwrap();
+
+        // Proposals from every member go on while leadership moves. One that
+        // was not taken is made again; none may be lost.
+        let mut writers = Vec::new();
+        for g in &three.groups {
+            let g = g.clone();
+            writers.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    loop {
+                        match g.propose_any(b"w".to_vec()).await {
+                            Ok(_) => break,
+                            Err(GroupError::NotLeader { .. }) => tokio::time::sleep(Duration::from_millis(10)).await,
+                            Err(e) => panic!("{e:?}"),
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }));
+        }
+        assert!(within("stepping down", 10, g.step_down(Duration::from_secs(5))).await);
+        assert_ne!(three.leader().await, first);
+        for w in writers {
+            within("the writers", 60, w).await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while three.applied.iter().any(|a| a.load(Ordering::SeqCst) != 121) {
+            assert!(Instant::now() < deadline, "{:?}", three.applied);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A member that does not lead has nothing to hand over.
+        assert!(within("a follower", 1, g.step_down(Duration::from_secs(5))).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_voter_that_is_gone_does_not_keep_a_leader_from_stepping_down() {
+        let three = three();
+        let first = three.leader().await;
+        three.cut[(first + 1) % 3].store(true, Ordering::SeqCst);
+        let g = &three.groups[first];
+        assert!(within("stepping down", 10, g.step_down(Duration::from_secs(5))).await);
+        assert_eq!(three.leader().await, (first + 2) % 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leader_alone_stops_waiting_for_a_successor() {
+        let three = three();
+        let first = three.leader().await;
+        for i in (0..3).filter(|i| *i != first) {
+            three.cut[i].store(true, Ordering::SeqCst);
+        }
+        // It may find by itself that it lost its quorum; bounded either way.
+        within("stepping down", 6, three.groups[first].step_down(Duration::from_secs(3))).await;
+    }
+
+    #[test]
+    fn the_furthest_voter_that_holds_data_succeeds() {
+        let status = Status {
+            id: 1,
+            voters: vec![1, 2, 3, 4, 5],
+            matched: [(2, 7), (3, 9), (4, 12), (5, 0), (6, 20)].into(),
+            ..Default::default()
+        };
+        assert_eq!(successor(&status, &[4], &[]), Some(3));
+        assert_eq!(successor(&status, &[4], &[3]), Some(2));
+        assert_eq!(successor(&status, &[4], &[2, 3]), None);
+        assert_eq!(successor(&Status { id: 1, voters: vec![1], ..Default::default() }, &[], &[]), None);
     }
 }

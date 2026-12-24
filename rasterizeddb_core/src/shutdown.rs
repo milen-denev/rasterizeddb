@@ -61,12 +61,64 @@ static DRAIN_UNTIL: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLoc
 
 /// Begins the stop. `drain`: how long the sessions have, when it is not
 /// each listener's own grace.
-pub fn begin(drain: Option<std::time::Duration>) {
-    arm_stop_deadline(drain);
-    if let Some(d) = drain {
-        let _ = DRAIN_UNTIL.set(std::time::Instant::now() + d);
+///
+/// Returns whether this call began it; one already begun goes on as it was.
+pub fn begin(drain: Option<std::time::Duration>) -> bool {
+    begin_with(drain, || {})
+}
+
+/// [`begin`], with `first` done just before anyone hears of the stop, and only
+/// when this call is the one that begins it. `first` must not ask about the
+/// stop.
+pub fn begin_with(drain: Option<std::time::Duration>, first: impl FnOnce()) -> bool {
+    STOPPING.send_if_modified(|stopping| {
+        if *stopping {
+            return false;
+        }
+        if let Some(d) = drain {
+            let _ = DRAIN_UNTIL.set(std::time::Instant::now() + d);
+        }
+        // Counted from here, after the stop delay and never again: a handover
+        // that finds a stop under way must not lengthen it.
+        arm_stop_deadline(drain);
+        first();
+        *stopping = true;
+        true
+    })
+}
+
+/// Set at the first stop signal, before the stop begins.
+static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--stop-delay-secs`.
+static STOP_DELAY_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long after the stop signal this process serves on, while `/readyz`
+/// says 503: the time a load balancer takes to notice.
+pub fn set_stop_delay(secs: u64) {
+    STOP_DELAY_SECS.store(secs, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether this process was told to stop, whether or not it has begun to.
+pub fn leaving() -> bool {
+    LEAVING.load(std::sync::atomic::Ordering::Acquire) || is_stopping()
+}
+
+/// The stop signal came: serves on for the stop delay. A second signal ends
+/// the wait.
+async fn stop_delay() {
+    let first = !LEAVING.swap(true, std::sync::atomic::Ordering::AcqRel);
+    let secs = STOP_DELAY_SECS.load(std::sync::atomic::Ordering::Acquire);
+    if secs == 0 {
+        return;
     }
-    STOPPING.send_replace(true);
+    if first {
+        eprintln!("told to stop: not ready from now on, stopping in {secs} s");
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
+        _ = termination_signal() => {}
+        _ = stopping() => {}
+    }
 }
 
 pub fn is_stopping() -> bool {
@@ -184,7 +236,10 @@ where
     }
     tokio::spawn(async move {
         tokio::select! {
-            _ = termination_signal() => {}
+            // First: a signal that came as a handover began must not go
+            // unseen with the wait for it.
+            biased;
+            _ = termination_signal() => stop_delay().await,
             _ = stopping() => {}
         }
         begin(None);
@@ -213,10 +268,15 @@ where
         if crate::handover::handing_over() {
             // The first signal of a handover ends the process that was to
             // take over: this one goes on closing, and nothing follows it.
-            tokio::select! {
-                _ = termination_signal() => stop_deadline_from_now(),
-                _ = &mut report => {}
+            // One that came just before the handover began, or within the
+            // stop delay, was that signal.
+            if !LEAVING.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::select! {
+                    _ = termination_signal() => {}
+                    _ = &mut report => {}
+                }
             }
+            stop_deadline_from_now();
             let _ = tokio::task::spawn_blocking(crate::handover::cancel).await;
         }
         tokio::select! {
@@ -224,6 +284,7 @@ where
             _ = &mut report => {}
         }
         warn!("Second termination signal received, exiting immediately");
+        crate::handover::end_started();
         std::process::exit(130);
     });
 }

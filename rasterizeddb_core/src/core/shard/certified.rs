@@ -10,7 +10,9 @@
 //!   write set and snapshot, proposed from this node (forwarded to the
 //!   leader when this node does not lead), and waited for until the entry
 //!   is certified and applied here. The verdict decides: pass, the commit
-//!   goes on; fail, `40001` and the caller aborts.
+//!   goes on; fail, `40001` and the caller aborts. With no leader to send it
+//!   to (one stopped, the next is not elected yet) it waits for one, up to
+//!   [`leader_wait`]; one that was sent is never sent again.
 //! - **Own passed entries waiting to commit** ([`pending_own`]): the apply
 //!   holds back the next foreign entry until they are visible here.
 //! - **Doomed transactions** ([`doom`]): a local transaction that holds keys
@@ -62,6 +64,19 @@ pub static DOOMS: AtomicU64 = AtomicU64::new(0);
 /// Sequences' interleaving: how many classes, and this node's.
 static STRIDE: AtomicU64 = AtomicU64::new(1);
 static SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// `--raft-leader-wait-ms`.
+static LEADER_WAIT_MS: AtomicU64 = AtomicU64::new(5_000);
+
+/// How long a commit waits for a leader when the group has none; 0: it fails
+/// with `40001` at once.
+pub fn leader_wait() -> std::time::Duration {
+    std::time::Duration::from_millis(LEADER_WAIT_MS.load(Ordering::Relaxed))
+}
+
+pub fn set_leader_wait(ms: u64) {
+    LEADER_WAIT_MS.store(ms, Ordering::Relaxed);
+}
 
 /// Turns certified mode on (once, at start, before sessions). `slot` is this
 /// node's position among the voters, `stride` how many classes sequences
@@ -284,6 +299,32 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
+/// Proposes `command`, waiting for a leader while the group has none
+/// ([`leader_wait`]). Made again only after `NotLeader`, which says that
+/// nobody appended it; whatever else comes back (`Lost` above all: it may
+/// still commit) is the answer. A foreign entry that dooms the transaction
+/// meanwhile ends the wait.
+async fn propose_when_led(
+    group: &super::raft_group::Group,
+    command: &super::capture::Command,
+    db: u64,
+    root: TxId,
+) -> Result<u64, super::raft_group::GroupError> {
+    let deadline = tokio::time::Instant::now() + leader_wait();
+    let mut pause = std::time::Duration::from_millis(10);
+    loop {
+        match group.propose_any(super::capture::encode(command)).await {
+            Err(super::raft_group::GroupError::NotLeader { .. })
+                if tokio::time::Instant::now() < deadline && !is_doomed(db, root) =>
+            {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_millis(100));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
 /// (the caller commits, then calls [`own_settled`]); `Ok(None)` when the
 /// family wrote nothing to replicate.
@@ -294,7 +335,8 @@ pub fn propose_commit(
     members: &[(TxId, bool)],
     tx: TxId,
 ) -> std::io::Result<Option<u64>> {
-    if take_doom(database.id, database.transactions.top_level(tx)) {
+    let root = database.transactions.top_level(tx);
+    if take_doom(database.id, root) {
         return Err(doom_error());
     }
     let ops = super::capture::take_family(database.id, members);
@@ -329,7 +371,7 @@ pub fn propose_commit(
         command.cert.as_ref().map_or(0, |c| c.keys.len()),
         command.cert.as_ref().map_or(0, |c| c.snapshot)
     );
-    let proposed = run_block(group.propose_any(super::capture::encode(&command)));
+    let proposed = run_block(propose_when_led(group, &command, database.id, root));
     // Removed whatever happened: decided, the decision is ours to honour;
     // undecided, the apply will find nobody and write the images itself.
     let verdict = ORIGINS.remove(&key).and_then(|(_, o)| o.decided);
@@ -357,6 +399,9 @@ pub fn propose_commit(
             )))
         }
         (Err(super::raft_group::GroupError::NotLeader { leader }), None) => {
+            if take_doom(database.id, root) {
+                return Err(doom_error());
+            }
             Err(std::io::Error::other(format!(
                 "40001: the replication group has no leader to order this commit (last known: {leader:?}); \
                  nothing was committed; retry"

@@ -28,7 +28,7 @@
 //! **For a hand-over**: call [`for_handover`] once the new process is ready
 //! and before the sessions are told to go. It returns within
 //! `--handover-prepare-secs`, or at once when a stop begins; look at
-//! `shutdown::is_stopping()` after it. Dropping what it returns gives the
+//! `shutdown::leaving()` after it. Dropping what it returns gives the
 //! preparation up; [`Held::keep`] lets it stand until the process ends.
 
 use std::path::{Path, PathBuf};
@@ -442,6 +442,11 @@ pub fn serve(catalog: Arc<DatabaseCatalog>) {
     *SERVING.lock() = Some(catalog);
 }
 
+/// The databases this server serves, from [`serve`] to [`end`].
+pub fn serving() -> Option<Arc<DatabaseCatalog>> {
+    SERVING.lock().clone()
+}
+
 /// The other end of [`serve`], as the server stops: no preparation starts
 /// any more, and one still running is waited for, up to `limit`, so that it
 /// and the stop's own snapshots do not share the memory. A hand-over's
@@ -486,7 +491,7 @@ pub async fn for_handover() -> Held {
     HOLDING.store(true, Ordering::Release);
     let held = Held(());
     let within = Duration::from_secs(handover_secs());
-    let Some(catalog) = SERVING.lock().clone() else { return held };
+    let Some(catalog) = serving() else { return held };
     if within.is_zero() {
         return held;
     }
@@ -503,8 +508,8 @@ pub async fn for_handover() -> Held {
     };
     tokio::select! {
         done = work => match done {
-            Ok(summary) => eprintln!("handover: prepared: {summary}"),
-            Err(e) => eprintln!("handover: not prepared: {e}"),
+            Ok(summary) => crate::handover::progress(&format!("prepared: {summary}")),
+            Err(e) => crate::handover::progress(&format!("not prepared: {e}")),
         },
         _ = crate::shutdown::stopping() => {}
         // The steps keep to their time but for a moment to end in; a disk
@@ -512,7 +517,7 @@ pub async fn for_handover() -> Held {
         // goes on as the task it is, and the stop waits for it as for one a
         // statement asked for.
         _ = tokio::time::sleep(within + CANCEL_GRACE * 5) => {
-            eprintln!("handover: still preparing after its time; going on");
+            crate::handover::progress("still preparing after its time; going on");
         }
     }
     held

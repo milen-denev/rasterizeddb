@@ -1290,8 +1290,9 @@ async fn apply_one(
     // Through the same path as a client's commit: rows applied to a table on
     // another storage location are in that location's log, and they have to
     // be durable before the outcome exists for any root flush to carry to
-    // disk.
-    if let Err(e) = database.commit_written_transaction(tx) {
+    // disk. Whether this node may take writes is not asked: this one's origin
+    // has taken it.
+    if let Err(e) = database.commit_applied_transaction(tx) {
         let outcome = give_up(format!("the applied rows could not be made durable: {}", e), group, outcomes);
         owner.release();
         outcomes.push(outcome);
