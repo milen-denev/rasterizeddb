@@ -785,6 +785,9 @@ pub struct RowChecks {
     /// the statement itself.
     pub part: Option<usize>,
     pub table: String,
+    /// The tables whose policies these are, a partition before its parents;
+    /// none where only views ask. A refusal names the first.
+    pub held_by: Vec<String>,
     /// What a new row must pass, or a changed one of an `UPDATE`.
     pub new: String,
     /// An `INSERT … ON CONFLICT DO UPDATE`'s two more.
@@ -811,6 +814,17 @@ pub struct ConflictChecks {
 }
 
 impl RowChecks {
+    /// The table a refusal of a row names.
+    pub(crate) fn named(&self) -> &str {
+        self.held_by.first().unwrap_or(&self.table)
+    }
+
+    /// For a partition written by a statement that names a parent of it: as
+    /// that parent's rows are held, so they are refused.
+    pub(crate) fn by_the_parent(&mut self) {
+        self.held_by.drain(..self.held_by.len().saturating_sub(1));
+    }
+
     /// The text of each.
     fn texts(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.new.as_str())
@@ -1820,11 +1834,11 @@ fn rewrite_within(
                 true => Some(ConflictChecks { there: held("UPDATE", false)?, updated: held("UPDATE", true)? }),
                 false => None,
             };
-            checks.push(RowChecks { part, table: r.name.clone(), new, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
             continue;
         }
         if head == "UPDATE" {
-            checks.push(RowChecks { part, table: r.name.clone(), new: held("UPDATE", true)?, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new: held("UPDATE", true)?, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
         }
         let mut pred = policy(seat, &governed, &r.name, head, false)?;
         if reads {
@@ -1861,7 +1875,7 @@ fn rewrite_within(
                     Some(check) => check.rows = rows,
                     None => {
                         let new = UNHELD.to_string();
-                        checks.push(RowChecks { part, table: r.name.clone(), new, conflict: None, views: Vec::new(), shown: Vec::new(), rows });
+                        checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict: None, views: Vec::new(), shown: Vec::new(), rows });
                     }
                 }
             }

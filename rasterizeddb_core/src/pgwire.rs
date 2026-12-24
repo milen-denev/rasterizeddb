@@ -15829,6 +15829,9 @@ where
             Ok(applied) => {
                 if !of_no_partition {
                     rls_checks = applied.checks;
+                    if to_partition || state.partition_internal {
+                        rls_checks.iter_mut().for_each(crate::core::rql::policies::RowChecks::by_the_parent);
+                    }
                 }
                 policy_names = applied.names;
                 policy_reads = applied.reads;
@@ -15869,6 +15872,7 @@ where
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
                     table,
+                    held_by: Vec::new(),
                     new: crate::core::rql::held_rows::UNHELD.to_string(),
                     conflict: None,
                     views: Vec::new(),

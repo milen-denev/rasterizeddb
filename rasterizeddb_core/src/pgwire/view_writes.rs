@@ -788,6 +788,7 @@ pub(super) fn with_checks(database: &Database, through: &Through, stmt: &str, ch
                 checks.push(RowChecks {
                     part: held.part,
                     table,
+                    held_by: Vec::new(),
                     new: trigger_exec::UNHELD.to_string(),
                     conflict: None,
                     views: Vec::new(),

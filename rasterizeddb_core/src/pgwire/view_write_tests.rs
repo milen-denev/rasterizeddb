@@ -319,6 +319,39 @@ async fn a_row_moved_to_another_partition_through_a_view_is_an_update() {
     }
 }
 
+/// A refusal names the table whose policies they are, not the partition the
+/// row would go to; a partition with its own, written by its name, is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_tables_policies_refuse_in_its_name() {
+    const NEW: &str = "42501 new row violates row-level security policy for table \"t\"";
+    const THERE: &str = "42501 new row violates row-level security policy (USING expression) for table \"t\"";
+    let more = [
+        "CREATE POLICY t_add ON t FOR INSERT WITH CHECK (v < 90)",
+        "GRANT INSERT ON t TO wr",
+        "ALTER TABLE t_a ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own_one ON t_a USING (v < 80)",
+        "GRANT ALL ON t_a TO wr",
+    ];
+    let made: Vec<&str> = MOVED.iter().copied().chain(more).collect();
+    check(
+        &made,
+        &[
+            ("wr", "INSERT INTO t VALUES (9, 'a', 95)", NEW),
+            ("wr", "INSERT INTO t VALUES (9, 'b', 95)", NEW),
+            ("wr", "INSERT INTO plain VALUES (9, 'b', 95)", NEW),
+            ("wr", "UPDATE t SET v = 95 WHERE id = 3", NEW),
+            ("wr", "UPDATE t SET v = 95", NEW),
+            ("wr", "UPDATE t SET team = 'b', v = 95 WHERE id = 3", NEW),
+            ("wr", "INSERT INTO t VALUES (3, 'a', 5) ON CONFLICT (id, team) DO UPDATE SET v = 95", NEW),
+            ("wr", "INSERT INTO t_a VALUES (9, 'a', 95)", "42501 new row violates row-level security policy for table \"t_a\""),
+            ("", "DROP POLICY t_change ON t", "DROP POLICY"),
+            ("", "CREATE POLICY t_change ON t FOR UPDATE USING (v < 3)", "CREATE POLICY"),
+            ("wr", "INSERT INTO t VALUES (3, 'a', 5) ON CONFLICT (id, team) DO UPDATE SET v = 1", THERE),
+        ],
+    )
+    .await;
+}
+
 /// The same where the partitions have triggers, which write a row at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_moved_through_a_view_past_triggers_is_one_row() {

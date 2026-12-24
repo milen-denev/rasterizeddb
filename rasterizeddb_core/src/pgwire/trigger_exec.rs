@@ -3321,7 +3321,8 @@ async fn fire_write(
         && let Some(checks) = rls_check
         && crate::core::rql::declared_partitions::may_move_from(table)
     {
-        let _ = HELD_TO.try_with(|held| held.borrow_mut().push((table.to_string(), checks.new.clone(), checks.views.clone())));
+        let to = (table.to_string(), checks.new.clone(), checks.views.clone(), checks.named().to_string());
+        let _ = HELD_TO.try_with(|held| held.borrow_mut().push(to));
     }
     let held_again: Vec<HeldTo> = if event == Event::Insert
         && !row_triggers(Timing::Before, event).is_empty()
@@ -3749,7 +3750,7 @@ async fn fire_write(
             };
             match Box::pin(row_passes(database, state, table, fields, &whole, &checks.new, began.as_ref(), true)).await? {
                 Ok(true) => {}
-                Ok(false) => return Ok(Err(violates(table))),
+                Ok(false) => return Ok(Err(violates(checks.named()))),
                 Err(e) => return Ok(Err(e)),
             }
         }
@@ -3844,7 +3845,7 @@ async fn fire_write(
                 if let (Some(checks), Some(new)) = (rls_check.filter(|_| event != Event::Insert || upsert.is_none()), &new)
                     && Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
                 {
-                    return Ok(Err(violates(table)));
+                    return Ok(Err(violates(checks.named())));
                 }
                 return Ok(Err(e));
             }
@@ -3903,7 +3904,8 @@ async fn fire_write(
                 match Box::pin(row_passes(database, state, table, fields, &old, &checks.there, began.as_ref(), false)).await? {
                     Ok(true) => {}
                     Ok(false) => {
-                        let message = format!("new row violates row-level security policy (USING expression) for table \"{table}\"");
+                        let named = rls_check.map_or(table, RowChecks::named);
+                        let message = format!("new row violates row-level security policy (USING expression) for table \"{named}\"");
                         return Ok(Err(("42501".into(), message)));
                     }
                     Err(e) => return Ok(Err(e)),
@@ -3971,10 +3973,10 @@ async fn fire_write(
             if apart && event != Event::Delete && key_columns(schema).is_some() {
                 fired.wrote_row(table, key_match(schema, fields, &after));
             }
-            for (label, policies, views) in &held_again {
+            for (label, policies, views, named) in &held_again {
                 match Box::pin(row_passes(database, state, label, fields, &after, policies, None, false)).await? {
                     Ok(true) => {}
-                    Ok(false) => return Ok(Err(violates(table))),
+                    Ok(false) => return Ok(Err(violates(named))),
                     Err(e) => return Ok(Err(e)),
                 }
                 for held in views {
@@ -3994,7 +3996,7 @@ async fn fire_write(
                 };
                 match Box::pin(row_passes(database, state, table, fields, &after, check, began.as_ref(), false)).await? {
                     Ok(true) => {}
-                    Ok(false) => return Ok(Err(violates(table))),
+                    Ok(false) => return Ok(Err(violates(checks.named()))),
                     Err(e) => return Ok(Err(e)),
                 }
                 for held in checks.views.iter().filter(|_| event != Event::Delete) {
@@ -4822,8 +4824,9 @@ const SEARCH_ROUNDS: usize = 8;
 const WRITTEN_BY_A_TRIGGER: &str = "tuple to be updated was already modified by an operation triggered by the current command";
 
 /// What the rows an `UPDATE` changes in one partition are held to: the name
-/// they go by, the policies' condition, and the views'.
-type HeldTo = (String, String, Vec<crate::core::rql::view_targets::ViewCheck>);
+/// they go by, the policies' condition, the views', and the table a refusal
+/// names.
+type HeldTo = (String, String, Vec<crate::core::rql::view_targets::ViewCheck>, String);
 
 tokio::task_local! {
     /// Of the `UPDATE` whose rows may move to another partition
