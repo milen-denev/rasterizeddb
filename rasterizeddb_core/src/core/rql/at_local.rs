@@ -31,11 +31,31 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         if after_at && word.eq_ignore_ascii_case("LOCAL") {
             edits.push((i..end, ZONE.to_string()));
         }
-        // (Not the first word of a statement, nor a name's part.)
-        after_at = word.eq_ignore_ascii_case("AT") && !part && !sql[..i].trim_end().is_empty();
+        // (Not a name's part, nor a name where a value begins: `SELECT at local`.)
+        after_at = word.eq_ignore_ascii_case("AT") && !part && ends_a_value(&sql[..i]);
         i = end;
     }
     (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
+}
+
+/// Whether what is read so far ends in a value, for an operator to follow.
+fn ends_a_value(before: &str) -> bool {
+    let before = before.trim_end();
+    let Some(last) = before.bytes().last() else { return false };
+    if !is_identifier_byte(last) {
+        return !b",(=<>+-*/%|&!~^#@[;:".contains(&last);
+    }
+    let start = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |at| at + 1);
+    // (`t.from` is a column.)
+    if start > 0 && before.as_bytes()[start - 1] == b'.' {
+        return true;
+    }
+    const OPEN: [&str; 37] = [
+        "ALL", "AND", "ANY", "AS", "ASYMMETRIC", "BETWEEN", "BY", "CASE", "DEFAULT", "DISTINCT", "ELSE", "EXCEPT", "FROM", "HAVING",
+        "ILIKE", "IN", "INTERSECT", "INTO", "IS", "JOIN", "LATERAL", "LIKE", "LIMIT", "NOT", "OFFSET", "ON", "ONLY", "OR", "RETURNING",
+        "SELECT", "SET", "SYMMETRIC", "THEN", "TO", "UNION", "WHEN", "WHERE",
+    ];
+    !OPEN.iter().any(|word| before[start..].eq_ignore_ascii_case(word))
 }
 
 #[cfg(test)]
@@ -45,6 +65,12 @@ mod tests {
     #[test]
     fn at_local_is_the_zone_of_the_session() {
         assert_eq!(rewrite("SELECT ts at  local FROM t").unwrap(), "SELECT ts at  TIME ZONE current_setting('TimeZone') FROM t");
+        for sql in ["SELECT CASE WHEN true THEN ts AT LOCAL END", "SELECT f(x) AT LOCAL", "SELECT t.from AT LOCAL", "SELECT '10:00'::timetz at local"] {
+            assert!(rewrite(sql).is_some(), "{sql}");
+        }
+        for sql in ["SELECT at local FROM t", "SELECT 1, at local FROM t", "SELECT 1 FROM at local", "SELECT (at) local", "SELECT 1 + at local FROM t"] {
+            assert_eq!(rewrite(sql), None, "{sql}");
+        }
         for sql in ["SET LOCAL a = 1", "SELECT 'at local'", "SELECT at, local FROM t", "SELECT t.at local FROM t", "SELECT \"at\" local"] {
             assert_eq!(rewrite(sql), None, "{sql}");
         }

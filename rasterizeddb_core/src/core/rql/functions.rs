@@ -769,6 +769,17 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
     Ok(routines)
 }
 
+/// The routines `name` as a call puts them in: an SQL body without its
+/// comments, for one that ends in `-- …` would take what the statement has
+/// after the call for its own.
+pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
+    let mut found = load(database, Some(name), tx).await?;
+    for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {
+        routine.body = crate::core::rql::triggers::without_comments(&routine.body);
+    }
+    Ok(found)
+}
+
 /// Reads the enum types and domains `routines` are declared with, as `tx`
 /// sees them ([`Routine::types`]).
 async fn read_types(database: &Arc<Database>, routines: &mut [Routine], tx: Option<TxId>) -> Result<(), String> {
@@ -1059,7 +1070,7 @@ pub(crate) fn ready<'a>(
 /// statement. Any other is kept as it is.
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
     let body = match routine.language.as_str() {
-        "sql" => Some(routine.body.clone()),
+        "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
         "plpgsql" => plpgsql_return_expression(&routine.body)
             .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
             .map(|expression| format!("SELECT {expression}")),
@@ -1478,7 +1489,7 @@ pub async fn plpgsql_calls_to_run(
         if alters && !in_a_using(sql, call.span.start) {
             continue;
         }
-        let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(mut routine) = routines
             .iter()
             .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
@@ -1811,7 +1822,7 @@ async fn sets_moved(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Re
         if gives.iter().any(|(known, _)| *known == key) {
             continue;
         }
-        let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(routine) = routines.iter().find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
         else {
             continue;
@@ -2646,7 +2657,7 @@ async fn inline_calls_of(
         for call in &calls {
             let kept = (call.name.clone(), call.args.len());
             if !cache.contains_key(&kept) {
-                let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut found = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
                 for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
                     if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
                         routine.body = body;

@@ -63,7 +63,7 @@ pub(super) fn without_ordinality(sql: &str) -> Cow<'_, str> {
 }
 
 async fn routine_of(database: &Arc<Database>, call: &Call, tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
-    let found = functions::load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+    let found = functions::load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
     Ok(found.into_iter().find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len()))
 }
 

@@ -287,7 +287,7 @@ where
             Ok(Some(verb))
         }
         RoutineStatement::Call { name, args } => {
-            let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
+            let found = functions::load_to_call(database, &name, tx).await.unwrap_or_default();
             let (routine, mut args) = match functions::called_procedure(&name, &found, &args) {
                 Ok(called) => called,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),

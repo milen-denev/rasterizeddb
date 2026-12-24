@@ -202,3 +202,45 @@ async fn a_table_s_sequence_follows_its_name_and_its_options_are_not_passed_over
     ])
     .await;
 }
+
+/// What a comment in an SQL body says is no part of the call put into a statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sql_function_may_end_in_a_comment() {
+    answers(&[
+        "CREATE TABLE ca (a int)",
+        "INSERT INTO ca VALUES (1), (2), (3)",
+        "CREATE FUNCTION c1(int) RETURNS int LANGUAGE sql AS 'select $1 + 1 -- one more'",
+        "CREATE FUNCTION c2(int) RETURNS int LANGUAGE sql AS $$ select $1 + 1; -- it's; done\n$$",
+        "CREATE FUNCTION c3() RETURNS SETOF int LANGUAGE sql AS $$ select a from ca where a < 3 -- few$$",
+        "CREATE FUNCTION c5(int) RETURNS text LANGUAGE sql AS $$ select '--' || $1 /* x */ -- c\n-- d$$",
+        "CREATE PROCEDURE c6(int) LANGUAGE sql AS $$ insert into ca values ($1); -- add; it's $1\n$$",
+    ], &[
+        ("SELECT c1(3)", "4"),
+        ("SELECT c1(a), a FROM ca ORDER BY a", "2|1 / 3|2 / 4|3"),
+        ("SELECT c2(3)", "4"),
+        ("SELECT a FROM ca WHERE a = c2(1)", "2"),
+        ("SELECT * FROM c3() ORDER BY 1", "1 / 2"),
+        ("SELECT c5(3) || '!'", "--3!"),
+        ("CALL c6(11)", ""),
+        ("SELECT max(a) FROM ca", "11"),
+        ("SELECT prosrc FROM pg_proc WHERE proname = 'c1'", "select $1 + 1 -- one more"),
+    ])
+    .await;
+}
+
+/// `AT LOCAL` follows a value; a column `at` with the name `local` is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_named_at_may_be_called_local() {
+    answers(&[
+        "CREATE TABLE al (at int, local int){u}",
+        "INSERT INTO al VALUES (5, 6)",
+    ], &[
+        ("SELECT at local FROM al", "5"),
+        ("SELECT 1 + at local FROM al", "6"),
+        ("SELECT DISTINCT at local FROM al", "5"),
+        ("SELECT local, at local FROM al", "6|5"),
+        ("SELECT local.at FROM al local", "5"),
+        ("SELECT (timestamptz '2026-01-01 10:00+00' AT LOCAL) = (timestamptz '2026-01-01 10:00+00' AT TIME ZONE current_setting('TimeZone'))", "t"),
+    ])
+    .await;
+}
