@@ -29836,6 +29836,10 @@ async fn execute_alter_table_action(
                 if let Some(message) = crate::core::rql::user_types::refused_default(&schema, &name, &stored) {
                     return ddl_error(&message);
                 }
+                let text = written.as_deref().unwrap_or(&stored);
+                if let Some((from, to)) = set_expression::mistyped(database, &plan.table_name, &name, text) {
+                    return ddl_error(&format!("42804: column \"{name}\" is of type {to} but default expression is of type {from}"));
+                }
                 if let Err(e) =
                     crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
                 {

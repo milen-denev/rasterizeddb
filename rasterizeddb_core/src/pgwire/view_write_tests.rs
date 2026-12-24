@@ -1936,6 +1936,16 @@ async fn a_view_written_another_way_is_written_the_same() {
                 "ALTER VIEW dv ALTER a SET DEFAULT true",
                 "42804 column \"a\" is of type integer but default expression is of type boolean",
             ),
+            (
+                "",
+                "ALTER VIEW dv ALTER a SET DEFAULT (1 = 1)",
+                "42804 column \"a\" is of type integer but default expression is of type boolean",
+            ),
+            (
+                "",
+                "ALTER TABLE d ALTER a SET DEFAULT (true)",
+                "42804 column \"a\" is of type integer but default expression is of type boolean",
+            ),
             // (In the words CREATE TABLE has for it.)
             (
                 "",

@@ -229,6 +229,18 @@ pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str
     }
 }
 
+/// [`known_type`] of an expression a column keeps, a `DEFAULT` or a
+/// generated column's: no parameter stands in it as a constant, so TRUE is a
+/// boolean, as a condition is.
+pub(crate) fn declared_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
+    let value = crate::core::sql_scan::without_outer_parentheses(value).trim();
+    let truth = || {
+        ["TRUE", "FALSE"].iter().any(|w| value.eq_ignore_ascii_case(w)) || crate::core::rql::expr::is_predicate(value)
+    };
+    let implicit = IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false);
+    known_type(database, sources, value).or_else(|| (!implicit && truth()).then_some(16))
+}
+
 /// The type of each result column of `query`, where it is certain.
 pub(crate) fn known_types(database: &Database, query: &str) -> Option<Vec<Option<i64>>> {
     if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {

@@ -219,7 +219,7 @@ fn held_by(database: &Database, table: &str, schema: &TableSchema, column: &str)
 pub(crate) fn mistyped(database: &Database, table: &str, column: &str, text: &str) -> Option<(String, String)> {
     use crate::core::rql::{assignment, catalog_model};
     let to = catalog_model::column_types(database, table)?.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(column))?.1;
-    let from = assignment::known_type(database, Some(&crate::core::rql::views::quote_ident(table)), text)?;
+    let from = assignment::declared_type(database, Some(&crate::core::rql::views::quote_ident(table)), text)?;
     if assignment::takes(from, to) {
         return None;
     }
