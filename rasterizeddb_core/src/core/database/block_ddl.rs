@@ -404,7 +404,7 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
             let up = sql.to_ascii_uppercase();
             // A column-only table may become a row table, and its row groups
             // go.
-            let leaves = up.contains(" ACCESS ")
+            let leaves = up.contains("ACCESS")
                 && database.schema_view(&name).is_some_and(|v| v.schema().special.is_column_only())
                 && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
                     .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));

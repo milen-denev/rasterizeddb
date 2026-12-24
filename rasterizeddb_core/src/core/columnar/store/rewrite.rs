@@ -390,6 +390,10 @@ async fn rewrite_groups<S: StorageIO>(table: &Table<S>, addrs: &[u64], alone: bo
         if g.dropped_tx.is_some_and(|by| !now.aborted(by)) {
             return Ok(Came::Changed);
         }
+        // What was noted for a column added since came to nothing.
+        if g.fields != s.meta.fields {
+            return Ok(Came::Changed);
+        }
         ids.push(g.id);
         // The rows noted as deleted meanwhile are among these.
         for (tx, rows) in state.marks.get(&addr).map_or(&[][..], Marks::sets) {
