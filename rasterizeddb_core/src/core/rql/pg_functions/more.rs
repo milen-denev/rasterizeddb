@@ -351,6 +351,11 @@ pub static MORE: &[More] = &[
     nullable("__RDB_RECORD_OF", (1, ANY), record_, |a| {
         if is_there(&a[0]) { crate::core::rql::records::make(&a[1..]) } else { Ok(Value::Null) }
     }),
+    // One field of a row that is a value, as its text (`whole_rows`).
+    f("__RDB_RECORD_FIELD", (2, 2), text_, |a| {
+        let n = crate::core::rql::expr::as_i64(&a[1]).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        crate::core::rql::records::field_text(&a[0], n)
+    }),
     // Of a relation's row it is `__rdb_record_json` (`whole_rows`).
     f("ROW_TO_JSON", (1, 1), json_, |a| match &a[0] {
         Value::Data { bytes, db_type: DbType::RECORD } => Ok(data(crate::core::rql::records::json(bytes)?.into_bytes(), DbType::JSONTEXT)),
