@@ -1203,7 +1203,6 @@ fn changed_since() -> Failure {
     ("40001".into(), "could not serialize access due to concurrent update".into())
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The columns of its source `merge` reads: all of them, but where the role
 /// may not read the whole of a table, those the statement names, as
 /// PostgreSQL asks for. The rights to each are asked where it is read.
@@ -1278,6 +1277,7 @@ async fn source_columns(
     Ok(Ok(if named.is_empty() { "1".to_string() } else { named.join(", ") }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn merge_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
