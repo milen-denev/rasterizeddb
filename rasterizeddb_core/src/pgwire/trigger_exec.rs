@@ -5241,7 +5241,7 @@ impl Copied {
                 Ok(tag) => tag,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Box::pin(fired.end(database, state)).await?.map(|()| tag))
+            Ok::<_, io::Error>(Box::pin(fired.end(database, state)).await?.map(|()| tag))
         };
         let ran: io::Result<Result<String, Failure>> = internal_run(Box::pin(ran)).await;
         state.native_capture = was_capturing;

@@ -93,7 +93,8 @@ impl FiledRows {
             }
         }));
         rows.wait_no_more();
-        let answer = rows.over(read).await;
+        // (Its rows are used, not sent: a read that fails gives none.)
+        let answer = rows.over(crate::core::row::late_error::apart(read)).await;
         let count = count.load(Ordering::Relaxed);
         (answer, (count > 0).then(|| FiledRows { rest, count, next: 0, chunk: Vec::new(), at: 0 }))
     }
