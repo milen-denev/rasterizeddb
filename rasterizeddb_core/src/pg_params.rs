@@ -1597,7 +1597,9 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         OID_INT2 => Ok(be_i16(raw)?.to_string()),
         OID_INT4 => Ok(be_i32(raw)?.to_string()),
         // They have no sign.
-        OID_OID | OID_XID | OID_CID => Ok((be_i32(raw)? as u32).to_string()),
+        // (So are a `regclass`, `regtype`, `regproc`, `regprocedure`,
+        // `regrole` and `regnamespace`.)
+        OID_OID | OID_XID | OID_CID | 2205 | 2206 | 24 | 2202 | 4096 | 4089 => Ok((be_i32(raw)? as u32).to_string()),
         OID_INT8 | OID_XID8 => Ok(be_i64(raw)?.to_string()),
         // Typed, as a text-format one is (`push_text_param_literal`).
         OID_FLOAT4 => Ok(format!(

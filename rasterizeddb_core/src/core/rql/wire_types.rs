@@ -186,6 +186,75 @@ pub(crate) fn element(ty: Option<usize>) -> Option<usize> {
     ty.filter(|ty| ty & ARRAY != 0).map(|ty| bare(ty & !ARRAY))
 }
 
+// --- the columns that hold such an oid -------------------------------------
+
+/// The modifier, of no type, that marks the value of a stored `regclass` or
+/// its kin for `reg_columns`: the oid, where a cast's may be the name.
+const STORED: i32 = 1;
+
+/// The one of those types that `ty` is, no array.
+pub(crate) fn reg_of(ty: usize) -> Option<&'static str> {
+    if ty == UNKNOWN || ty & ARRAY != 0 { None } else { super::type_modifier::reg_name(oid(ty) as u32) }
+}
+
+pub(crate) fn is_stored(ty: usize) -> bool {
+    reg_of(ty).is_some() && parts(ty).is_some_and(|(_, typmod)| typmod == STORED)
+}
+
+pub(crate) fn number_of(ty: usize) -> i64 {
+    i64::from(oid(ty))
+}
+
+/// Whether `ty` is a text, of whatever length.
+pub(crate) fn of_text(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), TEXT | VARCHAR | BPCHAR | NAME | CHAR)
+}
+
+/// Whether `ty` is a number an oid may be cast to.
+pub(crate) fn is_number_of_an_oid(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), OID | INT4 | INT8)
+}
+
+/// `ty` without its modifier, but for the mark of a stored one.
+fn unmodified(ty: usize) -> usize {
+    if is_stored(ty) { ty } else { bare(ty) }
+}
+
+/// The type of a stored value of the column type `oid`, one of those.
+#[cfg(test)]
+pub(crate) fn stored_as(oid: i32) -> Option<usize> {
+    typed(oid, STORED)
+}
+
+/// The type of what `field` holds, a stored oid marked.
+pub(crate) fn stored_of(field: &crate::core::row::schema::SchemaField) -> Option<usize> {
+    match super::type_modifier::catalogue_type_of(field) {
+        Some(oid) if super::type_modifier::reg_name(oid).is_some() => typed(oid as i32, STORED),
+        Some(oid) => typed(oid as i32, -1),
+        None => typed(field.db_type.pg_oid() as i32, -1),
+    }
+}
+
+/// The columns of `name`, as [`table`] has them, those that are stored oids
+/// marked. (One of a domain over `regclass` too.)
+pub(crate) fn stored(database: &Database, name: &str) -> Option<Columns> {
+    let real = super::own_temporaries::real_name(name);
+    let name = real.as_deref().unwrap_or(name);
+    let mut columns = relation(database, name)?;
+    if super::type_modifier::has_reg_columns()
+        && let Some(relation) = database.relation(name)
+    {
+        for field in relation.schema().fields.iter().filter(|f| !f.is_deleted) {
+            if super::type_modifier::reg_type_of(field).is_some()
+                && let Some((_, ty)) = columns.iter_mut().find(|(column, _)| *column == field.name)
+            {
+                *ty = stored_of(field);
+            }
+        }
+    }
+    Some(columns)
+}
+
 // --- PostgreSQL's rules ----------------------------------------------------
 
 /// The one type of values of `types` (`coalesce`, `CASE`, `UNION`, `VALUES`,
@@ -202,10 +271,10 @@ fn beside(a: usize, b: usize) -> Option<usize> {
         return Some(a);
     }
     if a == UNKNOWN || b == UNKNOWN {
-        return Some(bare(if a == UNKNOWN { b } else { a }));
+        return Some(unmodified(if a == UNKNOWN { b } else { a }));
     }
     if bare(a) == bare(b) {
-        return Some(bare(a));
+        return Some(if is_stored(b) { b } else { unmodified(a) });
     }
     if a & b & ARRAY != 0 {
         let whole = |ty: usize| matches!(oid(ty & !ARRAY), INT2 | INT4 | INT8 | NUMERIC);
@@ -219,6 +288,11 @@ fn beside(a: usize, b: usize) -> Option<usize> {
         (TEXT | VARCHAR | BPCHAR, TEXT | VARCHAR | BPCHAR) => Some(bare(a)),
         (NAME, TEXT) | (TEXT, NAME) => typed(TEXT, -1),
         (OID, INT2 | INT4 | INT8) | (INT2 | INT4 | INT8, OID) => typed(OID, -1),
+        (x, INT2 | INT4 | INT8) if shows_a_name(x) => Some(unmodified(a)),
+        (INT2 | INT4 | INT8, y) if shows_a_name(y) => Some(unmodified(b)),
+        // (Each becomes the other: the first stays.)
+        (x, OID) if shows_a_name(x) => Some(unmodified(a)),
+        (OID, y) if shows_a_name(y) => typed(OID, -1),
         (x, y) => match (whole(x)?, whole(y)?) {
             (p, q) if p > q => Some(bare(a)),
             _ => Some(bare(b)),
@@ -743,12 +817,14 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
         // (A range has these names for its bounds.)
         "lower" | "upper" => argument(0).filter(|ty| *ty == UNKNOWN || (*ty & ARRAY == 0 && matches!(oid(*ty), TEXT | VARCHAR | BPCHAR))).and_then(|_| typed(TEXT, -1)),
+        // (They take the oid of what a name stands for.)
+        "max" | "min" if argument(0).is_some_and(|ty| ty != UNKNOWN && ty & ARRAY == 0 && shows_a_name(oid(ty))) => typed(OID, -1),
         // (Of a table's rows they give a record.)
         "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR | NUMERIC)).map(bare),
         "sum" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == NUMERIC).map(bare),
-        "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
-        "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
-        "lag" | "lead" => argument(0).map(bare),
+        "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(unmodified),
+        "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(unmodified),
+        "lag" | "lead" => argument(0).map(unmodified),
         "array_agg" => array_of(argument(0).map(bare)),
         "array_append" | "array_cat" | "array_remove" | "array_replace" | "trim_array" | "array_reverse" | "array_sort"
         | "array_shuffle" | "array_sample" => array(0),
@@ -880,6 +956,9 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (VARCHAR, "TEXT" | "VARCHAR") if length > 0 => format!("VARCHAR({length})"),
         (BPCHAR, "TEXT" | "BPCHAR") if length > 0 => format!("CHAR({length})"),
         (OID, "BIGINT") => "OID".to_string(),
+        (oid, "BIGINT") if u32::try_from(oid).is_ok_and(|oid| super::type_modifier::reg_name(oid).is_some()) => {
+            super::type_modifier::reg_name(oid as u32)?.to_ascii_uppercase()
+        }
         (NAME, "TEXT") => "NAME".to_string(),
         (CHAR, "TEXT") => "\"char\"".to_string(),
         (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {

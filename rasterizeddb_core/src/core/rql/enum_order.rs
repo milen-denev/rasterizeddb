@@ -38,6 +38,10 @@ use crate::core::rql::user_types::{display_name, refusal, EnumType, Refusal};
 use crate::core::rql::views::quote_ident;
 use crate::core::rql::wire_types;
 
+mod regs;
+
+pub(crate) use regs::{JOINED, with_names};
+
 /// A relation's columns in order, each with its enum type (an index into the
 /// types the pass was given).
 pub(crate) type Columns = Vec<(String, Option<usize>)>;
@@ -101,11 +105,15 @@ struct Output {
     fold: bool,
     /// Its name is a cast's type ([`Prim::cast`]).
     cast: Option<&'static str>,
+    /// It is given a name.
+    aliased: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Outputs {
     list: Vec<Output>,
+    /// Where each `*` is, read for [`with_names`].
+    stars: Vec<regs::Star>,
     /// A `*` over a relation whose columns are not known.
     partial: bool,
     /// A `*`: a join with `USING` puts out fewer columns than are listed.
@@ -214,6 +222,10 @@ struct Pass<'a> {
     /// Every expression is read, and one PostgreSQL has no operator or
     /// aggregate for is refused ([`refusal`]), with `wire`.
     checks: bool,
+    /// Stored values are written as [`with_names`] has them, with `wire`.
+    regs: bool,
+    /// Where the rows of the statement read next go, with `regs`.
+    out: regs::Out,
     /// What is read next are the rows of an `INSERT`.
     inserts: bool,
     /// Where the argument of each `pg_typeof` ends, with its type.
@@ -420,7 +432,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, inserts: false, calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, regs: false, out: regs::Out::Inner, inserts: false, calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -625,7 +637,9 @@ impl<'a> Pass<'a> {
         }
         if self.is(lo, "with") {
             let mut ctes = scope.ctes.to_vec();
+            let out = std::mem::take(&mut self.out);
             let at = self.with_list(lo + 1, hi, scope, &mut ctes)?;
+            self.out = out;
             return self.statement(at, hi, &Scope { ctes: &ctes, ..*scope });
         }
         if self.punct(lo, '(') {
@@ -640,6 +654,7 @@ impl<'a> Pass<'a> {
             // Behind the `WITH` of its query, moved to the front.
             Some("create") => {
                 let (from, to) = self.table_query(lo, hi).ok_or(Stop::Unread)?;
+                self.out = regs::Out::Numbers;
                 let outputs = self.statement(from, to, scope)?;
                 if let Some((list, names)) = self.table_list(lo) {
                     let columns = outputs.columns().unwrap_or_default().into_iter().map(|(_, ty)| ty).collect();
@@ -861,13 +876,24 @@ impl<'a> Pass<'a> {
         }
         let last = operators.last().map_or(lo, |o| o + 1);
         let tail = self.first_of(last, hi, TAIL);
+        let out = std::mem::take(&mut self.out);
         if operators.is_empty() && !self.punct(lo, '(') {
             return match self.word(lo).as_deref() {
-                Some("select") => self.select(lo, tail, hi, scope),
-                Some("values") => self.values(lo, tail, scope),
+                Some("select") => {
+                    self.out = out;
+                    self.select(lo, tail, hi, scope)
+                }
+                Some("values") => {
+                    self.out = out;
+                    self.values(lo, tail, scope)
+                }
                 _ => {
                     let rel = self.relation(lo + 1, scope).0;
-                    Ok(outputs_of(&[rel]))
+                    let mut outputs = outputs_of(std::slice::from_ref(&rel));
+                    if self.regs {
+                        self.reg_table(lo, tail, hi, &rel, &mut outputs, &out)?;
+                    }
+                    Ok(outputs)
                 }
             };
         }
@@ -876,8 +902,14 @@ impl<'a> Pass<'a> {
         let mut from = lo;
         let mut from_operator = lo;
         let mut outputs: Option<Outputs> = None;
+        let mut parts: Vec<Vec<Output>> = Vec::new();
         for end in operators.iter().copied().chain([tail]) {
+            // (What is shown is written around all of them.)
+            self.out = if matches!(out, regs::Out::Shown) { regs::Out::Inner } else { out.clone() };
             let branch = self.statement(from, end, scope)?;
+            if self.regs {
+                parts.push(branch.list.clone());
+            }
             match &mut outputs {
                 None => outputs = Some(branch),
                 Some(first) => {
@@ -908,6 +940,9 @@ impl<'a> Pass<'a> {
             }
         }
         let mut outputs = outputs.unwrap_or_default();
+        if self.regs {
+            self.reg_branches(&parts, &mut outputs, &out);
+        }
         for output in &mut outputs.list {
             if output.name.is_none()
                 && let Source::Expr(a, b) = &output.source
@@ -919,6 +954,9 @@ impl<'a> Pass<'a> {
             output.fold = false;
         }
         outputs.distinct = false;
+        if matches!(out, regs::Out::Shown) {
+            self.reg_around(lo, tail, hi, &outputs)?;
+        }
         self.tail(lo, tail, hi, &outputs, true, false, &Scope { rels: &[], ..*scope })?;
         Ok(outputs)
     }
@@ -934,18 +972,25 @@ impl<'a> Pass<'a> {
 
     fn values(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
         let inserts = std::mem::take(&mut self.inserts);
+        let out = std::mem::take(&mut self.out);
         let mut outputs = Outputs::default();
         let mut i = lo + 1;
         let mut first = true;
         while i < hi {
-            if self.punct(i, '(') {
+            if self.punct(i, '(')
+                && let regs::Out::Into(types) = &out
+            {
+                for (n, (a, b)) in self.commas(i + 1, self.close[i]).into_iter().enumerate() {
+                    self.reg_row(a, b, &types[n.min(types.len())..], scope)?;
+                }
+            } else if self.punct(i, '(') {
                 for (n, (a, b)) in self.commas(i + 1, self.close[i]).into_iter().enumerate() {
                     let items = self.items(a, b, scope)?;
                     let ty = single(&items).and_then(|p| p.ty);
                     self.finish(items);
                     if first {
                         let name = Some(format!("column{}", n + 1));
-                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false, cast: None });
+                        outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false, cast: None, aliased: false });
                     } else if let Some(output) = outputs.list.get_mut(n) {
                         // The rows of an `INSERT` are each of the table's types.
                         if self.checks && !inserts {
@@ -962,6 +1007,7 @@ impl<'a> Pass<'a> {
     }
 
     fn select(&mut self, lo: usize, tail: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
+        let out = std::mem::take(&mut self.out);
         let mut list = lo + 1;
         let mut distinct = false;
         let mut distinct_on = None;
@@ -990,7 +1036,14 @@ impl<'a> Pass<'a> {
             self.expressions(a, b, &scope)?;
         }
         let mut outputs = self.select_list(list, list_end, &scope)?;
+        if self.regs {
+            let out = if into < tail { regs::Out::Numbers } else { out };
+            self.reg_outputs((list, list_end), tail, hi, &mut outputs, &out)?;
+        }
         if let Some((a, b)) = distinct_on {
+            if self.regs {
+                self.expressions(a, b, &scope)?;
+            }
             self.distinct_keys(a, b, tail, hi, &outputs, &scope)?;
         }
         let rest = self.first_of(list_end, tail, &clauses[1..]);
@@ -1036,6 +1089,9 @@ impl<'a> Pass<'a> {
     fn tail(&mut self, lo: usize, tail: usize, hi: usize, outputs: &Outputs, whole: bool, distinct_on: bool, scope: &Scope<'_>) -> Read<()> {
         if self.checks && tail < hi {
             return self.check_tail(tail, hi, outputs, scope);
+        }
+        if self.regs && tail < hi && self.is(tail, "order") {
+            return self.expressions(tail + 2, self.order_end(tail, hi), scope);
         }
         if tail >= hi || self.wire {
             return Ok(());
@@ -1296,6 +1352,10 @@ impl<'a> Pass<'a> {
     /// The items of an `ORDER BY` in a window or an aggregate.
     fn sort_items(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Vec<Option<usize>>> {
         let mut types = Vec::new();
+        if self.regs {
+            self.expressions(lo, hi, scope)?;
+            return Ok(types);
+        }
         if self.checks {
             for (a, b) in self.commas(lo, hi) {
                 let stop = self.sort_tail(a, b);
@@ -1522,7 +1582,15 @@ impl<'a> Pass<'a> {
     // --- writes ---------------------------------------------------------
 
     fn returning(&mut self, at: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
-        if at < hi { self.select_list(at + 1, hi, scope) } else { Ok(Outputs::default()) }
+        let out = std::mem::take(&mut self.out);
+        if at >= hi {
+            return Ok(Outputs::default());
+        }
+        let mut outputs = self.select_list(at + 1, hi, scope)?;
+        if self.regs {
+            self.reg_outputs((at + 1, hi), hi, hi, &mut outputs, &out)?;
+        }
+        Ok(outputs)
     }
 
     /// The table written at `i` with its alias; what follows it.
@@ -1566,6 +1634,7 @@ impl<'a> Pass<'a> {
     /// [WHERE …]` from `rest`.
     #[allow(clippy::too_many_arguments)]
     fn write(&mut self, target: Rel, lo: usize, rest: usize, list: &str, returning: usize, hi: usize, outer: &Scope<'_>) -> Read<Outputs> {
+        let out = std::mem::take(&mut self.out);
         let filter = self.find(rest, returning, "where", None).unwrap_or(returning);
         let mut rels = vec![target];
         let mut ons = Vec::new();
@@ -1573,11 +1642,16 @@ impl<'a> Pass<'a> {
             self.from_list(rest + 1, filter, outer, &mut rels, &mut ons)?;
         }
         let scope = Scope { rels: &rels, outer: Some(outer), ctes: outer.ctes };
-        self.expressions(lo, rest, &scope)?;
+        if self.regs {
+            self.reg_set(lo, rest, rels[0].columns.as_ref(), &scope)?;
+        } else {
+            self.expressions(lo, rest, &scope)?;
+        }
         for (a, b) in ons {
             self.expressions(a, b, &scope)?;
         }
         self.expressions(filter, returning, &scope)?;
+        self.out = out;
         self.returning(returning, hi, &scope)
     }
 
@@ -1585,6 +1659,7 @@ impl<'a> Pass<'a> {
         if !self.is(lo + 1, "into") {
             return Err(Stop::Unread);
         }
+        let out = std::mem::take(&mut self.out);
         let (mut target, mut i) = self.relation(lo + 2, &Scope { ctes: &[], ..*scope });
         // `t (a, b)` is a table and its column list here, not a call.
         if target.columns.is_none() && self.punct(i, '(') {
@@ -1596,16 +1671,27 @@ impl<'a> Pass<'a> {
         }
         let returning = self.find(i, hi, "returning", None).unwrap_or(hi);
         let conflict = self.find(i, returning, "on", Some("conflict")).unwrap_or(returning);
+        let given = if self.regs { self.reg_given(i, conflict, target.columns.as_ref()) } else { regs::Out::Inner };
         while i < conflict && !self.is_query(i, conflict) && !self.is(i, "table") {
             i = self.after(i);
         }
         if i < conflict {
             self.inserts = self.is(i, "values");
+            self.out = given;
             self.statement(i, conflict, scope)?;
         }
         let excluded = Rel { name: Some("excluded".to_string()), columns: target.columns.clone(), table: None };
         let rels = [target, excluded];
-        self.expressions(conflict, returning, &Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes })?;
+        let both = Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes };
+        match self.find(conflict, returning, "set", None).filter(|_| self.regs) {
+            Some(set) => {
+                let filter = self.find(set, returning, "where", None).unwrap_or(returning);
+                self.reg_set(set + 1, filter, rels[0].columns.as_ref(), &both)?;
+                self.expressions(filter, returning, &both)?;
+            }
+            None => self.expressions(conflict, returning, &both)?,
+        }
+        self.out = out;
         self.returning(returning, hi, &Scope { rels: &rels[..1], outer: Some(scope), ctes: scope.ctes })
     }
 
@@ -1613,6 +1699,7 @@ impl<'a> Pass<'a> {
         if !self.is(lo + 1, "into") {
             return Err(Stop::Unread);
         }
+        let out = std::mem::take(&mut self.out);
         let using = self.find(lo + 2, hi, "using", None).ok_or(Stop::Unread)?;
         let on = self.find(using, hi, "on", None).ok_or(Stop::Unread)?;
         let (target, _) = self.target(lo + 2, using, scope)?;
@@ -1620,7 +1707,12 @@ impl<'a> Pass<'a> {
         self.from_list(using + 1, on, scope, &mut rels, &mut Vec::new())?;
         let scope = Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes };
         let returning = self.find(on, hi, "returning", None).unwrap_or(hi);
-        self.expressions(on + 1, returning, &scope)?;
+        if self.regs {
+            self.reg_merge(on + 1, returning, rels[0].columns.as_ref(), &scope)?;
+        } else {
+            self.expressions(on + 1, returning, &scope)?;
+        }
+        self.out = out;
         self.returning(returning, hi, &scope)
     }
 
@@ -1634,11 +1726,18 @@ impl<'a> Pass<'a> {
                 return Err(Stop::Unread);
             }
             if self.punct(b - 1, '*') && (b == a + 1 || self.punct(b - 2, '.')) {
+                let name = if b >= a + 3 { self.ident(b - 3) } else { None };
+                let of_one = scope.rels.iter().find(|r| b > a + 1 && r.name == name);
+                if self.regs {
+                    outputs.stars.push(match b == a + 1 || of_one.is_some() {
+                        true => Self::reg_star((a, b), scope.rels, of_one, outputs.list.len()),
+                        false => Self::reg_star((a, b), &[], None, 0),
+                    });
+                }
                 let starred = if b == a + 1 {
                     outputs_of(scope.rels)
                 } else {
-                    let name = if b >= a + 3 { self.ident(b - 3) } else { None };
-                    match scope.rels.iter().find(|r| r.name == name) {
+                    match of_one {
                         Some(rel) => outputs_of(std::slice::from_ref(rel)),
                         None => Outputs { partial: true, ..Outputs::default() },
                     }
@@ -1661,7 +1760,8 @@ impl<'a> Pass<'a> {
                 self.edits.push(Edit::After(p.span.end, format!(" AS {}", quote_ident(name).trim_matches('"'))));
             }
             let cast = one.as_ref().filter(|_| alias.is_none()).and_then(|p| p.cast);
-            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold, cast });
+            let aliased = alias.is_some();
+            outputs.list.push(Output { name: alias.or(name), ty, source: Source::Expr(a, end), window, fold, cast, aliased });
         }
         Ok(outputs)
     }
@@ -1700,7 +1800,7 @@ impl<'a> Pass<'a> {
 
     /// Reads the expressions `lo..hi`, whatever separates them.
     fn expressions(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
-        if lo < hi && (!self.wire || self.checks) {
+        if lo < hi && (!self.wire || self.checks || self.regs) {
             let items = self.items(lo, hi, scope)?;
             self.finish(items);
         }
@@ -1869,7 +1969,10 @@ impl<'a> Pass<'a> {
                         let c = self.close[i + 1];
                         prim.span = self.bytes(i, c + 1);
                         if i + 2 < c {
-                            let items = self.items(i + 2, c, scope)?;
+                            let mut items = self.items(i + 2, c, scope)?;
+                            if self.regs {
+                                self.reg_elements(i, c, &mut items);
+                            }
                             prim.elements = values_of(&items);
                             prim.elements_end = prim.span.end;
                             if self.checks {
@@ -1909,6 +2012,11 @@ impl<'a> Pass<'a> {
                 prim.ty = resolve(scope, parts.last().map(String::as_str), &column);
                 if self.wire && prim.ty.is_none() {
                     prim.ty = wire_types::of_word(&column, !quoted && parts.is_empty());
+                    // (`WHEN NOT MATCHED BY SOURCE` names none.)
+                    let by = matches!(column.as_str(), "source" | "target") && i > 0 && self.is(i - 1, "by");
+                    if self.regs && parts.is_empty() && !by {
+                        self.reg_row_named(scope, &column)?;
+                    }
                     if prim.ty.is_none() && parts.is_empty() {
                         prim.ty = row_of(scope, &column).and_then(wire_types::of_row);
                     }
@@ -1937,7 +2045,10 @@ impl<'a> Pass<'a> {
             }
             end = self.after(end);
         }
-        let items = self.items(i + 1, end, scope)?;
+        let mut items = self.items(i + 1, end, scope)?;
+        if self.regs {
+            self.reg_results(&mut items);
+        }
         let mut prim = Prim::other(self.bytes(i, end + 1));
         prim.name = Some("case".to_string());
         // `CASE m WHEN 'ok' THEN …`: each constant is one of m's labels.
@@ -2006,8 +2117,13 @@ impl<'a> Pass<'a> {
         if at >= c {
             return Err(Stop::Unread);
         }
-        let items = self.items(from, at, scope)?;
+        let mut items = self.items(from, at, scope)?;
         let (ty, _) = self.type_name(at + 1, c);
+        if self.regs
+            && let [Item::Prim(inner)] = items.as_mut_slice()
+        {
+            self.reg_cast(inner, ty)?;
+        }
         let mut prim = Prim::other(self.bytes(i, c + 1));
         if let Some(inner) = single(&items) {
             prim.kind = cast_kind(&inner.kind, ty);
@@ -2090,6 +2206,9 @@ impl<'a> Pass<'a> {
             if self.punct(i, ':') && self.punct(i + 1, ':') {
                 let (ty, next) = self.type_name(i + 2, hi);
                 self.as_label(&mut prim);
+                if self.regs {
+                    self.reg_cast(&mut prim, ty)?;
+                }
                 self.is_an_oid(&prim, ty)?;
                 prim.cast = self.cast_name(&prim, ty);
                 prim = Prim { kind: cast_kind(&prim.kind, ty), ty, done: false, fold: false, renamed: false, foreign: ty.is_none(), ..prim };
@@ -2129,7 +2248,13 @@ impl<'a> Pass<'a> {
         // `max((SELECT e …))` is given a value, `ANY ((SELECT e …))` a query.
         let of_a_query = matches!(name.as_str(), "any" | "all" | "some" | "array" | "exists") || !self.punct(open + 1, '(');
         if of_a_query && self.is_query(open + 1, c) {
-            let outputs = self.statement(open + 1, c, scope)?;
+            let mut outputs = self.statement(open + 1, c, scope)?;
+            if self.regs
+                && name == "array"
+                && let [only] = outputs.list.as_mut_slice()
+            {
+                self.reg_gathered(start, c, only)?;
+            }
             if matches!(name.as_str(), "any" | "all" | "some")
                 && !outputs.distinct
                 && let [only] = outputs.list.as_slice()
@@ -2153,6 +2278,9 @@ impl<'a> Pass<'a> {
         let mut arguments = Vec::new();
         for (a, b) in self.commas(from, order) {
             arguments.push(self.items(a, b, scope)?);
+        }
+        if self.regs {
+            self.reg_call(&name, start, c, &mut arguments)?;
         }
         let ty = arguments.iter().find_map(|a| single(a).and_then(|p| p.ty));
         // `DISTINCT` sorts what it gathers, so the positions are gathered.
@@ -2306,6 +2434,9 @@ impl<'a> Pass<'a> {
     fn compare(&mut self, items: &mut [Item]) -> Read<()> {
         if self.checks {
             return self.check_operators(items);
+        }
+        if self.regs {
+            return self.reg_operators(items);
         }
         if self.domains {
             return Ok(());
@@ -3025,7 +3156,7 @@ fn outputs_of(rels: &[Rel]) -> Outputs {
                 Some(rel) => Source::Column(format!("{}.{}", quote_ident(rel), quote_ident(name))),
                 None => Source::Column(quote_ident(name)),
             };
-            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false, cast: None });
+            outputs.list.push(Output { name: Some(name.clone()), ty: *ty, source, window: false, fold: false, cast: None, aliased: false });
         }
     }
     outputs

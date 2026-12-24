@@ -207,7 +207,7 @@ async fn what_a_slow_client_leaves_waits_in_a_file() {
 
 /// Runs a `COPY … TO STDOUT`, reading it as it is written: whether it was
 /// announced, the lines, and the tag or the error.
-async fn copy_out(db: &Arc<Database>, s: &mut Session, sql: &str) -> (bool, Vec<String>, Result<String, String>) {
+pub(super) async fn copy_out(db: &Arc<Database>, s: &mut Session, sql: &str) -> (bool, Vec<String>, Result<String, String>) {
     let Session { state, server, client, .. } = s;
     let run = Box::pin(execute_recorded(db, state, server, sql, &[], false, None));
     let read = async {

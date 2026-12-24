@@ -199,3 +199,122 @@ async fn the_built_in_functions_and_operators_are_listed() {
     ])
     .await;
 }
+
+/// Columns of `regclass` and its kin, in every storage: a name is read and
+/// shown, the oid is compared and sorted by, and a rename is followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_of_a_reg_type_holds_an_oid_and_shows_a_name() {
+    in_order(&storages(), &[
+        ("create table rr(id int);", ""),
+        ("create role r12_who;", ""),
+        ("create table s(id int primary key, c regclass, t regtype, p regproc, q regprocedure, r regrole, n regnamespace, w text, o oid){u};", ""),
+        ("insert into s values (1,'rr','int4','int4in','lower(text)','r12_who','public'),(2,'pg_class','text','pg_sleep','now()','r12_who','pg_catalog'),(3,'0',23,'-','0',null,'2200');", ""),
+        ("select id, c, t, p, q, r, n from s order by id;", "1|rr|integer|int4in|lower(text)|r12_who|public / 2|pg_class|text|pg_sleep|now()|r12_who|pg_catalog / 3|-|integer|-|-|NULL|public"),
+        ("select * from (select id, c, t from s) q where id = 1;", "1|rr|integer"),
+        ("insert into s(id,c) values (4,'nope');", "!42P01 relation \"nope\" does not exist"),
+        ("insert into s(id,t) values (4,'nope');", "!42704 type \"nope\" does not exist"),
+        ("insert into s(id,p) values (4,'nope');", "!42883 function \"nope\" does not exist"),
+        ("insert into s(id,q) values (4,'nope()');", "!42883 function \"nope()\" does not exist"),
+        ("insert into s(id,r) values (4,'nope');", "!42704 role \"nope\" does not exist"),
+        ("insert into s(id,n) values (4,'nope');", "!3F000 schema \"nope\" does not exist"),
+        ("insert into s(id,c) values (6,'rr'),(7,null);", ""),
+        ("insert into s(id,c,w,o) select 8, 'rr'::regclass, 'int4'::regtype, 'int4'::regtype;", ""),
+        ("insert into s(id,w,o) select 9, t, 23 from s where id = 1;", ""),
+        ("select id, w, o from s where id > 7 order by id;", "8|integer|23 / 9|integer|23"),
+        ("select id,c from s where c='rr'::regclass order by id;", "1|rr / 6|rr / 8|rr"),
+        ("select id from s where c::text='rr' order by 1;", "1 / 6 / 8"),
+        ("select id from s where c in ('rr','pg_class') order by 1;", "1 / 2 / 6 / 8"),
+        ("select id from s where t = 23 order by 1;", "1 / 3"),
+        ("select c || 'x', 'x' || t from s where id=1;", "rrx|xinteger"),
+        ("select upper(c) from s where id=1;", "!42883 function upper(regclass) does not exist"),
+        ("select upper(c::text) from s where id=1;", "RR"),
+        ("select c + 1 from s where id=1;", "!42883 operator does not exist: regclass + integer"),
+        ("select concat(c,'-',t) , format('%s %I',c,t), to_json(c), json_build_object('a',c) from s where id=1;", "rr-integer|rr \"integer\"|\"rr\"|{\"a\" : \"rr\"}"),
+        ("select string_agg(c::text,',' order by id) from s where id<3;", "rr,pg_class"),
+        ("select array_agg(c order by id) from s where id<3;", "{rr,pg_class}"),
+        ("select array[c] from s where id=1;", "{rr}"),
+        ("select min(t) from s;", "23"),
+        ("select pg_typeof(max(t)), pg_typeof(coalesce(c,0)) from s where c='rr'::regclass group by c;", "oid|regclass"),
+        ("select coalesce(c,'pg_class'::regclass), nullif(c,'rr'::regclass), greatest(c,'rr'::regclass), coalesce(r,'r12_who') from s where id=1;", "rr|NULL|rr|r12_who"),
+        ("select case when id=1 then c else 'pg_class' end from s where id<3 order by id;", "rr / pg_class"),
+        ("select count(c), count(distinct c) from s;", "5|3"),
+        ("select c, count(*) from s group by c having c = 'rr'::regclass;", "rr|3"),
+        ("select distinct t from s where t is not null order by t;", "integer / text"),
+        ("select t from s where id < 4 union select 'bool' order by 1;", "boolean / integer / text"),
+        ("select t from s where id < 4 union all select o from s where id = 8 order by 1;", "integer / integer / integer / text"),
+        ("update s set c='pg_type' where id=2 returning c, id;", "pg_type|2"),
+        ("update s set c='nope' where id=2;", "!42P01 relation \"nope\" does not exist"),
+        ("update s set t = 25, w = c where id = 2 returning t, w;", "text|pg_type"),
+        ("insert into s(id,c) values (1,'rr') on conflict (id) do update set c = excluded.c, t = 'bool' returning c, t;", "rr|boolean"),
+        ("merge into s using (values (1, 'x'), (20, 'y')) v(k, x) on s.id = v.k when matched then update set t = 'int8' when not matched then insert (id, c) values (v.k, 'rr');", ""),
+        ("select id, c, t from s where id in (1, 20) order by id;", "1|rr|bigint / 20|rr|NULL"),
+        ("delete from s where c = 'pg_type'::regclass returning id, c;", "2|pg_type"),
+        ("select attname, atttypid::regtype, attlen, format_type(atttypid,atttypmod) from pg_attribute where attrelid='s'::regclass and attnum in (2, 3, 4, 5, 6, 7) order by attnum;", "c|regclass|4|regclass / t|regtype|4|regtype / p|regproc|4|regproc / q|regprocedure|4|regprocedure / r|regrole|4|regrole / n|regnamespace|4|regnamespace"),
+        ("select column_name, data_type, udt_name from information_schema.columns where table_name='s' and column_name in ('c', 'r') order by ordinal_position;", "c|regclass|regclass / r|regrole|regrole"),
+        ("create table s2 as select id, c, t as ty, 'rr'::regclass as d, o::regtype as e, 'x'::text as f from s where id in (1, 8);", ""),
+        ("select id, c, ty, d, e, f from s2 order by id;", "1|rr|bigint|rr|NULL|x / 8|rr|NULL|rr|integer|x"),
+        ("select attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid='s2'::regclass and attnum > 0 order by attnum;", "id|integer / c|regclass / ty|regtype / d|regclass / e|regtype / f|text"),
+        ("alter table rr rename to rr2;", ""),
+        ("select id, c from s where c is not null and id <> 3 order by id;", "1|rr2 / 6|rr2 / 8|rr2 / 20|rr2"),
+        ("select id from s where c = 'rr2'::regclass order by id;", "1 / 6 / 8 / 20"),
+        ("create table s3(a bigint){u};", ""),
+        ("insert into s3 values ('rr2'::regclass::oid), (5000000000);", ""),
+        ("alter table s3 alter column a type regclass;", "!22003 OID out of range"),
+        ("drop table s;", ""),
+        ("drop table s2;", ""),
+        ("drop table s3;", ""),
+        ("drop table rr2;", ""),
+        ("drop role r12_who;", ""),
+    ])
+    .await;
+}
+
+/// What such a column does not do here: each is refused, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_column_of_a_reg_type_does_not_do_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    q(&db, &mut s, "create table s (id int primary key, c regclass, w text)").await;
+    q(&db, &mut s, "insert into s values (1, 'pg_class', 'a')").await;
+    for sql in [
+        "create table a (c regclass[])",
+        "create table a (c regoper)",
+        "create table a (c regclass, check (c::text <> 'x'))",
+        "create table a (c regclass, t text generated always as (c::text) stored)",
+        "alter table s alter column c type text",
+        "alter table s alter column w type text using c || w",
+        "insert into s (id, w) select id + 1, x.* from (select c from s) x",
+    ] {
+        let got = said(q(&db, &mut s, sql).await);
+        assert!(got.starts_with('!'), "{sql}: {got}");
+    }
+    let copied = said(q(&db, &mut s, "select c, w from s").await);
+    assert_eq!(copied, "pg_class|a");
+}
+
+/// A dump's `COPY` writes the names of such a column, and reads them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_of_a_reg_type_is_copied_by_name() {
+    for using in storages() {
+        let db = db().await;
+        let mut s = session(&db);
+        let columns = "(id int primary key, c regclass, t regtype, p regproc)";
+        q(&db, &mut s, "create table rr (id int)").await;
+        q(&db, &mut s, &format!("create table s {columns}{using}")).await;
+        q(&db, &mut s, &format!("create table s2 {columns}{using}")).await;
+        let copied = super::engine_bug_tests::copy_in(&db, &mut s, "s", "1\trr\tint4\tnow\n2\t0\t\\N\t-\n").await;
+        assert_eq!(copied.as_deref(), Ok("COPY 2"), "{using}");
+        let expected = ["1\trr\tinteger\tnow", "2\t-\t\\N\t-"];
+        for sql in ["copy s to stdout", "copy s (id, c, t, p) to stdout", "copy (select * from s) to stdout"] {
+            let (_, mut lines, ended) = super::result_stream_tests::copy_out(&db, &mut s, sql).await;
+            lines.sort();
+            assert_eq!((ended.as_deref(), lines.as_slice()), (Ok("COPY 2"), &expected.map(String::from)[..]), "{using} {sql}");
+        }
+        let again = format!("{}\n", expected.join("\n"));
+        assert_eq!(super::engine_bug_tests::copy_in(&db, &mut s, "s2", &again).await.as_deref(), Ok("COPY 2"), "{using}");
+        let same = said(q(&db, &mut s, "select count(*) from s join s2 on s.id = s2.id and s.c = s2.c and s.p = s2.p").await);
+        assert_eq!(same, "2", "{using}");
+        let refused = super::engine_bug_tests::copy_in(&db, &mut s, "s", "3\tnope\t\\N\t\\N\n").await;
+        assert!(refused.is_err(), "{using}");
+    }
+}

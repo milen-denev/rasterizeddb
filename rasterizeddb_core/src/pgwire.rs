@@ -8377,6 +8377,9 @@ async fn describe_query_text(
             catalog = text;
         }
     }
+    if let Ok(Some(text)) = crate::core::rql::reg_columns::rewrite(database, &catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::named_types::rewrite(database, &catalog) {
         catalog = text;
     }
@@ -13954,6 +13957,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     };
     let tree = crate::core::rql::reg_casts::partition_tree(&stmt, &relation_exists)?;
     take(&mut stmt, tree);
+    // A column of `regclass` or its kin as its name, and a name assigned to
+    // one as its oid (`rql::reg_columns`), in the casts read below.
+    let columns = crate::core::rql::reg_columns::rewrite(database, &stmt)?;
+    take(&mut stmt, columns);
     // What the casts say of a column's type, while they do
     // (`rql::named_types`).
     let named = crate::core::rql::named_types::rewrite(database, &stmt);

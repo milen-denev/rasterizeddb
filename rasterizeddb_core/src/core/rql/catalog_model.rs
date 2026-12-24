@@ -31,7 +31,7 @@ mod built_in;
 mod objects;
 mod relations;
 
-pub(crate) use built_in::{Needed, OID_BESIDE, function_named, function_oid_of, needed, operator_name, operator_oid, with_oids};
+pub(crate) use built_in::{Needed, OID_BESIDE, function_named, function_oid_of, needed, operator_name, operator_oid, takes_an_oid, with_oids};
 pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns, view_columns_in};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
 
@@ -1281,7 +1281,7 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
         return (3802, -1, -1);
     }
     if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field) {
-        return (i64::from(oid), -1, match oid { 26 => 4, 18 => 1, _ => 64 });
+        return (i64::from(oid), -1, match oid { 18 => 1, 19 => 64, _ => 4 });
     }
     let ty = field.literal_type();
     let typmod = field.text_typmod();

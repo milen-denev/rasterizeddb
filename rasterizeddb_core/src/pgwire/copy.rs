@@ -1740,6 +1740,26 @@ pub(super) fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
     out
 }
 
+/// The list of a table's columns that are written, where one is a `regclass`
+/// or of its kin: its name in a text, four bytes in the binary form.
+fn reg_list(database: &Arc<Database>, table: &str, copy: &Copy) -> Option<String> {
+    let columns = target_columns(database, table, &copy.columns).ok()?;
+    let reg = |oid: i64| u32::try_from(oid).ok().and_then(crate::core::rql::type_modifier::reg_name);
+    if !columns.iter().any(|(_, oid)| reg(*oid).is_some()) {
+        return None;
+    }
+    let binary = copy.format == Format::Binary;
+    let item = |(name, oid): &(String, i64)| {
+        let name = crate::core::rql::views::quote_ident(name);
+        match reg(*oid) {
+            Some(_) if binary => format!("{name}::oid AS {name}"),
+            Some(ty) => format!("__{ty}_name({name}) AS {name}"),
+            None => name,
+        }
+    };
+    Some(columns.iter().map(item).collect::<Vec<_>>().join(", "))
+}
+
 /// `COPY … TO STDOUT`.
 async fn copy_to<S>(
     database: &Arc<Database>,
@@ -1755,9 +1775,22 @@ where
     }
     let sql = match (&copy.query, &copy.table) {
         // (Its names are resolved.)
-        (Some(q), _) => crate::core::rql::char_blanks::of_query(database, q, &|_| None).unwrap_or_else(|| q.clone()),
+        // (The names of a `regclass` are written before it is run for this.)
+        (Some(q), _) => {
+            let blanks = crate::core::rql::char_blanks::of_query(database, q, &|_| None).unwrap_or_else(|| q.clone());
+            match crate::core::rql::reg_columns::shown(database, &blanks) {
+                Ok(named) => named.unwrap_or(blanks),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
         (None, Some(t)) => {
-            let list = if copy.columns.is_empty() {
+            let shown = match crate::core::rql::type_modifier::has_reg_columns() && database.relation(t).is_some() {
+                true => reg_list(database, t, copy),
+                false => None,
+            };
+            let list = if let Some(shown) = shown {
+                shown
+            } else if copy.columns.is_empty() {
                 "*".to_string()
             } else {
                 // In PostgreSQL's words: the query below names no relation

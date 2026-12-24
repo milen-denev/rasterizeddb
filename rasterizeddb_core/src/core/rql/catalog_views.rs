@@ -1727,7 +1727,11 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     match crate::core::rql::type_modifier::catalogue_type_of(field) {
         Some(26) => return info("oid", "oid"),
         Some(18) => return info("\"char\"", "char"),
-        Some(_) => return info("name", "name"),
+        Some(19) => return info("name", "name"),
+        Some(oid) => {
+            let name = crate::core::rql::type_modifier::reg_name(oid).unwrap_or("oid");
+            return info(name, name);
+        }
         None => {}
     }
     let bits = match typmod {

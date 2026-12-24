@@ -327,6 +327,26 @@ pub(crate) fn function_named(name: &str) -> i64 {
     routine_names::oid_shown(name, &|_| Vec::new()).map_or(0, i64::from)
 }
 
+/// Whether a value of `ty`, a `regclass` or one of its kin, may be an
+/// argument of the function `name`: one it takes as it is, as an `oid` or as
+/// any value. A name no built-in function has is a client's.
+pub(crate) fn takes_an_oid(name: &str, ty: i64) -> bool {
+    let mut known = false;
+    for line in FUNCTIONS.lines() {
+        let Some(rest) = line.split_once(' ').and_then(|(_, rest)| rest.strip_prefix(name)) else { continue };
+        if !rest.starts_with('\t') {
+            continue;
+        }
+        known = true;
+        // `oid`, `"any"`, `anyelement`, `anynonarray`, `anycompatible`.
+        let arguments = rest.split('\t').nth(ARGUMENTS).unwrap_or_default();
+        if oids(arguments).iter().any(|oid| *oid == ty || matches!(oid, 26 | 2276 | 2283 | 2776 | 5077)) {
+            return true;
+        }
+    }
+    !known
+}
+
 // ------------------------------------------------------------- the operators
 
 /// How many built-in operators have each name.

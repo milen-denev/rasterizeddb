@@ -1125,6 +1125,14 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // bigint, which every value fits. Liquibase maps a BLOB to it on
         // PostgreSQL (Keycloak's CLUSTER_EVENT.EVENT_DATA).
         "OID" => DbType::I64,
+        // The oid of a named object (`rql::reg_columns`).
+        "REGCLASS" | "REGTYPE" | "REGPROC" | "REGPROCEDURE" | "REGROLE" | "REGNAMESPACE" if !tokens[0].contains(['[', '(']) => DbType::I64,
+        "REGCLASS" | "REGTYPE" | "REGPROC" | "REGPROCEDURE" | "REGROLE" | "REGNAMESPACE" => {
+            return Err(format!("a column of {}[] is not supported: a column of text[] holds the names, one of oid[] the oids", one.to_ascii_lowercase()));
+        }
+        "REGOPER" | "REGOPERATOR" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" => {
+            return Err(format!("a column of {} is not supported: a text column holds the name", one.to_ascii_lowercase()));
+        }
         "INT" | "INTEGER" | "INT4" | "INT32" | "SERIAL" | "SERIAL4" => DbType::I32,
         "SMALLINT" | "INT2" | "INT16" | "SMALLSERIAL" | "SERIAL2" => DbType::I16,
         "TINYINT" | "INT1" | "INT8S" => DbType::I8,

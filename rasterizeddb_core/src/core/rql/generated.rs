@@ -731,6 +731,7 @@ pub fn parse_expression(
     text: &str,
     schema: &[crate::core::row::schema::SchemaField],
 ) -> Result<crate::core::rql::expr::Expr, String> {
+    crate::core::rql::reg_columns::read_as_a_text(text, schema)?;
     let scalar_error = match crate::core::rql::expr::parse(text, schema) {
         Ok(expr) => return Ok(expr),
         Err(e) => e,
