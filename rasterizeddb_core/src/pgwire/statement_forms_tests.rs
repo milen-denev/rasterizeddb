@@ -777,6 +777,9 @@ async fn a_with_writes_a_partitioned_table_in_any_of_its_parts() {
         ),
         ("SELECT * FROM qp ORDER BY id", "3|2;4|7;101|100;102|24"),
         ("WITH m AS (UPDATE qp SET id = id + 200 WHERE id = 3 RETURNING id, v) SELECT * FROM m", "203|2"),
+        ("WITH a AS (SELECT 4 AS id), b AS (UPDATE qp SET v = v + 1 FROM a WHERE qp.id = a.id RETURNING qp.*) SELECT * FROM b", "4|8"),
+        ("WITH b(x, y) AS (INSERT INTO qp VALUES (5, 50) RETURNING *) SELECT y, x FROM b", "50|5"),
+        ("WITH b(x, y) AS (DELETE FROM qp WHERE id = 5 RETURNING *) SELECT x, y FROM b", "5|50"),
     ] {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }

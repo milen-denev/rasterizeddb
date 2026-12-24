@@ -333,7 +333,7 @@ pub(super) async fn run_client_statement(
     }
     let ran = match state.transaction.as_ref().map(|t| t.id) {
         Some(root) if super::schema_verb(sql) || first_word_is(sql, "TRUNCATE") => {
-            Box::pin(run_schema_change_in_block(database, state, root, sql)).await?
+            run_schema_change_in_block(database, state, root, sql).await?
         }
         _ => view_statements::run_as_caller(database, state, sql).await?,
     };
@@ -353,7 +353,19 @@ fn first_word_is(sql: &str, word: &str) -> bool {
 /// undo, as one its client sends in a block is. Run as any other statement,
 /// the table a `DO` block made stayed when the block failed or its
 /// transaction was rolled back.
-async fn run_schema_change_in_block(
+///
+/// Its future's type is hidden: a body runs statements that run bodies, and
+/// the compiler's proof that all of it is `Send` stops here.
+fn run_schema_change_in_block<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    root: crate::core::mvcc::TxId,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    Box::pin(schema_change_in_block(database, state, root, sql))
+}
+
+async fn schema_change_in_block(
     database: &Arc<Database>,
     state: &mut SessionState,
     root: crate::core::mvcc::TxId,

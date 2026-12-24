@@ -1162,8 +1162,10 @@ async fn with_parts(
             }
         } else {
             let text = match def {
-                // (One that writes and returns stores what it reads.)
-                Some(def) if returns => alone(&known, def),
+                // (One that writes and returns stores what it reads. A write
+                // of a partitioned table is no part of a WITH here: that one
+                // would be taken apart again, without end.)
+                Some(def) if returns && !a_parent(part) => alone(&known, def),
                 _ => with_before(&clause(&known, body), body),
             };
             let run = Box::pin(run_whole(database, state, &text, formats, undescribed));

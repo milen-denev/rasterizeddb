@@ -143,7 +143,6 @@ async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
     fill(&db, &mut s, "rr", 6_000, 3).await;
     copy_of(&db, &mut s, "ro", "rr", "column_only").await;
     for sql in [
-        "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT DO NOTHING",
         "CREATE INDEX ro_k ON ro (k)",
         "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
@@ -154,6 +153,16 @@ async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") || e.contains("not supported"), "{sql}: {e}");
     }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro").await, "6000");
+    // Without a key no row is in conflict with another, as in PostgreSQL.
+    let again = "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT DO NOTHING";
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, again).await;
+    ok(&db, &mut s, again).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro WHERE id = 5").await, "3");
+    ok(&db, &mut s, "ROLLBACK").await;
+    let e = failed(&db, &mut s, "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT (id) DO NOTHING").await;
+    assert!(e.contains("42P10"), "{e}");
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro").await, "6000");
     // A load undone leaves nothing.
     ok(&db, &mut s, "BEGIN").await;
@@ -303,7 +312,10 @@ async fn a_column_only_table_takes_a_nullable_column() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w TEXT")).await;
     }
     assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ao")).await, "column_only");
-    assert!(failed(&db, &mut s, "UPDATE ao SET z = 1 WHERE id = 5").await.contains("not supported"));
+    assert!(failed(&db, &mut s, "ALTER TABLE ao ADD COLUMN y BIGINT DEFAULT 1").await.contains("not supported"));
+    for t in ["ar", "ao"] {
+        ok(&db, &mut s, &format!("UPDATE {t} SET z = 1 WHERE id = 5")).await;
+    }
     alike(&db, &mut s, "ar", &["ao"], &["SELECT count(*), count(z), count(w), sum(id) FROM {t}"]).await;
     for t in ["ar", "ao"] {
         ok(&db, &mut s, &format!("INSERT INTO {t} SELECT id + 100000, k, grp, price, qty, d, flag, name, note, f, id * 2, 'w' || id FROM ar WHERE id BETWEEN 0 AND 3999")).await;
@@ -1072,8 +1084,11 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     // The rows were written into row groups by the loads themselves.
     let rows: i64 = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await.parse().unwrap();
     assert!(rows >= 120_000, "{rows} rows in row groups");
-    // No row is changed in place.
-    failed(&db, &mut s, "UPDATE oc SET v = 0 WHERE v = 5").await;
+    failed(&db, &mut s, "CREATE INDEX oc_v ON oc (v)").await;
+    for t in ["oc", "orr"] {
+        ok(&db, &mut s, &format!("UPDATE {t} SET v = 0 WHERE v = 5")).await;
+    }
+    alike(&db, &mut s, "orr", &["oc"], &queries).await;
 
     // Written later: the partitions there are change kind at the next pass.
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ol ({columns}) WITH (partition_interval = '1 month')")).await;
@@ -1082,6 +1097,7 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     super::declared_partition_statements::analytics::pass_now(&db).await;
     ok(&db, &mut s, &load("ol", 200_000, 200_500)).await;
     ok(&db, &mut s, "INSERT INTO ol VALUES ('2026-01-06 00:00:00+00', -1, 'late')").await;
+    ok(&db, &mut s, "UPDATE ol SET v = 0 WHERE v = 5").await;
     alike(&db, &mut s, "orr", &["ol"], &queries).await;
     let (all, only) = kinds_of(&db, "ol").await;
     assert!(all == only && all >= 4, "{all} partitions of ol, {only} of them column-only");

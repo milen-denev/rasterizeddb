@@ -2936,9 +2936,15 @@ async fn materialize_inner(
         // `WITH r AS (SELECT …, row_number() OVER (…) AS rn FROM t) SELECT …
         // FROM r WHERE rn = 1`: only the rows the query reads are built
         // (`derived_pushdown`).
+        // Not the copy a column-only table is read through
+        // (`columnar::exec::fallback`), which is narrowed already by what the
+        // engine plans. Given the condition the engine declined, it was
+        // declined too, and copied again without end.
+        let a_copy = database.schema_view(&def.name).is_some_and(|v| v.schema().special.is_column_only())
+            && names_itself(&def.body, &def.name);
         // (With a column list, the body read under the names it gives.)
         let named = match &def.columns {
-            _ if modifies => None,
+            _ if modifies || a_copy => None,
             None => Some((body.clone(), 0)),
             Some(columns) => crate::core::rql::derived_pushdown::with_names(&body, columns),
         };

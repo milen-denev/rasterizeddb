@@ -6276,9 +6276,11 @@ impl<S: StorageIO> Table<S> {
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
+        // (A column-only table has no unique key.)
         if !self.has_unique {
             return Ok(());
         }
+        self.row_writes()?;
         // The key as the insert would compare it (`character(n)` padding).
         self.hold_text_lengths(&mut row_write, |_| true, true)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
