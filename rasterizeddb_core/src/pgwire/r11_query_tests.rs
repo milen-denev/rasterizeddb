@@ -195,7 +195,7 @@ async fn a_collation_given_in_a_statement_is_followed() {
     }
     ok(&db, &mut s, "UPDATE gp SET id = id + 10 WHERE t COLLATE rdb_ci = 'A'").await;
     assert_eq!(cells(&db, &mut s, "SELECT id FROM gp ORDER BY id").await, ["3", "11", "12"]);
-    assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM (SELECT DISTINCT t COLLATE rdb_ci FROM gp) d").await, ["2"]);
     // One over a value that is only stored or shown changes nothing.
     ok(&db, &mut s, "INSERT INTO gp VALUES (20, 'q' COLLATE rdb_ci), (21, 'r')").await;
     ok(&db, &mut s, "INSERT INTO gp (t) VALUES ('m' COLLATE rdb_ci), ('n' COLLATE rdb_ci)").await;

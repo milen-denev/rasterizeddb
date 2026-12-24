@@ -58,7 +58,8 @@ dropped. Nor of an index or a view that writes `COLLATE name` itself.
   parent `'ABC'` (`ON DELETE CASCADE`, `NO ACTION`, `RESTRICT`);
 - `GROUP BY` (each group shows its least spelling under the collation),
   `SELECT DISTINCT` of columns (beside expressions too, since 1.2.3), `min`/`max`, `count(DISTINCT …)` and
-  the other DISTINCT aggregates, over one table or a join;
+  the other DISTINCT aggregates, over one table or a join, and, since 1.2.10,
+  `min`/`max` as a window function;
 - `UNION`, `INTERSECT` and `EXCEPT`, whose rows are told apart and
   sorted under each column's collation (a branch may be a join or
   `SELECT *`);
@@ -78,8 +79,7 @@ not the Unicode Collation Algorithm's: `'Zoe'` sorts before `'Ännchen'`.
 
 A `UNION`/`INTERSECT`/`EXCEPT` branch of `*` beside a derived table
 over such a column (name the columns), a `HAVING` that
-compares `min`/`max` of such a column (it compares their bytes),
-`min`/`max` as a window function, a `CHECK` reading one, a partitioned
+compares `min`/`max` of such a column (it compares their bytes), a `CHECK` reading one, a partitioned
 table with one, a foreign key whose action would write the child's key
 (`SET NULL`, `SET DEFAULT`, `ON UPDATE CASCADE`), `ALTER COLUMN TYPE` to a
 type that is not text, and giving an existing column one by `ALTER TABLE`.
@@ -96,7 +96,9 @@ a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 `left`, `right` and `replace` over it (`upper(name) = 'bob'`,
 `COALESCE(name, '') LIKE '%OB'`). So do a comparison in a select list, a
 `CASE`, a `SET`, a `FILTER`, `NULLIF`, `GREATEST` and `LEAST`, and `= ANY`
-or `<> ALL` over an array (the array's elements are keyed too), and since 1.2.10 a
+or `<> ALL` over an array (the array's elements are keyed too), and since 1.2.10
+`array_remove`, `array_replace`, `array_position`, a window's `ORDER BY` and
+`PARTITION BY`, a
 `GROUP BY`, a `DISTINCT` and a `count(DISTINCT …)` of such text; an explicit
 `COLLATE "C"` compares by the bytes.
 
@@ -109,14 +111,14 @@ these functions compare by the bytes.
 ## A collation a statement gives
 
 `x COLLATE rdb_ci` gives any text the collation, since 1.2.10: in a
-comparison, `ORDER BY`, `GROUP BY` and `PARTITION BY`, in a call
+comparison, `ORDER BY`, `GROUP BY`, `PARTITION BY` and the list of a
+`SELECT DISTINCT`, in a call
 (`strpos(t COLLATE rdb_ci, 'a')`), in `min`, `max`, `count(DISTINCT …)` and
-the other aggregates, and as a column of a derived table, a `WITH` item, a
+the other aggregates (`min` and `max` as window functions too), and as a column of a derived table, a `WITH` item, a
 view, a branch of a `UNION` or a `CREATE TABLE AS`, which then keeps it.
 
-Refused (`0A000`): in the list of a `SELECT DISTINCT` or of a query grouped by
-something else, in an item its own query sorts by, in `min` or `max` as a
-window function, and `x COLLATE rdb_ci` beside a comparison this cannot find.
+Refused (`0A000`): in the list of a query grouped by
+something else, in an item its own query sorts by, and `x COLLATE rdb_ci` beside a comparison this cannot find.
 
 ## How it works
 
