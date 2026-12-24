@@ -405,7 +405,8 @@ async fn a_with_before_values_for_a_partitioned_table() {
         ),
         ("WITH m AS (SELECT 5 AS top) INSERT INTO parted (id) VALUES (6) RETURNING id, (SELECT top FROM m)", "6|5"),
         ("WITH m AS (SELECT 8 AS top) INSERT INTO parted (id, v) SELECT top, top FROM m RETURNING id, (SELECT top + 1 FROM m)", "8|9"),
-        ("SELECT * FROM parted ORDER BY id", "1|9|own;3|300|dd;4|301|dd;6|NULL|dd;8|8|dd"),
+        ("WITH m AS (SELECT 5 AS top) INSERT INTO parted (id, v) VALUES ((SELECT top FROM m), (SELECT top + 1 FROM m)) RETURNING id, v", "5|6"),
+        ("SELECT * FROM parted ORDER BY id", "1|9|own;3|300|dd;4|301|dd;5|6|dd;6|NULL|dd;8|8|dd"),
     ] {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
@@ -538,6 +539,73 @@ async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_ta
         ok(&db, &mut s, "ROLLBACK").await;
         assert!(said(&db, &mut s, "SELECT * FROM made3").await.starts_with("42P01 "), "{sql}");
         assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a1").await, "2", "{sql}");
+    }
+}
+
+/// A query among a MERGE's values reads the tables as they were before it,
+/// and its own relations before the target's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merges_values_read_the_tables_as_they_were() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ak (id int PRIMARY KEY, v int)",
+        "CREATE TABLE sw (id int, n int)",
+        "INSERT INTO sw VALUES (1, 2), (2, 1), (3, 3), (4, 4), (5, 5)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (then, answer, left) in [
+        ("MATCHED THEN UPDATE SET v = (SELECT max(v) FROM ak) + 1", "", "1|21;2|21;3|21"),
+        ("NOT MATCHED THEN INSERT VALUES (sw.id, (SELECT max(v) FROM ak) + 1)", "", "1|2;2|20;3|5;4|21;5|21"),
+        ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM ak WHERE ak.id = t.id)", "", "1|1;2|1;3|1"),
+        ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM sw WHERE sw.n = t.v)", "", "1|1;2|0;3|1"),
+        ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM sw WHERE sw.id > 1)", "", "1|4;2|4;3|4"),
+        ("MATCHED THEN UPDATE SET v = 100 RETURNING t.id, (SELECT max(v) FROM ak)", "1|20;2|20;3|20", "1|100;2|100;3|100"),
+    ] {
+        ok(&db, &mut s, "DELETE FROM ak WHERE id > 0").await;
+        ok(&db, &mut s, "INSERT INTO ak VALUES (1, 2), (2, 20), (3, 5)").await;
+        assert_eq!(said(&db, &mut s, &format!("MERGE INTO ak AS t USING sw ON sw.id = t.id WHEN {then}")).await, answer, "{then}");
+        assert_eq!(said(&db, &mut s, "SELECT id, v FROM ak ORDER BY id").await, left, "{then}");
+    }
+}
+
+/// A name with a space or a mark in it is itself in what a write returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_returns_columns_whose_names_have_marks() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        r#"CREATE TABLE n1 (id int, "N x" int, "Up" int)"#,
+        "INSERT INTO n1 VALUES (1, 10, 100), (2, 20, 200)",
+        r#"CREATE TABLE n2 (id int, "N x" int, "Up" int)"#,
+        "INSERT INTO n2 VALUES (1, 11, 101)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        (
+            r#"MERGE INTO n1 USING n2 ON n1.id = n2.id WHEN MATCHED THEN UPDATE SET "N x" = n2."N x" RETURNING n1."N x", n2."N x", n2."Up""#,
+            "11|11|101",
+        ),
+        (
+            r#"WITH m AS (MERGE INTO n1 USING n2 ON n1.id = n2.id WHEN MATCHED THEN UPDATE SET "N x" = n2."Up" RETURNING n1."N x", n1."Up" AS "a.b", n1."Up") SELECT "N x", "a.b", "Up" FROM m"#,
+            "101|100|100",
+        ),
+        (
+            r#"WITH q AS (SELECT id, "N x" AS "Q q" FROM n2) MERGE INTO n1 USING q ON n1.id = q.id AND q."Q q" IN (SELECT "Q q" FROM q) WHEN MATCHED THEN UPDATE SET "N x" = q."Q q" + (SELECT max("Q q") FROM q) RETURNING n1."N x", q.*"#,
+            "22|1|11",
+        ),
+        (
+            r#"WITH m AS (UPDATE n1 SET "N x" = 5 WHERE id = 1 RETURNING "N x", "Up" AS "a.b"), k AS (SELECT "N x" FROM n1 WHERE id = 1) SELECT m."N x", "a.b", k."N x" FROM m, k"#,
+            "5|100|22",
+        ),
+        (
+            r#"MERGE INTO n1 USING (SELECT id, "N x" AS "a.b (c)" FROM n2) q ON n1.id = q.id WHEN MATCHED THEN UPDATE SET "N x" = q."a.b (c)" RETURNING n1.*, q.*"#,
+            "1|11|100|1|11",
+        ),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
 
@@ -960,7 +1028,7 @@ async fn a_partitioned_tables_tableoid_is_the_partitions() {
             "MERGE INTO u USING pt ON pt.id = u.id AND pt.tableoid = 'p2'::regclass WHEN MATCHED THEN DELETE \
              WHEN NOT MATCHED THEN INSERT VALUES (pt.id + 10, pt.tableoid::int * 0) \
              RETURNING pt.tableoid::regclass, u.tableoid::regclass, u.*",
-            "p1|u|12|0;p2|u|1|0;p2|u|13|0",
+            "p1|u|12|0;p2|u|13|0;p2|u|1|0",
         ),
         (
             "MERGE INTO pt USING u ON u.id = pt.id + 10 WHEN MATCHED AND pt.tableoid = 'p1'::regclass THEN UPDATE SET id = 9 \
