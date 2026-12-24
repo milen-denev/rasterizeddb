@@ -2402,13 +2402,10 @@ fn strength_said(tag: &Value) -> crate::core::rql::collation::Strength {
     }
 }
 
-/// The array `a[0]` with each text as the key it compares by under the
-/// collation `a[1]` says. An array of anything else stays as it is.
+/// The array `a[0]` with each element's text as the key it compares by under
+/// the collation `a[1]` says.
 fn keys_of(a: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = array_of(&a[0])?;
-    if !matches!(oid, 25 | 1042 | 1043) {
-        return Ok(a[0].clone());
-    }
     let strength = strength_said(&a[1]);
     let keys: Vec<Option<Vec<u8>>> =
         elements.iter().map(|e| e.map(|e| crate::core::rql::collation::key_bytes(e, strength))).collect();
