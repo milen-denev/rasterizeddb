@@ -1553,6 +1553,24 @@ async fn the_rows_a_write_returns_go_by_other_names() {
                 "INSERT|NULL|400; UPDATE|10|100; MERGE 2",
             ),
             ("wr", "ROLLBACK", "ROLLBACK"),
+            // A MERGE's rows whole, one that is not there NULL.
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO t USING u s ON k = id WHEN MATCHED THEN UPDATE SET a = w WHEN NOT MATCHED THEN INSERT VALUES (k, w, 'm') \
+                 WHEN NOT MATCHED BY SOURCE AND id = 3 THEN DELETE RETURNING merge_action(), s, t, old, new, to_jsonb(old), new IS NULL AS gone",
+                "DELETE|NULL|(3,30,z)|(3,30,z)|NULL|{\"a\": 30, \"b\": \"z\", \"id\": 3}|t; INSERT|(4,400)|(4,400,m)|NULL|(4,400,m)|NULL|f; \
+                 UPDATE|(1,100)|(1,100,x)|(1,10,x)|(1,100,x)|{\"a\": 10, \"b\": \"x\", \"id\": 1}|f; MERGE 3",
+            ),
+            ("wr", "ROLLBACK", "ROLLBACK"),
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "MERGE INTO v USING u ON u.k = v.k WHEN MATCHED THEN UPDATE SET x = w RETURNING WITH (OLD AS o, NEW AS n) o, n, v, o.x AS was",
+                "(1,10)|(1,100)|(1,100)|10; MERGE 1",
+            ),
+            ("wr", "WITH q AS (MERGE INTO t USING u ON u.k = id WHEN MATCHED THEN DELETE RETURNING old AS r) SELECT r FROM q", "(1,100,x); SELECT 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
             ("wr", "BEGIN", "BEGIN"),
             ("wr", "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) k, o.x AS was, n.x AS now", "1|10|5; UPDATE 1"),
             ("wr", "ROLLBACK", "ROLLBACK"),

@@ -868,6 +868,93 @@ fn projected(outputs: &[Output], scope: &Scope<'_>) -> Result<String, Failure> {
     Ok(items.join(", "))
 }
 
+/// A row that a `RETURNING` list names whole: `t`, `s`, `old`, `new`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Whole {
+    Target,
+    Source,
+    Old,
+    New,
+}
+
+/// The rows `outputs` name whole; a column of that name is meant first, as in
+/// PostgreSQL.
+fn whole_rows(outputs: &[Output], merge: &Merge, source_names: &[String], fields: &[SchemaField]) -> Vec<Whole> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let mut out = Vec::new();
+    for output in outputs {
+        let toks = tokens_spanned(&output.expression).0;
+        for (i, t) in toks.iter().enumerate() {
+            let Tok::Word { text, quoted } = t else { continue };
+            if i > 0 && (toks[i - 1] == Tok::Punct('.') || is_kw(&toks[i - 1], "AS")) || matches!(toks.get(i + 1), Some(Tok::Punct('.' | '('))) {
+                continue;
+            }
+            let name = column_key(text, *quoted);
+            if field(fields, &name).is_some() || source_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            let row = match name.as_str() {
+                name if name == merge.target_alias => Whole::Target,
+                name if name == merge.source_alias => Whole::Source,
+                "old" => Whole::Old,
+                "new" => Whole::New,
+                _ => continue,
+            };
+            if !out.contains(&row) {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+impl Scope<'_> {
+    /// `row` as an item of a `FROM`, and whether there is one.
+    fn whole(&self, row: Whole) -> (String, bool) {
+        let null = || "NULL".to_string();
+        let of_version = |name: &str| {
+            let one = |f: &SchemaField| (f.name.clone(), self.version_value(name, &f.name, true).and_then(Result::ok).unwrap_or_else(null));
+            self.fields.iter().map(one).collect::<Vec<_>>()
+        };
+        let (name, there, columns): (&str, bool, Vec<(String, String)>) = match row {
+            Whole::Target => {
+                let one = |f: &SchemaField| (f.name.clone(), self.target_value(&f.name, true).flatten().unwrap_or_else(null));
+                (self.merge.target_alias.as_str(), self.target.is_some(), self.fields.iter().map(one).collect())
+            }
+            Whole::Source => {
+                let one = |n: &String| (n.clone(), self.source_value(n, true).unwrap_or_else(null));
+                (self.merge.source_alias.as_str(), self.source.is_some(), self.source_names.iter().map(one).collect())
+            }
+            Whole::Old => ("old", self.versions.is_some_and(|(old, _)| old.is_some()), of_version("old")),
+            Whole::New => ("new", self.versions.is_some_and(|(_, new)| new.is_some()), of_version("new")),
+        };
+        let columns: Vec<String> = columns.into_iter().map(|(name, value)| format!("{value} AS {}", quote_ident(&name))).collect();
+        (format!("(SELECT {}) AS {}", columns.join(", "), bare_name(name)), there)
+    }
+
+    /// The `FROM` that `rows` are read whole from; nothing for none. One that
+    /// is not there is NULL, not a row of NULLs.
+    fn from(&self, rows: &[Whole]) -> String {
+        if rows.is_empty() {
+            return String::new();
+        }
+        let (there, not): (Vec<_>, Vec<_>) = rows.iter().map(|row| self.whole(*row)).partition(|(_, there)| *there);
+        let mut text = " FROM (SELECT 1 AS __one) AS __base".to_string();
+        there.iter().for_each(|(row, _)| text.push_str(&format!(" CROSS JOIN {row}")));
+        not.iter().for_each(|(row, _)| text.push_str(&format!(" LEFT JOIN {row} ON __base.__one = 0")));
+        text
+    }
+}
+
+/// `name` as it is written: bare where it can be, as a quoted alias keeps its
+/// quotes in this engine's qualifier matching, so `"t"` was not the `t` of
+/// `t.id`.
+fn bare_name(name: &str) -> String {
+    let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if bare { name.to_string() } else { quote_ident(name) }
+}
+
 fn label_text(label: &str) -> String {
     format!("\"{}\"", label.replace('"', "\"\""))
 }
@@ -897,6 +984,8 @@ struct Run<'a> {
     fields: &'a [SchemaField],
     source: &'a Rows,
     outputs: Vec<Output>,
+    /// The rows those name whole.
+    whole: Vec<Whole>,
     /// The target's name as it is written.
     target: String,
     /// What an `INSERT` gives back: a row inserted and not returned need not
@@ -1208,7 +1297,7 @@ impl Run<'_> {
             Ok(list) => list,
             Err(e) => return Ok(Err(e)),
         };
-        let list = self.with.before(format!("SELECT {list}"));
+        let list = self.with.before(format!("SELECT {list}{}", scope.from(&self.whole)));
         let read = Box::pin(query_in(self.database, state, &list, self.result_formats));
         let rows = match crate::core::rql::statement_snapshot::under(self.began.clone(), read).await? {
             Ok(rows) => rows,
@@ -1402,7 +1491,12 @@ async fn source_columns(
         }
     }
     if let Some(list) = &merge.returning {
-        match projected(&outputs(list, merge, &names, fields, false), &scope) {
+        let listed = outputs(list, merge, &names, fields, false);
+        // Its whole row is all its columns.
+        if whole_rows(&listed, merge, &names, fields).contains(&Whole::Source) {
+            return all();
+        }
+        match projected(&listed, &scope) {
             Ok(text) => written.push_str(&text),
             Err(e) => return Ok(Err(e)),
         }
@@ -1489,15 +1583,7 @@ async fn merge_rows(
 ) -> io::Result<Result<u64, Failure>> {
     let fields = visible_fields(schema);
     let target = quote_ident(&merge.target);
-    // Bare where it can be: a quoted alias keeps its quotes in this engine's
-    // qualifier matching, so `"t"` was not the `t` of `t.id`.
-    let target_alias = if merge.target_alias.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && merge.target_alias.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
-        merge.target_alias.clone()
-    } else {
-        quote_ident(&merge.target_alias)
-    };
+    let target_alias = bare_name(&merge.target_alias);
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
     let keyed = crate::core::rql::triggers::key_columns(schema).is_some();
 
@@ -1549,6 +1635,7 @@ async fn merge_rows(
     // holds the values it was read with (`Run::write`).
     (lock_matched, lock_rest) = (lock_matched && keyed, lock_rest && keyed);
     let matched_lock = if lock_matched { " FOR UPDATE" } else { "" };
+    let listed = merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default();
     let mut run = Run {
         database,
         merge,
@@ -1557,7 +1644,8 @@ async fn merge_rows(
         into,
         fields: &fields,
         source: &source,
-        outputs: merge.returning.as_ref().map(|list| outputs(list, merge, &source.names, &fields, false)).unwrap_or_default(),
+        whole: whole_rows(&listed, merge, &source.names, &fields),
+        outputs: listed,
         target: target.clone(),
         inserted: if merge.returning.is_none() && (into != MergeInto::Table || policy_paths::held_role(state)) { "1" } else { "*" },
         result_formats,
@@ -1737,7 +1825,8 @@ async fn merge_rows(
             Ok(list) => list,
             Err(e) => return Ok(Err(e)),
         };
-        if let Ok(rows) = query_in(database, state, &with.before(format!("SELECT {list}")), result_formats).await?
+        let read = with.before(format!("SELECT {list}{}", scope.from(&run.whole)));
+        if let Ok(rows) = query_in(database, state, &read, result_formats).await?
             && let Some(description) = &rows.description
         {
             out.extend_from_slice(description);
@@ -1770,8 +1859,12 @@ pub(super) fn describe_text(database: &Database, merge: &Merge, of_views: &OfVie
         returning: true,
         versions: Some((None, None)),
     };
-    let projected = projected(&outputs(list, merge, &[], &fields, true), &scope).ok()?;
-    Some(format!("SELECT {projected} FROM {} LIMIT 0", merge.source))
+    let listed = outputs(list, merge, &[], &fields, true);
+    let projected = projected(&listed, &scope).ok()?;
+    // (The source is there to be read itself.)
+    let rows = whole_rows(&listed, merge, &[], &fields).into_iter().filter(|row| *row != Whole::Source);
+    let rows: String = rows.map(|row| format!(", {}", scope.whole(row).0)).collect();
+    Some(format!("SELECT {projected} FROM {}{rows} LIMIT 0", merge.source))
 }
 
 /// What a statement with a `MERGE` in or after its `WITH` is described as:

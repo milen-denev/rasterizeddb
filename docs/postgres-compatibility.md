@@ -2269,6 +2269,7 @@ source) all run now and are no longer gaps. What is still missing:
   column-only table, cannot be locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
   A view that can be written is a target too.
+  Its `RETURNING` takes a row whole: the target's, the source's, `old` or `new`.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

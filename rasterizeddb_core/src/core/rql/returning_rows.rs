@@ -101,6 +101,29 @@ fn labels(text: &str, inner: bool) -> Vec<String> {
     out
 }
 
+/// The tables the write `head` names itself; none when it reads something
+/// else beside them.
+fn own_tables(head: &str) -> Vec<String> {
+    let (toks, spans) = tokens_spanned(head);
+    let own = |at: usize| depth_at(&toks, at) == 0;
+    // `(SELECT …) s`, `(VALUES …) AS s (a)`, `f(…) s`.
+    let derived = (1..toks.len()).any(|i| {
+        let open = toks[i] == Tok::Punct('(') && own(i);
+        open && ["FROM", "JOIN", "USING", "LATERAL"].iter().any(|kw| is_kw(&toks[i - 1], kw))
+            || open && i > 1 && matches!(toks[i - 1], Tok::Word { .. }) && ["FROM", "JOIN", "USING", "LATERAL"].iter().any(|kw| is_kw(&toks[i - 2], kw))
+            || open && i > 1 && toks[i - 2] == Tok::Punct(',')
+            || open && toks[i - 1] == Tok::Punct(',')
+    });
+    if derived {
+        return Vec::new();
+    }
+    relation_references(head)
+        .into_iter()
+        .filter(|r| own(spans.partition_point(|s| s.start < r.span.end).saturating_sub(1)))
+        .map(|r| r.name)
+        .collect()
+}
+
 /// Whether token `i` is the name before a dot: `o` of `o.a`.
 fn qualifies(toks: &[Tok<'_>], i: usize) -> Option<String> {
     let Tok::Word { text, quoted } = &toks[i] else { return None };
@@ -166,7 +189,20 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
         let inside = labels(&sql[spans[list.start].start..spans[list.end - 1].end], true);
         let own = |name: &str| given.iter().find(|(_, given)| given == name).map(|(row, _)| *row);
         let named = |row: &str| given.iter().any(|(known, _)| *known == row);
-        let table = target(&toks, clause.verb).map(|(_, table)| table).filter(|_| there.len() == 1).unwrap_or_default();
+        // No relation the list may read has a column of that name. An INSERT's
+        // source is not read there; what is in parentheses may have any.
+        let tables: Vec<String> = match target(&toks, clause.verb) {
+            Some((_, table)) if is_kw(&toks[clause.verb], "INSERT") => vec![table],
+            Some((_, table)) => {
+                let mut read = own_tables(head);
+                if !read.is_empty() && !read.contains(&table) {
+                    read.push(table);
+                }
+                read
+            }
+            None => Vec::new(),
+        };
+        let no_column = |name: &str| !tables.is_empty() && tables.iter().all(|table| is_column(table, name) == Some(false));
         for at in list.clone() {
             let Some(name) = qualifies(&toks, at) else {
                 // The row whole: an item or an argument by itself, cast, or
@@ -179,7 +215,7 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
                     && let Some(row) = own(&name)
                     && (at == list.start || is(at - 1, ',') || is(at - 1, '('))
                     && (ends || cast || is(at + 1, ')') || follows("AS") || follows("IS"))
-                    && is_column(&table, &name) == Some(false)
+                    && no_column(&name)
                     && inside.is_empty()
                 {
                     edits.push((spans[at].clone(), row.to_string()));
@@ -312,6 +348,19 @@ mod tests {
             of("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS a) o, to_jsonb(o), a, 1 o").as_deref(),
             Some("DELETE FROM t RETURNING old AS \"o\", to_jsonb(old), a, 1 o")
         );
+        assert_eq!(
+            of("INSERT INTO t (b) SELECT b FROM u RETURNING WITH (NEW AS n) n").as_deref(),
+            Some("INSERT INTO t (b) SELECT b FROM u RETURNING new AS \"n\"")
+        );
+        assert_eq!(
+            of("MERGE INTO t USING t s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING WITH (OLD AS o) o").as_deref(),
+            Some("MERGE INTO t USING t s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING old AS \"o\"")
+        );
+        // What the other has for columns is not known here.
+        for from in ["u", "(SELECT 1 AS o) u", "f(1) u", "t s, LATERAL (SELECT 1 AS o) u"] {
+            let sql = format!("UPDATE t SET b = 1 FROM {from} RETURNING WITH (OLD AS o) o");
+            assert_eq!(of(&sql), Some(format!("UPDATE t SET b = 1 FROM {from} RETURNING o")));
+        }
         assert_eq!(
             of("UPDATE t SET a = 1 RETURNING WITH (OLD AS o, NEW AS \"N\") id, o.a, \"N\".a - o.a AS d, 'o.a', x.o").as_deref(),
             Some("UPDATE t SET a = 1 RETURNING id, old.a, new.a - old.a AS d, 'o.a', x.o")

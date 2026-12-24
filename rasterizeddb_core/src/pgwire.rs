@@ -13417,9 +13417,9 @@ async fn returned_rows(database: &Arc<Database>, temps: &[temp_tables::TempTable
     if !crate::core::rql::returning_rows::may_name(sql) {
         return None;
     }
-    let written = crate::core::rql::lock_set::relation_references(sql);
+    let named = crate::core::rql::lock_set::relation_references(sql);
     let mut views: Vec<(String, Vec<String>)> = Vec::new();
-    for name in written.into_iter().filter(|r| r.is_written()).map(|r| r.name) {
+    for name in named.into_iter().map(|r| r.name) {
         if temps.iter().all(|t| t.name != name)
             && database.schema_view(&name).is_none()
             && let Ok(Some(view)) = Box::pin(crate::core::rql::views::lookup(database, &name, tx)).await
