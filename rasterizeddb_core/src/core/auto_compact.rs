@@ -36,7 +36,10 @@
 //! Compaction stops the table while it runs, so a busy table is skipped
 //! rather than queued for: the statement runs with a short `lock_timeout`
 //! ([`LOCK_WAIT_MS`]), and a table whose lock is not free at once is tried
-//! again next interval. Kept small by the thresholds, a run is brief (about
+//! again next interval. So is every due table while a snapshot uploads or a
+//! branch is copied, which no compaction may run beside: waiting for that
+//! with the table's lock held stopped the table for the rest of the upload.
+//! Kept small by the thresholds, a run is brief (about
 //! 0.4 s at 20 000 slots); a table that already holds far more pays one long
 //! run the first time. The run's wait for the log checkpoint that lets it
 //! give the file tails back is bounded too ([`CHECKPOINT_BUDGET`],
@@ -63,11 +66,38 @@ tokio::task_local! {
     /// ([`crate::auto_compact_checkpoint_wait_ms`]). Unset (an operator's
     /// `VACUUM FULL`), it retries as long as it always did.
     pub static CHECKPOINT_BUDGET: Duration;
+
+    /// Set around every pass: whether the server is stopping, or the
+    /// catalogue the task works for has closed.
+    static ENDS: std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+}
+
+/// Whether this is a compaction the server runs on its own, which gives way
+/// where an operator's waits.
+pub(crate) fn is_automatic() -> bool {
+    CHECKPOINT_BUDGET.try_with(|_| ()).is_ok()
+}
+
+/// Whether this is the automatic task and it is to end now. A compaction it
+/// has begun stops at the next point where the table is valid, and leaves the
+/// filter and the indexes for the next open to build.
+pub(crate) fn ending() -> bool {
+    ENDS.try_with(|ends| ends()).unwrap_or(false)
+}
+
+/// The signal an automatic compaction runs under.
+fn signal() -> crate::core::cancel::StatementCancel {
+    let cancel = crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS);
+    match ENDS.try_with(std::sync::Arc::clone) {
+        Ok(ends) => cancel.watching(Box::new(move || ends())),
+        Err(_) => cancel,
+    }
 }
 
 /// Compactions this process ran on its own.
 pub static RUNS: AtomicU64 = AtomicU64::new(0);
-/// Due compactions skipped because the table's lock was not free.
+/// Due compactions skipped because the table's lock was not free, or because
+/// a snapshot or a branch copy was reading the files.
 pub static SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// A table's slots and live rows, and whether that makes it due.
@@ -205,6 +235,10 @@ where
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let ends: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
+        let databases = databases.clone();
+        std::sync::Arc::new(move || crate::shutdown::is_stopping() || databases.strong_count() == 0)
+    };
     handle.spawn(async move {
         let mut last: Last = HashMap::new();
         let mut since = Instant::now();
@@ -213,7 +247,7 @@ where
             let waited = since.elapsed();
             if waited < interval {
                 tokio::time::sleep((interval - waited).min(SETTINGS_POLL)).await;
-                if databases.strong_count() == 0 {
+                if ends() {
                     return;
                 }
                 continue;
@@ -226,7 +260,7 @@ where
             let all_databases = all(&map);
             drop(map);
             for database in all_databases {
-                tick(&database, &mut last).await;
+                ENDS.scope(ends.clone(), tick(&database, &mut last)).await;
             }
         }
     });
@@ -251,6 +285,9 @@ async fn tick_with(database: &rclite::Arc<Database>, last: &mut Last, policy: Po
     names.sort();
     names.dedup();
     for name in names {
+        if ending() {
+            break;
+        }
         // A statement's scratch relation and a rewrite's backup are not the
         // database's tables.
         if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
@@ -260,6 +297,9 @@ async fn tick_with(database: &rclite::Arc<Database>, last: &mut Last, policy: Po
         }
         if database.is_partitioned(&name) {
             for (pid, m) in measure_partitions(database, &name).await {
+                if ending() {
+                    break;
+                }
                 let key = (database.id, name.clone(), Some(pid));
                 if last.get(&key).is_some_and(|until| Instant::now() < *until) || !m.due(&policy.thresholds) {
                     continue;
@@ -338,6 +378,13 @@ fn settle(
     }
 }
 
+/// Whether a compaction that failed with `message` only gave way: to a lock,
+/// to a copy of the files, or to the server's stop. It is tried again at the
+/// next pass, with no cooldown.
+fn gave_way(message: &str) -> bool {
+    message.contains("lock timeout") || message.contains(crate::core::vacuum::FILES_BEING_COPIED) || ending()
+}
+
 enum Outcome {
     Done,
     Busy,
@@ -354,7 +401,7 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
     let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(&sql) else {
         return Outcome::Failed(format!("could not read {sql}"));
     };
-    let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
+    let cancel = std::sync::Arc::new(signal());
     crate::core::js::begin_statement(&cancel, database.id, NO_ROLE);
     let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
     let response = CHECKPOINT_BUDGET
@@ -366,7 +413,7 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
     match response.first() {
         Some(3) => {
             let message = String::from_utf8_lossy(&response[1..]).to_string();
-            if message.contains("lock timeout") {
+            if gave_way(&message) {
                 Outcome::Busy
             } else {
                 Outcome::Failed(message)
@@ -381,7 +428,7 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
 /// partition that closed or a table that went away in the meantime is
 /// `Done` with nothing to do.
 async fn compact_part(database: &rclite::Arc<Database>, name: &str, pid: u32) -> Outcome {
-    let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
+    let cancel = std::sync::Arc::new(signal());
     crate::core::js::begin_statement(&cancel, database.id, NO_ROLE);
     let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
     let result = CHECKPOINT_BUDGET
@@ -397,7 +444,7 @@ async fn compact_part(database: &rclite::Arc<Database>, name: &str, pid: u32) ->
             }
             Outcome::Done
         }
-        Err(e) if e.contains("lock timeout") => Outcome::Busy,
+        Err(e) if gave_way(&e) => Outcome::Busy,
         Err(e) => Outcome::Failed(e),
     }
 }
