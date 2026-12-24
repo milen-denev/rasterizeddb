@@ -1354,6 +1354,16 @@ where
         fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
         return Ok(true);
     }
+    // It is run below as the engine's own: what its USING reads is asked here,
+    // which a client's block has not done yet. (A PL/pgSQL call is run before
+    // the scan where that is possible, as what a superuser may call.)
+    if policy_paths::works_out_values(database, stmt)
+        && let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await
+        && (policy_paths::held_role(state) || code != "0A000" || !message.starts_with("PL/pgSQL function "))
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     // A policy that cannot follow the rename refuses it, as it does where no
     // view is concerned: a block asks here before it asks the policies.
     if let Some((of, from, to)) = renamed_column(database, stmt)
