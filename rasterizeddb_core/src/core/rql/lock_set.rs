@@ -919,6 +919,19 @@ pub fn relation_references(sql: &str) -> Vec<RelationRef> {
         .collect()
 }
 
+/// The tables the `MERGE`s of `sql` write, which [`relation_references`] does
+/// not tell.
+pub(crate) fn merge_targets(sql: &str) -> Vec<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"MERGE") {
+        return Vec::new();
+    }
+    let toks = tokens(sql);
+    (0..toks.len())
+        .filter(|&i| is_kw(&toks[i], "MERGE") && toks.get(i + 1).is_some_and(|t| is_kw(t, "INTO")))
+        .filter_map(|i| relation_span_at(&toks, i + 2).map(|(name, _, _)| name))
+        .collect()
+}
+
 /// Every function a `FROM` or `JOIN` list calls as a row source (`FROM
 /// f(1) AS x`, `JOIN g(a) ON …`), where it is written: the span runs from
 /// its name to its `)`. Empty for DDL, as [`relation_references`] is.

@@ -65,9 +65,9 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
 }
 
 /// The policies a load into a table began under. It writes its rows past
-/// them, which it may because none held its role then; its client may take
-/// its time, and one may hold it meanwhile. PostgreSQL makes that `ALTER
-/// TABLE` wait for the load; here the load is refused.
+/// them, which it may because none held its role then. It has the table's lock
+/// from before it asked, so a statement that changes them waits for its end;
+/// what no lock keeps (a role's BYPASSRLS taken from it) is asked again.
 pub(super) struct Unheld {
     role: String,
     probe: String,
@@ -80,6 +80,12 @@ impl Unheld {
     /// `Err` with `message` where a policy of `table` holds the session's
     /// role, as [`held_refusal`]; `None` where none can.
     pub(super) async fn begin(database: &Arc<Database>, state: &SessionState, table: &str, message: &str) -> Result<Option<Unheld>, Refusal> {
+        let wanted = [(table.to_string(), crate::core::mvcc::table_locks::TableMode::RowExclusive)];
+        if held_role(state)
+            && let Err(e) = Box::pin(database.lock_names(&wanted, crate::core::mvcc::owner::ensure())).await
+        {
+            return Err((sqlstate_for(&e), e));
+        }
         // Before the rows are read: a change after that is seen by the next
         // look.
         let seen = privileges::settled_generation(database);

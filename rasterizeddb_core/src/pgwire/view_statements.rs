@@ -332,6 +332,9 @@ async fn rename_view_column<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Err(e) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     let tx = state.current_tx();
     let view = match views::lookup(database, name, tx).await {
         Ok(Some(view)) => view,
@@ -424,6 +427,9 @@ async fn alter_settings<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Err(e) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     let tx = state.current_tx();
     let mut view = match views::lookup(database, name, tx).await {
         Ok(Some(view)) => view,
@@ -525,6 +531,10 @@ async fn create_view<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // One that is replaced: whoever reads it is done first.
+    if or_replace && let Err(e) = rights_in_force::change_view(database, state, &name).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     let tx = state.current_tx();
     let existing = match views::lookup(database, &name, tx).await {
         Ok(existing) => existing,
@@ -851,6 +861,10 @@ where
 {
     let tx = state.current_tx();
     for view in order {
+        if let Err(e) = rights_in_force::change_view(database, state, &view.name).await {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            return Ok(Err(()));
+        }
         if let Err(e) = views::remove(database, &view.name, tx).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
@@ -1000,6 +1014,9 @@ async fn rename_view<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Err(e) = rights_in_force::change_view(database, state, from).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     let tx = state.current_tx();
     let view = match views::lookup(database, from, tx).await {
         Ok(Some(view)) => view,

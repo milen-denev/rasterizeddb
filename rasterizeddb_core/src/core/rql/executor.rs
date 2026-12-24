@@ -16277,7 +16277,7 @@ async fn execute_lock_table(
 }
 
 /// One table's lock for `LOCK TABLE`, waited for unless `nowait`.
-async fn take_named_lock(
+pub(crate) async fn take_named_lock(
     database: &Database,
     owner: crate::core::mvcc::owner::StatementOwner,
     name: &str,
@@ -32885,7 +32885,15 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
         crate::core::shard::capture::drop_ops(database.id, tx);
         return;
     }
-    if table.is_some_and(|t| t == crate::core::rql::privileges::ACL_TABLE) {
+    if table.is_some_and(|t| {
+        t.starts_with("__rdb_")
+            && [
+                crate::core::rql::privileges::ACL_TABLE,
+                crate::core::rql::policies::POLICY_TABLE,
+                crate::core::rql::views::VIEW_TABLE,
+            ]
+            .contains(&t)
+    }) {
         crate::core::rql::privileges::note_catalogue_write(database.id, tx);
     }
     if depth == 0 {

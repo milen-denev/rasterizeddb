@@ -312,6 +312,15 @@ where
             return fail_statement(state, stream, "42501", &format!("must be owner of table {table}")).await;
         }
     }
+    // Those who read or write it, or a partition of it, are done with it
+    // first, and the next find the policies as this statement leaves them.
+    let changed = match rights_in_force::with_partitions(database, &table).await {
+        Ok(names) => rights_in_force::change(database, state, &names).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = changed {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     let existing = match policies::load(database, Some(&table), tx).await {
         Ok(p) => p,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,

@@ -310,7 +310,8 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
         return Ok(Vec::new());
     }
     let filter = table.map(|t| format!(" WHERE tbl = {}", crate::auth::quote(t))).unwrap_or_default();
-    let response = run(database, &format!("SELECT tbl, name, command, permissive, roles, using_expr, check_expr FROM {POLICY_TABLE}{filter}"), tx).await?;
+    let sql = format!("SELECT tbl, name, command, permissive, roles, using_expr, check_expr FROM {POLICY_TABLE}{filter}");
+    let response = Box::pin(privileges::as_of_now(database, tx, run(database, &sql, tx))).await?;
     if response.first() != Some(&2) {
         return Ok(Vec::new());
     }
@@ -1149,7 +1150,7 @@ async fn partition_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result
         return Ok(out);
     }
     let sql = format!("SELECT name, parent FROM {} WHERE parent <> ''", dp::PART_TABLE);
-    for row in dp::rows(database, &sql, tx).await? {
+    for row in Box::pin(privileges::as_of_now(database, tx, dp::rows(database, &sql, tx))).await? {
         if let [name, parent] = row.as_slice() {
             out.insert(name.to_ascii_lowercase(), parent.clone());
         }

@@ -1029,7 +1029,7 @@ mod cache {
     use dashmap::DashMap;
 
     use super::AclRow;
-    use crate::core::mvcc::{TxId, TxOutcome};
+    use crate::core::mvcc::TxId;
 
     static ROWS: std::sync::LazyLock<DashMap<u64, StdArc<Vec<AclRow>>>> = std::sync::LazyLock::new(DashMap::new);
     static PENDING: std::sync::LazyLock<DashMap<u64, Vec<TxId>>> = std::sync::LazyLock::new(DashMap::new);
@@ -1049,7 +1049,9 @@ mod cache {
     pub(super) fn settled(db: &crate::core::database::Database) -> Option<u64> {
         if let Some(mut p) = PENDING.get_mut(&db.id) {
             let before = p.len();
-            p.retain(|t| db.transactions.outcome(*t) == TxOutcome::InProgress);
+            // (One that has committed and is still listed as running: a load
+            // now would read, and keep, the rows as they were before it.)
+            p.retain(|t| db.transactions.unfinished(*t));
             if p.len() != before {
                 ROWS.remove(&db.id);
                 *GEN.entry(db.id).or_insert(0) += 1;
@@ -1092,7 +1094,17 @@ mod cache {
     }
 }
 
-/// The permission catalogue's generation, once the writers found finished
+/// Runs `fut`, a read of a catalogue that says who may do what, as of now: a
+/// block that keeps one snapshot is held to the grants, policies and views of
+/// this moment, as in PostgreSQL, and still sees what it changed itself. The
+/// statement's own snapshot is not taken by it.
+pub(crate) async fn as_of_now<F: std::future::Future>(database: &Arc<Database>, tx: Option<TxId>, fut: F) -> F::Output {
+    let _now = tx.and_then(|tx| database.transactions.unpinned(tx));
+    crate::core::rql::statement_snapshot::apart(fut).await
+}
+
+/// The generation of the permission catalogue, the policies and the views,
+/// once the writers found finished
 /// have been counted (see `cache::settled`): equal across two calls, the
 /// committed rows have not changed between them, so a decision made from
 /// them still holds. An uncommitted write bumps it too (harmless: a reload
@@ -1103,8 +1115,9 @@ pub fn settled_generation(database: &Database) -> u64 {
     cache::generation(database.id)
 }
 
-/// A write to the permission catalogue made outside this module (a
-/// replicated statement): the cache treats it as its own.
+/// A write to the permission catalogue, the policies or the views, by
+/// whatever made it (a replicated statement too): it counts as one of this
+/// module's.
 pub fn note_catalogue_write(database: u64, tx: TxId) {
     cache::wrote(database, Some(tx));
 }
@@ -1174,13 +1187,14 @@ pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<s
     if !database.has_table(ACL_TABLE) {
         return Ok(std::sync::Arc::new(Vec::new()));
     }
-    if tx.is_none()
-        && let Some(rows) = cache::get(database)
-    {
+    // While nobody is writing them the committed rows are what everyone is
+    // held to, a block with an older snapshot too.
+    if let Some(rows) = cache::get(database) {
         return Ok(rows);
     }
+    let tx = tx.filter(|_| cache::settled(database).is_none());
     let seen = cache::generation(database.id);
-    let rows = load_uncached(database, tx).await?;
+    let rows = as_of_now(database, tx, load_uncached(database, tx)).await?;
     if tx.is_none() {
         cache::put(database, &rows, seen);
     }
@@ -1216,19 +1230,7 @@ pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclR
     if !database.has_table(ACL_TABLE) {
         return Ok(Vec::new());
     }
-    // A statement's own transaction may hold uncommitted grants: it reads
-    // them itself. Only the committed view is cached.
-    if tx.is_none()
-        && let Some(rows) = cache::get(database)
-    {
-        return Ok((*rows).clone());
-    }
-    let seen = cache::generation(database.id);
-    let rows = load_uncached(database, tx).await?;
-    if tx.is_none() {
-        cache::put(database, &rows, seen);
-    }
-    Ok(rows)
+    load_shared(database, tx).await.map(|rows| (*rows).clone())
 }
 
 async fn load_uncached(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclRow>, String> {

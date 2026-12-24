@@ -724,7 +724,7 @@ pub async fn load(
         None => String::new(),
     };
     let sql = format!("SELECT name, kind, definition, columns, deps FROM {VIEW_TABLE}{filter}");
-    let response = run(database, &sql, tx).await?;
+    let response = crate::core::rql::privileges::as_of_now(database, tx, run(database, &sql, tx)).await?;
     if response.first() != Some(&2) {
         return Ok(Vec::new());
     }
