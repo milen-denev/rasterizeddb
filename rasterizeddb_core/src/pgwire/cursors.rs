@@ -10,6 +10,8 @@
 //! bytes stay in memory, what is past them goes to a file with no name in the
 //! database's directory: a plain read's rows arrive in chunks
 //! (`result_stream`), so a large table is not held whole.
+//! A large result's order and distinct rows are made over that file
+//! ([`by_file`]).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,6 +25,9 @@ use crate::core::sql_scan::{after_leading_comments, is_identifier_byte, skip_com
 
 // ---------------------------------------------------------------- the text
 
+/// The order and the distinct rows of a large result.
+pub(super) mod by_file;
+
 /// How a `FETCH` or `MOVE` goes; a count of `None` is `ALL`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Way {
@@ -32,7 +37,7 @@ pub(super) enum Way {
     Relative(i64),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Declare<'a> {
     name: String,
     binary: bool,
@@ -683,6 +688,7 @@ impl Drop for OnDisk {
 }
 
 /// A customer's database on a shared server.
+#[derive(Clone, Copy)]
 struct Shared {
     database: u64,
     /// Bytes all its cursors may hold in files: its storage limit, and no
@@ -701,6 +707,8 @@ struct Fill {
     /// Bytes it may hold in memory.
     room: u64,
     dir: Option<PathBuf>,
+    /// The rows are ordered before they are kept.
+    runs: Option<Box<by_file::Runs>>,
 }
 
 impl Fill {
@@ -710,17 +718,23 @@ impl Fill {
         let mut end = at;
         for span in serialized_rows(&bytes[at..]) {
             let span = span.map_err(|e| format!("internal error: damaged result ({e})"))?;
-            self.waiting.extend_from_slice(span);
-            self.rows += 1;
-            end += span.len();
-            if self.waiting.len() >= BLOCK {
-                self.put()?;
+            match &mut self.runs {
+                Some(runs) => runs.add(span)?,
+                None => self.add(span)?,
             }
+            end += span.len();
             if end - at >= TURN {
                 return Ok(end);
             }
         }
         Ok(bytes.len())
+    }
+
+    /// Takes one row.
+    fn add(&mut self, row: &[u8]) -> Result<(), String> {
+        self.waiting.extend_from_slice(row);
+        self.rows += 1;
+        if self.waiting.len() >= BLOCK { self.put() } else { Ok(()) }
     }
 
     /// Puts the waiting rows where they stay.
@@ -1558,7 +1572,14 @@ where
     }
     state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
     match parsed {
-        Statement::Declare(what) => declare(database, state, stream, stmt, what).await,
+        Statement::Declare(what) => {
+            let mut by_file = true;
+            declare(database, state, stream, stmt, what.clone(), &mut by_file).await?;
+            if !by_file {
+                Box::pin(declare(database, state, stream, stmt, what, &mut by_file)).await?;
+            }
+            Ok(())
+        }
         Statement::Fetch { name, way, moving }
             if !state.cursors.open.contains_key(&name) && names_portal(state, &name) =>
         {
@@ -1655,12 +1676,16 @@ fn run_query<'a>(
     Box::pin(run_statement(database, state, sink, query, KEEP, false, None))
 }
 
+/// Opens the cursor `what` says. `may` says whether its rows may be ordered
+/// over their file ([`by_file`]); set to `false`, nothing was answered: it is
+/// to be asked again so.
 async fn declare<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     stmt: &str,
     what: Declare<'_>,
+    may: &mut bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1687,12 +1712,18 @@ where
     }
 
     let Rows { query, mut rows_of, hidden } = rows_named(database, state, what.query).await?;
-    let fill = StdArc::new(Mutex::new(Fill {
+    let ordered = match *may {
+        true => Box::pin(by_file::plan(database, state, query.as_deref().unwrap_or(what.query), hidden)).await,
+        false => None,
+    };
+    let mut fill = Fill {
         room: state.cursors.room(),
         dir: database.location.as_ref().map(PathBuf::from),
         shared,
         ..Fill::default()
-    }));
+    };
+    fill.runs = ordered.as_ref().map(|plan| Box::new(by_file::Runs::new(plan, &fill)));
+    let fill = StdArc::new(Mutex::new(fill));
     // An error's position is found in the query, and counted from the start
     // of the whole.
     let (whole, base) = (std::mem::take(&mut state.error_text), state.error_base);
@@ -1703,7 +1734,7 @@ where
     let kept_result = state.native_result.take();
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     // Its rows are the client's.
-    let query = query.as_deref().unwrap_or(what.query);
+    let query = ordered.as_ref().map(|plan| plan.query.as_str()).or(query.as_deref()).unwrap_or(what.query);
     // An error at a row waits for the `FETCH`, but for a cursor that is kept
     // past its block, and where a function may have written before it: that
     // is undone with the block alone.
@@ -1734,6 +1765,12 @@ where
         };
     }
 
+    // The query as it is written may give rows before the one that fails.
+    if ordered.is_some() && (early.is_some() || late.is_some()) {
+        state.statement_failed = false;
+        *may = false;
+        return Ok(());
+    }
     if let Some((code, message)) = early {
         state.statement_failed = false;
         let columns = match of_a_row(what.query, &message) {
@@ -1760,6 +1797,11 @@ where
 
     // What the query said: its notices and its error are the client's.
     let said = sink.into_inner();
+    // Rows sent as text have no values to order by.
+    if ordered.is_some() && !state.statement_failed && messages(&said).any(|(tag, _)| tag == b'D') {
+        *may = false;
+        return Ok(());
+    }
     let mut description = None;
     let mut texts: Vec<&[u8]> = Vec::new();
     let mut failed = false;
@@ -1791,6 +1833,14 @@ where
         return fail_statement(state, stream, "0A000", "the result of this statement cannot be read through a cursor").await;
     };
 
+    let runs = locked(&fill).runs.take();
+    if let Some(runs) = runs {
+        let mut into = std::mem::take(&mut *locked(&fill));
+        if let Err(message) = Box::pin(runs.finish(&mut into)).await {
+            return fail_statement(state, stream, code_of(&message), &message).await;
+        }
+        *locked(&fill) = into;
+    }
     let kept = {
         let mut fill = locked(&fill);
         let texts_kept = keep_texts(&mut fill, &texts, said.len(), columns_at(&description).len());
@@ -1802,19 +1852,20 @@ where
     };
     kept.description = description;
     kept.failure = failure;
-    if hidden > 0 {
+    let own = hidden + ordered.as_ref().map_or(0, |plan| plan.added);
+    if own > 0 {
         let columns = columns_at(&kept.description);
-        let shown = columns.len().saturating_sub(hidden);
+        let shown = columns.len().saturating_sub(own);
         // (Past the format, the last of what follows a column's name.)
         kept.description.truncate(shown.checked_sub(1).map_or(2, |last| columns[last] + 18));
         kept.description[..2].copy_from_slice(&(shown as u16).to_be_bytes());
-        kept.hidden = hidden;
+        kept.hidden = own;
     }
     // The columns a `*` gave are found by name.
     if let RowsOf::Tables { tables, .. } = &mut rows_of
         && kept.count > 0
     {
-        let shown = kept.fields.len().saturating_sub(hidden);
+        let shown = kept.fields.len().saturating_sub(own);
         for (column, at) in tables.iter_mut().flat_map(|t| &mut t.columns) {
             *at = match hidden {
                 0 => kept.fields.iter().position(|(name, _)| name == column).unwrap_or(usize::MAX),
