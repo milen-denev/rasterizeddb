@@ -168,4 +168,18 @@ async fn a_violation_tells_the_whole_names() {
             r#"ch-1: new row for relation "c"d" violates check constraint "ch-1""#,
         ]
     );
+    // A value that reads as a stored name is told as it is, to the client and
+    // to a handler.
+    let e = sqlx::query("SELECT 'a_0x20_b'::int").execute(&pool).await.expect_err("not a number");
+    assert_eq!(e.as_database_error().expect("the server's").message(), r#"invalid input syntax for type integer: "a_0x20_b""#);
+    sqlx::query(
+        "DO $$ BEGIN PERFORM 'a_0x20_b'::int; EXCEPTION WHEN OTHERS THEN INSERT INTO told VALUES ('value', SQLERRM); END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("handled");
+    assert_eq!(
+        names(&pool, "SELECT b FROM told WHERE a = 'value'").await,
+        [r#"invalid input syntax for type integer: "a_0x20_b""#]
+    );
 }

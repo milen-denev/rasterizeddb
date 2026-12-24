@@ -24407,6 +24407,45 @@ pub(crate) fn field_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\0') { text.replace('\0', "\\0").into() } else { text.into() }
 }
 
+/// An error's `message` with the names in it as the client wrote them (a name
+/// is stored with stand-ins, `sql_scan::shown_spaces`). A value it quotes is
+/// the client's own text, and stays as it is: `'a_0x20_b'::int` was told as
+/// `invalid input syntax for type integer: "a b"`.
+pub(crate) fn names_as_written<'m>(message: &'m str, sqlstate: &str) -> std::borrow::Cow<'m, str> {
+    use crate::core::sql_scan::shown_spaces;
+    if !message.contains("_0x") {
+        return message.into();
+    }
+    // `invalid input value for enum e: "value"`.
+    if sqlstate.starts_with("22")
+        && let Some(at) = [": \"", ": '"].iter().filter_map(|lead| message.find(lead)).min()
+    {
+        return format!("{}{}", shown_spaces(&message[..at]), &message[at..]).into();
+    }
+    // `... "f": key (a)=(value) is not present in table "p"`.
+    if sqlstate == "23503"
+        && let Some(at) = message.find(")=(")
+        && let Some(end) = message.rfind(") is ")
+        && at < end
+    {
+        return format!("{}{}{}", shown_spaces(&message[..at]), &message[at..end], shown_spaces(&message[end..])).into();
+    }
+    // `... "t_pkey" (row 1 already holds it): a = 'value', b = 2`.
+    if sqlstate == "23505"
+        && let Some(at) = message.find(" already holds it): ")
+    {
+        let mut out = shown_spaces(&message[..at]).into_owned();
+        for (i, part) in message[at..].split('\'').enumerate() {
+            if i > 0 {
+                out.push('\'');
+            }
+            out.push_str(&if i % 2 == 0 { shown_spaces(part) } else { part.into() });
+        }
+        return out.into();
+    }
+    shown_spaces(message)
+}
+
 /// A `NoticeResponse` for a notice the engine raised: severity (localised
 /// `S` and non-localised `V`), SQLSTATE and message.
 async fn send_engine_notice<S>(stream: &mut S, notice: &crate::core::notice::Notice) -> io::Result<()>
@@ -24523,7 +24562,7 @@ where
     let stored = message;
     let shown = |name: &str| field_text(&crate::core::sql_scan::shown_spaces(name)).into_owned();
     // A name stored with its spaces stood in for, as the client wrote it.
-    let message = crate::core::sql_scan::shown_spaces(message);
+    let message = names_as_written(message, sqlstate);
     let message = field_text(&message);
     let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
@@ -27275,6 +27314,27 @@ mod mission_critical_parse_tests {
 #[cfg(test)]
 mod foreign_key_field_tests {
     use super::foreign_key_fields;
+
+    #[test]
+    fn an_errors_names_are_as_written_and_its_values_as_they_are() {
+        for (code, message, told) in [
+            ("22P02", r#"invalid input syntax for type integer: "a_0x20_b""#, r#"invalid input syntax for type integer: "a_0x20_b""#),
+            ("22P02", r#"invalid input value for enum m_0x20_d: "a_0x20_b""#, r#"invalid input value for enum m d: "a_0x20_b""#),
+            (
+                "23503",
+                r#"insert or update on table "c_0x20_c" violates foreign key constraint "x_0x2d_y": key (f_0x20_f)=(a_0x20_b) is not present in table "p_0x20_p""#,
+                r#"insert or update on table "c c" violates foreign key constraint "x-y": key (f f)=(a_0x20_b) is not present in table "p p""#,
+            ),
+            (
+                "23505",
+                r#"duplicate key value violates unique constraint "p_0x20_p_pkey" (row 1 already holds it): k_0x20_k = 'a_0x20_b''_0x20_', l_0x20_l = 2"#,
+                r#"duplicate key value violates unique constraint "p p_pkey" (row 1 already holds it): k k = 'a_0x20_b''_0x20_', l l = 2"#,
+            ),
+            ("42P01", r#"relation "p_0x20_p" does not exist"#, r#"relation "p p" does not exist"#),
+        ] {
+            assert_eq!(names_as_written(message, code), told, "{code}");
+        }
+    }
 
     #[test]
     fn a_foreign_key_violation_is_split_as_postgresql_sends_it() {

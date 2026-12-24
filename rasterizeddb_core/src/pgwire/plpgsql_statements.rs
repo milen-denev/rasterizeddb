@@ -544,13 +544,14 @@ pub(super) fn untake(vars: &mut Vars, names: Vec<String>) {
 /// message, and the further fields a `RAISE` gave it or a broken constraint
 /// and a number too large have. The names in them are as the client wrote
 /// them, cut out while they are as stored, where no quote is inside one: a
-/// handler that asked CONSTRAINT_NAME of "f-k" read `f_0x2d_k`.
+/// handler that asked CONSTRAINT_NAME of "f-k" read `f_0x2d_k`. The values are
+/// as they are ([`super::names_as_written`]).
 pub(super) fn told(code: &str, message: &str) -> (String, notice::Fields) {
     if let Some((_, fields)) = notice::raised(message) {
         return (message.to_string(), fields);
     }
     let message = without_code(message, code);
-    let as_written = |text: &str| crate::core::sql_scan::shown_spaces(text).into_owned();
+    let as_written = |text: &str| super::names_as_written(text, code).into_owned();
     if code == "22003"
         && let Some(rest) = message.strip_prefix("numeric field overflow: a field with ")
     {
@@ -955,6 +956,14 @@ mod tests {
                 (b'D', "Key (a)=(5) is not present in table \"p\"1\".".to_string()),
             ]
         );
+        // A value that reads as a stored name is the client's own text.
+        let (_, fields) = told(
+            "23503",
+            r#"insert or update on table "c" violates foreign key constraint "f": key (a_0x20_b)=(a_0x20_b) is not present in table "p""#,
+        );
+        assert!(fields.contains(&(b'D', r#"Key (a b)=(a_0x20_b) is not present in table "p"."#.into())), "{fields:?}");
+        let message = r#"invalid input syntax for type integer: "a_0x20_b""#;
+        assert_eq!(told("22P02", message), (message.to_string(), Vec::new()));
         assert_eq!(told("22012", "22012: division by zero"), ("division by zero".to_string(), Vec::new()));
     }
 
