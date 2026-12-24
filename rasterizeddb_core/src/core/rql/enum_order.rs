@@ -1779,7 +1779,9 @@ impl<'a> Pass<'a> {
         let c = self.close[open];
         let mut prim = Prim::other(self.bytes(start, c + 1));
         prim.name = Some(name.clone());
-        if self.is_query(open + 1, c) {
+        // `max((SELECT e …))` is given a value, `ANY ((SELECT e …))` a query.
+        let of_a_query = matches!(name.as_str(), "any" | "all" | "some" | "array" | "exists") || !self.punct(open + 1, '(');
+        if of_a_query && self.is_query(open + 1, c) {
             let outputs = self.statement(open + 1, c, scope)?;
             if matches!(name.as_str(), "any" | "all" | "some")
                 && !outputs.distinct

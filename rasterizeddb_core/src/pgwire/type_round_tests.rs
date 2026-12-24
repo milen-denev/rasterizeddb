@@ -67,11 +67,26 @@ const ENUMS: &[&str] = &[
     "INSERT INTO ta VALUES (1, 'happy', '{happy,sad}'), (2, 'sad', '{sad,happy}'), (3, 'ok', '{ok}'), (4, NULL, NULL), (5, 'ok', '{sad}')",
 ];
 
+/// Where another check of the row breaks, it is the one named: an enum
+/// column's NULL is no value, and an array of labels none that is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enum_s_null_beside_a_broken_check_is_no_value() {
+    let broken = "!23514 new row for relation \"ec\" violates check constraint \"ec_n_check\"";
+    answers(&["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TABLE ec (id int, e mood, a mood[], n int CHECK (n > 0)){u}"], &[
+        ("INSERT INTO ec (id, n) VALUES (1, 0)", broken),
+        ("INSERT INTO ec VALUES (1, NULL, '{ok}', 0)", broken),
+        ("INSERT INTO ec (id, a, n) SELECT 1, '{ok,sad}'::mood[], 0", broken),
+        ("SELECT count(*) FROM ec", "0"),
+    ])
+    .await;
+}
+
 /// An array of an enum goes by its labels' declared order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_array_of_an_enum_goes_by_the_labels_order() {
     answers(ENUMS, &[
         ("SELECT id FROM ta ORDER BY a, id", "5 / 2 / 3 / 1 / 4"),
+        ("SELECT max((SELECT e FROM ta WHERE id = 1)), pg_typeof((SELECT e FROM ta WHERE id = 1))", "happy|mood"),
         ("SELECT id FROM ta ORDER BY a DESC, id", "4 / 1 / 3 / 2 / 5"),
         ("SELECT min(a), max(a) FROM ta", "{sad}|{happy,sad}"),
         ("SELECT id FROM ta WHERE a > '{ok}'", "1"),
