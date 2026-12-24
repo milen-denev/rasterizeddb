@@ -107,7 +107,17 @@ fn marks_of(manifest: &Manifest) -> Vec<(String, u64)> {
 
 /// How long `SHOW BACKUPS` waits for the copy's catalogue when no copy was
 /// made since the start.
-const READ_COPY_WITHIN: Duration = Duration::from_secs(5);
+const READ_COPY_WITHIN: Duration = Duration::from_secs(1);
+
+/// What `SHOW BACKUPS` knows of the second copy.
+#[derive(Debug, Clone)]
+pub enum CopyHolds {
+    NotConfigured,
+    /// Why nothing is known of it, in words for the row.
+    Unknown(&'static str),
+    /// Its objects, by their keys in the backup.
+    Objects(Arc<HashSet<String>>),
+}
 
 #[derive(Default)]
 pub(super) struct CopyState {
@@ -163,11 +173,12 @@ impl BackupService {
 
     /// The objects the second copy holds, by their keys in the backup. Its
     /// catalogue is read for it when no copy was made since the start.
-    /// `None`: no second copy is configured, or it did not answer.
-    pub async fn copy_holds(&self) -> Option<Arc<HashSet<String>>> {
-        let target = self.config.options.copy.as_ref()?;
+    pub async fn copy_holds(&self) -> CopyHolds {
+        let Some(target) = self.config.options.copy.as_ref() else {
+            return CopyHolds::NotConfigured;
+        };
         if let Some(held) = self.copy.held.lock().clone() {
-            return Some(held);
+            return CopyHolds::Objects(held);
         }
         let read = async {
             let config = target.config(&self.config);
@@ -186,14 +197,14 @@ impl BackupService {
         };
         match tokio::time::timeout(READ_COPY_WITHIN, read).await {
             // A copy made meanwhile knows better.
-            Ok(Ok(held)) => Some(self.copy.held.lock().get_or_insert_with(|| Arc::new(held)).clone()),
+            Ok(Ok(held)) => CopyHolds::Objects(self.copy.held.lock().get_or_insert_with(|| Arc::new(held)).clone()),
             Ok(Err(e)) => {
                 debug!("The catalogue of the backup copy could not be read: {e}");
-                None
+                CopyHolds::Unknown("the second copy could not be read")
             }
             Err(_) => {
                 debug!("The catalogue of the backup copy did not arrive within {}s", READ_COPY_WITHIN.as_secs());
-                None
+                CopyHolds::Unknown("the second copy did not answer")
             }
         }
     }
