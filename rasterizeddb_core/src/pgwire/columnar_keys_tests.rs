@@ -845,6 +845,45 @@ async fn writes_with_triggers_or_policies_wait_for_the_row() {
     }
 }
 
+/// A triggered write whose `SET` or `WHERE` calls a function that reads a
+/// table: its rows are locked apart from the search. Where the row executor may
+/// not read the table no row is locked, and the write goes on as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggered_write_that_calls_a_function_locks_its_rows() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE cf_o (id INT PRIMARY KEY, w INT)",
+        "INSERT INTO cf_o VALUES (1, 10), (2, 20)",
+        "CREATE TABLE cf (id INT, n INT) USING column_only",
+        "INSERT INTO cf VALUES (1, 0), (2, 0), (3, 0)",
+        "CREATE FUNCTION cf_sql(int) RETURNS int LANGUAGE sql AS 'SELECT w FROM cf_o WHERE id = $1'",
+        "CREATE FUNCTION cf_pl(int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN SELECT w INTO r FROM cf_o WHERE id = $1; RETURN r; END $$",
+        "CREATE FUNCTION cf_t() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER cf_t BEFORE UPDATE OR DELETE ON cf FOR EACH ROW EXECUTE FUNCTION cf_t()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    move_now(&db, "cf").await;
+    let rows = "SELECT string_agg(id || ':' || n, ',' ORDER BY id) FROM cf";
+    for (sql, tag, want) in [
+        ("UPDATE cf SET n = cf_sql(id) WHERE id = 1", "UPDATE 1", "1:10,2:0,3:0"),
+        ("UPDATE cf SET n = cf_pl(id) WHERE id = 2", "UPDATE 1", "1:10,2:20,3:0"),
+        ("UPDATE cf SET n = n + 1 WHERE cf_pl(id) = 20", "UPDATE 1", "1:10,2:21,3:0"),
+        ("DELETE FROM cf WHERE cf_sql(id) = 10", "DELETE 1", "2:21,3:0"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, tag, "{sql}");
+        assert_eq!(one(&db, &mut s, rows).await, want, "{sql}");
+    }
+    let locked = || db.schema_view("cf").is_some_and(|view| super::trigger_exec::locked_by_values(view.schema()));
+    assert!(locked());
+    let refused = crate::core::columnar::exec::fallback::refused_for_tests;
+    refused().lock().unwrap().insert("cf".to_string());
+    assert!(!locked());
+    refused().lock().unwrap().remove("cf");
+}
+
 /// A key over a column that was added with a `DEFAULT`: the row groups there
 /// before have its value in memory alone, and hold their keys as others do.
 #[tokio::test(flavor = "multi_thread")]

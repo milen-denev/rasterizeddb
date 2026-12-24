@@ -3440,7 +3440,11 @@ async fn fire_write(
                             crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?
                         }
                         None if locked_by_values(schema) => {
-                            let alone = !nested && (event == Event::Update || state.principal.may_administer());
+                            // (A function that reads a table makes the search
+                            // one of several, which no `FOR UPDATE` takes.)
+                            let alone = !nested
+                                && (event == Event::Update || state.principal.may_administer())
+                                && crate::core::rql::functions::called_routines(database, &search).is_empty();
                             Box::pin(read_by_values(database, state, table, schema, fields, &search, alone)).await?
                         }
                         None => read_fresh(database, state, &search).await?,
@@ -4901,10 +4905,14 @@ async fn locked_then_read(
 }
 
 /// Whether the rows of a table of `schema`, which has no key to name one by,
-/// are locked by their values: a column-only table's (`executor::lock_columns`).
+/// are locked by their values: a column-only table's (`executor::lock_columns`),
+/// where the row executor may read it too. (Without that a lock may be refused
+/// that the write itself does without.)
 pub(super) fn locked_by_values(schema: &crate::core::row::schema::TableSchema) -> bool {
     #[cfg(feature = "columnar")]
-    return schema.special.is_column_only() && crate::core::row::identifying_key::exact_columns_key(schema).is_some();
+    return schema.special.is_column_only()
+        && crate::core::row::identifying_key::exact_columns_key(schema).is_some()
+        && crate::core::columnar::exec::fallback::scans(&schema.name);
     #[cfg(not(feature = "columnar"))]
     {
         let _ = schema;
