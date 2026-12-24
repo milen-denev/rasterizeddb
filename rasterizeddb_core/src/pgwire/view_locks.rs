@@ -1576,9 +1576,17 @@ async fn locked_rows(
     loop {
         let ran = match Box::pin(take(state, &locks, &query, &mut held)).await? {
             Ok(taken) => {
-                let read = Box::pin(read_again(state, &locks, &query, &taken, &held, result_formats, omit_description));
-                // The rows are counted and read as they are at one moment.
-                if by_values { crate::core::rql::statement_snapshot::scope(read).await? } else { read.await? }
+                // Rows without a key are counted and read as they are at one
+                // moment, and those that were skipped are not among them.
+                let passed = if by_values { Box::pin(passed(&locks, &query)).await } else { Ok(Vec::new()) };
+                match passed {
+                    Ok(passed) => {
+                        let read = read_again(state, &locks, &query, &taken, &held, !passed.is_empty(), result_formats, omit_description);
+                        let read = Box::pin(passing_over(passed, read));
+                        if by_values { crate::core::rql::statement_snapshot::scope(read).await? } else { read.await? }
+                    }
+                    Err(e) => Err(failure(e)),
+                }
             }
             Err(e) => Err(e),
         };
@@ -1592,19 +1600,73 @@ async fn locked_rows(
     }
 }
 
+/// A table's mark, by which a query is told to pass over its held rows.
+type Mark = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// The column-only tables `query` locks with `SKIP LOCKED`, to be read without
+/// the rows other transactions hold: those are not told from a locked one that
+/// is equal by their values. None where one of them may be read a second time,
+/// by the query or by a view in it, for that is to see every row.
+#[cfg(feature = "columnar")]
+async fn passed(locks: &Locks<'_>, query: &Exported) -> Result<Vec<Mark>, String> {
+    use crate::core::mvcc::table_locks::TableMode;
+    if locks.lock.behaviour != LockWait::Skip || locks.held.is_some() {
+        return Ok(Vec::new());
+    }
+    let text = query.query(&query.list, "", true, &query.cut);
+    let read: Vec<String> = lock_set::relation_references(&text).into_iter().map(|r| r.name).collect();
+    if read.iter().any(|name| locks.database.schema_view(name).is_none()) {
+        return Ok(Vec::new());
+    }
+    let mut marks = Vec::new();
+    for base in locks.bases.iter().filter(|base| base.by_values) {
+        let mut own: Vec<&String> = base.partitions.iter().collect();
+        let of = |name: &&String| name.eq_ignore_ascii_case(&base.table) || own.iter().any(|p| p.eq_ignore_ascii_case(name));
+        if read.iter().filter(of).count() != 1 {
+            return Ok(Vec::new());
+        }
+        if own.is_empty() {
+            own.push(&base.table);
+        }
+        for name in own {
+            match Box::pin(locks.database.relation_for(name, crate::core::mvcc::owner::current(), TableMode::AccessShare)).await? {
+                Some(crate::core::database::Relation::Plain(table)) => marks.push(table.writer_mark().clone()),
+                _ => return Ok(Vec::new()),
+            }
+        }
+    }
+    Ok(marks)
+}
+
+#[cfg(not(feature = "columnar"))]
+async fn passed(_: &Locks<'_>, _: &Exported) -> Result<Vec<Mark>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(feature = "columnar")]
+use crate::core::rql::statement_snapshot::passing_over;
+
+#[cfg(not(feature = "columnar"))]
+fn passing_over<F: std::future::Future>(_: Vec<Mark>, f: F) -> F {
+    f
+}
+
 /// The rows of `query` that `taken` names, which are locked: those `held`
-/// counts.
+/// counts. `passes`: it is read without those other transactions hold
+/// ([`passed`]).
+#[allow(clippy::too_many_arguments)]
 async fn read_again(
     state: &mut SessionState,
     locks: &Locks<'_>,
     query: &Exported,
     taken: &[Tuple],
     held: &Held,
+    passes: bool,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
     let by_values = locks.bases.iter().any(|base| base.by_values);
-    if by_values && let Err(e) = Box::pin(all_held(state, locks, taken, held)).await? {
+    if by_values && let Err(e) = Box::pin(all_held(state, locks, taken, held, passes)).await? {
         return Ok(Err(e));
     }
     // (Rows without a key are named by many values each.)
@@ -1926,9 +1988,10 @@ fn same(key: &[Option<String>]) -> Tuple {
 }
 
 /// Refuses rows of a table without a key when more of them are there than are
-/// locked: an equal one that came since, or, with `SKIP LOCKED`, that another
-/// transaction holds. Which of them the query would give is not known.
-async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], held: &Held) -> io::Result<Result<(), Failure>> {
+/// locked: an equal one that came since, or, with `SKIP LOCKED` where such are
+/// not passed over (`passes`), that another transaction holds. Which of them
+/// the query would give is not known.
+async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], held: &Held, passes: bool) -> io::Result<Result<(), Failure>> {
     for (base, held) in locks.bases.iter().zip(held).filter(|(base, _)| base.by_values) {
         let own = base.own();
         let mut seen: HashSet<&[Option<String>]> = HashSet::new();
@@ -1957,7 +2020,7 @@ async fn all_held(state: &mut SessionState, locks: &Locks<'_>, taken: &[Tuple], 
             if there.iter().all(|(row, n)| held.get(row).is_some_and(|held| held >= n) || !wanted.contains(&same(row))) {
                 continue;
             }
-            if locks.lock.behaviour != LockWait::Skip {
+            if passes || locks.lock.behaviour != LockWait::Skip {
                 return Ok(Err((AGAIN.into(), "could not serialize access due to concurrent update".into())));
             }
             let message = format!(

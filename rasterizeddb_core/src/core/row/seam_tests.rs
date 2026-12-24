@@ -76,6 +76,8 @@ const SCHEMA_ONLY: &[&str] = &[
     "stream_database",
     "shard_database",
     "stream_layout",
+    // What an UPDATE assigns a row it is given, held to the schema's limits.
+    "assign_to",
     // A loaded row's text lengths, held to the schema's limits.
     "hold_loaded",
     // Whether a clause fixes a key by equality: read from the clause and

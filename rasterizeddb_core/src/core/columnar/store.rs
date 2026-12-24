@@ -55,6 +55,7 @@ pub(crate) mod apart;
 pub(crate) mod fills;
 pub(crate) mod keys;
 pub(crate) mod leave;
+pub(crate) mod regroup;
 pub(crate) mod carried;
 #[cfg(feature = "sharding_raft")]
 pub mod named;
@@ -1771,6 +1772,9 @@ pub struct Taken {
     /// the rows of the row files before any of these is written there, and
     /// takes each of these as it is.
     pub chosen: bool,
+    /// Whether these are the rows the condition holds for, and not all there
+    /// are, still to be asked it.
+    exact: bool,
     /// The rows of each group: a bit for each, not the byte a condition gives
     /// it, for they are held while millions of rows are written.
     hits: std::vec::IntoIter<(std::sync::Arc<GroupMeta>, Rows)>,
@@ -1817,8 +1821,9 @@ impl Taken {
 /// cannot be asked so brings every row, for a table of up to
 /// [`BROUGHT_MOST`], and is refused for a larger one.
 ///
-/// With `named` they are the rows those keys name instead, and none when a key
-/// has no row here nor in the row files ([`waiting_named`], asked before).
+/// With `named` they are the rows those keys name instead, of those `written`
+/// holds for if it is given, and none when a key has no row here nor in the
+/// row files ([`waiting_named`], asked before).
 ///
 /// Here the rows are found and deleted from their groups, and what is still
 /// to be written is given back ([`Taken::write`]). Every conflict with
@@ -1853,10 +1858,12 @@ pub async fn mark_out(
         refuse_moved(&**table, &mut state, visibility)?;
     }
     let mut chosen = written.is_some_and(|(condition, _)| answers_anew(condition));
-    let hits = match (written, named) {
-        (_, Some(named)) => rows_named(&**table, named, visibility).await?,
+    let mut exact = true;
+    let mut named = named;
+    let hits = match (written, named.as_deref_mut()) {
+        (None, Some(named)) => rows_named(&**table, named, visibility).await?,
         (None, None) => every_row(seen(&**table, visibility).await?),
-        (Some((condition, alias)), None) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
+        (Some((condition, alias)), _) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
             Ok(hits) => hits,
             Err(e) if e.starts_with("0A000") => {
                 let asked = match by_row {
@@ -1872,6 +1879,7 @@ pub async fn mark_out(
                             return Err(io::Error::new(io::ErrorKind::Unsupported, e));
                         }
                         chosen = false;
+                        exact = false;
                         all
                     }
                 }
@@ -1879,6 +1887,16 @@ pub async fn mark_out(
             Err(e) => return Err(io::Error::other(e)),
         },
     };
+    let hits = match named {
+        Some(named) if written.is_some() => only_named(&**table, hits, named).await?,
+        _ => hits,
+    };
+    // Every column of a row is written again: one that a group of before 1.2.10
+    // was written without would be NULL from now on.
+    let live = group_fields(&table.schema.fields);
+    if let Some(field) = left_out(live.iter().map(|(f, _)| f), hits.iter().map(|(g, _, _)| g)) {
+        return Err(refuse_left_out(&table.schema.name, field));
+    }
     if !hits.is_empty() {
         // Out of the groups first: a row another transaction is taking is
         // this statement's conflict, before a row is written.
@@ -1899,7 +1917,7 @@ pub async fn mark_out(
             (g, rows)
         })
         .collect();
-    Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+    Ok(Taken { chosen, exact, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
 
 /// Rows to find by the values they hold in some columns, each of which
@@ -1908,8 +1926,13 @@ pub async fn mark_out(
 pub(crate) struct Named {
     fields: Vec<SchemaField>,
     scales: Vec<u32>,
-    /// Whether a row of each key was found.
-    keys: HashMap<Vec<u8>, bool>,
+    /// Of each key, how many of its rows are wanted and how many were found.
+    keys: HashMap<Vec<u8>, (u64, u64)>,
+    /// Whether no more rows of a key are taken than it was named times: of
+    /// rows that are equal in every column, any are as good as others. Else
+    /// every one is, however often it was named.
+    counted: bool,
+    /// The keys all wanted rows of were found.
     found: usize,
 }
 
@@ -1917,7 +1940,12 @@ impl Named {
     /// By the columns `fields`, whose NUMERIC cells in the table have the
     /// places `scales`.
     pub(crate) fn by(fields: Vec<SchemaField>, scales: Vec<u32>) -> Named {
-        Named { fields, scales, keys: HashMap::new(), found: 0 }
+        Named { fields, scales, keys: HashMap::new(), counted: false, found: 0 }
+    }
+
+    /// [`Named::by`] of as many rows of each key as it is named times.
+    pub(crate) fn counted(fields: Vec<SchemaField>, scales: Vec<u32>) -> Named {
+        Named { counted: true, ..Named::by(fields, scales) }
     }
 
     /// Names the rows with the values `cells`, whose NUMERIC cells have the
@@ -1929,10 +1957,19 @@ impl Named {
             Self::put(&mut key, field, *scale, (!null).then(|| cell.data.into_slice()));
         }
         let bytes = key.len() as u64 + 64;
-        if self.keys.insert(key, false).is_some() { 0 } else { bytes }
+        match self.keys.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut key) => {
+                key.get_mut().0 += u64::from(self.counted);
+                0
+            }
+            std::collections::hash_map::Entry::Vacant(key) => {
+                key.insert((1, 0));
+                bytes
+            }
+        }
     }
 
-    /// Whether some keys have no row yet.
+    /// Whether some keys have no row yet, or fewer than are wanted.
     pub(crate) fn missing(&self) -> bool {
         self.found < self.keys.len()
     }
@@ -1965,12 +2002,15 @@ impl Named {
         out.extend_from_slice(bytes);
     }
 
-    /// Whether the row whose key is in `key` is one of them.
+    /// Whether the row whose key is in `key` is one of them. Asked once of
+    /// each row, for it is counted.
     fn holds(&mut self, key: &[u8]) -> bool {
-        let Some(was) = self.keys.get_mut(key) else { return false };
-        if !std::mem::replace(was, true) {
-            self.found += 1;
+        let Some((wanted, have)) = self.keys.get_mut(key) else { return false };
+        if have == wanted {
+            return !self.counted;
         }
+        *have += 1;
+        self.found += usize::from(have == wanted);
         true
     }
 }
@@ -1978,6 +2018,19 @@ impl Named {
 /// The rows of column-only `table`'s row groups, as `visibility` sees them,
 /// that `named` names.
 async fn rows_named<S: StorageIO>(table: &Table<S>, named: &mut Named, visibility: &Visibility) -> io::Result<Vec<super::exec::Hits>> {
+    let every = seen(table, visibility).await?.into_iter().map(|(g, gone)| {
+        let left: Vec<bool> = (0..g.rows as usize).map(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i))).collect();
+        (g, left, gone)
+    });
+    only_named(table, every, named).await
+}
+
+/// Those of the rows `hits` that `named` names.
+async fn only_named<S: StorageIO>(
+    table: &Table<S>,
+    hits: impl IntoIterator<Item = super::exec::Hits>,
+    named: &mut Named,
+) -> io::Result<Vec<super::exec::Hits>> {
     let mut shape = RowShape::of(&table.schema.fields);
     shape.all.retain(|(f, _)| named.fields.iter().any(|k| k.write_order == f.write_order));
     // Where each of its columns is among a group's.
@@ -1988,16 +2041,15 @@ async fn rows_named<S: StorageIO>(table: &Table<S>, named: &mut Named, visibilit
     }
     let mut found = Vec::new();
     let (mut key, mut cell) = (Vec::new(), Vec::new());
-    for (g, gone) in seen(table, visibility).await? {
+    for (g, mut hit, gone) in hits {
         let bytes = read_group(&table.io_schema, &g).await?;
         let columns = shape.columns(&bytes, &g)?;
         drop(bytes);
-        let mut hit = vec![false; g.rows as usize];
         for (i, hit) in hit.iter_mut().enumerate() {
             if i % ASKED_AT_ONCE == 0 {
                 crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str()))?;
             }
-            if gone.as_ref().is_some_and(|bits| marks::bit(bits, i)) {
+            if !*hit {
                 continue;
             }
             key.clear();
@@ -2038,6 +2090,7 @@ pub(crate) async fn waiting_named<S: StorageIO>(
     let io_rows = table.io_rows()?.clone();
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     let mut found = std::collections::HashSet::new();
+    let mut others: Vec<(Vec<u8>, (u64, u64))> = Vec::new();
     let mut key = Vec::new();
     let mut at = 0;
     while at < slots {
@@ -2055,12 +2108,19 @@ pub(crate) async fn waiting_named<S: StorageIO>(
                 let held = cell(f).filter(|c| !null && c.column_type != DbType::NULL);
                 Named::put(&mut key, f, *scale, held.map(|c| c.data.into_slice()));
             }
-            if named.holds(&key) {
+            // Of equal rows, one the transaction holds already comes first:
+            // it would wait for another that somebody else holds.
+            if named.counted && !visibility.wrote(p.xmin) {
+                if named.keys.contains_key(&key) {
+                    others.push((key.clone(), (p.row_id(), p.xmin)));
+                }
+            } else if named.holds(&key) {
                 found.insert((p.row_id(), p.xmin));
             }
         }
         at += n;
     }
+    found.extend(others.into_iter().filter(|(key, _)| named.holds(key)).map(|(_, row)| row));
     Ok(found)
 }
 

@@ -150,9 +150,21 @@ change is that of the same change of a row table, plus reading the groups that c
 table whose every row is changed often is better a `columnar` one. The space of the old rows comes back
 when their groups are written again, in the background.
 
-An `UPDATE` changes about a million rows at a time, and writes what it has changed into column groups
-itself before it takes the next, so the rows that wait stay few however large it is. With `RETURNING`
-all the changed rows are held in memory, as on a row table.
+An `UPDATE` that matches 4,096 rows or more in column groups writes them from their groups into new
+ones, and none of them waits. It goes the way of the few rows above when something is to be done for
+each row:
+
+- the table has row triggers, or the statement has `RETURNING`;
+- it sets a column of a primary or unique key, of a foreign key or of a partition key;
+- it sets a column that a `CHECK` constraint reads, or one with a case-insensitive collation;
+- the table's changes are sent to a replication slot or to the other members of a Raft group;
+- a query has read `xmin` of the table.
+
+`SET CONFIG analytics.update_groups = off` turns this off. The stored values are the same either way.
+
+An `UPDATE` that goes that way changes about a million rows at a time, and writes what it has changed
+into column groups itself before it takes the next, so the rows that wait stay few however large it is.
+With `RETURNING` all the changed rows are held in memory, as on a row table.
 
 - A condition the columnar engine does not compute, such as one on a value inside a JSON document or
   on a case-insensitive column, is asked of the rows one by one. That is slower, and only the rows it
@@ -168,15 +180,19 @@ all the changed rows are held in memory, as on a row table.
 transaction's own. It differs from a row table, and from PostgreSQL, in this:
 
 - All four are exclusive: two sessions cannot hold `FOR SHARE` of one row at once.
-- Rows that are equal in every column (floating-point ones aside) are locked together.
+- Of rows that are equal in every column a query of the table alone locks as many as it read, as
+  PostgreSQL does. In a table with a floating-point, JSON, array or address column, or a `NUMERIC`
+  without a precision, and in a join, through a view or through a parent, rows that are equal in the
+  other columns are locked together.
 - A `REPEATABLE READ` transaction that writes a row another has locked since its snapshot gets
   `40001`, also when the other changed nothing.
 - With `RDB_COLUMN_ONLY_DELETE_MARKS=0`, or `analytics.delete_marks` off, whole groups are locked.
 - In a join, through a view and through a partitioned table, the query is read once to find the rows,
   they are locked by their values, and the query is read again. When more than 500 rows are locked and
   one column has a different value in each of them, that column alone names them.
-- `SKIP LOCKED` in a join, through a view or through a parent is refused (`0A000`) while another transaction
-  holds a row that is equal to one it would take. It is refused in a query of one table that names it twice. So is a lock in a join
+- `SKIP LOCKED` in a join, through a view or through a parent passes over the rows others hold. A query
+  that names the locked table twice, or that a row policy holds, is refused (`0A000`) while another transaction
+  holds a row that is equal to one it would take. A query of one table that names it twice is always refused. So is a lock in a join
   inside a subquery that reads the statement around it. Inside a subquery a lock needs a
   `BEGIN … COMMIT` block over the native protocol.
 
@@ -507,6 +523,7 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
 | `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
 | `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | An `UPDATE` or a `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
+| `RDB_COLUMN_ONLY_UPDATE_GROUPS=0` | on | An `UPDATE` of many rows takes each through the row files, and does not write them from group to group. |
 | `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 200,000 | The most rows a column-only table may have to be copied into memory for a query the columnar engine does not run; the row executor reads a larger one group by group. `0` refuses such queries. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |
 
@@ -521,6 +538,7 @@ Some have a setting that works without a restart and is kept over one. A superus
 | `analytics.compress_text` | `RDB_COLUMNAR_COMPRESS_TEXT` |
 | `analytics.merge_groups` | `RDB_COLUMNAR_MERGE` |
 | `analytics.delete_marks` | `RDB_COLUMN_ONLY_DELETE_MARKS` |
+| `analytics.update_groups` | `RDB_COLUMN_ONLY_UPDATE_GROUPS` |
 
 ## Limits
 

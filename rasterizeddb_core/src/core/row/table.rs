@@ -757,6 +757,10 @@ fn written_condition<'a>(where_clause: &'a str, written: Option<&'a (String, Opt
 /// statement's own transaction
 /// ([`crate::core::columnar::store::mark_out`]), and changed there as a row
 /// table's are. They go into row groups again once it has committed.
+///
+/// Many of them go from their row groups into new ones instead, when the
+/// statement asks for nothing that is done row by row
+/// ([`Table::changes_groups`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn update_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
@@ -785,7 +789,10 @@ pub async fn update_rows_routed(
         // Rows the condition has chosen are not asked it again: it is asked
         // of the waiting rows first, and of nothing after that.
         let asked = condition.map(|(text, _)| text).filter(|_| !taken.chosen);
-        if taken.chosen {
+        // So many rows are changed from group to group: no row of them is
+        // written to the row files.
+        let directly = collect.is_none() && store::regroup::worth(&**table, &taken) && table.changes_groups(&updates, expressions, written_by);
+        if taken.chosen || directly {
             n += Box::pin(table.update_rows_body(
                 where_clause,
                 query_row_fetch.clone(),
@@ -806,6 +813,15 @@ pub async fn update_rows_routed(
                 }
                 return Ok(n);
             }
+        }
+        if directly {
+            let waited = n;
+            n += Box::pin(store::regroup::change(&**table, &mut taken, &updates, expressions, written_by)).await?;
+            if waited > 0 && store::worth_gathering(&**table, waited, None).await? {
+                Box::pin(store::gather(&**table, written_by, None)).await?;
+            }
+            store::reclaim_soon(table.clone());
+            return Ok(n);
         }
         let at_once = store::taken_at_once(&**table, asked);
         // So many rows at a time, however many the statement changes. Those
@@ -868,19 +884,24 @@ pub async fn update_rows_routed(
 /// again. False when a key has no row there, and none is locked, or when one
 /// was changed meanwhile.
 ///
-/// Each row is looked at once, however many are named.
+/// Each row is looked at once, however many are named. `by`: a condition that
+/// holds for all of them (as the row files are asked it, its columns, and as
+/// it is written), which passes over most row groups when they are few.
 #[cfg(feature = "columnar")]
 pub(crate) async fn lock_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     named: &mut crate::core::columnar::store::Named,
     seen: &Visibility,
     own: TxId,
+    by: Option<(&str, &RowFetch, Option<&(String, Option<String>)>)>,
 ) -> Result<bool> {
     use crate::core::columnar::store;
     table.data()?;
     crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
     let waiting = Box::pin(store::waiting_named(&**table, named, seen)).await?;
-    let mut taken = Box::pin(store::mark_out(table, None, None, seen, own, Some(&mut *named))).await?;
+    let condition = by.and_then(|(clause, _, written)| written_condition(clause, written));
+    let by_row = by.map(|(clause, fetch, _)| (clause, fetch));
+    let mut taken = Box::pin(store::mark_out(table, condition, by_row, seen, own, Some(&mut *named))).await?;
     if named.missing() {
         return Ok(false);
     }
@@ -9070,6 +9091,225 @@ impl<S: StorageIO> Table<S> {
         image
     }
 
+    /// Whether an `UPDATE` as `tx` that assigns this column-only table
+    /// `updates` and `expressions` may change the rows of its row groups from
+    /// group to group (`store::regroup`): where nobody is to be told of each
+    /// row, and none is asked anything once it is changed. What `RETURNING`
+    /// and foreign keys want of the rows is for the caller to see.
+    #[cfg(feature = "columnar")]
+    fn changes_groups(&self, updates: &[ColumnWritePayload], expressions: &[(u32, crate::core::rql::expr::Expr)], tx: TxId) -> bool {
+        use crate::core::rql::nullable;
+        if !crate::core::columnar::store::regroup::enabled()
+            || updates.is_empty()
+            || tx == NO_TX
+            || tx == FROZEN_TX
+            || self.versions.load().is_none()
+            || self.schema.special.is_special()
+        {
+            return false;
+        }
+        let Ok(d) = self.data() else { return false };
+        #[cfg(feature = "logical_replication")]
+        if self.stream_database().is_some_and(|db| crate::core::cdc::streams(db, &self.schema.name)) {
+            return false;
+        }
+        // An entry of the group's log names each row by its values.
+        #[cfg(feature = "sharding_raft")]
+        if self.shard_database().is_some_and(|db| crate::core::shard::capture::records_rows(db, tx, &self.schema.name)) {
+            return false;
+        }
+        let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).chain(expressions.iter().map(|(wo, _)| *wo)).collect();
+        // (A row given another key may belong to another partition.)
+        if d.guard.as_ref().is_some_and(|g| g.spec().levels().iter().any(|l| assigned.contains(&l.write_order))) {
+            return false;
+        }
+        if self.has_unique && self.assigns_unique(&assigned) {
+            return false;
+        }
+        let live = crate::core::columnar::store::group_fields(&self.schema.fields);
+        for f in self.schema.fields.iter().filter(|f| assigned.contains(&(f.write_order as u32))) {
+            if live.iter().any(|(l, _)| l.write_order == f.write_order) {
+                // A constant says by the flag beside it whether it is NULL.
+                let computed = expressions.iter().any(|(wo, _)| u64::from(*wo) == f.write_order);
+                let flag = nullable::flag_field(&f.name, &self.schema.fields);
+                if !computed && flag.is_some_and(|flag| !assigned.contains(&(flag.write_order as u32))) {
+                    return false;
+                }
+            } else if f.is_deleted || !nullable::is_flag(&f.name) {
+                // What the engine keeps beside a column: a key to compare it
+                // by, a count of changes.
+                return false;
+            }
+        }
+        crate::core::rql::executor::UpdateRowChecks::compile(&self.schema, updates, expressions).is_empty()
+    }
+
+    /// Gives the row in `row_write` what an `UPDATE` assigns it: the constants
+    /// in `updates`, and `expressions`, each computed from `row`, the row as
+    /// it was, and held to its column as an assignment holds it. The reason
+    /// when one cannot be computed or is no value of its column.
+    ///
+    /// `row_write` has the assigned columns and their NULL flags at least.
+    /// `whole` makes the row of all columns out of it, for a refusal that
+    /// shows it; `None` when it has them all.
+    pub(crate) fn assign_to(
+        &self,
+        row: &Row,
+        row_write: &mut RowWrite,
+        updates: &[ColumnWritePayload],
+        expressions: &[(u32, crate::core::rql::expr::Expr)],
+        whole: Option<&dyn Fn(&RowWrite) -> RowWrite>,
+    ) -> std::io::Result<()> {
+        let refused = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+        // Apply updates in-place in the RowWrite payloads.
+        for upd in updates.iter() {
+            if let Some(existing) = row_write
+                .columns_writing_data
+                .iter_mut()
+                .find(|c| c.write_order == upd.write_order)
+            {
+                existing.data = upd.data.clone();
+                existing.column_type = upd.column_type.clone();
+                existing.size = upd.size;
+            }
+        }
+
+        // Expressions are evaluated against the row as it was *before* this
+        // statement touched it, which is what `COALESCE(c, x)` means, and
+        // then overwrite the placeholder their assignment left behind.
+        for (write_order, expression) in expressions.iter() {
+            // Computed for the target, at its own scale (`eval_into`: a
+            // `NUMERIC(p, s)` value exactly, anything else at the engine
+            // scale and put back). The declared precision is enforced on
+            // the stored value, as PostgreSQL's assignment does: `numeric
+            // field overflow`.
+            let fields = self.schema.fields.as_slice();
+            let value = match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
+                Some(target) => crate::core::rql::expr::eval_into(expression, row, fields, target).and_then(|value| {
+                    crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
+                    // A declared text length, as an assignment holds it
+                    // (`type_modifier::assign_bytes`): `SET c = c || 'zz'`
+                    // past it is 22001.
+                    crate::core::rql::expr::held_to_text_length(value, target)
+                }),
+                None => crate::core::rql::expr::eval(expression, row, fields),
+            };
+            let value = value.map_err(refused)?;
+
+            let Some(slot_index) = row_write
+                .columns_writing_data
+                .iter()
+                .position(|c| c.write_order == *write_order)
+            else {
+                continue;
+            };
+
+            let is_null = matches!(value, crate::core::rql::expr::Value::Null);
+            // NULL into a column with no companion (`NOT NULL`: a column
+            // is nullable exactly when it has one) is 23502, per row, as
+            // in PostgreSQL. The statement-level check
+            // (`executor::check_not_null`) only sees a NULL written as a
+            // constant; `SET n = m`, `n + m`, `NULLIF(…)` or a `CASE` that
+            // is NULL for this row reached here, and the empty value below
+            // was stored as the type's zero (or `''`) without a word.
+            if is_null
+                && let Some(target) = self
+                    .schema
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_deleted && f.write_order as u32 == *write_order)
+                && !crate::core::rql::nullable::is_hidden(&target.name)
+                && crate::core::rql::nullable::flag_field(&target.name, &self.schema.fields).is_none()
+            {
+                let message = format!(
+                    "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                    target.name, self.schema.name
+                );
+                // (Before the last of them the row is not made yet.)
+                if expressions.last().is_some_and(|(last, _)| last == write_order) {
+                    let all = whole.map(|whole| whole(&*row_write));
+                    crate::core::rql::failing_row::note_with_nulls(
+                        &message,
+                        &self.schema.name,
+                        &self.schema.fields,
+                        &all.as_ref().unwrap_or(&*row_write).columns_writing_data,
+                        &[target.name.as_str()],
+                    );
+                }
+                return Err(refused(message));
+            }
+            let bytes = match value {
+                crate::core::rql::expr::Value::Null => Vec::new(),
+                crate::core::rql::expr::Value::Data { bytes, .. } => bytes,
+            };
+
+            // The companion moves with the value, and per row: an
+            // expression may be NULL for one row and not another, which is
+            // the whole point of `COALESCE`. Leaving it behind kept a row
+            // reading as NULL however real the value written beside it.
+            let column_name = self
+                .schema
+                .fields
+                .iter()
+                .find(|f| f.write_order as u32 == *write_order)
+                .map(|f| f.name.clone());
+            if let Some(name) = column_name {
+                let flag_name = crate::core::rql::nullable::flag_column_name(&name);
+                // Tombstones excluded. A by-name lookup that does not say
+                // this resolves to a dropped column whenever one still holds
+                // the name, and here that is a *write*: the null flag would
+                // be written at a dead column's write_order, so the row's
+                // nullability silently stops being recorded. Cheap to say,
+                // and it stops depending on a dropped column's name
+                // happening to be unique to it.
+                if let Some(flag) = self
+                    .schema
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag_name))
+                {
+                    if let Some(flag_payload) = row_write
+                        .columns_writing_data
+                        .iter_mut()
+                        .find(|c| c.write_order == flag.write_order as u32)
+                    {
+                        let bits = crate::core::rql::nullable::flag_bytes(is_null);
+                        let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bits.len());
+                        mb.into_slice_mut().copy_from_slice(&bits);
+                        flag_payload.data = mb;
+                    }
+                }
+            }
+            // A fixed-width column has to fill its slot however short the
+            // value is, exactly as the constant path pads it.
+            let (width, variable) = {
+                let existing = &row_write.columns_writing_data[slot_index];
+                (
+                    existing.size as usize,
+                    existing.column_type.is_variable_width()
+                        || (existing.column_type == DbType::DECIMAL
+                            && crate::core::value_codec::fits_slot(&existing.column_type, existing.size, &bytes)
+                            && bytes.len() != existing.size as usize),
+                )
+            };
+            let mut mb = crate::memory_pool::MEMORY_POOL.acquire(if variable {
+                bytes.len()
+            } else {
+                width
+            });
+            let slot = mb.into_slice_mut();
+            slot.fill(0);
+            let n = bytes.len().min(slot.len());
+            slot[..n].copy_from_slice(&bytes[..n]);
+            row_write.columns_writing_data[slot_index].data = mb;
+        }
+
+        // A declared text length holds for the merged row too, whichever
+        // encoder produced the assigned value: the assigned columns only,
+        // since the rest already hold.
+        self.hold_text_lengths(row_write, |wo| updates.iter().any(|u| u.write_order == wo), true).map_err(refused)
+    }
+
     async fn update_rows_body(
         &self,
         where_clause: &str,
@@ -9474,163 +9714,9 @@ impl<S: StorageIO> Table<S> {
             // against the merged row below.
             let point_before = d.guard.as_ref().map(|g| g.point_of_write(&row_write));
 
-            // Apply updates in-place in the RowWrite payloads.
-            for upd in updates.iter() {
-                if let Some(existing) = row_write
-                    .columns_writing_data
-                    .iter_mut()
-                    .find(|c| c.write_order == upd.write_order)
-                {
-                    existing.data = upd.data.clone();
-                    existing.column_type = upd.column_type.clone();
-                    existing.size = upd.size;
-                }
-            }
-
-            // Expressions are evaluated against the row as it was *before* this
-            // statement touched it, which is what `COALESCE(c, x)` means, and
-            // then overwrite the placeholder their assignment left behind.
-            for (write_order, expression) in expressions.iter() {
-                // Computed for the target, at its own scale (`eval_into`: a
-                // `NUMERIC(p, s)` value exactly, anything else at the engine
-                // scale and put back). The declared precision is enforced on
-                // the stored value, as PostgreSQL's assignment does: `numeric
-                // field overflow`.
-                let fields = self.schema.fields.as_slice();
-                let value = match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
-                    Some(target) => crate::core::rql::expr::eval_into(expression, &row, fields, target).and_then(|value| {
-                        crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
-                        // A declared text length, as an assignment holds it
-                        // (`type_modifier::assign_bytes`): `SET c = c || 'zz'`
-                        // past it is 22001.
-                        crate::core::rql::expr::held_to_text_length(value, target)
-                    }),
-                    None => crate::core::rql::expr::eval(expression, &row, fields),
-                };
-                let value = match value {
-                        Ok(value) => value,
-                        Err(e) => {
-                            d.io_pointers.abort_txn(txn).await;
-                            return Err(
-                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into()
-                            );
-                        }
-                    };
-
-                let Some(slot_index) = row_write
-                    .columns_writing_data
-                    .iter()
-                    .position(|c| c.write_order == *write_order)
-                else {
-                    continue;
-                };
-
-                let is_null = matches!(value, crate::core::rql::expr::Value::Null);
-                // NULL into a column with no companion (`NOT NULL`: a column
-                // is nullable exactly when it has one) is 23502, per row, as
-                // in PostgreSQL. The statement-level check
-                // (`executor::check_not_null`) only sees a NULL written as a
-                // constant; `SET n = m`, `n + m`, `NULLIF(…)` or a `CASE` that
-                // is NULL for this row reached here, and the empty value below
-                // was stored as the type's zero (or `''`) without a word.
-                if is_null
-                    && let Some(target) = self
-                        .schema
-                        .fields
-                        .iter()
-                        .find(|f| !f.is_deleted && f.write_order as u32 == *write_order)
-                    && !crate::core::rql::nullable::is_hidden(&target.name)
-                    && crate::core::rql::nullable::flag_field(&target.name, &self.schema.fields).is_none()
-                {
-                    d.io_pointers.abort_txn(txn).await;
-                    let message = format!(
-                        "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                        target.name, self.schema.name
-                    );
-                    // (Before the last of them the row is not made yet.)
-                    if expressions.last().is_some_and(|(last, _)| last == write_order) {
-                        crate::core::rql::failing_row::note_with_nulls(
-                            &message,
-                            &self.schema.name,
-                            &self.schema.fields,
-                            &row_write.columns_writing_data,
-                            &[target.name.as_str()],
-                        );
-                    }
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
-                }
-                let bytes = match value {
-                    crate::core::rql::expr::Value::Null => Vec::new(),
-                    crate::core::rql::expr::Value::Data { bytes, .. } => bytes,
-                };
-
-                // The companion moves with the value, and per row: an
-                // expression may be NULL for one row and not another, which is
-                // the whole point of `COALESCE`. Leaving it behind kept a row
-                // reading as NULL however real the value written beside it.
-                let column_name = self
-                    .schema
-                    .fields
-                    .iter()
-                    .find(|f| f.write_order as u32 == *write_order)
-                    .map(|f| f.name.clone());
-                if let Some(name) = column_name {
-                    let flag_name = crate::core::rql::nullable::flag_column_name(&name);
-                    // Tombstones excluded. A by-name lookup that does not say
-                    // this resolves to a dropped column whenever one still holds
-                    // the name, and here that is a *write*: the null flag would
-                    // be written at a dead column's write_order, so the row's
-                    // nullability silently stops being recorded. Cheap to say,
-                    // and it stops depending on a dropped column's name
-                    // happening to be unique to it.
-                    if let Some(flag) = self
-                        .schema
-                        .fields
-                        .iter()
-                        .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag_name))
-                    {
-                        if let Some(flag_payload) = row_write
-                            .columns_writing_data
-                            .iter_mut()
-                            .find(|c| c.write_order == flag.write_order as u32)
-                        {
-                            let bits = crate::core::rql::nullable::flag_bytes(is_null);
-                            let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bits.len());
-                            mb.into_slice_mut().copy_from_slice(&bits);
-                            flag_payload.data = mb;
-                        }
-                    }
-                }
-                // A fixed-width column has to fill its slot however short the
-                // value is, exactly as the constant path pads it.
-                let (width, variable) = {
-                    let existing = &row_write.columns_writing_data[slot_index];
-                    (
-                        existing.size as usize,
-                        existing.column_type.is_variable_width()
-                            || (existing.column_type == DbType::DECIMAL
-                                && crate::core::value_codec::fits_slot(&existing.column_type, existing.size, &bytes)
-                                && bytes.len() != existing.size as usize),
-                    )
-                };
-                let mut mb = crate::memory_pool::MEMORY_POOL.acquire(if variable {
-                    bytes.len()
-                } else {
-                    width
-                });
-                let slot = mb.into_slice_mut();
-                slot.fill(0);
-                let n = bytes.len().min(slot.len());
-                slot[..n].copy_from_slice(&bytes[..n]);
-                row_write.columns_writing_data[slot_index].data = mb;
-            }
-
-            // A declared text length holds for the merged row too, whichever
-            // encoder produced the assigned value: the assigned columns only,
-            // since the rest already hold.
-            if let Err(e) = self.hold_text_lengths(&mut row_write, |wo| updates.iter().any(|u| u.write_order == wo), true) {
+            if let Err(e) = self.assign_to(&row, &mut row_write, updates, expressions, None) {
                 d.io_pointers.abort_txn(txn).await;
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into());
+                return Err(e.into());
             }
 
             // Refused as an expression that fails to evaluate is refused: the

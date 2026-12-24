@@ -195,6 +195,8 @@ mod columnar_alter_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod r12_snap_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod r14_colupd_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_compare_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_types_tests;

@@ -3965,6 +3965,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "update_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.update_groups = off",
+        options: "on, off",
+        help: "whether an UPDATE of 4096 rows or more of a column-only table writes them from row group to row group, or takes each through the row files (triggers, RETURNING, CHECK constraints and assigned keys go through those either way)",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "merge_groups",
         hot: true,
         set_with: "SET CONFIG analytics.merge_groups = off",
@@ -4330,6 +4338,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "delete_marks") => if crate::core::columnar::marks::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "delete_marks") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "update_groups") => if crate::core::columnar::store::regroup::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "update_groups") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "merge_groups") => if crate::core::columnar::store::rewrite::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -4952,6 +4964,16 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                         _ => return Err(format!("`{}` is not on or off for {}", value, key)),
                     };
                     crate::core::columnar::marks::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "update_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::regroup::set_enabled(on);
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
