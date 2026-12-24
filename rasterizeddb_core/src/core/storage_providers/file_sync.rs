@@ -66,6 +66,20 @@ pub(crate) enum InPlace {
     InDoubt,
 }
 
+/// What an append left in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Landed {
+    /// The bytes.
+    Written,
+    /// Zeros, as many as the bytes: a record the log refused.
+    Zeros,
+    /// Nothing: refused, or cut back off.
+    Nothing,
+    /// Refused, and it may hold any part of them.
+    InDoubt,
+}
+
 pub enum FastPathResult {
     Done,              // fully satisfied
     EofPartial(usize), // partial bytes copied (usize) then EOF
@@ -2719,20 +2733,20 @@ impl LocalStorageProvider {
         InPlace::Written
     }
 
-    /// `StorageIO::append_data_txn`, and whether the bytes are in the file: a
-    /// refused or failed append is otherwise told only by `txn`'s commit, too
-    /// late for a copy of the file to leave it out as well (`storage::mirror`).
-    pub(crate) async fn append_in_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64, bool) {
+    /// `StorageIO::append_data_txn`, and what it left in the file: a refused or
+    /// failed append is otherwise told only by `txn`'s commit, too late for a
+    /// copy of the file to do the same (`storage::mirror`).
+    pub(crate) async fn append_in_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64, Landed) {
         // As `write_data_txn`: a skipped append reports the allocator's end,
         // which nothing may use, since `txn`'s commit fails.
         let _registered = gated!(self, Site::Append, |e| {
             GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
-            return (self.file_len.load(Ordering::Acquire), txn, false);
+            return (self.file_len.load(Ordering::Acquire), txn, Landed::Nothing);
         });
         #[cfg(test)]
         if failed_appends::injected_append_failure(&self.file_str) {
             failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
-            return (self.file_len.load(Ordering::Acquire), txn, false);
+            return (self.file_len.load(Ordering::Acquire), txn, Landed::Nothing);
         }
         // The append lock is released before any flush. Holding it across the
         // flush would serialize appends behind the device and leave nothing for
@@ -2752,7 +2766,7 @@ impl LocalStorageProvider {
                 };
                 error!("append to {} failed: {}", self.file_str, e);
                 failed_appends::record(&self.location, &self.file_str, txn, e);
-                return (at, txn, false);
+                return (at, txn, Landed::Nothing);
             }
         };
         let new_len = offset + buffer.len() as u64;
@@ -2760,7 +2774,7 @@ impl LocalStorageProvider {
         // A directory being bulk-loaded takes neither a log record nor a flush:
         // the loader syncs every file once at the end, and a load that dies
         // before then is discarded whole. See `core::bulk_load`.
-        let mut landed = true;
+        let mut landed = Landed::Written;
         let token = if crate::core::bulk_load::is_active(&self.location) {
             0
         } else {
@@ -2776,7 +2790,7 @@ impl LocalStorageProvider {
                 Some(Err(e)) => {
                     error!("WAL append for {} failed: {}", self.file_str, e);
                     failed_appends::record(&self.location, &self.file_str, txn, e);
-                    landed = !self.unwrite_record(offset, buffer.len());
+                    landed = self.unwrite_record(offset, buffer.len());
                     txn
                 }
                 None => {
@@ -2798,12 +2812,12 @@ impl LocalStorageProvider {
     /// `offset`, as a power cut before their sync would: a fixed-record file's
     /// readers take every record for one that was written. Row bytes are left,
     /// since nothing names them. Not cut off: another append may be past them,
-    /// and a reader may have them mapped. Whether it did.
+    /// and a reader may have them mapped. What the file holds there now.
     #[cold]
-    fn unwrite_record(&self, offset: u64, len: usize) -> bool {
+    fn unwrite_record(&self, offset: u64, len: usize) -> Landed {
         use crate::core::pos_io::FileExt;
         if crate::core::torn_tail::classify_path(Path::new(&self.file_str)).is_none() {
-            return false;
+            return Landed::Written;
         }
         let _writing = self.write_file.write();
         self.mapped.note_use();
@@ -2814,13 +2828,14 @@ impl LocalStorageProvider {
             .and_then(|file| self.inplace.write(offset + len as u64, || file.write_all_at(&vec![0; len], offset)));
         if let Err(e) = &zeroed {
             error!("{}: a refused append at {offset} could not be taken back: {e}", self.file_str);
+            return Landed::InDoubt;
         }
-        zeroed.is_ok()
+        Landed::Zeros
     }
 
     /// An append of its own transaction, committed but not synced: where it
-    /// went, and whether it did, as [`Self::append_in_txn`].
-    pub(crate) async fn append_at_once(&self, buffer: &[u8]) -> (u64, bool) {
+    /// went, and what is there, as [`Self::append_in_txn`].
+    pub(crate) async fn append_at_once(&self, buffer: &[u8]) -> (u64, Landed) {
         let (offset, token, landed) = self.append_in_txn(self.begin_txn(), buffer).await;
         if let Err(e) = self.commit_durable_with(token, false).await {
             error!("append to {} is not durable: {}", self.file_str, e);

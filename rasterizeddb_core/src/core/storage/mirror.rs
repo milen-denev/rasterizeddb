@@ -45,7 +45,7 @@ use log::{debug, error, info};
 use rclite::Arc;
 
 use super::super::database::copy_check;
-use super::super::storage_providers::file_sync::{InPlace, LocalStorageProvider};
+use super::super::storage_providers::file_sync::{InPlace, Landed, LocalStorageProvider};
 use super::super::storage_providers::traits::{BorrowedBytes, IOResult, StorageIO};
 
 /// How much is copied at a time when a backup is rebuilt. A table is not
@@ -143,8 +143,10 @@ impl MirrorStorageProvider {
         Some(copy_lock(&self.primary).await)
     }
 
-    /// Appends to every backup what the primary took at `offset`, under the
-    /// lock the primary's append was made under.
+    /// Appends to every backup what the primary's append of `buffer` left at
+    /// `offset`, under the lock that append was made under: the bytes, zeros
+    /// for a record its log refused, or nothing. A copy left as long as it was
+    /// where the primary grew would take every later append in another place.
     ///
     /// Into the backup's own data file and under its own log, whatever the
     /// caller asked of the primary. The deferred path stages into a per-file
@@ -155,7 +157,24 @@ impl MirrorStorageProvider {
     /// means its *files* have to be current, not its staging area. The cost is
     /// bounded: the `fsync` is deferred too, and `sync_durable` walks every pool
     /// directory before a statement reports success.
-    async fn append_to_backups(&self, buffer: &[u8], offset: u64) {
+    async fn append_to_backups(&self, landed: Landed, buffer: &[u8], offset: u64) {
+        let zeros;
+        let buffer = match landed {
+            Landed::Written => buffer,
+            Landed::Zeros => {
+                zeros = vec![0u8; buffer.len()];
+                &zeros[..]
+            }
+            // A copy that took it could end up as long as the primary, with
+            // other bytes.
+            Landed::Nothing => return,
+            Landed::InDoubt => {
+                for backup in self.backups.iter() {
+                    fell_behind(backup, &self.primary.get_name(), "an append to the primary failed part-way");
+                }
+                return;
+            }
+        };
         for backup in self.backups.iter() {
             let (at, token) = backup.append_data_txn(backup.begin_txn(), buffer).await;
             let why = match backup.commit_durable(token).await {
@@ -646,11 +665,9 @@ impl StorageIO for MirrorStorageProvider {
         let (offset, landed) = if immediate {
             self.primary.append_at_once(buffer).await
         } else {
-            (self.primary.append_data_returning_offset(buffer, false).await, true)
+            (self.primary.append_data_returning_offset(buffer, false).await, Landed::Written)
         };
-        if landed {
-            self.append_to_backups(buffer, offset).await;
-        }
+        self.append_to_backups(landed, buffer, offset).await;
         offset
     }
 
@@ -669,11 +686,7 @@ impl StorageIO for MirrorStorageProvider {
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         let _copying = self.copying().await;
         let (offset, token, landed) = self.primary.append_in_txn(txn, buffer).await;
-        // What the primary refused is in no copy either: one that took it
-        // could end up as long as the primary, with other bytes.
-        if landed {
-            self.append_to_backups(buffer, offset).await;
-        }
+        self.append_to_backups(landed, buffer, offset).await;
         (offset, token)
     }
 
