@@ -1019,4 +1019,36 @@ mod firewall_tests {
             }
         });
     }
+
+    /// A customer's limits the operator changes while the gateway runs count
+    /// from then on: for the next login, and the next statement.
+    #[test]
+    fn a_customers_changed_limits_count_from_then_on() {
+        use crate::limits::Override;
+        use std::sync::atomic::Ordering;
+        with_gateway_on(routed(), |addr, shared| async move {
+            let shard = crate::test_shard::TestShard::serve(&shared);
+            let limits = &shared.hooks.limits;
+            let first = enter(addr, "acme").await.expect("no limit");
+            limits.set("acme", Some(Override { max_sessions: Some(1), ..Default::default() }));
+            let (code, text) = enter(addr, "acme").await.expect_err("it has its one");
+            assert_eq!((code.as_str(), text.as_str()), ("53300", "too many connections for database \"acme\""));
+            let _other = enter(addr, "globex").await.expect("another customer's own");
+            limits.set("acme", Some(Override { max_sessions: Some(2), max_in_flight: Some(1), wait_ms: Some(50) }));
+            let mut second = enter(addr, "acme").await.expect("raised");
+            shard.busy.store(true, Ordering::SeqCst);
+            let mut first = first;
+            first.write_all(&put(b'Q', b"SELECT 1\0")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.write_all(&put(b'Q', b"SELECT 1\0")).await.unwrap();
+            let (t, b) = message(&mut second).await.unwrap();
+            assert_eq!((t, fields(&b).0.as_str()), (b'E', "53400"));
+            assert_eq!(message(&mut second).await.unwrap().0, b'Z', "and the session goes on");
+            shard.busy.store(false, Ordering::SeqCst);
+            shard.go.notify_waiters();
+            assert_eq!(message(&mut first).await.unwrap().0, b'C');
+            limits.set("acme", None);
+            enter(addr, "acme").await.expect("no limit again");
+        });
+    }
 }

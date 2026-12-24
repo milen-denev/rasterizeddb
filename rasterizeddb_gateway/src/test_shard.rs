@@ -1,6 +1,8 @@
 //! A shard for the tests: it opens sessions, or refuses them, or does not
 //! answer, as it is told.
 
+#![allow(dead_code)] // Which tests there are is the features' to say.
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
