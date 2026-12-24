@@ -425,7 +425,7 @@ impl Pass<'_> {
                 for (k, ty) in types.iter().enumerate() {
                     let Some(output) = outputs.list.get(k) else { break };
                     let Source::Expr(a, b) = output.source else {
-                        if output.ty.is_some_and(is_stored) && ty.is_some_and(wire_types::is_text) {
+                        if output.ty.is_some_and(is_stored) && ty.is_some_and(wire_types::of_text) {
                             let message = "a * that puts a column of regclass or another such type into a text column is not supported: name the columns";
                             return refuse("0A000", message.to_string());
                         }
