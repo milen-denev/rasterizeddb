@@ -912,11 +912,14 @@ fn referenced_key<'m>(model: &'m Model, fk: &Constraint) -> Option<&'m Constrain
 }
 
 /// What one statement's catalogue relations are built from.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Model {
     /// The database's name: the `…_catalog` columns of `information_schema`.
     pub database: String,
     pub rels: Vec<Rel>,
+    /// The session's own temporary tables, listed in a schema of theirs
+    /// ([`Model::list_temporaries`]).
+    pub temporaries: Vec<Rel>,
     pub roles: Vec<RoleRow>,
     /// `ALTER DATABASE … SET` values, `param=value`.
     pub database_config: Vec<String>,
@@ -966,15 +969,72 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    /// Every relation the session is shown, its temporary tables first: a
+    /// name is theirs before it is a permanent table's.
+    fn listed(&self) -> impl Iterator<Item = &Rel> {
+        self.temporaries.iter().chain(&self.rels)
+    }
+
+    /// The schema `rel` is in, and `pg_class.relpersistence`.
+    fn schema_of(&self, rel: &Rel) -> (i64, &'static str) {
+        match self.temporaries.iter().any(|r| r.oid == rel.oid) {
+            true => (crate::core::rql::own_temporaries::SCHEMA_OID, "t"),
+            false => (NS_PUBLIC, "p"),
+        }
+    }
+
+    /// Lists the session's temporary tables, (the name it writes, the real
+    /// one), under the names it writes. The oids are the real names', which
+    /// no permanent table's is.
+    pub(crate) fn list_temporaries(&mut self, database: &Database, own: &[(String, String)], sizes: &HashMap<String, (i64, i64, i64)>) {
+        let user = crate::core::cancel::reader().map(|r| r.user);
+        let owner = user.and_then(|u| self.roles.iter().find(|r| r.name == u)).map_or(BOOTSTRAP_ROLE, |r| r.oid);
+        for (name, real) in own {
+            let Some(relation) = database.relation(real) else { continue };
+            let schema = relation.schema();
+            let columns = typed_columns(&schema, &self.types);
+            let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
+            let (mut indexes, mut constraints) = table_indexes(real, &schema, &columns, shared, true);
+            constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+            let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
+            for index in &mut indexes {
+                written(&mut index.name);
+                written(&mut index.definition);
+            }
+            for constraint in &mut constraints {
+                written(&mut constraint.name);
+                written(&mut constraint.definition);
+            }
+            let (bytes, tuples, index_bytes) = sizes.get(real).copied().unwrap_or((0, -1, 0));
+            self.temporaries.push(Rel {
+                oid: oid_of(real),
+                name: name.clone(),
+                kind: "r",
+                owner,
+                columns,
+                indexes,
+                constraints,
+                bytes,
+                index_bytes,
+                tuples,
+                partition_key: Vec::new(),
+                options: Vec::new(),
+                acl: Vec::new(),
+                rls: (false, false),
+                search: Vec::new(),
+                columnar: false,
+                column_only: false,
+            });
+        }
+    }
+
     fn index(&self, oid: i64) -> Option<(&Rel, &Index)> {
-        self.rels
-            .iter()
+        self.listed()
             .find_map(|r| r.indexes.iter().find(|i| i.oid == oid).map(|i| (r, i)))
     }
 
     fn constraint(&self, oid: i64) -> Option<&Constraint> {
-        self.rels
-            .iter()
+        self.listed()
             .find_map(|r| r.constraints.iter().find(|c| c.oid == oid))
     }
 
@@ -1041,8 +1101,7 @@ impl Model {
 
     /// The relation an oid names, a table's or an index's.
     pub fn relation_name(&self, oid: i64) -> Option<String> {
-        self.rels
-            .iter()
+        self.listed()
             .find(|r| r.oid == oid)
             .map(|r| r.name.clone())
             .or_else(|| self.index(oid).map(|(_, i)| i.name.clone()))
@@ -2249,6 +2308,7 @@ pub(crate) async fn build_model(
     Model {
         database: database.name.clone(),
         rels,
+        temporaries: Vec::new(),
         roles,
         database_config,
         memberships,
@@ -2510,6 +2570,14 @@ pub(crate) fn type_oid_by_name(name: &str) -> i64 {
 static MODELS: Mutex<Option<HashMap<u64, StdArc<Model>>>> = Mutex::new(None);
 
 pub(crate) fn publish(database: u64, model: StdArc<Model>) {
+    // A session's temporary tables are listed to that session only.
+    let model = match model.temporaries.is_empty() {
+        true => model,
+        false => {
+            crate::core::rql::own_temporaries::keep_model(model.clone());
+            StdArc::new(Model { temporaries: Vec::new(), ..Model::clone(&model) })
+        }
+    };
     let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(HashMap::new)
@@ -2519,6 +2587,9 @@ pub(crate) fn publish(database: u64, model: StdArc<Model>) {
 /// The model of the statement's database (`sequence::session::database`),
 /// or of the only database that has one.
 fn lookup() -> Option<StdArc<Model>> {
+    if let Some(own) = crate::core::rql::own_temporaries::kept_model() {
+        return Some(own);
+    }
     let guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let models = guard.as_ref()?;
     match crate::core::rql::sequence::session::database() {
@@ -2541,8 +2612,7 @@ pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)
     let model = lookup()?;
     let name = name.map(relation_argument);
     model
-        .rels
-        .iter()
+        .listed()
         .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
         .map(|r| (r.bytes, r.index_bytes))
 }
@@ -2561,8 +2631,8 @@ fn relation_argument(text: &str) -> String {
 /// `None` when it names neither, or no model has been built.
 pub fn named_oid(name: &str) -> Option<i64> {
     let model = lookup()?;
-    let relation = model.rels.iter().find(|r| r.name == name).map(|r| r.oid);
-    relation.or_else(|| model.rels.iter().find_map(|r| r.indexes.iter().find(|i| i.name == name).map(|i| i.oid)))
+    let relation = model.listed().find(|r| r.name == name).map(|r| r.oid);
+    relation.or_else(|| model.listed().find_map(|r| r.indexes.iter().find(|i| i.name == name).map(|i| i.oid)))
 }
 
 /// `pg_database_size(db)`: the files of every relation of the current
@@ -3629,7 +3699,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             // Most databases have none, and each column would read the ACL.
             let column_grants = model.acl.iter().any(|a| a.privilege.contains(':'));
             let mut rows = Vec::new();
-            for rel in &model.rels {
+            for rel in model.listed() {
                 for c in &rel.columns {
                     rows.push(vec![
                         V::I(rel.oid),
@@ -3663,8 +3733,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             rows
         }
         "pg_attrdef" => model
-            .rels
-            .iter()
+            .listed()
             .flat_map(|rel| {
                 rel.columns.iter().filter_map(move |c| {
                     c.default.as_ref().map(|d| {
@@ -3869,14 +3938,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "pg_constraint" => model
-            .rels
-            .iter()
+            .listed()
             .flat_map(|rel| {
+                let (schema, _) = model.schema_of(rel);
                 rel.constraints.iter().map(move |c| {
                     vec![
                         V::I(c.oid),
                         t(&c.name),
-                        V::I(NS_PUBLIC),
+                        V::I(schema),
                         t(c.contype),
                         V::B(c.deferral.deferrable()),
                         V::B(c.deferral.initially_deferred()),
@@ -4111,14 +4180,20 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 V::I(BOOTSTRAP_ROLE),
                 V::N,
             ],
-        ],
+        ]
+        .into_iter()
+        // The session's temporary tables', while it has any.
+        .chain((!model.temporaries.is_empty()).then(|| {
+            use crate::core::rql::own_temporaries::{SCHEMA, SCHEMA_OID};
+            vec![V::I(SCHEMA_OID), t(SCHEMA), V::I(BOOTSTRAP_ROLE), V::N]
+        }))
+        .collect(),
         "pg_tables" => model
-            .rels
-            .iter()
+            .listed()
             .filter(|rel| matches!(rel.kind, "r" | "p"))
             .map(|rel| {
                 vec![
-                    t("public"),
+                    t(if model.schema_of(rel).0 == NS_PUBLIC { "public" } else { crate::core::rql::own_temporaries::SCHEMA }),
                     t(&rel.name),
                     model.role_name(rel.owner).map_or(V::N, |name| t(&name)),
                     V::N,
@@ -4131,15 +4206,17 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .collect(),
         "pg_class" => {
             let mut rows = Vec::new();
-            for rel in &model.rels {
+            for rel in model.listed() {
+                let (schema, persistence) = model.schema_of(rel);
                 rows.push(vec![
                     V::I(rel.oid),
                     t(&rel.name),
-                    V::I(NS_PUBLIC),
+                    V::I(schema),
                     t(rel.kind),
                     V::I(rel.bytes),
                     V::I(rel.tuples),
-                    V::I(row_type(rel)),
+                    // (`pg_type` lists no row type of a temporary table.)
+                    V::I(if persistence == "t" { 0 } else { row_type(rel) }),
                     V::I(0),
                     V::I(rel.owner),
                     V::I(if rel.column_only { COLUMN_ONLY_AM } else if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
@@ -4149,7 +4226,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::B(!rel.indexes.is_empty()),
                     V::B(false),
-                    t("p"),
+                    t(persistence),
                     V::I(rel.columns.len() as i64),
                     V::I(rel.constraints.iter().filter(|c| c.contype == "c").count() as i64),
                     V::B(false),
@@ -4175,7 +4252,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     rows.push(vec![
                         V::I(index.oid),
                         t(&index.name),
-                        V::I(NS_PUBLIC),
+                        V::I(schema),
                         t("i"),
                         V::I(0),
                         V::I(rel.tuples),
@@ -4189,7 +4266,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::I(0),
                         V::B(false),
                         V::B(false),
-                        t("p"),
+                        t(persistence),
                         V::I(index.keys.len() as i64),
                         V::I(0),
                         V::B(false),
@@ -4213,8 +4290,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             rows
         }
         "pg_index" => model
-            .rels
-            .iter()
+            .listed()
             .flat_map(|rel| {
                 rel.indexes.iter().map(move |i| {
                     vec![
@@ -4495,6 +4571,24 @@ mod tests {
         assert_eq!(format_type(424242, None), None);
     }
 
+    /// A session's temporary tables are in no model other sessions read.
+    #[tokio::test]
+    async fn temporaries_are_published_to_their_session_alone() {
+        use crate::core::rql::own_temporaries;
+        let mut model = full_model();
+        model.temporaries = vec![Rel { name: "mine".to_string(), oid: 77_777, ..model.rels[0].clone() }];
+        let database = 0xdead_beef_7777;
+        let own: own_temporaries::Own = std::sync::Arc::from(vec![("mine".to_string(), "real".to_string())]);
+        own_temporaries::listing(Some(own), async {
+            publish(database, StdArc::new(model));
+            assert_eq!(named_oid("mine"), Some(77_777));
+        })
+        .await;
+        assert!(own_temporaries::kept_model().is_none());
+        let others = MODELS.lock().unwrap().as_mut().unwrap().remove(&database).unwrap();
+        assert!(others.temporaries.is_empty() && others.rels.len() == 3);
+    }
+
     /// A model holding one of each object.
     fn full_model() -> Model {
         use crate::core::rql::{domains::Domain, triggers, user_types::EnumType};
@@ -4563,6 +4657,7 @@ mod tests {
         Model {
             database: "shop".to_string(),
             rels: vec![table, rel("big_orders", "v"), rel("ticket_no", "S")],
+            temporaries: Vec::new(),
             roles: vec![RoleRow {
                 oid: BOOTSTRAP_ROLE,
                 name: "postgres".to_string(),

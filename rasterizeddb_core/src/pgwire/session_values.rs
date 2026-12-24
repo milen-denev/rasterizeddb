@@ -431,6 +431,76 @@ fn has_role_over_column(args: &str, session: &Session, acl: &[crate::core::rql::
     }
 }
 
+/// The values a statement's `DEFAULT`s may ask of its session, kept where the
+/// statement runs: a row is made up far from the session.
+pub(crate) struct Kept {
+    user: String,
+    session_user: String,
+    superuser: bool,
+    database: String,
+    backend_pid: i32,
+    settings: std::collections::HashMap<String, String>,
+}
+
+tokio::task_local! {
+    static KEPT: std::sync::Arc<Kept>;
+}
+
+/// What `stmt` may ask by a `DEFAULT`, where a table of this process has such
+/// a one, or `stmt` may give one to the rows a table has.
+pub(super) fn kept_for(state: &super::SessionState, stmt: &str) -> Option<std::sync::Arc<Kept>> {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let head = after_leading_comments(stmt).trim_start();
+    let declares = || ["ALTER", "CREATE"].iter().any(|verb| starts_with_keyword(head, verb));
+    if starts_with_keyword(head, "SELECT") || !(crate::core::rql::table_defaults::may_ask_the_session() || declares()) {
+        return None;
+    }
+    let mut settings = state.settings.clone();
+    for name in SETTINGS {
+        if !settings.contains_key(*name)
+            && let Some(value) = super::show_parameter(state, name)
+        {
+            settings.insert(name.to_string(), value);
+        }
+    }
+    Some(std::sync::Arc::new(Kept {
+        user: state.principal.name.clone(),
+        session_user: state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone(),
+        superuser: state.principal.may_administer(),
+        database: state.database_name.to_string(),
+        backend_pid: state.backend_pid,
+        settings,
+    }))
+}
+
+/// Runs `f` with `kept` in reach of [`put_in`].
+pub(super) async fn keeping<F: std::future::Future>(kept: Option<std::sync::Arc<Kept>>, f: F) -> F::Output {
+    match kept {
+        Some(kept) => KEPT.scope(kept, f).await,
+        None => f.await,
+    }
+}
+
+/// `sql` with the running statement's session values in it, `xact` its
+/// transaction; `None` outside a statement of a session.
+pub(crate) fn put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
+    let kept = KEPT.try_with(|kept| kept.clone()).ok()?;
+    let setting = |key: &str| kept.settings.get(key).cloned().or_else(|| super::known_settings::value(key).map(str::to_string));
+    let no_cursors = || Vec::new();
+    let session = Session {
+        user: &kept.user,
+        session_user: &kept.session_user,
+        superuser: kept.superuser,
+        acl: None,
+        database: &kept.database,
+        backend_pid: kept.backend_pid,
+        xact,
+        setting: &setting,
+        cursors: &no_cursors,
+    };
+    Some(rewrite(sql, &session).map(|text| text.unwrap_or_else(|| sql.to_string())))
+}
+
 /// `sql` with each session value replaced; `None` when it names none, an
 /// error for `current_setting` of a parameter that does not exist.
 pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&'static str, String)> {

@@ -302,8 +302,9 @@ pub(super) fn differs_by_row(database: &Database, expression: &str) -> bool {
 /// the same everywhere.
 pub(super) fn one_for_all(database: &Database, table: &str, declared: &ColumnDefault, field: &SchemaField) -> Result<Option<ColumnDefault>, String> {
     use crate::core::rql::{column_default, generated, table_defaults};
-    // (One that reads a table is `table_defaults::for_existing_rows`'s.)
-    if table_defaults::holds_a_query(&declared.expression) {
+    // (One that reads a table or the session is
+    // `table_defaults::for_existing_rows`'s.)
+    if table_defaults::holds_a_query(&declared.expression) || table_defaults::asks_the_session(&declared.expression) {
         return Ok(None);
     }
     // A function put in as its expression is judged by that: VOLATILE is what

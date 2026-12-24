@@ -215,6 +215,8 @@ are `bigint` and `text`, so:
   and so are their arrays. An array of a `reg` type is names where it is shown
   and oids where it is compared; given to a function it is refused (0A000)
   until it is cast on to `oid[]` or `text[]`;
+- a session's temporary tables are listed by the catalogues and by
+  `information_schema` to that session alone, in the schema `pg_temp_3`;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 

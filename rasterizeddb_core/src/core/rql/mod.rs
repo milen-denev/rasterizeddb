@@ -45,6 +45,8 @@ pub mod held_rows;
 pub(crate) mod run_once;
 pub mod column_default;
 pub(crate) mod table_defaults;
+/// What may not stand in an expression a table keeps, by the client's text.
+pub(crate) mod declared_text;
 /// Conflict retries waiting on the transaction they met (slice B6).
 pub(crate) mod conflict_wait;
 /// A joined write's lost rows, locked before its next attempt.
@@ -97,6 +99,7 @@ pub(crate) mod subscript_assignments;
 pub mod literal_spellings;
 pub mod more_syntax;
 pub mod named_arguments;
+pub(crate) mod named_types;
 pub mod pg_functions;
 pub mod table_functions;
 pub(crate) mod long_series;
@@ -155,6 +158,7 @@ pub(crate) mod row_pieces;
 mod rewritten_rows;
 pub mod subquery;
 pub(crate) mod output_types;
+pub(crate) mod own_temporaries;
 pub(crate) mod type_changes;
 pub(crate) mod wire_types;
 pub(crate) mod subquery_rows;

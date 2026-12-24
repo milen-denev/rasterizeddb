@@ -515,9 +515,9 @@ fn varying_defaults(
             let d = schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(c))?;
             // With the functions it calls as they are now, as a row's own.
             let expression = d.current(database.id).unwrap_or_else(|_| d.expression.as_str().into());
-            // (One that reads a table is worked out by the write itself, which
-            // sends its value: `table_defaults`.)
-            (d.identity.is_none() && varies(&expression) && !crate::core::rql::table_defaults::holds_a_query(&expression))
+            // (One that reads a table or the session is worked out by the
+            // write itself, which sends its value: `table_defaults`.)
+            (d.identity.is_none() && varies(&expression) && !crate::core::rql::table_defaults::reads(database.id, d))
                 .then(|| (c.clone(), expression.into_owned()))
         })
         .collect();

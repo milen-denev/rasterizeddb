@@ -119,6 +119,11 @@ pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
 /// a plain one and let the second NULL in.
 pub const UNIQUE_NULLS_V1: &str = "unique_nulls_not_distinct_v1";
 
+/// A table in the directory is partitioned by a `numeric`, `double
+/// precision`, `time` or `bytea` column. A build before 1.2.10 knows no such
+/// key: it would read the parent as a table with no rows.
+pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -159,6 +164,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (UNIQUE_NULLS_V1, "UNIQUE constraints and indexes with NULLS NOT DISTINCT"),
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
+    (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
 ];
 
 /// The flags this build understands: those its features decide, and the
@@ -178,6 +184,7 @@ fn built_in() -> &'static [&'static str] {
             k.push(INDEX_STORE_V1);
         }
         k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1, UNIQUE_NULLS_V1]);
+        k.push(PARTITION_KEY_TYPES_V1);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -437,6 +444,7 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
     }
     for (catalogue, text, flag) in [
         (crate::core::rql::declared_partitions::PART_TABLE, "\ntime_unit=", ANALYTICS_TIME_UNIT_V1),
+        (crate::core::rql::declared_partitions::PART_TABLE, crate::core::rql::declared_partitions::LATER_KEY_TYPES, PARTITION_KEY_TYPES_V1),
         (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
     ] {
         for database in directories_with(dir, catalogue, text)? {

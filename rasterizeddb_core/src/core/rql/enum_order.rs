@@ -286,6 +286,53 @@ pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -
     Some((outputs.columns()?, outputs.starred, casts))
 }
 
+/// A column a query puts out ([`put_out`]).
+pub(crate) struct PutOut {
+    /// The type `wire_types` finds for it.
+    pub(crate) ty: Option<usize>,
+    pub(crate) name: String,
+    /// What it is computed from, and where that is; nowhere for a `*`'s.
+    pub(crate) text: String,
+    pub(crate) span: Option<Range<usize>>,
+    pub(crate) aliased: bool,
+    /// The query is sorted by it.
+    pub(crate) sorted_by: bool,
+}
+
+/// One `SELECT` of a query, alone or between set operators.
+pub(crate) struct Branch {
+    pub(crate) items: Vec<PutOut>,
+    /// `DISTINCT` or `ALL` is written before the list.
+    pub(crate) distinct: bool,
+    /// The list, where it is one `*` and nothing else.
+    pub(crate) star: Option<Range<usize>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Query {
+    /// Empty where one of them is not to be written in.
+    pub(crate) branches: Vec<Branch>,
+    pub(crate) several: bool,
+    /// Where the argument of each `pg_typeof` ends, with its type.
+    pub(crate) calls: Vec<(usize, usize)>,
+}
+
+/// What the query `sql` puts out, each column of the type `wire_types` finds,
+/// for `named_types`. `None` for a statement that is no query.
+pub(crate) fn put_out(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<Query> {
+    let mut pass = Pass::new(sql, &[], table)?;
+    pass.domains = true;
+    pass.wire = true;
+    let (lo, hi) = pass.body()?;
+    if pass.is(0, "create") {
+        return None;
+    }
+    let mut query = Query::default();
+    pass.branches(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }, &mut query).ok()?;
+    query.calls = pass.calls;
+    Some(query)
+}
+
 /// What PostgreSQL refuses `sql` for: an operator or an aggregate it has not
 /// for the types of the operands (`wire_types::no_operator`).
 pub(crate) fn refusal_of(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<Refusal> {
@@ -660,6 +707,135 @@ impl<'a> Pass<'a> {
     /// The names in the list opening at `i`: the first word of each entry.
     fn name_list(&self, i: usize) -> Vec<String> {
         self.commas(i + 1, self.close[i]).into_iter().filter_map(|(lo, _)| self.ident(lo)).collect()
+    }
+
+    /// Each `SELECT` of the query `lo..hi` into `query`, for [`put_out`].
+    fn branches(&mut self, lo: usize, hi: usize, scope: &Scope<'_>, query: &mut Query) -> Read<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Stop::Unread);
+        }
+        if self.punct(lo, '(') && self.close[lo] == hi - 1 {
+            self.depth += 1;
+            let read = self.branches(lo + 1, hi - 1, scope, query);
+            self.depth -= 1;
+            return read;
+        }
+        if self.is(lo, "with") {
+            let mut ctes = scope.ctes.to_vec();
+            let at = self.with_list(lo + 1, hi, scope, &mut ctes)?;
+            self.depth += 1;
+            let read = self.branches(at, hi, &Scope { ctes: &ctes, ..*scope }, query);
+            self.depth -= 1;
+            return read;
+        }
+        let mut selects = Vec::new();
+        let (mut from, mut i) = (lo, lo);
+        while i < hi {
+            if self.word(i).is_some_and(|w| is_set_operator(&w)) && self.is_keyword(lo, i) {
+                selects.push((from, i));
+                from = i + 1;
+                while self.is(from, "all") || self.is(from, "distinct") {
+                    from += 1;
+                }
+                i = from;
+                continue;
+            }
+            i = self.after(i);
+        }
+        selects.push((from, hi));
+        query.several = selects.len() > 1;
+        // A set operation is sorted as a whole, by what it puts out.
+        let mut written = !(query.several && self.find(from, hi, "order", Some("by")).is_some());
+        for (a, b) in selects {
+            if a >= b || !self.is(a, "select") {
+                written = false;
+                continue;
+            }
+            let outputs = self.statement(a, b, scope)?;
+            match self.branch(a, b, &outputs) {
+                Some(branch) => query.branches.push(branch),
+                None => written = false,
+            }
+        }
+        if !written {
+            query.branches.clear();
+        }
+        Ok(())
+    }
+
+    /// The `SELECT` at `lo..hi`, which puts out `outputs`; `None` where its
+    /// list cannot be written in.
+    fn branch(&self, lo: usize, hi: usize, outputs: &Outputs) -> Option<Branch> {
+        if outputs.partial {
+            return None;
+        }
+        let mut list = lo + 1;
+        let distinct = self.is(list, "distinct") || self.is(list, "all");
+        if distinct {
+            list += 1;
+            if self.is(list, "on") && self.punct(list + 1, '(') {
+                list = self.close[list + 1] + 1;
+            }
+        }
+        const ENDS: &[(&str, Option<&str>)] = &[
+            ("into", None),
+            ("from", None),
+            ("where", None),
+            ("group", Some("by")),
+            ("having", None),
+            ("window", None),
+            ("order", Some("by")),
+            ("limit", None),
+            ("offset", None),
+            ("fetch", None),
+            ("for", None),
+        ];
+        let end = self.first_of(list, hi, ENDS);
+        let entries = self.commas(list, end);
+        let sorted: Vec<usize> = match self.find(end, hi, "order", Some("by")) {
+            Some(order) => self
+                .commas(order + 2, self.order_end(order, hi))
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    let stop = self.sort_tail(a, b);
+                    (a < stop).then(|| self.output_named(a, stop, outputs)).flatten()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        // A `*` alone is written out, one of a join on named columns puts out
+        // fewer than are listed.
+        let star = match outputs.starred {
+            false => None,
+            true => {
+                let joined = (end..hi).any(|i| self.is(i, "using") || self.is(i, "natural"));
+                if entries.len() != 1 || joined || outputs.list.is_empty() {
+                    return None;
+                }
+                Some(self.bytes(list, end))
+            }
+        };
+        if star.is_none() && entries.len() != outputs.list.len() {
+            return None;
+        }
+        let items = outputs.list.iter().enumerate().map(|(k, o)| {
+            let sorted_by = sorted.contains(&k);
+            match &o.source {
+                Source::Expr(a, b) => {
+                    let span = self.bytes(*a, *b);
+                    let text = self.sql[span.clone()].to_string();
+                    let name = o.name.clone().unwrap_or_else(|| super::distinct_on::figure_name(&text));
+                    let aliased = entries.get(k).is_some_and(|(_, end)| b < end);
+                    Some(PutOut { ty: o.ty, name, text, span: Some(span), aliased, sorted_by })
+                }
+                Source::Column(text) => {
+                    let name = o.name.clone()?;
+                    Some(PutOut { ty: o.ty, name, text: text.clone(), span: None, aliased: false, sorted_by })
+                }
+                Source::Unknown => None,
+            }
+        });
+        Some(Branch { items: items.collect::<Option<Vec<_>>>()?, distinct, star })
     }
 
     fn query(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {

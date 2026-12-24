@@ -2632,6 +2632,8 @@ async fn a_query_in_a_declaration_is_refused_over_native() {
         ("CREATE TABLE qt (v INT DEFAULT (SELECT max(v) FROM qs))", "DEFAULT expression"),
         ("CREATE TABLE qt (v INT, w INT GENERATED ALWAYS AS (v + (SELECT 1)) STORED)", "column generation expression"),
         ("ALTER TABLE qs ADD CHECK (v > (SELECT 0))", "check constraint"),
+        ("ALTER TABLE qs ALTER v TYPE BIGINT USING v + (SELECT 1)", "transform expression"),
+        ("CREATE UNIQUE INDEX qs_v ON qs (v) WHERE v > (SELECT 0)", "index predicate"),
     ] {
         let e = refused(&c, sql).await;
         assert_eq!(e, format!("cannot use subquery in {place} (SQLSTATE 0A000)"), "{sql}");

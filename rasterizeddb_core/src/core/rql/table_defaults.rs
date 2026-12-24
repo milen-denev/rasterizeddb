@@ -13,11 +13,17 @@
 //! is `VOLATILE` and reads the table being written) is asked for every row,
 //! any other once in a statement.
 //!
+//! So is one that asks the session (`current_user`, `current_setting(…)`,
+//! `pg_backend_pid()`), itself or by a function: a row is made up where no
+//! session is at hand, and a peer has another.
+//!
 //! A table is asked [`may_have`] first: whether a default of its calls a
-//! `CREATE FUNCTION` function at all, which its open schema says.
+//! `CREATE FUNCTION` function or the session at all, which its open schema
+//! says.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rclite::Arc;
 
@@ -29,17 +35,66 @@ use crate::core::db_type::DbType;
 use crate::core::mvcc::TxId;
 use crate::core::row::schema::{SchemaField, TableSchema};
 
-/// Whether one of `defaults` may read a table: only a function does.
+/// Whether a default of a table opened here calls a function or asks the
+/// session: a statement keeps its session's values only then.
+static MAY_ASK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn may_ask_the_session() -> bool {
+    MAY_ASK.load(Ordering::Relaxed)
+}
+
+/// Whether `expression` names a value of the session, by itself or in the
+/// body of a function put in it.
+pub(crate) fn asks_the_session(expression: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as contains;
+    const WORDS: &[&str] = &["current_user", "current_role", "session_user", "current_catalog"];
+    const CALLS: &[&str] = &["current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id"];
+    if !["current_", "user", "backend_pid"].iter().any(|part| contains(expression, part.as_bytes())) {
+        return false;
+    }
+    // (`user` is a column's name in a query, as `session_values` reads it.)
+    let queries = contains(expression, b"from");
+    super::generated::words_of(expression).iter().any(|(word, called)| {
+        let among = |list: &[&str]| list.iter().any(|w| w.eq_ignore_ascii_case(word));
+        match called {
+            true => among(CALLS),
+            false => among(WORDS) || !queries && word.eq_ignore_ascii_case("user"),
+        }
+    })
+}
+
+/// Marks a default that asks the session as one worked out before the write:
+/// by its client's text, kept as that of one that calls a function is.
+pub(super) fn mark(expression: &str, written: &mut Option<String>) {
+    if written.is_none() && asks_the_session(expression) {
+        *written = Some(expression.to_string());
+    }
+    if written.is_some() {
+        MAY_ASK.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether one of `defaults` may read a table or ask the session.
 #[inline]
 pub(crate) fn may_have(defaults: &[ColumnDefault]) -> bool {
     defaults.iter().any(|d| d.written.is_some())
 }
 
-/// Whether `default` reads a table, with its functions as they are now.
+/// Whether `default` reads a table or asks the session, with its functions as
+/// they are now.
 pub(crate) fn reads(database: u64, default: &ColumnDefault) -> bool {
     !default.is_deleted
         && default.identity.is_none()
-        && super::stored_calls::runs_a_query(database, &default.expression, default.written.as_deref())
+        && default.written.is_some()
+        && (super::stored_calls::runs_a_query(database, &default.expression, default.written.as_deref()) || asks_now(database, default))
+}
+
+/// [`asks_the_session`] of `default`, with its functions as they are now.
+pub(crate) fn asks_now(database: u64, default: &ColumnDefault) -> bool {
+    !default.is_deleted
+        && default.identity.is_none()
+        && default.written.is_some()
+        && default.current(database).is_ok_and(|expression| asks_the_session(&expression))
 }
 
 /// Whether `expression` holds a query in parentheses.
@@ -174,6 +229,14 @@ pub(crate) fn validate(
     own_scale: bool,
 ) -> Result<(), String> {
     let Some(written) = written.filter(|_| holds_a_query(expression)) else {
+        // Its value is another session's by the time it is one: only what it
+        // is made of is judged.
+        if asks_the_session(expression) {
+            let query = format!("SELECT ({})", expression.trim());
+            let stands = crate::pgwire::with_session_stand_ins(&query).unwrap_or(query);
+            let stands = stands.strip_prefix("SELECT ").unwrap_or(&stands);
+            return super::expr::parse(stands, &[]).map(|_| ());
+        }
         return super::column_default::validate(expression, db_type, own_scale);
     };
     if holds_a_query(written) {
@@ -287,6 +350,7 @@ async fn compute(
                 with_views(database, format!("SELECT ({})", expression.trim()), tx).await?
             }
         };
+        let query = with_session(database, default, query, tx).await?;
         answerable(database, query.strip_prefix("SELECT ").unwrap_or(&query))?;
         let same = same_for_every_row(database, target, beside, default, &query);
         let constant = super::executor::substitute_in_subqueries(&query, database, tx)
@@ -297,6 +361,61 @@ async fn compute(
         Ok::<_, String>((as_written(literal, &field.db_type), same))
     })
     .await
+}
+
+/// `query`, that of `default`, with what it asks of the session in it.
+async fn with_session(database: &Arc<Database>, default: &ColumnDefault, query: String, tx: TxId) -> Result<String, String> {
+    if !asks_the_session(&query) {
+        return Ok(query);
+    }
+    if crate::pgwire::with_user(&query, "").is_some() && names_an_owner(database, text_of(default), tx).await? {
+        return Err(format!(
+            "0A000: the DEFAULT of column \"{}\" calls a SECURITY DEFINER function that names current_user, which is not \
+             supported: write the column's value, or name session_user in the function",
+            default.column
+        ));
+    }
+    let xact = match in_block(tx) {
+        Some(tx) => database.transactions.top_level(tx),
+        None => database.transactions.next_id(),
+    };
+    match crate::pgwire::with_session_values(&query, xact) {
+        Some(text) => text.map_err(said),
+        None => Err(format!(
+            "0A000: the DEFAULT of column \"{}\" asks the session, and this statement runs in none: write the column's value",
+            default.column
+        )),
+    }
+}
+
+/// Whether `current_user` may be an owner's in what `written` calls: a
+/// `SECURITY DEFINER` function is among it, and one of them names the user.
+async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Result<bool, String> {
+    use super::{functions, privileges};
+    let tx = in_block(tx);
+    let mut reached = functions::called_routines(database, written);
+    if reached.is_empty() {
+        return Ok(false);
+    }
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| said(privileges::unreadable("privilege", &e)))?;
+    if !rows.iter().any(|r| r.privilege == privileges::DEFINER) {
+        return Ok(false);
+    }
+    let all = functions::load(database, None, tx).await?;
+    let (mut definer, mut names, mut at) = (false, false, 0);
+    while let Some(name) = reached.get(at).cloned() {
+        at += 1;
+        definer |= privileges::is_definer(&rows, &format!("@function:{name}"));
+        for routine in all.iter().filter(|r| r.name == name) {
+            names |= crate::pgwire::with_user(&routine.body, "").is_some();
+            for called in functions::called_routines(database, &routine.body) {
+                if !reached.contains(&called) {
+                    reached.push(called);
+                }
+            }
+        }
+    }
+    Ok(definer && names)
 }
 
 /// `query` with the views it reads as their queries.
@@ -475,8 +594,18 @@ async fn held_text(database: &Arc<Database>, who: Who, text: &str, tx: Option<Tx
     let held = crate::pgwire::rewrite_statement_text(database, &held).map_err(said)?.into_owned();
     let held = policies::comma_joins(&held, &read).map_err(|e| format!("0A000: {e}"))?.unwrap_or(held);
     let held = as_user(&held).unwrap_or(held);
-    // A policy may ask a setting of the session, which is not at hand here.
-    Ok(if crate::pgwire::names_session_values(&held) { Held::Unknown } else { Held::As(held) })
+    // A policy may ask a setting of the session.
+    if !crate::pgwire::names_session_values(&held) {
+        return Ok(Held::As(held));
+    }
+    let xact = tx.map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx));
+    match crate::pgwire::with_session_values(&held, xact) {
+        Some(text) => text.map_err(said).map(|text| match crate::pgwire::names_session_values(&text) {
+            true => Held::Unknown,
+            false => Held::As(text),
+        }),
+        None => Ok(Held::Unknown),
+    }
 }
 
 /// The transaction a catalogue is read in: none outside one.
@@ -639,7 +768,7 @@ pub(crate) fn for_existing_rows<'a>(
     Box::pin(async move {
         // What was put in for the statement, not what is known of functions:
         // one may have been made a moment ago.
-        if default.written.is_none() || !holds_a_query(&default.expression) {
+        if default.written.is_none() || !(holds_a_query(&default.expression) || asks_the_session(&default.expression)) {
             return Ok(None);
         }
         let held = held_to_policies(database, default, tx).await?;
@@ -674,6 +803,16 @@ mod tests {
         }
         for text in ["'(SELECT 1)'", "\"(select\"", "f(selected)", "upper('x') -- (select 1)", "(1 + 2)", "E'\\'(SELECT 1)'"] {
             assert!(!holds_a_query(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_default_that_asks_the_session_is_told() {
+        for text in ["current_user", "upper(CURRENT_ROLE)", "user", "current_setting('a.b')::int", "(SELECT v FROM s WHERE o = session_user)", "txid_current ()"] {
+            assert!(asks_the_session(text), "{text}");
+        }
+        for text in ["now()", "'current_user'", "current_schema()", "user_name(1)", "(SELECT user FROM s)", "current_timestamp"] {
+            assert!(!asks_the_session(text), "{text}");
         }
     }
 

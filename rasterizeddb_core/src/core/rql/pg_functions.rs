@@ -876,6 +876,11 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     }
 }
 
+/// Whether `func` yields an `integer[]` whatever it is given.
+pub fn yields_integers(func: PgFunc) -> bool {
+    matches!(func, PgFunc::More(index) if more::MORE.get(usize::from(index)).is_some_and(|m| m.name == "ARRAY_POSITIONS"))
+}
+
 /// Whether `func` yields `json`, text in PostgreSQL's layout, which travels
 /// as text (`expr::yields_json_text`).
 pub fn yields_json_text(func: PgFunc) -> bool {
@@ -3422,6 +3427,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 text_value(String::from_utf8(bytes).map_err(|_| "invalid byte sequence for encoding \"UTF8\"".to_string())?)
             }
         }
+        // (A `regclass` cast on the way is the name already.)
+        RegclassName | RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
         RegclassName => text_value(crate::core::rql::catalog_model::regclass_name(int_of(&args[0], "the relation's oid")?)),
         // An oid no type has is shown as the number, as PostgreSQL shows it.
         RegtypeName => {

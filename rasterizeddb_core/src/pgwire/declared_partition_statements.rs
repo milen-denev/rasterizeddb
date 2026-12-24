@@ -27,6 +27,7 @@ use crate::core::rql::lock_set::{self, Tok};
 pub(crate) mod analytics;
 #[cfg(feature = "columnar")]
 pub(crate) mod crdb;
+mod attached;
 mod each_alone;
 pub(super) mod rollups;
 #[cfg(feature = "columnar")]
@@ -141,11 +142,42 @@ async fn load_in(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Resu
         for key in &parent.keys {
             let column = field(&fields, key)?;
             let kind = Kind::of(column)?;
-            casts.push(cast_of(column).unwrap_or(kind.cast()));
+            casts.push(rounding_cast(column, &schema).or_else(|| cast_of(column)).unwrap_or(kind.cast()));
             kinds.push(kind);
         }
         Some(Loaded { parent, kinds, casts, schema, fields })
     }))
+}
+
+/// The cast of a key declared `numeric(p, s)`, `timestamp(p)` or `time(p)`:
+/// a row is placed by its value as the column keeps it, rounded.
+fn rounding_cast(column: &SchemaField, schema: &TableSchema) -> Option<&'static str> {
+    use crate::core::rql::type_modifier::{TextTypmod, precision_of, scale_of};
+    // One text a declared type, for as long as the server runs.
+    static CASTS: parking_lot::Mutex<std::collections::BTreeSet<&'static str>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    let cast = match (Kind::of(column)?, column.text_typmod()) {
+        (Kind::Numeric, _) => {
+            let precision = precision_of(&column.name, &schema.type_modifiers)?;
+            format!("numeric({precision},{})", scale_of(&column.name, &schema.type_modifiers))
+        }
+        (kind @ (Kind::Timestamp | Kind::TimestampTz | Kind::Time), Some(TextTypmod::Precision(p))) if p < 6 => {
+            format!("{}({p})", kind.cast())
+        }
+        _ => return None,
+    };
+    let mut casts = CASTS.lock();
+    if let Some(known) = casts.get(cast.as_str()) {
+        return Some(*known);
+    }
+    let cast: &'static str = cast.leak();
+    casts.insert(cast);
+    Some(cast)
+}
+
+/// Whether a column written with `cast` ([`rounding_cast`]) may keep another
+/// value than `text`, which only the engine then reads.
+fn may_round(cast: &str, text: &str) -> bool {
+    cast.ends_with(')') && text.contains('.')
 }
 
 /// The partitions of a table, told apart by a row's key: what a row is in
@@ -436,6 +468,8 @@ async fn evaluate(
 fn printed(kind: Kind, value: &str) -> String {
     match kind {
         Kind::Int => value.to_string(),
+        // As PostgreSQL prints a constant of the type.
+        Kind::Numeric if value.starts_with(|c: char| c.is_ascii_digit()) && value.contains('.') => value.to_string(),
         _ => crate::auth::quote(value),
     }
 }
@@ -771,8 +805,8 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     return Ok(Err(refuse(
                         "0A000",
                         format!(
-                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, date, \
-                             timestamp, timestamptz, text or uuid column"
+                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, numeric, \
+                             double precision, date, time, timestamp, timestamptz, bytea, text or uuid column"
                         ),
                     )));
                 };
@@ -787,7 +821,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if strategy == Strategy::Range && !kind.ordered() && !bucketed {
                     return Ok(Err(refuse(
                         "0A000",
-                        format!("PARTITION BY RANGE needs an integer, date, timestamp or timestamptz column; \"{key}\" is {}", kind.cast()),
+                        format!(
+                            "PARTITION BY RANGE needs an integer, numeric, double precision, date, time, timestamp, timestamptz or bytea \
+                             column; \"{key}\" is {}",
+                            kind.cast()
+                        ),
                     )));
                 }
                 named.push(column.name.clone());
@@ -940,8 +978,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
             };
-            let theirs = visible_fields(view.schema());
-            let refusal = loaded.parent.analytics.as_ref().and_then(|o| column_only_refusal(o, view.schema(), &name));
+            let refusal = (loaded.parent.analytics.as_ref())
+                .and_then(|o| column_only_refusal(o, view.schema(), &name))
+                .or_else(|| attached::refusal(&loaded, view.schema(), &name));
             drop(view);
             if let Some(e) = refusal {
                 return Ok(Err(e));
@@ -952,20 +991,6 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             }
             if step!(load(database, state, &name).await).is_some() {
                 return Ok(Err(refuse("0A000", "attaching a partitioned table as a partition (sub-partitioning) is not supported")));
-            }
-            let same = theirs.len() == loaded.fields.len()
-                && theirs.iter().zip(&loaded.fields).all(|(a, b)| {
-                    a.name.eq_ignore_ascii_case(&b.name) && a.db_type == b.db_type && a.without_time_zone == b.without_time_zone
-                });
-            if !same {
-                return Ok(Err(refuse(
-                    "42804",
-                    format!(
-                        "table \"{name}\" must have the same columns as \"{}\", in the same order and of the same types, \
-                         to be attached",
-                        loaded.parent.name
-                    ),
-                )));
             }
             let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
             step!(admit(database, state, &loaded, &name, &bound, &text).await?);
@@ -988,6 +1013,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // Its identity columns are the parent's from now on, as in
             // PostgreSQL; a SERIAL's own default stays.
             step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &[]).await?);
+            // The parent's keys: each partition holds its own rows to them.
+            for statement in attached::keys_to_add(database, &loaded, &name) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
             // The parent's foreign keys, which its rows are held to from now
             // on: last, for one may reference another of its own rows.
@@ -2342,6 +2371,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                         Kind::Text => to == "text",
                         Kind::Padded => matches!(to.as_str(), "text" | "bpchar"),
                         Kind::Uuid => to == "uuid",
+                        Kind::Numeric => matches!(to.as_str(), "numeric" | "decimal"),
+                        Kind::Double => to == "float8",
+                        Kind::Time => to == "time",
+                        Kind::Bytes => to == "bytea",
                     };
                     if same { read_plain(kind, &inner) } else { None }
                 }
@@ -2825,7 +2858,7 @@ fn plan(
     parents: &[Loaded],
 ) -> Result<Option<Planned>, Failure> {
     let mut uses: Vec<(String, TableMode)> = Vec::new();
-    let rewrite = plan_into(state, stmt, refs, parents, &mut uses)?;
+    let rewrite = plan_into(database, state, stmt, refs, parents, &mut uses)?;
     uses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     uses.dedup();
     let alone = match (&rewrite, refs, parents) {
@@ -2836,6 +2869,7 @@ fn plan(
 }
 
 fn plan_into(
+    database: &Database,
     state: &SessionState,
     stmt: &str,
     refs: &[lock_set::RelationRef],
@@ -2947,7 +2981,8 @@ fn plan_into(
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
             [] => continue,
-            [one] => {
+            // (One whose columns are in another order is read by their names.)
+            [one] if attached::in_parents_order(database, loaded, &one.name) => {
                 if r.aliased {
                     quote_ident(&one.name)
                 } else {
@@ -3036,9 +3071,12 @@ fn plan_into(
                 quote_ident(&p.name)
             };
             all.push((target.span.clone(), name));
-            with_target(apply(&all), &p.name)
+            if !attached::in_parents_order(database, loaded, &p.name) {
+                all.extend(attached::returned_by_name(stmt, start, target, loaded)?);
+            }
+            Ok(with_target(apply(&all), &p.name))
         })
-        .collect();
+        .collect::<Result<_, Failure>>()?;
     // (Each partition's statement works the items out again, over the same
     // rows: the same answer. One that asks for another each time is worked
     // out once before them, `work_out_once`.)
@@ -3288,6 +3326,9 @@ impl Routes {
     /// The value of the key column at `column` a field's text is; `None` when
     /// only the engine can read it.
     pub(super) fn scalar(&self, column: usize, text: &str) -> Option<Scalar> {
+        if may_round(self.loaded.casts[column], text) {
+            return None;
+        }
         compared_instant_or_plain(self.loaded.kinds[column], text)
     }
 
@@ -3649,7 +3690,7 @@ async fn route_insert(
             }
             None => {
                 text.push_str(&stmt[target.span.end..shape.list_at]);
-                if !more.is_empty() || rebuilt || overrides {
+                if !more.is_empty() || rebuilt || overrides || !attached::in_parents_order(database, loaded, partition) {
                     let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
                     names.extend(more.iter().cloned());
                     if names.is_empty() {
@@ -3777,7 +3818,18 @@ async fn route_insert(
                 None => {
                     statements.tables.push(partition.name.clone());
                     let (mut left_out, mut given) = (Vec::new(), Vec::new());
-                    let mut tail = with_target(tail.to_string(), &partition.name);
+                    let mut tail = tail.to_string();
+                    if !tail.trim().is_empty() && !attached::in_parents_order(database, loaded, &partition.name) {
+                        let mut edits = match attached::returned_by_name(stmt, 0, target, loaded) {
+                            Ok(edits) => edits,
+                            Err(e) => return Ok(Err(e)),
+                        };
+                        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+                        for (span, with) in edits.into_iter().filter(|(span, _)| span.start >= shape.tail) {
+                            tail.replace_range(span.start - shape.tail..span.end - shape.tail, &with);
+                        }
+                    }
+                    let mut tail = with_target(tail, &partition.name);
                     match parents_defaults(database, state, loaded, &partition.name).await {
                         Ok(differ) => {
                             tail = setting_parents_defaults(tail, &differ);
@@ -3909,7 +3961,7 @@ async fn key_values(
             // out is the same default when the engine stores the row.
             match dp::plain_literal(&expression) {
                 Some(None) => {}
-                Some(Some(inner)) => match read_plain(kind, &inner) {
+                Some(Some(inner)) => match read_plain(kind, &inner).filter(|_| !may_round(loaded.casts[column], &inner)) {
                     Some(scalar) => {
                         keys[i][column] = Some(scalar);
                         texts[i][column] = Some(inner);

@@ -199,9 +199,10 @@ impl std::fmt::Debug for CompiledPredicate {
 /// Lowered by the same rewriter a `WHERE` goes through, against the whole
 /// schema, so a nullable column is guarded by its companion and `IS NULL`
 /// reads the flag; see the module notes for what goes wrong otherwise. What
-/// the condition evaluator cannot read (a function call, `LIKE`) is an error,
-/// which `CREATE UNIQUE INDEX` reports rather than storing a key it could not
-/// enforce.
+/// the rewriter does not read (a function call, a cast, a `CASE`) is read as
+/// a `CHECK` of it is, its columns and their flags from the row. What neither
+/// reads is an error, which `CREATE UNIQUE INDEX` reports rather than storing
+/// a key it could not enforce.
 pub fn compile_predicate(
     text: &str,
     fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
@@ -210,9 +211,46 @@ pub fn compile_predicate(
         fields.iter().filter(|f| !f.is_deleted).cloned().collect();
     let live_sv: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> =
         live.iter().cloned().collect();
-    let lowered = crate::core::tokenizer::predicate_rewrite::rewrite_where(text, &live_sv)?;
-    crate::core::rql::expr::parse_cond(&lowered, &live)
-        .map_err(|e| format!("the predicate '{}' is not supported in a unique index: {}", text, e))
+    let lowered = crate::core::tokenizer::predicate_rewrite::rewrite_where(text, &live_sv);
+    let refused = match lowered {
+        Ok(lowered) => match crate::core::rql::expr::parse_cond(&lowered, &live) {
+            Ok(cond) => return Ok(cond),
+            Err(e) => format!("the predicate '{}' is not supported in a unique index: {}", text, e),
+        },
+        Err(e) => e,
+    };
+    predicate_as_written(text, &live_sv).ok_or(refused)
+}
+
+/// The predicate read as the condition it is written as (`compile_check`'s
+/// last reader), where every part of it is evaluated as in a query.
+fn predicate_as_written(
+    text: &str,
+    live: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
+) -> Option<crate::core::rql::expr::Cond> {
+    use crate::core::rql::{check, executor, expr};
+    // An older table's `character(n)` is compared with its blanks, and some
+    // patterns are not matched as PostgreSQL does: a CHECK of either is kept
+    // unenforced, which a key may not be.
+    // Nor one that asks the clock or the session: it says another thing of
+    // the same row later.
+    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"bpchar")
+        || super::table_defaults::holds_a_query(text)
+        || super::generated::is_volatile(text)
+    {
+        return None;
+    }
+    let normal = check::normalize_expression(text);
+    if executor::unsupported_check_pattern(&normal).is_some() {
+        return None;
+    }
+    let visible = crate::core::rql::nullable::visible_fields(live);
+    expr::parse_cond(&normal, &visible)
+        .or_else(|_| expr::parse_cond(&check::bare_regex_calls(&normal), &visible))
+        .ok()
+        // A call or a CASE that gives a boolean. (A column alone was read
+        // above, if it is one.)
+        .or_else(|| normal.contains('(').then(|| expr::parse_cond(&format!("({normal}) = TRUE"), &visible).ok()).flatten())
 }
 
 impl UniqueKey {
@@ -1535,9 +1573,21 @@ mod tests {
         let full = UniqueKey::new("k".into(), vec!["email".into()]);
         assert!(full.covers(&row(false, None, ""), &fields).unwrap());
 
+        // What the rewriter does not read is evaluated as written.
+        let lower = key("lower(status) = 'a'");
+        assert!(lower.covers(&row(true, None, "A"), &fields).unwrap());
+        assert!(!lower.covers(&row(true, None, "b"), &fields).unwrap());
+        let like = key("status LIKE 'a%'");
+        assert!(like.covers(&row(true, None, "ab"), &fields).unwrap());
+        assert!(!like.covers(&row(true, None, "ba"), &fields).unwrap());
+        let absent = key("coalesce(archived, true)");
+        assert!(absent.covers(&row(true, None, "a"), &fields).unwrap());
+        assert!(!absent.covers(&row(true, Some(false), "a"), &fields).unwrap());
+
         // What the evaluator cannot read is refused, never guessed at.
-        assert!(key("lower(status) = 'a'").condition(&fields).is_err());
-        assert!(key("status LIKE 'a%'").condition(&fields).is_err());
+        assert!(key("no_such(status) = 'a'").condition(&fields).is_err());
+        assert!(key("length(gone) = 1").condition(&fields).is_err());
+        assert!(key("status > (SELECT 'a')").condition(&fields).is_err());
     }
 
     fn soft_delete_fields() -> smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> {

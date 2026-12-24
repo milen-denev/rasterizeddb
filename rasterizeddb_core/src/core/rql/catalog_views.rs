@@ -2032,7 +2032,24 @@ pub(crate) async fn model_for(
     let sequences = sequence_rows(database, view_tx).await?;
     let gathered = crate::core::rql::catalog_model::Gathered { tables, views, sequences };
     let ready_of = |relation: &Relation| index_set(relation).ok().flatten().is_none_or(|(_, ready)| ready);
-    Ok(crate::core::rql::catalog_model::build_model(database, view_tx, gathered, &shared_declarations, &ready_of, &sizes).await)
+    let mut model = crate::core::rql::catalog_model::build_model(database, view_tx, gathered, &shared_declarations, &ready_of, &sizes).await;
+    let temporaries = listed_temporaries(database, &dropped);
+    if !temporaries.is_empty() {
+        for (_, real) in &temporaries {
+            let (bytes, tuples, index_bytes) = relation_size(database, real).await?;
+            sizes.insert(real.clone(), (bytes as i64, tuples, index_bytes as i64));
+        }
+        model.list_temporaries(database, &temporaries, &sizes);
+    }
+    Ok(model)
+}
+
+/// The session's temporary tables, (the name it writes, the real one), less
+/// those its block has dropped.
+fn listed_temporaries(database: &Arc<Database>, dropped: &[String]) -> Vec<(String, String)> {
+    let own = crate::core::rql::own_temporaries::all();
+    let there = |real: &str| database.has_table(real) && !dropped.iter().any(|d| d.eq_ignore_ascii_case(real));
+    own.iter().flat_map(|own| own.iter()).filter(|(_, real)| there(real)).cloned().collect()
 }
 
 /// [`build`], with the model made first when the relation needs one, as
@@ -2081,6 +2098,10 @@ async fn build(
         .filter(|name| !is_view_of(name, crate::core::rql::views::ViewKind::Materialized))
         .filter(|name| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)))
         .collect();
+    let temporaries = match view {
+        "tables" | "columns" => listed_temporaries(database, &dropped),
+        _ => Vec::new(),
+    };
     // Every sequence: those `CREATE SEQUENCE` made, and those a column's
     // default reads (a `SERIAL`'s, an identity column's), as PostgreSQL
     // lists both.
@@ -2123,7 +2144,7 @@ async fn build(
             // An identity column's sequence, by its table and column.
             let implicit = crate::core::rql::sequence_catalog::implicit_sequences(database);
             let mut rows = Vec::new();
-            for name in &tables {
+            for name in tables.iter().chain(temporaries.iter().map(|(_, real)| real)) {
                 let Some(table) = database.schema_view(name) else {
                     if let Some(Relation::Partitioned(t)) = database.relation(name) {
                         return Err(t.broken().unwrap_or("its schema is unavailable").to_string());
@@ -2199,6 +2220,14 @@ async fn build(
                         ..ColumnFacts::default()
                     };
                     rows.push(information_column(&database.name, &view, &column.name, position, &described, facts));
+                }
+            }
+            // A temporary table's, under the name the session gave it.
+            for row in rows.iter_mut().filter(|_| !temporaries.is_empty()) {
+                let own = temporaries.iter().find(|(_, real)| matches!(&row[2], V::T(table) if table == real));
+                if let Some((name, _)) = own {
+                    row[1] = text(crate::core::rql::own_temporaries::SCHEMA);
+                    row[2] = text(name);
                 }
             }
             listed(rows)
@@ -2346,6 +2375,12 @@ async fn build(
                         V::N,
                     ]
                 })
+                .chain(temporaries.iter().map(|(name, _)| {
+                    let schema = crate::core::rql::own_temporaries::SCHEMA;
+                    let mut row = vec![text(&database.name), text(schema), text(name), text("LOCAL TEMPORARY")];
+                    row.extend([V::N, V::N, V::N, V::N, V::N, text("YES"), text("NO"), text("PRESERVE")]);
+                    row
+                }))
                 .collect();
             listed(rows)
         }

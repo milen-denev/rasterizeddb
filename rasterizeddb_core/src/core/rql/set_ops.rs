@@ -1018,10 +1018,19 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
             Vec::new()
         };
     let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
+    // An array column's type with its elements', for the message.
+    let shown = |branch: usize, position: usize, t: &DbType| {
+        let whole = (*t == DbType::ARRAY)
+            .then(|| crate::core::rql::cte::declared_item_fields_among(&parts.branches[branch], database, &[]))
+            .and_then(|fields| fields.into_iter().nth(position).flatten())
+            .map(|f| f.declared_type());
+        type_display(whole.as_ref().unwrap_or(t))
+    };
     let width = declared.iter().map(Vec::len).chain(written.iter().map(Vec::len)).max().unwrap_or(0);
     for position in 0..width {
         // Its family and type, whether it is a column's, and a typed NULL's.
         let mut held: Option<(u8, &DbType)> = None;
+        let mut held_in = 0;
         let mut held_by = (false, false);
         for (branch, types) in declared.iter().enumerate() {
             let own = written.get(branch).and_then(|w| w.get(position)).and_then(Option::as_ref);
@@ -1034,7 +1043,7 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
                 continue;
             };
             match held {
-                None => (held, held_by) = (Some((family, t)), by),
+                None => (held, held_by, held_in) = (Some((family, t)), by, branch),
                 Some((first_family, _)) if first_family == family => {}
                 // The cells of the two tell it.
                 Some(_) if !(by.0 && held_by.0 || by.1 || held_by.1) => {}
@@ -1046,8 +1055,8 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
                     return Err(format!(
                         "{} types {} and {} cannot be matched",
                         operator_name(&ops, branch),
-                        type_display(first),
-                        type_display(t)
+                        shown(held_in, position, first),
+                        shown(branch, position, t)
                     ));
                 }
             }
@@ -1076,10 +1085,11 @@ pub(crate) fn branches_beside_a_kind(declared: &[Vec<Option<DbType>>]) -> Vec<us
     (0..declared.len()).filter(|&b| judged.iter().any(|&at| declared[b].get(at).is_none_or(Option::is_none))).collect()
 }
 
-/// Which columns of `branch` are a `text[]` for certain: a table's column
-/// declared so, and an item cast to it. [`DbType::ARRAY`] alone also stands
-/// for an array whose elements nobody has told.
-fn text_arrays(branch: &str, database: &Arc<Database>) -> Vec<bool> {
+/// Which of the `width` columns of `branch` are a `text[]` for certain: a
+/// table's column declared so (as every array a `*` alone gives is), and an
+/// item cast to it. [`DbType::ARRAY`] alone also stands for an array whose
+/// elements nobody has told.
+fn text_arrays(branch: &str, width: usize, database: &Arc<Database>) -> Vec<bool> {
     let branch = crate::core::sql_scan::without_outer_parentheses(branch);
     let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
     if crate::core::rql::join::union_operands(branch).is_some() {
@@ -1087,8 +1097,11 @@ fn text_arrays(branch: &str, database: &Arc<Database>) -> Vec<bool> {
     }
     // (A relation made for the statement holds what its rows told.)
     let made = ["__cte_", "__cat_", "__rdb_"].iter().any(|name| crate::core::sql_scan::contains_ignore_ascii_case(branch, name.as_bytes()));
+    let every = list.trim() == "*" || list.trim().ends_with(".*") && !list.contains(',');
     let mut of: Vec<bool> = if made {
         Vec::new()
+    } else if every {
+        vec![true; width]
     } else {
         crate::core::rql::cte::declared_item_fields_among(branch, database, &[])
             .iter()
@@ -1110,6 +1123,16 @@ fn text_arrays(branch: &str, database: &Arc<Database>) -> Vec<bool> {
         }
     }
     of
+}
+
+/// The family of the elements of an array of the type `code`
+/// ([`type_family`]): arrays of two families are no one column or `CASE`.
+pub(crate) fn element_family(code: u8) -> Option<u8> {
+    match DbType::from_byte(code) {
+        DbType::JSONTEXT => Some(100),
+        // A date and a timestamp are one family.
+        element => type_family(&element, false).map(|f| if f == 5 { 4 } else { f }),
+    }
 }
 
 /// Refuses a `json` beside a `jsonb`, and arrays whose elements are of two
@@ -1134,7 +1157,8 @@ pub(crate) fn refuse_unlike_kinds(
             if !own.iter().any(|side| matches!(side, Side::Of(DbType::ARRAY))) {
                 continue;
             }
-            for (side, of_text) in own.iter_mut().zip(text_arrays(branch, database)) {
+            let of_text = text_arrays(branch, own.len(), database);
+            for (side, of_text) in own.iter_mut().zip(of_text) {
                 if of_text && matches!(side, Side::Of(DbType::ARRAY)) {
                     *side = Side::Of(DbType::ARRAYOF(DbType::STRING.to_byte()));
                 }
@@ -1145,11 +1169,7 @@ pub(crate) fn refuse_unlike_kinds(
     let kind = |t: &DbType| match t {
         DbType::JSONTEXT => Some((0, 0)),
         DbType::JSON | DbType::JSONB => Some((1, 0)),
-        DbType::ARRAYOF(code) => match DbType::from_byte(*code) {
-            DbType::JSONTEXT => Some((2, 100)),
-            // A date and a timestamp are one family.
-            element => Some((2, type_family(&element, false)?)).map(|(k, f)| (k, if f == 5 { 4 } else { f })),
-        },
+        DbType::ARRAYOF(code) => element_family(*code).map(|family| (2, family)),
         _ => None,
     };
     for at in 0..sides.iter().map(Vec::len).max().unwrap_or(0) {

@@ -257,6 +257,8 @@ mod type_round9_tests;
 #[cfg(test)]
 mod type_round10_tests;
 #[cfg(test)]
+mod ddl_round11_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -2061,6 +2063,16 @@ fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, St
 /// [`session_values::with_user`], for `rql::read_as`.
 pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     session_values::with_user(sql, user)
+}
+
+/// [`session_values::put_in`], for `rql::table_defaults`.
+pub(crate) fn with_session_values(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
+    session_values::put_in(sql, xact)
+}
+
+/// [`session_values::stand_ins`], for `rql::table_defaults`.
+pub(crate) fn with_session_stand_ins(sql: &str) -> Option<String> {
+    session_values::stand_ins(sql)
 }
 
 /// [`session_values::names_any`], for `rql::table_defaults`.
@@ -8363,6 +8375,9 @@ async fn describe_query_text(
             catalog = text;
         }
     }
+    if let Some(text) = crate::core::rql::named_types::rewrite(database, &catalog) {
+        catalog = text;
+    }
     // `'t'::regclass` and the like, as `rewrite_statement_text` reads them.
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
         &catalog,
@@ -11254,6 +11269,19 @@ where
             Err((code, message)) => return fail_statement(state, stream, code, &message).await,
         }
     };
+    // Before any pass puts a function's body, or a query's value, in it.
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && let Some((code, message)) = crate::core::rql::declared_text::refusal(database, stmt)
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && crate::core::rql::declared_text::is_index(stmt)
+        && let Some((code, message)) =
+            Box::pin(crate::core::rql::declared_text::changing_function(database, stmt, state.current_tx())).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A client's own collations, by the engine's names (`rql::collations`).
     let with_collations = match !state.system_catalog && crate::core::rql::collations::may_use_one(database, stmt) {
         false => None,
@@ -13094,10 +13122,14 @@ async fn run_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // What it may see of others' work goes by the role it runs as.
-    if let Some(reader) = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser) {
+    // What it may see of others' work goes by the role it runs as, and what
+    // it is shown of temporary tables by the session.
+    let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+    let temporaries = temp_tables::listed_to(state, stmt);
+    if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
-        return crate::core::cancel::reading_as(Some(reader), run).await;
+        let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+        return crate::core::cancel::reading_as(reader, run).await;
     }
     run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
 }
@@ -13273,7 +13305,9 @@ where
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
+    let temporaries = temp_tables::listed_to(state, stmt);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
     let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
@@ -13918,11 +13952,17 @@ pub(crate) fn rewrite_statement_text<'a>(
     };
     let tree = crate::core::rql::reg_casts::partition_tree(&stmt, &relation_exists)?;
     take(&mut stmt, tree);
+    // What the casts say of a column's type, while they do
+    // (`rql::named_types`).
+    let named = crate::core::rql::named_types::rewrite(database, &stmt);
+    take(&mut stmt, named);
     // `'t'::regclass`, `'int4'::regtype` and `to_regclass('t')` as the name
     // or oid they stand for (`rql::reg_casts`).
+    // (One of the session's temporary tables is looked up when it runs.)
+    let temporary = crate::core::rql::own_temporaries::holds;
     let reg = crate::core::rql::reg_casts::rewrite_with_functions(
         &stmt,
-        &|name: &str| database.schema_view(name).is_some() || database.views.contains(name),
+        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
         &|name: &str| database.types.contains(name) || database.domains.contains(name),
         &|name: &str| database.functions.may_hold(name),
     )?;
@@ -14320,6 +14360,8 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    // What a DEFAULT may ask of the session (`table_defaults`).
+    let kept = session_values::kept_for(state, stmt);
     // A temporary table is described under its real name.
     let described = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) };
     let tx = state.current_tx();
@@ -14332,7 +14374,10 @@ where
                 database,
                 described.as_deref().unwrap_or(stmt),
                 tx,
-                Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                session_values::keeping(
+                    kept,
+                    Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                ),
             ),
         ),
     )

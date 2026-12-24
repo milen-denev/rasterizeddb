@@ -89,6 +89,15 @@ Above the engine, as views are (`rql::declared_partitions`,
   `UPDATE` or `DELETE` over several partitions reads each of them as of its
   own turn, unless the statement also reads the table itself, in a subquery
   for example. Then the whole statement reads the table as it was before it.
+- `ATTACH PARTITION` matches the columns by name: the table must have the
+  parent's columns with the same types, in any order, and no other (`42804`).
+  An analytics table asks for the same order too. The table must have the
+  parent's `NOT NULL`s and `CHECK`s (`42804`; a `CHECK` is found by what it
+  says, not by its name). The parent's primary key and unique keys are made in
+  the table when it does not have them, and duplicate rows refuse the statement
+  (`23505`). `RETURNING *` of an `UPDATE … FROM` or `DELETE … USING` is refused
+  (`0A000`) when a partition it writes has another column order; name the
+  columns.
 - `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
   while its rows are checked against the bound. Making or attaching a
   partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`
@@ -102,10 +111,18 @@ Above the engine, as views are (`rql::declared_partitions`,
   known from the moment it is there. An `INSERT` into it on the receiving node
   is routed at once.
 
-A `RANGE` key is one or more (up to 32) integer, `date`, `timestamp` or
-`timestamptz` columns; a `LIST` key is one column, which may also be `text`
-or `uuid` (PostgreSQL's rule: 42P16 for a list of several). `MINVALUE` and
-`MAXVALUE` are read.
+A `RANGE` key is one or more (up to 32) integer, `numeric`, `double
+precision`, `date`, `time`, `timestamp`, `timestamptz` or `bytea` columns; a
+`LIST` key is one column, which may also be `text` or `uuid` (PostgreSQL's
+rule: 42P16 for a list of several). `MINVALUE` and `MAXVALUE` are read.
+
+`numeric`, `double precision`, `time` and `bytea` keys are new in 1.2.10. They
+compare as in PostgreSQL: `1.0` and `1.00` are one value, `-0` is `0`, and
+`NaN` is above `infinity`. A key declared `numeric(p, s)`, `timestamp(p)`,
+`timestamptz(p)` or `time(p)` places a row by the rounded value it keeps. A
+data directory with a parent that has such a key cannot be opened by an
+earlier version. A `real`, `boolean`, `interval`, `timetz` or `jsonb` column
+cannot be a key (`0A000`).
 
 A range key of several columns compares as PostgreSQL compares a row: the
 first column that differs decides, so `(2026, 6)` is below `(2026, 7)` and

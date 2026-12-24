@@ -958,6 +958,8 @@ pub(crate) async fn rows_of(
                     Edge::Value(Scalar::Instant(at)) => analytics::printed(kind, *at),
                     Edge::Value(Scalar::Int(v)) => v.to_string(),
                     Edge::Value(Scalar::Text(v)) => v.clone(),
+                    // (No analytics table's key.)
+                    Edge::Value(_) => p.written.clone(),
                 })
                 .collect();
             V::T(each.join(", "))

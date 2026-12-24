@@ -316,10 +316,23 @@ pub(crate) async fn declare(database: &Arc<Database>, expression: &mut String, w
     Ok(())
 }
 
+/// [`declare`] for a `DEFAULT`, whose text is kept as its client's too where
+/// it asks the session (`table_defaults`).
+pub(crate) async fn declare_default(
+    database: &Arc<Database>,
+    expression: &mut String,
+    written: &mut Option<String>,
+    tx: TxId,
+) -> Result<(), String> {
+    declare(database, expression, written, tx).await?;
+    super::table_defaults::mark(expression, written);
+    Ok(())
+}
+
 /// [`declare`] for every declaration of a `CREATE TABLE`.
 pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::core::rql::lexer_ct::CreateTable, tx: TxId) -> Result<(), String> {
     for d in table.defaults.iter_mut().filter(|d| d.identity.is_none()) {
-        declare(database, &mut d.expression, &mut d.written, tx).await?;
+        declare_default(database, &mut d.expression, &mut d.written, tx).await?;
     }
     for g in table.generated.iter_mut() {
         declare(database, &mut g.expression, &mut g.written, tx).await?;

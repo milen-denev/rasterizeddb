@@ -122,13 +122,16 @@ impl ColumnDefault {
                 .map_err(|e| format!("invalid UTF-8 in default record: {}", e))
         };
 
-        let (expression, written) =
+        let (expression, mut written) =
             super::stored_calls::decode(&raw[129..386]).map_err(|e| format!("invalid UTF-8 in default record: {}", e))?;
         // One past the expression's NUL; see `IdentityKind`.
         let identity = raw
             .get(129 + expression.len() + 1)
             .filter(|_| expression.len() <= MAX_IDENTITY_EXPRESSION_LEN)
             .and_then(|b| IdentityKind::from_byte(*b));
+        if identity.is_none() && raw[386] == 0 {
+            super::table_defaults::mark(&expression, &mut written);
+        }
         Ok(ColumnDefault {
             column: read(0, 129)?,
             expression,
@@ -505,13 +508,9 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
         let encoded = crate::core::rql::lexer_ir::encode_column_value(&literal, &field, &[]);
         let refusal = crate::core::rql::lexer_ir::take_refusal();
         if encoded.is_none_or(|block| block.into_slice().is_empty()) {
-            return Err(format!(
-                "invalid DEFAULT {}: {}",
-                expression.trim(),
-                refusal
-                    .map(|r| r.trim_end_matches(" for column \"\"").replace(" column \"\" ", " the column "))
-                    .unwrap_or_else(|| crate::core::value_codec::refusal_message(db_type, &literal))
-            ));
+            return Err(refusal
+                .map(|r| r.trim_end_matches(" for column \"\"").replace(" column \"\" ", " the column "))
+                .unwrap_or_else(|| crate::core::value_codec::refusal_message(db_type, &literal)));
         }
     }
     Ok(())
@@ -523,7 +522,7 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
 /// validates what it became.
 pub fn validate_as_read(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
     match validate(expression, db_type, own_scale) {
-        Err(_) if super::functions::calls_an_unknown_function(expression) => Ok(()),
+        Err(_) if super::functions::calls_an_unknown_function(expression) || super::table_defaults::asks_the_session(expression) => Ok(()),
         other => other,
     }
 }
@@ -760,6 +759,9 @@ fn evaluate_in(
 /// supported"), and the table with it.
 fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Result<String, String> {
     let refused = |why: &str| {
+        if why.contains("is neither a column nor a value") {
+            return "0A000: cannot use column reference in DEFAULT expression".to_string();
+        }
         format!(
             "DEFAULT {} is not supported: {why}; literals, constant expressions, CURRENT_TIMESTAMP, now(), \
              clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
