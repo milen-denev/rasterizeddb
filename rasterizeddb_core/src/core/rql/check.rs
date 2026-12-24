@@ -1168,7 +1168,17 @@ fn is_a_condition(text: &str, mut start: usize, mut end: usize) -> bool {
 
 /// Whether a term of `text`'s `AND`s and `OR`s, at any depth, reads no column.
 fn has_a_constant_term(text: &str) -> bool {
-    let constant = |term: &str| {
+    let constant = |mut term: &str| {
+        // `(1 = 0)`, `NOT (1 = 0)`: what is in the parentheses.
+        loop {
+            if crate::core::sql_scan::starts_with_keyword(term, "NOT") {
+                term = term["NOT".len()..].trim_start();
+            } else if term.starts_with('(') && crate::core::sql_scan::matching_close(term, 0) == Some(term.len() - 1) {
+                term = term[1..term.len() - 1].trim();
+            } else {
+                break;
+            }
+        }
         matches!(term.to_ascii_uppercase().as_str(), "TRUE" | "FALSE" | "NULL")
             || crate::core::rql::expr::parse_condition(term, &[]).is_ok_and(|condition| {
                 crate::core::rql::expr::eval_condition(&condition, &crate::core::row::row::Row::default(), &[]).is_ok()
@@ -1693,7 +1703,7 @@ mod tests {
             let e = matches_of_a_where(refused).expect_err(refused);
             assert_eq!(e, "invalid regular expression: parentheses () not balanced", "{refused}");
         }
-        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "TRUE OR s ~ '('"] {
+        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "id < 5 AND (s ~ '(' OR ((1 = 1)))", "TRUE OR s ~ '('"] {
             assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
         }
     }
