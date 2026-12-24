@@ -1304,6 +1304,11 @@ async fn check_reading(
             continue;
         }
         let merged = merged == Some(r.name.as_str());
+        let view = match crate::core::rql::views::lookup(database, &r.name, tx).await {
+            Ok(view) => view,
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
+        };
+        let noun = if view.is_some() { "view" } else { "table" };
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
         // one column is enough.
         if privilege == "SELECT"
@@ -1312,12 +1317,8 @@ async fn check_reading(
             && !privileges::allows(&rows, me, &r.name, "UPDATE")
             && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
         {
-            return Some(("42501", format!("permission denied for table {}", r.name)));
+            return Some(("42501", format!("permission denied for {noun} {}", r.name)));
         }
-        let view = match crate::core::rql::views::lookup(database, &r.name, tx).await {
-            Ok(view) => view,
-            Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
-        };
         let reads_asked = !engines && !asked.contains(&r.name);
         // Another front end's INSERT reads back the id its row was given, for
         // what that server tells its client (the last id): the role's own
@@ -1344,7 +1345,6 @@ async fn check_reading(
             !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked, own_id.as_deref()).await
         };
         if refused {
-            let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {}", r.name)));
         }
         // The functions its `DEFAULT`s call are called by who writes the row.
@@ -2075,6 +2075,16 @@ fn locking_read(stmt: &str) -> bool {
     false
 }
 
+/// The refusal where an owner may not read `relation`, as PostgreSQL words it:
+/// whose right is missing is not the reader's to know.
+async fn denied(database: &Arc<Database>, relation: &str, tx: Option<TxId>) -> (&'static str, String) {
+    let noun = match crate::core::rql::views::lookup(database, relation, tx).await {
+        Ok(Some(_)) => "view",
+        _ => "table",
+    };
+    ("42501", format!("permission denied for {noun} {relation}"))
+}
+
 /// How deep views over views are followed before the check gives up and
 /// refuses: further than any schema writes them, short of a stack.
 const VIEW_DEPTH: usize = 32;
@@ -2132,11 +2142,7 @@ fn view_owner_refusal<'a>(
                 && !privileges::allows(rows, owner, &r.name, privilege)
                 && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, definition, privilege, None).await)
             {
-                let message = match view.invoker {
-                    true => format!("permission denied for table {}", r.name),
-                    false => format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
-                };
-                return Some(("42501", message));
+                return Some(denied(database, &r.name, tx).await);
             }
             match crate::core::rql::views::lookup(database, &r.name, tx).await {
                 Ok(Some(inner)) => {
@@ -2316,10 +2322,7 @@ pub(crate) async fn definer_refusal_of(
                 if !privileges::allows(&rows, owner, &r.name, "SELECT")
                     && !reads_suffice(database, &rows, tx, owner, &r.name, body, "SELECT", None).await
                 {
-                    return Some((
-                        "42501",
-                        format!("permission denied for table {}: the owner of SECURITY DEFINER function {name} does not hold SELECT on it", r.name),
-                    ));
+                    return Some(denied(database, &r.name, tx).await);
                 }
                 match crate::core::rql::views::lookup(database, &r.name, tx).await {
                     Ok(Some(view)) => {

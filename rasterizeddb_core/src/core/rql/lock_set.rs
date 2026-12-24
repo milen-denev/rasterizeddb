@@ -1059,27 +1059,47 @@ pub(crate) fn locked_relations(sql: &str) -> Vec<(String, String)> {
 pub(crate) fn locked_starts(sql: &str) -> Vec<usize> {
     const PAST_FROM: [&str; 12] =
         ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+    const BEFORE_A_VALUE: [&str; 14] =
+        ["IN", "EXISTS", "ANY", "SOME", "AS", "MATERIALIZED", "ON", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE"];
     let (toks, spans) = tokens_spanned(sql);
     if ddl_targets(&toks).is_some() {
         return Vec::new();
     }
+    // Whether the query in the parentheses at `open` is a value, a condition's
+    // or a `WITH` item, by what stands before it: no derived table.
+    let is_no_table = |open: usize| {
+        toks[..open].iter().rev().find(|t| **t != Tok::Punct('(')).is_some_and(|t| match t {
+            Tok::Punct(c) => !matches!(c, ',' | ')'),
+            t => BEFORE_A_VALUE.iter().any(|kw| is_kw(t, kw)),
+        })
+    };
     let locks = |f: &Found| {
         let mut query = query_around(&toks, f.start);
         if locks_relation(&toks, &query, &label_of(&toks, f.next, &f.name)) {
             return true;
         }
         while let Some(open) = query.start.checked_sub(1) {
+            if is_no_table(open) {
+                return false;
+            }
             query = query_around(&toks, open);
             let clause = |i: usize| {
                 is_kw(&toks[i], "FOR") && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
             };
-            if find_at_depth(&toks, query.clone(), clause).is_none() {
-                continue;
+            // (Without a list to look in, or with several, it is taken for one
+            // that is read there.)
+            let several = find_at_depth(&toks, query.clone(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| is_kw(&toks[i], kw)));
+            if several.is_none()
+                && let Some(from) = find_at_depth(&toks, query.clone(), |i| is_kw(&toks[i], "FROM"))
+            {
+                let end = find_at_depth(&toks, from + 1..query.end, |i| PAST_FROM.iter().any(|kw| is_kw(&toks[i], kw)));
+                // What a condition or a select list reads no clause further
+                // out locks either.
+                if !(from..end.unwrap_or(query.end)).contains(&f.start) {
+                    return false;
+                }
             }
-            // (Without a list to look in it is taken for locked.)
-            let Some(from) = find_at_depth(&toks, query.clone(), |i| is_kw(&toks[i], "FROM")) else { return true };
-            let end = find_at_depth(&toks, from + 1..query.end, |i| PAST_FROM.iter().any(|kw| is_kw(&toks[i], kw)));
-            if (from..end.unwrap_or(query.end)).contains(&f.start) {
+            if find_at_depth(&toks, query.clone(), clause).is_some() {
                 return true;
             }
         }
@@ -1613,6 +1633,15 @@ mod tests {
             ("select id, (select max(v) from b) from a for update", &["a"]),
             ("select * from (select id from a for update) q, b where b.id = q.id", &["a"]),
             ("select q.id from (select id from b) q for update", &["b"]),
+            ("select q.id from (select id from a where id in (select id from b)) q for update", &["a"]),
+            ("select q.id from (select id, (select max(v) from b) from a) q for update", &["a"]),
+            ("select q.id from (select a.id from a join c on a.id in (select id from b)) q for update", &["a", "c"]),
+            ("select q.id from (select a.id from (a join (select id from b) d on true)) q for update", &["a", "b"]),
+            ("select q.id from (select id from (select id from b) d) q for update", &["b"]),
+            ("select q.id from (with d as (select id from b) select a.id from a, d) q for update", &["a"]),
+            ("select id from a where id in (select id from (select id from b for update) q)", &["b"]),
+            ("insert into c (select id from a) for update", &["a"]),
+            ("(select id from a) for update", &["a"]),
             ("with q as (select id from b) select a.id from a, q for update of a", &["a"]),
             ("insert into c select a.id from a, b for update of a", &["a"]),
             ("select id from a where exists (select 1 from b) for update of a for share of a", &["a"]),
