@@ -621,7 +621,8 @@ What differs from PostgreSQL:
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
   (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
-  `53400`). A plain read of one table goes there while it is scanned. A query
+  `53400`). A plain read of one table, or of its partitions, goes there while it
+  is scanned. A query
   that is gathered whole before it is sent (see "Large results are sent while
   they are read") is gathered whole here too, and is held to
   `statement_memory`. Over the native protocol, and for an `Execute` with a row
@@ -1694,9 +1695,18 @@ after the scan, as before.
 
 A read is sent this way only when each of its rows can be finished by itself:
 
-- it reads one table, and that table has no partitions;
+- it reads one table, or is a `UNION ALL` of such reads, with nothing after its
+  last branch;
 - it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function or row
   lock. Computed columns are fine.
+
+A table with partitions is read this way too, all of it under one snapshot. One
+partitioned by `RANGE` or `LIST` is read a partition after the other when the
+select list calls no function and row-level security does not hold the role;
+otherwise its rows are gathered first.
+
+`COPY … TO STDOUT` sends each row as its query gives it, and holds none of them
+itself. How much the query holds is as for a `SELECT`.
 
 A large answer that the columnar engine computes (preview), from a columnar or
 column-only table, is sent another way: it is written to a temporary file, and
@@ -1712,10 +1722,11 @@ Things to know:
   some rows were sent, as PostgreSQL does. A client must treat the rows of a
   statement that ended in an error as incomplete.
 - **A slow client does not hold the table.** When a chunk waits a second for
-  the client, or a writer waits for the table, the scan stops sending and
-  gathers the rest in memory. A client that reads slowly can therefore still
-  make the server hold most of a large result; read it with `LIMIT` and a key
-  range if that matters.
+  the client, or a writer waits for the table, the scan stops waiting and
+  writes the rest to a temporary file in the database's directory
+  (`RDB_SPILL_DIR` names another), which is sent when the scan is over. The
+  file may take half of the free disk space (`RDB_COLUMNAR_TEMP_BYTES` sets the
+  limit). What does not fit there is held in memory.
 - **To turn it off,** start the server with `RDB_RESULT_STREAMING=0` in its
   environment. This turns off both ways.
 
