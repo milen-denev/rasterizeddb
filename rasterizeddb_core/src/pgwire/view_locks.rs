@@ -1436,7 +1436,11 @@ fn locked_names(plain: &str, wanted: Option<&[String]>) -> Vec<String> {
     for item in parts.items.iter().filter(|item| wanted.is_none_or(|w| w.contains(&item.label))) {
         match &item.source {
             Source::Relation(name) => out.push(name.clone()),
-            Source::Query(at) => out.extend(lock_set::relation_references(&plain[at.clone()]).into_iter().map(|r| r.name)),
+            // What its conditions read is not locked.
+            Source::Query(at) => match self::parts(&plain[at.clone()]) {
+                Ok(Some(_)) => out.extend(locked_names(&plain[at.clone()], None)),
+                _ => out.extend(lock_set::relation_references(&plain[at.clone()]).into_iter().map(|r| r.name)),
+            },
             Source::Function => {}
         }
     }
