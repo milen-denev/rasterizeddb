@@ -204,6 +204,24 @@ pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &Sessio
     None
 }
 
+/// `stmt` with its `WITH` items that have the name of a relation by another
+/// ([`policies::items_apart`]), for a role that is asked for its rights;
+/// `None` for a text that is kept (a view's), which its readers see.
+pub(super) fn items_apart(database: &Database, state: &SessionState, stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if state.principal.may_administer() || !contains_ignore_ascii_case(stmt, b"WITH") {
+        return None;
+    }
+    let head = after_leading_comments(stmt).trim_start();
+    let runs = head.starts_with('(')
+        || ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "COPY", "EXPLAIN"].iter().any(|verb| starts_with_keyword(head, verb))
+        || matches!(views::table_ddl(head), Some(views::TableDdl::Create { .. }));
+    if !runs {
+        return None;
+    }
+    policies::items_apart(stmt, &|name| database.has_table(name) || database.views.contains(name))
+}
+
 /// The policies of `table` for `command` (their `USING`) as a condition on
 /// one row of it ([`policies::row_condition`]); `None` when none holds the
 /// session's role.
@@ -219,7 +237,7 @@ pub(super) async fn row_condition(
     let actor = policies::Actor { role: &state.principal.name, superuser: false };
     let read = format!("SELECT 1 FROM {}", views::quote_ident(table));
     let Some(context) = policies::context(database, &read, &actor, state.current_tx()).await? else { return Ok(None) };
-    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, pred), command)
+    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, context.acl(), pred), command)
 }
 
 /// The session as the rows of a table are read for its policies, put back

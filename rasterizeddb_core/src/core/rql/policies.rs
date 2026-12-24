@@ -972,6 +972,11 @@ fn marks_in(
 }
 
 impl Context {
+    /// The privileges as they were when the policies were read.
+    pub(crate) fn acl(&self) -> &[AclRow] {
+        &self.rows
+    }
+
     fn seat(&self, who: &Who, user: Option<&Who>) -> Option<usize> {
         self.seats.iter().position(|s| s.who == *who && s.user.as_ref() == user)
     }
@@ -2140,6 +2145,34 @@ fn renamed_items(
         }
     }
     out
+}
+
+/// `stmt` with another name for each `WITH` item that has the name of a
+/// relation (`is_relation`), `None` when none has. The right to that relation
+/// is not asked for a reference to the item, and by the other name nothing
+/// can read the relation in its place.
+pub(crate) fn items_apart(stmt: &str, is_relation: &dyn Fn(&str) -> bool) -> Option<String> {
+    use crate::core::rql::lock_set::{cte_items, relation_references, tokens_spanned};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"WITH") {
+        return None;
+    }
+    // `TABLE t` takes no alias: as the SELECT it is.
+    let written = crate::core::sql_scan::statement_shorthands(stmt);
+    let stmt = written.as_ref();
+    let (toks, spans) = tokens_spanned(stmt);
+    let items = cte_items(&toks);
+    let names: std::collections::HashSet<String> =
+        items.iter().filter(|item| is_relation(&item.name)).map(|item| item.name.to_ascii_lowercase()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut edits = renamed_items(stmt, &toks, &spans, &relation_references(stmt), &items, &names, &[], &[]);
+    edits.sort_by(|(a, _), (b, _)| b.start.cmp(&a.start));
+    let mut text = stmt.to_string();
+    for (span, value) in edits {
+        text.replace_range(span, &value);
+    }
+    Some(text)
 }
 
 /// Whether the write `stmt` of the table `r` names reads a column of it: in

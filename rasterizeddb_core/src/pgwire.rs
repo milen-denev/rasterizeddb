@@ -228,6 +228,8 @@ mod policy_paths_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod rights_in_force_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod r11_rights_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod held_rows_tests;
@@ -6615,7 +6617,7 @@ async fn held_to_policies(
         };
         let applied = {
             let session: &SessionState = state;
-            let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
+            let substitute = |pred: &str| -> String { with_session_values(database, session, context.acl(), pred) };
             policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
         };
         let applied = match applied {
@@ -6665,10 +6667,16 @@ async fn held_to_policies(
     Ok(Ok(applied))
 }
 
-/// `pred`, a policy's expression, with the session's values in it.
-fn with_session_values(database: &Database, state: &SessionState, pred: &str) -> String {
+/// `pred`, a policy's expression, with the session's values in it, and what
+/// `pg_has_role` and `has_…_privilege` answer by `acl`.
+fn with_session_values(
+    database: &Database,
+    state: &SessionState,
+    acl: &[crate::core::rql::privileges::AclRow],
+    pred: &str,
+) -> String {
     let probe = format!("SELECT {pred}");
-    match session_rewrite(state, &probe, None, database) {
+    match session_rewrite(state, &probe, Some(acl), database) {
         Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
         _ => pred.to_string(),
     }
@@ -8427,7 +8435,8 @@ async fn describe_query_text(
     let inlined_calls;
     let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false).await {
         Ok(Some(text)) => {
-            inlined_calls = text;
+            // What the bodies read of the session, as its types.
+            inlined_calls = session_values::stand_ins(&text).unwrap_or(text);
             inlined_calls.as_str()
         }
         _ => stmt,
@@ -14707,6 +14716,14 @@ where
         };
     }
 
+    // A WITH item named like a relation, for a role that is asked for its
+    // rights by the names a statement reads.
+    let items_apart = policy_paths::items_apart(database, state, stmt);
+    if items_apart.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = items_apart.as_deref().unwrap_or(stmt);
+
     // A statement held to privileges, policies or a view's query locks what
     // it names before it reads any of them.
     if let Err(e) = rights_in_force::hold_named(database, state, stmt, resolved).await {
@@ -15459,6 +15476,10 @@ where
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
             let text = temp_tables::rewrite(&temps, &text).unwrap_or(text);
+            let text = match with_values_of_bodies(database, state, text).await {
+                Ok(text) => text,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
             match rewrite_statement_text(database, &text) {
                 Ok(again) => {
                     inlined_calls = again.into_owned();
@@ -15515,7 +15536,10 @@ where
         match inline_as_owners(database, state, stmt, &view_marks).await {
             Ok(None) => stmt,
             Ok(Some(_)) if declares => stmt,
-            Ok(Some(text)) => match rewrite_statement_text(database, &text) {
+            Ok(Some(text)) => match with_values_of_bodies(database, state, text)
+                .await
+                .and_then(|text| rewrite_statement_text(database, &text).map(std::borrow::Cow::into_owned))
+            {
                 Ok(again) => {
                     crate::core::rql::prepared::note_rewritten();
                     // The views the statement itself reads are asked for
@@ -15526,7 +15550,7 @@ where
                         return Ok(());
                     }
                     views_checked = true;
-                    inlined_definers = again.into_owned();
+                    inlined_definers = again;
                     inlined_definers.as_str()
                 }
                 Err((code, message)) => {
@@ -21750,6 +21774,21 @@ pub(super) fn schema_verb(stmt: &str) -> bool {
 /// member of: the ACL is loaded only then.
 fn asks_for_rights(state: &SessionState, sql: &str) -> bool {
     session_values::names_privilege_function(sql) || (!state.principal.may_administer() && session_values::names_sessions(sql))
+}
+
+/// `text`, a statement the bodies of functions were put into, with the
+/// values of the session they read: those of whoever calls them. (One that
+/// runs as its owner has that role in it by now, `rql::read_as`.)
+async fn with_values_of_bodies(
+    database: &Arc<Database>,
+    state: &SessionState,
+    text: String,
+) -> Result<String, (&'static str, String)> {
+    let acl = match asks_for_rights(state, &text) {
+        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+        false => None,
+    };
+    Ok(session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database)?.unwrap_or(text))
 }
 
 /// `sql` with this session's values in it (`session_values::rewrite`).

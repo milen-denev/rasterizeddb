@@ -1,0 +1,134 @@
+//! Rights, row security and error details, as PostgreSQL 18 has them.
+
+use super::owner_tests::{Session, ok, session};
+use super::policy_paths_tests::{act_as, column, refused};
+use super::*;
+
+async fn all(db: &Arc<Database>, s: &mut Session, statements: &[&str]) {
+    for sql in statements {
+        ok(db, s, sql).await;
+    }
+}
+
+/// A database with the roles `ra`, a member of `rg`, and `rb`.
+async fn with_roles() -> (Arc<Database>, Session) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &["CREATE ROLE ra LOGIN PASSWORD 'pw'", "CREATE ROLE rb LOGIN PASSWORD 'pw'", "CREATE ROLE rg", "GRANT rg TO ra"],
+    )
+    .await;
+    (db, s)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_asks_what_a_role_is_a_member_of() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE pa (id INT PRIMARY KEY, own TEXT, v INT)",
+            "INSERT INTO pa VALUES (1, 'ra', 1), (2, 'rg', 2), (3, 'rb', 3)",
+            "ALTER TABLE pa ENABLE ROW LEVEL SECURITY",
+            "GRANT ALL ON pa TO ra, rb",
+            "CREATE FUNCTION is_in(x TEXT) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT pg_has_role(current_user, x, 'member') $$",
+        ],
+    )
+    .await;
+    for (using, seen) in [
+        ("pg_has_role(current_user, own, 'member')", vec!["1", "2"]),
+        ("pg_has_role(own, 'USAGE')", vec!["1", "2"]),
+        ("pg_has_role('rg', 'member')", vec!["1", "2", "3"]),
+        ("pg_has_role(session_user, 'rg', 'member') AND v < 3", vec!["1", "2"]),
+        ("is_in(own)", vec!["1", "2"]),
+        ("has_table_privilege(current_user, 'pa', 'SELECT')", vec!["1", "2", "3"]),
+        ("own IN (SELECT rolname FROM pg_roles WHERE pg_has_role(current_user, oid, 'member'))", vec!["1", "2"]),
+    ] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE POLICY p ON pa USING ({using})")).await;
+        act_as(&mut s, Some("ra"));
+        assert_eq!(column(&db, &mut s, "SELECT id FROM pa ORDER BY id").await, seen, "{using}");
+        act_as(&mut s, None);
+        ok(&db, &mut s, "DROP POLICY p ON pa").await;
+    }
+    ok(&db, &mut s, "CREATE POLICY p ON pa USING (pg_has_role(current_user, own, 'member'))").await;
+    act_as(&mut s, Some("ra"));
+    assert_eq!(column(&db, &mut s, "UPDATE pa SET v = v + 1 RETURNING id").await.len(), 2);
+    let e = refused(&db, &mut s, "INSERT INTO pa VALUES (4, 'rb', 1)").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "INSERT INTO pa VALUES (4, 'rg', 1)").await;
+    act_as(&mut s, Some("rb"));
+    assert_eq!(column(&db, &mut s, "SELECT id FROM pa").await, ["3"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sql_functions_body_reads_the_session_of_its_caller() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE cu (id INT, who TEXT)",
+            "INSERT INTO cu VALUES (1, 'ra'), (2, 'rb')",
+            "GRANT SELECT ON cu TO ra",
+            "CREATE FUNCTION me() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT current_user $$",
+            "CREATE FUNCTION is_me(x TEXT) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x = current_user $$",
+            "CREATE FUNCTION may(x TEXT) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT has_table_privilege(x, 'SELECT') $$",
+            "CREATE FUNCTION owner_is(x TEXT) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT x = current_user $$",
+        ],
+    )
+    .await;
+    assert_eq!(column(&db, &mut s, "SELECT me() IS NOT NULL").await, ["t"]);
+    act_as(&mut s, Some("ra"));
+    assert_eq!(column(&db, &mut s, "SELECT me() = 'ra'").await, ["t"]);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE is_me(who)").await, ["1"]);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE may('cu') ORDER BY id").await, ["1", "2"]);
+    // One that runs as its owner has the owner for current_user.
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM cu WHERE owner_is(who)").await, ["0"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_item_may_have_the_name_of_a_table_the_role_may_not_read() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE secret (id INT, s TEXT)",
+            "INSERT INTO secret VALUES (7, 'x')",
+            "CREATE TABLE lk (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO lk VALUES (1, 1), (2, 2)",
+            "GRANT ALL ON lk TO ra",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    for (sql, answer) in [
+        ("WITH secret AS (SELECT 1 AS id) SELECT * FROM secret", vec!["1"]),
+        ("WITH secret AS (SELECT 1 AS id) SELECT secret.id FROM secret ORDER BY secret.id", vec!["1"]),
+        ("WITH secret AS (SELECT id FROM lk) SELECT z.id FROM (SELECT * FROM secret) z ORDER BY 1", vec!["1", "2"]),
+        ("WITH secret AS (SELECT 1 AS id) SELECT (SELECT id FROM secret)", vec!["1"]),
+        ("WITH secret AS (TABLE lk) TABLE secret ORDER BY id", vec!["1", "2"]),
+        ("WITH RECURSIVE secret(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM secret WHERE id < 3) SELECT id FROM secret ORDER BY id", vec!["1", "2", "3"]),
+        ("SELECT id FROM lk WHERE id IN (WITH secret AS (SELECT 2 AS id) SELECT id FROM secret)", vec!["2"]),
+        ("WITH secret AS (SELECT id FROM lk WHERE id = 1) UPDATE lk SET v = 5 FROM secret WHERE secret.id = lk.id RETURNING lk.v", vec!["5"]),
+        ("WITH secret AS (INSERT INTO lk VALUES (9, 9) RETURNING id) SELECT id FROM secret", vec!["9"]),
+        ("COPY (WITH secret AS (SELECT 1 AS id) SELECT * FROM secret) TO STDOUT", vec!["1"]),
+    ] {
+        assert_eq!(column(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    // Where the name is the table's, the table's rights are asked.
+    for sql in [
+        "WITH secret AS (SELECT * FROM secret) SELECT id FROM secret",
+        "WITH a AS (SELECT * FROM secret), secret AS (SELECT 1 AS id) SELECT * FROM a",
+        "WITH secret AS (SELECT 1 AS id) SELECT * FROM public.secret",
+        "WITH a AS (WITH secret AS (SELECT 1 AS id) SELECT id FROM secret) SELECT * FROM a, secret",
+        "WITH secret AS (SELECT 1 AS id) INSERT INTO secret SELECT id, 'x' FROM secret",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+}
