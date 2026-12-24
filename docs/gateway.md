@@ -370,7 +370,17 @@ The gateway tries these in order (B1a.6):
    - DDL, `TRUNCATE` and `VACUUM` over a sharded table with rows run under a
      route key on the shard it names, and on that shard's rows alone: send
      them once for every shard. Without one they are refused (`0A000`, and
-     `RDB02` inside a `DO` block, a function or a multi-statement request).
+     `RDB02` inside a `DO` block or a function).
+   - The same holds for every other schema change (`CREATE`, `ALTER`, `DROP`,
+     `COMMENT`, `GRANT` and the like), with rows or without: made on one shard
+     alone, it would leave the shards with different schemas. `rdb-shard ddl`
+     sends one to every shard. Temporary tables are the session's own and are
+     made freely; a `GRANT`, `REVOKE` or role statement sent alone goes to
+     every shard. Nothing changes where the map has one shard, for a role
+     pinned to a shard, or for a database its shard holds whole.
+   - The gateway tells the shard that its client named it. One before 1.2.10
+     does not, so until it is updated too, a 1.2.10 shard refuses these in a
+     `DO` block or a function even with a route key.
 3. **A route template** for the statement's shape:
    - For a prepared statement, the shape is its Parse text. Every Bind is
      routed by hashing the bound parameter the template names, in text or
@@ -390,6 +400,10 @@ The gateway tries these in order (B1a.6):
      route key in cluster mode"`.
    - A shape whose results can be combined exactly is decided by
      `unrouted`: refused, or sent to every shard (below).
+   - Several statements in one request are judged together. With a write
+     among them the request is a write: it fans out only if each statement
+     would, alone, as a write. `SELECT 1; TRUNCATE t` is refused, as
+     `TRUNCATE t` is.
 
 ### After a schema change
 
@@ -731,7 +745,8 @@ routed by the `route=` option among its `\x01SIMPLE:` options:
 - `route=u<32 hex>` for a UUID key;
 - `route=t<hex of the UTF-8>` for a text key.
 
-A request without the option goes to the home shard.
+A request without the option goes to the home shard. A schema change without
+it is refused there (`RDB02`) when the map has more than one shard.
 
 It takes `max_sessions` sessions, and no more than half of the connections
 that the gateway's open-file limit allows (two files each). With
