@@ -431,10 +431,14 @@ impl LedgerHooks for LedgerGuard {
         Ok(())
     }
 
-    fn database_opened(&self, store_key: &str) {
+    fn database_opened(&self, store_key: &str, table: &TableSchema) {
         // Reading the chain raises the trusted clock past every stamp in it.
         if let Err(e) = store::reopen(store_key) {
             log::error!("ledger chain of {store_key}: {e}");
+        }
+        // Its policy was read by `check_open`, or the table is not open.
+        if let Ok(policy) = self.policy(table) {
+            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
         }
         if let Ok(chain) = store::chain(store_key) {
             anchor::note_open(store_key, &chain);

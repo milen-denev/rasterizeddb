@@ -186,9 +186,21 @@ async fn the_reviewed_holes_stay_closed() {
     // from the sidecar the rewrite wrote, not this process's memory.
     rasterizeddb_enterprise::ledger::forget_process_state();
     rasterizeddb_enterprise::ledger::anchor::forget_process_state();
+    // As a run leaves it that stopped before its last head was anchored.
+    std::fs::remove_dir_all(&anchors).unwrap();
+    std::fs::create_dir_all(&anchors).unwrap();
 
     let db = Builder::open(&data).worker_threads(2).password("admin", "adminpw").start().await.unwrap();
     let admin = db.connect().await.unwrap();
+    // Anchored by the start alone: no statement asked for it, no row came.
+    let anchored = || std::fs::read_dir(&anchors).unwrap().flatten().any(|store| std::fs::read_dir(store.path()).unwrap().next().is_some());
+    for _ in 0..200 {
+        if anchored() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(anchored(), "the head was left unanchored");
     // The hold came through the rewrite and the restart.
     let e = refused(&admin, "DELETE FROM ht").await;
     assert!(e.contains("legal hold"), "the hold was lost: {e}");

@@ -53,6 +53,9 @@ struct State {
     sinks: Vec<String>,
     /// The newest appended head not yet anchored everywhere: seq, hash, when.
     pending: Option<(u64, Hash, Instant)>,
+    /// The head the store was opened with, until the worker has asked the
+    /// sinks for it ([`anchor_opened`]).
+    opened: Option<(u64, Hash)>,
     /// The newest anchored seq per sink.
     anchored: HashMap<String, u64>,
     last_error: Option<String>,
@@ -184,46 +187,53 @@ pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>, hash: Hash) {
     }
 }
 
-/// At open: the chain's head anchored to every sink not holding it yet. A
-/// sink set after the last entry was written (`RDB_LEDGER_ANCHORS` added to
-/// a running service) otherwise anchors nothing until the next entry. What
-/// each sink holds already is read first, so a restart writes nothing new.
+/// At open: the chain's head is to be anchored to every sink not holding it
+/// yet ([`anchor_opened`]). A head the last run did not anchor (it stopped,
+/// or its sink was away), or a sink named after the last entry was written
+/// (`RDB_LEDGER_ANCHORS` added to a running service), was otherwise anchored
+/// only with the next entry. By the worker, in sync mode too: a sink may be
+/// slow to answer, and the start does not wait for it.
 pub fn note_open(store_key: &str, chain: &Arc<Mutex<Chain>>) {
     let (seq, head) = {
         let c = chain.lock();
         (c.seq, c.head)
     };
-    let sinks = sinks_of(store_key);
-    if seq == 0 || sinks.is_empty() {
-        return;
-    }
-    let mut behind = false;
-    for sink in &sinks {
-        // What the sink holds is the truth at open; what this process
-        // remembers only where the sink cannot be read.
-        let held = read_sink(sink, store_key).map(|v| v.iter().map(|(n, _, _)| *n).max().unwrap_or(0));
-        let mut s = states().lock();
-        let st = s.entry(store_key.to_string()).or_default();
-        let mark = st.anchored.entry(sink.clone()).or_insert(0);
-        if let Ok(held) = held {
-            *mark = held;
-        }
-        behind |= *mark < seq;
-    }
-    if !behind {
+    if seq == 0 || sinks_of(store_key).is_empty() {
         return;
     }
     {
         let mut s = states().lock();
         let st = s.entry(store_key.to_string()).or_default();
+        // What the sink holds is the truth at open, not what this process
+        // remembers: the directory may be a restored one.
+        st.anchored.clear();
+        st.opened = Some((seq, head));
+    }
+    start_worker();
+}
+
+/// Anchors the head `store_key` was opened with ([`note_open`]), where a
+/// sink does not hold it. What each sink holds already is read first, so a
+/// restart writes nothing new.
+fn anchor_opened(store_key: &str) {
+    let Some((seq, head)) = states().lock().get_mut(store_key).and_then(|st| st.opened.take()) else { return };
+    let mut behind = false;
+    for sink in sinks_of(store_key) {
+        // Asked with no lock held. One that cannot be read counts as behind:
+        // writing it says why, or gives it the head.
+        let held = read_sink(&sink, store_key).map(|v| v.iter().map(|(n, _, _)| *n).max().unwrap_or(0));
+        let mut s = states().lock();
+        let mark = s.entry(store_key.to_string()).or_default().anchored.entry(sink).or_insert(0);
+        // (An entry written meanwhile may be anchored by now.)
+        *mark = held.unwrap_or(0).max(*mark);
+        behind |= *mark < seq;
+    }
+    if behind {
+        let mut s = states().lock();
+        let st = s.entry(store_key.to_string()).or_default();
         if st.pending.is_none_or(|(p, _, _)| p < seq) {
             st.pending = Some((seq, head, Instant::now()));
         }
-    }
-    if sync_mode() {
-        anchor_now(store_key);
-    } else {
-        start_worker();
     }
 }
 
@@ -233,6 +243,7 @@ fn start_worker() {
             std::thread::sleep(Duration::from_secs(1));
             let keys: Vec<String> = states().lock().keys().cloned().collect();
             for k in keys {
+                anchor_opened(&k);
                 anchor_now(&k);
             }
         });
@@ -640,6 +651,7 @@ pub fn show_lines(store_key: &str, seq: u64, head: &Hash) -> Vec<String> {
         st.and_then(|st| st.pending).map_or_else(
             || match (behind, unread) {
                 (0, 0) => "none".to_string(),
+                _ if st.is_some_and(|st| st.opened.is_some()) => format!("entry {seq}, being anchored since the start"),
                 (0, _) => format!("not known, {unread} anchor(s) could not be read"),
                 _ => format!("entry {seq}, until the next entry is written"),
             },
@@ -798,6 +810,36 @@ mod tests {
         states().lock().remove(key);
         add_sinks(key, &["nowhere:/x".to_string()]);
         assert!(said(1, &one).contains("unanchored: not known"), "{}", said(1, &one));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_head_the_last_run_left_is_anchored_after_the_start() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-open-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        let key = "memory:anchor-open-test";
+        let chain = store::chain(key).unwrap();
+        let item = Item { op: super::super::store::OP_INSERT, ledger: 1, row_ts: 1, width: 1, leaf: [7; 32] };
+        let head = chain.lock().append(1, &[item]).unwrap();
+        let opened = || {
+            states().lock().remove(key);
+            add_sinks(key, &[sink.clone()]);
+            note_open(key, &chain);
+            // The worker's, which may be some seconds behind other tests' sinks.
+            for _ in 0..600 {
+                if anchored_seq(key) == Some(1) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("not anchored: {}", show_lines(key, 1, &head).remove(0));
+        };
+        opened();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
+        // The next start finds it there, and writes nothing.
+        opened();
+        assert!(states().lock().get(key).unwrap().pending.is_none());
+        assert_eq!(read_sink(&sink, key).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

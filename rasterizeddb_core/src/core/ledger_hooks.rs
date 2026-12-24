@@ -166,9 +166,10 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// with nothing to chain skips [`Self::prepare_commit`].
     fn has_pending(&self, ids: &[TxId]) -> bool;
 
-    /// A database holding a special table opened from `store`: its chain is
-    /// read now, before the first stamp.
-    fn database_opened(&self, _store: &str) {}
+    /// The special table `table` of the database at `store` opened: the
+    /// database's chain is read now, before the first stamp. Holds the
+    /// start: what waits on a network is done after it returns.
+    fn database_opened(&self, _store: &str, _table: &TableSchema) {}
 
     /// The highest transaction id `store`'s chain names, read by
     /// [`Self::database_opened`]. The database never hands that id or one
@@ -257,8 +258,8 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn rewind_pending(&self, tx: TxId, mark: usize) {
         (**self).rewind_pending(tx, mark)
     }
-    fn database_opened(&self, store: &str) {
-        (**self).database_opened(store)
+    fn database_opened(&self, store: &str, table: &TableSchema) {
+        (**self).database_opened(store, table)
     }
     fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
         (**self).highest_chained_tx(store)
@@ -399,9 +400,9 @@ pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), Strin
 }
 
 /// [`LedgerHooks::database_opened`]; a no-op without installed hooks.
-pub fn database_opened(store: &str) {
+pub fn database_opened(store: &str, table: &TableSchema) {
     if let Some(h) = HOOKS.get() {
-        h.database_opened(store);
+        h.database_opened(store, table);
     }
 }
 
