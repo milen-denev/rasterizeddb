@@ -1,5 +1,5 @@
 //! Names of catalogue types in a function's body and a table's columns,
-//! temporary views, aggregates of an outer query, row locks over joins, and
+//! views over temporary tables, aggregates of an outer query, row locks over joins, and
 //! what a value or a condition may be. Every answer is PostgreSQL 18's.
 
 use rclite::Arc;
@@ -455,4 +455,29 @@ async fn an_object_identifier_is_changed_to_a_text() {
         ok(&db, &mut s, "ALTER TABLE rc ALTER COLUMN p TYPE TEXT").await;
         assert_eq!(cells(&db, &mut s, "SELECT p FROM rc ORDER BY id").await, ["now", "now", "NULL"], "{storage}");
     }
+}
+
+/// A view is every session's and kept: none is made over a table that is one
+/// session's and goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_view_is_made_over_a_temporary_table() {
+    let (db, mut s) = with_tables("").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE tt (a INT)").await;
+    ok(&db, &mut s, "INSERT INTO tt VALUES (7)").await;
+    for sql in [
+        "CREATE VIEW vt AS SELECT a FROM tt",
+        "CREATE VIEW vt AS SELECT rt.id FROM rt WHERE id IN (SELECT a FROM tt)",
+        "CREATE OR REPLACE VIEW vt AS SELECT a FROM pg_temp.tt",
+        "CREATE TEMP VIEW vt AS SELECT id FROM rt",
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, "0A000", "{sql}");
+    }
+    let kept = "CREATE MATERIALIZED VIEW vt AS SELECT a FROM tt";
+    let message = "materialized views must not use temporary tables or views".to_string();
+    assert_eq!(refused(&db, &mut s, kept).await, ("0A000".to_string(), message));
+    let mut other = session(&db);
+    assert_eq!(refused(&db, &mut other, "SELECT * FROM vt").await.0, "42P01");
+    ok(&db, &mut s, "CREATE VIEW vt AS SELECT id FROM rt").await;
+    ok(&db, &mut s, "DROP TABLE tt").await;
+    assert_eq!(cells(&db, &mut other, "SELECT count(*) FROM vt").await, ["5"]);
 }

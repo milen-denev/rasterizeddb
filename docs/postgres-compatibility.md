@@ -2368,7 +2368,8 @@ source) all run now and are no longer gaps. What is still missing:
   temporary table is refused (0A000): write the columns out. `FOREACH …
   SLICE n` gives the parts of an array over its last `n` dimensions.
 - **Views**: `CREATE TEMP VIEW` is refused (`0A000`). Use a view, a temporary
-  table or a `WITH`.
+  table or a `WITH`. A `CREATE VIEW` over a temporary table, which PostgreSQL
+  makes a temporary view, is refused too, as is a materialized view over one.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

@@ -586,6 +586,18 @@ where
 
     // Every relation the query names must exist, and must not be the view.
     let deps = views::query_deps(&query);
+    // A temporary table (its own name by now) is its session's and goes with
+    // it; a view is kept, for every session and on every node.
+    if let Some(dep) = deps.iter().find(|d| d.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)) {
+        let message = match kind {
+            ViewKind::View => {
+                let own = state.temp_tables.iter().find(|t| t.real.eq_ignore_ascii_case(dep)).map_or("a temporary table", |t| t.name.as_str());
+                format!("view \"{name}\" over the temporary table \"{own}\" would be a temporary view, which is not supported here: use a WITH clause, or a table that is not temporary")
+            }
+            _ => "materialized views must not use temporary tables or views".to_string(),
+        };
+        return fail_statement(state, stream, "0A000", &message).await;
+    }
     if deps.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
         return fail_statement(
             state,
