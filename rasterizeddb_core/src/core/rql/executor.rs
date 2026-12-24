@@ -36117,7 +36117,7 @@ impl LockingRead {
         skip: bool,
     ) -> Result<Option<Vec<u8>>, String> {
         use crate::core::rql::statement_snapshot;
-        let over = match database.relation(&self.table) {
+        let over = match Box::pin(database.relation_for(&self.table, owner(), TableMode::RowExclusive)).await? {
             Some(crate::core::database::Relation::Plain(table)) if skip => Some(table.writer_mark().clone()),
             _ => None,
         };
