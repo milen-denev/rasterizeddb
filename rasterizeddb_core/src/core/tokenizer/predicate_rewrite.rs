@@ -6003,12 +6003,21 @@ fn contains_padded_literal(text: &str) -> bool {
 /// that is an operand or a list's item (`v = 'ab  '::char(5)`) as the same
 /// `bpchar` without its blanks: they count for nothing there, and what reads
 /// the condition knows the one spelling. Not a call's argument, whose blanks
-/// may show (`concat`). `None` where it has none.
+/// may show (`concat`), nor the text of a pattern match, whose blanks do
+/// (`'ab'::char(5) LIKE 'ab '`). `None` where it has none, and beside an `IS
+/// DISTINCT FROM`, which the evaluator computes with the cast as written.
 pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
     use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
-    if !contains_padded_literal(text) {
+    if !contains_padded_literal(text) || crate::core::sql_scan::contains_ignore_ascii_case(text, b"distinct") {
         return None;
     }
+    // Whether what follows the constant, past what closes around it, matches
+    // it with a pattern.
+    let matched = |rest: &str| {
+        let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+        rest.starts_with(['~', '!']) && !rest.starts_with("!=")
+            || ["LIKE", "ILIKE", "SIMILAR", "NOT"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+    };
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     // Whether each open parenthesis is a call's.
@@ -6052,7 +6061,7 @@ pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
                 }
                 // What is computed of it is no operand (`'a'::char(3) || t`).
                 let next = text[end..].trim_start();
-                if next.starts_with(['|', ':', '[', '.']) || crate::core::sql_scan::starts_with_keyword(next, "VARYING") {
+                if next.starts_with(['|', ':', '[', '.']) || crate::core::sql_scan::starts_with_keyword(next, "VARYING") || matched(next) {
                     continue;
                 }
                 let Some(Ok(typmod @ TextTypmod::Bpchar(1..))) = parse_text_typmod(&text[after..end]) else { continue };
@@ -11495,6 +11504,10 @@ mod tests {
             "v = 'ab'::char(5) || 'x'",
             "v = '''x''::char(3)'",
             "v = \"'a'::char(3)\"",
+            "'ab'::char(5) LIKE 'ab'",
+            "('ab'::char(5)) NOT LIKE t",
+            "'ab'::char(5) ~ 'b $'",
+            "v IS DISTINCT FROM 'ab '::char(5)",
         ] {
             assert_eq!(super::padded_constants_as_bpchar(kept), None, "{kept}");
         }
