@@ -1999,10 +1999,8 @@ source) all run now and are no longer gaps. What is still missing:
   needs no key. Rows without a key are named by all their values and cannot be
   locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
-  Refused: a view as the target, `SET (a, b) = (SELECT …)`, a `WITH` item
-  named as the target that a condition or a value reads, `SELECT INTO` after a
-  `WITH` that has a `MERGE`, and an `UPDATE` or `DELETE` of a table without a
-  key that has a case-insensitive column.
+  Refused: a view as the target, as for every write (`55000`), and `SET (a, b)
+  = (SELECT …)`.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

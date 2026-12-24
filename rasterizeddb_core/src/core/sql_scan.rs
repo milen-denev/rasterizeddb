@@ -2017,16 +2017,42 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
 
 /// `CREATE UNLOGGED TABLE` and `SELECT … INTO t` (see `statement_shorthands`).
 fn unlogged_and_select_into(sql: &str) -> Option<String> {
-    use crate::core::rql::join::find_keyword;
     let head = sql.trim_start();
     let words: Vec<&str> = head.splitn(4, char::is_whitespace).collect();
     if words.len() >= 3 && words[0].eq_ignore_ascii_case("CREATE") && words[1].eq_ignore_ascii_case("UNLOGGED") && words[2].eq_ignore_ascii_case("TABLE") {
         let at = head.find(words[1])?;
         return Some(format!("{}{}", &head[..at], head[at + words[1].len()..].trim_start()));
     }
-    if !(head.len() > 7 && head.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") && head.as_bytes()[6].is_ascii_whitespace()) {
+    select_into(sql)
+}
+
+/// `[WITH …] SELECT … INTO [TEMP] t …` as the `CREATE TABLE t AS` it stands
+/// for; `None` for any other statement.
+pub(crate) fn select_into(sql: &str) -> Option<String> {
+    let head = after_leading_comments(sql);
+    let with = starts_with_keyword(head, "WITH");
+    if !(with || starts_with_keyword(head, "SELECT")) || !contains_ignore_ascii_case(head, b"into") {
         return None;
     }
+    if with {
+        let (_, query) = crate::core::rql::cte::split_with(head).ok()??;
+        let query = after_leading_comments(&query);
+        // The clause goes before the query, as it is written.
+        let clause = head.strip_suffix(query)?;
+        if !starts_with_keyword(query, "SELECT") {
+            return None;
+        }
+        let (table, query) = into_table(query)?;
+        return Some(format!("{table} AS {} {query}", clause.trim_end()));
+    }
+    let (table, query) = into_table(head)?;
+    Some(format!("{table} AS {query}"))
+}
+
+/// The `CREATE [TEMP] TABLE t` of the `SELECT … INTO t …` `head`, and the
+/// query without its `INTO`.
+fn into_table(head: &str) -> Option<(String, String)> {
+    use crate::core::rql::join::find_keyword;
     let into = find_keyword(head, "INTO", 0)?;
     let target_start = into + "INTO".len();
     let target_end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FETCH", "FOR"]
@@ -2045,13 +2071,10 @@ fn unlogged_and_select_into(sql: &str) -> Option<String> {
         target.remove(0);
     }
     let [name] = target.as_slice() else { return None };
-    Some(format!(
-        "CREATE {}TABLE {} AS {} {}",
-        if temp { "TEMP " } else { "" },
-        name,
-        head[..into].trim_end(),
-        head[target_end..].trim_start()
-    ).trim_end().to_string())
+    Some((
+        format!("CREATE {}TABLE {name}", if temp { "TEMP " } else { "" }),
+        format!("{} {}", head[..into].trim_end(), head[target_end..].trim_start()).trim_end().to_string(),
+    ))
 }
 
 /// `ROW(a, b)` as `(a, b)` (see `statement_shorthands`). A one-item `ROW(x)`
@@ -2104,7 +2127,7 @@ fn row_constructors(sql: &str) -> Option<String> {
 /// - `CREATE UNLOGGED TABLE` is `CREATE TABLE`: a table here is always
 ///   written ahead, which an unlogged one is allowed to be;
 /// - `SELECT … INTO [TEMP] [TABLE] t FROM …` is `CREATE [TEMP] TABLE t AS
-///   SELECT … FROM …`;
+///   SELECT … FROM …`, behind a `WITH` too;
 /// - `ROW(a, b)` is `(a, b)`, the row constructor with its keyword;
 /// - `a [NOT] SIMILAR TO p [ESCAPE e]` is `a [!]~ similar_to_escape(p [,
 ///   e])`, as PostgreSQL itself reads it (`check::lower_similar_to`);
@@ -8539,6 +8562,13 @@ mod statement_shorthand_tests {
             "CREATE TEMP TABLE d21 AS SELECT id FROM t1 WHERE id < 3"
         );
         assert_eq!(statement_shorthands("SELECT 1 INTO x"), "CREATE TABLE x AS SELECT 1");
+        assert_eq!(
+            select_into("-- made\nWITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a INTO TEMP TABLE x FROM q, w").as_deref(),
+            Some("CREATE TEMP TABLE x AS WITH q AS (SELECT 1 AS a), w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT q.a FROM q, w")
+        );
+        for other in ["WITH q AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM q", "WITH w AS (INSERT INTO t VALUES (1) RETURNING a) SELECT a FROM w", "SELECT 'into'"] {
+            assert_eq!(select_into(other), None, "{other}");
+        }
         assert_eq!(statement_shorthands("SELECT ROW(1,2) < ROW(1,3), row(4)"), "SELECT (1,2) < (1,3), row(4)");
         assert_eq!(statement_shorthands("SELECT t.row FROM t"), "SELECT t.row FROM t");
         assert_eq!(

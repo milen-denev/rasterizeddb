@@ -246,6 +246,8 @@ pub(super) async fn run_client_statement(
 ) -> io::Result<Result<String, String>> {
     // What it is is read from its first word.
     let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let into_table = crate::core::sql_scan::select_into(sql);
+    let sql = into_table.as_deref().unwrap_or(sql);
     let mut creating = None;
     if held_role(state) {
         if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {

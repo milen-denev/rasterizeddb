@@ -130,12 +130,33 @@ pub struct WithMerge {
     pub defs: Vec<crate::core::rql::cte::CteDef>,
     /// The statement after the definitions.
     pub rest: String,
+    /// The table it makes, for a `CREATE TABLE … AS WITH …`.
+    pub makes: Option<Makes>,
+}
+
+/// The `CREATE TABLE … AS` around a query.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Makes {
+    /// All of it up to the query.
+    pub head: String,
+    /// False for `WITH NO DATA`, which does not run the query.
+    pub with_data: bool,
 }
 
 /// Reads a [`WithMerge`]; `None` for any other statement.
 pub fn split_with_merge(sql: &str) -> Option<WithMerge> {
-    use crate::core::sql_scan::after_leading_comments;
-    if !crate::core::rql::cte::has_with_clause(sql) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"merge") {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if !crate::core::rql::cte::has_with_clause(sql) {
+        // `CREATE TABLE t AS WITH …`.
+        if !starts_with_keyword(sql.trim_start(), "CREATE") || !contains_ignore_ascii_case(sql, b"merge") {
+            return None;
+        }
+        let made = crate::core::rql::ctas::parse(sql)?;
+        let mut with = split_with_merge(&made.query).filter(|with| with.makes.is_none() && !is_merge(&with.rest))?;
+        with.makes = Some(Makes { head: sql[..made.query_span.start].to_string(), with_data: made.with_data });
+        return Some(with);
+    }
+    if !contains_ignore_ascii_case(sql, b"merge") {
         return None;
     }
     let (defs, rest) = crate::core::rql::cte::split_with(sql).ok()??;
@@ -143,12 +164,12 @@ pub fn split_with_merge(sql: &str) -> Option<WithMerge> {
     // Only a query or a write follows a WITH.
     let follows = rest.starts_with('(')
         || is_merge(&rest)
-        || ["SELECT", "INSERT", "UPDATE", "DELETE", "VALUES", "TABLE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(&rest, w));
+        || ["SELECT", "INSERT", "UPDATE", "DELETE", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(&rest, w));
     if !follows {
         return None;
     }
     let merges = is_merge(&rest) || defs.iter().any(|d| is_merge(after_leading_comments(d.body.trim())));
-    merges.then_some(WithMerge { defs, rest })
+    merges.then_some(WithMerge { defs, rest, makes: None })
 }
 
 /// The tables the `MERGE`s of `sql` write: of a `MERGE`, and of a `WITH`
@@ -372,6 +393,9 @@ mod tests {
         assert_eq!(targets(&format!("WITH m AS ({merge} RETURNING t.id) SELECT * FROM m")), ["t"]);
         assert!(split_with_merge("WITH merge AS (SELECT 1) SELECT * FROM merge").is_none());
         assert!(split_with_merge(&format!("WITH m AS ({merge}) DROP TABLE t")).is_none());
+        let made = split_with_merge(&format!("CREATE TABLE u AS WITH m AS ({merge} RETURNING t.id) SELECT * FROM m WITH NO DATA")).unwrap();
+        assert_eq!((made.rest.as_str(), made.makes), ("SELECT * FROM m", Some(Makes { head: "CREATE TABLE u AS ".into(), with_data: false })));
+        assert!(split_with_merge(&format!("CREATE TABLE u AS WITH q AS (SELECT 1) {merge}")).is_none());
         assert!(split_with_merge(&format!("WITH m AS ({merge}) CREATE TABLE u AS SELECT 1")).is_none());
         assert!(parse_merge("MERGE BRANCH dev").is_none());
         assert!(parse_merge("merge branch dev INTO main").is_none());

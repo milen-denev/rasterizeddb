@@ -4193,8 +4193,15 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 
 /// `column = value AND …` over every column of the row `old`: what names a
 /// row, and stands in for the lock on it, where no key does. A document or an
-/// array, which `=` compares otherwise or not at all, is compared as text.
-fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values, qualifier: &str) -> String {
+/// array, which `=` compares otherwise or not at all, is compared as text; so
+/// is a column of a collation that takes other spellings for equal. `stored`
+/// are the table's fields, those that say its collations among them.
+fn row_match(
+    stored: &[crate::core::row::schema::SchemaField],
+    fields: &[crate::core::row::schema::SchemaField],
+    old: &Values,
+    qualifier: &str,
+) -> String {
     old.iter()
         .filter_map(|(c, was)| {
             let f = field(fields, c)?;
@@ -4207,7 +4214,11 @@ fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values, qua
                 (Some(_), _) if matches!(f.db_type, crate::core::db_type::DbType::INET) => {
                     format!("{column} = {}", literal(&was, None))
                 }
-                (Some(_), Some(cast)) if cast != "json" && cast != "jsonb" => format!("{column} = {}", literal(&was, Some(cast))),
+                (Some(_), Some(cast))
+                    if cast != "json" && cast != "jsonb" && crate::core::rql::collation::of(&f.name, stored).is_binary() =>
+                {
+                    format!("{column} = {}", literal(&was, Some(cast)))
+                }
                 (Some(_), _) => format!("CAST({column} AS text) = {}", literal(&was, None)),
             })
         })
@@ -4230,7 +4241,7 @@ pub(super) fn key_match_as(
     qualifier: &str,
 ) -> String {
     let Some(key) = key_columns(schema) else {
-        return row_match(fields, old, qualifier);
+        return row_match(&schema.fields, fields, old, qualifier);
     };
     key.iter()
         .map(|k| {

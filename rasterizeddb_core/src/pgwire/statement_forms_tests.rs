@@ -397,7 +397,14 @@ async fn a_merge_without_a_key_beside_triggers_and_collations() {
         "CREATE FUNCTION keeps() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.v = 20 THEN RETURN NULL; END IF; RETURN NEW; END $$",
         "CREATE TRIGGER keeps BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION keeps()",
         "CREATE TABLE ci (id int, n text COLLATE rdb_ci)",
-        "INSERT INTO ci VALUES (1, 'x'), (1, 'X')",
+        "INSERT INTO ci VALUES (1, 'x'), (1, 'X'), (2, 'y')",
+        "CREATE TABLE ex (id int, v int)",
+        "INSERT INTO ex VALUES (1, 1), (2, 2)",
+        "CREATE TABLE sw (id int, n int)",
+        "INSERT INTO sw VALUES (1, 2), (2, 1)",
+        "CREATE FUNCTION keep2() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.id = 2 THEN RETURN NULL; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER k BEFORE UPDATE ON ex FOR EACH ROW EXECUTE FUNCTION keep2()",
+        "CREATE VIEW va AS SELECT id, v FROM a",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -405,20 +412,90 @@ async fn a_merge_without_a_key_beside_triggers_and_collations() {
     assert_eq!(said(&db, &mut s, sql).await, "1|11");
     assert_eq!(said(&db, &mut s, "SELECT id, v FROM a ORDER BY id").await, "1|11;2|20;2|20");
 
-    let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
-    for sql in [
-        "MERGE INTO ci USING b ON ci.id = b.id WHEN MATCHED THEN DELETE".to_string(),
-        format!("WITH m AS ({merge} RETURNING a.id) SELECT id INTO made FROM m"),
+    // Two rows that take each other's values, and one is kept as it is.
+    let sql = "MERGE INTO ex USING sw ON ex.id = sw.id WHEN MATCHED THEN UPDATE SET id = sw.n, v = sw.n RETURNING ex.id, ex.v";
+    assert_eq!(said(&db, &mut s, sql).await, "2|2");
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM ex ORDER BY id").await, "2|2;2|2");
+
+    // `x` and `X` are equal in the column, and two rows.
+    for (sql, answer) in [
+        ("MERGE INTO ci USING b ON ci.id = b.id WHEN MATCHED AND ascii(ci.n) = 88 THEN UPDATE SET id = 9 RETURNING ci.id, ci.n", "9|X"),
+        ("SELECT id, n FROM ci ORDER BY id", "1|x;2|y;9|X"),
+        ("MERGE INTO ci USING (VALUES ('X')) s(n) ON ci.n = s.n WHEN MATCHED THEN DELETE RETURNING merge_action()", "DELETE;DELETE"),
+        ("SELECT id, n FROM ci", "2|y"),
     ] {
-        let said = said(&db, &mut s, &sql).await;
-        assert!(said.starts_with("0A000 "), "{sql}: {said}");
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
-    // Neither is run.
+
+    let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
+    let into_view = said(&db, &mut s, "MERGE INTO va USING b ON va.id = b.id WHEN MATCHED THEN DELETE").await;
+    assert!(into_view.starts_with("55000 cannot merge into view \"va\""), "{into_view}");
+    // Not run.
     ok(&db, &mut s, "CREATE TABLE stays (id int)").await;
     let _ = said(&db, &mut s, &format!("WITH m AS ({merge}) DROP TABLE stays")).await;
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM stays").await, "0");
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a").await, "3");
-    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM ci").await, "2");
+}
+
+/// A `WITH` query of the target's name, and the table a `MERGE` in a `WITH`
+/// fills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE a1 (id int, v int)",
+        "INSERT INTO a1 VALUES (1, 10), (2, 20)",
+        "CREATE TABLE sw (id int, n int)",
+        "INSERT INTO sw VALUES (1, 2), (2, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        (
+            "WITH a1 AS (SELECT 1 AS id, 50 AS v) MERGE INTO a1 AS t USING a1 ON a1.id = t.id \
+             WHEN MATCHED THEN UPDATE SET v = a1.v + (SELECT max(v) FROM a1) RETURNING t.*",
+            "1|100",
+        ),
+        (
+            "WITH a1 AS (SELECT * FROM a1 WHERE id = 1), b AS (SELECT a1.id, a1.v FROM a1) MERGE INTO a1 AS t USING b \
+             ON b.id = t.id AND EXISTS (SELECT 1 FROM a1 WHERE a1.id = t.id) \
+             WHEN MATCHED THEN UPDATE SET v = (SELECT count(*) FROM a1) RETURNING t.id, t.v",
+            "1|1",
+        ),
+        ("SELECT id, v FROM a1 ORDER BY id", "1|1;2|20"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let sql = "MERGE INTO a1 t USING sw s ON s.id = t.id AND t.id = 1 WHEN MATCHED THEN UPDATE SET v = 1 \
+               RETURNING (t.v), ((s.n)), (t.v)::text, t.v AS \"cast\", (t.v) + 1";
+    let rows = ok(&db, &mut s, sql).await;
+    assert_eq!(rows.names, ["v", "n", "v", "cast", "?column?"]);
+    assert_eq!(text_of(&rows), "1|2|1|1|2");
+
+    let merge = |then: &str| format!("WITH m AS (MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN {then} RETURNING a1.id, a1.v)");
+    ok(&db, &mut s, &format!("{} SELECT id, v INTO made FROM m", merge("UPDATE SET v = 7"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM made ORDER BY id").await, "1|7;2|7");
+    // The MERGE is not run for a table without its rows.
+    ok(&db, &mut s, &format!("CREATE TABLE made2 AS {} SELECT v FROM m WITH NO DATA", merge("UPDATE SET v = 8"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(v) FROM made2").await, "0");
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM a1 ORDER BY id").await, "1|7;2|7");
+    ok(&db, &mut s, &format!("CREATE TEMP TABLE made4 AS {} SELECT v FROM m", merge("UPDATE SET v = 9"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT v FROM made4").await, "9;9");
+    // A block takes back the table as it does the rows.
+    for sql in [
+        format!("{} SELECT id INTO made3 FROM m", merge("DELETE")),
+        format!("CREATE TABLE made3 AS {} SELECT id FROM m", merge("DELETE")),
+        "WITH q AS (SELECT id FROM a1) SELECT id INTO made3 FROM q".to_string(),
+        "SELECT id INTO made3 FROM a1".to_string(),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &sql).await;
+        assert_eq!(said(&db, &mut s, "SELECT count(*) FROM made3").await, "2", "{sql}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert!(said(&db, &mut s, "SELECT * FROM made3").await.starts_with("42P01 "), "{sql}");
+        assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a1").await, "2", "{sql}");
+    }
 }
 
 /// A table that takes no UPDATE yet still takes the other actions.

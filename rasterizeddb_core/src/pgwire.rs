@@ -10729,6 +10729,11 @@ where
         }
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     };
+    // `SELECT … INTO t` is the `CREATE TABLE … AS` it stands for before
+    // anything asks what the statement makes: read later, its table had no
+    // owner and stayed when the block was rolled back.
+    let into_table = if prepared.is_none() { crate::core::sql_scan::select_into(stmt) } else { None };
+    let stmt = into_table.as_deref().unwrap_or(stmt);
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries they are.
     let as_query;
     let stmt = match crate::core::rql::analytics::as_query(database, stmt) {
