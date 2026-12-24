@@ -1050,3 +1050,84 @@ async fn an_upsert_by_an_expression_beside_triggers() {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
 }
+
+#[tokio::test]
+async fn a_joined_write_beside_triggers_returns_the_other_relations_columns() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[allow(unused_mut)]
+    let mut kinds = vec![""];
+    #[cfg(feature = "columnar")]
+    kinds.push(" USING columnar");
+    for sql in [
+        "CREATE TABLE rs (id int, tag text, \"N x\" int[])",
+        "INSERT INTO rs VALUES (1, 'a', '{1,2}'), (2, NULL, NULL), (9, 'z', '{}')",
+        "CREATE FUNCTION rt_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; \
+         NEW.v = NEW.v + 1; RETURN NEW; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for kind in kinds {
+        for sql in [
+            format!("CREATE TABLE rt (id int PRIMARY KEY, v int){kind}"),
+            "INSERT INTO rt VALUES (1, 10), (2, 20), (3, 30)".to_string(),
+            "CREATE TRIGGER rt_t BEFORE UPDATE OR DELETE ON rt FOR EACH ROW EXECUTE FUNCTION rt_f()".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("UPDATE rt SET v = 0 FROM rs WHERE rs.id = rt.id AND rt.id = 1 RETURNING *", "1|1|1|a|{1,2}"),
+            (
+                "UPDATE rt AS t SET v = s.id * 100 FROM rs AS s WHERE s.id = t.id AND t.id = 1 \
+                 RETURNING t.id, upper(s.tag) AS u, old.v, t.v + s.id, s.*, tag",
+                "1|A|1|102|1|a|{1,2}|a",
+            ),
+            (
+                "UPDATE rt SET v = 5 FROM rs s JOIN (SELECT 1 AS k) x ON x.k = s.id WHERE s.id = rt.id \
+                 RETURNING rt.v, x.k, (SELECT count(*) FROM rs WHERE rs.id < s.id + 1), *",
+                "6|1|1|1|6|1|a|{1,2}|1",
+            ),
+            (
+                "UPDATE rt SET v = 7 FROM (VALUES (3, 'three'), (4, 'four')) AS d(id, w) WHERE d.id = rt.id RETURNING w, d.id, rt.*",
+                "three|3|3|8",
+            ),
+            ("WITH q AS (SELECT 2 AS id, 'q' AS w) UPDATE rt SET v = 8 FROM q WHERE q.id = rt.id RETURNING q.w, rt.v", "q|9"),
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id AND rs.id > 10 RETURNING rs.tag", ""),
+            ("DELETE FROM rt USING rs WHERE rs.id = rt.id AND rt.id = 1 RETURNING rt.id, rs.tag, rs.\"N x\"", "1|a|{1,2}"),
+            ("SELECT * FROM rt ORDER BY id", "2|9;3|8"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{kind}: {sql}");
+        }
+        for (sql, code) in [
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id RETURNING id, rs.tag", "42702"),
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id RETURNING rs.nosuch", "42703"),
+        ] {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with(code), "{kind}: {sql}: {answer}");
+        }
+        ok(&db, &mut s, "DROP TABLE rt").await;
+    }
+}
+
+/// Keys that change places are refused for the unique key, as in PostgreSQL:
+/// no action has two of them to exchange.
+#[tokio::test]
+async fn keys_that_change_places_are_refused_before_their_actions() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE xp (k text COLLATE rdb_ci PRIMARY KEY, n int)",
+        "CREATE TABLE xc (id int PRIMARY KEY, k text COLLATE rdb_ci REFERENCES xp ON UPDATE CASCADE, v int)",
+        "INSERT INTO xp VALUES ('a', 1), ('B', 2)",
+        "INSERT INTO xc VALUES (1, 'A', 0), (2, 'b', 0)",
+        "CREATE FUNCTION xc_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v = NEW.v + 1; RETURN NEW; END $$",
+        "CREATE TRIGGER xc_t BEFORE UPDATE ON xc FOR EACH ROW EXECUTE FUNCTION xc_f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let answer = said(&db, &mut s, "UPDATE xp SET k = CASE n WHEN 1 THEN 'B' ELSE 'A' END").await;
+    assert!(answer.starts_with("23505"), "{answer}");
+    assert_eq!(said(&db, &mut s, "SELECT * FROM xc ORDER BY id").await, "1|A|0;2|b|0");
+    ok(&db, &mut s, "UPDATE xp SET k = CASE n WHEN 1 THEN 'x' ELSE 'A' END").await;
+    assert_eq!(said(&db, &mut s, "SELECT * FROM xc ORDER BY id").await, "1|x|1;2|A|1");
+}

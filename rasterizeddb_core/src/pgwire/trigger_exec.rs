@@ -2787,6 +2787,8 @@ struct RowWrite {
     copies: Option<usize>,
     /// Its `BEFORE` triggers have run: it was put off for another row.
     fired: bool,
+    /// What `RETURNING` reads of the rows it is joined to ([`Beside`]).
+    beside: Vec<Option<String>>,
 }
 
 /// A `SET` list: each column with its expression, those set to their default,
@@ -2968,6 +2970,9 @@ async fn fire_write(
     let mut by_word: Vec<String> = Vec::new();
     // An INSERT's `ON CONFLICT`.
     let mut upsert: Option<trigger_upsert::Upsert<'_>> = None;
+    // The relations an `UPDATE … FROM` or `DELETE … USING` reads that its
+    // `RETURNING` names.
+    let mut beside: Vec<Beside> = Vec::new();
     match event {
         // `trigger_whole::run_truncate`'s: it has several tables.
         Event::Truncate => return Ok(Err(("XX000".into(), "a TRUNCATE is not written row by row".into()))),
@@ -3040,23 +3045,30 @@ async fn fire_write(
                 {
                     return Ok(Err(e));
                 }
-                work.push_back(RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false });
+                work.push_back(RowWrite { event, old: None, new: Some(new), assigned, copies: None, fired: false, beside: Vec::new() });
             }
         }
         Event::Update | Event::Delete => {
             let Some(target) = crate::core::rql::policies::write_target(head) else {
                 return Ok(Err(("42601".into(), "this write's target could not be read".into())));
             };
-            if let Some(list) = returning_list.as_deref().filter(|_| target.joined.is_some())
-                && returns_another_relation(list, &known_as, target.joined.unwrap_or(""))
-            {
-                return Ok(Err((
-                    "0A000".into(),
-                    format!(
-                        "RETURNING * or a joined relation's column is not supported for UPDATE … FROM and DELETE … USING on table \"{table}\", \
-                         which has triggers or row-level security: name the table's own columns"
-                    ),
-                )));
+            if let (Some(list), Some(joined)) = (returning_list.as_deref(), target.joined) {
+                let from = format!("{}, {joined}", target.text);
+                let read = Box::pin(returned_beside(database, state, with, &from, joined, list, &known_as, fields));
+                match read.await? {
+                    Ok(Some(read)) => beside = read,
+                    Ok(None) if !returns_another_relation(list, &known_as, joined) => {}
+                    Ok(None) => {
+                        return Ok(Err((
+                            "0A000".into(),
+                            format!(
+                                "this RETURNING of a joined relation's columns is not supported for UPDATE … FROM and DELETE … USING on table \
+                                 \"{table}\", which has triggers or row-level security: name the relation's columns, each relation by an alias of its own"
+                            ),
+                        )));
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
             }
             if unnamed {
                 return Ok(Err((
@@ -3080,6 +3092,10 @@ async fn fire_write(
             select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
             for (i, (_, expr)) in set.iter().enumerate() {
                 select.push_str(&format!(", ({}) AS __new_{i}", expr));
+            }
+            let named = beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c)));
+            for (i, (label, column)) in named.enumerate() {
+                select.push_str(&format!(", {}.{} AS __beside_{i}", quote_ident(label), quote_ident(column)));
             }
             let from = match target.joined {
                 Some(list) => format!("{}, {list}", target.text),
@@ -3192,7 +3208,8 @@ async fn fire_write(
                 {
                     return Ok(Err(e));
                 }
-                work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false });
+                let beside = row.get(fields.len() + set.len()..).map(<[Option<String>]>::to_vec).unwrap_or_default();
+                work.push_back(RowWrite { event, old: Some(old), new, assigned: assigned.clone(), copies, fired: false, beside });
             }
         }
     }
@@ -3223,7 +3240,7 @@ async fn fire_write(
     let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // How often the row a proposed one conflicts with was gone when looked for.
     let mut missed = 0usize;
-    while let Some(RowWrite { event, old, mut new, assigned, copies, fired: before_ran }) = work.pop_front() {
+    while let Some(RowWrite { event, old, mut new, assigned, copies, fired: before_ran, beside: joined_row }) = work.pop_front() {
         // BEFORE row triggers, in name order, each over the last one's NEW;
         // for each of several equal rows.
         if !before_ran {
@@ -3268,7 +3285,7 @@ async fn fire_write(
                     )));
                 }
                 unwritten.insert(was);
-                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true });
+                work.push_back(RowWrite { event, old, new, assigned, copies, fired: true, beside: joined_row });
                 continue;
             }
             put_off = 0;
@@ -3393,7 +3410,15 @@ async fn fire_write(
                     if missed > SEARCH_ROUNDS {
                         return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
                     }
-                    work.push_front(RowWrite { event, old: None, new: Some(new.clone()), assigned, copies: None, fired: true });
+                    work.push_front(RowWrite {
+                        event,
+                        old: None,
+                        new: Some(new.clone()),
+                        assigned,
+                        copies: None,
+                        fired: true,
+                        beside: Vec::new(),
+                    });
                     continue;
                 }
                 Err(e) => return Ok(Err(e)),
@@ -3446,6 +3471,7 @@ async fn fire_write(
                     assigned: update.list.columns(),
                     copies: (!lockable).then_some(1),
                     fired: false,
+                    beside: Vec::new(),
                 }),
                 Ok(None) => {}
                 Err(e) => return Ok(Err(e)),
@@ -3511,7 +3537,7 @@ async fn fire_write(
             }
             // The statement's own RETURNING, computed over the stored row.
             if let Some(list) = &returning_list {
-                let row = ReturningRow { target: &known_as, event, old: after_old.as_ref(), new: after_new.as_ref() };
+                let row = ReturningRow { target: &known_as, event, old: after_old.as_ref(), new: after_new.as_ref(), beside: &beside };
                 // `xmax`, zero in an inserted row (`sql_scan::upsert_xmax`).
                 let list = match upsert.is_some() && event == Event::Update {
                     true => {
@@ -3524,7 +3550,7 @@ async fn fire_write(
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
-                let text = format!("{with}SELECT {projected}");
+                let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
                 let read = Box::pin(query_resolved_in(database, state, &text, result_formats));
                 let rows = match crate::core::rql::statement_snapshot::under(began.clone(), read).await? {
                     Ok(rows) => rows,
@@ -3548,12 +3574,13 @@ async fn fire_write(
     {
         // No row: the description is still owed, and a list that names what
         // is not there is still refused. Computed over no row.
-        let projected = match project(list, &ReturningRow { target: &known_as, event, old: None, new: None }, fields) {
+        let projected = match project(list, &ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside }, fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
         if !omit_description {
-            if let Ok(rows) = query_resolved_in(database, state, &format!("{with}SELECT {projected} WHERE FALSE"), result_formats).await? {
+            let text = format!("{with}SELECT {projected}{} WHERE FALSE", beside_row(&beside, &[]));
+            if let Ok(rows) = query_resolved_in(database, state, &text, result_formats).await? {
                 if let Some(description) = rows.description {
                     out.extend_from_slice(&description);
                 }
@@ -3932,6 +3959,168 @@ fn returns_another_relation(list: &str, target: &str, joined: &str) -> bool {
         })
 }
 
+/// A relation a write's target is joined to, as its `RETURNING` reads it.
+struct Beside {
+    /// The name its columns go by.
+    label: String,
+    /// The columns the list may name, each with the type its value is
+    /// written as.
+    columns: Vec<(String, Option<String>)>,
+}
+
+/// The names the relations of a `FROM` or `USING` list go by, in their
+/// order; `None` for a list this does not read, as a join in parentheses.
+fn joined_labels(joined: &str) -> Option<Vec<String>> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, label_of, past_parens, relation_span_at, tokens_spanned};
+    let toks = tokens_spanned(joined).0;
+    let mut labels: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    loop {
+        while toks.get(i).is_some_and(|t| is_kw(t, "LATERAL")) {
+            i += 1;
+        }
+        let (own, mut next) = if toks.get(i) == Some(&Tok::Punct('(')) {
+            (String::new(), past_parens(&toks, i))
+        } else {
+            let (_, _, next) = relation_span_at(&toks, i)?;
+            let Some(Tok::Word { text, quoted }) = toks.get(next.checked_sub(1)?) else { return None };
+            (column_key(text, *quoted), next)
+        };
+        if toks.get(next) == Some(&Tok::Punct('(')) {
+            next = past_parens(&toks, next);
+        }
+        let label = label_of(&toks, next, &own);
+        // `WITH ORDINALITY`, whose name comes later.
+        if label.is_empty() || labels.contains(&label) || toks.get(next).is_some_and(|t| is_kw(t, "WITH")) {
+            return None;
+        }
+        labels.push(label);
+        // On to the next relation of the list.
+        i = next;
+        loop {
+            match toks.get(i) {
+                None => return Some(labels),
+                Some(Tok::Punct('(')) => i = past_parens(&toks, i),
+                Some(t) => {
+                    i += 1;
+                    if *t == Tok::Punct(',') || is_kw(t, "JOIN") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The relations of `joined`, the list the write reads beside its target,
+/// that the `RETURNING` `list` names, with the columns it may read of each.
+/// `None` when they cannot be told apart. `from` is the whole `FROM` list,
+/// the target `target` in front.
+#[allow(clippy::too_many_arguments)]
+async fn returned_beside(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    from: &str,
+    joined: &str,
+    list: &str,
+    target: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> io::Result<Result<Option<Vec<Beside>>, Failure>> {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let toks = tokens_spanned(list).0;
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some(column_key(text, *quoted)),
+        _ => None,
+    };
+    let dot = |i: usize| toks.get(i) == Some(&Tok::Punct('.'));
+    let every = crate::core::sql_scan::split_top_level(list, b',').iter().any(|item| item.trim() == "*");
+    // A name alone that is no column of the target may be another's.
+    let alone: Vec<String> = (0..toks.len())
+        .filter(|&i| !dot(i + 1) && toks.get(i + 1) != Some(&Tok::Punct('(')) && (i == 0 || !dot(i - 1)))
+        .filter_map(word)
+        .filter(|name| field(fields, name).is_none())
+        .collect();
+    let qualifies = |label: &str, i: usize| dot(i + 1) && word(i).is_some_and(|w| w == label);
+    if !every && alone.is_empty() && !returns_another_relation(list, target, joined) {
+        return Ok(Ok(Some(Vec::new())));
+    }
+    let Some(labels) = joined_labels(joined) else { return Ok(Ok(None)) };
+    if labels.iter().any(|l| l.eq_ignore_ascii_case(target) || l == "old" || l == "new") {
+        return Ok(Ok(None));
+    }
+    if every {
+        // `*` has a merged column once.
+        let mut depth = 0usize;
+        for t in &tokens_spanned(joined).0 {
+            match t {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth = depth.saturating_sub(1),
+                t if depth == 0 && (is_kw(t, "USING") || is_kw(t, "NATURAL")) => return Ok(Ok(None)),
+                _ => {}
+            }
+        }
+    }
+    let mut out: Vec<Beside> = Vec::new();
+    for label in labels {
+        let whole = every
+            || alone.contains(&label)
+            || (0..toks.len()).any(|i| qualifies(&label, i) && toks.get(i + 2) == Some(&Tok::Punct('*')));
+        if !whole && alone.is_empty() && !(0..toks.len()).any(|i| qualifies(&label, i)) {
+            continue;
+        }
+        let sql = format!("{with}SELECT {}.* FROM {from} WHERE FALSE", quote_ident(&label));
+        let told = match Box::pin(query_resolved(database, state, &sql)).await? {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        let mut columns: Vec<(String, Option<String>)> = Vec::new();
+        for (name, oid) in told.names.into_iter().zip(told.types) {
+            if !whole && !(0..toks.len()).any(|i| word(i).is_some_and(|w| w.eq_ignore_ascii_case(&name))) {
+                continue;
+            }
+            if columns.iter().any(|(c, _)| *c == name) {
+                return Ok(Ok(None));
+            }
+            let cast = cast_of_oid(oid)
+                .map(str::to_string)
+                .or_else(|| crate::core::rql::catalog_model::format_type(i64::from(oid), None));
+            columns.push((name, cast));
+        }
+        if !columns.is_empty() {
+            out.push(Beside { label, columns });
+        } else if let Some(name) = (0..toks.len()).find(|&i| qualifies(&label, i)).and_then(|i| word(i + 2)) {
+            // A system column is there, and is not among them.
+            if ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"].contains(&name.as_str()) {
+                return Ok(Ok(None));
+            }
+            return Ok(Err(("42703".into(), format!("column {label}.{name} does not exist"))));
+        }
+    }
+    Ok(Ok(Some(out)))
+}
+
+/// The `FROM` clause that gives a `RETURNING` list the row `values` of the
+/// relations `beside`; NULLs where there are none.
+fn beside_row(beside: &[Beside], values: &[Option<String>]) -> String {
+    let mut values = values.iter();
+    let relations: Vec<String> = beside
+        .iter()
+        .map(|b| {
+            let columns: Vec<String> = b
+                .columns
+                .iter()
+                .map(|(c, cast)| {
+                    let value = values.next().cloned().flatten();
+                    format!("{} AS {}", literal(&value, cast.as_deref()), quote_ident(c))
+                })
+                .collect();
+            format!("(SELECT {}) AS {}", columns.join(", "), quote_ident(&b.label))
+        })
+        .collect();
+    if relations.is_empty() { String::new() } else { format!(" FROM {}", relations.join(", ")) }
+}
+
 /// How many times [`locked_then_read`] looks for rows that moved to another
 /// key as it locked them.
 const SEARCH_ROUNDS: usize = 8;
@@ -4261,6 +4450,8 @@ struct ReturningRow<'a> {
     event: Event,
     old: Option<&'a Values>,
     new: Option<&'a Values>,
+    /// The other relations it may name, which the query has a `FROM` for.
+    beside: &'a [Beside],
 }
 
 /// Whether `rest`, what follows a column in a list of outputs, leaves it an
@@ -4297,7 +4488,9 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
     let project_item = |item: &str| -> Result<String, Failure> {
         let item = item.trim();
         if item == "*" {
-            return Ok(every(stored));
+            let others = row.beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c)));
+            let others: String = others.map(|(label, c)| format!(", {}.{}", quote_ident(label), quote_ident(c))).collect();
+            return Ok(format!("{}{others}", every(stored)));
         }
         // A subquery's own relations: a name qualified by one is its.
         let nested = crate::core::sql_scan::contains_ignore_ascii_case(item, b"select");
@@ -4371,6 +4564,10 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
                 Some((q, quoted)) if q == row.target || !*quoted && q.eq_ignore_ascii_case(row.target) => stored,
                 Some((q, _)) if q == "old" => row.old,
                 Some((q, _)) if q == "new" => row.new,
+                Some((q, _)) if row.beside.iter().any(|b| b.label == *q) => {
+                    out.push_str(written);
+                    continue;
+                }
                 Some(_) if nested => {
                     out.push_str(written);
                     continue;
@@ -4387,6 +4584,10 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
                 }
                 out.push_str(written);
                 continue;
+            }
+            let another = |b: &Beside| b.columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(&column));
+            if names.is_empty() && !nested && row.beside.iter().any(another) {
+                return Err(("42702".into(), format!("column reference \"{column}\" is ambiguous")));
             }
             let value = lit(values, &column, out.trim().is_empty() && ends_item(&item[i..]));
             if named.is_none() && out.trim().is_empty() {

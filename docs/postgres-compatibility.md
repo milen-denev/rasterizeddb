@@ -1042,10 +1042,12 @@ those before it wrote.) What differs:
 - A part runs whole when it is read; PostgreSQL takes its rows as they are
   asked for. Row triggers of two such parts fire part by part, not in turns.
 - Refused (0A000) where one part writes a table another reads or writes: `FOR
-  UPDATE` in a part that reads it, a `MERGE` on it that is not the first to
-  run, and a `RETURNING` that names a joined table's columns. A row of it that
-  another transaction changes meanwhile, where the part has a subquery or a
-  join, fails the statement with 40001.
+  UPDATE` in a part that reads it, and a `MERGE` on it that is not the first to
+  run. A row of it that another transaction changes meanwhile, where the part
+  has a subquery or a join, fails the statement with 40001.
+- A `RETURNING *` of such a part, or of any `UPDATE … FROM` or `DELETE … USING`
+  of a table with triggers or policies, is refused where the relations beside
+  the table are joined by `USING` or `NATURAL`; their columns by name are not.
 - An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
   into one, may be any part, unless it reads or changes what another part of
   the same `WITH` writes, or is held to row-level security policies (0A000).
