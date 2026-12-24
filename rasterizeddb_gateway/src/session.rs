@@ -1146,9 +1146,14 @@ impl Session {
                 self.stmt_error = Some(pg::error_sqlstate(m).unwrap_or("XX000").to_string());
             }
             self.writing = true;
-            pg::write_all(conn, &self.out).await?;
+            // Taken first: when the client is gone, or the write is given up,
+            // a later flush must not count the same answers again.
+            let mut out = std::mem::take(&mut self.out);
+            let sent = pg::write_all(conn, &out).await;
+            out.clear();
+            self.out = out;
+            sent?;
             self.writing = false;
-            self.out.clear();
             if self.out.capacity() > 256 << 10 {
                 self.out.shrink_to(8 << 10);
             }
@@ -4624,6 +4629,22 @@ mod tests {
         assert_eq!(used(&s), 0, "all given back");
         // Its drop would close this one on its shard, which takes a runtime.
         s.vs.clear();
+    }
+
+    /// What a client that left did not read is counted once: a later flush is
+    /// no answer without a request.
+    #[tokio::test]
+    async fn answers_a_client_left_behind_are_not_counted_again() {
+        let mut s = session(Default::default());
+        s.owed.ask(b'Q');
+        pg::command_complete(&mut s.out, "SELECT 1");
+        pg::ready(&mut s.out, b'I');
+        let (mut ours, theirs) = tokio::io::duplex(64);
+        drop(theirs);
+        assert!(s.flush(&mut ours).await.is_err());
+        assert!(s.out.is_empty() && s.writing);
+        s.flush(&mut ours).await.unwrap();
+        assert!(!s.unsound);
     }
 
     /// `s` on shard 0, which said `reports` of its session there.
