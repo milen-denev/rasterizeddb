@@ -16670,6 +16670,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
     }
     if statement.restart_identity {
         settle_restarts(database);
+        if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+            return ddl_error(&e);
+        }
         for table in &tables {
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
@@ -16681,15 +16684,25 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
                 // One that is an object of its own has no restart that a
-                // rollback takes back.
-                if name == crate::core::rql::sequence::sequence_name(table, &default.column)
-                    && crate::core::rql::sequence::explicit(database.id, &name).is_some()
-                {
-                    crate::core::notice::push(
-                        "WARNING",
-                        "01000",
-                        format!("sequence \"{name}\" was not restarted: use ALTER SEQUENCE … RESTART"),
-                    );
+                // rollback takes back. (It keeps its name when the table is
+                // renamed: who owns it is what its row says.)
+                if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+                    let there = Box::pin(crate::core::rql::sequence_catalog::load(
+                        database,
+                        Some(std::slice::from_ref(&name)),
+                        (tx != crate::core::mvcc::transaction::NO_TX).then_some(tx),
+                    ));
+                    let owned = match there.await {
+                        Ok(there) => there.iter().any(|d| d.owned_by.rsplit_once('.').is_some_and(|(of, _)| of.eq_ignore_ascii_case(table))),
+                        Err(e) => return ddl_error(&e),
+                    };
+                    if owned {
+                        crate::core::notice::push(
+                            "WARNING",
+                            "01000",
+                            format!("sequence \"{name}\" was not restarted: use ALTER SEQUENCE … RESTART"),
+                        );
+                    }
                     continue;
                 }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
