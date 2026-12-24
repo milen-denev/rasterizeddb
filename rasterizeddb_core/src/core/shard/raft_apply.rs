@@ -814,11 +814,16 @@ fn was_made(sql: &str, error: &str) -> bool {
     use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
     let sql = after_leading_comments(sql).trim_start();
     let says = |words: &str| error.to_ascii_lowercase().contains(words);
-    let renames = starts_with_keyword(sql, "ALTER") && crate::core::rql::join::find_keyword(sql, "RENAME", 0).is_some();
-    if starts_with_keyword(sql, "DROP") || renames {
+    let alters = starts_with_keyword(sql, "ALTER");
+    let has = |word: &str| crate::core::rql::join::find_keyword(sql, word, 0).is_some();
+    if starts_with_keyword(sql, "DROP") || alters && has("RENAME") {
         return says("does not exist");
     }
-    (starts_with_keyword(sql, "CREATE") || starts_with_keyword(sql, "ALTER")) && says("already exists")
+    // (Not of the table itself, which a change of it that was made leaves.)
+    if alters && has("DROP") && (says("column ") || says("constraint ")) && says("does not exist") {
+        return true;
+    }
+    (starts_with_keyword(sql, "CREATE") || alters) && (says("already exists") || says("multiple primary keys"))
 }
 
 /// Makes the names `ops` wrote to the catalogues known here, as `tx`, which
@@ -1496,6 +1501,10 @@ mod asks_tests {
             ("CREATE TABLE t (a INT)", "Table already exists", true),
             ("ALTER TABLE t ADD COLUMN a INT", "42701: column \"a\" of relation \"t\" already exists", true),
             ("ALTER TABLE t ADD COLUMN a INT", "relation 't' does not exist", false),
+            ("ALTER TABLE t DROP COLUMN a", "column 'a' does not exist", true),
+            ("ALTER TABLE t DROP CONSTRAINT c", "constraint \"c\" of relation \"t\" does not exist", true),
+            ("ALTER TABLE t DROP COLUMN a", "relation 't' does not exist", false),
+            ("ALTER TABLE t ADD PRIMARY KEY (a)", "multiple primary keys for table \"t\" are not allowed", true),
             ("DROP TABLE t", "cannot drop table t because other objects depend on it", false),
             ("CREATE TABLE t (a nosuch)", "type \"nosuch\" does not exist", false),
         ] {
