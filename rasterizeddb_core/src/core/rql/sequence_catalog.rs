@@ -2061,7 +2061,8 @@ mod tests {
         }
         assert_eq!(
             strings_in("UPDATE __rdb_sequences SET last_value = 5, is_called = TRUE WHERE name IN ('it''s', 's') AND last_value < 5"),
-            ["it's", "s"]
+            ["it_0x27_s", "s"],
+            "as names are stored"
         );
         assert!(strings_in("UPDATE __rdb_sequences SET last_value = 5 WHERE name = 'cut").len() <= 1);
     }
