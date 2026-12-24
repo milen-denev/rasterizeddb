@@ -7679,8 +7679,8 @@ impl<S: StorageIO> Table<S> {
         store: &str,
         visibility: &Visibility,
     ) -> Result<(Vec<(i64, Vec<(u32, Vec<u8>)>)>, Vec<crate::core::ledger_hooks::RetiredVersion>)> {
-        let keeps_versions = crate::core::ledger_hooks::keeps_versions(&self.schema);
         let d = self.data()?;
+        let keeps_versions = crate::core::ledger_hooks::keeps_versions(&self.schema);
         let _gate = self.compaction_gate.read().await;
         let ts_order = self.ledger_ts_field()?.write_order as u32;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
