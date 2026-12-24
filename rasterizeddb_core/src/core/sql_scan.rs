@@ -1616,44 +1616,46 @@ fn values_operands(sql: &str) -> Option<String> {
             i = end;
             continue;
         }
-        let compared = b"=<>+-*/|%".contains(&before);
-        let in_list = listing.last() == Some(&true) && (before == b',' || word.eq_ignore_ascii_case("SELECT"));
         let is = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
-        let argument = calls.last() == Some(&true) && (before == b',' || before == b'(');
-        let counted = is(&["LIMIT", "OFFSET"]);
-        let exists = is(&["EXISTS"]);
-        let tested = is(&["IN"]) || is(&["ANY", "SOME", "ALL"]) && b"=<>".contains(&before_word);
-        let operand = bytes[i] == b'(' && (compared || in_list || argument || counted || exists || tested || is(CONDITION));
-        if operand
-            && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES")
-            && let Some(close) = matching_close(sql, i)
-        {
-            let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
-            if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
-                let row = rows[1..end].trim();
-                let width = split_top_level(row, b',').len();
-                let alone = rows[end + 1..].trim().is_empty();
-                let mut query = if exists {
-                    format!("(SELECT 1 FROM (VALUES {rows}) AS __values)")
-                } else if !alone || tested {
-                    let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
-                    format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
-                } else if compared || counted || in_list && width != 1 {
-                    format!("(SELECT {row})")
-                } else {
-                    format!("({row})")
-                };
-                // An item with no name of its own has the row's.
-                let after = sql[close + 1..].trim_start();
-                let ends = after.is_empty() || after.starts_with([',', ')', ';']) || ENDS_A_LIST.iter().any(|w| starts_with_keyword(after, w));
-                if in_list && width == 1 && ends {
-                    query.push_str(" AS column1");
+        // Asked where a `VALUES` is opened alone: an `INSERT` of many rows
+        // comes by here with each byte of them.
+        if bytes[i] == b'(' && starts_with_keyword(sql[i + 1..].trim_start(), "VALUES") {
+            let compared = b"=<>+-*/|%".contains(&before);
+            let in_list = listing.last() == Some(&true) && (before == b',' || is(&["SELECT"]));
+            let argument = calls.last() == Some(&true) && (before == b',' || before == b'(');
+            let counted = is(&["LIMIT", "OFFSET"]);
+            let exists = is(&["EXISTS"]);
+            let tested = is(&["IN"]) || is(&["ANY", "SOME", "ALL"]) && b"=<>".contains(&before_word);
+            let operand = compared || in_list || argument || counted || exists || tested || is(CONDITION);
+            let close = if operand { matching_close(sql, i) } else { None };
+            if let Some(close) = close {
+                let rows = sql[i + 1..close].trim()["VALUES".len()..].trim();
+                if let Some(end) = matching_close(rows, 0).filter(|_| rows.starts_with('(')) {
+                    let row = rows[1..end].trim();
+                    let width = split_top_level(row, b',').len();
+                    let alone = rows[end + 1..].trim().is_empty();
+                    let mut query = if exists {
+                        format!("(SELECT 1 FROM (VALUES {rows}) AS __values)")
+                    } else if !alone || tested {
+                        let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
+                        format!("(SELECT {} FROM (VALUES {rows}) AS __values)", names.join(", "))
+                    } else if compared || counted || in_list && width != 1 {
+                        format!("(SELECT {row})")
+                    } else {
+                        format!("({row})")
+                    };
+                    // An item with no name of its own has the row's.
+                    let after = sql[close + 1..].trim_start();
+                    let ends = after.is_empty() || after.starts_with([',', ')', ';']) || ENDS_A_LIST.iter().any(|w| starts_with_keyword(after, w));
+                    if in_list && width == 1 && ends {
+                        query.push_str(" AS column1");
+                    }
+                    edits.push((i..close + 1, query));
+                    i = close + 1;
+                    before = b')';
+                    word = "";
+                    continue;
                 }
-                edits.push((i..close + 1, query));
-                i = close + 1;
-                before = b')';
-                word = "";
-                continue;
             }
         }
         match bytes[i] {
