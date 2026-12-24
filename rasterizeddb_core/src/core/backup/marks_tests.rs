@@ -134,7 +134,7 @@ fn a_restored_shard_serves_the_marks_map_and_refuses_another() {
         taken_at: 1,
         lsns: vec![CutLsn { database: String::new(), lsn: Some(5) }],
         segment_sequence: 1,
-        prepared: vec![PreparedAt { database: "shop".to_string(), gid: "rdb2pc:g:1".to_string(), transaction: 7 }],
+        prepared: vec![PreparedAt { database: "shop".to_string(), gid: "rdb2pc:g:1".to_string(), transaction: 7, savepoints: vec![8, 9] }],
         shard: Some(ShardAt { shard: 1, map_epoch: map.epoch(), map_digest: String::new(), map: map.to_text(), signature: None }),
     };
     // What the snapshot copied, of another moment.
@@ -146,7 +146,7 @@ fn a_restored_shard_serves_the_marks_map_and_refuses_another() {
     apply(dir.path(), &mark, &[String::new(), "shop".to_string()]).unwrap();
     let gone = |f: &str| !dir.path().join(f).exists();
     assert!(gone("rdb_prepared") && gone("rdb_2pc_decisions") && gone(ownership::STATE_FILE) && gone("raft"));
-    assert_eq!(std::fs::read_to_string(dir.path().join("shop/rdb_prepared")).unwrap(), "rdb2pc:g:1 7\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("shop/rdb_prepared")).unwrap(), "rdb2pc:g:1 7\t8,9\n");
     assert!(dir.path().join("shop").join(RESET_APPLIED_FILE).exists());
     assert_eq!(start::recorded_epoch(dir.path()).unwrap(), Some((map.epoch(), map.digest())));
 

@@ -1716,6 +1716,95 @@ impl TransactionManager {
             .any(|id| inner.wrote.contains(id))
     }
 
+    /// Prepares `tx` (PostgreSQL's `PREPARE TRANSACTION`): its outcome
+    /// recorded `0b11` and made durable, the transaction left running and
+    /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
+    /// run or after a restart (sharding-plan.md B5).
+    ///
+    /// Answers the savepoints still in it, which are recorded prepared with
+    /// it (and the ones rolled back, aborted). Their rows carry their own
+    /// ids, and what ties those to `tx` is only in memory: the caller writes
+    /// them down with the transaction, and the next open hands them back
+    /// ([`Self::adopt_prepared`]). Not only a block with a `SAVEPOINT` has
+    /// them: an `UPDATE` or `DELETE` of several rows runs in one of its own.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn prepare(&self, tx: TxId) -> std::io::Result<Vec<TxId>> {
+        let (live, rolled_back): (Vec<TxId>, Vec<TxId>) = {
+            let inner = self.inner.read();
+            if !inner.running.contains(&tx) {
+                return Err(std::io::Error::other(format!("transaction {tx} is not running")));
+            }
+            Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
+        };
+        self.status.record_prepared_family(&live, &rolled_back);
+        self.status.flush()?;
+        Ok(live.into_iter().filter(|id| *id != tx).collect())
+    }
+
+    /// Settles the transactions found prepared at open, before anything
+    /// reads a row: `families`, each a transaction and its savepoints as
+    /// [`Self::prepare`] answered them, are every one that was written down
+    /// under a global id. Answers how each stands, in their order:
+    /// `InProgress` for one that is still to be decided.
+    ///
+    /// - One still to be decided is one transaction again: its savepoints
+    ///   resolve through it.
+    /// - One whose outcome reached the disk for some of its ids alone (a
+    ///   crash between a commit's record and its savepoints') gets it for
+    ///   all of them. A commit wins over an abort, since an abort is never
+    ///   followed by a commit.
+    /// - A prepared id in none of them was being prepared when the server
+    ///   stopped: its client was not answered, and nothing can name it to
+    ///   end it. Aborted.
+    ///
+    /// Not to be called when the global ids could not be read: every prepared
+    /// id then stays as it is, running.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn adopt_prepared(&self, families: &[(TxId, Vec<TxId>)]) -> std::io::Result<Vec<TxOutcome>> {
+        let mut inner = self.inner_write();
+        let mut nameless: BTreeSet<TxId> = self.status.prepared_at_open().iter().copied().collect();
+        let mut stands = Vec::with_capacity(families.len());
+        for (root, savepoints) in families {
+            let ids = || std::iter::once(root).chain(savepoints);
+            for id in ids() {
+                nameless.remove(id);
+            }
+            let ended: Vec<TxOutcome> = ids().map(|id| self.status.outcome(*id)).filter(|o| *o != TxOutcome::InProgress).collect();
+            let outcome = if ended.contains(&TxOutcome::Committed) {
+                TxOutcome::Committed
+            } else if !ended.is_empty() {
+                TxOutcome::Aborted
+            } else {
+                TxOutcome::InProgress
+            };
+            stands.push(outcome);
+            if outcome == TxOutcome::InProgress {
+                for id in savepoints {
+                    inner.parent.insert(*id, *root);
+                }
+                if !savepoints.is_empty() {
+                    inner.children.insert(*root, savepoints.clone());
+                }
+                continue;
+            }
+            for id in ids() {
+                if self.status.outcome(*id) == TxOutcome::InProgress {
+                    self.status.record(*id, outcome);
+                }
+                Self::forget_retired(&mut inner, *id);
+            }
+        }
+        for id in nameless {
+            log::warn!("transaction {id} was being prepared when the server stopped, and has no name to end it by: rolled back");
+            self.status.record(id, TxOutcome::Aborted);
+            Self::forget_retired(&mut inner, id);
+        }
+        self.publish_savepoints(&inner);
+        drop(inner);
+        self.status.flush()?;
+        Ok(stands)
+    }
+
     /// Ends `tx` successfully.
     ///
     /// The durable record is written **before** the transaction leaves the
@@ -1723,19 +1812,6 @@ impl TransactionManager {
     /// excludes `tx` from `running` — and so consults the status log — in the
     /// window before the log says it committed, and would read its rows as
     /// aborted.
-    /// Prepares `tx` (PostgreSQL's `PREPARE TRANSACTION`): its outcome
-    /// recorded `0b11` and made durable, the transaction left running and
-    /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
-    /// run or after a restart (sharding-plan.md B5).
-    #[cfg(feature = "sharding_2pc")]
-    pub fn prepare(&self, tx: TxId) -> std::io::Result<()> {
-        if !self.inner.read().running.contains(&tx) {
-            return Err(std::io::Error::other(format!("transaction {tx} is not running")));
-        }
-        self.status.record_prepared(tx);
-        self.status.flush()
-    }
-
     pub fn commit(&self, tx: TxId) {
         // An aborted transaction never becomes committed: its versions were
         // given up (and others may have written over them), and recording a

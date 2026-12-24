@@ -404,6 +404,149 @@ impl Drop for WaitLog<'_> {
     }
 }
 
+/// Everything one block's transaction holds here, as it is kept with a
+/// prepared transaction and taken again after a restart
+/// ([`RowLocks::held_by_block`], [`RowLocks::retake`]). Names and keys are
+/// values (a table's name, a row's key as stored), never positions, so they
+/// mean the same in the next run; and no name can change meanwhile, since the
+/// table locks among them keep every rename and drop out.
+#[cfg(feature = "sharding_2pc")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HeldLocks {
+    pub tables: Vec<(String, TableMode)>,
+    pub rows: Vec<HeldKey>,
+    /// The rows it wrote ([`RowLocks::mark_row_writes`]).
+    pub marks: Vec<(String, Vec<u8>)>,
+    /// The tables marked whole.
+    pub table_marks: Vec<String>,
+}
+
+/// One row lock, or one referenced key's.
+#[cfg(feature = "sharding_2pc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldKey {
+    /// A referenced key's lock; `name` is then the table and the column
+    /// ([`referenced_name`]).
+    pub referenced: bool,
+    pub exclusive: bool,
+    pub name: String,
+    pub key: Vec<u8>,
+}
+
+#[cfg(feature = "sharding_2pc")]
+impl RowLocks {
+    /// What the block whose root is `root` holds: its table locks, its row
+    /// and referenced-key locks and its marks. Locks on a session's own
+    /// temporary tables are left out: nobody else reaches those.
+    pub fn held_by_block(&self, root: TxId) -> HeldLocks {
+        let mut held = HeldLocks::default();
+        for lock in self.table_locks.listed() {
+            if lock.granted && lock.owner.id() == root && !is_temporary(&lock.table) {
+                held.tables.push((lock.table.to_string(), lock.mode));
+            }
+        }
+        let inner = self.lock();
+        if let Some(owned) = inner.owned.get(&root) {
+            let names: HashMap<NameId, &str> = inner.names.iter().map(|(name, id)| (*id, &**name)).collect();
+            for (space, name, key) in owned {
+                let map = match space {
+                    Space::Row => &inner.rows,
+                    Space::Referenced => &inner.referenced,
+                };
+                // `owned` may name a lock taken over since.
+                let exclusive = match map.get(&(*name, key.clone())) {
+                    Some(Holder::Exclusive(owner)) if *owner == root => true,
+                    Some(Holder::Shared(owners)) if owners.contains(&root) => false,
+                    _ => continue,
+                };
+                let Some(name) = names.get(name).filter(|n| !is_temporary(n)) else { continue };
+                held.rows.push(HeldKey {
+                    referenced: *space == Space::Referenced,
+                    exclusive,
+                    name: name.to_string(),
+                    key: key.to_vec(),
+                });
+            }
+        }
+        for (table, keys) in inner.marked_by.get(&root).into_iter().flatten() {
+            if !is_temporary(table) {
+                held.marks.extend(keys.iter().map(|key| (table.to_string(), key.to_vec())));
+            }
+        }
+        let whole = inner.table_marks.get(&root).into_iter().flatten();
+        held.table_marks.extend(whole.filter(|t| !is_temporary(t)).map(|t| t.to_string()));
+        held
+    }
+
+    /// Block `root` has been prepared: its locks stay until its outcome
+    /// ([`RowLocks::release_owner`]), and what belongs to a running session
+    /// goes now. Its write tickets, which an index's seal and every strong
+    /// gate would wait for, and which stand for writes that are all done; its
+    /// wait-for edge; and its locks on the session's temporary tables, which
+    /// that session drops when it ends. A prepared transaction waits for
+    /// nobody, so it has no edges and is in no deadlock: whoever waits for it
+    /// waits for the outcome, or its own `lock_timeout`.
+    pub fn leave_prepared(&self, root: TxId) {
+        if let Some(transactions) = &self.transactions {
+            transactions.family_tickets().release(root);
+        }
+        self.clear_waiting_owner(root);
+        for lock in self.table_locks.listed() {
+            if lock.granted && lock.owner.id() == root && is_temporary(&lock.table) {
+                self.table_locks.release_mode(lock.owner, &lock.table, lock.mode);
+            }
+        }
+    }
+
+    /// Takes `held` for `root`, a transaction still prepared from before a
+    /// restart. At the open of its database, before anyone else can ask for
+    /// a lock; what other prepared transactions took before it they held
+    /// beside it in the run before, so nothing conflicts. The error names
+    /// what could not be had.
+    pub fn retake(&self, root: TxId, held: &HeldLocks) -> Result<(), String> {
+        let owner = LockOwner::block(root).ok_or("not a transaction that can hold locks")?;
+        let mut refused: Vec<String> = Vec::new();
+        for (table, mode) in &held.tables {
+            if !self.table_locks.try_acquire(owner, table, *mode) {
+                refused.push(format!("{mode:?} on \"{table}\""));
+            }
+        }
+        for lock in &held.rows {
+            let space = if lock.referenced { Space::Referenced } else { Space::Row };
+            let strength = if lock.exclusive { LockStrength::Update } else { LockStrength::Share };
+            if self.acquire_in(space, &lock.name, &lock.key, root, strength, &|_| true) != Acquired::Yes {
+                refused.push(format!("a key of \"{}\"", lock.name.replace('\0', ".")));
+            }
+        }
+        for (table, key) in &held.marks {
+            // Only a row lock refuses a mark, and the locks above are what
+            // was held beside it.
+            if self.mark_row_writes(table, &[key.as_slice()], root, &|_| false).is_err() {
+                refused.push(format!("a written row of \"{table}\""));
+            }
+        }
+        if !held.table_marks.is_empty() {
+            let mut inner = self.lock();
+            let marks = inner.table_marks.entry(root).or_default();
+            for table in &held.table_marks {
+                if !marks.iter().any(|m| **m == **table) {
+                    marks.push(table.as_str().into());
+                }
+            }
+        }
+        if refused.is_empty() { Ok(()) } else { Err(refused.join(", ")) }
+    }
+}
+
+/// A statement's own relation, the table a `.crdb` file is read into, or a
+/// session's temporary table: no other session's statement can name it.
+#[cfg(feature = "sharding_2pc")]
+pub(crate) fn is_temporary(name: &str) -> bool {
+    name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        || name.starts_with(crate::core::tenant_quota::CLIENT_TEMP_PREFIX)
+        || crate::core::rql::cte::is_file_stage(name)
+}
+
 impl RowLocks {
     /// Locks whose holders are resolved through `transactions`, so a
     /// savepoint's locks belong to its transaction.

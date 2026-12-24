@@ -10,7 +10,9 @@ mod opening_tests;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
-pub(crate) use prepared::{prepared_gate, prepared_in};
+mod prepared_held;
+#[cfg(feature = "sharding_2pc")]
+pub(crate) use prepared::{prepared_gate, prepared_in, prepared_line};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -2105,6 +2107,12 @@ impl Database {
             status.copy_to(&backups);
         }
         let transactions = StdArc::new(TransactionManager::new(status));
+        // Prepared transactions whole again, with their savepoints, before
+        // anything asks how an id ended.
+        #[cfg(feature = "sharding_2pc")]
+        if !in_memory {
+            prepared::settle_at_open(location, &transactions);
+        }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
         // opens, the copies of a block that did not commit put back, and the
         // tables it created named, to drop once the database is open.
@@ -2478,6 +2486,9 @@ impl Database {
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // Nobody else has asked for a lock yet.
+        #[cfg(feature = "sharding_2pc")]
+        database.retake_prepared_locks();
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);

@@ -67,6 +67,11 @@ pub struct PreparedAt {
     pub database: String,
     pub gid: String,
     pub transaction: u64,
+    /// The savepoints in it, whose rows carry their own ids. A restore by a
+    /// server older than 1.2.10 leaves them out, and rolls the transaction
+    /// back as every restore at a mark does (`rdb-shard resolve`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub savepoints: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,8 +191,8 @@ impl BackupService {
                 let lsns = super::read_cut(&streams)?;
                 let mut prepared = Vec::new();
                 for (key, _) in streams.iter().filter(|(k, _)| !k.starts_with(LOCATION_KEY_PREFIX)) {
-                    for (gid, transaction) in prepared_in(&me.database_dir_of(key))? {
-                        prepared.push(PreparedAt { database: key.clone(), gid, transaction });
+                    for (gid, transaction, savepoints) in prepared_in(&me.database_dir_of(key))? {
+                        prepared.push(PreparedAt { database: key.clone(), gid, transaction, savepoints });
                     }
                 }
                 Ok((lsns, prepared))
@@ -304,12 +309,25 @@ fn with_prepares_held<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[cfg(feature = "sharding_2pc")]
-fn prepared_in(dir: &Path) -> io::Result<Vec<(String, u64)>> {
-    crate::core::database::prepared_in(dir).map(|all| all.into_iter().collect()).map_err(io::Error::other)
+fn prepared_in(dir: &Path) -> io::Result<Vec<(String, u64, Vec<u64>)>> {
+    let all = crate::core::database::prepared_in(dir).map_err(io::Error::other)?;
+    Ok(all.into_iter().map(|(gid, t)| (gid, t.tx, t.savepoints)).collect())
+}
+
+/// `p`'s line in the restored `rdb_prepared`.
+#[cfg(feature = "sharding_2pc")]
+fn prepared_line(p: &PreparedAt) -> String {
+    crate::core::database::prepared_line(&p.gid, p.transaction, &p.savepoints)
+}
+
+/// A server without two-phase commit cannot open what these name anyway.
+#[cfg(not(feature = "sharding_2pc"))]
+fn prepared_line(p: &PreparedAt) -> String {
+    format!("{} {}\n", p.gid, p.transaction)
 }
 
 #[cfg(not(feature = "sharding_2pc"))]
-fn prepared_in(_dir: &Path) -> io::Result<Vec<(String, u64)>> {
+fn prepared_in(_dir: &Path) -> io::Result<Vec<(String, u64, Vec<u64>)>> {
     Ok(Vec::new())
 }
 
@@ -324,7 +342,7 @@ pub(super) fn apply(target_dir: &Path, mark: &BackupMark, databases: &[String]) 
         }
         let mut lines = String::new();
         for p in mark.prepared.iter().filter(|p| p.database == *database) {
-            lines.push_str(&format!("{} {}\n", p.gid, p.transaction));
+            lines.push_str(&prepared_line(p));
         }
         if lines.is_empty() {
             remove(&dir.join("rdb_prepared"))?;

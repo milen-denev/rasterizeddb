@@ -822,6 +822,30 @@ impl Database {
         })
     }
 
+    /// The tables whose changes in block `root` keep it from being prepared
+    /// (`PREPARE TRANSACTION`): those its rollback would have to undo, and
+    /// those a drop still waits for. The undo runs in the session's block,
+    /// and a start runs it for every transaction that has not committed, a
+    /// prepared one too; and a `COMMIT PREPARED` runs no drops. Not the
+    /// session's temporary tables, which end with the session whatever
+    /// becomes of the transaction, nor a table created and gone again.
+    #[cfg(feature = "sharding_2pc")]
+    pub(crate) fn block_ddl_unprepared(&self, root: TxId) -> Vec<String> {
+        let mut tables: Vec<String> = Vec::new();
+        for step in self.block_ddl.get(&root).iter().flat_map(|steps| steps.iter()) {
+            let table = match &step.undo {
+                Undo::Restore { table, .. } | Undo::Swapped { table, .. } | Undo::DropAtCommit { table, .. } => table,
+                Undo::Renamed { to, .. } => to,
+                Undo::Drop { table } if self.has_table(table) || self.is_partitioned(table) => table,
+                Undo::Drop { .. } => continue,
+            };
+            if !crate::core::mvcc::row_locks::is_temporary(table) && !tables.contains(table) {
+                tables.push(table.clone());
+            }
+        }
+        tables
+    }
+
     /// Block `root`'s deferred drops, taken out to run (`None`: every one;
     /// `Some(table)`: that table's, which a `CREATE TABLE` of its name in the
     /// block sets aside first, [`set_aside`]), oldest first. The caller owns

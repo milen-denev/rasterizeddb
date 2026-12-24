@@ -432,7 +432,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
                 }
-                other => format!("40001: the write's replication outcome is unknown ({other:?}); it was rolled back here"),
+                other => format!("40001: {OUTCOME_UNKNOWN} ({other:?}); it was rolled back here"),
             }));
         }
     };
@@ -466,6 +466,9 @@ pub fn settled_through(index: Index) -> bool {
 pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
     RAFT.get().map(|(_, _, c)| c)
 }
+
+/// In the error of [`propose_commit`] when the entry may still commit.
+pub const OUTCOME_UNKNOWN: &str = "the write's replication outcome is unknown";
 
 /// The leader registers its committing transaction before proposing.
 pub fn register_origin(node: u64, database: &str, tx: u64) {
@@ -797,6 +800,19 @@ impl ShardMachine {
         {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
+        }
+        // The entry of a transaction prepared here, whose COMMIT PREPARED
+        // proposed it and is not waiting any more: its rows are written from
+        // the entry, and it holds them.
+        #[cfg(feature = "sharding_2pc")]
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
+            db.prepared_went_through(c.origin_tx);
+        }
+        // A schema change the group has made takes its tables from any
+        // transaction prepared here.
+        #[cfg(feature = "sharding_2pc")]
+        if c.ops.iter().any(|op| matches!(op, Op::Ddl { sql } if !crate::core::introspect::is_shard_statement(sql))) {
+            db.prepared_yield_tables();
         }
         if let Some(keys) = &foreign_keys {
             // This node's own passed entries before this one commit first:
