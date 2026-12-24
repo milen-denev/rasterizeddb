@@ -52,6 +52,7 @@ async fn arrays_and_windows_compare_under_the_collation() {
         ("select id, array_remove(a, 'BOB' collate rdb_ci) from c order by id", &["1,{x}", "2,{}", "3,{AL,q}", "4,NULL"]),
         ("select id from c where array_remove(a, n) = '{}' order by id", &["2"]),
         ("select id, array_position(a, n) from c order by id", &["1,1", "2,1", "3,1", "4,NULL"]),
+        ("select id, array[n, 'x'] = array['BOB', 'x'] from c order by id", &["1,t", "2,t", "3,f", "4,f"]),
         ("select id, rank() over (order by n || '') from c order by id", &["1,2", "2,2", "3,1", "4,4"]),
         ("select id, rank() over (order by upper(n)) from c order by id", &["1,2", "2,2", "3,1", "4,4"]),
         ("select id, rank() over (order by n || '' desc) from c order by id", &["1,2", "2,2", "3,4", "4,1"]),
@@ -143,6 +144,10 @@ async fn a_column_nothing_reads_is_not_worked_out() {
         ("with l(x, y) as (select id, 10/v from z) select x from l order by x", &["1", "2", "3"]),
         ("with l as (select id, 10/v as q from z), m as (select * from l) select id from m order by id", &["1", "2", "3"]),
         ("select id from (select id, 10/v as q from z) l order by id", &["1", "2", "3"]),
+        // Columns without a name are no name given twice.
+        ("with l as (select id, 10/v, 20/v from z) select id from l order by id", &["1", "2", "3"]),
+        ("select id from (select id, 10/v, 20/v from z) l order by id", &["1", "2", "3"]),
+        ("with l as (select id, sqrt(10/v), sqrt(20/v) from z) select id from l order by id", &["1", "2", "3"]),
         ("select l.id from (select id, 10/v as q from z) l join z on z.id = l.id order by 1", &["1", "2", "3"]),
         ("select id from zv order by id", &["1", "2", "3"]),
         ("select count(*) from zv", &["3"]),

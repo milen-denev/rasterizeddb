@@ -198,6 +198,7 @@ pub(crate) fn pruned(
         if is_star(text) || !super::executor::may_fail(expr) || !is_a_value(expr) {
             continue;
         }
+        let is_named = alias.is_some();
         let own = alias.map(|a| a.trim_matches('"').to_string()).unwrap_or_else(|| super::join::pg_column_name(expr));
         let label = names.and_then(|names| names.get(at)).map_or(own.as_str(), String::as_str);
         // (Sorted by it, by its name or its place.)
@@ -213,7 +214,9 @@ pub(crate) fn pruned(
             continue;
         }
         let start = text.as_ptr() as usize - body.as_ptr() as usize;
-        edits.push((start..start + text.len(), format!(" NULL AS {} ", super::views::quote_ident(&own))));
+        // (Two items that name nothing, `10 / v, 20 / v`, are no name given twice.)
+        let shown = if is_named { own } else { format!("__unread_{at}") };
+        edits.push((start..start + text.len(), format!(" NULL AS {} ", super::views::quote_ident(&shown))));
     }
     (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(body, edits))
 }

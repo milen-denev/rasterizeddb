@@ -350,7 +350,7 @@ pub(super) async fn plan(database: &Arc<Database>, state: &mut SessionState, que
 /// its bytes. Views are followed to theirs.
 async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) -> bool {
     use crate::core::rql::lock_set::{cte_at, cte_items};
-    use crate::core::rql::{catalog_views, declared_partitions, user_types, views};
+    use crate::core::rql::{catalog_views, collation, declared_partitions, user_types, views};
     // It is run again where it was not answered as rows, and a function may
     // write.
     if crate::core::rql::functions::has_functions(database)
@@ -408,7 +408,7 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
         // (A view's tables are after it.)
         let Some(view) = database.schema_view(&name) else { continue };
         let fields = &view.schema().fields;
-        if crate::core::collation::any(fields) || crate::core::collation::any_order(fields) {
+        if collation::any(fields) || collation::any_order(fields) {
             return false;
         }
         let Ok(totals) = view.stats().totals().await else { return false };
