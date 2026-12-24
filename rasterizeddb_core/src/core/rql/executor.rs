@@ -11581,7 +11581,7 @@ async fn execute_union_inner(
                 }
             }
         }
-        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told) {
+        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told, database) {
             return ddl_error(&e);
         }
     }
@@ -17475,6 +17475,10 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
     } else {
         text
     };
+    // Folded to its bare text, a `character(n)` was compared as an untyped
+    // constant is: a `varchar`'s blanks counted beside it.
+    let padded = if per_row { crate::core::tokenizer::predicate_rewrite::padded_constants_as_bpchar(text) } else { None };
+    let text = padded.as_deref().unwrap_or(text);
     fn fold_operand(operand: &str, refused: &mut Option<String>, per_row: bool) -> String {
         fold_operand_as(operand, refused, per_row, false)
     }
@@ -29780,7 +29784,8 @@ async fn execute_alter_table_action(
                 return ddl_error(&format!("55000: column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name));
             }
             if of_a_sequence || upper.contains("IDENTITY") || first == "RESTART" {
-                return ddl_error(&format!("0A000: ALTER COLUMN … {detail} is not supported yet"));
+                // (All of it is keywords and numbers, folded with the names.)
+                return ddl_error(&format!("0A000: ALTER COLUMN … {} is not supported yet", words.join(" ")));
             }
 
             if upper.contains("NOT NULL") {

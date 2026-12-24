@@ -229,7 +229,12 @@ fn array_read(t: &Text<'_>, lo: usize, hi: usize) -> Option<String> {
         return Some(format!("ARRAY({})", t.span(from, to)));
     }
     if t.is(from, "VALUES") {
-        return Some(format!("ARRAY(SELECT * FROM ({}) AS __rdb_v)", t.span(from, to)));
+        // (By name: no array is made of `*`. A row of more values than one is
+        // refused there.)
+        let row = from + 1;
+        let one = t.paren(row) && crate::core::sql_scan::split_top_level(t.span(row + 1, t.t[row].mate), b',').len() == 1;
+        let column = if one { "column1" } else { "*" };
+        return Some(format!("ARRAY(SELECT {column} FROM ({}) AS __rdb_v)", t.span(from, to)));
     }
     let text = t.span(from, to);
     if text.starts_with('$') {
@@ -353,7 +358,7 @@ mod tests {
             ),
             (
                 "SELECT 1 FROM t WHERE s ~~ ANY (VALUES ('a'), ('b'))",
-                "SELECT 1 FROM t WHERE (__rdb_matches(s, ARRAY(SELECT * FROM (VALUES ('a'), ('b')) AS __rdb_v), 'LIKE ANY') = true)",
+                "SELECT 1 FROM t WHERE (__rdb_matches(s, ARRAY(SELECT column1 FROM (VALUES ('a'), ('b')) AS __rdb_v), 'LIKE ANY') = true)",
             ),
             (
                 "SELECT 1 FROM t WHERE random()::text ~ ANY ('{1,2}')",

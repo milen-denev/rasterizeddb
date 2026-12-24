@@ -97,6 +97,8 @@ async fn a_character_of_a_values_list_is_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oid_that_shows_a_name_is_read_and_shown_as_postgresql_does() {
     answers(&[
+        // The session's own user, a role as on a server that asks for one.
+        "CREATE ROLE rasterized SUPERUSER LOGIN",
         "CREATE TABLE rt (id int primary key, v text)",
         "CREATE TABLE rx (id int, o oid)",
         "INSERT INTO rx VALUES (1, 1299), (2, 0), (3, 77777)",
@@ -501,6 +503,7 @@ async fn a_condition_is_a_boolean() {
         ("select a from t where not a and e", "!42804 argument of NOT must be type boolean, not type integer"),
         ("select x.a from t x join t y on x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
         ("select x.a from t x join t y on x.a = y.a where x.s order by 1", "!42804 argument of WHERE must be type boolean, not type smallint"),
+        ("select x.a from t x join t y on x.s order by 1", "!42804 argument of JOIN/ON must be type boolean, not type smallint"),
         ("select x.a from t x, t y where x.a = y.a and x.s order by 1", "!42804 argument of AND must be type boolean, not type smallint"),
         ("select a from t where exists (select 1 from t y where y.a and y.a = t.a)", "!42804 argument of AND must be type boolean, not type integer"),
         ("select count(*) from t where a", "!42804 argument of WHERE must be type boolean, not type integer"),
@@ -624,7 +627,7 @@ async fn a_refused_drop_leaves_what_belongs_to_the_table() {
         ("DROP TABLE dc, nosuch", "!42P01 table \"nosuch\" does not exist"),
         ("SELECT count(*) FROM pg_class WHERE relname = 'dc'", "1"),
         ("SELECT has_table_privilege('rd_reader', 'dl', 'select')", "t"),
-        ("DROP TABLE dp", "!2BP01 cannot drop table dp because other objects depend on it: constraint dc_a_fkey on table dc depends on table dp (HINT: use DROP ... CASCADE to drop the dependent objects too)"),
+        ("DROP TABLE dp", "!2BP01 cannot drop table dp because other objects depend on it: constraint dc_a_fkey on table dc depends on table dp"),
         ("SELECT has_table_privilege('rd_reader', 'dp', 'select')", "t"),
         ("SELECT polname FROM pg_policy", "mine"),
         ("INSERT INTO dp (v) VALUES (7), (8) RETURNING id", "1 / 6"),

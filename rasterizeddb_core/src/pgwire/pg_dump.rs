@@ -544,14 +544,17 @@ impl EngineCollation {
     }
 }
 
-/// The columns of `model`'s tables under a collation of the engine's own.
+/// The columns of `model`'s tables under a collation of the engine's own, not
+/// one that a client made, which is held in the same way.
 fn engine_collations(database: &Database, model: &Model) -> HashMap<(i64, String), &'static EngineCollation> {
+    let made: Vec<i64> = model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name)).collect();
     let mut found = HashMap::new();
     for rel in model.rels.iter().filter(|r| matches!(r.kind, "r" | "p")) {
         let Some(view) = database.schema_view(&rel.name) else { continue };
         for field in view.schema().fields.iter().filter(|f| !f.is_deleted) {
             if let Some((column, strength)) = collation::companion_of(&field.name)
                 && let Some(of) = ENGINE_COLLATIONS.iter().find(|c| c.strength == strength)
+                && !rel.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column) && made.contains(&c.collation))
             {
                 found.insert((rel.oid, column.to_ascii_lowercase()), of);
             }

@@ -2014,6 +2014,20 @@ async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str,
     {
         let statement = DescribedStatement { database: database.clone(), sql: StdArc::from(sql), tx, sent: Default::default() };
         DESCRIBED.scope(statement, fut).await
+    } else if !write && let Some((query, temporary)) = crate::core::rql::ctas::written_query(sql) {
+        use crate::core::rql::ctas::{TOLD, told_first};
+        let mut told = Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, tx)).await;
+        // A temporary table is made by a statement of its own, under a name of
+        // the engine's, whose text is no longer the client's.
+        // (Asked of the name: another statement's query may read one, inside
+        // a function that a `CREATE TABLE … AS` calls.)
+        let of_temporary = !temporary
+            && crate::core::rql::ctas::parse(sql)
+                .is_some_and(|made| made.name.trim_start_matches('"').starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+        if of_temporary && let Ok(written) = TOLD.try_with(|told| told.clone()) {
+            told = told_first(written, told);
+        }
+        TOLD.scope(told, fut).await
     } else {
         fut.await
     }
@@ -2141,6 +2155,11 @@ async fn view_calls_refusal(
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
     INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
+}
+
+/// Whether what runs now is a statement run for another ([`internal_run`]).
+pub(crate) fn runs_for_another() -> bool {
+    INTERNAL_RUN.try_with(|_| ()).is_ok()
 }
 
 /// Whether `tag` ends a statement's reply (see [`ReplyHold`]).
@@ -7312,7 +7331,9 @@ where
     // A client that prepares an unnamed statement again for each run (asyncpg
     // without its cache) has been told its columns, by a `Describe` of the one
     // before: an `oid` went out in the eight bytes the engine keeps it in.
-    if told.is_none() && result_formats.contains(&1) && returns_named_types(query) {
+    // As text, a value cast to one of the types without a sign may not fit it,
+    // or be told below zero.
+    if told.is_none() && (result_formats.contains(&1) || casts_to_unsigned(query)) && returns_named_types(query) {
         match Box::pin(told_unasked(database, state, &stmt_name, &sql)).await? {
             Ok(found) => told = found,
             Err(reason) => return fail_stopped(state, stream, reason).await,
@@ -7477,6 +7498,14 @@ fn returns_named_types(sql: &str) -> bool {
     let head = crate::core::sql_scan::after_leading_comments(sql).trim_start().trim_start_matches('(');
     ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(head, w))
         || contains_ignore_ascii_case(sql, b"returning")
+}
+
+/// Whether `sql` casts a value to `oid`, `xid` or `cid`, as far as its text
+/// says.
+fn casts_to_unsigned(sql: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    (sql.contains("::") || contains_ignore_ascii_case(sql, b"cast"))
+        && [&b"oid"[..], b"xid", b"cid"].iter().any(|ty| contains_ignore_ascii_case(sql, ty))
 }
 
 /// What a `Describe` of `stmt_name` would tell now, for an `Execute` of one
@@ -8236,6 +8265,7 @@ async fn describe_query_text(
     #[cfg(feature = "search")]
     let flat = crate::core::search::sql::rewrite_query(database, &flat).unwrap_or(flat);
     let flat = byte_collations::written_out(database, &flat).unwrap_or(flat);
+    let flat = crate::core::rql::collated::given_in_the_list(&flat).unwrap_or(flat);
     let mut catalog = crate::core::sql_scan::catalog_syntax(&flat).into_owned();
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
@@ -10056,6 +10086,24 @@ async fn without_unread_items(database: &Arc<Database>, stmt: &str) -> Option<St
     let recursive = if kept.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
     let clauses: Vec<String> = kept.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
     Some(format!("WITH {recursive}{} {rest}", clauses.join(", ")))
+}
+
+/// Fails the statement for the row its sender stopped at: a damaged stored
+/// value, one its type does not hold, or a cursor that keeps no more, after
+/// the rows sent before it, as PostgreSQL fails one mid-result. Any other
+/// error is the connection's own.
+async fn fail_unsent_row<S>(state: &mut SessionState, stream: &mut S, e: io::Error) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if let Some(bad) = CellDecodeError::of(&e) {
+        let message = bad.to_string();
+        return fail_statement(state, stream, bad.sqlstate(), &message).await;
+    }
+    match cursors::refused(&e) {
+        Some((code, message)) => fail_statement(state, stream, code, &message).await,
+        None => Err(e),
+    }
 }
 
 /// Reports a statement failure and poisons an open transaction block.
@@ -13654,6 +13702,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = byte_collations::written_out(database, &stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT 'a' COLLATE rdb_ci = 'A'` (`rql::collated`).
+    if let Some(text) = crate::core::rql::collated::given_in_the_list(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `pg_catalog.` qualifiers, `OPERATOR(pg_catalog.~)`, a byte-order
     // `COLLATE` and the visibility tests, as `psql` and drivers write them
     // (`sql_scan::catalog_syntax`).
@@ -16203,6 +16255,13 @@ where
         None if asked => Some(String::new()),
         _ => None,
     };
+    // `FROM t AS f(a)`, `FROM (SELECT * FROM t) AS f(a)`: the list is written
+    // out while `t` is still the table, whose columns are known. Of the copy,
+    // a WITH item, they are not.
+    #[cfg(feature = "columnar")]
+    let listed = refused.as_ref().and_then(|_| crate::core::rql::table_column_lists::rewrite_in(database, stmt));
+    #[cfg(feature = "columnar")]
+    let stmt = listed.as_deref().unwrap_or(stmt);
     #[cfg(feature = "columnar")]
     let stmt = match refused {
         Some(e) => {
@@ -16407,10 +16466,13 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
 
-    let told = match (materialized.is_some() || derived.is_some()).then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
+    let written = crate::core::rql::ctas::TOLD.try_with(|told| told.clone()).unwrap_or_default();
+    let apart = materialized.is_some() || derived.is_some() || !written.is_empty();
+    let told = match apart.then(|| crate::core::rql::ctas::whole_query(stmt)).flatten() {
         Some(query) => Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, Some(effective_tx))).await,
         None => Vec::new(),
     };
+    let told = crate::core::rql::ctas::told_first(written, told);
 
     // The outer statement runs in the same transaction as its CTE bodies.
     let restore_tx = state.statement_tx;
@@ -17002,7 +17064,7 @@ where
                         state.native_result = Some(native_retag(answer, Some(&described), Some(&scales)));
                         return send_command_complete(stream, &tag).await;
                     }
-                    return send_query_result(
+                    let sent = send_query_result(
                         stream,
                         Some(&columns),
                         Some(&scales),
@@ -17012,6 +17074,10 @@ where
                         omit_description,
                     )
                     .await;
+                    return match sent {
+                        Ok(()) => Ok(()),
+                        Err(e) => fail_unsent_row(state, stream, e).await,
+                    };
                 }
                 Some(Err(e)) => {
                     let code = match sqlstate_for(&e) {
@@ -18019,18 +18085,7 @@ where
             )
             .await
             {
-                // A damaged stored value fails the statement, after the rows
-                // sent before it, as PostgreSQL fails one mid-result.
-                match CellDecodeError::of(&e) {
-                    Some(bad) => {
-                        let message = bad.to_string();
-                        fail_statement(state, stream, bad.sqlstate(), &message).await?;
-                    }
-                    None => match cursors::refused(&e) {
-                        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
-                        None => return Err(e),
-                    },
-                }
+                fail_unsent_row(state, stream, e).await?;
             }
         }
         3 => {
@@ -18835,11 +18890,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" must be type boolean, not type ") {
         return "42804";
     }
-    if has("op ANY/ALL (array) requires array on right side") {
+    // (`has` looks in the lowercased message, so its words are lowercase.)
+    if has("op any/all (array) requires array on right side") {
         return "42809";
     }
-    if has("LIKE pattern must not end with escape character") {
+    if has("like pattern must not end with escape character") {
         return "22025";
+    }
+    if raw.contains("time zone \"") && raw.ends_with("\" not recognized") {
+        return "22023";
     }
     if has("collations are not supported by type") || has("collations are not supported by the type") {
         return "42804";
@@ -18926,8 +18985,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42702";
     }
-    if has("SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
-        || has("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
+    if has("select distinct on expressions must match initial order by expressions")
+        || has("in an aggregate with distinct, order by expressions must appear in argument list")
     {
         return "42P10";
     }
@@ -26827,6 +26886,21 @@ mod sqlstate_tests {
         ] {
             assert_eq!(sqlstate_for(message), code, "{message:?}");
             assert_eq!(sqlstate_in(message, "VAULT v CREATE KEY 'k'"), code, "{message:?}");
+        }
+    }
+
+    /// A message is matched in lowercase, whatever it is written in.
+    #[test]
+    fn a_message_with_capitals_has_its_code() {
+        for (message, code) in [
+            ("op ANY/ALL (array) requires array on right side", "42809"),
+            ("LIKE pattern must not end with escape character", "22025"),
+            ("SELECT DISTINCT ON expressions must match initial ORDER BY expressions", "42P10"),
+            ("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", "42P10"),
+            ("time zone \"Mars/Olympus\" not recognized", "22023"),
+            ("argument of JOIN/ON must be type boolean, not type smallint", "42804"),
+        ] {
+            assert_eq!(sqlstate_for(message), code, "{message:?}");
         }
     }
 

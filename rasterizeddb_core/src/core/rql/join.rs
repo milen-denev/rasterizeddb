@@ -5568,6 +5568,26 @@ pub fn plan(
         }
     };
 
+    // A bare column of another type than boolean is no condition. Said here,
+    // where the `ON` and the `WHERE` still stand apart.
+    let no_condition = |term: &str| {
+        let bare = strip_enclosing_parens(term);
+        if !is_column_reference(bare) || crate::core::rql::expr::is_value_keyword(bare) {
+            return None;
+        }
+        crate::core::tokenizer::predicate_rewrite::no_condition(&resolve(bare).ok()?.1).filter(|said| *said != "unknown")
+    };
+    for join in relations.iter().filter_map(|r| r.join.as_ref()) {
+        let alone = join.extra.len() == 1 && join.left_qualified.is_empty();
+        if let Some(said) = join.extra.iter().find_map(|t| no_condition(t)) {
+            return Err(format!("argument of {} must be type boolean, not type {said}", if alone { "JOIN/ON" } else { "AND" }));
+        }
+    }
+    let conditions = split_conjuncts(where_clause);
+    if let Some(said) = conditions.iter().find_map(|t| no_condition(t)) {
+        return Err(format!("argument of {} must be type boolean, not type {said}", if conditions.len() == 1 { "WHERE" } else { "AND" }));
+    }
+
     // A HAVING term over grouping keys alone keeps or drops a group's rows
     // together, so it filters them before they are grouped, as over one table.
     let (keyed_where, keyed_having) = match (group_by_clause, having_clause) {
@@ -7323,6 +7343,9 @@ fn build_post_join_filter(
         for (from, to) in &renames {
             rewritten = replace_qualified(&rewritten, from, to);
         }
+        // `a.c IN (b.i, b.k)` as its comparisons, before it is asked who can
+        // read it: `a.c = b.i` of two number types is the evaluator's.
+        rewritten = crate::core::tokenizer::predicate_rewrite::expand_expression_in_lists(&rewritten, &schema_sv);
 
         // A term holding what only the evaluator computes goes there whole,
         // as a scan would lift it. The tokenizer can read some such terms

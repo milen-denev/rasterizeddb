@@ -438,7 +438,11 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
     const WORDS: &[&str] = &["LIKE", "ILIKE", "IN", "BETWEEN", "IS", "AND", "OR", "NOT", "SIMILAR", "EXISTS"];
     // Through a group that is all its parent holds: an integer IN list is
     // already `((a = b OR a = 5))` here (`expand_expression_in_lists`).
-    if close > open + 2 && matches!(toks[open + 1], Tok::LPar) && toks_open_at(toks, close - 1) == Some(open + 1) {
+    // (Not `((a + 1) = 2)`, whose first group is an operand.)
+    if close > open + 2
+        && matches!((&toks[open + 1], &toks[close - 1]), (Tok::LPar, Tok::RPar))
+        && toks_open_at(toks, close - 1) == Some(open + 1)
+    {
         return predicate_group(toks, open + 1, close - 1);
     }
     let mut depth = 0i32;
@@ -1357,9 +1361,13 @@ impl NotParser<'_> {
 /// The type of the column `col`, where it is none a condition can be. The
 /// MySQL and SQL Server front ends have a rule of their own.
 fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
-    let field = schema.iter().find(|f| f.name == col && !f.is_deleted)?;
+    no_condition(schema.iter().find(|f| f.name == col && !f.is_deleted)?)
+}
+
+/// [`not_a_truth_value`] of a column at hand.
+pub(crate) fn no_condition(field: &SchemaField) -> Option<&'static str> {
     (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
-        .then(|| crate::core::value_codec::pg_input_type_name(&field.db_type))
+        .then(|| operator_type_of(field))
 }
 
 /// What the term at token `i` is an argument of, as PostgreSQL names it.
@@ -5671,7 +5679,8 @@ fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<O
 fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
     use crate::core::db_type::DbType;
     match ty {
-        DbType::JSONB => "jsonb",
+        // (A `json` column is a JSONTEXT; JSON is a `jsonb` one held as text.)
+        DbType::JSONB | DbType::JSON => "jsonb",
         DbType::TIME => "time without time zone",
         DbType::DATETIME => "timestamp with time zone",
         DbType::TIMESTAMP => "timestamp without time zone",
@@ -5988,6 +5997,91 @@ fn contains_padded_literal(text: &str) -> bool {
         from = at + 2;
     }
     false
+}
+
+/// `text`, a condition, with each constant cast to a `character` of a length
+/// that is an operand or a list's item (`v = 'ab  '::char(5)`) as the same
+/// `bpchar` without its blanks: they count for nothing there, and what reads
+/// the condition knows the one spelling. Not a call's argument, whose blanks
+/// may show (`concat`), nor the text of a pattern match, whose blanks do
+/// (`'ab'::char(5) LIKE 'ab '`). `None` where it has none, and beside an `IS
+/// DISTINCT FROM`, which the evaluator computes with the cast as written.
+pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    if !contains_padded_literal(text) || crate::core::sql_scan::contains_ignore_ascii_case(text, b"distinct") {
+        return None;
+    }
+    // Whether what follows the constant, past what closes around it, matches
+    // it with a pattern.
+    let matched = |rest: &str| {
+        let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+        rest.starts_with(['~', '!']) && !rest.starts_with("!=")
+            || ["LIKE", "ILIKE", "SIMILAR", "NOT"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    // Whether each open parenthesis is a call's.
+    let mut calls: Vec<bool> = Vec::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+                continue;
+            }
+            LIFTED_OPEN => {
+                i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+                continue;
+            }
+            b'(' | b'[' => {
+                let before = text[..i].trim_end();
+                let word = &before[before.bytes().rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"') || b >= 0x80)).map_or(0, |p| p + 1)..];
+                let plain = word.is_empty() || ["AND", "OR", "NOT", "IN", "WHERE", "ON", "WHEN", "BETWEEN"].iter().any(|k| word.eq_ignore_ascii_case(k));
+                calls.push(bytes[i] == b'[' || !plain);
+            }
+            b')' | b']' => {
+                calls.pop();
+            }
+            b'\'' => {
+                let start = i;
+                i = crate::core::sql_scan::string_literal_end(bytes, i, false).max(i + 1);
+                // (`E'…'` and `B'…'` are written otherwise than they read.)
+                let prefixed = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let joined = text[..start].trim_end().ends_with('|');
+                if prefixed || joined || calls.contains(&true) {
+                    continue;
+                }
+                let Some(cast) = text.get(i..).and_then(|r| r.trim_start().strip_prefix("::")) else { continue };
+                let after = text.len() - cast.trim_start().len();
+                let mut end = after + bytes[after..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+                if text[end..].trim_start().starts_with('(')
+                    && let Some(close) = crate::core::sql_scan::matching_close(text, text.len() - text[end..].trim_start().len())
+                {
+                    end = close + 1;
+                }
+                // What is computed of it is no operand (`'a'::char(3) || t`).
+                let next = text[end..].trim_start();
+                if next.starts_with(['|', ':', '[', '.']) || crate::core::sql_scan::starts_with_keyword(next, "VARYING") || matched(next) {
+                    continue;
+                }
+                let Some(Ok(typmod @ TextTypmod::Bpchar(1..))) = parse_text_typmod(&text[after..end]) else { continue };
+                let value = text[start + 1..i - 1].replace("''", "'");
+                out.push_str(&text[copied..start]);
+                out.push_str(&crate::core::value_codec::quote_sql(typmod.cast(&value)));
+                out.push_str("::bpchar");
+                copied = end;
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 /// `rest`, a comparison from its operator on, with each constant cast to
@@ -6488,6 +6582,8 @@ fn lift_term(
         // onto the comparison below still leaves an unknown row out.
         let case = format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
+    } else if let Some(lifted) = condition_beside_truth(body, schema, depth)? {
+        lifted
     } else if plain && !tests_arithmetic_for_null(body) {
         // Let through for a `DISTINCT FROM` the sugar rewrite reads itself.
         return Ok(term.to_string());
@@ -6495,6 +6591,30 @@ fn lift_term(
         lift_comparison(body, schema, depth)?
     };
     Ok(format!("{lead}{nots}{lifted}{tail}"))
+}
+
+/// `((id + 1) IN (2)) = true`, either way round: what the condition computes
+/// is lifted inside it, and `expand_truth_tests` reads it as one. `None` for
+/// any other comparison.
+fn condition_beside_truth(body: &str, schema: &SmallVec<[SchemaField; 20]>, depth: usize) -> Result<Option<String>, String> {
+    let Some((at, end, false)) = comparison_operator(body) else { return Ok(None) };
+    let op = body[at..end].trim();
+    if !matches!(op, "=" | "<>" | "!=") {
+        return Ok(None);
+    }
+    let constant = |t: &str| t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false");
+    fn inside(t: &str) -> Option<&str> {
+        let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
+        grouped.then(|| &t[1..t.len() - 1]).filter(|inner| holds_condition(inner))
+    }
+    let (left, right) = (body[..at].trim(), body[end..].trim());
+    if constant(right) && let Some(inner) = inside(left) {
+        return Ok(Some(format!("({}) {op} {right}", lift_condition(inner, schema, depth + 1)?)));
+    }
+    if constant(left) && let Some(inner) = inside(right) {
+        return Ok(Some(format!("{left} {op} ({})", lift_condition(inner, schema, depth + 1)?)));
+    }
+    Ok(None)
 }
 
 /// Whether `body` compares a date the row computes (`ts::date`, `d + 1`) with
@@ -7279,22 +7399,7 @@ fn lift_comparison(
                     (None, None) => (left.into(), right.into()),
                 },
             };
-        // `((id + 1) IN (2)) = true`: what is computed is lifted inside the
-        // condition, which `expand_truth_tests` reads as one.
-        if matches!(body[at..op_end].trim(), "=" | "<>" | "!=") {
-            let constant = |t: &str| t.trim().eq_ignore_ascii_case("true") || t.trim().eq_ignore_ascii_case("false");
-            let inside = |t: &str| -> Option<String> {
-                let t = t.trim();
-                let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
-                grouped.then(|| t[1..t.len() - 1].to_string()).filter(|inner| holds_condition(inner) && evaluated(inner, schema))
-            };
-            if constant(&right) && let Some(inner) = inside(&left) {
-                return Ok(format!("({}) {}{right}", lift_condition(&inner, schema, depth + 1)?, &body[at..op_end]));
-            }
-            if constant(&left) && let Some(inner) = inside(&right) {
-                return Ok(format!("{left}{} ({})", &body[at..op_end], lift_condition(&inner, schema, depth + 1)?));
-            }
-        }
+
         // `d < (doc->>'k')::date`: the side that names no `date` column is
         // lifted for the one that does.
         let dated = date_arithmetic(body, schema);
@@ -7439,7 +7544,7 @@ fn lift_comparison(
             return Err(format!(
                 "argument of IS {} must be type boolean, not type {}",
                 upper[1..].join(" "),
-                crate::core::value_codec::pg_input_type_name(&left_type)
+                operator_type_name(&left_type)
             ));
         }
         Ok(format!("{} = {}", left, value))
@@ -7655,7 +7760,7 @@ fn lift_operand(
     if boolean && db_type != crate::core::db_type::DbType::BOOL {
         return Err(format!(
             "argument of WHERE must be type boolean, not type {}",
-            crate::core::value_codec::pg_input_type_name(&db_type)
+            operator_type_name(&db_type)
         ));
     }
     Ok(lifted)
@@ -9961,7 +10066,7 @@ fn folded_constant_list(name: &str, items: &[&str], schema: &SmallVec<[SchemaFie
 ///
 /// Before that, arithmetic of constants is the number it makes: `k IN (5.5,
 /// 1 + 1)` is `k IN (5.5, 2)`, a list still, which a key's index answers.
-fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
+pub(crate) fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
     use crate::core::db_type::DbType;
     let integer_column = |name: &str| {
         let column = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
@@ -10370,7 +10475,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
-                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", |f| crate::core::value_codec::pg_input_type_name(&f.db_type));
+                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", operator_type_of);
                             return Err(format!(
                                 "argument of IS {}{} must be type boolean, not type {said}",
                                 if negated { "NOT " } else { "" },
@@ -11379,6 +11484,34 @@ fn parse_in_list(toks: &[Tok], start: usize) -> Result<(Vec<String>, usize), Str
 
 #[cfg(test)]
 mod tests {
+
+    /// A constant cast to a `character(n)` that is compared is a `bpchar`
+    /// without its blanks.
+    #[test]
+    fn a_compared_character_constant_is_a_bpchar() {
+        for (text, there) in [
+            ("v = 'ab  '::char(5) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
+            ("'abcd'::character(2) <> v", "'ab'::bpchar <> v"),
+            ("NOT (v IN ('a ' :: char(3), 'b'))", "NOT (v IN ('a'::bpchar, 'b'))"),
+            ("(v, id) = ('it''s '::char(9), 2)", "(v, id) = ('it''s'::bpchar, 2)"),
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(text).as_deref(), Some(there), "{text}");
+        }
+        for kept in [
+            "octet_length('ab'::char(5)) = 5",
+            "v = 'ab'::character varying(5)",
+            "v = 'ab  '::bpchar",
+            "v = 'ab'::char(5) || 'x'",
+            "v = '''x''::char(3)'",
+            "v = \"'a'::char(3)\"",
+            "'ab'::char(5) LIKE 'ab'",
+            "('ab'::char(5)) NOT LIKE t",
+            "'ab'::char(5) ~ 'b $'",
+            "v IS DISTINCT FROM 'ab '::char(5)",
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(kept), None, "{kept}");
+        }
+    }
 
     /// A float constant against an exact column is the run of the column's
     /// values whose nearest double it is (PostgreSQL's `numeric = float8`).
@@ -12555,6 +12688,16 @@ mod lifted_operand_tests {
         assert_eq!(out, format!("(({m} = 0 OR {m} = 2)) = true"));
         let out = lift_evaluated_operands("false <> (age % 3 = 2)", &schema()).unwrap();
         assert_eq!(out, format!("false <> ({m} = 2)"));
+        // Arithmetic is lifted for its list alone.
+        let test = "age + 1 IN (7)";
+        let listed = lifted(&format!("CASE WHEN ({test}) THEN true WHEN NOT ({test}) THEN false END"));
+        let out = lift_evaluated_operands("(age + 1 IN (7)) = false", &schema()).unwrap();
+        assert_eq!(out, format!("({listed} = true) = false"));
+        // A group whose first operand is one of its own is a condition.
+        let out = expand_truth_tests("true = ((age + 1) = 2)", &schema(), true).unwrap();
+        assert_eq!(out, "( ( age + 1 ) = 2 )");
+        let out = expand_truth_tests("((age + 1) = 2) = false", &schema(), true).unwrap();
+        assert_eq!(out, "( NOT ( ( age + 1 ) = 2 ) )");
         let out = lift_evaluated_operands("age % 3 NOT BETWEEN 1 AND 2", &schema()).unwrap();
         assert_eq!(out, format!("({m} < 1 OR {m} > 2)"));
         let out = lift_evaluated_operands("age % 3 IS NOT NULL", &schema()).unwrap();

@@ -254,6 +254,127 @@ pub(crate) fn group_by_computed_keys(
     }
 }
 
+/// `SELECT 'a' COLLATE rdb_ci = 'A'`: a comparison of a select list under a
+/// nondeterministic collation given there, as that of the two keys; a value
+/// that is only shown is the value. `None` when there is none, and where the
+/// collation stands in anything else, whose reader refuses it.
+pub(crate) fn given_in_the_list(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
+    if !contains_ignore_ascii_case(sql, b"collate") || !starts_with_keyword(sql.trim_start(), "SELECT") {
+        return None;
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    // (Each one is written once and leaves no `COLLATE`.)
+    while let Some(next) = one_given(&text) {
+        text = next;
+        changed = true;
+    }
+    changed.then_some(text)
+}
+
+/// Where a `COLLATE` of a nondeterministic collation stands before `to`, where
+/// its name ends, and the collation.
+fn nondeterministic(sql: &str, to: usize) -> Option<(usize, usize, Strength)> {
+    use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_quoted, starts_with_keyword};
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < to {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let word = matches!(bytes[i], b'c' | b'C') && (i == 0 || !is_identifier_byte(bytes[i - 1]));
+        if word && starts_with_keyword(&sql[i..], "COLLATE") {
+            let rest = sql[i + "COLLATE".len()..].trim_start();
+            let at = sql.len() - rest.len();
+            let end = match bytes.get(at) {
+                Some(b'"') => quoted_end(bytes, at, b'"'),
+                _ => at + rest.bytes().take_while(|b| is_identifier_byte(*b)).count(),
+            };
+            match collation::resolve(&sql[at..end]) {
+                Ok(strength @ (Strength::CaseInsensitive | Strength::CaseAccentInsensitive)) => return Some((i, end, strength)),
+                _ => i = end.max(i + 1),
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn one_given(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::{is_identifier_byte, operand_end, operand_start, starts_with_keyword};
+    const OPERATORS: [&str; 7] = ["<>", "!=", "<=", ">=", "=", "<", ">"];
+    let list_end = find_keyword(sql, "FROM", 0).unwrap_or(sql.len());
+    let (at, name_end, strength) = nondeterministic(sql, list_end)?;
+    let function = strength.function()?;
+    let mut start = operand_start(sql, at)?;
+    let value = sql[start..at].trim_end();
+    let mut end = name_end;
+    // In parentheses of its own, which are no call's.
+    loop {
+        let (before, after) = (sql[..start].trim_end(), sql[end..].trim_start());
+        let own = before.ends_with('(') && after.starts_with(')') && !before[..before.len() - 1].bytes().last().is_some_and(is_identifier_byte);
+        if !own {
+            break;
+        }
+        (start, end) = (before.len() - 1, sql.len() - after.len() + 1);
+    }
+    // What ends an item, or a condition of one.
+    let ends = |at: usize| {
+        let rest = sql[at..].trim_start();
+        rest.is_empty()
+            || rest.starts_with([',', ')', ';'])
+            || ["AND", "OR", "AS", "FROM", "THEN", "IS", "WHERE", "ORDER", "LIMIT"].iter().any(|w| starts_with_keyword(rest, w))
+    };
+    let (before, after) = (sql[..start].trim_end(), sql[end..].trim_start());
+    let after_a_word = |word: &str| {
+        let Some(at) = before.len().checked_sub(word.len()) else { return false };
+        before.as_bytes()[at..].eq_ignore_ascii_case(word.as_bytes()) && (at == 0 || !is_identifier_byte(before.as_bytes()[at - 1]))
+    };
+    let begins = before.ends_with([',', '(']) || ["SELECT", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "DISTINCT"].into_iter().any(after_a_word);
+    if let Some(op) = OPERATORS.iter().find(|op| after.starts_with(**op)).filter(|_| begins) {
+        let right = sql.len() - after.len() + op.len();
+        let right_end = operand_end(sql, right).filter(|end| ends(*end))?;
+        let other = sql[right..right_end].trim();
+        return Some(format!("{}{function}({value}) {op} {function}({other}){}", &sql[..start], &sql[right_end..]));
+    }
+    if !ends(end) {
+        return None;
+    }
+    if let Some(op) = OPERATORS.iter().find(|op| before.ends_with(**op)) {
+        let left_end = before.len() - op.len();
+        // (`->>` and `=>` end in one too.)
+        if before[..left_end].ends_with(|c: char| "<>=!~@#&|?*/%^+-".contains(c)) {
+            return None;
+        }
+        let left = operand_start(sql, left_end)?;
+        let other = sql[left..left_end].trim_end();
+        return Some(format!("{}{function}({other}) {op} {function}({value}){}", &sql[..left], &sql[end..]));
+    }
+    // A whole item, shown as it is where nothing sorts, groups or tells rows
+    // apart by it.
+    let bytes = sql.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < start {
+        if let Some(quoted) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = quoted.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    let read_again =
+        || ["DISTINCT", "ORDER", "GROUP", "UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(sql, word, 0).is_some());
+    ((before.ends_with(',') || after_a_word("SELECT")) && depth == 0 && !read_again()).then(|| format!("{}{value}{}", &sql[..start], &sql[end..]))
+}
+
 /// What tells the `__rdb_ci_…` functions the collation.
 fn tag_of(strength: Strength) -> Expr {
     let accents: &[u8] = if strength == Strength::CaseAccentInsensitive { b"accents" } else { b"" };
@@ -377,6 +498,21 @@ mod tests {
             assert_eq!(crate::core::rql::expr::eval_cond(&cond, &r, &s), Ok(answer), "{text}");
         }
         assert!(parse_cond("name = tag", &s).unwrap_err().contains("could not determine which collation"));
+    }
+
+    #[test]
+    fn a_collation_given_in_a_select_list_compares_by_keys() {
+        for (sql, written) in [
+            ("SELECT 'a' COLLATE rdb_ci = 'A'", "SELECT __rdb_ci_key('a') = __rdb_ci_key('A')"),
+            ("SELECT ('a' COLLATE \"rdb_ci\") <> 'A' AS x, 1", "SELECT __rdb_ci_key('a') <> __rdb_ci_key('A') AS x, 1"),
+            ("SELECT x = y || 'q' COLLATE rdb_ci_ai FROM t", "SELECT __rdb_ci_ai_key(x) = __rdb_ci_ai_key(y || 'q') FROM t"),
+            ("SELECT id, a COLLATE rdb_ci FROM t", "SELECT id, a FROM t"),
+        ] {
+            assert_eq!(given_in_the_list(sql).as_deref(), Some(written), "{sql}");
+        }
+        for sql in ["SELECT 'a' COLLATE \"C\" = 'A'", "SELECT id FROM t WHERE a COLLATE rdb_ci = 'A'", "SELECT upper('a' COLLATE rdb_ci) = 'a'", "SELECT strpos('ab', 'B' COLLATE rdb_ci)", "SELECT a COLLATE rdb_ci FROM t ORDER BY 1", "SELECT DISTINCT id, a COLLATE rdb_ci FROM t", "SELECT 'a' UNION SELECT 'A' COLLATE rdb_ci", "SELECT 'x COLLATE rdb_ci'"] {
+            assert_eq!(given_in_the_list(sql), None, "{sql}");
+        }
     }
 
     #[test]

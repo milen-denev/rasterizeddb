@@ -789,7 +789,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             // One item is a plain comparison, in the type `=` compares the
             // two in; several are of the one type they all have in common.
             if let ([item], [b]) = (&items[..], &list[..])
-                && (is_real(&x) || blank_padded(&x.db))
+                && (is_real(&x) || blank_padded(&x.db) || blank_padded(&b.db))
             {
                 let (l, r) = to_compare(x, expr, b.clone(), item, env)?;
                 return compare(if *negated { Cmp::Ne } else { Cmp::Eq }, l, r);

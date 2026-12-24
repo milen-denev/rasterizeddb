@@ -37,9 +37,10 @@ pub(crate) struct CreateTableAs {
 }
 
 tokio::task_local! {
-    /// What the statement's own text says of its query's columns, taken before
+    /// What the statement's own text says of its query's columns, taken as the
+    /// client wrote it (`x::name` is a text to every later reader), and before
     /// a CTE or a derived table of it becomes a relation, which has an engine's
-    /// types and not the text's. Empty when the text runs as it was written.
+    /// types and not the text's. Empty where it says nothing.
     pub(crate) static TOLD: Vec<Option<(i32, i32)>>;
 }
 
@@ -55,6 +56,31 @@ pub(crate) fn whole_query(sql: &str) -> Option<String> {
     let (_, rest) = crate::core::rql::cte::split_with(sql).ok()??;
     let with = sql.trim_end().strip_suffix(rest.trim_end())?;
     Some(format!("{with}{}", parse(&rest)?.query))
+}
+
+/// The query of the `CREATE [TEMP] TABLE … AS` in `sql` as a client writes it,
+/// and whether the table is a session's own.
+pub(crate) fn written_query(sql: &str) -> Option<(String, bool)> {
+    let text = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let s = text.as_bytes();
+    let mut at = skip_ws(s, keyword(s, 0, "CREATE")?);
+    let mut temporary = false;
+    while let Some(end) = ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"].iter().find_map(|word| keyword(s, at, word)) {
+        temporary |= s[at].eq_ignore_ascii_case(&b't');
+        at = skip_ws(s, end);
+    }
+    keyword(s, at, "TABLE")?;
+    Some((parse(&format!("CREATE {}", &text[at..]))?.query, temporary))
+}
+
+/// What two readings say of a query's columns, the first before the second;
+/// the first alone where they do not count the same.
+pub(crate) fn told_first(first: Vec<Option<(i32, i32)>>, second: Vec<Option<(i32, i32)>>) -> Vec<Option<(i32, i32)>> {
+    if first.is_empty() {
+        return second;
+    }
+    let mut second = if second.len() == first.len() { second } else { Vec::new() }.into_iter();
+    first.into_iter().map(|told| told.or(second.next().flatten())).collect()
 }
 
 /// Between a column's name and its type, in the list `output_types` writes.
@@ -308,6 +334,19 @@ mod tests {
 
     fn p(sql: &str) -> Option<CreateTableAs> {
         parse(sql)
+    }
+
+    #[test]
+    fn a_client_s_text_is_read_for_its_query() {
+        let of = |sql: &str| written_query(sql);
+        assert_eq!(of("-- a note\nCREATE TABLE t AS SELECT 'w'::name n"), Some(("SELECT 'w'::name n".to_string(), false)));
+        assert_eq!(of("create local temp table t as select 1"), Some(("select 1".to_string(), true)));
+        assert_eq!(of("CREATE TABLE t (id int)"), None);
+        assert_eq!(of("CREATE VIEW v AS SELECT 1"), None);
+        let (name, text) = (Some((19, -1)), Some((25, -1)));
+        assert_eq!(told_first(vec![name, None], vec![text, text]), [name, text]);
+        assert_eq!(told_first(vec![name, None], vec![text]), [name, None]);
+        assert_eq!(told_first(Vec::new(), vec![text]), [text]);
     }
 
     #[test]
