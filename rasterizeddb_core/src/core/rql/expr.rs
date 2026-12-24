@@ -904,10 +904,16 @@ fn timestamp_cast_zone(name: &str) -> Option<bool> {
     }
 }
 
-/// Why nothing casts to `target`: PostgreSQL's 42704 where the name is no
-/// type of PostgreSQL's nor of this engine's (a dropped enum or domain, a
-/// misspelling), else that the cast is not here yet.
+/// Why nothing casts to `target`: PostgreSQL's 42704 where there is no such
+/// type, else that the cast is not here yet.
 fn no_such_cast(target: &str) -> String {
+    no_such_type(target).unwrap_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))
+}
+
+/// PostgreSQL's 42704 where `target` is no type of PostgreSQL's nor of this
+/// engine's: a dropped enum or domain, a misspelling. A client's own types
+/// are not looked for.
+pub(crate) fn no_such_type(target: &str) -> Option<String> {
     let target = target.trim();
     let name = target.split('(').next().unwrap_or(target).trim_end();
     let bare = match name.split_once('.') {
@@ -925,10 +931,10 @@ fn no_such_cast(target: &str) -> String {
         || crate::core::rql::catalog_model::type_oid_by_name(&folded) != 0
         || crate::core::rql::lexer_alter::parse_column_type(&[bare]).is_ok();
     if !one_name || known {
-        return format!("cast to '{target}' is not supported yet");
+        return None;
     }
     let schema = if bare.len() < name.len() { "public." } else { "" };
-    format!("type \"{schema}{folded}\" does not exist")
+    Some(format!("type \"{schema}{folded}\" does not exist"))
 }
 
 fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {

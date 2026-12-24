@@ -70,8 +70,13 @@ where
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await.map(|()| None);
             }
+            let is_new;
             let existing = match functions::load(database, Some(&routine.name), tx).await {
-                Ok(found) => found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len()),
+                Ok(found) => {
+                    // The owner and the grants are those of the name.
+                    is_new = !found.iter().any(|r| r.kind == routine.kind);
+                    found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len())
+                }
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await.map(|()| None),
             };
             if let Some(existing) = &existing {
@@ -155,6 +160,9 @@ where
             // without it runs as its callers again.
             let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
             let key = format!("@{kind}:{}", routine.name);
+            if is_new && let Err(e) = super::privilege_statements::own_new(database, state, kind, &routine.name).await {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
+            }
             // Held by no role (`-`): a role's DROP or DROP OWNED would
             // otherwise take it away and change what the function does.
             let marker = crate::core::rql::privileges::AclRow {
@@ -186,6 +194,7 @@ where
             for (name, arity) in targets {
                 let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
                 let overloads = found.len();
+                let of_the_kind = found.iter().filter(|r| r.kind == kind).count();
                 let matching: Vec<_> = found
                     .into_iter()
                     .filter(|r| r.kind == kind && arity.is_none_or(|n| r.arg_types.len() == n))
@@ -252,8 +261,12 @@ where
                     if let Err(e) = functions::remove(database, routine, tx).await {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
                     }
-                    // Its owner, grants and PUBLIC marker go with it: kept, a
-                    // routine made later under the name had them all.
+                    // Its owner, grants and PUBLIC marker go with the last of
+                    // the name: kept, a routine made later under it had them
+                    // all, and gone too early, PUBLIC might call the others.
+                    if matching.len() < of_the_kind {
+                        continue;
+                    }
                     let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
                     let filter = format!("relation = {}", crate::auth::quote(&format!("@{kind}:{}", routine.name)));
                     if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {

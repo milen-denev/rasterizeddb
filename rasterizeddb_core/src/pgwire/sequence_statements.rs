@@ -75,6 +75,9 @@ where
                 }
                 return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await;
             };
+            if let Some((code, message)) = super::privilege_statements::sequences_refusal(database, state, &[name.as_str()]).await {
+                return fail_statement(state, stream, code, &message).await;
+            }
             // The counter as it stands, not as the row last wrote it ahead.
             if let Some(live) = sequence::explicit(database.id, &name) {
                 def.last_value = live.last.load(std::sync::atomic::Ordering::SeqCst);
@@ -92,12 +95,23 @@ where
             if let Err(e) = sequence_catalog::store(database, &def, Some(&name), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
+            // Its owner and grants go with it: left, they were those of the
+            // next sequence of the old name.
+            if def.name != name
+                && let Err(e) = crate::core::rql::privileges::rename(database, &name, &def.name, tx).await
+            {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
             sequence::forget_explicit(database.id, &name);
             sequence_catalog::register(database, &def);
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
             let found = sequence_catalog::load(database, Some(&names), tx).await.unwrap_or_default();
+            let there: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+            if let Some((code, message)) = super::privilege_statements::sequences_refusal(database, state, &there).await {
+                return fail_statement(state, stream, code, &message).await;
+            }
             let readers = sequence_catalog::implicit_sequences(database);
             for name in &names {
                 if !found.iter().any(|d| d.name == *name) {

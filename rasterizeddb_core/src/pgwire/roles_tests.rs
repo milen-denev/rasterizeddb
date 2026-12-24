@@ -719,3 +719,115 @@ async fn a_row_lock_of_any_strength_needs_update() {
         assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM lk {lock}")).await, 1, "{lock}");
     }
 }
+
+/// A CREATE that failed made its role the owner of a name nobody had, and so
+/// of what another made under it later: a `SECURITY DEFINER` function of the
+/// superuser's was then the role's to rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_failed_owns_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    // What an older release kept of one that failed.
+    ok(&db, &mut s, "CREATE FUNCTION seen() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    for relation in ["@function:kept", "@type:keptt"] {
+        let row = crate::core::rql::privileges::AclRow {
+            relation: relation.to_string(),
+            grantee: "app".to_string(),
+            privilege: "OWNER".to_string(),
+            grantor: "app".to_string(),
+            grantable: false,
+        };
+        crate::core::rql::privileges::put(&db, &row, None).await.unwrap();
+    }
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE TYPE ghost AS ENUM ('a', 'a')",
+        "CREATE FUNCTION gf() RETURNS int LANGUAGE nosuch AS 'SELECT 1'",
+        "CREATE DOMAIN gd AS nosuchtype",
+    ] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    for name in ["gf", "kept"] {
+        ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")).await;
+    }
+    ok(&db, &mut s, "CREATE TYPE ghost AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE TYPE keptt AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN gd AS int").await;
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE OR REPLACE FUNCTION gf() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 666'",
+        "CREATE OR REPLACE FUNCTION kept() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 666'",
+        "CREATE FUNCTION gf(a int) RETURNS int LANGUAGE sql AS 'SELECT 666'",
+        "DROP FUNCTION gf()",
+        "DROP FUNCTION kept()",
+        "DROP TYPE ghost",
+        "DROP TYPE keptt",
+        "DROP DOMAIN gd",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner"), "{sql}: {e}");
+    }
+    for sql in ["CREATE TYPE ghost AS ENUM ('z')", "CREATE DOMAIN gd AS int"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("already exists"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT gf()").await.as_deref(), Some("1"));
+    // What it does make is its own.
+    ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "CREATE TYPE minet AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN mined AS int").await;
+    ok(&db, &mut s, "DROP FUNCTION mine()").await;
+    ok(&db, &mut s, "DROP TYPE minet").await;
+    ok(&db, &mut s, "DROP DOMAIN mined").await;
+}
+
+/// The grants are the name's: dropping one of two functions of it took them
+/// from the other, and PUBLIC could call it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_overload_leaves_the_grants_of_the_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "CREATE FUNCTION ov(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE FUNCTION ov(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION ov FROM PUBLIC").await;
+    ok(&db, &mut s, "DROP FUNCTION ov(int)").await;
+    act_as(&mut s, Some("app"));
+    let e = refused(&db, &mut s, "SELECT ov(1, 2)").await;
+    assert!(e.contains("permission denied"), "{e}");
+}
+
+/// Any role changed, renamed and dropped any sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_its_owners_to_change() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    ok(&db, &mut s, "CREATE SEQUENCE sq").await;
+    ok(&db, &mut s, "GRANT USAGE, SELECT, UPDATE ON SEQUENCE sq TO app").await;
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "CREATE SEQUENCE own").await;
+    for sql in ["DROP SEQUENCE sq", "DROP SEQUENCE own, sq", "DROP SEQUENCE IF EXISTS sq", "ALTER SEQUENCE sq RESTART WITH 50", "ALTER SEQUENCE sq RENAME TO own2"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner of sequence sq"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('sq')").await.as_deref(), Some("1"));
+    ok(&db, &mut s, "ALTER SEQUENCE own RESTART WITH 5").await;
+    // The owner and the grants follow a rename, and leave the old name.
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE own TO other").await;
+    ok(&db, &mut s, "ALTER SEQUENCE own RENAME TO moved").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('moved')").await.as_deref(), Some("5"));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE SEQUENCE own").await;
+    act_as(&mut s, Some("other"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('moved')").await.as_deref(), Some("6"));
+    refused(&db, &mut s, "SELECT nextval('own')").await;
+    act_as(&mut s, Some("app"));
+    refused(&db, &mut s, "DROP SEQUENCE own").await;
+    ok(&db, &mut s, "DROP SEQUENCE moved").await;
+}

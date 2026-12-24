@@ -116,7 +116,11 @@ where
             if find(&name).await.is_some() || database.has_table(&name) {
                 return fail_statement(state, stream, "42710", &format!("type \"{name}\" already exists")).await;
             }
-            if let Err(e) = user_types::store(database, &EnumType { name, labels }, None, tx).await {
+            let made = EnumType { name, labels };
+            if let Err(e) = user_types::store(database, &made, None, tx).await {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            if let Err(e) = super::privilege_statements::own_new(database, state, "type", &made.name).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             send_command_complete(stream, verb).await
@@ -568,8 +572,20 @@ where
                 // It begins with the default of the one it is over, and a
                 // later one of that changes nothing.
                 domain.default = domain.default.or(inner.default);
+            } else {
+                let base = domain.base.trim().trim_end_matches("[]").trim_end().to_string();
+                let is_enum = match domain.base_name() {
+                    Some(base) => user_types::load(database, Some(&[base]), tx).await.map_or(true, |found| !found.is_empty()),
+                    None => false,
+                };
+                if !is_enum && let Some(message) = crate::core::rql::expr::no_such_type(&base) {
+                    return fail_statement(state, stream, "42704", &message).await;
+                }
             }
             if let Err(e) = domains::store(database, &domain, tx).await {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            if let Err(e) = super::privilege_statements::own_new(database, state, "domain", &domain.name).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             send_command_complete(stream, verb).await

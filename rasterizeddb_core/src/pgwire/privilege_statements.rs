@@ -1602,17 +1602,16 @@ fn object_name(word: &str) -> String {
 ///   superuser's to change, never the first comer's.
 /// The ownership gate of a function, procedure, type, domain or trigger
 /// statement, which is answered before [`check`] runs (R1): a role that is
-/// not a superuser is refused another's object, and a CREATE records its
-/// creator as owner, a superuser's as anyone's. Without it those statements
-/// skipped the check entirely: any role could replace or drop any function,
-/// and no function had an owner (so none could be SECURITY DEFINER).
+/// not a superuser is refused another's object. Without it those statements
+/// skipped the check entirely: any role could replace or drop any function.
+/// A CREATE records its creator once it has made the object ([`own_new`]).
 pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     let head: Vec<String> = stmt.split_whitespace().take(4).map(str::to_ascii_uppercase).collect();
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
         && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || !state.role_rights() {
+    if !names_one || !state.role_rights() || state.principal.may_administer() {
         return None;
     }
     let tx = state.current_tx();
@@ -1621,9 +1620,6 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
         Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     let refusal = object_ddl_refusal(database, &rows, &state.principal.name, stmt, tx).await;
-    if state.principal.may_administer() {
-        return None;
-    }
     // Making one needs CREATE on the schema (`privileges::may_create`).
     refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
 }
@@ -1700,8 +1696,9 @@ async fn object_ddl_refusal(
         return crate::core::sql_scan::split_top_level(list, b',').into_iter().find_map(|item| {
             let item = crate::core::sql_scan::after_leading_comments(item);
             let name = object_name(item.split_whitespace().next().unwrap_or(""));
-            match privileges::owner_of(rows, &format!("@{kind}:{name}")) {
-                Some(owner) if owner == me => None,
+            let key = format!("@{kind}:{name}");
+            match privileges::owner_of(rows, &key) {
+                Some(_) if privileges::owns(rows, me, &key) => None,
                 Some(owner) => Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
                 None => Some(("42501", format!("must be owner of {kind} {name}"))),
             }
@@ -1709,52 +1706,78 @@ async fn object_ddl_refusal(
     }
     let name = object_name(words.get(at)?);
     let key = format!("@{kind}:{name}");
-    match privileges::owner_of(rows, &key) {
-        Some(owner) if owner == me => None,
-        Some(owner) => Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
-        // Unowned: a CREATE of a new one makes this role its owner (OR
-        // REPLACE too, when nothing by that name exists); changing one made
-        // before owners existed is a superuser's.
-        None if first == "CREATE" && (!replace || !routine_exists(database, &kind, &name, tx).await) => {
-            let row = privileges::AclRow {
-                relation: key.clone(),
-                grantee: me.to_string(),
-                privilege: "OWNER".to_string(),
-                grantor: me.to_string(),
-                grantable: false,
-            };
-            if let Err(e) = privileges::put(database, &row, tx).await {
-                return Some(("42501", format!("permission denied: recording the owner of {kind} {name} failed ({e})")));
-            }
-            // A function or procedure takes its creator's default privileges
-            // for functions (R2), PUBLIC's EXECUTE marker among them.
-            if kind == "function" || kind == "procedure" {
-                let defaults = privileges::DefaultKind::Functions.relation(me);
-                for d in rows.iter().filter(|r| r.relation == defaults) {
-                    let row = privileges::AclRow { relation: key.clone(), grantor: me.to_string(), grantable: false, ..d.clone() };
-                    let _ = privileges::put(database, &row, tx).await;
-                }
-            }
-            None
+    // A new one is its creator's once it is made ([`own_new`]). Recorded
+    // here, a CREATE that failed left the role the owner of a name nobody
+    // had, and of what a superuser made under it later.
+    if first == "CREATE" {
+        let is_type = matches!(kind.as_str(), "type" | "domain");
+        // (A type is never replaced: `already exists` is the statement's to say.)
+        if is_type || !routine_exists(database, &kind, &name, tx).await {
+            return None;
         }
+    }
+    match privileges::owner_of(rows, &key) {
+        Some(_) if privileges::owns(rows, me, &key) => None,
+        Some(owner) => Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
+        // One made before owners existed is a superuser's to change.
         None => Some(("42501", format!("must be owner of {kind} {name}"))),
     }
 }
 
-/// Whether a function, procedure or domain named `name` exists.
+/// Whether a function or procedure named `name` exists.
 async fn routine_exists(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> bool {
-    match kind {
-        "function" | "procedure" => crate::core::rql::functions::load(database, Some(name), tx)
-            .await
-            .map(|r| !r.is_empty())
-            // Unreadable: treat as existing, so it is not taken over.
-            .unwrap_or(true),
-        "domain" => crate::core::rql::domains::load(database, Some(&[name.to_string()]), tx)
-            .await
-            .map(|r| !r.is_empty())
-            .unwrap_or(true),
-        _ => true,
+    use crate::core::rql::functions::RoutineKind;
+    let wanted = if kind == "procedure" { RoutineKind::Procedure } else { RoutineKind::Function };
+    crate::core::rql::functions::load(database, Some(name), tx)
+        .await
+        .map(|found| found.iter().any(|r| r.kind == wanted))
+        // Unreadable: treat as existing, so it is not taken over.
+        .unwrap_or(true)
+}
+
+/// Makes the session's role the owner of the `kind` (`function`, `type`, …)
+/// `name`, which it has just made: whatever was kept under the name is of
+/// one that is gone, or of a CREATE that failed on an older release.
+pub(super) async fn own_new(database: &Arc<Database>, state: &SessionState, kind: &str, name: &str) -> Result<(), String> {
+    if !state.role_rights() {
+        return Ok(());
     }
+    let tx = state.current_tx();
+    let me = &state.principal.name;
+    let relation = format!("@{kind}:{name}");
+    privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(&relation)), tx).await?;
+    let owner = AclRow {
+        relation: relation.clone(),
+        grantee: me.clone(),
+        privilege: "OWNER".to_string(),
+        grantor: me.clone(),
+        grantable: false,
+    };
+    privileges::put(database, &owner, tx).await?;
+    // A function or procedure takes its creator's default privileges for
+    // functions (R2), PUBLIC's EXECUTE marker among them.
+    if kind == "function" || kind == "procedure" {
+        let defaults = privileges::DefaultKind::Functions.relation(me);
+        for d in privileges::load_shared(database, tx).await?.iter().filter(|r| r.relation == defaults) {
+            let row = AclRow { relation: relation.clone(), grantor: me.clone(), grantable: false, ..d.clone() };
+            privileges::put(database, &row, tx).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The refusal when the session's role may not change or drop one of the
+/// sequences `names`, which are there: their owner's alone.
+pub(super) async fn sequences_refusal(database: &Arc<Database>, state: &SessionState, names: &[&str]) -> Option<(&'static str, String)> {
+    if names.is_empty() || !state.role_rights() || state.principal.may_administer() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
+    };
+    let foreign = names.iter().find(|name| !privileges::owns(&rows, &state.principal.name, name))?;
+    Some(("42501", format!("must be owner of sequence {foreign}")))
 }
 
 /// The privilege a write target needs, from the keyword written right
