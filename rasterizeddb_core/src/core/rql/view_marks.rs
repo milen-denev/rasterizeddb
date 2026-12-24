@@ -83,6 +83,11 @@ impl Marks {
         });
         format!("{PREFIX}{random}_{at}")
     }
+
+    /// All that was marked.
+    pub fn reads(&self) -> Vec<Read> {
+        self.made.get().map(|(_, made)| made.reads.lock().clone()).unwrap_or_default()
+    }
 }
 
 impl Drop for Marks {

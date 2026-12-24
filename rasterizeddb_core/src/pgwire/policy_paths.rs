@@ -4,7 +4,7 @@
 //! `SECURITY DEFINER` body runs as.
 
 use super::*;
-use crate::core::rql::{functions, policies, privileges, views};
+use crate::core::rql::{functions, policies, privileges, read_as, view_marks::Who, views};
 
 type Refusal = (&'static str, String);
 
@@ -59,6 +59,75 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
             Ok(None) => {}
             Ok(Some(_)) => return Some(("0A000", message.to_string())),
             Err(refusal) => return Some(refusal),
+        }
+    }
+    None
+}
+
+/// Whether `stmt` works out what a table or an index keeps: an `ALTER TABLE …
+/// USING f(a)`, or an index, which may be over `f(a)`.
+pub(super) fn works_out_values(database: &Database, stmt: &str) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    let sql = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if starts_with_keyword(sql, "ALTER") {
+        return functions::has_functions(database)
+            && crate::core::rql::join::find_keyword(sql, "USING", 0).is_some()
+            && matches!(views::table_ddl(sql), Some(views::TableDdl::Alter { .. }));
+    }
+    starts_with_keyword(sql, "CREATE")
+        && functions::has_functions(database)
+        && sql.split_whitespace().skip(1).find(|word| !word.eq_ignore_ascii_case("UNIQUE")).is_some_and(|word| word.eq_ignore_ascii_case("INDEX"))
+}
+
+/// The refusal of `stmt`, one that [`works_out_values`], when a function in it
+/// reads what the role it runs as may not, or a table whose policies hold that
+/// role: the engine's own scan works the values out, and no policy is put in
+/// it. Asked of a partitioned table's too, before its partitions are changed
+/// one by one.
+pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Refusal> {
+    if !state.role_rights() || state.system_catalog || state.system_statement || !calls_a_routine(database, stmt).await {
+        return None;
+    }
+    let tx = state.current_tx();
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    let role = &state.principal.name;
+    let reader = read_as::Reader { who: Who { role: role.clone(), superuser: !held_role(state) }, apart: false };
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    // A view its function reads is held to its own owner's policies, for a
+    // superuser too: marked for every reader.
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: true, ask: read_as::Ask::Each, within: &[], read: &read };
+    let asked = held_role(state).then_some(role.as_str());
+    match functions::inline_calls_as(database, stmt, tx, asked, &bodies).await {
+        Ok(_) => {}
+        // Said better where the index is made, which cannot be either.
+        Err(("0A000", message)) if message.starts_with("PL/pgSQL function ") && crate::core::rql::stored_calls::is_declaration(stmt) => {
+            return None;
+        }
+        Err(refusal) => return Some(refusal),
+    }
+    let reads = marks.reads();
+    if reads.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
+    };
+    for read in &reads {
+        let table = std::collections::HashSet::from([read.relation.clone()]);
+        match policies::held_among(database, &rows, table, &[&read.owner], tx).await {
+            Ok(held) if held.is_empty() => {}
+            Ok(_) => {
+                return Some((
+                    "0A000",
+                    format!(
+                        "a value kept in a table or an index cannot be worked out by a function that reads table \"{}\", which has \
+                         row-level security for role \"{}\": set the values with an UPDATE",
+                        read.relation, read.owner.role
+                    ),
+                ));
+            }
+            Err(e) => return Some(("XX000", e)),
         }
     }
     None

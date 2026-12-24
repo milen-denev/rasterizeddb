@@ -14533,6 +14533,11 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
+    if policy_paths::works_out_values(database, stmt)
+        && let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // What a dump writes for the keys of partitions.
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
@@ -14789,7 +14794,15 @@ where
     // of its own.
     let view_marks = crate::core::rql::view_marks::Marks::new(database);
     let inlined_calls;
+    // The privileges on what the functions of a `CREATE TABLE … AS` read are
+    // asked here: it is a table's DDL, which `check` below is not asked of.
+    let makes_table = sequence_role.is_some()
+        && !declares
+        && crate::core::rql::functions::has_functions(database)
+        && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "CREATE")
+        && matches!(crate::core::rql::views::table_ddl(stmt), Some(crate::core::rql::views::TableDdl::Create { .. }));
     let put_in = match sequence_role {
+        Some(role) if makes_table => put_in_view_calls(database, state, stmt, Some(role), &view_marks).await,
         Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,
         None => inline_as_owners(database, state, stmt, &view_marks).await,
     };
