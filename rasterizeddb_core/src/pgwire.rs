@@ -267,6 +267,8 @@ mod query_shape_tests;
 mod statement_forms_tests;
 #[cfg(test)]
 mod right_answers_tests;
+#[cfg(test)]
+mod r11_query_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
