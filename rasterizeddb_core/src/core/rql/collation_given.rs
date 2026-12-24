@@ -1228,7 +1228,7 @@ pub(crate) fn output_strengths(query: &str, database: &Database) -> Vec<Option<S
     let reads_one = super::row_version::relations_named(query)
         .iter()
         .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
-    if !reads_one && !super::collated::may_compare(&[]) {
+    if !reads_one && !super::collated::may_compare_in(query, &[]) {
         return Vec::new();
     }
     let strengths = match super::join::split_union(query) {

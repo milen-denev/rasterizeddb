@@ -402,6 +402,10 @@ pub fn find(upper: &str, n: usize) -> Option<Result<u16, ()>> {
         let (least, most) = MORE[**i as usize].args;
         (least..=most).contains(&n)
     });
+    // (A text that came here rewritten: a stored one, or another node's.)
+    if upper.starts_with("__RDB_CI_") {
+        crate::core::rql::collated::mark_given();
+    }
     Some(found.copied().ok_or(()))
 }
 

@@ -30,6 +30,11 @@ enum By {
 /// asked nothing more.
 static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Says that a statement has given one.
+pub(crate) fn mark_given() {
+    GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `value`, a text, under the collation `strength`: what the evaluator reads
 /// as a column's of it.
 pub(crate) fn given_text(value: &str, strength: Strength) -> Option<String> {
@@ -38,7 +43,7 @@ pub(crate) fn given_text(value: &str, strength: Strength) -> Option<String> {
         Strength::CaseAccentInsensitive => "__rdb_ci_ai_text",
         Strength::Binary | Strength::GuidOrder => return None,
     };
-    GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    mark_given();
     Some(format!("{name}({value})"))
 }
 
@@ -71,10 +76,16 @@ pub(crate) fn may_compare(schema: &[SchemaField]) -> bool {
     GIVEN.load(std::sync::atomic::Ordering::Relaxed) || collation::any(schema)
 }
 
+/// [`may_compare`] of a text not parsed yet, which may name the functions
+/// [`given_text`] writes in a process that has not written them.
+pub(crate) fn may_compare_in(written: &str, schema: &[SchemaField]) -> bool {
+    may_compare(schema) || crate::core::sql_scan::contains_ignore_ascii_case(written, b"__rdb_ci_")
+}
+
 /// The nondeterministic collation of the text `written`, an expression over
 /// `schema`.
 pub(crate) fn strength_of_text(written: &str, schema: &[SchemaField]) -> Option<Strength> {
-    if !may_compare(schema) {
+    if !may_compare_in(written, schema) {
         return None;
     }
     let expr = super::expr::parse(written, schema).ok()?;
