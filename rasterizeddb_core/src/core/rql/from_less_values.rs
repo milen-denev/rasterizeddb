@@ -189,6 +189,15 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(us
                 Some(c) => format!("({})", of_items(&|e| format!("CASE WHEN {c} THEN ({e}) END"))),
                 None => format!("({})", of_items(&|e| e.to_string())),
             };
+            // `SET (v) = (…)`: a row of one, which parentheses alone are not.
+            if items.len() == 1
+                && open > 1
+                && t.text(open - 1) == "="
+                && t.kind(open - 2) == Some(Kind::Close)
+                && clause_of(t, open).is_some_and(|c| t.is(c, "SET"))
+            {
+                text = format!("ROW{text}");
+            }
             if let [(expression, alias)] = items.as_slice()
                 && names_an_item(t, open, close)
             {
@@ -200,16 +209,41 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(us
         Place::Compared { op, from: at, all } => {
             let test = format!("{op} ({})", of_items(&|e| e.to_string()));
             let at = t.t[at].start;
+            // `x IN (…) = y` and `y = x IN (…)`: `IN` binds first, `=` does not.
+            let read_on = matches!(t.kind(close + 1), Some(Kind::Other | Kind::Star)) && t.text(close + 1) != ";";
             match condition {
-                None => Some((at, end, test)),
+                None => match operand_before(t.sql, at) {
+                    Some((operand, compared)) if read_on || compared => {
+                        Some((operand, end, format!("({} {test})", t.sql[operand..at].trim_end())))
+                    }
+                    None if read_on => None,
+                    _ => Some((at, end, test)),
+                },
                 Some(c) => {
-                    let operand = operand_start(t.sql, at)?;
+                    let (operand, _) = operand_before(t.sql, at)?;
                     // No row: `IN` and `ANY` are false, `NOT IN` and `ALL` true.
                     let text = format!("(CASE WHEN {c} THEN {} {test} ELSE {all} END)", t.sql[operand..at].trim_end());
                     Some((operand, end, text))
                 }
             }
         }
+    }
+}
+
+/// Where the left operand of the comparison at `at` starts, and whether that
+/// is compared with something before it. `None` where it is not told.
+fn operand_before(sql: &str, at: usize) -> Option<(usize, bool)> {
+    let mut start = operand_start(sql, at)?;
+    // A sign before it: a minus between two values was read already.
+    while let Some(rest) = sql[..start].trim_end().strip_suffix(['-', '+']) {
+        start = rest.len();
+    }
+    let before = sql[..start].trim_end();
+    let operator = &before[before.trim_end_matches(['*', '\\']).trim_end_matches(OPERATORS).len()..];
+    match operator {
+        "" => Some((start, false)),
+        "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => Some((start, true)),
+        _ => None,
     }
 }
 
@@ -435,6 +469,15 @@ mod tests {
             ("SELECT id FROM cu WHERE 1 NOT IN (SELECT id)", "SELECT id FROM cu WHERE 1 <> (id)"),
             ("SELECT id FROM cu WHERE 1 >= ALL (SELECT id)", "SELECT id FROM cu WHERE 1 >= (id)"),
             ("SELECT id FROM cu WHERE (id, v) IN (SELECT cu.id, 3)", "SELECT id FROM cu WHERE (id, v) = (cu.id, 3)"),
+            ("SELECT id FROM cu WHERE 1 IN (SELECT id) = true", "SELECT id FROM cu WHERE (1 = (id)) = true"),
+            ("SELECT id FROM cu WHERE true = v - 1 IN (SELECT id)", "SELECT id FROM cu WHERE true = (v - 1 = (id))"),
+            ("SELECT 1 IN (SELECT id)::text FROM cu", "SELECT (1 = (id))::text FROM cu"),
+            ("SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name)", "SELECT id FROM cu WHERE j ->> 'a' = (name)"),
+            (
+                "SELECT id FROM cu WHERE -id IN (SELECT id WHERE v > 2)",
+                "SELECT id FROM cu WHERE (CASE WHEN v > 2 THEN -id = (id) ELSE false END)",
+            ),
+            ("UPDATE cu SET (v) = (SELECT cu.id + 10)", "UPDATE cu SET (v) = ROW(cu.id + 10)"),
             (
                 "SELECT id FROM cu WHERE 1 NOT IN (SELECT id WHERE v > 2)",
                 "SELECT id FROM cu WHERE (CASE WHEN v > 2 THEN 1 <> (id) ELSE true END)",
@@ -496,6 +539,9 @@ mod tests {
             "SELECT id FROM cu WHERE EXISTS (SELECT cu.id)",
             "SELECT '(SELECT cu.id)' FROM cu",
             "SELECT (SELECT cu.id, cu.v) FROM cu",
+            // What its left operand is cannot be told here.
+            "SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name WHERE v > 2)",
+            "SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name) = true",
             // The aggregate may be of the query of `cu`.
             "SELECT id, (SELECT x FROM od WHERE x = (SELECT max(cu.id))) FROM cu GROUP BY id",
             "SELECT (SELECT max(cu.id) LIMIT 1) FROM cu",
