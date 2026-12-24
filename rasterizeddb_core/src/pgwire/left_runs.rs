@@ -96,7 +96,9 @@ pub(super) fn note_run_for_tests(root: &Path, run: &str, node: &str) -> HashSet<
 
 /// The temporary tables of a front-end node's connections, and those that an
 /// earlier run of it left. Written as they come and go, never flushed: a
-/// killed process leaves what it wrote.
+/// killed process leaves what it wrote. The first line says which file it is
+/// ([`which`]): in a copied data directory these are the tables of a server
+/// that may be alive.
 pub(super) struct Tables {
     path: PathBuf,
     file: std::fs::File,
@@ -112,13 +114,20 @@ impl Tables {
     pub(super) fn open(root: &Path) -> std::io::Result<Tables> {
         let path = root.join("front_end_tables");
         let mut live = BTreeMap::new();
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let (mut bytes, mut id) = (Vec::new(), String::new());
+        match std::fs::File::open(&path) {
+            Ok(mut file) => {
+                std::io::Read::read_to_end(&mut file, &mut bytes)?;
+                id = which(&file)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        };
+        }
+        let text = String::from_utf8_lossy(&bytes);
         // The last line may be cut short: it is no whole line then.
-        for line in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')) {
+        let mut all = text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n'));
+        let ours = all.next() == Some(id.as_str());
+        for line in all.filter(|_| ours) {
             match line.split('\t').collect::<Vec<_>>()[..] {
                 ["+", database, table, user] => {
                     live.insert((database.to_string(), table.to_string()), user.to_string());
@@ -137,14 +146,16 @@ impl Tables {
         Ok(Tables { path, file, lines: live.len(), live, left })
     }
 
-    /// The file anew, with the lines of `live` alone.
+    /// The file anew: which one it is, and the lines of `live` alone.
     fn written(path: &Path, live: &BTreeMap<(String, String), String>) -> std::io::Result<std::fs::File> {
         let temp = path.with_extension("tmp");
-        let mut text = String::new();
+        let mut file = std::fs::File::create(&temp)?;
+        let mut text = format!("{}\n", which(&file)?);
         for ((database, table), user) in live {
             text.push_str(&format!("+\t{database}\t{table}\t{user}\n"));
         }
-        std::fs::write(&temp, text)?;
+        file.write_all(text.as_bytes())?;
+        drop(file);
         std::fs::rename(&temp, path)?;
         std::fs::OpenOptions::new().append(true).open(path)
     }
@@ -223,6 +234,26 @@ mod tests {
         assert!(runs(copy.path(), "0000000b", "1.0").is_empty());
         assert_eq!(runs(copy.path(), "0000000c", "1.0"), ["0000000b"]);
         assert_eq!(runs(dir.path(), "0000000d", "1.0"), ["0000000a"]);
+    }
+
+    /// Nor the tables its connections have on the cluster now: dropped at the
+    /// next login on the copy, they went from under the original's clients.
+    ///
+    /// Mutation: the first line not looked at fails it.
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn a_copy_does_not_take_the_originals_tables_for_its_own() {
+        let (dir, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut tables = Tables::open(dir.path()).unwrap();
+        tables.made("app", "t1", "ann");
+        std::fs::copy(dir.path().join("front_end_tables"), copy.path().join("front_end_tables")).unwrap();
+        let mut copied = Tables::open(copy.path()).unwrap();
+        assert!(copied.take_left("ann").is_empty());
+        copied.made("app", "t2", "ann");
+        drop((tables, copied));
+        let pair = |t: &str| ("app".to_string(), t.to_string());
+        assert_eq!(Tables::open(copy.path()).unwrap().take_left("ann"), [pair("t2")], "its own from then on");
+        assert_eq!(Tables::open(dir.path()).unwrap().take_left("ann"), [pair("t1")]);
     }
 
     /// A front-end node that was killed knows which tables its connections
