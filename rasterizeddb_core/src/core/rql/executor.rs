@@ -15917,6 +15917,11 @@ tokio::task_local! {
 /// when the default of a column it added reads a table: the rows a peer has
 /// take the values these took.
 async fn alter_table_noting_values(sql: &str, database: &Arc<Database>, tx: TxId) -> (Vec<u8>, Option<String>) {
+    // In a block of its own, the statement that opened it is what a peer is
+    // sent, and notes them.
+    if FILLED_COLUMNS.try_with(|_| ()).is_ok() {
+        return (Box::pin(execute_alter_table(sql, database, tx)).await, None);
+    }
     let run = async {
         let response = Box::pin(execute_alter_table(sql, database, tx)).await;
         (response, FILLED_COLUMNS.with(|filled| filled.take()))
@@ -25404,8 +25409,13 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     }
     #[cfg(feature = "columnar")]
     if column_only_rewrite::takes_a_block(database, plans.iter().map(|(plan, _)| plan), tx)
-        && let Some(done) = column_only_rewrite::in_a_block(database, sql, tx).await
+        && let Some((first, _)) = plans.first()
+        && let Some(done) = column_only_rewrite::in_a_block(database, sql, &first.table_name, tx).await
     {
+        return done;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if let Some(done) = Box::pin(repeated::in_a_block(database, sql, &plans, tx)).await {
         return done;
     }
 
@@ -25562,7 +25572,11 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         // What is computed from a dropped column goes first: an index's key
         // column always, another generated column with `CASCADE`.
         if let lexer_alter::AlterAction::DropColumn { name, cascade, .. } = &plan.action {
-            let over = database.schema_view(&plan.table_name).map(|v| generated_over(v.schema(), name)).unwrap_or_default();
+            // (A leader of 1.2.9 dropped the column alone.)
+            let over = match repeated::of_an_older_leader(database, tx) {
+                true => Vec::new(),
+                false => database.schema_view(&plan.table_name).map(|v| generated_over(v.schema(), name)).unwrap_or_default(),
+            };
             // Refused before anything goes: an index dropped first stayed
             // dropped.
             if !*cascade && let Some(user) = over.iter().find(|g| !crate::core::rql::expression_key::is_column(g)) {
@@ -28626,7 +28640,9 @@ async fn execute_alter_table_action(
             // A generated column that reads it holds it, as in PostgreSQL:
             // without the column no row could be written. `CASCADE` and an
             // index's key column have gone by now (`execute_alter_table`).
-            if let Some(user) = generated_over(&schema, &field.name).first() {
+            if !repeated::of_an_older_leader(database, tx)
+                && let Some(user) = generated_over(&schema, &field.name).first()
+            {
                 return ddl_error(&column_is_read(&plan.table_name, &name, user));
             }
 
@@ -29295,11 +29311,15 @@ async fn execute_alter_table_action(
             {
                 return ddl_error(&e);
             }
-            if written.is_none() && crate::core::rql::table_defaults::holds_a_query(&stored) {
+            // Judged as the default of a new column is. (Not where an entry
+            // of a Raft group's log is applied: its leader has judged it, or
+            // is one of 1.2.9, which takes any.)
+            let judged = repeated::applies_an_entry(database, tx);
+            if !judged && written.is_none() && crate::core::rql::table_defaults::holds_a_query(&stored) {
                 return ddl_error("0A000: cannot use subquery in DEFAULT expression");
             }
-            // Judged as the default of a new column is.
-            if expression.is_some()
+            if !judged
+                && expression.is_some()
                 && let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))
             {
                 let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
@@ -29348,6 +29368,9 @@ async fn execute_alter_table_action(
             else {
                 return ddl_error(&format!("column '{}' does not exist", name));
             };
+            if repeated::is_passed_over_by_older(&detail) && repeated::of_an_older_leader(database, tx) {
+                return ddl_ok(0);
+            }
 
             // `SET COMPRESSION zstd(9)` / `lz4` / `pglz` / `default`: the
             // column's marker (`type_modifier::COMPRESSION_MARKER`). As in
@@ -29699,6 +29722,9 @@ async fn execute_alter_table_action(
                     crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
                     return ddl_ok(0);
                 }
+                if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … DROP IDENTITY", tx) {
+                    return ddl_error(&e);
+                }
                 let entry = crate::core::rql::column_default::ColumnDefault {
                     column: name,
                     expression: String::new(),
@@ -29723,6 +29749,9 @@ async fn execute_alter_table_action(
             // `PARTITION BY` table is given (`share_counters`), the column is
             // an identity one numbered from `n`, whatever it was.
             if upper.starts_with("SET GENERATED") {
+                if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … SET GENERATED", tx) {
+                    return ddl_error(&e);
+                }
                 return match set_generated(&plan.table_name, &schema, &field, detail["SET GENERATED".len()..].trim()) {
                     Ok(entry) => match database
                         .reload_with(&plan.table_name, |old| async move {
@@ -29751,6 +29780,9 @@ async fn execute_alter_table_action(
                     }
                     crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
                     return ddl_ok(0);
+                }
+                if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … DROP EXPRESSION", tx) {
+                    return ddl_error(&e);
                 }
                 let entry = crate::core::rql::generated::GeneratedColumn {
                     column: field.name.clone(),
@@ -29783,8 +29815,7 @@ async fn execute_alter_table_action(
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
-            let of_a_sequence = first == "SET"
-                && words.get(1).is_some_and(|w| ["INCREMENT", "START", "MINVALUE", "MAXVALUE", "NO", "CACHE", "CYCLE", "SEQUENCE"].contains(w));
+            let of_a_sequence = repeated::sets_a_sequence(&words);
             if of_a_sequence && crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_none() {
                 return ddl_error(&format!("55000: column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name));
             }

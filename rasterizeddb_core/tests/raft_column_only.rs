@@ -1278,3 +1278,76 @@ fn a_schema_change_of_an_entry_that_fails_is_taken_back() {
     group.catch_up("the entry as it was");
     assert_eq!(group.nodes[1].read("a"), group.nodes[0].read("a"));
 }
+
+/// A leader of 1.2.9 takes any `DEFAULT`, passes over what it does not know of
+/// an `ALTER COLUMN`, and drops a column that a generated one reads. A member
+/// of this release does what that one did. Breaks when it refuses the entry,
+/// at which it would halt, or does more than its leader.
+#[test]
+fn what_an_older_leader_let_through_is_applied() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE o (a INT NOT NULL, b INT, c INT GENERATED ALWAYS AS (b * 2) STORED)");
+    group.run("INSERT INTO o (a, b) VALUES (1, 4)");
+    for clause in [
+        "ALTER COLUMN a SET DEFAULT 'abc'",
+        "ALTER COLUMN a SET INCREMENT BY 5",
+        "ALTER COLUMN c SET EXPRESSION AS (b * 3)",
+        "ALTER COLUMN c DROP EXPRESSION",
+    ] {
+        let entry = group.nodes[0].entry(1 << 40, vec![Op::Ddl { sql: format!("ALTER TABLE o {clause}") }]);
+        group.log.push(entry);
+        group.catch_up(clause);
+    }
+    let of = group.nodes[1].db().table_for_tests("o").unwrap();
+    assert_eq!(of.schema.defaults.iter().find(|d| d.column == "a").map(|d| d.expression.as_str()), Some("'abc'"));
+    let computed: Vec<_> = of.schema.generated.iter().filter(|g| !g.is_deleted).map(|g| (g.column.as_str(), g.expression.as_str())).collect();
+    assert_eq!(computed.len(), 1, "{computed:?}");
+    assert!(computed[0].0 == "c" && computed[0].1.contains('2'), "{computed:?}");
+    drop(of);
+    assert_eq!(group.nodes[1].read("o"), [["1", "4", "8"].map(|v| Some(v.to_string()))]);
+    let drop_column = "ALTER TABLE o DROP COLUMN b";
+    let entry = group.nodes[0].entry(1 << 40, vec![Op::Ddl { sql: drop_column.to_string() }]);
+    group.log.push(entry);
+    group.catch_up(drop_column);
+    let of = group.nodes[1].db().table_for_tests("o").unwrap();
+    let there = |name: &str| of.schema.fields.iter().any(|f| !f.is_deleted && f.name == name);
+    assert!(!there("b") && there("c"));
+}
+
+/// [`a_change_that_fails_after_another_leaves_nothing`], over the native
+/// protocol, which has no block around its statement; and what each member
+/// would compute for itself is refused there too, of a column-only table as
+/// well. Breaks when the first change stays on the leader, or its rows have
+/// another `now()` than the members'.
+#[test]
+fn a_native_alter_of_several_changes_is_one_change() {
+    let mut group = Group::of(2);
+    let native = |group: &mut Group, sql: &str| {
+        let (db, text) = (group.nodes[0].db(), sql.to_string());
+        let answer = group.nodes[0].wait(async move {
+            let purpose = rasterizeddb_core::core::rql::lexer_s1::recognize_query_purpose(&text).unwrap();
+            let owner = rasterizeddb_core::core::mvcc::owner::OwnerKind::Native;
+            // (The clock the protocol gives a statement.)
+            let clock = rasterizeddb_core::core::statement_clock::StatementClock::starting(None);
+            let run = Box::pin(rasterizeddb_core::core::rql::executor::execute_as(owner, purpose, db));
+            rasterizeddb_core::core::statement_clock::scope(clock, run).await
+        });
+        group.pass_on(sql);
+        match answer.first() {
+            Some(3) => Err(String::from_utf8_lossy(&answer[1..]).into_owned()),
+            _ => Ok(()),
+        }
+    };
+    for (table, using) in [("m", ""), ("n", " USING column_only")] {
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL, s TEXT){using}"));
+        group.run(&format!("INSERT INTO {table} VALUES (1, 'x')"));
+        for later in ["ALTER COLUMN s TYPE INT USING s::int", "ADD COLUMN r FLOAT8 DEFAULT random()"] {
+            assert!(native(&mut group, &format!("ALTER TABLE {table} ADD COLUMN b INT, {later}")).is_err(), "{table}: {later}");
+            assert_eq!(group.nodes[0].read(table)[0].len(), 2, "{table}: {later}");
+        }
+        native(&mut group, &format!("ALTER TABLE {table} ADD COLUMN b INT, ADD COLUMN t TIMESTAMPTZ DEFAULT now()")).unwrap();
+        let rows = group.nodes[0].read(table);
+        assert!(rows[0].len() == 4 && rows[0][3].is_some(), "{table}: {rows:?}");
+        assert_eq!(group.nodes[1].read(table), rows, "{table}");
+    }
+}

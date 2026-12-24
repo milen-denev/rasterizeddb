@@ -1116,20 +1116,33 @@ pub(crate) async fn rows_of(
     Ok(out)
 }
 
-/// Runs `sql`, an `ALTER TABLE` of a column-only table that no block of its
-/// session holds, in a block of the server's own that commits: a failure or
-/// a crash puts the table's schema back with its rows. Under the locks of the
-/// statement it is run for (`owner::adopt_block`), which goes on to its
-/// peers as itself.
+/// Runs `sql`, an `ALTER TABLE` of a column-only table, or of several changes
+/// in a Raft group, that no block of its session holds, in a block of the
+/// server's own that commits: a failure or a crash puts the table's schema
+/// back with its rows. Under the locks of the statement it is run for
+/// (`owner::adopt_block`), which goes on to its peers as itself, and by that
+/// statement's clock and zone, which go with it: a peer would have another
+/// `now()` in the rows.
 ///
 /// Named, not `async`, as [`Own::run`] is: the statement it runs is one that
 /// may have asked for it.
-#[cfg(feature = "columnar")]
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
 pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
     use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
     Box::pin(crate::replication::Replication::local_only(async move {
         let mut own = Own::new(database, "rdb_analytics");
+        // (It waits for the table as any statement does.)
+        own.state.lock_timeout_ms = None;
+        let clock = crate::core::statement_clock::current();
+        if let Some(clock) = clock {
+            own.state.message_us = clock.statement_us;
+            own.state.zone = clock.zone;
+            own.state.startup_settings.4 = Some(clock.zone);
+        }
         open_own_block(database, &mut own.state).await.map_err(|e| engine(e.to_string()))?.map_err(engine)?;
+        if let (Some(clock), Some(block)) = (clock, &mut own.state.transaction) {
+            block.started_us = clock.transaction_us;
+        }
         let ran = Box::pin(run_resolved_ddl(database, &mut own.state, sql)).await;
         let failure = match ran {
             Ok(Ok(_)) => None,

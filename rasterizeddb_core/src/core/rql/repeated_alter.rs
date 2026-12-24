@@ -18,9 +18,61 @@ pub(super) fn applies_an_entry(database: &Database, tx: TxId) -> bool {
     }
 }
 
+tokio::task_local! {
+    /// What [`is_logged`] and [`repeats`] say of a statement that runs in a
+    /// block of its own ([`for_the_others`]).
+    static FOR_THE_OTHERS: (bool, bool);
+}
+
+/// Runs `block`, in which the statement of `tx` changes `table`. The block is
+/// this node's alone and the statement is what the others are sent, so what
+/// they could not repeat is refused in the block too.
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+pub(super) fn for_the_others<F: std::future::Future>(
+    database: &Database,
+    table: &str,
+    tx: TxId,
+    block: F,
+) -> impl std::future::Future<Output = F::Output> + use<F> {
+    FOR_THE_OTHERS.scope((is_logged(database, table, tx), repeats(database, table, tx)), block)
+}
+
+/// Runs `sql`, an `ALTER TABLE` of several changes (`plans`) that a Raft
+/// group is sent, in a block of its own where none has it: a statement of the
+/// native protocol. One that failed at its second change left the first
+/// here, and no other member was told.
+///
+/// `None`: it is not one, and the caller goes on.
+#[cfg(feature = "sharding_raft")]
+pub(super) async fn in_a_block(
+    database: &Arc<Database>,
+    sql: &str,
+    plans: &[(crate::core::rql::lexer_alter::AlterTable, bool)],
+    tx: TxId,
+) -> Option<Vec<u8>> {
+    use crate::core::mvcc::owner::OwnerKind;
+    let table = plans.first()?.0.table_name.as_str();
+    if plans.iter().filter(|(_, inline)| !inline).count() < 2
+        || FOR_THE_OTHERS.try_with(|_| ()).is_ok()
+        || !is_logged(database, table, tx)
+        || !owner().is_some_and(|o| matches!(o.kind, OwnerKind::Statement | OwnerKind::Native))
+        || database.block_keeps_rows(table)
+    {
+        return None;
+    }
+    let run = crate::pgwire::declared_partition_statements::analytics::alter_in_own_block(database, sql);
+    Some(match Box::pin(for_the_others(database, table, tx, run)).await {
+        Ok(()) => ddl_ok(0),
+        Err((_, e)) => ddl_error(&e),
+    })
+}
+
 /// Whether the members of a Raft group are sent what `tx` does to the schema
 /// of `table`: nothing of a temporary table, nor of an entry being applied.
 fn is_logged(database: &Database, table: &str, tx: TxId) -> bool {
+    if let Ok((logged, _)) = FOR_THE_OTHERS.try_with(|told| *told) {
+        return logged;
+    }
     #[cfg(feature = "sharding_raft")]
     {
         let name = database.resolve_key(table);
@@ -36,6 +88,9 @@ fn is_logged(database: &Database, table: &str, tx: TxId) -> bool {
 /// Whether other nodes are to make this change of `table` by running the
 /// statement again.
 pub(super) fn repeats(database: &Database, table: &str, tx: TxId) -> bool {
+    if let Ok((_, repeated)) = FOR_THE_OTHERS.try_with(|told| *told) {
+        return repeated;
+    }
     if is_logged(database, table, tx) {
         return true;
     }
@@ -75,6 +130,46 @@ pub(super) fn has_a_gap(fields: &[SchemaField]) -> bool {
     let mut orders: Vec<u64> = fields.iter().map(|f| f.write_order).collect();
     orders.sort_unstable();
     fields.iter().any(|f| f.is_deleted) || orders.iter().enumerate().any(|(at, order)| *order != at as u64)
+}
+
+/// Whether `tx` applies an entry of a leader of 1.2.9. What that one let
+/// through is done here too, and what it passed over is not.
+pub(super) fn of_an_older_leader(database: &Database, tx: TxId) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    return applies_an_entry(database, tx) && !crate::core::shard::entry_text::by_the_rows();
+    #[cfg(not(feature = "sharding_raft"))]
+    {
+        let _ = (database, tx);
+        false
+    }
+}
+
+/// Whether 1.2.9 passes over an `ALTER COLUMN` with `detail`, and says it
+/// did it: another expression or none for a generated column, and an option
+/// of an identity column's sequence.
+pub(super) fn is_passed_over_by_older(detail: &str) -> bool {
+    let words: Vec<String> = detail.split_whitespace().take(2).map(str::to_ascii_uppercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(words.as_slice(), ["SET" | "DROP", "EXPRESSION"]) || sets_a_sequence(&words)
+}
+
+/// Whether the words behind `ALTER COLUMN c`, in capitals, set an option of
+/// its sequence.
+pub(super) fn sets_a_sequence(words: &[&str]) -> bool {
+    matches!(words, ["SET", "INCREMENT" | "START" | "MINVALUE" | "MAXVALUE" | "NO" | "CACHE" | "CYCLE" | "SEQUENCE", ..])
+}
+
+/// Refuses on the leader an `ALTER TABLE` that 1.2.9 refuses or passes over,
+/// while a member does not say that it is newer: `what` says which.
+pub(super) fn members_know(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
+    #[cfg(feature = "sharding_raft")]
+    if is_logged(database, table, tx)
+        && let Err(why) = crate::core::shard::members::all_know()
+    {
+        return Err(format!("0A000: {what} on \"{table}\" is not supported yet: {why}"));
+    }
+    let _ = (database, table, what, tx);
+    Ok(())
 }
 
 /// Refuses on the leader a change of `table` while a member does not say that
@@ -287,6 +382,17 @@ mod tests {
     fn field(name: &str, db_type: DbType, write_order: u64) -> SchemaField {
         let size = db_type.get_size();
         SchemaField::new(name.to_string(), db_type, size, 0, write_order, false)
+    }
+
+    /// What 1.2.9 did, or refused itself, is not among them.
+    #[test]
+    fn what_an_older_release_passes_over() {
+        for detail in ["SET EXPRESSION AS (a * 2)", "drop expression if exists", "SET INCREMENT BY 2", "SET NO CYCLE"] {
+            assert!(is_passed_over_by_older(detail), "{detail}");
+        }
+        for detail in ["SET NOT NULL", "DROP NOT NULL", "DROP IDENTITY", "SET GENERATED ALWAYS", "TYPE BIGINT", "SET COMPRESSION lz4", "RESTART"] {
+            assert!(!is_passed_over_by_older(detail), "{detail}");
+        }
     }
 
     #[test]

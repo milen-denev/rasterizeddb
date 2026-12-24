@@ -12,7 +12,7 @@
 //! (`database::block_ddl`), a client's or one of the statement's own
 //! ([`takes_a_block`]): the schema goes back with the groups.
 
-use super::repeated::{applies_an_entry, differs_by_row, draws, repeats};
+use super::repeated::{applies_an_entry, differs_by_row, draws, for_the_others, repeats};
 use super::*;
 use crate::core::columnar::store;
 use crate::core::rql::column_default::ColumnDefault;
@@ -150,7 +150,7 @@ pub(super) async fn write_back(database: &Arc<Database>, table_name: &str, tx: T
 /// applied index commit together. In a block of its own the change could
 /// outlive a crash that the index did not, and the entry, applied again,
 /// would find it there. The caller goes on.
-pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Vec<u8>> {
+pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str, table: &str, tx: TxId) -> Option<Vec<u8>> {
     if applies_an_entry(database, tx) {
         let root = database.transactions.top_level(tx);
         return match Box::pin(database.block_ddl_prepare(root, sql)).await {
@@ -162,7 +162,7 @@ pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str, tx: TxId) ->
         };
     }
     let run = crate::pgwire::declared_partition_statements::analytics::alter_in_own_block(database, sql);
-    Some(match Box::pin(IN_ITS_BLOCK.scope((), run)).await {
+    Some(match Box::pin(IN_ITS_BLOCK.scope((), for_the_others(database, table, tx, run))).await {
         Ok(()) => ddl_ok(0),
         Err((_, e)) => ddl_error(&e),
     })
