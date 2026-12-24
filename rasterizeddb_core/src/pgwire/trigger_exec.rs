@@ -3390,6 +3390,9 @@ async fn default_value(
             if let Some(name) = crate::core::rql::sequence::parse_nextval(&d.expression) {
                 crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
                 Box::pin(crate::core::rql::executor::ready_sequence(database, &name, tx)).await?;
+                if crate::core::rql::sequence::any_changed() {
+                    Box::pin(crate::core::rql::sequence_catalog::wait_until_free(database, &name, tx)).await?;
+                }
             }
             // One that reads a table, in this transaction, for this row.
             let value = if crate::core::rql::table_defaults::reads(database.id, d) {

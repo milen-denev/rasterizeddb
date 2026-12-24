@@ -113,8 +113,8 @@ fn image(db: &Arc<Database>, table: &str, cells: &[(&str, Vec<u8>)]) -> Image {
 /// rows once per process, and went on from its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sequence_goes_on_after_what_other_leaders_took() {
-    use crate::core::rql::sequence::{explicit, next_checked};
-    use crate::core::rql::sequence_catalog::{SEQUENCE_TABLE, SequenceDef, change, ensure_loaded, store};
+    use crate::core::rql::sequence::{explicit, next_checked, restart_explicit};
+    use crate::core::rql::sequence_catalog::{SEQUENCE_TABLE, SequenceDef, ensure_loaded, store};
     let _ = crate::MAX_PERMITS_THREADS.set(4);
     let _ = crate::BATCH_SIZE.set(512);
     let dir = tempfile::tempdir().unwrap();
@@ -186,7 +186,7 @@ async fn a_sequence_goes_on_after_what_other_leaders_took() {
         crate::core::rql::sequence::set_value(db.id, name, 5, true).unwrap();
     }
     let tx = db.transactions.begin();
-    change(&db, "undone", Some(&def("undone", 1, false, 1)), Some(tx), Some(tx), false);
+    restart_explicit(db.id, "undone", tx, tx);
     db.abort_transaction(tx);
     machine.apply(5, &entry(904, update(def("again", 32, true, 1), def("again", 1, false, 1)))).unwrap();
     machine.apply(6, &entry(905, update(def("again", 1, false, 1), def("again", 32, true, 1)))).unwrap();

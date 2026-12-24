@@ -15070,12 +15070,14 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         {
             return ddl_error(&e);
         }
+        let mut restarted = Vec::new();
         for table in &tables {
             let owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
                 Ok(owned) => owned,
                 Err(e) => return ddl_error(&e),
             };
             for def in owned {
+                restarted.push(def.name.clone());
                 if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::restart(database, def, tx)).await {
                     return ddl_error(&e);
                 }
@@ -15089,8 +15091,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
-                // One with a row of its own was restarted above.
-                if crate::core::rql::sequence::explicit(database.id, &name).is_some() {
+                // One with a row of its own was restarted above. (An apply may
+                // not have its counter in memory.)
+                if restarted.contains(&name) || crate::core::rql::sequence::explicit(database.id, &name).is_some() {
                     continue;
                 }
                 // A `PARTITION BY` table's numbers its partitions' rows too,
@@ -15115,6 +15118,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                         let recorded = match relation {
                             Ok(Some(crate::core::database::Relation::Plain(plain))) => {
                                 Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                            }
+                            Ok(Some(crate::core::database::Relation::Partitioned(pt))) => {
+                                pt.restart_serial(&name, tx).map_err(|e| e.to_string())
                             }
                             Ok(_) => Ok(()),
                             Err(e) => Err(e),
@@ -22573,9 +22579,10 @@ async fn seed_sequences(
     tx: TxId,
 ) -> Result<(), String> {
     let Some(target) = target else { return Ok(()) };
-    // Those `CREATE SEQUENCE` made, as they stand by now. (The apply of
-    // another node's insert takes no value.)
+    // Those `CREATE SEQUENCE` made, as they stand by now, and once nobody else
+    // is changing them. (The apply of another node's insert takes no value.)
     if !applied_here(database, tx) {
+        free_sequences(database, &target.schema().defaults, tx).await?;
         crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
         // That was all there was to do.
         if !has_unseeded_sequence(database, table_name, target.schema(), tx) {
@@ -22683,7 +22690,9 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     const ALL: &str = "";
     let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
     settle_restarts(database);
-    crate::core::rql::sequence_catalog::note_drawn(database, name, tx);
+    if sequence::signs() & sequence::ELSEWHERE != 0 {
+        crate::core::rql::sequence_catalog::note_drawn(database, name, tx);
+    }
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
         || sequence::restarted_by(database.id, name, database.transactions.top_level(tx))
@@ -22903,12 +22912,29 @@ pub(crate) fn settle_restarts(database: &Database) {
     });
 }
 
+/// Before an insert reads `defaults`: the sequences they read that another
+/// transaction is changing (`sequence_catalog::wait_until_free`).
+async fn free_sequences(
+    database: &Arc<Database>,
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    tx: TxId,
+) -> Result<(), String> {
+    let names: Vec<String> = crate::core::rql::sequence::named_by(defaults).collect();
+    for name in names {
+        if crate::core::rql::sequence::row_changed_by(database.id, &name).is_some() {
+            crate::core::rql::sequence_catalog::wait_until_free(database, &name, Some(tx)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
 /// sequence this table has not raised to its floor in this process, or which
-/// another node may have moved since ([`crate::core::rql::sequence_catalog::is_behind`]): what
-/// [`seed_sequences`] would do anything for. One pass over the defaults; no
-/// allocation for a table without a `nextval` default, which is nearly every
-/// insert.
+/// another node may have moved since
+/// (`sequence_catalog::is_behind`), or which another
+/// transaction is changing: what [`seed_sequences`] would do anything for. One
+/// pass over the defaults; no allocation for a table without a `nextval`
+/// default, which is nearly every insert, and one load for one that has.
 fn has_unseeded_sequence(
     database: &Database,
     table_name: &str,
@@ -22918,18 +22944,31 @@ fn has_unseeded_sequence(
     if schema.defaults.is_empty() {
         return false;
     }
-    settle_restarts(database);
+    use crate::core::rql::{sequence, sequence_catalog};
+    let signs = sequence::signs();
+    if signs >= sequence::CHANGED {
+        settle_restarts(database);
+    }
+    // (The apply of another node's insert takes no value: it reads no rows of
+    // sequences, and would find itself behind at each.)
+    let looks = signs != 0 && !applied_here(database, tx);
     schema.fields.iter().filter(|f| !f.is_deleted).fold(false, |unseeded, field| {
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
-            .and_then(crate::core::rql::sequence::parse_nextval)
+            .and_then(sequence::parse_nextval)
             .is_some_and(|name| {
-                // Of every one: the insert takes a value of each next.
-                crate::core::rql::sequence_catalog::note_drawn(database, &name, tx);
-                (!crate::core::rql::sequence::is_floored(database.id, &name, table_name)
-                    && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
-                    // (The apply of another node's insert reads no rows of
-                    // sequences, and would find itself behind at each.)
-                    || (crate::core::rql::sequence_catalog::is_behind(database) && !applied_here(database, tx))
+                let mut moved = false;
+                if looks {
+                    let block = database.transactions.top_level(tx);
+                    if signs & sequence::ELSEWHERE != 0 {
+                        // Of every one: the insert takes a value of each next.
+                        sequence_catalog::note_drawn(database, &name, tx);
+                        moved = sequence_catalog::is_behind(database);
+                    }
+                    moved |= signs >= sequence::CHANGED && sequence::row_changed_by(database.id, &name).is_some_and(|by| by != block);
+                }
+                moved
+                    || (!sequence::is_floored(database.id, &name, table_name)
+                        && !sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
             })
             || unseeded
     })

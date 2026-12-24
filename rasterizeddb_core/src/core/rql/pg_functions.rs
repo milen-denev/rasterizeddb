@@ -3339,7 +3339,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 _ => {}
             }
             let value = match func {
-                NextVal => sequence::next_checked(database, &name)?,
+                NextVal => sequence::next_called(database, &name)?,
                 CurrVal => sequence::session::current(&name)?,
                 LastVal => sequence::session::last()?,
                 _ => {

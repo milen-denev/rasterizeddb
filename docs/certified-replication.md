@@ -177,9 +177,15 @@ own class of values and needs nothing of the others'.
 
 The ids an open block has taken are known to nobody before it commits. In
 leader mode a block that took some, and whose node followed another leader
-that wrote ids meanwhile, is refused at `COMMIT` (`40001`): run it again. A
-prepared transaction is not: `COMMIT PREPARED` goes through, and may then hold
-an id that the leader between gave too.
+that wrote ids meanwhile, is refused at `COMMIT` or `PREPARE TRANSACTION`
+(`40001`): run it again. One that is prepared already is not: `COMMIT PREPARED`
+goes through, and may then hold an id that a leader gave in between.
+
+While a transaction has changed a sequence (`CREATE`, `ALTER`, `DROP
+SEQUENCE`, `TRUNCATE … RESTART IDENTITY`), its values are that transaction's.
+Other sessions that ask for one wait for its end, within their `lock_timeout`.
+A statement that was already taking values when the change came fails
+(`40001`). The apply of another member's entries never waits here.
 
 A leader that cannot record how far a sequence got, because it has lost its
 quorum, refuses the statement that took the values (`57P03`): the next leader
@@ -436,7 +442,11 @@ Tests:
 - `setval` and a bare `nextval` of a `SERIAL` or identity column's sequence
   are not sent to the other nodes until a row holds such a value: a leader that
   takes over before that does not know of them. `setval` to a lower value of a
-  `CREATE SEQUENCE` sequence is known only to the node it ran on.
+  `CREATE SEQUENCE` sequence, or to one its reservation covers already, is
+  known only to the node it ran on: after a crash or a change of leader the
+  sequence goes on after the reservation.
+- A partition attached without a `nextval` default of its own does not raise
+  the parent's counter on a follower by the ids in its rows.
 - In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose
   own reservation the restarted sequence has reached already. It goes on with
   values of its own class from where it was, which no other node gives.

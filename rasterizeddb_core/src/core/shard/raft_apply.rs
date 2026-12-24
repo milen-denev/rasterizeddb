@@ -51,6 +51,7 @@ static RAFT: std::sync::OnceLock<(super::raft_group::Group, u64, Arc<DatabaseCat
 pub fn install(group: super::raft_group::Group, node: u64, catalog: Arc<DatabaseCatalog>) {
     let _ = RAFT.set((group, node, catalog));
     capture::activate();
+    crate::core::rql::sequence::others_count();
 }
 
 /// The running group and this replica's id, when there is one.
@@ -501,10 +502,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
         return Ok(None);
     }
     if repeats {
-        return Err(std::io::Error::other(
-            "40001: could not serialize access: the block took values of a serial column before another member led the shard, \
-             which may have given the same; retry",
-        ));
+        return Err(std::io::Error::other(crate::core::rql::sequence_catalog::IDS_REPEAT));
     }
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
@@ -1324,6 +1322,9 @@ impl ShardMachine {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         };
         let _ = tx;
+        // After the commit, and once: the rows a statement reads for it are
+        // the entry's, not those before it, and one that was tried again or
+        // failed has said nothing.
         crate::core::rql::sequence_catalog::entry_applied(&db, &c.ops);
         owner.release();
         self.applied.insert(c.database.clone(), index);

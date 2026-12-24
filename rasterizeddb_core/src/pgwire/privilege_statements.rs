@@ -1210,10 +1210,14 @@ async fn check_reading(
         let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else {
             return None;
         };
-        for name in crate::core::rql::truncate::emptied(database, &truncate) {
-            if relation_exists(database, &name, tx).await && !privileges::allows(&rows, me, &name, "TRUNCATE") {
+        let emptied = crate::core::rql::truncate::emptied(database, &truncate);
+        for name in &emptied {
+            if relation_exists(database, name, tx).await && !privileges::allows(&rows, me, name, "TRUNCATE") {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
+        }
+        if truncate.restart_identity {
+            return Box::pin(restart_refusal(database, rows, me, &emptied, tx)).await;
         }
         return None;
     }
@@ -1648,6 +1652,44 @@ async fn index_refusal(
             }
             Ok(_) => {}
             Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
+        }
+    }
+    None
+}
+
+/// The refusal of a `TRUNCATE … RESTART IDENTITY` of `tables` by a role that
+/// does not own every sequence it restarts: the right to empty a table is
+/// none to hand out its ids again.
+async fn restart_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    tables: &[String],
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::sequence_catalog::{self, owner_table, same_table};
+    let explicit = match sequence_catalog::load(database, None, tx).await {
+        Ok(defs) => defs,
+        Err(e) => return Some(privileges::unreadable("sequence", &e)),
+    };
+    for table in tables {
+        let (table, temporary) = (table.as_str(), !relation_exists(database, table, tx).await);
+        if temporary || privileges::engine_relation(rows, table) {
+            continue;
+        }
+        let refused = |name: &str| Some(("42501", format!("must be owner of sequence {name}")));
+        for def in &explicit {
+            // One with no owner written is its table's owner's.
+            let of = if privileges::owner_of(rows, &def.name).is_some() { def.name.as_str() } else { table };
+            if owner_table(&def.owned_by).is_some_and(|owner| same_table(owner, table)) && !privileges::owns(rows, me, of) {
+                return refused(&def.name);
+            }
+        }
+        // A serial column's own is its table's owner's.
+        if !privileges::owns(rows, me, table)
+            && let Some(name) = sequence_catalog::of_table(database, table).first()
+        {
+            return refused(name);
         }
     }
     None
