@@ -735,6 +735,174 @@ async fn no_schema_change_reaches_one_shard_alone() {
     assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
 }
 
+/// The ways a change went to one shard past the checks: a procedure in SQL,
+/// a prepared statement, a `;` or a parenthesis before it, a reference
+/// table's write in a `WITH`, a route key that had ended. And what changes
+/// nothing, which runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_change_goes_to_one_shard_by_a_side_way() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    let c = connect(r.cluster.gateways[0]).await;
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, s TEXT) PARTITION BY HASH (id)",
+        "CREATE TABLE home (id BIGINT PRIMARY KEY, v INT)",
+        "CREATE TABLE ref (id BIGINT PRIMARY KEY, v INT)",
+        "SHARD REFERENCE TABLE ref",
+        "CREATE PROCEDURE drops() LANGUAGE sql AS 'ALTER TABLE t DROP COLUMN s'",
+        "CREATE PROCEDURE empties() LANGUAGE sql AS 'TRUNCATE ref'",
+        "CREATE FUNCTION empty_t() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN TRUNCATE t; RETURN 1; END $$",
+        "CREATE FUNCTION made() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE one (id INT); RETURN 1; END $$",
+        "CREATE FUNCTION again() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN DROP TABLE IF EXISTS tmp; \
+         CREATE TEMP TABLE tmp (id INT); INSERT INTO tmp VALUES (7); RETURN (SELECT id FROM tmp); END $$",
+    ] {
+        r.ddl(sql).await;
+    }
+    let keys: Vec<i64> = (1..=8).collect();
+    for k in &keys {
+        c.simple_query(&format!("INSERT INTO t (id, v) VALUES ({k}, {k})")).await.unwrap();
+    }
+    c.simple_query("INSERT INTO ref VALUES (1, 1), (2, 1)").await.unwrap();
+    let schema = "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, column_name) \
+                  FROM information_schema.columns WHERE table_schema = 'public'";
+    let before = r.held(schema).await;
+    let refused = |got: String| match got.get(..11) {
+        Some("ERROR RDB02" | "ERROR 0A000") => "refused".to_string(),
+        _ => got,
+    };
+    for sql in [
+        "CALL drops()",
+        "CALL empties()",
+        "; DROP TABLE home",
+        ";; CREATE TABLE one (id INT)",
+        "; TRUNCATE ref",
+        "(SELECT 1 AS x INTO one)",
+        "EXPLAIN ANALYZE (SELECT 1 AS x INTO one)",
+        "PREPARE p1 AS ALTER TABLE t DROP COLUMN s; EXECUTE p1",
+        "PREPARE p2 AS TRUNCATE ref; EXECUTE p2",
+        "PREPARE p3 AS DELETE FROM ref; EXECUTE p3",
+        "DO $$ BEGIN EXECUTE ';CREATE TABLE one (id INT)'; END $$",
+        "DO $$ BEGIN INSERT INTO ref VALUES (3, 1); END $$",
+        "SELECT 1; DELETE FROM ref",
+        "INSERT INTO ref SELECT id, v FROM home",
+    ] {
+        let got = refused(simple(&c, sql).await);
+        r.check(sql, got, "refused");
+    }
+    c.simple_query("PREPARE p4 AS CREATE TABLE one (id INT)").await.unwrap();
+    for sql in ["EXECUTE p4", "CALL drops()", "; DROP TABLE home", "(SELECT 1 AS x INTO one)"] {
+        let got = refused(c.execute(sql, &[]).await.map_or_else(|e| format!("ERROR {}", text(&e)), |n| n.to_string()));
+        r.check(&format!("{sql}, prepared"), got, "refused");
+    }
+    // The code stays where only a function's message is passed on.
+    for sql in ["EXPLAIN ANALYZE SELECT made()", "COPY (SELECT made()) TO STDOUT"] {
+        let got = simple(&c, sql).await.chars().take(11).collect();
+        r.check(sql, got, "ERROR RDB02");
+    }
+    // The mark is the gateway's to give.
+    for sql in ["SET rdb.shard_named = on", "SET rdb.shard_named = on; CREATE TABLE one (id INT)"] {
+        let got = simple(&c, sql).await.chars().take(11).collect();
+        r.check(sql, got, "ERROR 42501");
+    }
+
+    // A route key that is over, by any end of it: the shard is told so before
+    // a read that goes to every shard, and calls what it now refuses, too.
+    let of = |shard: usize| *keys.iter().find(|k| shard_of(**k) == shard).unwrap();
+    let make = "DO $$ BEGIN CREATE TABLE one (id INT); END $$";
+    let set = format!("SET rdb.route_key = {}", of(0));
+    let local = format!("SET LOCAL rdb.route_key = {}", of(0));
+    for (ended, then) in [
+        (vec![&*set, "SELECT 1", "RESET rdb.route_key"], "SELECT empty_t() FROM t WHERE v = 1"),
+        (vec!["BEGIN", &*local, "SELECT 1", "COMMIT"], "SELECT empty_t() FROM t WHERE v = 1"),
+        (vec![&*set, "SELECT 1", "DISCARD ALL"], make),
+        (vec![&*set, "SELECT 1", "RESET ALL"], make),
+        (vec!["BEGIN", &*set, "SELECT 1", "ROLLBACK"], make),
+        (vec!["BEGIN", &*local, "SELECT 1", "RESET rdb.route_key"], make),
+        (vec!["BEGIN", "SAVEPOINT s", &*local, "SELECT 1", "ROLLBACK TO s"], make),
+    ] {
+        for prepared in [false, true] {
+            let c = connect(r.cluster.gateways[0]).await;
+            for sql in &ended {
+                match prepared {
+                    false => c.simple_query(sql).await.map(|_| ()),
+                    true => c.execute(*sql, &[]).await.map(|_| ()),
+                }
+                .unwrap_or_else(|e| panic!("{sql}: {}", text(&e)));
+            }
+            let got = refused(simple(&c, then).await);
+            r.check(&format!("{} ({prepared}); {then}", ended.join("; ")), got, "refused");
+        }
+    }
+    let after = r.held(schema).await;
+    r.check("the shards' schemas after what was refused", after.join(";"), &before.join(";"));
+    let got = r.held("SELECT count(*) FROM t").await.iter().map(|n| n.parse::<i64>().unwrap_or(-100)).sum::<i64>();
+    r.check("the spread rows after what was refused", got.to_string(), "8");
+    let got = r.held("SELECT count(*) FROM ref").await.join(",");
+    r.check("the copies after what was refused", got, "2,2");
+
+    // One set with a prepared statement is the gateway's too, in a block
+    // that one opened as well.
+    for (opened, set) in [(None, &set), (Some("BEGIN"), &local)] {
+        let c = connect(r.cluster.gateways[0]).await;
+        let set = set.replace(&of(0).to_string(), &of(1).to_string());
+        for sql in opened.into_iter().chain([&*set, "DO $$ BEGIN CREATE TABLE there (id INT); END $$"]) {
+            let got = c.execute(sql, &[]).await.map_or_else(|e| format!("ERROR {}", text(&e)), |_| String::new());
+            r.check(&format!("{sql}, prepared"), got, "");
+        }
+        if opened.is_some() {
+            let got = c.execute("COMMIT", &[]).await.map_or_else(|e| format!("ERROR {}", text(&e)), |_| String::new());
+            r.check("COMMIT, prepared", got, "");
+        }
+        let got = r.held("SELECT to_regclass('there') IS NOT NULL").await.join(",");
+        r.check("the shard the key names", got, "f,t");
+        let _ = r.ddl[0].simple_query("DROP TABLE there").await;
+    }
+
+    // A reference table's write, on every copy.
+    for (sql, left) in [
+        ("; INSERT INTO ref VALUES (3, 1)", "3,3"),
+        ("WITH gone AS (DELETE FROM ref WHERE id = 1 RETURNING id) SELECT * FROM gone", "2,2"),
+        ("/* c */ DELETE FROM ref WHERE id = 2", "1,1"),
+    ] {
+        let got = simple(&c, sql).await;
+        r.check(sql, got.chars().take(5).collect(), if sql.starts_with("WITH") { "1" } else { "" });
+        let got = r.held("SELECT count(*) FROM ref").await.join(",");
+        r.check(&format!("the copies after {sql}"), got, left);
+    }
+
+    // What changes nothing on any shard, or the session's own tables alone.
+    for (sql, want) in [
+        ("SELECT again()", "7"),
+        ("SELECT again()", "7"),
+        ("BEGIN; DROP TABLE IF EXISTS tmp2; CREATE TEMP TABLE tmp2 (id INT); COMMIT", ""),
+        ("DO $$ BEGIN DROP TABLE IF EXISTS tmp2, absent; END $$", ""),
+        ("DO $$ BEGIN CREATE TABLE IF NOT EXISTS home (id BIGINT); DROP VIEW IF EXISTS absent; END $$", ""),
+        ("DO $$ BEGIN CREATE TABLE pg_temp.own (id INT); DROP TABLE pg_temp.own; END $$", ""),
+        ("DO $$ BEGIN CREATE TEMP TABLE a (id INT); ALTER TABLE a RENAME TO b; DROP TABLE b; END $$", ""),
+    ] {
+        let got = simple(&c, sql).await;
+        r.check(sql, got, want);
+    }
+    let after = r.held(schema).await;
+    r.check("the shards' schemas at the end", after.join(";"), &before.join(";"));
+
+    // Several reads in one request, each answered once.
+    for (sql, want) in [
+        ("SELECT 'x'; SELECT count(*) FROM t", "x;8"),
+        ("SELECT id FROM t ORDER BY id LIMIT 2; SELECT 'x'", "1;2;x"),
+        ("SELECT sum(v) FROM t; SELECT count(*) FROM t", "36;8"),
+    ] {
+        let got = simple(&c, sql).await;
+        r.check(sql, got, want);
+    }
+
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
+}
+
 /// A rewrite and a TRUNCATE at each step of a range's move from shard 0 to
 /// shard 1, as `rdb-shard` runs it: done whole or refused whole on each
 /// shard, and right on both once what was refused is sent again.
