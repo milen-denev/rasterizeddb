@@ -2985,7 +2985,7 @@ impl Session {
         routed: bool,
     ) -> io::Result<Outcome> {
         // Set again by a reply that is still in one.
-        self.copy_shard = None;
+        let copying = self.copy_shard.take();
         self.parses_done = 0;
         // A failed block runs nothing on a shard it has not reached: that
         // shard knows no failure, and would run it.
@@ -3019,14 +3019,17 @@ impl Session {
         let _place = match &share {
             None => None,
             Some(share) => {
-                let inside = self.txn.shard.is_some() || self.part.is_some();
+                // (A COPY that runs outside a block has its locks as well.)
+                let inside = self.txn.shard.is_some() || self.part.is_some() || copying == Some(shard);
                 match share.place(inside, self.login.slot.limit().wait()).await {
                     Ok(place) => Some(place),
                     Err(refused) => {
                         let (code, message) = (crate::limits::Refused::SQLSTATE, refused.message(&self.login.database));
                         if inside {
                             // The transaction cannot go on without it: rolled
-                            // back with the session.
+                            // back with the session, which is not kept while
+                            // it is in a COPY.
+                            self.copy_shard = copying;
                             pg::error(&mut self.out, "FATAL", code, &message);
                             return Ok(Outcome::Close);
                         }

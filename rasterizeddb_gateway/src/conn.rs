@@ -1020,6 +1020,69 @@ mod firewall_tests {
         });
     }
 
+    /// A COPY outside a transaction block goes on while the customer's other
+    /// statements fill its part of the link: they may wait for its locks. One
+    /// that has no place even so ends with its session.
+    #[test]
+    fn a_running_copy_has_its_place_beside_the_others() {
+        use std::sync::atomic::Ordering;
+        let mut shared = routed();
+        shared.cfg.session_pool = 8;
+        with_gateway_on(shared, |addr, shared| async move {
+            let shard = crate::test_shard::TestShard::serve(&shared);
+            let copy = || async move {
+                let mut c = enter(addr, "acme").await.unwrap();
+                c.write_all(&put(b'Q', b"COPY t FROM STDIN\0")).await.unwrap();
+                assert_eq!(message(&mut c).await.unwrap().0, b'G');
+                c
+            };
+            let (mut first, mut second) = (copy().await, copy().await);
+            shard.busy.store(true, Ordering::SeqCst);
+            let mut others = Vec::new();
+            for _ in 0..4 {
+                let mut c = enter(addr, "acme").await.unwrap();
+                c.write_all(&put(b'Q', b"SELECT 1\0")).await.unwrap();
+                others.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(shard.waiting.load(Ordering::SeqCst), 2, "a quarter of the link's eight");
+            for _ in 0..3 {
+                first.write_all(&put(b'd', b"1\n")).await.unwrap();
+            }
+            first.write_all(&put(b'c', b"")).await.unwrap();
+            let (t, _) = tokio::time::timeout(Duration::from_secs(5), message(&mut first)).await.expect("not behind them").unwrap();
+            assert_eq!(t, b'C');
+            assert_eq!(message(&mut first).await.unwrap().0, b'Z');
+
+            shard.busy.store(false, Ordering::SeqCst);
+            shard.go.notify_waiters();
+            for c in &mut others {
+                assert_eq!(message(c).await.unwrap().0, b'C');
+            }
+
+            // Four COPYs that wait have the half of the link's eight.
+            shared.hooks.limits.set("acme", Some(crate::limits::Override { wait_ms: Some(50), ..Default::default() }));
+            shard.copies_wait.store(true, Ordering::SeqCst);
+            let mut copies = Vec::new();
+            for _ in 0..4 {
+                let mut c = copy().await;
+                c.write_all(&put(b'd', b"1\n")).await.unwrap();
+                copies.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(shard.waiting.load(Ordering::SeqCst), 4);
+            let open = shard.open.load(Ordering::SeqCst);
+            second.write_all(&put(b'd', b"1\n")).await.unwrap();
+            let (t, b) = message(&mut second).await.unwrap();
+            assert_eq!((t, fields(&b).0.as_str()), (b'E', "53400"));
+            assert!(message(&mut second).await.is_none(), "and the connection closes");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(shard.open.load(Ordering::SeqCst), open - 1, "with its session, which no other client gets");
+            shard.copies_wait.store(false, Ordering::SeqCst);
+            shard.go.notify_waiters();
+        });
+    }
+
     /// A customer's limits the operator changes while the gateway runs count
     /// from then on: for the next login, and the next statement.
     #[test]

@@ -3,6 +3,7 @@
 
 #![allow(dead_code)] // Which tests there are is the features' to say.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,10 +19,16 @@ pub(crate) struct TestShard {
     pub mute: AtomicBool,
     /// Sessions open now.
     pub open: AtomicUsize,
+    /// ...and which.
+    sessions: Mutex<HashSet<u64>>,
     /// What it says of every role.
     pub keys: Mutex<Option<AuthKeys>>,
     /// Statements wait for [`Self::go`] while this is set.
     pub busy: AtomicBool,
+    /// ...and the rows of a COPY while this is.
+    pub copies_wait: AtomicBool,
+    /// The COPYs of the last Query that have not begun.
+    copies: AtomicUsize,
     pub go: tokio::sync::Notify,
     /// Statements that wait.
     pub waiting: AtomicUsize,
@@ -52,6 +59,17 @@ impl TestShard {
         *self.refuses.lock().unwrap() = code.copied();
     }
 
+    /// As a restart does.
+    pub fn forget_sessions(&self) {
+        self.sessions.lock().unwrap().clear();
+        self.open.store(0, Ordering::SeqCst);
+    }
+
+    fn opens(&self, session: u64) {
+        self.sessions.lock().unwrap().insert(session);
+        self.open.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn answer(&self, cluster_id: u128, req: Vec<u8>) -> Response {
         let refuses = *self.refuses.lock().unwrap();
         let refused = |sqlstate: [u8; 5]| {
@@ -63,24 +81,53 @@ impl TestShard {
             Request::OpenSession { .. } | Request::NativeOpen { .. } if self.mute.load(Ordering::SeqCst) => std::future::pending().await,
             Request::OpenSession { .. } | Request::NativeOpen { .. } | Request::Reserve { bytes: 0, .. } if refuses.is_some() => refused(refuses.unwrap()),
             Request::OpenSession { session, .. } => {
-                self.open.fetch_add(1, Ordering::SeqCst);
+                self.opens(session);
                 Response::SessionOpened { session, backend_key: 7, map_epoch: 0, bytes: Vec::new() }
             }
-            Request::NativeOpen { .. } => {
-                self.open.fetch_add(1, Ordering::SeqCst);
+            Request::NativeOpen { session, .. } => {
+                self.opens(session);
                 Response::Done
             }
             Request::CloseSession { session } => {
-                self.open.fetch_sub(1, Ordering::SeqCst);
+                if self.sessions.lock().unwrap().remove(&session) {
+                    self.open.fetch_sub(1, Ordering::SeqCst);
+                }
                 Response::Closed { session }
             }
-            Request::Pg { session, .. } => {
-                self.held().await;
+            // A COPY's start, and its rows.
+            Request::Pg { session, bytes, .. } if bytes.starts_with(b"d") || bytes.get(5..).is_some_and(|b| b.starts_with(b"COPY")) => {
+                if bytes[0] == b'd' && self.copies_wait.load(Ordering::SeqCst) {
+                    self.wait().await;
+                }
+                let mut answer = Vec::new();
+                if bytes[0] == b'Q' {
+                    self.copies.store(bytes.split(|b| *b == b';').count() - 1, Ordering::SeqCst);
+                    crate::pg::put(&mut answer, b'G', &[0, 0, 0]);
+                }
+                Response::PgReply { session, map_epoch: 0, more: false, status: 0, bytes: answer }
+            }
+            Request::Pg { session, bytes, .. } if bytes[0] == b'c' && self.copies.load(Ordering::SeqCst) > 0 => {
+                self.copies.fetch_sub(1, Ordering::SeqCst);
+                let mut answer = Vec::new();
+                crate::pg::command_complete(&mut answer, "COPY 1");
+                crate::pg::put(&mut answer, b'G', &[0, 0, 0]);
+                Response::PgReply { session, map_epoch: 0, more: false, status: 0, bytes: answer }
+            }
+            Request::Pg { session, bytes, .. } => {
+                if bytes[0] != b'c' {
+                    self.held().await;
+                }
                 let mut bytes = Vec::new();
                 crate::pg::command_complete(&mut bytes, "SELECT 0");
                 crate::pg::ready(&mut bytes, b'I');
                 Response::PgReply { session, map_epoch: 0, more: false, status: b'I', bytes }
             }
+            Request::Native { session, .. } if !self.sessions.lock().unwrap().contains(&session) => Response::Refused(Refusal {
+                sqlstate: rasterizeddb_router::rshard::SESSION_GONE,
+                before_effect: true,
+                map_epoch: 0,
+                message: format!("native session {session} is gone"),
+            }),
             Request::Native { .. } => {
                 self.held().await;
                 let mut bytes = vec![4u8];
@@ -94,10 +141,14 @@ impl TestShard {
 
     async fn held(&self) {
         if self.busy.load(Ordering::SeqCst) {
-            self.waiting.fetch_add(1, Ordering::SeqCst);
-            self.go.notified().await;
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            self.wait().await;
         }
+    }
+
+    async fn wait(&self) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.go.notified().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
