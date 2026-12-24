@@ -120,6 +120,19 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
             }
             _ => plain,
         },
+        // A value for an identity or a generated column. (Kept in one message
+        // inside the server: the other front ends send all of it.)
+        "428C9" => match message.rsplit_once(": it is ") {
+            Some((head, what)) if head.starts_with("cannot insert a non-DEFAULT value into column \"") || head.ends_with(" can only be updated to DEFAULT") => {
+                let column = head.find('"').and_then(|at| Some(&head[at..=head.rfind('"').filter(|end| *end > at)?])).unwrap_or_default();
+                let (what, advice) = match what.strip_suffix(')').and_then(|w| w.rsplit_once(" (")) {
+                    Some((what, advice)) => (what, Some(sentence(advice))),
+                    None => (what, None),
+                };
+                Told { message: head, detail: Some(format!("Column {column} is {what}.")), hint: advice }
+            }
+            _ => plain,
+        },
         "42804" => {
             let refused = [" cannot be implemented: ", " function result type: ", " expected record type: "];
             if let Some((at, words)) = refused.iter().find_map(|w| message.find(*w).map(|at| (at, *w)))
@@ -590,6 +603,20 @@ mod tests {
                 ),
             ),
             ("42804", "UNION types integer and text cannot be matched", ("UNION types integer and text cannot be matched", None, None)),
+            (
+                "428C9",
+                "cannot insert a non-DEFAULT value into column \"g\": it is an identity column defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)",
+                (
+                    "cannot insert a non-DEFAULT value into column \"g\"",
+                    Some("Column \"g\" is an identity column defined as GENERATED ALWAYS."),
+                    Some("Use OVERRIDING SYSTEM VALUE to override."),
+                ),
+            ),
+            (
+                "428C9",
+                "column \"g\" can only be updated to DEFAULT: it is a generated column",
+                ("column \"g\" can only be updated to DEFAULT", Some("Column \"g\" is a generated column."), None),
+            ),
             ("XX000", "a (HINT: b", ("a (HINT: b", None, None)),
         ] {
             assert_eq!(parts(code, message), (s(want.0), want.1.map(s), want.2.map(s)), "{message}");
