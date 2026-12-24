@@ -438,7 +438,8 @@ async fn a_copy_resumes_verifies_follows_retention_and_restores() {
     // Retention reaches the copy with the next one, whatever is read from a
     // bucket of the same name and prefix at another store.
     let mut elsewhere = copied.clone();
-    elsewhere.endpoint.port ^= 1;
+    // Not another port here, which may be that of a parallel test's store.
+    elsewhere.endpoint.host = "elsewhere.invalid".to_string();
     let _read_there = super::PinnedSnapshot::new(&elsewhere, "snap-of-another-store");
     site.note(3).await;
     site.service.rollover_now().await.unwrap();
