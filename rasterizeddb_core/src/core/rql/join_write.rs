@@ -228,37 +228,46 @@ fn alias_of(query: &str, relation: &crate::core::rql::lock_set::RelationRef) -> 
     }
 }
 
-/// The names what `query` reads goes by in it, at any depth: `a.` before a
-/// column means this query's `a` where it has one, whatever is called so
-/// around it.
+/// The names what `query` reads goes by in it: `a.` before a column means
+/// this query's `a` where it has one, whatever is called so around it. What a
+/// query further in reads is known in that one alone: `(SELECT count(*) FROM
+/// (SELECT v FROM a) z WHERE z.v < a.v)` compares with the `a` around it.
 pub(crate) fn own_relations(query: &str) -> Vec<String> {
-    let mut out: Vec<String> = crate::core::rql::lock_set::relation_references(query)
-        .iter()
-        .map(|relation| {
-            let name = || crate::core::sql_scan::last_name_segment(&relation.name).trim_matches('"').to_string();
-            alias_of(query, relation).unwrap_or_else(name)
-        })
-        .collect();
-    // `FROM (SELECT …) a`.
     let (toks, spans) = tokens_spanned(query);
-    let mut derived: Vec<bool> = Vec::new();
+    let mut out = Vec::new();
+    // Where the queries further in are, and for each open parenthesis whether
+    // it opens one, and one that is a relation: `FROM (SELECT …) a`.
+    let mut inner: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut open: Vec<(usize, bool, bool)> = Vec::new();
     for i in 0..toks.len() {
         match &toks[i] {
-            Tok::Punct('(') => derived.push(
-                i > 0
+            Tok::Punct('(') => {
+                let opens = ["SELECT", "WITH", "VALUES"].iter().any(|k| toks.get(i + 1).is_some_and(|t| is_kw(t, k)));
+                let relation = i > 0
+                    && !open.iter().any(|(_, query, _)| *query)
                     && (["FROM", "JOIN", "LATERAL"].iter().any(|k| is_kw(&toks[i - 1], k))
                         || (toks[i - 1] == Tok::Punct(',')
-                            && crate::core::rql::subquery::after_comma_in_from_list(query, spans[i].start))),
-            ),
+                            && crate::core::rql::subquery::after_comma_in_from_list(query, spans[i].start)));
+                open.push((spans[i].start, opens, relation));
+            }
             Tok::Punct(')') => {
-                if derived.pop() == Some(true) {
-                    let at = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| is_kw(t, "AS")));
-                    if let Some(Tok::Word { text, quoted }) = toks.get(at) {
-                        out.push(column_key(text, *quoted));
-                    }
+                let Some((start, opens, relation)) = open.pop() else { continue };
+                if opens {
+                    inner.push(start..spans[i].start);
+                }
+                let at = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| is_kw(t, "AS")));
+                if relation && let Some(Tok::Word { text, quoted }) = toks.get(at) {
+                    out.push(column_key(text, *quoted));
                 }
             }
             _ => {}
+        }
+    }
+    let functions = crate::core::rql::lock_set::function_references(query);
+    for relation in crate::core::rql::lock_set::relation_references(query).into_iter().chain(functions) {
+        if !inner.iter().any(|query| query.contains(&relation.span.start)) {
+            let name = || crate::core::sql_scan::last_name_segment(&relation.name).trim_matches('"').to_string();
+            out.push(alias_of(query, &relation).unwrap_or_else(name));
         }
     }
     out
@@ -551,6 +560,23 @@ mod tests {
 
     fn table(name: &str, label: &str) -> (Option<String>, String) {
         (Some(name.to_string()), label.to_string())
+    }
+
+    #[test]
+    fn what_a_query_reads_is_its_own_at_its_level() {
+        for (query, own) in [
+            ("SELECT max(v) FROM a", vec!["a"]),
+            ("SELECT max(v) FROM public.a x, \"B\" JOIN c AS y ON true", vec!["B", "x", "y"]),
+            ("SELECT count(*) FROM (SELECT v FROM a) z WHERE z.v < a.v", vec!["z"]),
+            ("SELECT (SELECT max(v) FROM a) + a.v FROM b, (SELECT 1 FROM c) AS d", vec!["b", "d"]),
+            ("WITH q AS (SELECT v FROM a) SELECT a.v FROM q", vec!["q"]),
+            ("SELECT g.x FROM (b JOIN c ON b.id = c.id), generate_series(1, 2) g(x)", vec!["b", "c", "g"]),
+            ("SELECT a.v", vec![]),
+        ] {
+            let mut found = own_relations(query);
+            found.sort();
+            assert_eq!(found, own, "{query}");
+        }
     }
 
     #[test]

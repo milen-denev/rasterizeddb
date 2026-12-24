@@ -561,6 +561,8 @@ async fn a_merges_values_read_the_tables_as_they_were() {
         ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM ak WHERE ak.id = t.id)", "", "1|1;2|1;3|1"),
         ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM sw WHERE sw.n = t.v)", "", "1|1;2|0;3|1"),
         ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM sw WHERE sw.id > 1)", "", "1|4;2|4;3|4"),
+        ("MATCHED THEN UPDATE SET v = (SELECT count(*) FROM (SELECT v FROM ak t) z WHERE z.v <= t.v)", "", "1|1;2|3;3|2"),
+        ("MATCHED THEN UPDATE SET v = (SELECT max(q.id) + sw.n FROM (SELECT * FROM sw) q)", "", "1|7;2|6;3|8"),
         ("MATCHED THEN UPDATE SET v = 100 RETURNING t.id, (SELECT max(v) FROM ak)", "1|20;2|20;3|20", "1|100;2|100;3|100"),
     ] {
         ok(&db, &mut s, "DELETE FROM ak WHERE id > 0").await;
