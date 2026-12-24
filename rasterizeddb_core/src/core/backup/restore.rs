@@ -128,7 +128,12 @@ pub async fn run(
     }
     let mut cleanup = CleanupOnDrop::arm(&staging);
 
-    let (report, in_place_locations) = build(client, config, &staging, target, target_dir).await?;
+    let mut pin = None;
+    let built = build(client, config, &staging, target, target_dir, &mut pin).await;
+    if let Some(pin) = pin {
+        pin.release().await;
+    }
+    let (report, in_place_locations) = built?;
 
     // A table restored with a seventeen-byte NUMERIC field gets its fence
     // before the directory appears: the flag is written outside the log, so
@@ -313,26 +318,7 @@ fn restored_location_dir(key: &str) -> String {
     )
 }
 
-/// Assembles the restore in `target_dir`, which is the staging directory.
-///
-/// `final_dir` is only used for messages, so they name the place the operator
-/// asked for rather than the scratch directory they never see — and for the
-/// paths the restored pool files name, which must be true after the rename.
-///
-/// Returns, with the report, the storage locations an in-place restore still
-/// has to copy into place: `(staged directory, destination)`.
-async fn build(
-    client: &BackupClient,
-    config: &BackupConfig,
-    target_dir: &Path,
-    target: RecoveryTarget,
-    final_dir: &Path,
-) -> io::Result<(RestoreReport, Vec<(PathBuf, PathBuf)>)> {
-    // One GET decides the whole plan: which snapshot, which segments, where to
-    // stop. This is what the manifest exists for.
-    // Under the gate until the snapshot is chosen, and that one pinned until
-    // this returns: retention removes it, and the bundles it needs, no sooner.
-    let gate = super::retention_gate().read().await;
+async fn read_catalogue(client: &BackupClient, config: &BackupConfig) -> io::Result<Manifest> {
     let manifest_key = config.key(manifest::MANIFEST_KEY);
     let stored = client.get_object(&manifest_key).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -348,15 +334,46 @@ async fn build(
             e
         }
     })?;
-    let manifest = client.open_catalogue(&stored).await?;
+    client.open_catalogue(&stored).await
+}
 
+/// Assembles the restore in `target_dir`, which is the staging directory.
+///
+/// `final_dir` is only used for messages, so they name the place the operator
+/// asked for rather than the scratch directory they never see — and for the
+/// paths the restored pool files name, which must be true after the rename.
+///
+/// Returns, with the report, the storage locations an in-place restore still
+/// has to copy into place: `(staged directory, destination)`.
+async fn build(
+    client: &BackupClient,
+    config: &BackupConfig,
+    target_dir: &Path,
+    target: RecoveryTarget,
+    final_dir: &Path,
+    pin: &mut Option<super::pins::ReadPin>,
+) -> io::Result<(RestoreReport, Vec<(PathBuf, PathBuf)>)> {
+    // One GET decides the whole plan: which snapshot, which segments, where to
+    // stop. This is what the manifest exists for.
+    // Under the gate until the snapshot is chosen, and that one pinned until
+    // this returns: retention removes it, and the bundles it needs, no sooner.
+    // The catalogue used is one read after the pin was there to be seen, which
+    // is what holds off another server's retention (`pins`).
+    let gate = super::retention_gate().read().await;
+    let manifest = loop {
+        let manifest = read_catalogue(client, config).await?;
+        let Some(id) = manifest.snapshot_for(&target).map(|s| s.id.clone()) else { break manifest };
+        if pin.as_ref().is_some_and(|pin| pin.is_of(&id)) {
+            break manifest;
+        }
+        *pin = Some(super::pins::ReadPin::new(client, config, &id).await);
+    };
     let snapshot = manifest.snapshot_for(&target).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             describe_no_snapshot(&manifest, &target),
         )
     })?;
-    let _pinned = super::PinnedSnapshot::new(config, &snapshot.id);
     drop(gate);
     // Refused before anything is downloaded or deleted: these become paths a
     // restore writes into, copies out of and removes.

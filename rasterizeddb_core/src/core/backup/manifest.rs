@@ -1133,6 +1133,24 @@ impl Manifest {
     }
 }
 
+/// What a retention pass took out of the catalogue ([`Manifest::retire`]).
+pub(super) struct Retired {
+    pub(super) snapshots: Vec<SnapshotEntry>,
+    segments: Vec<SegmentEntry>,
+    fences: Vec<ArchivedFence>,
+    marks: Vec<super::marks::BackupMark>,
+    sidecars: Vec<SidecarShipment>,
+    /// Object keys to delete.
+    pub(super) doomed: Vec<String>,
+}
+
+/// Removes what `keep` declines from `list`, and returns it.
+fn take_out<T>(list: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> Vec<T> {
+    let (kept, out) = std::mem::take(list).into_iter().partition(keep);
+    *list = kept;
+    out
+}
+
 /// What a retention pass decided.
 pub struct RetentionPlan {
     /// Snapshots to keep, newest first.
@@ -1146,6 +1164,56 @@ pub struct RetentionPlan {
 }
 
 impl Manifest {
+    /// Applies [`Self::plan_retention_with`] to this catalogue. `None` when
+    /// it removes nothing.
+    pub(super) fn retire(
+        &mut self,
+        keep: usize,
+        changes: usize,
+        pinned: &std::collections::HashSet<String>,
+    ) -> Option<Retired> {
+        let plan = self.plan_retention_with(keep, changes, pinned);
+        if plan.doomed.is_empty() {
+            return None;
+        }
+        let survives = |s: &SnapshotEntry| plan.snapshots.iter().any(|kept| kept.id == s.id);
+        let snapshots = take_out(&mut self.snapshots, survives);
+        self.snapshots = plan.snapshots;
+        let needed: std::collections::HashSet<String> = plan.segments.iter().map(|s| s.key.clone()).collect();
+        let segments = take_out(&mut self.segments, |s| needed.contains(&s.key));
+        self.segments = plan.segments;
+        // A fence goes with the bundle it is in: one whose bundle no
+        // survivor replays is behind every snapshot kept.
+        let kept: std::collections::HashSet<u64> = self.segments.iter().map(|s| s.sequence).collect();
+        let fences = take_out(&mut self.fences, |f| kept.contains(&f.segment_sequence));
+        // A mark no snapshot kept can be restored to goes with them.
+        let served: Vec<String> =
+            self.marks.iter().filter(|m| self.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
+        let marks = take_out(&mut self.marks, |m| served.contains(&m.name));
+        // A sidecar shipment below every kept snapshot's first sequence
+        // is applied by no restore: each starts from its snapshot's
+        // full shipment, which is at or above it.
+        let floors: Option<Vec<u64>> = self.snapshots.iter().map(|s| s.first_segment_sequence).collect();
+        let sidecars = match floors.and_then(|f| f.into_iter().min()) {
+            Some(floor) => take_out(&mut self.sidecars, |s| s.sequence >= floor),
+            None => Vec::new(),
+        };
+        let mut doomed = plan.doomed;
+        doomed.extend(sidecars.iter().map(|s| s.key.clone()));
+        Some(Retired { snapshots, segments, fences, marks, sidecars, doomed })
+    }
+
+    /// Undoes [`Self::retire`], whatever was added since.
+    pub(super) fn put_back(&mut self, retired: Retired) {
+        self.snapshots.extend(retired.snapshots);
+        self.snapshots = self.snapshots_newest_first().into_iter().cloned().collect();
+        self.segments.extend(retired.segments);
+        self.segments = self.segments_ordered().into_iter().cloned().collect();
+        self.fences.splice(0..0, retired.fences);
+        self.marks.splice(0..0, retired.marks);
+        self.sidecars.splice(0..0, retired.sidecars);
+    }
+
     /// Decides what retention would remove, without removing it.
     ///
     /// Separated from the deletion so the rule can be tested without a network:
