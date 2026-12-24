@@ -130,6 +130,13 @@ pub fn on_keys(e: &mut Expr, columns: &Folded) -> Result<(), String> {
     for child in e.children_mut() {
         on_keys(child, columns)?;
     }
+    // Its two comparisons may differ.
+    if let Expr::Between { expr, low, high, .. } = &*e
+        && by(expr, columns)? != Some(By::Bytes)
+        && (by(low, columns)? == Some(By::Bytes)) != (by(high, columns)? == Some(By::Bytes))
+    {
+        return Err("a BETWEEN with COLLATE \"C\" on one of its bounds".into());
+    }
     let mut sides: Vec<&mut Expr> = match e {
         Expr::Binary { op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, .. }
         | Expr::Between { .. }

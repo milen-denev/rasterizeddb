@@ -384,3 +384,74 @@ async fn a_subquery_of_a_write_over_partitions_runs_once() {
     ok(&db, &mut s, "DELETE FROM wo WHERE EXISTS (SELECT 1 FROM wo_src WHERE random() > 2)").await;
     assert_eq!(joined(ok(&db, &mut s, "SELECT count(*) FROM wo").await), ["29"]);
 }
+
+/// A write whose condition says `COLLATE "C"` finds the rows that are equal
+/// by their bytes, however it is spelled and whatever finds them: a scan, an
+/// index, the primary key, a join, a prepared statement or a function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut kinds = vec![("h", "id INT PRIMARY KEY, n TEXT COLLATE rdb_ci, m TEXT", ""), ("k", "id INT, n TEXT COLLATE rdb_ci, m TEXT", "")];
+    if cfg!(feature = "columnar") {
+        kinds.push(("c", "id INT PRIMARY KEY, n TEXT COLLATE rdb_ci, m TEXT", " USING columnar"));
+    }
+    for (k, columns, kind) in kinds {
+        let t = format!("wb_{k}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}){kind}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1,'x','x'), (2,'X','X'), (3,'y','y'), (4,'Y','Y')")).await;
+        for indexed in [false, true] {
+            if indexed {
+                ok(&db, &mut s, &format!("CREATE INDEX {t}_n ON {t} (n)")).await;
+            }
+            for (clause, ids) in [
+                ("n = 'X'", "1;2"),
+                (r#"n COLLATE "C" = 'X'"#, "2"),
+                (r#"'X' = n COLLATE "C""#, "2"),
+                (r#"n = 'X' COLLATE "C" AND id < 100"#, "2"),
+                (r#"n COLLATE "C" IN ('X', 'q')"#, "2"),
+                (r#"n COLLATE "C" <> 'X'"#, "1;3;4"),
+                (r#"n COLLATE "C" LIKE 'X%'"#, "2"),
+                (r#"n > 'X' COLLATE "C""#, "1;3;4"),
+                (r#"n COLLATE "C" BETWEEN 'X' AND 'Y'"#, "2;4"),
+                (r#"n COLLATE "C" = ANY (ARRAY['X'])"#, "2"),
+                (r#"n COLLATE "C" = upper(n)"#, "2;4"),
+                // Text made from the column, and text the collation is said
+                // of inside.
+                ("lower(n) = 'X'", "1;2"),
+                (r#"lower(n) = 'X' COLLATE "C" OR id = 4"#, "4"),
+                (r#"(n COLLATE "C") || 'a' = 'Xa'"#, "2"),
+                (r#"coalesce(n COLLATE "C", 'q') = 'X'"#, "2"),
+                (r#"n = 'X' || ('' COLLATE "C")"#, "2"),
+            ] {
+                for write in [format!("UPDATE {t} SET m = 'z' WHERE {clause}"), format!("DELETE FROM {t} WHERE {clause}")] {
+                    ok(&db, &mut s, "BEGIN").await;
+                    let found = cells(&db, &mut s, &format!("WITH w AS ({write} RETURNING id) SELECT id FROM w ORDER BY id")).await;
+                    ok(&db, &mut s, "ROLLBACK").await;
+                    assert_eq!(found.join(";"), ids, "{write}, indexed {indexed}");
+                }
+            }
+        }
+        ok(&db, &mut s, &format!(r#"PREPARE wd_{k}(text) AS DELETE FROM {t} WHERE n COLLATE "C" = $1"#)).await;
+        ok(&db, &mut s, &format!("EXECUTE wd_{k}('X')")).await;
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id FROM {t} ORDER BY id")).await, ["1", "3", "4"], "{k}");
+    }
+
+    // By the primary key, in a join and in a function's body.
+    ok(&db, &mut s, "CREATE TABLE wk (n TEXT COLLATE rdb_ci PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO wk VALUES ('x', 1), ('y', 2)").await;
+    ok(&db, &mut s, r#"DELETE FROM wk WHERE n COLLATE "C" = 'X'"#).await;
+    ok(&db, &mut s, r#"UPDATE wk SET v = 5 WHERE n = 'Y' COLLATE "C""#).await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM wk ORDER BY v").await, ["x,1", "y,2"]);
+    ok(&db, &mut s, "INSERT INTO wb_h VALUES (2, 'X', 'X')").await;
+    ok(&db, &mut s, r#"UPDATE wb_h SET m = 'q' FROM wk WHERE wb_h.n COLLATE "C" = wk.n"#).await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, m FROM wb_h ORDER BY id").await, ["1,q", "2,X", "3,q", "4,Y"]);
+    ok(
+        &db,
+        &mut s,
+        r#"CREATE FUNCTION wf() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM wb_h WHERE n COLLATE "C" = 'Y'; END $$"#,
+    )
+    .await;
+    ok(&db, &mut s, "SELECT wf()").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM wb_h ORDER BY id").await, ["1", "2", "3"]);
+}

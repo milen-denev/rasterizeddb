@@ -1043,6 +1043,79 @@ fn is_by_the_bytes(toks: &[Tok]) -> bool {
         && depth_split(&toks[4..toks.len() - 1], &|t, _, _| t.is_keyword("else") || t.is_keyword("when")).len() == 1
 }
 
+/// Whether `toks` is text under an explicit `COLLATE "C"`: such a `CASE`, or
+/// text made from one (`c COLLATE "C" || 'x'`), which PostgreSQL gives the
+/// same collation.
+fn explicitly_bytes(toks: &[Tok]) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
+    let mut toks = unwrapped(toks);
+    if let Some((Tok::Sym(cast), before)) = toks.split_last()
+        && cast.starts_with("::")
+    {
+        toks = unwrapped(before);
+    }
+    if !toks.iter().any(|t| t.is_keyword("case")) {
+        return Ok(false);
+    }
+    if is_by_the_bytes(toks) {
+        return Ok(true);
+    }
+    let mut inner = toks;
+    let mut pieces = depth_split(toks, &|t, _, _| t.is_keyword(CONCAT));
+    if pieces.len() == 1 {
+        let call = matches!(toks, [Tok::Word(name), Tok::LPar, ..] if TEXT_CALLS.iter().any(|c| name.eq_ignore_ascii_case(c)))
+            && closing(toks, 1) == Some(toks.len() - 1);
+        if !call {
+            return Ok(false);
+        }
+        inner = &toks[2..toks.len() - 1];
+        pieces = depth_split(inner, &|t, _, _| matches!(t, Tok::Comma));
+    }
+    for (start, end) in pieces {
+        if explicitly_bytes(&inner[start..end])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The same of what a column is compared with: an `IN` list with one such
+/// item is all compared so. `Err` for a `BETWEEN` with one such bound, whose
+/// two comparisons differ.
+fn compared_with_bytes(right: &[Tok], op: &str) -> Result<bool, String> {
+    if !right.iter().any(|t| t.is_keyword("case")) {
+        return Ok(false);
+    }
+    match op {
+        "in" => {
+            let Some(close) = matches!(right.first(), Some(Tok::LPar)).then(|| closing(right, 0)).flatten() else {
+                return explicitly_bytes(right);
+            };
+            for (start, end) in depth_split(&right[1..close], &|t, _, _| matches!(t, Tok::Comma)) {
+                if explicitly_bytes(&right[1..close][start..end])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "between" => {
+            let start = usize::from(right.first().is_some_and(|t| t.is_keyword("symmetric")));
+            let body = &right[start..];
+            let mut said = Vec::new();
+            for (from, to) in depth_split(body, &|t, _, _| t.is_keyword("and")) {
+                said.push(explicitly_bytes(&body[from..to])?);
+            }
+            match (said.contains(&true), said.contains(&false)) {
+                (true, true) => Err("BETWEEN with COLLATE \"C\" on one of its bounds, over a column with a \
+                                     case-insensitive collation, is not supported yet"
+                    .to_string()),
+                (all, _) => Ok(all),
+            }
+        }
+        _ => explicitly_bytes(right),
+    }
+}
+
 /// Whether `toks` ends in a cast to a text type, `a::text`, which the lexer
 /// gives as one symbol.
 fn casts_to_text(toks: &[Tok]) -> bool {
@@ -1069,9 +1142,14 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
     };
     let (left, right) = (&toks[..op_start], &toks[op_end..]);
     let (l, r) = (ci_column(left, schema), ci_column(right, schema));
+    // An explicit `COLLATE "C"` on either side outranks a column's own.
+    let by_the_bytes = explicitly_bytes(left)? || compared_with_bytes(right, &op)?;
     if l.is_none() && r.is_none() {
         if (op == "~" || op == "similar") && (reads_ci(left, schema) || reads_ci(right, schema)) {
             return Err(regex_refused());
+        }
+        if by_the_bytes {
+            return Ok(render(toks));
         }
         // Text made from such a column is text under the column's
         // collation (`name || '!' = 'BOB!'` and `COALESCE(name, '') LIKE
@@ -1108,7 +1186,7 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
     }
     // An explicit `COLLATE "C"` on the other side: the column's bytes, in a
     // form no pass moves onto its key.
-    if is_by_the_bytes(left) || is_by_the_bytes(right) {
+    if by_the_bytes {
         let bytes = |side: &[Tok], ci: bool| {
             if ci { vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))] } else { render(side) }
         };
@@ -1334,6 +1412,13 @@ mod tests {
         assert_eq!(r("name = 'Q' AND code = ANY(ARRAY['Q'])"), "__ci_name = 'q' AND code = ANY(ARRAY['Q'])");
         // An explicit byte collation outranks the column's.
         assert_eq!(r("name = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN name END) = ( CASE WHEN TRUE THEN 'Q' END )");
+        assert_eq!(r("lower(name) = (CASE WHEN TRUE THEN 'Q' END)"), "lower(name) = (CASE WHEN TRUE THEN 'Q' END)");
+        assert_eq!(r("(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'"), "(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'");
+        assert_eq!(
+            r("name IN ('x', (CASE WHEN TRUE THEN 'Q' END))"),
+            "(CASE WHEN TRUE THEN name END) IN ( 'x' , ( CASE WHEN TRUE THEN 'Q' END ) )"
+        );
+        assert!(rewrite("name BETWEEN (CASE WHEN TRUE THEN 'a' END) AND 'b'", &schema()).is_err());
         // Text made from the column is compared under its collation.
         assert_eq!(r("upper(name) = 'BOB'"), "__rdb_ci_key( upper ( name ) ) = 'bob'");
         assert_eq!(r("COALESCE(name, '') NOT LIKE '%OB'"), "__rdb_ci_key( COALESCE ( name , '' ) ) NOT LIKE '%ob'");
