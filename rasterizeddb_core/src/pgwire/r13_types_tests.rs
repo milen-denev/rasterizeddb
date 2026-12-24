@@ -125,3 +125,35 @@ async fn arrays_of_two_kinds_are_named_as_declared() {
     ])
     .await;
 }
+
+/// A variable or a record's field that is a `regclass` is compared as the
+/// oid and shown, joined to a text and stored in one as the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_identifier_in_a_body_is_its_name_and_its_oid() {
+    in_order(&[""], &[
+        ("create table rv(a int, b int)", ""),
+        ("create table rl(who text, o bigint)", ""),
+        ("create type vmood as enum ('x')", ""),
+        ("create function rv_name(c regclass) returns text language plpgsql as $$ begin return 'n:' || c; end $$", ""),
+        ("create function rv_count(c regclass) returns bigint language plpgsql as $$ declare n bigint; begin select count(*) into n from pg_attribute where attrelid = c and attnum > 0; return n; end $$", ""),
+        ("do $$ declare r record; begin for r in select 'rv'::regclass as c loop insert into rl values (r.c, 1), (r.c::text, 2), ('x' || r.c, 3), (format('%s', r.c), 4); end loop; end $$", ""),
+        ("do $$ declare r record; n int; begin for r in select 'rv'::regclass as c loop select count(*) into n from pg_attribute where attrelid = r.c and attnum > 0; insert into rl values ('n', n); execute 'insert into rl select ''e'', count(*) from ' || r.c; end loop; end $$", ""),
+        ("do $$ declare r record; n int; begin for r in select oid::regclass as c from pg_class where relname = 'rv' loop select count(*) into n from pg_attribute where attrelid = r.c and attnum > 0; insert into rl values (r.c, n); end loop; end $$", ""),
+        ("do $$ declare c regclass; n int; begin c := 'rv'; select count(*) into n from pg_attribute where attrelid = c and attnum > 0; if c = 'rv'::regclass then insert into rl values (c, n); end if; end $$", ""),
+        ("do $$ declare c regclass := 'rv'; o oid; begin select 'rl'::regclass into c; o := c; insert into rl values (c, case when o = c then 7 end); end $$", ""),
+        ("do $$ declare r record; begin for r in select 'int4'::regtype as c, 'vmood'::regtype as m loop insert into rl values (r.c, case when r.c = 'int4'::regtype then 8 end), (r.m, 9); end loop; end $$", ""),
+        ("do $$ declare o oid; begin o := 1259; insert into rl values (o, 10), (o::regclass, 11); end $$", ""),
+        ("do $$ declare c regclass; begin c := 'nosuch'; end $$", "!42P01 relation \"nosuch\" does not exist"),
+        ("select who, o from rl where who not in ('n', 'e') or o < 9", "rv|1 / rv|2 / xrv|3 / rv|4 / n|2 / e|0 / rv|2 / rv|2 / rl|7 / integer|8 / vmood|9 / 1259|10 / pg_class|11"),
+        ("select rv_name('rv'), rv_count('rv')", "n:rv|2"),
+        ("begin", ""),
+        ("declare k cursor for select 'rv'::regclass as c, 1 as n", ""),
+        ("fetch k", "rv|1"),
+        ("commit", ""),
+        ("insert into rl values ('rv'::regclass, 20), ('int4'::regtype, 21) returning who", "rv / integer"),
+        ("update rl set who = 'rl'::regclass where o = 20 returning who", "rl"),
+        ("select pg_typeof(n) from (select who::name as n from rl) q limit 1", "name"),
+        ("with q as (select 'a'::name as n) select pg_typeof(n) from q", "name"),
+    ])
+    .await;
+}

@@ -1965,6 +1965,9 @@ tokio::task_local! {
     /// Set while a statement runs for another one, its reply going to a
     /// buffer rather than the client (see [`hold_reply`]).
     static INTERNAL_RUN: ();
+    /// Whether what it answers is passed on to a client as it is, and not
+    /// read by what runs it ([`keeps_oids`]).
+    static PASSED_ON: bool;
 }
 
 tokio::task_local! {
@@ -2171,7 +2174,18 @@ async fn view_calls_refusal(
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
-    INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
+    PASSED_ON.scope(false, INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut))).await
+}
+
+/// [`internal_run`] of a query whose rows are the client's, a cursor's.
+async fn internal_run_passed_on<F: std::future::Future>(fut: F) -> F::Output {
+    internal_run(PASSED_ON.scope(true, fut)).await
+}
+
+/// Whether a `regclass` the running query gives stays the oid: what reads it
+/// is a statement of a body, not a client that is shown a name.
+pub(crate) fn keeps_oids() -> bool {
+    runs_for_another() && !PASSED_ON.try_with(|passed| *passed).unwrap_or(false)
 }
 
 /// Whether what runs now is a statement run for another ([`internal_run`]).

@@ -1638,7 +1638,7 @@ fn divides_a_constant_by_zero(query: &str) -> bool {
 async fn columns_alone(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Option<(Vec<(String, DbType)>, Vec<u8>)> {
     let Ok(Some((fields, true))) = describe_query(database, query).await else { return None };
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
-    let sent = internal_run(describing(database, query, tx, send_row_description(&mut sink, &fields, &[]))).await;
+    let sent = internal_run_passed_on(describing(database, query, tx, send_row_description(&mut sink, &fields, &[]))).await;
     let said = sink.into_inner();
     (sent.is_ok() && !fields.is_empty() && said.first() == Some(&b'T')).then(|| (fields, said[5..].to_vec()))
 }
@@ -1719,7 +1719,7 @@ where
     let (ran, late) = FILL
         .scope(
             fill.clone(),
-            internal_run(crate::core::row::late_error::watching(run_query(database, state, &mut sink, query))),
+            internal_run_passed_on(crate::core::row::late_error::watching(run_query(database, state, &mut sink, query))),
         )
         .await;
     let early = std::mem::take(&mut state.cursor_failure).flatten();
@@ -2034,7 +2034,7 @@ where
         let error_text = std::mem::take(&mut state.error_text);
         let mut sink = std::io::Cursor::new(Vec::<u8>::new());
         state.hold_portal = true;
-        let ran = internal_run(run_portal(database, state, &mut sink, &payload)).await;
+        let ran = internal_run_passed_on(run_portal(database, state, &mut sink, &payload)).await;
         state.hold_portal = false;
         state.error_text = error_text;
         ran?;

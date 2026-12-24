@@ -32,7 +32,7 @@ pub(super) fn type_of_oid(oid: u32) -> String {
         crate::core::rql::catalog_model::format_type(i64::from(oid), None)
             .filter(|t| !t.starts_with(RECORD) && (t.ends_with("[]") || cast_target(t).is_some()))
     };
-    cast_of_oid(oid).map(str::to_string).or_else(named).unwrap_or_default()
+    cast_of_oid(oid).or_else(|| reg_variables::type_of(oid)).map(str::to_string).or_else(named).unwrap_or_default()
 }
 
 /// Whether the variable `name` is a row.
@@ -250,6 +250,11 @@ pub(super) async fn fit(
     value: Option<String>,
 ) -> io::Result<Result<Option<String>, Failure>> {
     let Some(v) = value.as_deref() else { return Ok(Ok(None)) };
+    if reg_variables::is_shown_as_text(ty) || reg_variables::is_shown_as_text(from) {
+        if let Some(held) = Box::pin(reg_variables::assigned(database, state, ty, from, v)).await? {
+            return Ok(held);
+        }
+    }
     if ty.is_empty() || ty == RECORD || ty.ends_with(']') {
         return Ok(Ok(value));
     }
@@ -602,6 +607,7 @@ pub(super) async fn place_row(
     types: &[u32],
     row: Option<Vec<Option<String>>>,
 ) -> io::Result<Result<(), Failure>> {
+    let row = row.map(|row| reg_variables::names_in(database, types, row));
     if let [target] = targets
         && is_row(vars, target)
     {
@@ -628,13 +634,6 @@ pub(super) async fn place_row(
         };
         if vars[at].1 == RECORD {
             return Ok(Err(("42601".into(), format!("record variable \"{target}\" cannot be part of a multiple-item INTO list"))));
-        }
-        if vars[at].1 == "regclass" {
-            // (An oid becomes the name of its relation there.)
-            if let Err(e) = assign_row(database, vars, std::slice::from_ref(target), &[], &[], Some(vec![value])) {
-                return Ok(Err(e));
-            }
-            continue;
         }
         let from = types.get(n).copied().map(type_of_oid).unwrap_or_default();
         let ty = vars[at].1.clone();
@@ -741,7 +740,7 @@ pub(super) async fn dynamic(
         };
         let types = given.types.into_iter().map(type_of_oid).chain(std::iter::repeat(String::new()));
         let values: Vec<String> =
-            given.rows.into_iter().next().unwrap_or_default().iter().zip(types).map(|(value, ty)| variable_literal(&ty, value)).collect();
+            given.rows.into_iter().next().unwrap_or_default().iter().zip(types).map(|(value, ty)| variable_literal(database, &ty, value)).collect();
         sql = match with_values(&sql, &values) {
             Ok(sql) => sql,
             Err(e) => return Ok(Err(e)),

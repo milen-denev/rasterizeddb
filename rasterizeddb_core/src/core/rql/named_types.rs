@@ -9,6 +9,8 @@
 //!   a `CASE`, a literal's under `DISTINCT` or in a `UNION`) is put out as
 //!   the name PostgreSQL shows; it was the number. A plain cast is
 //!   `reg_casts`'s.
+//! - One written into a text column (`INSERT … VALUES ('t'::regclass)`, `SET
+//!   c = 't'::regclass`) is the name, as PostgreSQL's assignment makes it.
 //!
 //! Before `reg_casts`, which writes the casts that say the types.
 
@@ -25,7 +27,97 @@ pub(crate) fn rewrite(database: &Database, sql: &str) -> Option<String> {
     if !typeof_call && !casts {
         return None;
     }
-    written(sql, &|name| wire_types::table(database, name), !crate::pgwire::runs_for_another())
+    if casts
+        && ["INSERT", "UPDATE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql.trim_start(), w))
+        && let Some(sql) = into_texts(sql, &|table| text_columns(database, table))
+    {
+        return Some(sql);
+    }
+    written(sql, &|name| wire_types::table(database, name), !crate::pgwire::keeps_oids())
+}
+
+/// The columns of the table `name`, in order, each with whether it is a text.
+fn text_columns(database: &Database, name: &str) -> Option<Vec<(String, bool)>> {
+    use crate::core::db_type::DbType;
+    let real = super::own_temporaries::real_name(name);
+    let view = database.schema_view(real.as_deref().unwrap_or(name))?;
+    let mut fields: Vec<_> =
+        view.schema().fields.iter().filter(|f| !f.is_deleted && !super::nullable::is_hidden(&f.name)).collect();
+    fields.sort_by_key(|f| f.write_order);
+    Some(fields.into_iter().map(|f| (f.name.clone(), f.db_type == DbType::STRING)).collect())
+}
+
+/// `sql`, an `INSERT` or an `UPDATE`, with each `x::regclass` and
+/// `x::regtype` it puts into a text column cast to `text`.
+fn into_texts(sql: &str, columns: &dyn Fn(&str) -> Option<Vec<(String, bool)>>) -> Option<String> {
+    let t = &super::whole_rows::Text::new(sql)?;
+    let end = t.t.len();
+    // A lone operand under the cast, and nothing around it.
+    let is_name = |l: usize, h: usize| {
+        let reg = |i: usize| t.is_any(i, &["regclass", "regtype"]);
+        if t.is(l, "CAST") {
+            return t.paren(l + 1) && t.t[l + 1].mate + 1 == h && reg(h - 2);
+        }
+        if h < l + 4 || !reg(h - 1) || t.text(h - 2) != ":" || t.text(h - 3) != ":" {
+            return false;
+        }
+        let (mut i, operand) = (l, h - 3);
+        while i < operand {
+            let dotted = i == l || t.text(i - 1) == "." || t.text(i) == "." || t.paren(i);
+            if !dotted {
+                return false;
+            }
+            i = t.next(i);
+        }
+        true
+    };
+    let insert = t.is(0, "INSERT") && t.is(1, "INTO");
+    let mut at = if insert { 2 } else { 1 };
+    if t.is(at, "ONLY") {
+        at += 1;
+    }
+    while t.text(at + 1) == "." {
+        at += 2;
+    }
+    let columns = columns(&t.name(at)?)?;
+    let is_text = |name: &str| columns.iter().any(|(c, text)| *text && c.eq_ignore_ascii_case(name));
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut cast = |h: usize| {
+        let past = t.t[h - 1].end;
+        edits.push((past, past, "::text".to_string()));
+    };
+    if insert && let Some(values) = t.find(at + 1, end, &["VALUES"]) {
+        let open = if t.is(at + 1, "AS") { at + 3 } else { at + 1 };
+        let texts: Vec<bool> = match t.paren(open) {
+            true => t.split(open + 1, t.t[open].mate).into_iter().map(|(l, _)| t.name(l).is_some_and(|n| is_text(&n))).collect(),
+            false => columns.iter().map(|(_, text)| *text).collect(),
+        };
+        let mut row = values + 1;
+        while t.paren(row) {
+            for ((l, h), text) in t.split(row + 1, t.t[row].mate).into_iter().zip(&texts) {
+                if *text && is_name(l, h) {
+                    cast(h);
+                }
+            }
+            row = t.t[row].mate + 1;
+            if t.text(row) != "," {
+                break;
+            }
+            row += 1;
+        }
+        at = row;
+    }
+    // An `UPDATE`'s list, or that of an `ON CONFLICT`.
+    if let Some(set) = t.find(at + 1, end, &["SET"]) {
+        let past = t.find(set + 1, end, &["FROM", "WHERE", "RETURNING"]).unwrap_or(end);
+        for (l, h) in t.split(set + 1, past) {
+            let value = l + 2;
+            if value < h && t.text(l + 1) == "=" && t.name(l).is_some_and(|n| is_text(&n)) && is_name(value, h) {
+                cast(h);
+            }
+        }
+    }
+    (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
 }
 
 /// [`rewrite`] over the relations `table` knows; `names`: what is put out is
@@ -112,6 +204,26 @@ mod tests {
             ("SELECT pg_typeof(id + 1), pg_typeof('a') FROM t", None),
         ] {
             assert_eq!(rewritten(sql).as_deref(), wanted, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_regclass_put_into_a_text_is_the_name() {
+        let table = |name: &str| {
+            (name == "x").then(|| vec![("a".to_string(), true), ("o".to_string(), false), ("b".to_string(), true)])
+        };
+        for (sql, wanted) in [
+            ("INSERT INTO x VALUES ('t'::regclass, 't'::regclass)", Some("INSERT INTO x VALUES ('t'::regclass::text, 't'::regclass)")),
+            (
+                "INSERT INTO public.x (o, b) VALUES ('t'::regclass, CAST('t' AS regclass)), (1, 'u') RETURNING b",
+                Some("INSERT INTO public.x (o, b) VALUES ('t'::regclass, CAST('t' AS regclass)::text), (1, 'u') RETURNING b"),
+            ),
+            ("UPDATE x SET o = 't'::regclass, b = 'int4'::regtype WHERE a = 't'", Some("UPDATE x SET o = 't'::regclass, b = 'int4'::regtype::text WHERE a = 't'")),
+            ("INSERT INTO x VALUES ('u' || 't'::regclass)", None),
+            ("INSERT INTO x VALUES ('t'::regclass::text)", None),
+            ("INSERT INTO y VALUES ('t'::regclass)", None),
+        ] {
+            assert_eq!(into_texts(sql, &table).as_deref(), wanted, "{sql}");
         }
     }
 
