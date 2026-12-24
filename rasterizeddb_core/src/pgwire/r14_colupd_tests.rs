@@ -161,6 +161,32 @@ async fn what_is_done_row_by_row_is_not_left_out() {
     store::taken_at_once_for_tests().lock().unwrap().remove("rb");
 }
 
+/// An expression that compares a case-insensitive column, or reads a column
+/// named as the engine names its own, reads it as on a row table.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expression_reads_what_it_compares() {
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("rc_row", ""), ("rc", "USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, n TEXT COLLATE rdb_ci, v INT, __k INT) {using}")).await;
+        let fill = format!("INSERT INTO {t} SELECT i, CASE i % 3 WHEN 0 THEN 'Abc' WHEN 1 THEN 'x' END, 0, 1 FROM generate_series(1, 600) i");
+        ok(&db, &mut s, &fill).await;
+        if !using.is_empty() {
+            move_now(&db, t).await;
+            as_many(&db, t, false);
+        }
+        let sums = format!("SELECT count(*) FILTER (WHERE v = 1), count(*) FILTER (WHERE v = 2), sum(v), count(n), sum(__k) FROM {t}");
+        let set = format!("UPDATE {t} SET v = CASE WHEN n = 'aBC' THEN 1 WHEN n IS NULL THEN 2 ELSE 3 END");
+        assert_eq!(said(&db, &mut s, &set).await, "UPDATE 600");
+        assert_eq!(line(&db, &mut s, &sums).await, "200|200|1200|400|600", "{t}");
+        assert_eq!(said(&db, &mut s, &format!("UPDATE {t} SET v = coalesce(__k, 0) + 9 WHERE n = 'ABC'")).await, "UPDATE 200");
+        assert_eq!(line(&db, &mut s, &sums).await, "0|200|3000|400|600", "{t}");
+        assert_eq!(direct(t), if using.is_empty() { 0 } else { 2 }, "{t}");
+    }
+    store::taken_at_once_for_tests().lock().unwrap().remove("rc");
+}
+
 /// A condition that answers anew chooses each row once, one the columnar
 /// engine does not compute is asked too, and an older snapshot, another
 /// writer and a restart find what they should.

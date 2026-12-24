@@ -208,12 +208,14 @@ pub(crate) async fn change<S: StorageIO>(
     let mut new = Assigned::of(&table.schema.fields, &live, updates, expressions);
     // What the expressions read of a row, with the flags and keys beside it.
     let mut read = vec![false; live.len()];
+    let mut asked = RowShape::of(&table.schema.fields);
     for f in expressions.iter().flat_map(|(_, e)| columns_of(e)) {
-        if let Some(k) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
-            read[k] = true;
+        // (By the shape: a comparison may read the key beside a column.)
+        let from = asked.all.iter().find(|(a, _)| a.write_order == f.write_order).map(|(_, from)| from);
+        if let Some(FromGroup::Column(k) | FromGroup::IsNull(k) | FromGroup::Key(k, _)) = from {
+            read[*k] = true;
         }
     }
-    let mut asked = RowShape::of(&table.schema.fields);
     asked.all.retain(|(f, from)| match from {
         FromGroup::Column(k) | FromGroup::IsNull(k) | FromGroup::Key(k, _) => read[*k],
         FromGroup::Nothing => !f.is_deleted,

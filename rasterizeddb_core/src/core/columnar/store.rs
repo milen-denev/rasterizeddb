@@ -2019,7 +2019,7 @@ impl Named {
 /// that `named` names.
 async fn rows_named<S: StorageIO>(table: &Table<S>, named: &mut Named, visibility: &Visibility) -> io::Result<Vec<super::exec::Hits>> {
     let every = seen(table, visibility).await?.into_iter().map(|(g, gone)| {
-        let left = (0..g.rows as usize).map(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i))).collect();
+        let left: Vec<bool> = (0..g.rows as usize).map(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i))).collect();
         (g, left, gone)
     });
     only_named(table, every, named).await
