@@ -2761,6 +2761,18 @@ pub(super) enum Firing {
     With { defs: Vec<crate::core::rql::cte::CteDef>, rest: String },
 }
 
+impl Firing {
+    /// Whether a trigger is asked for each new row before it is stored.
+    pub(super) fn changes_new_rows(&self) -> bool {
+        match self {
+            Firing::Table { triggers: Ok(all), .. } => {
+                all.iter().any(|(t, _)| t.row_level && t.timing == triggers::Timing::Before && t.events.contains(&Event::Insert))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// [`triggered_write`], when the table has a trigger for what `stmt` does.
 /// One with triggers for other events only is written as any other table is:
 /// run again as a statement of its own, its text, which holds the role's

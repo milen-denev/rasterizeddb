@@ -1535,3 +1535,40 @@ async fn a_moved_row_is_asked_again_after_the_triggers_where_it_goes() {
     assert_eq!(column(&db, &mut s, "SELECT v FROM p2 ORDER BY id").await, ["10", "11"]);
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p1").await, ["0"]);
 }
+
+/// An `UPDATE` returns its rows before they move: one that moves a row past a
+/// trigger that may change it is refused, whole, and no other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_trigger_may_change_as_it_moves_is_not_returned() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id INT, k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 50; RETURN NEW; END $$",
+        "CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "UPDATE p SET k = 2 WHERE id = 1 RETURNING v",
+        "UPDATE p SET k = id RETURNING v",
+        "UPDATE w SET k = 2 WHERE id = 1 RETURNING v",
+        // (Its value is worked out by a function that is run first.)
+        "UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("RETURNING"), "{sql}: {e}");
+        assert_eq!(column(&db, &mut s, "SELECT v FROM p1 ORDER BY id").await, ["1", "2"], "{sql}");
+        assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p").await, ["2"], "{sql}");
+    }
+    // It stays, it goes where no trigger is, or nothing of it is returned.
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 1, v = 7 WHERE id = 1 RETURNING v").await, ["7"]);
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 3 WHERE id = 1 RETURNING v").await, ["7"]);
+    ok(&db, &mut s, "UPDATE p SET k = 2 WHERE id = 2").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2").await, ["50"]);
+}

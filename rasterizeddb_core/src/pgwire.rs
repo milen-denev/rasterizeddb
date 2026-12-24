@@ -11974,10 +11974,8 @@ fn express_for(
 fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str, run: &mut PreparedRun) -> Option<Vec<u8>> {
     let (plan, literals) = run.express.as_ref()?;
     // A policy that reads statements sees them on the statement's path;
-    // a statement a guard refuses is refused there, with its message. So is
-    // one whose rights have changed since they were asked.
+    // a statement a guard refuses is refused there, with its message.
     if crate::core::policy_hooks::installed()
-        || state.rights_seen.is_some_and(|seen| crate::core::rql::privileges::settled_generation(database) != seen)
         || state.partition_internal
         || catalogue_guard(state, query).is_some()
         || crate::core::column_crypto::guard(database, query).is_err()
@@ -11996,6 +11994,12 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
         run.express = None;
         return None;
     };
+    // Asked once the row is read, since the lane holds no lock that a change
+    // of its rights would wait for: the statement's own path answers then.
+    if state.rights_seen.is_some_and(|seen| crate::core::rql::privileges::settled_generation(database) != seen) {
+        run.express = None;
+        return None;
+    }
     state.statement_failed = false;
     state.statement_error = None;
     state.statement_sqlstate = None;
@@ -14435,6 +14439,7 @@ where
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
+            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
@@ -14446,6 +14451,7 @@ where
         Some(Ok(answer)) => {
             crate::core::rql::prepared::note_rewritten();
             state.through = through;
+            state.moved = moved;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
@@ -14615,6 +14621,7 @@ where
             }
             state.names_resolved = resolved;
             state.through = through;
+            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(locks) => locks,
@@ -14954,6 +14961,7 @@ where
                 Ok(trigger_exec::RanCalls::Wrote) => {
                     state.names_resolved = resolved;
                     state.through = through;
+                    state.moved = moved;
                     return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
                 }
                 Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15144,12 +15152,12 @@ where
     // A function of the database that returns a set, called in a select list,
     // in the FROM list its rows are read from.
     let set_calls;
-    let moved = if crate::core::rql::functions::has_functions(database) {
+    let called = if crate::core::rql::functions::has_functions(database) {
         Box::pin(crate::core::rql::functions::set_calls(database, stmt, state.current_tx())).await
     } else {
         Ok(None)
     };
-    let stmt = match moved {
+    let stmt = match called {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -15170,6 +15178,7 @@ where
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
             state.through = through;
+            state.moved = moved;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15706,7 +15715,9 @@ where
         }
     }
     if let Some(moved) = moved.as_ref().filter(|_| !of_no_partition) {
-        Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await;
+        if let Err((code, message)) = Box::pin(moved.hold(database, state, stmt, &mut rls_checks)).await {
+            return fail_statement(state, stream, &code, &message).await;
+        }
     }
     // A `RETURNING` that names the row as it was: written a row at a time,
     // with nothing asked of it.
