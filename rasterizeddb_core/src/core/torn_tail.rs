@@ -430,7 +430,7 @@ pub fn truncate_to_whole_records(
                 "{} ends inside a record: it is {len} bytes, its records are {stride} bytes \
                  after a {header_len}-byte header, so its last whole record ends at {to}; \
                  but its durable floor is {durable_floor} bytes, the whole records the last \
-                 checkpoint synced before dropping them from the log. Cutting it back would \
+                 checkpoint or restart synced before dropping them from the log. Cutting it back would \
                  remove a committed record that nothing else holds, so the database was not \
                  opened. The file lost bytes after they were synced: a storage fault, or \
                  something outside the database shortened it. Restore the file (or the \
