@@ -392,6 +392,10 @@ fn reg_arrays(sql: &str) -> Result<Option<String>, (&'static str, String)> {
             }
             end = sql.len() - after.len() + word + mark;
         }
+        // A cast of the elements' own `regclass` on to `oid[]` is made below.
+        if ty.is_none() {
+            end = value_end;
+        }
         if ty.is_none()
             && let Some(rest) = sql[value_end..].trim_start().get(2..).filter(|_| starts_with_keyword(sql[value_end..].trim_start(), "AS"))
             && let Some(named) = reg_type(rest.trim_start())
@@ -1740,6 +1744,8 @@ mod tests {
         assert_eq!(r("SELECT '{23}'::bigint[]::regtype[]").as_deref(), Some("SELECT ARRAY['integer'] AS regtype"));
         assert_eq!(r("SELECT ARRAY['items'::regclass, 'items'::regclass, 'items'::regclass], 1").as_deref(), Some("SELECT ARRAY['items', 'items', 'items'], 1"));
         assert_eq!(r("SELECT CAST('{}' AS regclass[])").as_deref(), Some("SELECT ARRAY[]::text[] AS regclass"));
+        assert_eq!(r("SELECT ARRAY['items'::regclass]::oid[]"), Some(format!("SELECT ARRAY[{items}]")));
+        assert_eq!(r("SELECT ARRAY['items'::regclass]::text[]").as_deref(), Some("SELECT ARRAY['items']::text[]"));
         let compared = format!("SELECT 1 FROM c WHERE oid = ANY (ARRAY[{items}])");
         assert_eq!(r("SELECT 1 FROM c WHERE oid = ANY ('{items}'::regclass[])").as_deref(), Some(compared.as_str()));
         assert_eq!(r("SELECT 1 FROM c WHERE oid = ANY (ARRAY['items']::regclass[])").as_deref(), Some(compared.as_str()));

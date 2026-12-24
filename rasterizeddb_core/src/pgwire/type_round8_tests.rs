@@ -111,6 +111,7 @@ async fn casts_to_the_types_of_the_catalogues() {
         ("SELECT relname FROM pg_class WHERE oid = ANY (ARRAY['rt']::regclass[])", "rt"),
         ("SELECT ('{rt}'::regclass[])[1]::oid = 'rt'::regclass::oid", "t"),
         ("SELECT '{rt}'::regclass[]::oid[] = ARRAY['rt'::regclass::oid]", "t"),
+        ("SELECT ARRAY['rt'::regclass]::oid[] = ARRAY['rt'::regclass::oid], ARRAY['rt'::regclass]::text[]", "t|{rt}"),
         ("SELECT '{23,25}'::oid[]::regtype[]", "{integer,text}"),
         ("SELECT '5'::xid = '5'::xid, '{4294967295}'::xid[], '-1'::xid", "t|{4294967295}|4294967295"),
         ("SELECT b::oid FROM rt WHERE id = 5", "!22003 OID out of range"),
