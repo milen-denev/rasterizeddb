@@ -76,10 +76,51 @@ where
     F: std::future::Future<Output = Vec<u8>>,
 {
     let mut sent: Option<usize> = None;
+    let rest = StdArc::new(super::result_rest::Rest::new(database));
+    rows.rest_to(Box::new({
+        let rest = rest.clone();
+        move |chunk: &[u8]| rest.put(chunk)
+    }));
+    // Known before the chunks end: they end when the read has returned.
+    let ended_well = std::sync::atomic::AtomicBool::new(false);
+    let read = async {
+        let answer = read.await;
+        ended_well.store(answer.first() == Some(&2), std::sync::atomic::Ordering::Relaxed);
+        answer
+    };
     // Polled together with the read, never in turn: a client slow to take a
     // chunk must not keep the read from ending, nor its scan from noticing.
     let send = async {
-        while let Some(chunk) = chunks.recv().await {
+        // The chunk of the rest that is next, once the scan is over.
+        let mut resting: Option<usize> = None;
+        loop {
+            let chunk = match resting {
+                None => match chunks.recv().await {
+                    Some(chunk) => chunk,
+                    None if !rest.is_empty() && ended_well.load(std::sync::atomic::Ordering::Relaxed) => {
+                        resting = Some(0);
+                        continue;
+                    }
+                    None => break,
+                },
+                Some(i) => {
+                    // A client that no longer wants the rest gets no more.
+                    if let Some(why) = crate::core::cancel::tripped() {
+                        let message = why.eval_error().to_string();
+                        return Some(Stopped::Damaged(sqlstate_for(&message), message));
+                    }
+                    let rest = rest.clone();
+                    let read = tokio::task::spawn_blocking(move || rest.chunk(i)).await;
+                    match read.unwrap_or_else(|e| Some(Err(e.to_string()))) {
+                        Some(Ok(chunk)) => {
+                            resting = Some(i + 1);
+                            chunk
+                        }
+                        Some(Err(message)) => return Some(Stopped::Damaged("58030", message)),
+                        None => break,
+                    }
+                }
+            };
             let step: Result<usize, Stopped> = async {
                 if sent.is_none() {
                     if let Some((purpose, epoch)) = under.of

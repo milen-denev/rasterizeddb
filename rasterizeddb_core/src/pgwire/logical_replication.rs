@@ -345,36 +345,77 @@ where
         }
         picked
     };
-    let transactions = match slot.pending(0, usize::MAX) {
+    // What is committed now, sent as it is read: a slot may be far behind,
+    // and one transaction of it larger than memory.
+    let horizon = slot.horizon();
+    let mut batch = match slot.pending(0, 64) {
         Ok(t) => t,
         Err(e) => return Ok(Err(("55000", e))),
     };
-    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    let mut confirmed = None;
-    for t in &transactions {
-        let lsn = cdc::lsn_text(t.lsn);
-        let xid = t.xid.to_string();
-        let mut line = |data: String| {
-            let full = [Some(lsn.clone()), Some(xid.clone()), Some(data)];
-            rows.push(picked.iter().map(|i| full[*i].clone()).collect());
-        };
-        line(format!("BEGIN {}", t.xid));
-        for change in &t.changes {
-            line(cdc::text_change(change));
-        }
-        line(format!("COMMIT {}", t.xid));
-        confirmed = Some(t.lsn + 1);
-        if upto_changes.is_some_and(|n| rows.len() >= n) {
-            break;
-        }
-    }
     let names: Vec<&str> = picked.iter().map(|i| all[*i]).collect();
-    text_rows(stream, &names, &rows).await?;
-    send_command_complete(stream, &format!("SELECT {}", rows.len())).await?;
+    text_rows(stream, &names, &[]).await?;
+    let mut sent = 0usize;
+    let mut confirmed = None;
+    'read: while !batch.is_empty() {
+        for t in &batch {
+            if t.lsn > horizon {
+                break 'read;
+            }
+            let lsn = cdc::lsn_text(t.lsn);
+            let xid = t.xid.to_string();
+            let begin = [format!("BEGIN {}", t.xid)];
+            sent += slot_lines(stream, &picked, &lsn, &xid, &begin).await?;
+            let mut changes = t.read();
+            loop {
+                let block = match changes.next_block() {
+                    Ok(Some(block)) => block,
+                    Ok(None) => break,
+                    Err(e) => return Ok(Err(("58030", unreadable(name, &e)))),
+                };
+                for some in block.chunks(256) {
+                    if let Err(e) = crate::core::cancel::go_on() {
+                        return Ok(Err(("57014", e)));
+                    }
+                    let lines: Vec<String> = some.iter().map(cdc::text_change).collect();
+                    sent += slot_lines(stream, &picked, &lsn, &xid, &lines).await?;
+                }
+            }
+            let commit = [format!("COMMIT {}", t.xid)];
+            sent += slot_lines(stream, &picked, &lsn, &xid, &commit).await?;
+            confirmed = Some(t.lsn + 1);
+            if upto_changes.is_some_and(|n| sent >= n) {
+                break 'read;
+            }
+        }
+        let Some(from) = confirmed else { break };
+        batch = match slot.pending(from, 64) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(("55000", e))),
+        };
+    }
+    send_command_complete(stream, &format!("SELECT {sent}")).await?;
     if consume && let Some(position) = confirmed {
         slot.confirm(position);
     }
     Ok(Ok(()))
+}
+
+fn unreadable(name: &str, e: &io::Error) -> String {
+    format!("replication slot \"{name}\": its change stream spool could not be read: {e}")
+}
+
+/// Sends `lines` of one transaction as rows of the `picked` columns, and
+/// says how many there were.
+async fn slot_lines<S>(stream: &mut S, picked: &[usize], lsn: &str, xid: &str, lines: &[String]) -> io::Result<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for data in lines {
+        let full = [lsn.as_bytes(), xid.as_bytes(), data.as_bytes()];
+        let cells: Vec<Option<&[u8]>> = picked.iter().map(|i| Some(full[*i])).collect();
+        send_data_row(stream, &cells).await?;
+    }
+    Ok(lines.len())
 }
 
 /// Marks a slot as streaming for as long as it lives.
@@ -528,27 +569,43 @@ where
             }
             for t in &batch {
                 let end = t.lsn + 1;
-                if binary {
-                    let carried: Vec<&cdc::Change> =
-                        t.changes.iter().filter(|c| published.iter().any(|p| p.carries(&c.rel().name))).collect();
-                    if !carried.is_empty() {
-                        send_wal(stream, t.lsn, end, &cdc::pgoutput_begin(t)).await?;
-                        for change in carried {
-                            let rel = change.rel();
-                            if told.get(&rel.id).is_none_or(|known| **known != **rel) {
-                                send_wal(stream, t.lsn, end, &cdc::pgoutput_relation(rel)).await?;
-                                told.insert(rel.id, rel.clone());
-                            }
-                            send_wal(stream, t.lsn, end, &cdc::pgoutput_change(change)).await?;
-                        }
-                        send_wal(stream, end, end, &cdc::pgoutput_commit(t)).await?;
-                    }
-                } else {
+                let mut changes = t.read();
+                // A transaction of which nothing is published is not begun.
+                let mut begun = false;
+                if !binary {
                     send_wal(stream, t.lsn, end, format!("BEGIN {}", t.xid).as_bytes()).await?;
-                    for change in &t.changes {
-                        send_wal(stream, t.lsn, end, cdc::text_change(change).as_bytes()).await?;
+                }
+                loop {
+                    let block = match changes.next_block() {
+                        Ok(Some(block)) => block,
+                        Ok(None) => break,
+                        // Its end is not sent, so the consumer keeps none of it.
+                        Err(e) => return Ok(Err(("58030", unreadable(name, &e)))),
+                    };
+                    for change in block.iter() {
+                        if !binary {
+                            send_wal(stream, t.lsn, end, cdc::text_change(change).as_bytes()).await?;
+                            continue;
+                        }
+                        let rel = change.rel();
+                        if !published.iter().any(|p| p.carries(&rel.name)) {
+                            continue;
+                        }
+                        if !begun {
+                            send_wal(stream, t.lsn, end, &cdc::pgoutput_begin(t)).await?;
+                            begun = true;
+                        }
+                        if told.get(&rel.id).is_none_or(|known| **known != **rel) {
+                            send_wal(stream, t.lsn, end, &cdc::pgoutput_relation(rel)).await?;
+                            told.insert(rel.id, rel.clone());
+                        }
+                        send_wal(stream, t.lsn, end, &cdc::pgoutput_change(change)).await?;
                     }
+                }
+                if !binary {
                     send_wal(stream, end, end, format!("COMMIT {}", t.xid).as_bytes()).await?;
+                } else if begun {
+                    send_wal(stream, end, end, &cdc::pgoutput_commit(t)).await?;
                 }
                 position = end;
             }

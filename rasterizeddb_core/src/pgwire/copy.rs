@@ -19,7 +19,7 @@ use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
-use super::trigger_exec::{Rows, decode, each_message, wire_resolved_as_caller};
+use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
@@ -29,6 +29,7 @@ use crate::core::database::Database;
 
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 mod bulk;
+mod sent;
 
 /// A COPY's data format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -954,12 +955,17 @@ where
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         failure = Some((sqlstate_for(&e), e));
     }
+    // Those of a table whose triggers fire for them are one statement's.
+    let copied = match failure.is_none() && !into_view {
+        true => Box::pin(super::trigger_exec::Copied::into(database, state, &real, columns.iter().map(|(n, _)| n.clone()).collect())).await,
+        false => None,
+    };
     // The rows, every batch one statement of the block, under one scope of
     // foreign-key checks: a row referencing its own table may name a row of
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, failure));
+    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, copied, failure));
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),
@@ -1169,32 +1175,36 @@ async fn select_into(
     head: &str,
     table: &str,
 ) -> io::Result<Result<u64, Refusal>> {
-    // The rows as the wire has them, every value as text.
-    let before = super::trigger_exec::charged();
-    let wire = match wire_of(database, state, query).await? {
+    // The rows as the wire has them, every value as text. All are read before
+    // the first is written: the query may read this table.
+    let mut wire = match super::held_wire::HeldWire::of_query(database, state, query, true).await? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
-    let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = super::trigger_exec::charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
-        return Ok(Err((sqlstate_for(&e), e)));
-    }
-    let mut writer =
-        Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
+    let mut writer = Writer {
+        copy,
+        columns,
+        head,
+        pending: Vec::new(),
+        written: 0,
+        header_skipped: true,
+        binary_header: false,
+        ended: false,
+        noting: None,
+        copied: None,
+    };
     let mut lane: Option<bulk::Lane> = None;
     let mut asked = false;
     let mut buf: Vec<u8> = Vec::new();
-    let mut at = 0;
     loop {
         // The first rows by statement; then as much as a COPY gathers.
         let wanted = if lane.is_some() { bulk::GATHER } else { 64 << 10 };
-        while buf.len() < wanted && at + 5 <= wire.len() {
-            let size = u32::from_be_bytes([wire[at + 1], wire[at + 2], wire[at + 3], wire[at + 4]]) as usize;
-            let message = &wire[at..(at + 1 + size).min(wire.len())];
-            at += message.len();
-            if message[0] != b'D' {
-                continue;
-            }
+        while buf.len() < wanted {
+            let message = match wire.next() {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+            };
             for (i, value) in data_row_fields(message).into_iter().enumerate() {
                 if i > 0 {
                     buf.push(b'\t');
@@ -1206,7 +1216,7 @@ async fn select_into(
             }
             buf.push(b'\n');
         }
-        let done = at + 5 > wire.len();
+        let done = wire.left() == 0;
         let ran = match &mut lane {
             Some(lane) => lane_blocks(database, state, lane, &mut writer, &mut buf, done).await?,
             None => writer.rows(database, state, &buf, done).await?.map(|taken| {
@@ -1237,32 +1247,6 @@ async fn select_into(
     Ok(writer.flush(database, state).await?.map(|()| writer.written))
 }
 
-/// What a query's reply is on the wire.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
-async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Vec<u8>, String>> {
-    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
-    // The client's query: held to its role.
-    let client_text = state.role_rights();
-    let was_internal = std::mem::replace(&mut state.view_internal, true);
-    let was_client = std::mem::replace(&mut state.client_text, client_text);
-    let was_capturing = std::mem::replace(&mut state.native_capture, false);
-    let kept_result = state.native_result.take();
-    let was_held = super::trigger_exec::reply_begins(state);
-    state.names_resolved = true;
-    let ran = super::internal_run(Box::pin(super::execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
-    state.names_resolved = false;
-    super::trigger_exec::reply_came(state, was_held);
-    state.native_capture = was_capturing;
-    state.native_result = kept_result;
-    state.view_internal = was_internal;
-    state.client_text = was_client;
-    ran?;
-    if state.statement_failed {
-        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
-    }
-    Ok(Ok(sink.into_inner()))
-}
-
 /// The rows of a `COPY … FROM STDIN`, read off the client to its CopyDone
 /// or CopyFail and inserted in batches: how many were written, and why the
 /// copy failed when it did.
@@ -1274,6 +1258,7 @@ async fn copy_rows<S>(
     columns: &[(String, i64)],
     insert_head: &str,
     #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
+    copied: Option<super::trigger_exec::Copied>,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
 where
@@ -1290,6 +1275,7 @@ where
         binary_header: false,
         ended: false,
         noting: None,
+        copied,
     };
     // The lane of a large load into a columnar table, asked for once, when
     // the first rows are in.
@@ -1391,6 +1377,15 @@ where
             "COPY binary data ended without its trailer".to_string(),
         ));
     }
+    // All rows are there: the one statement they are.
+    if failure.is_none()
+        && let Some(copied) = writer.copied.take()
+    {
+        match Box::pin(copied.write(database, state, insert_head)).await? {
+            Ok(n) => writer.written = n,
+            Err((code, message)) => failure = Some((known_code(&code), message)),
+        }
+    }
     Ok((writer.written, failure))
 }
 
@@ -1480,6 +1475,8 @@ struct Writer<'a> {
     /// The table whose tuples are kept for the peers as statements, their
     /// rows being written already (`bulk::Lane::sent_on`).
     noting: Option<String>,
+    /// Where the rows of a table with triggers for them wait for the last.
+    copied: Option<super::trigger_exec::Copied>,
 }
 
 impl Writer<'_> {
@@ -1560,6 +1557,12 @@ impl Writer<'_> {
             }
             return Ok(Ok(()));
         }
+        if let Some(copied) = &mut self.copied {
+            let sql = format!("{}{}", self.head, self.pending.join(", "));
+            self.pending.clear();
+            let kept = Box::pin(copied.keep(database, state, &sql)).await?;
+            return Ok(kept.map_err(|(code, message)| (known_code(&code), message)));
+        }
         Ok(match insert(database, state, self.head, &mut self.pending).await? {
             Ok(n) => {
                 self.written += n;
@@ -1589,11 +1592,16 @@ async fn insert(
 /// The code the statement that failed with `message` was refused with; that
 /// of its message when it left none.
 fn failed_with(state: &SessionState, message: &str) -> &'static str {
+    match state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") {
+        Some(code) => known_code(code),
+        None => sqlstate_for(message),
+    }
+}
+
+/// `code` as this file carries one.
+fn known_code(code: &str) -> &'static str {
     // A few dozen codes at most, each kept once.
     static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let Some(code) = state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") else {
-        return sqlstate_for(message);
-    };
     let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(known) = codes.iter().find(|c| **c == code) {
         return known;
@@ -1717,130 +1725,37 @@ where
     };
     #[cfg(not(feature = "columnar"))]
     let listed: Option<Vec<Vec<Option<String>>>> = None;
-    // The query's rows stay the messages they came as, and each is written out
-    // from there: taken apart, a million of them were several hundred MB more.
-    let mut wire: Vec<u8> = Vec::new();
-    let before = super::trigger_exec::charged();
-    let asked = match listed {
-        Some(rows) => {
-            let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
-            Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
+    let mut out = sent::Sent::new(copy);
+    if let Some(rows) = listed {
+        let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
+        out.describe(names);
+        for row in &rows {
+            out.texts(stream, row).await?;
         }
-        None => wire_resolved_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?.map(|came| {
-            wire = came;
-            let head = each_message(&wire).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum::<usize>();
-            decode(&wire[..head])
-        }),
-    };
-    let rows: Rows = match asked {
-        Ok(rows) => rows,
-        Err(e) => return Ok(Err((sqlstate_for(&e), e))),
-    };
-    // Held until the last is sent, however slowly the client reads.
-    let mut room = crate::core::large_memory::Growth::default();
-    if let Err(e) = super::trigger_exec::charge_reply(before, wire.len()).and_then(|()| room.reach(wire.len() as u64)) {
-        return Ok(Err((sqlstate_for(&e), e)));
+    } else {
+        // The query and its rows' way to the client, by turns.
+        let (to, from) = tokio::io::duplex(sent::PIPE);
+        let formats: &[i16] = if binary { &[1] } else { &[] };
+        let ran = Box::pin(wire_onward_as_caller(database, state, &sql, formats, to));
+        let reads = crate::core::rql::statement_snapshot::is_read_only(&sql);
+        let (ran, went) = tokio::join!(ran, out.forward(stream, from, reads));
+        // (A client that is gone fails the query too.)
+        let stopped = went?;
+        if let Err(e) = ran? {
+            return Ok(Err((sqlstate_for(&e), e)));
+        }
+        if let Some(why) = stopped {
+            return Ok(Err(why));
+        }
     }
-    if rows.description.is_none() {
+    if !out.described() {
         return Ok(Err(refuse(
             "0A000",
             "COPY query must have a RETURNING clause or return rows",
         )));
     }
-    let width = rows.names.len();
-    let mut response = vec![u8::from(binary)];
-    response.extend_from_slice(&(width as i16).to_be_bytes());
-    for _ in 0..width {
-        response.extend_from_slice(&i16::from(binary).to_be_bytes());
-    }
-    send_message(stream, b'H', &response).await?;
-    let mut out: Vec<u8> = Vec::new();
-    let mut sent = 0u64;
-    if binary {
-        out.extend_from_slice(BINARY_SIGNATURE);
-        out.extend_from_slice(&0i32.to_be_bytes());
-        out.extend_from_slice(&0i32.to_be_bytes());
-        // The header goes out with the first tuple, or with the trailer when
-        // there is none, as PostgreSQL sends it: psycopg reads a first piece
-        // that is the header alone as a file with no rows.
-        for (kind, message) in each_message(&wire) {
-            if kind != b'D' {
-                continue;
-            }
-            sent += 1;
-            let fields = data_row_fields(message);
-            out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
-            for field in fields {
-                match field {
-                    None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(bytes) => {
-                        out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
-                        out.extend_from_slice(bytes);
-                    }
-                }
-            }
-            send_message(stream, b'd', &out).await?;
-            out.clear();
-        }
-        out.extend_from_slice(&(-1i16).to_be_bytes());
-        send_message(stream, b'd', &out).await?;
-    } else {
-        let forced: Vec<bool> = rows
-            .names
-            .iter()
-            .map(|n| {
-                copy.force_quote_all || copy.force_quote.iter().any(|f| f.eq_ignore_ascii_case(n))
-            })
-            .collect();
-        if copy.header {
-            out.clear();
-            for (i, name) in rows.names.iter().enumerate() {
-                if i > 0 {
-                    out.push(copy.delimiter);
-                }
-                if copy.format == Format::Csv {
-                    csv_value(Some(name), false, copy, &mut out);
-                } else {
-                    text_field(Some(name), copy, &mut out);
-                }
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-        let write = |i: usize, value: Option<&str>, out: &mut Vec<u8>| {
-            if i > 0 {
-                out.push(copy.delimiter);
-            }
-            if copy.format == Format::Csv {
-                csv_value(value, forced.get(i).copied().unwrap_or(false), copy, out);
-            } else {
-                text_field(value, copy, out);
-            }
-        };
-        for row in &rows.rows {
-            sent += 1;
-            out.clear();
-            for (i, value) in row.iter().enumerate() {
-                write(i, value.as_deref(), &mut out);
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-        for (kind, message) in each_message(&wire) {
-            if kind != b'D' {
-                continue;
-            }
-            sent += 1;
-            out.clear();
-            for (i, value) in data_row_fields(message).into_iter().enumerate() {
-                write(i, value.map(String::from_utf8_lossy).as_deref(), &mut out);
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-    }
-    send_message(stream, b'c', &[]).await?;
-    Ok(Ok(sent))
+    out.end(stream).await?;
+    Ok(Ok(out.rows))
 }
 
 /// A refusal's SQLSTATE as this file carries one. (They are few: each is

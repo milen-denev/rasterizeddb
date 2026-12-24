@@ -53,6 +53,12 @@ pub(crate) fn keep(error: &str) -> bool {
     .is_ok()
 }
 
+/// Whether an error was kept: the rows end where it was met.
+pub(crate) fn met() -> bool {
+    KEPT.try_with(|kept| kept.as_ref().is_some_and(|kept| kept.lock().unwrap_or_else(PoisonError::into_inner).is_some()))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,7 +66,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_watched_statements_own_error_is_kept() {
         assert!(!keep("division by zero"));
-        let (kept, late) = watching(async { keep("division by zero") }).await;
+        let (kept, late) = watching(async { !met() && keep("division by zero") && met() }).await;
         assert!(kept);
         assert_eq!(late.as_deref(), Some("division by zero"));
         let (kept, late) = watching(apart(async { keep("division by zero") })).await;

@@ -21,6 +21,7 @@ use rclite::Arc;
 use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
+use crate::pgwire::held_wire::HeldWire;
 use crate::pgwire::proxied::{
     BridgeOptions, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
@@ -2059,8 +2060,11 @@ impl Session {
         // reached the client yet.
         let mut undescribed = false;
         // Numeric columns with no declared scale: rows held until their
-        // scale is known.
-        let mut held: Option<Vec<Vec<Option<Vec<u8>>>>> = None;
+        // scale is known: the most digits before and after the point that
+        // any value of each such column has.
+        let mut held: Option<HeldWire> = None;
+        let mut not_kept: Option<String> = None;
+        let mut shapes: Vec<Option<(usize, usize)>> = Vec::new();
         let mut count = 0u64;
         let mut identity: Option<i64> = None;
         let mut error: Option<PgNotice> = None;
@@ -2149,7 +2153,9 @@ impl Session {
                     }
                     if !capture {
                         if unknown {
-                            held = Some(Vec::new());
+                            held = Some(HeldWire::new(&b.database));
+                            let unscaled = ColType::Decimal { precision: 38, scale: 0 };
+                            shapes = cols.iter().map(|c| (c.oid == 1700 && c.ty == unscaled).then_some((1, 0))).collect();
                         } else {
                             tds::col_metadata(self.wire.reply(), &cols);
                         }
@@ -2174,12 +2180,16 @@ impl Session {
                         .and_then(|(_, values)| values.get(count as usize - 1))
                         .map(|v| v.as_bytes().to_vec());
                     if let Some(rows) = held.as_mut() {
-                        let mut row: Vec<Option<Vec<u8>>> =
-                            cells.iter().map(|c| c.map(|v| v.to_vec())).collect();
-                        if extra.is_some() {
-                            row.push(extra_value);
+                        for (shape, cell) in shapes.iter_mut().zip(&cells) {
+                            if let (Some((int, frac)), Some(v)) = (shape, cell) {
+                                let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
+                                *int = (*int).max(i);
+                                *frac = (*frac).max(f);
+                            }
                         }
-                        rows.push(row);
+                        if not_kept.is_none() {
+                            not_kept = rows.push_row(frame.body).err();
+                        }
                         continue;
                     }
                     if encode_error.is_some() {
@@ -2270,26 +2280,10 @@ impl Session {
                 false,
             ));
         }
-        if let (Some(rows), Some(cols)) = (held, columns.as_mut()) {
+        if let (Some(mut rows), Some(cols)) = (held, columns.as_mut()) {
             // The scale of each undeclared numeric: the most any value has.
-            for (k, c) in cols.iter_mut().enumerate() {
-                if c.oid == 1700
-                    && matches!(
-                        c.ty,
-                        ColType::Decimal {
-                            precision: 38,
-                            scale: 0
-                        }
-                    )
-                {
-                    let (mut int, mut frac) = (1usize, 0usize);
-                    for r in &rows {
-                        if let Some(Some(v)) = r.get(k) {
-                            let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
-                            int = int.max(i);
-                            frac = frac.max(f);
-                        }
-                    }
+            for (c, shape) in cols.iter_mut().zip(&shapes) {
+                if let Some((int, frac)) = *shape {
                     let frac = frac.min(38 - int.min(38));
                     c.ty = ColType::Decimal {
                         precision: (int + frac).clamp(1, 38) as u8,
@@ -2298,7 +2292,21 @@ impl Session {
                 }
             }
             tds::col_metadata(self.wire.reply(), cols);
-            for r in rows {
+            let mut n = 0usize;
+            while not_kept.is_none() && !self.attention {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(e) => {
+                        not_kept = Some(e);
+                        break;
+                    }
+                };
+                let mut r = data_row_cells(&row[5..])?;
+                if let Some((_, values)) = extra {
+                    r.push(values.get(n).map(|v| v.as_bytes()));
+                }
+                n += 1;
                 let mut frame = self.wire.frame();
                 let out = self.wire.reply();
                 let at = out.len();
@@ -2308,7 +2316,7 @@ impl Session {
                         .get(k)
                         .map(|c| c.ty.clone())
                         .unwrap_or(ColType::NVarChar(None));
-                    if let Err(e) = tds::put_value(out, &ty, cell.as_deref(), &mut frame) {
+                    if let Err(e) = tds::put_value(out, &ty, *cell, &mut frame) {
                         out.truncate(at);
                         encode_error = Some(e);
                         break;
@@ -2318,11 +2326,27 @@ impl Session {
                     break;
                 }
                 self.wire.commit(frame);
+                if self.wire.reply_len() > 64 * 1024 {
+                    self.wire.flush_partial(tds::PT_REPLY).await?;
+                    if heard_attention(&mut self.wire).await {
+                        self.attention = true;
+                    }
+                }
             }
         }
         let started = columns.is_some() && !capture;
         if let Some(e) = error {
             return Ok(Outcome::Failed(e, started));
+        }
+        if let Some(e) = not_kept {
+            return Ok(Outcome::Failed(
+                PgNotice {
+                    code: "53200".into(),
+                    message: e,
+                    ..Default::default()
+                },
+                started,
+            ));
         }
         if let Some(e) = encode_error {
             return Ok(Outcome::Failed(

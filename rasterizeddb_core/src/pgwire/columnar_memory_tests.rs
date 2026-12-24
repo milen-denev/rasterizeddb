@@ -425,11 +425,12 @@ async fn a_failed_block_answers_nothing_in_any_protocol() {
 }
 
 /// The rows a COPY sends and those an INSERT … SELECT gives its table's
-/// triggers are held whole: they count as the statement's.
+/// triggers wait in a file: with little memory to a statement each is done
+/// whole, or refused where what it runs on needs more, with nothing written.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_rows_held_for_a_copy_and_for_triggers_are_charged() {
+async fn a_copy_and_triggered_rows_under_little_memory_are_whole_or_refused() {
     use super::columnar_crdb_tests::copied;
-    use super::columnar_settle_tests::{failed, tag};
+    use super::columnar_settle_tests::tag;
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     // Room for the 4 MB answers: they are read once the statement returns.
@@ -451,14 +452,20 @@ async fn the_rows_held_for_a_copy_and_for_triggers_are_charged() {
 
     ok(&db, &mut s, "SET statement_memory = '2MB'").await;
     for sql in copies {
-        let (_, done) = copied(&db, &mut s, sql).await;
-        assert!(done.as_ref().is_err_and(|e| e.contains("53200")), "{sql}: {done:?}");
+        let (text, done) = copied(&db, &mut s, sql).await;
+        match done {
+            Ok(tag) => assert_eq!((tag.as_str(), text.iter().filter(|b| **b == b'\n').count()), ("COPY 600", 600), "{sql}"),
+            Err(e) => assert!(e.contains("53200"), "{sql}: {e}"),
+        }
     }
-    let refused = failed(&db, &mut s, insert).await;
-    assert!(refused.contains("53200"), "{refused}");
+    let done = super::owner_tests::send(&db, &mut s, insert).await;
     ok(&db, &mut s, "RESET statement_memory").await;
-    assert_eq!(line(&db, &mut s, "SELECT count(*) FROM held_into").await, "0");
-    assert_eq!(line(&db, &mut s, "SELECT count(*) FROM held_seen").await, "0");
+    let there = line(&db, &mut s, "SELECT (SELECT count(*) FROM held_into), (SELECT count(*) FROM held_seen)").await;
+    match done {
+        Ok(_) => assert_eq!(there, "600|6"),
+        Err(e) => assert!(e.contains("53200") && there == "0|0", "{e}: {there}"),
+    }
+    ok(&db, &mut s, "TRUNCATE held_into, held_seen").await;
 
     ok(&db, &mut s, "SET statement_memory = '256MB'").await;
     for sql in copies {

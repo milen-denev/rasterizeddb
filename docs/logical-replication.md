@@ -61,6 +61,18 @@ A durable slot is kept in the database's directory, `rdb_cdc/`:
   server stopped between the two) is skipped: the transaction log's verdict
   on it is read with the record. Segments go once every durable slot has
   confirmed past them.
+- `open-*.part` and `whole-*.part`: a **large transaction** on its way to the
+  spool. What an open transaction (or a savepoint of it) changed waits in
+  memory up to 16 MB and past that in a file here; its commit writes the
+  record from it a piece at a time, makes it durable, and only then takes its
+  position and becomes a segment of its own. It takes the disk twice for that
+  moment. Nothing of it is sent before its commit, it holds back no slot's
+  position while it is open, and its files go when it ends without a commit
+  or, after a crash, at the next start. From 1 GB on the log says how large
+  an open transaction's file has become.
+
+A consumer is given a transaction once its commit is on disk, also under
+`synchronous_commit = off`.
 
 After a restart or a crash, each durable slot is open again at its
 confirmed position (`START_REPLICATION` from that position, or later), and
@@ -110,14 +122,17 @@ before stamping it (an update already does). In a database that has a slot:
   to its spool instead.)
 - A slot is not copied to a standby or a promoted replica: after a
   failover the consumer creates its slot again on the new primary.
-- **One transaction at a time is held in memory.** While a database has a
-  slot, the changes of each open transaction are kept in memory until it
-  ends, and its commit decodes all of them at once, for tables of every
-  kind. An `UPDATE` or `DELETE` of millions of rows then needs several times
-  the size of those rows: split it into several transactions. With a durable
-  slot a transaction whose changes take more than 1 GiB as text cannot commit
-  (`54000`); before 1.2.10 it committed, and its changes and later ones could
-  be missing from the stream.
+- **Large transactions.** With a durable slot a transaction of any size is
+  captured, committed and sent in bounded memory (before 1.2.10 its changes
+  were held whole, several times over, and past 1 GiB as text they could be
+  missing from the stream). In a database that has only temporary slots, or
+  is in memory, the changes of an open transaction still wait in memory until
+  it ends.
+- **Going back to 1.2.9.** It reads the spool this version writes, except a
+  single transaction whose changes take more than 1 GiB as text: 1.2.9 stops
+  at it with "a change stream record … could not be read" and sends that slot
+  nothing further. Let every consumer confirm past such a transaction before
+  going back, or drop the slot and create it again.
 - **No exported snapshot.** `CREATE_REPLICATION_SLOT` returns no snapshot
   name. A consumer that creates the slot first and then copies the tables
   sees every change at least once; a row committed between the two may be

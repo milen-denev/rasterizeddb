@@ -76,6 +76,8 @@ struct Whole {
     /// The tables whose `BEFORE` statement triggers have fired, by event.
     begun: Vec<(String, Event)>,
     later: std::collections::VecDeque<Later>,
+    /// The rows of the queue's [`Later::Rows`], in its order.
+    rows: Option<HeldWire>,
     /// How many of them are actions.
     acting: usize,
     checks: crate::core::rql::executor::ChecksLeft,
@@ -85,14 +87,9 @@ struct Whole {
 enum Later {
     /// A foreign key's action on a table with triggers for it.
     Action(HeldAction),
-    /// The `AFTER` triggers of one row whose `WHEN` holds, in name order.
-    Row {
-        triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
-        event: Event,
-        fields: std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
-        new: Option<Values>,
-        old: Option<Values>,
-    },
+    /// The `AFTER` triggers of rows one after the other, those whose `WHEN`
+    /// holds, in name order: the same ones for each.
+    Rows(AfterRows),
     /// A table's `AFTER` statement triggers.
     Table {
         table: String,
@@ -103,6 +100,44 @@ enum Later {
         fields: Vec<crate::core::row::schema::SchemaField>,
         after: Triggers,
     },
+}
+
+/// See [`Later::Rows`]. (The rows themselves are in [`Whole::rows`]: a load
+/// of a million rows has one of these.)
+#[derive(Clone)]
+struct AfterRows {
+    triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
+    event: Event,
+    fields: std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
+    /// The columns of the new row, and of the old one.
+    new: Option<std::sync::Arc<Vec<String>>>,
+    old: Option<std::sync::Arc<Vec<String>>>,
+    count: usize,
+}
+
+impl AfterRows {
+    /// Whether a row for these, with the columns of `new` and `old`, is one
+    /// more of them.
+    fn takes(
+        &self,
+        triggers: &[std::sync::Arc<(TriggerDef, PlBlock)>],
+        event: Event,
+        fields: &std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
+        new: Option<&Values>,
+        old: Option<&Values>,
+    ) -> bool {
+        let same = |names: &Option<std::sync::Arc<Vec<String>>>, row: Option<&Values>| match (names, row) {
+            (None, None) => true,
+            (Some(names), Some(row)) => names.len() == row.len() && names.iter().zip(row).all(|(name, (column, _))| name == column),
+            _ => false,
+        };
+        self.event == event
+            && std::sync::Arc::ptr_eq(&self.fields, fields)
+            && self.triggers.len() == triggers.len()
+            && self.triggers.iter().zip(triggers).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+            && same(&self.new, new)
+            && same(&self.old, old)
+    }
 }
 
 tokio::task_local! {
@@ -326,15 +361,30 @@ impl StatementTriggers {
     /// Puts off the `AFTER` triggers of a row.
     pub(super) fn row(
         &self,
+        database: &Arc<Database>,
         triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
         event: Event,
         fields: &std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
-        new: Option<Values>,
-        old: Option<Values>,
-    ) {
-        if !triggers.is_empty() {
-            self.whole.lock().later.push_back(Later::Row { triggers, event, fields: fields.clone(), new, old });
+        new: Option<&Values>,
+        old: Option<&Values>,
+    ) -> Result<(), Failure> {
+        if triggers.is_empty() {
+            return Ok(());
         }
+        let values: Vec<Option<&str>> = new.into_iter().chain(old).flatten().map(|(_, value)| value.as_deref()).collect();
+        let message = row_message(values.into_iter());
+        let mut whole = self.whole.lock();
+        let whole = &mut *whole;
+        whole.rows.get_or_insert_with(|| HeldWire::new(database)).push(&message).map_err(failure)?;
+        match whole.later.back_mut() {
+            Some(Later::Rows(rows)) if rows.takes(&triggers, event, fields, new, old) => rows.count += 1,
+            _ => {
+                let names = |row: &Values| std::sync::Arc::new(row.iter().map(|(column, _)| column.clone()).collect::<Vec<_>>());
+                let (new, old) = (new.map(names), old.map(names));
+                whole.later.push_back(Later::Rows(AfterRows { triggers, event, fields: fields.clone(), new, old, count: 1 }));
+            }
+        }
+        Ok(())
     }
 
     /// Runs `write`, one of the statement's to `table`, leaving what its
@@ -366,16 +416,31 @@ impl StatementTriggers {
             return Ok(Err(e));
         }
         loop {
-            let (next, acting) = {
+            let (next, acting, row) = {
                 let mut whole = self.whole.lock();
+                let whole = &mut *whole;
                 // A key that only refuses is asked once no action is left
                 // that may still take the rows it would find.
                 let acting = whole.acting > 0;
-                let next = whole.later.pop_front();
+                let next = match whole.later.front_mut() {
+                    // One row of them.
+                    Some(Later::Rows(rows)) if rows.count > 1 => {
+                        rows.count -= 1;
+                        Some(Later::Rows(rows.clone()))
+                    }
+                    _ => whole.later.pop_front(),
+                };
                 if matches!(next, Some(Later::Action(_))) {
                     whole.acting -= 1;
                 }
-                (next, acting)
+                let row = match &next {
+                    Some(Later::Rows(rows)) => match row_of(whole.rows.as_mut(), rows) {
+                        Ok(row) => row,
+                        Err(e) => return Ok(Err(failure(e))),
+                    },
+                    _ => (None, None),
+                };
+                (next, acting, row)
             };
             if !acting && let Err(e) = Box::pin(self.check(database, state, true)).await {
                 return Ok(Err(e));
@@ -389,7 +454,8 @@ impl StatementTriggers {
                     Ok(()) => Box::pin(self.check(database, state, false)).await,
                     Err(e) => Err(e),
                 },
-                Later::Row { triggers, event, fields, new, old } => {
+                Later::Rows(AfterRows { triggers, event, fields, .. }) => {
+                    let (new, old) = row;
                     let mut ran = Ok(());
                     for trigger in &triggers {
                         let (trigger, block) = &**trigger;
@@ -435,6 +501,18 @@ impl StatementTriggers {
         self.whole.lock().checks = checks;
         ran.map_err(failure)
     }
+}
+
+/// The next row of `held`, one of `rows`: the new one and the old one.
+fn row_of(held: Option<&mut HeldWire>, rows: &AfterRows) -> Result<(Option<Values>, Option<Values>), String> {
+    let message = held.map_or(Ok(None), |held| held.next())?.ok_or("a row kept for its triggers is missing")?;
+    let mut values = super::super::copy::data_row_fields(message).into_iter().map(|v| v.map(|v| String::from_utf8_lossy(v).into_owned()));
+    let mut take = |names: &Option<std::sync::Arc<Vec<String>>>| -> Option<Values> {
+        names.as_ref().map(|names| names.iter().cloned().zip(values.by_ref()).collect())
+    };
+    let new = take(&rows.new);
+    let old = take(&rows.old);
+    Ok((new, old))
 }
 
 /// Fires the statement trigger `trigger`, when its `UPDATE OF` names one of

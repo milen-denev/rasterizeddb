@@ -228,3 +228,79 @@ async fn a_change_carries_the_columns_declared_modifiers() {
     crate::core::wal::remove_for(&path);
 }
 
+/// A block that changes more than is held in memory, with savepoints, is
+/// told in one piece at its commit, in the order of the statements, and again
+/// after a restart; one rolled back is not. With its changes in one record
+/// and, past a record's limit, after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_larger_than_memory_reaches_a_durable_slot_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let spool_dir = std::path::Path::new(&path).join("rdb_cdc");
+    let parts = || {
+        let files = std::fs::read_dir(&spool_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        files.filter(|n| n.ends_with(".part")).count()
+    };
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE big (id INT PRIMARY KEY, note TEXT)").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_large_block', 'test_decoding')").await;
+    let mut expected = Vec::new();
+    for (round, limit) in [1u64 << 30, 10_000].into_iter().enumerate() {
+        crate::core::cdc::set_spool_limits(db.id, 64 << 10, limit);
+        let base = 10_000 * (round + 1);
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("INSERT INTO big SELECT g, repeat('a', 100) FROM generate_series({base}, {}) g", base + 999)).await;
+        assert!(parts() > 0, "nothing was spilled, so nothing is shown");
+        ok(&db, &mut s, "SAVEPOINT one").await;
+        ok(&db, &mut s, &format!("INSERT INTO big SELECT g, 'undone' FROM generate_series({}, {}) g", base + 3000, base + 3999)).await;
+        ok(&db, &mut s, "ROLLBACK TO one").await;
+        ok(&db, &mut s, &format!("DELETE FROM big WHERE id >= {base}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO big VALUES ({base}, 'last')")).await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(parts(), 0);
+        for id in base..base + 1000 {
+            expected.push(format!("table public.big: INSERT: id[integer]:{id} note[text]:'{}'", "a".repeat(100)));
+        }
+        for id in base..base + 1000 {
+            expected.push(format!("table public.big: DELETE: id[integer]:{id}"));
+        }
+        expected.push(format!("table public.big: INSERT: id[integer]:{base} note[text]:'last'"));
+
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "SAVEPOINT one").await;
+        ok(&db, &mut s, "INSERT INTO big SELECT g, repeat('b', 100) FROM generate_series(50000, 50999) g").await;
+        assert!(parts() > 0);
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(parts(), 0, "a block rolled back leaves its changes on disk");
+    }
+    let peeked = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('cdc_large_block', NULL, NULL)").await;
+    let same = |rows: &Rows| {
+        let mut got = changes(rows);
+        // The rows of one statement come in the order it took them.
+        let mut want = expected.clone();
+        got.sort();
+        want.sort();
+        got == want && rows.iter().filter(|r| r.last().unwrap().as_deref().is_some_and(|l| l.starts_with("COMMIT"))).count() == 2
+    };
+    assert!(same(&peeked), "{} rows", peeked.len());
+    // Statements in their order.
+    let kinds: Vec<bool> = changes(&peeked)[..2001].iter().map(|l| l.contains("DELETE")).collect();
+    assert!(kinds[..1000].iter().all(|d| !d) && kinds[1000..2000].iter().all(|d| *d) && !kinds[2000]);
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+
+    let db = open(&path).await;
+    let mut s = session(&db);
+    let again = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_large_block', NULL, NULL)").await;
+    assert!(same(&again), "{} rows after a restart", again.len());
+    assert!(ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_large_block', NULL, NULL)").await.is_empty());
+    let left = std::fs::read_dir(&spool_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "log")).count();
+    assert_eq!(left, 0, "what is confirmed is deleted");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_large_block')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}

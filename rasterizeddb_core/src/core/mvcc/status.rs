@@ -22,7 +22,7 @@ use cacheguard::CacheGuard;
 
 use parking_lot::Mutex;
 
-use super::transaction::{TxId, TxOutcome};
+use super::transaction::{FROZEN_TX, TxId, TxOutcome};
 use crate::core::wal::Wal;
 
 /// Bit patterns. `InProgress` is zero so a freshly extended file reads as
@@ -672,6 +672,52 @@ impl StatusLog {
             // is indistinguishable from aborted and must be treated as such.
             _ => TxOutcome::InProgress,
         }
+    }
+
+    /// How `tx` ended by the record on disk, for an id below the forgotten
+    /// horizon too, where [`StatusLog::outcome`] says "committed" of every id.
+    ///
+    /// For whoever holds an id that is on no row, and may bring it long after
+    /// the sweep that let it be forgotten: a Raft entry, a change stream
+    /// record, an intent beside the data. Forgetting drops the answer from
+    /// memory only. The file still has it, or what waits to be written there.
+    ///
+    /// An error is not an answer: the file could not be read, or there is none
+    /// (a log in memory, for an id it has forgotten).
+    pub fn recorded_outcome(&self, tx: TxId) -> io::Result<TxOutcome> {
+        let mut inner = self.inner.lock();
+        // Under the lock, so nothing is forgotten or written meanwhile.
+        let view = self.view.load();
+        if view.settled.as_ref().is_none_or(|s| tx >= s.forgotten) {
+            return Ok(Self::outcome_in(&view, tx));
+        }
+        let index = (tx / ENTRIES_PER_BYTE) as usize;
+        let at = |start: usize, bytes: &[u8]| index.checked_sub(start).and_then(|i| bytes.get(i).copied());
+        // Newest first: not logged yet, logged and not in the file yet, the file.
+        let waiting = inner.captured.as_ref().and_then(|(start, held)| at(*start, held)).or_else(|| {
+            let holds = inner.staged.iter().filter(|s| at(s.low, &s.bytes).is_some());
+            holds.max_by_key(|s| s.seq).and_then(|s| at(s.low, &s.bytes))
+        });
+        let byte = match waiting {
+            Some(byte) => byte,
+            None => {
+                let Some(file) = inner.file.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("how transaction {tx} ended is forgotten, and no file has it"),
+                    ));
+                };
+                let mut byte = [0u8; 1];
+                file.seek(SeekFrom::Start(index as u64))?;
+                match file.read_exact(&mut byte) {
+                    Ok(()) => byte[0],
+                    // Past the end: never recorded, so not committed.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        Ok(settled_outcome(tx, byte >> ((tx % ENTRIES_PER_BYTE) * 2)))
     }
 
     /// Runs `f` on the current generation, from this thread's cache when the
@@ -1797,6 +1843,19 @@ impl Settled {
     fn heap_bytes(&self) -> usize {
         self.chunks.capacity() * 8 + self.chunks.iter().map(|c| c.heap_bytes()).sum::<usize>()
     }
+}
+
+/// The outcome of an id below the settled horizon, where every one is final: a
+/// transaction still marked in progress there was running when the server
+/// stopped hard, and is over without a commit. Taken for a running one, every
+/// write to a row it had touched waited for it without end, restarts included.
+/// A prepared one has a code of its own.
+#[inline]
+fn settled_outcome(tx: TxId, code: u8) -> TxOutcome {
+    if tx > FROZEN_TX && code & 0b11 == BITS_IN_PROGRESS {
+        return TxOutcome::Aborted;
+    }
+    decode(code)
 }
 
 #[inline]

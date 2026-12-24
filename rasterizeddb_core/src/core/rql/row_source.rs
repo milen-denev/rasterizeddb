@@ -424,6 +424,7 @@ impl RowSource {
             RowSource::Partitioned(fan) => fan,
         };
         let ordered = order_by.is_some();
+        let whole = !ordered && limit.is_none();
         let enough = |got: &[(Vec<u8>, bool)]| {
             !ordered
                 && limit.is_some_and(|k| {
@@ -436,7 +437,7 @@ impl RowSource {
         let parts = Box::pin(fan.each(enough, |part, visibility, cache| {
                 let (qf, rf, order_by) = (query_row_fetch.clone(), requested_row_fetch.clone(), order_by.clone());
                 async move {
-                    part.query_row_bytes_reporting_with_visibility(
+                    let read = part.query_row_bytes_reporting_with_visibility(
                         where_clause,
                         schema_fields,
                         qf,
@@ -446,7 +447,13 @@ impl RowSource {
                         visibility,
                         cache,
                     )
-                    .await
+                    .await;
+                    match read {
+                        // Sent as they are read: the last rows of each too,
+                        // which of many partitions are a table's worth.
+                        Ok((rows, over)) if whole => Ok((crate::core::row::row_stream::offer_rest(rows).await, over)),
+                        read => read,
+                    }
                 }
             }))
             .await?;

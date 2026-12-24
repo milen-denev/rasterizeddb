@@ -5237,3 +5237,37 @@ async fn tiberius_a_date_beside_an_empty_string() {
         assert_eq!(sets[0].len(), 2, "{sql}");
     }
 }
+
+/// Rows that wait until the scale of their numbers is known come back whole
+/// and in order, also when they are more than are kept in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_many_rows_of_a_number_without_a_scale() {
+    let s = start();
+    let mut c = connect(&s).await;
+    // A numeric without a scale, which SQL Server's types do not have.
+    let (pg, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    pg.batch_execute("CREATE TABLE unscaled (id int PRIMARY KEY, n numeric, pad text)").await.unwrap();
+    for part in 0..5 {
+        // One value has three places, and it is not among the first rows.
+        let row = |i: i32| format!("({i}, {}, '{}')", if i == 2400 { "7.125" } else { "1.5" }, format!("{i:04}").repeat(200));
+        let rows: Vec<String> = (part * 500..(part + 1) * 500).map(row).collect();
+        pg.batch_execute(&format!("INSERT INTO unscaled VALUES {}", rows.join(", "))).await.unwrap();
+    }
+    let sql = "SELECT id, n, pad FROM unscaled ORDER BY id";
+    let sets = batch(&mut c, sql).await.unwrap();
+    assert_eq!(sets[0].len(), 2500);
+    for (i, row) in sets[0].iter().enumerate() {
+        assert_eq!(row.get::<i32, _>(0), Some(i as i32));
+        assert_eq!(row.get::<&str, _>(2), Some(format!("{i:04}").repeat(200).as_str()));
+    }
+    for (i, row) in sets[0].iter().enumerate() {
+        let n = row.get::<tiberius::numeric::Numeric, _>(1).unwrap();
+        assert_eq!((n.value(), n.scale()), (if i == 2400 { 7125 } else { 1500 }, 3), "row {i}");
+    }
+}
