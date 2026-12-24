@@ -1096,6 +1096,19 @@ impl Broker {
     }
 }
 
+impl Drop for Broker {
+    /// A topic lists its subscriptions and each of them holds its topic, so
+    /// neither ended by itself: the files of a dropped database's
+    /// subscriptions stayed open until a restart, and its DROP waited its
+    /// full five seconds for them.
+    fn drop(&mut self) {
+        for topic in std::mem::take(self.topics.get_mut()).by_id.into_values() {
+            let subs = std::mem::take(&mut *topic.subs.write());
+            drop(subs);
+        }
+    }
+}
+
 /// The settings in which two queue declarations differ, as `name: have vs asked`.
 fn queue_differences(have: &QueueConfig, asked: &QueueConfig) -> Vec<String> {
     let mut d = Vec::new();

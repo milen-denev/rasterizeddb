@@ -86,6 +86,33 @@ fn produce_and_read_back() {
     b.shutdown();
 }
 
+/// A broker that goes (its database was dropped) leaves no topic or
+/// subscription behind, and so no file of theirs open.
+///
+/// Mutation: no `Drop for Broker`.
+#[test]
+fn a_broker_that_goes_takes_its_subscriptions_along() {
+    let dir = tempfile::tempdir().unwrap();
+    for made_now in [true, false] {
+        let b = Broker::open(Some(dir.path()), "t").unwrap();
+        let (topic, sub) = {
+            let t = b.create_topic("jobs", config(1, Durability::Async), true).unwrap();
+            assert_eq!(t.subscription("workers").is_none(), made_now);
+            let s = b.subscription(&t, "workers", SubConfig::default()).unwrap();
+            (Arc::downgrade(&t), Arc::downgrade(&s))
+        };
+        drop(b);
+        // Its threads may hold it for a moment yet.
+        for _ in 0..500 {
+            if topic.strong_count() == 0 && sub.strong_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((topic.strong_count(), sub.strong_count()), (0, 0));
+    }
+}
+
 #[test]
 fn a_reopened_broker_has_everything_it_acknowledged() {
     let dir = tempfile::tempdir().unwrap();
