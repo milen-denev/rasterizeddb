@@ -4067,26 +4067,30 @@ fn compares_conditions(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool
     let Some((at, end, false)) = comparison_operator(body) else {
         return false;
     };
+    // What a group holds, brackets around brackets taken off
+    // (`((a = 1)) = flag`).
+    fn inside(t: &str) -> Option<&str> {
+        let mut inner = None;
+        let mut t = t.trim();
+        while t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1) {
+            t = t[1..t.len() - 1].trim();
+            inner = Some(t);
+        }
+        inner
+    }
     let grouped_condition = |t: &str| {
-        let t = t.trim();
-        t.starts_with('(')
-            && matching_paren_at(t, 0) == Some(t.len() - 1)
-            && {
-                let inner = &t[1..t.len() - 1];
-                let upper = inner.to_ascii_uppercase();
-                [" IS ", " LIKE ", " IN ", " AND ", " OR ", " BETWEEN "].iter().any(|k| upper.contains(k))
-                    || comparison_operator(inner).is_some()
-            }
+        inside(t).is_some_and(|inner| {
+            let upper = inner.to_ascii_uppercase();
+            [" IS ", " LIKE ", " IN ", " AND ", " OR ", " BETWEEN "].iter().any(|k| upper.contains(k))
+                || comparison_operator(inner).is_some()
+        })
     };
     let (left, right) = (&body[..at], &body[end..]);
     // Beside a value, only a predicate by its own words: no `CASE`, no
     // subquery. Beside `true` or `false` it is a truth test
     // (`expand_truth_tests`), which the scan and an index read. Beside a
     // number it is refused: the evaluator finds the two unequal.
-    let condition = |t: &str| {
-        let t = t.trim();
-        grouped_condition(t) && holds_condition(&t[1..t.len() - 1])
-    };
+    let condition = |t: &str| grouped_condition(t) && inside(t).is_some_and(holds_condition);
     let value = |t: &str| {
         let t = t.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {

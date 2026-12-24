@@ -5,9 +5,8 @@
 //! message.
 
 use super::feature_round_tests::{Rows, db, ok, q};
-use super::owner_tests::{Session, session};
+use super::owner_tests::session;
 use super::untyped_param_tests::{bound, kinds};
-use super::*;
 
 fn joined(rows: &Rows) -> String {
     let row = |r: &Vec<Option<String>>| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|");

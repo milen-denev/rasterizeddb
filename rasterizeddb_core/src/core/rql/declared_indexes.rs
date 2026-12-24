@@ -247,26 +247,31 @@ impl Declared {
         // FROM at)` and the like are left out by one reading or the other.
         let mut read = |text: String| {
             let written = words(&text, false);
-            // No name is a column to the parser but those it is given.
-            let parsed = TYPES.iter().find_map(|db_type| {
+            // No name is a column to the parser but those it is given. Read
+            // as one type a comparison may be a constant (`made > date '…'`
+            // over a text), so every type is asked until each name is found.
+            for db_type in &TYPES {
                 let mut fields: Vec<SchemaField> = known.iter().filter(|f| !f.is_deleted).cloned().collect();
                 for word in &written {
                     if !fields.iter().any(|f| word.is(&f.name)) {
                         fields.push(SchemaField::new(word.name.clone(), db_type.clone(), 0, 0, fields.len() as u64, false));
                     }
                 }
-                expr::parse(&text, &fields).ok()
-            });
-            let Some(parsed) = parsed else { return };
-            for field in expr::columns_of(&parsed) {
-                let name = field.name.trim_matches('"');
-                if !name.is_empty()
-                    && name.bytes().all(crate::core::sql_scan::is_identifier_byte)
-                    && !name.to_ascii_lowercase().starts_with("current_")
-                    && !NO_COLUMNS.iter().any(|w| w.eq_ignore_ascii_case(name))
-                    && written.iter().any(|w| w.is(name))
-                {
-                    out.push(name.to_string());
+                let Ok(parsed) = expr::parse(&text, &fields) else { continue };
+                for field in expr::columns_of(&parsed) {
+                    let name = field.name.trim_matches('"');
+                    if !name.is_empty()
+                        && name.bytes().all(crate::core::sql_scan::is_identifier_byte)
+                        && !name.to_ascii_lowercase().starts_with("current_")
+                        && !NO_COLUMNS.iter().any(|w| w.eq_ignore_ascii_case(name))
+                        && written.iter().any(|w| w.is(name))
+                        && !out.iter().any(|o| o == name)
+                    {
+                        out.push(name.to_string());
+                    }
+                }
+                if written.iter().all(|w| out.iter().any(|o| w.is(o))) {
+                    break;
                 }
             }
         };

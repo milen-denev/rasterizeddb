@@ -19,7 +19,7 @@ use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
-use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
+use super::trigger_exec::{Rows, decode, each_message, wire_resolved_as_caller};
 use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
@@ -1163,6 +1163,10 @@ async fn select_into(
         Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
+    let mut room = crate::core::large_memory::Growth::default();
+    if let Err(e) = room.reach(wire.len() as u64) {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     let mut writer =
         Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
     let mut lane: Option<bulk::Lane> = None;
@@ -1632,7 +1636,7 @@ fn csv_value(value: Option<&str>, force: bool, copy: &Copy, out: &mut Vec<u8>) {
 }
 
 /// A DataRow's fields, as their bytes.
-fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
+pub(super) fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
     let count = u16::from_be_bytes([message[5], message[6]]) as usize;
     let mut out = Vec::with_capacity(count);
     let mut i = 7;
@@ -1694,17 +1698,29 @@ where
     };
     #[cfg(not(feature = "columnar"))]
     let listed: Option<Vec<Vec<Option<String>>>> = None;
+    // The query's rows stay the messages they came as, and each is written out
+    // from there: taken apart, a million of them were several hundred MB more.
+    let mut wire: Vec<u8> = Vec::new();
     let asked = match listed {
         Some(rows) => {
             let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
             Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
         }
-        None => query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?,
+        None => wire_resolved_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?.map(|came| {
+            wire = came;
+            let head = each_message(&wire).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum::<usize>();
+            decode(&wire[..head])
+        }),
     };
     let rows: Rows = match asked {
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };
+    // Held until the last is sent, however slowly the client reads.
+    let mut room = crate::core::large_memory::Growth::default();
+    if let Err(e) = room.reach(wire.len() as u64) {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     if rows.description.is_none() {
         return Ok(Err(refuse(
             "0A000",
@@ -1719,6 +1735,7 @@ where
     }
     send_message(stream, b'H', &response).await?;
     let mut out: Vec<u8> = Vec::new();
+    let mut sent = 0u64;
     if binary {
         out.extend_from_slice(BINARY_SIGNATURE);
         out.extend_from_slice(&0i32.to_be_bytes());
@@ -1726,7 +1743,11 @@ where
         // The header goes out with the first tuple, or with the trailer when
         // there is none, as PostgreSQL sends it: psycopg reads a first piece
         // that is the header alone as a file with no rows.
-        for message in &rows.data {
+        for (kind, message) in each_message(&wire) {
+            if kind != b'D' {
+                continue;
+            }
+            sent += 1;
             let fields = data_row_fields(message);
             out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
             for field in fields {
@@ -1766,29 +1787,40 @@ where
             out.push(b'\n');
             send_message(stream, b'd', &out).await?;
         }
+        let write = |i: usize, value: Option<&str>, out: &mut Vec<u8>| {
+            if i > 0 {
+                out.push(copy.delimiter);
+            }
+            if copy.format == Format::Csv {
+                csv_value(value, forced.get(i).copied().unwrap_or(false), copy, out);
+            } else {
+                text_field(value, copy, out);
+            }
+        };
         for row in &rows.rows {
+            sent += 1;
             out.clear();
             for (i, value) in row.iter().enumerate() {
-                if i > 0 {
-                    out.push(copy.delimiter);
-                }
-                if copy.format == Format::Csv {
-                    csv_value(
-                        value.as_deref(),
-                        forced.get(i).copied().unwrap_or(false),
-                        copy,
-                        &mut out,
-                    );
-                } else {
-                    text_field(value.as_deref(), copy, &mut out);
-                }
+                write(i, value.as_deref(), &mut out);
+            }
+            out.push(b'\n');
+            send_message(stream, b'd', &out).await?;
+        }
+        for (kind, message) in each_message(&wire) {
+            if kind != b'D' {
+                continue;
+            }
+            sent += 1;
+            out.clear();
+            for (i, value) in data_row_fields(message).into_iter().enumerate() {
+                write(i, value.map(String::from_utf8_lossy).as_deref(), &mut out);
             }
             out.push(b'\n');
             send_message(stream, b'd', &out).await?;
         }
     }
     send_message(stream, b'c', &[]).await?;
-    Ok(Ok(rows.rows.len() as u64))
+    Ok(Ok(sent))
 }
 
 /// A refusal's SQLSTATE as this file carries one. (They are few: each is

@@ -1871,7 +1871,7 @@ fn view_owner_refusal<'a>(
 /// The refusal of a lock on the rows of `names` by the session's role, which
 /// needs UPDATE on each, on one column at least; and the owner of a view needs
 /// it on what the view reads.
-pub(super) async fn lock_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
+pub(super) async fn row_lock_refusal(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Option<(&'static str, String)> {
     let tx = state.current_tx();
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,

@@ -188,7 +188,8 @@ async fn a_delete_waits_for_another_of_the_same_row_only() {
             assert_eq!(tag(&db, &mut a, &format!("DELETE FROM {t} WHERE id = {id}")).await.unwrap(), "DELETE 1");
             ok(&db, &mut b, &format!("BEGIN ISOLATION LEVEL {level}")).await;
             let begun = std::time::Instant::now();
-            let (got, ()) = tokio::join!(tag(&db, &mut b, &format!("DELETE FROM {t} WHERE id = {id}")), async {
+            let same = format!("DELETE FROM {t} WHERE id = {id}");
+            let (got, ()) = tokio::join!(tag(&db, &mut b, &same), async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 ok(&db, &mut a, end).await;
             });
