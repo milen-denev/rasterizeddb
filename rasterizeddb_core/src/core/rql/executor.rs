@@ -29740,7 +29740,8 @@ async fn execute_alter_table_action(
                 return ddl_error(&format!("55000: column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name));
             }
             if of_a_sequence || upper.contains("IDENTITY") || first == "RESTART" {
-                return ddl_error(&format!("0A000: ALTER COLUMN … {detail} is not supported yet"));
+                // (All of it is keywords and numbers, folded with the names.)
+                return ddl_error(&format!("0A000: ALTER COLUMN … {} is not supported yet", words.join(" ")));
             }
 
             if upper.contains("NOT NULL") {
