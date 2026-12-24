@@ -1209,9 +1209,26 @@ async fn check_reading(
         }
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
-        // them from the owner closes the view too.
+        // them from the owner closes the view too. (Written, it is asked as
+        // the write of what is under it: `view_writes`.)
         if let Some(view) = view
+            && (privilege == "SELECT" || view.kind != crate::core::rql::views::ViewKind::View)
             && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, Some(me), &view, privilege, 0)).await
+        {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// The refusal of the write `stmt` for a function that a `DEFAULT` of its
+/// table calls and `me` may not.
+pub(super) async fn defaults_refusal(database: &Arc<Database>, me: &str, tx: Option<TxId>, stmt: &str) -> Option<(&'static str, String)> {
+    for r in crate::core::rql::lock_set::relation_references(stmt).into_iter().filter(|r| r.is_written()) {
+        let Some(privilege) = written_as(stmt, r.span.start).filter(|p| *p != "DELETE") else { continue };
+        let taken = defaults_taken(database, &r.name, privilege, stmt.get(r.span.end..).unwrap_or(""));
+        if !taken.is_empty()
+            && let Some(refusal) = default_refusal(database, me, tx, &taken).await
         {
             return Some(refusal);
         }
@@ -1404,7 +1421,7 @@ async fn column_exists(database: &Arc<Database>, table: &str, column: &str, tx: 
 
 /// A view's column, whose name the catalogue keeps as it was written, as a
 /// table's would be stored (`sql_scan::spaced_identifiers`).
-fn stored_name(column: &str) -> String {
+pub(super) fn stored_name(column: &str) -> String {
     crate::core::sql_scan::shown_capitals(column).replace(' ', crate::core::sql_scan::SPACE_IN_NAME)
 }
 
@@ -1433,9 +1450,14 @@ async fn columns_suffice(
         return false;
     }
     let after = stmt.get(r.span.end..).unwrap_or("");
+    // A view's, in the order an INSERT without a list fills them.
+    let of_view = match privilege == "INSERT" && database.schema_view(table).is_none() {
+        true => crate::core::rql::views::lookup(database, table, tx).await.ok().flatten().map(|view| view.columns),
+        false => None,
+    };
     let written = match privilege {
         "SELECT" => Some(Vec::new()),
-        "INSERT" => insert_targets(database, table, after),
+        "INSERT" => insert_targets(database, table, after, of_view),
         "UPDATE" => set_targets(to_its_end(after)),
         _ => None,
     };
@@ -1567,8 +1589,8 @@ fn may_update_on_conflict(rows: &[AclRow], role: &str, table: &str, after: &str)
 
 /// The columns an `INSERT INTO table` followed by `after` writes: those it
 /// names, or as many of the table's as its first `VALUES` row has. `None`
-/// when they cannot be told.
-fn insert_targets(database: &Arc<Database>, table: &str, after: &str) -> Option<Vec<String>> {
+/// when they cannot be told. `of_view` are the columns of a view.
+fn insert_targets(database: &Arc<Database>, table: &str, after: &str, of_view: Option<Vec<String>>) -> Option<Vec<String>> {
     use crate::core::sql_scan::{after_leading_comments, matching_close, split_top_level, starts_with_keyword};
     let mut rest = after_leading_comments(after);
     if starts_with_keyword(rest, "AS") {
@@ -1587,6 +1609,9 @@ fn insert_targets(database: &Arc<Database>, table: &str, after: &str) -> Option<
         return None;
     }
     let width = split_top_level(&row[1..matching_close(row, 0)?], b',').len();
+    if let Some(columns) = of_view {
+        return Some(columns.iter().take(width).map(|c| stored_name(c)).collect());
+    }
     let view = database.schema_view(table)?;
     let fields = &view.schema().fields;
     Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).take(width).collect())
@@ -1964,6 +1989,25 @@ pub(crate) async fn is_ordinary_role(database: &Arc<Database>, name: &str, tx: O
     crate::auth::lookup_role_in(database, name, tx).await.is_some_and(|role| !role.is_superuser)
 }
 
+/// The refusal of a write of `view` that its triggers do, whose rows are read
+/// from it: with its owner's rights, as they are read by a query.
+pub(super) async fn view_read_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    view: &crate::core::rql::views::ViewDef,
+) -> Option<(&'static str, String)> {
+    if !state.role_rights() || state.system_catalog || state.system_statement {
+        return None;
+    }
+    let tx = state.current_tx();
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e)),
+    };
+    let reader = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
+    view_owner_refusal(database, &rows, tx, reader, view, "SELECT", 0).await
+}
+
 /// The refusal of a superuser's statement that reads a view whose owner may
 /// not read what the view does: a view is read with its owner's privileges,
 /// whoever reads it. Nothing is asked of the engine's own statements.
@@ -1981,12 +2025,15 @@ pub(super) async fn view_owners_refusal(database: &Arc<Database>, state: &Sessio
     let rows = privileges::load_shared(database, tx).await.ok()?;
     let mut asked: Vec<String> = Vec::new();
     for r in crate::core::rql::lock_set::relation_references(stmt) {
-        // The session's own views are read as it reads.
-        let others = privileges::owner_of(&rows, &r.name).is_some_and(|owner| owner != state.principal.name);
-        if !others || asked.contains(&r.name) {
+        // (What is written is asked as the write of what is under it.)
+        if r.is_written() || asked.contains(&r.name) || privileges::owner_of(&rows, &r.name).is_none() {
             continue;
         }
+        let own = privileges::owner_of(&rows, &r.name) == Some(state.principal.name.as_str());
+        // The session's own views are read as it reads, but not the views of
+        // others that they read.
         if let Ok(Some(view)) = views::lookup(database, &r.name, tx).await
+            && (!own || views::may_name_a_view(database, &view.definition).await)
             && let Some(refusal) = view_owner_refusal(database, &rows, tx, None, &view, "SELECT", 0).await
         {
             return Some(refusal);

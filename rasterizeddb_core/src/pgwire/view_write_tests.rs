@@ -1,0 +1,1006 @@
+//! Writes through views: which reach the table, what they are held to there,
+//! and what is refused. The answers are PostgreSQL 18's for the same
+//! statements, run on it one after the other.
+
+use super::owner_tests::{Session, ok, session};
+use super::*;
+
+/// Acts as `role` (not a superuser) from now on; `None` is the superuser.
+fn act_as(s: &mut Session, role: Option<&str>) {
+    s.state.session_user = None;
+    s.state.principal = match role {
+        Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
+        None => Principal { name: "rasterized".to_string(), superuser: true, authenticated: false },
+    };
+}
+
+/// The fields of an error, by their letter.
+fn field(body: &[u8], letter: u8) -> String {
+    let found = body.split(|b| *b == 0).find(|f| f.first() == Some(&letter));
+    found.map(|f| String::from_utf8_lossy(&f[1..]).to_string()).unwrap_or_default()
+}
+
+/// What `sql` is answered with: its rows, a column apart by `|`, and its
+/// tag, or an error's code and message. The
+/// rows of a write are sorted: it gives them in no order.
+async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    use tokio::io::AsyncReadExt;
+    // A `COPY … FROM STDIN` that is not refused would wait for its rows.
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)),
+    );
+    ran.await.unwrap_or_else(|_| panic!("{sql}: no answer")).unwrap();
+    let mut rows = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'D' => {
+                let mut at = 2;
+                let mut row = Vec::new();
+                for _ in 0..u16::from_be_bytes([body[0], body[1]]) {
+                    let n = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    if n < 0 {
+                        row.push("NULL".to_string());
+                        continue;
+                    }
+                    row.push(String::from_utf8_lossy(&body[at..at + n as usize]).to_string());
+                    at += n as usize;
+                }
+                rows.push(row.join("|"));
+            }
+            b'C' => {
+                if !sql.starts_with("SELECT") && !sql.starts_with("WITH") {
+                    rows.sort();
+                }
+                rows.push(String::from_utf8_lossy(&body[..body.len() - 1]).to_string());
+                return rows.join("; ");
+            }
+            b'E' => {
+                // A taken key's row and value, which only this engine names.
+                let message = field(&body, b'M');
+                let message = message.split(" (row ").next().unwrap_or_default();
+                return format!("{} {message}", field(&body, b'C'));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs `made`, then each of `cases` as its role: what does not answer as it
+/// should is told together.
+async fn check(made: &[&str], cases: &[(&str, &str, &str)]) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in made {
+        ok(&db, &mut s, sql).await;
+    }
+    let mut wrong = Vec::new();
+    for (role, sql, wanted) in cases {
+        act_as(&mut s, (!role.is_empty()).then_some(role));
+        let got = said(&db, &mut s, sql).await;
+        if got != *wanted {
+            wrong.push(format!("[{role}] {sql}\n   got    {got}\n   wanted {wanted}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Renamed and computed columns, the view's condition, `RETURNING`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_of_a_view_is_one_of_its_table() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id, a AS x, a * 2 AS twice, b FROM t WHERE id < 100 AND a > 10",
+        ],
+        &[
+            ("", "INSERT INTO v (id, x) VALUES (4, 40) RETURNING *", "4|40|80|tb; INSERT 0 1"),
+            (
+                "",
+                "INSERT INTO v (id, x, b) SELECT id + 10, x, 'copy' FROM v WHERE id = 3 RETURNING id, twice, b AS told",
+                "13|60|copy; INSERT 0 1",
+            ),
+            ("", "UPDATE v SET x = x + 1", "UPDATE 4"),
+            ("", "UPDATE v SET x = twice WHERE b = 'y' RETURNING id, x, twice, old.x, new.x", "2|42|84|21|42; UPDATE 1"),
+            ("", "UPDATE v AS w SET b = w.b || '!' WHERE w.id = 3 RETURNING w.*", "3|31|62|z!; UPDATE 1"),
+            ("", "UPDATE v SET (x, b) = (5, DEFAULT) WHERE id = 3 RETURNING id, x, b", "3|5|NULL; UPDATE 1"),
+            ("", "DELETE FROM v WHERE id = 1", "DELETE 0"),
+            ("", "DELETE FROM v WHERE id > 3 RETURNING id", "13; 4; DELETE 2"),
+            ("", "SELECT * FROM t ORDER BY id", "1|10|x; 2|42|y; 3|5|NULL; SELECT 3"),
+            ("", "INSERT INTO v VALUES (7, 1) RETURNING id", "7; INSERT 0 1"),
+            ("", "SELECT count(*) FROM v", "1; SELECT 1"),
+            ("", "DELETE FROM v", "DELETE 1"),
+            ("", "SELECT * FROM t ORDER BY id", "1|10|x; 3|5|NULL; 7|1|tb; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_view_cannot_take_is_refused() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id, a AS x, a * 2 AS twice FROM t",
+            "CREATE VIEW d AS SELECT DISTINCT a FROM t",
+            "CREATE VIEW g AS SELECT a, count(*) AS n FROM t GROUP BY a",
+            "CREATE VIEW l AS SELECT id FROM t LIMIT 2",
+            "CREATE VIEW j AS SELECT t.id FROM t JOIN t u ON u.id = t.id",
+            "CREATE VIEW u AS SELECT id FROM t UNION ALL SELECT id FROM t",
+            "CREATE VIEW w AS WITH q AS (SELECT 1) SELECT id FROM t",
+            "CREATE VIEW wi AS SELECT id, row_number() OVER (ORDER BY id) AS n FROM t",
+            "CREATE VIEW se AS SELECT id, generate_series(1, 2) AS n FROM t",
+            "CREATE VIEW c AS SELECT a + 1 AS z FROM t",
+            "CREATE VIEW ov AS SELECT n FROM g",
+            "CREATE VIEW k AS SELECT 1 AS one",
+        ],
+        &[
+            ("", "INSERT INTO v (id, twice) VALUES (9, 1)", "0A000 cannot insert into column \"twice\" of view \"v\""),
+            ("", "UPDATE v SET twice = 1", "0A000 cannot update column \"twice\" of view \"v\""),
+            ("", "INSERT INTO v (id, a) VALUES (9, 1)", "42703 column \"a\" of relation \"v\" does not exist"),
+            ("", "UPDATE v SET a = 1", "42703 column \"a\" of relation \"v\" does not exist"),
+            ("", "UPDATE v SET x = 1, x = 2", "42601 multiple assignments to same column \"x\""),
+            ("", "INSERT INTO d VALUES (1)", "55000 cannot insert into view \"d\""),
+            ("", "UPDATE g SET a = 1", "55000 cannot update view \"g\""),
+            ("", "DELETE FROM l", "55000 cannot delete from view \"l\""),
+            ("", "DELETE FROM j", "55000 cannot delete from view \"j\""),
+            ("", "DELETE FROM u", "55000 cannot delete from view \"u\""),
+            ("", "DELETE FROM w", "55000 cannot delete from view \"w\""),
+            ("", "DELETE FROM wi", "55000 cannot delete from view \"wi\""),
+            ("", "DELETE FROM se", "55000 cannot delete from view \"se\""),
+            ("", "DELETE FROM ov", "55000 cannot delete from view \"g\""),
+            ("", "DELETE FROM k", "55000 cannot delete from view \"k\""),
+            ("", "INSERT INTO c VALUES (1)", "55000 cannot insert into view \"c\""),
+            ("", "UPDATE c SET z = 1", "55000 cannot update view \"c\""),
+            ("", "TRUNCATE v", "42809 \"v\" is not a table"),
+            ("", "DELETE FROM c WHERE z = 11", "DELETE 1"),
+            ("", "SELECT * FROM t ORDER BY id", "2|20|y; 3|30|z; SELECT 2"),
+        ],
+    )
+    .await;
+}
+
+/// The view's default goes before the table's, and `DROP DEFAULT` gives the
+/// table's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_own_defaults_are_used() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v (k, x, told) AS SELECT id, a, b FROM t",
+        ],
+        &[
+            ("", "INSERT INTO v (k) VALUES (4) RETURNING *", "4|NULL|tb; INSERT 0 1"),
+            ("", "ALTER VIEW v ALTER COLUMN told SET DEFAULT 'vb'", "ALTER VIEW"),
+            ("", "ALTER VIEW v ALTER x SET DEFAULT 7", "ALTER VIEW"),
+            ("", "INSERT INTO v (k) VALUES (5) RETURNING *", "5|7|vb; INSERT 0 1"),
+            ("", "INSERT INTO v VALUES (6, DEFAULT, DEFAULT), (7, 1, 'own') RETURNING *", "6|7|vb; 7|1|own; INSERT 0 2"),
+            ("", "INSERT INTO t (id) VALUES (8) RETURNING *", "8|NULL|tb; INSERT 0 1"),
+            ("", "UPDATE v SET told = DEFAULT WHERE k = 1 RETURNING told", "vb; UPDATE 1"),
+            ("", "ALTER VIEW v RENAME COLUMN told TO say", "ALTER VIEW"),
+            ("", "INSERT INTO v (k) VALUES (9) RETURNING say", "vb; INSERT 0 1"),
+            ("", "CREATE OR REPLACE VIEW v (k, x, say) AS SELECT id, a, b FROM t WHERE id > 0", "CREATE VIEW"),
+            ("", "INSERT INTO v (k) VALUES (10) RETURNING say", "vb; INSERT 0 1"),
+            ("", "ALTER VIEW v ALTER say DROP DEFAULT", "ALTER VIEW"),
+            ("", "INSERT INTO v (k) VALUES (11) RETURNING *", "11|7|tb; INSERT 0 1"),
+            ("", "ALTER VIEW v ALTER say SET DEFAULT x", "0A000 cannot use column reference in DEFAULT expression"),
+            ("", "ALTER VIEW v ALTER nope SET DEFAULT 1", "42703 column \"nope\" of relation \"v\" does not exist"),
+            ("", "ALTER VIEW v ALTER x SET DEFAULT 'word'", "22P02 invalid input syntax for type integer: \"word\""),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upserts_and_joined_writes_reach_the_table() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t WHERE id < 100",
+            "CREATE TABLE o (id INT, n INT)",
+            "INSERT INTO o VALUES (1, 100), (2, 200), (2000, 1)",
+        ],
+        &[
+            ("", "INSERT INTO v VALUES (1, 5), (4, 5) ON CONFLICT DO NOTHING", "INSERT 0 1"),
+            (
+                "",
+                "INSERT INTO v VALUES (1, 5), (5, 5) ON CONFLICT (k) DO UPDATE SET x = v.x + excluded.x RETURNING k, x",
+                "1|15; 5|5; INSERT 0 2",
+            ),
+            ("", "INSERT INTO v AS w VALUES (1, 5) ON CONFLICT (k) DO UPDATE SET x = 0 WHERE w.x > 1000", "INSERT 0 0"),
+            ("", "UPDATE v SET x = o.n FROM o WHERE o.id = v.k RETURNING v.k, v.x, o.n", "1|100|100; 2|200|200; UPDATE 2"),
+            ("", "UPDATE v w SET x = w.x + o.n FROM o WHERE o.id = w.k AND w.k = 2 RETURNING w.x", "400; UPDATE 1"),
+            ("", "DELETE FROM v USING o WHERE o.id = v.k AND o.n = 200 RETURNING v.*, o.n", "2|400|200; DELETE 1"),
+            ("", "WITH gone AS (DELETE FROM v WHERE k = 3 RETURNING k, x) SELECT * FROM gone", "3|30; SELECT 1"),
+            ("", "SELECT id, a FROM t ORDER BY id", "1|100; 4|5; 5|5; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_over_a_view_and_over_a_partitioned_table() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW low AS SELECT id AS k, a, b FROM t WHERE id < 100",
+            "CREATE VIEW high AS SELECT a AS y, k AS kk FROM low WHERE a > 10",
+            "CREATE TABLE p (id INT, note TEXT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE p_a PARTITION OF p FOR VALUES FROM (0) TO (50)",
+            "CREATE TABLE p_b PARTITION OF p FOR VALUES FROM (50) TO (100)",
+            "CREATE VIEW pv AS SELECT note, id FROM p WHERE id <> 7",
+        ],
+        &[
+            ("", "INSERT INTO high VALUES (40, 4) RETURNING *", "40|4; INSERT 0 1"),
+            ("", "UPDATE high SET y = y + 1 RETURNING kk, y", "2|21; 3|31; 4|41; UPDATE 3"),
+            ("", "DELETE FROM high WHERE kk = 2", "DELETE 1"),
+            ("", "UPDATE high SET y = 0 WHERE kk = 1", "UPDATE 0"),
+            ("", "SELECT * FROM t ORDER BY id", "1|10|x; 3|31|z; 4|41|tb; SELECT 3"),
+            ("", "INSERT INTO pv VALUES ('a', 1), ('b', 60), ('h', 7) RETURNING id", "1; 60; 7; INSERT 0 3"),
+            ("", "UPDATE pv SET id = 61 WHERE id = 1 RETURNING *", "a|61; UPDATE 1"),
+            ("", "UPDATE pv SET note = 'all'", "UPDATE 2"),
+            ("", "DELETE FROM pv WHERE id = 60", "DELETE 1"),
+            ("", "SELECT id, note FROM p ORDER BY id", "7|h; 61|all; SELECT 2"),
+            ("", "SELECT id FROM p_b ORDER BY id", "61; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// Every pair: the writer's right on the view, the owner's on the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_writer_needs_the_view_and_its_owner_the_table() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "ALTER TABLE t OWNER TO ot",
+            "CREATE VIEW v AS SELECT id, a FROM t",
+            "ALTER VIEW v OWNER TO own",
+        ],
+        &[
+            ("wr", "INSERT INTO v VALUES (5, 5)", "42501 permission denied for view v"),
+            ("wr", "UPDATE v SET a = 1", "42501 permission denied for view v"),
+            ("wr", "DELETE FROM v", "42501 permission denied for view v"),
+            ("", "GRANT INSERT, UPDATE, DELETE, SELECT ON t TO wr", "GRANT"),
+            ("wr", "INSERT INTO v VALUES (5, 5)", "42501 permission denied for view v"),
+            ("wr", "UPDATE v SET a = 1 WHERE id = 1", "42501 permission denied for view v"),
+            ("wr", "DELETE FROM v WHERE id = 1", "42501 permission denied for view v"),
+            ("", "REVOKE ALL ON t FROM wr", "REVOKE"),
+            ("", "GRANT INSERT, UPDATE, DELETE, SELECT ON v TO wr", "GRANT"),
+            ("wr", "INSERT INTO v VALUES (5, 5)", "42501 permission denied for table t"),
+            ("wr", "UPDATE v SET a = 1", "42501 permission denied for table t"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT SELECT ON t TO own", "GRANT"),
+            ("wr", "INSERT INTO v VALUES (5, 5)", "42501 permission denied for table t"),
+            ("wr", "UPDATE v SET a = 1", "42501 permission denied for table t"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT INSERT ON t TO own", "GRANT"),
+            ("wr", "INSERT INTO v VALUES (5, 5)", "INSERT 0 1"),
+            ("wr", "UPDATE v SET a = 1", "42501 permission denied for table t"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT UPDATE ON t TO own", "GRANT"),
+            ("wr", "UPDATE v SET a = 1 WHERE id = 1", "UPDATE 1"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT DELETE ON t TO own", "GRANT"),
+            ("wr", "DELETE FROM v WHERE id = 1 RETURNING a", "1; DELETE 1"),
+            ("", "REVOKE INSERT ON t FROM own", "REVOKE"),
+            ("", "INSERT INTO v VALUES (6, 6)", "42501 permission denied for table t"),
+            ("", "REVOKE SELECT ON v FROM wr", "REVOKE"),
+            ("wr", "UPDATE v SET a = 1", "UPDATE 3"),
+            ("wr", "UPDATE v SET a = 1 WHERE id = 2", "42501 permission denied for view v"),
+            ("wr", "DELETE FROM v WHERE id = 2", "42501 permission denied for view v"),
+            ("wr", "UPDATE v SET a = 1 RETURNING a", "42501 permission denied for view v"),
+            ("", "SELECT * FROM t ORDER BY id", "2|1|y; 3|1|z; 5|1|tb; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn column_rights_are_asked_on_both_sides() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "ALTER TABLE t OWNER TO ot",
+            "CREATE VIEW v AS SELECT id, a AS x, b FROM t",
+            "ALTER VIEW v OWNER TO own",
+            "GRANT SELECT ON t TO own",
+            "GRANT UPDATE (a), INSERT (id, a) ON t TO own",
+            "GRANT SELECT ON v TO wr",
+            "GRANT UPDATE (x, b), INSERT (id, x, b) ON v TO wr",
+        ],
+        &[
+            ("wr", "UPDATE v SET x = 1 WHERE id = 1", "UPDATE 1"),
+            ("wr", "UPDATE v SET b = 'n' WHERE id = 1", "42501 permission denied for table t"),
+            ("wr", "UPDATE v SET id = 9 WHERE id = 1", "42501 permission denied for view v"),
+            ("wr", "INSERT INTO v (id, x) VALUES (4, 4)", "INSERT 0 1"),
+            ("wr", "INSERT INTO v (id, b) VALUES (5, 'n')", "42501 permission denied for table t"),
+            ("", "REVOKE UPDATE (x) ON v FROM wr", "REVOKE"),
+            ("wr", "UPDATE v SET x = 2 WHERE id = 1", "42501 permission denied for view v"),
+            ("", "SELECT * FROM t ORDER BY id", "1|1|x; 2|20|y; 3|30|z; 4|4|tb; SELECT 4"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invokers_view_asks_the_writer_himself() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v WITH (security_invoker = true) AS SELECT id, a FROM t",
+            "ALTER VIEW v OWNER TO own",
+            "GRANT ALL ON v TO wr",
+            "GRANT ALL ON t TO own",
+        ],
+        &[
+            ("wr", "INSERT INTO v VALUES (5, 5)", "42501 permission denied for table t"),
+            ("wr", "UPDATE v SET a = 1", "42501 permission denied for table t"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT SELECT, UPDATE ON t TO wr", "GRANT"),
+            ("", "REVOKE ALL ON t FROM own", "REVOKE"),
+            ("wr", "UPDATE v SET a = 1 WHERE id = 1 RETURNING a", "1; UPDATE 1"),
+            ("wr", "DELETE FROM v WHERE id = 1", "42501 permission denied for table t"),
+            ("", "SELECT * FROM t ORDER BY id", "1|1|x; 2|20|y; 3|30|z; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_over_a_view_asks_each_owner() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW low AS SELECT id, a FROM t",
+            "ALTER VIEW low OWNER TO ot",
+            "CREATE VIEW high AS SELECT id, a FROM low",
+            "ALTER VIEW high OWNER TO own",
+            "GRANT ALL ON high TO wr",
+        ],
+        &[
+            ("wr", "UPDATE high SET a = 1 WHERE id = 1", "42501 permission denied for view low"),
+            ("", "GRANT ALL ON low TO own", "GRANT"),
+            ("wr", "UPDATE high SET a = 1 WHERE id = 1", "42501 permission denied for table t"),
+            ("", "GRANT ALL ON t TO own", "GRANT"),
+            ("wr", "UPDATE high SET a = 1 WHERE id = 1", "42501 permission denied for table t"),
+            ("", "GRANT ALL ON t TO ot", "GRANT"),
+            ("", "REVOKE ALL ON t FROM own", "REVOKE"),
+            ("wr", "UPDATE high SET a = 1 WHERE id = 1", "UPDATE 1"),
+            ("", "REVOKE SELECT ON t FROM ot", "REVOKE"),
+            ("", "SELECT * FROM high", "42501 permission denied for table t"),
+            ("", "UPDATE high SET a = 2 WHERE id = 1", "42501 permission denied for table t"),
+            ("", "SELECT * FROM t ORDER BY id", "1|1|x; 2|20|y; 3|30|z; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tables_policies_are_those_of_the_views_owner() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "ALTER TABLE t ADD COLUMN who TEXT",
+            "UPDATE t SET who = CASE WHEN id = 2 THEN 'wr' ELSE 'own' END",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON t USING (who = current_user)",
+            "GRANT ALL ON t TO own, wr",
+            "CREATE VIEW v AS SELECT id, a, who FROM t",
+            "ALTER VIEW v OWNER TO own",
+            "GRANT ALL ON v TO wr",
+            "CREATE VIEW i WITH (security_invoker = true) AS SELECT id, a, who FROM t",
+            "ALTER VIEW i OWNER TO own",
+            "GRANT ALL ON i TO wr",
+        ],
+        &[
+            ("wr", "UPDATE v SET a = a + 1 RETURNING id", "2; UPDATE 1"),
+            ("wr", "INSERT INTO v VALUES (6, 6, 'own')", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "INSERT INTO v VALUES (6, 6, 'wr')", "INSERT 0 1"),
+            ("wr", "DELETE FROM v WHERE id = 6", "DELETE 1"),
+            ("wr", "UPDATE i SET a = 1 RETURNING id", "2; UPDATE 1"),
+            ("wr", "INSERT INTO i VALUES (5, 5, 'own')", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "INSERT INTO i VALUES (5, 5, 'wr') RETURNING id", "5; INSERT 0 1"),
+            ("wr", "DELETE FROM i RETURNING id", "2; 5; DELETE 2"),
+            ("wr", "SELECT id FROM t ORDER BY id", "SELECT 0"),
+            ("", "SELECT id, a FROM t ORDER BY id", "1|10; 3|30; SELECT 2"),
+        ],
+    )
+    .await;
+}
+
+/// The rows are those the view's owner may write, whoever writes; the
+/// writer's own where the view is `security_invoker`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_for_a_role_is_that_roles_through_a_view() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY po ON t TO own USING (id = 1) WITH CHECK (a < 100)",
+            "CREATE POLICY pw ON t TO wr USING (id = 2) WITH CHECK (a < 1000)",
+            "GRANT ALL ON t TO own, wr",
+            "CREATE VIEW v AS SELECT id, a FROM t",
+            "ALTER VIEW v OWNER TO own",
+            "GRANT ALL ON v TO wr",
+            "CREATE VIEW i WITH (security_invoker = true) AS SELECT id, a FROM t",
+            "ALTER VIEW i OWNER TO own",
+            "GRANT ALL ON i TO wr",
+            "CREATE VIEW oi AS SELECT id, a FROM i",
+            "ALTER VIEW oi OWNER TO own",
+            "GRANT ALL ON oi TO wr",
+            "CREATE VIEW io WITH (security_invoker = true) AS SELECT id, a FROM v",
+            "ALTER VIEW io OWNER TO ot",
+            "GRANT ALL ON io TO wr",
+        ],
+        &[
+            ("wr", "UPDATE v SET a = 11 RETURNING id", "1; UPDATE 1"),
+            ("wr", "UPDATE v SET a = 500", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "UPDATE i SET a = 500 RETURNING id", "2; UPDATE 1"),
+            ("wr", "UPDATE i SET a = 5000", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "UPDATE oi SET a = 12 RETURNING id", "2; UPDATE 1"),
+            ("wr", "UPDATE oi SET a = 501", "UPDATE 1"),
+            ("wr", "UPDATE io SET a = 13 RETURNING id", "1; UPDATE 1"),
+            ("wr", "UPDATE io SET a = 501", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "INSERT INTO v VALUES (4, 500)", "42501 new row violates row-level security policy for table \"t\""),
+            ("wr", "INSERT INTO i VALUES (4, 500)", "INSERT 0 1"),
+            ("", "UPDATE v SET a = 14 RETURNING id", "1; UPDATE 1"),
+            ("", "UPDATE v SET a = 500", "42501 new row violates row-level security policy for table \"t\""),
+            ("", "UPDATE i SET a = 5000 WHERE id = 3 RETURNING id", "3; UPDATE 1"),
+            ("", "SELECT id, a FROM t ORDER BY id", "1|14; 2|501; 3|5000; 4|500; SELECT 4"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policies_of_each_verb_hold_a_write_through_a_view() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE d (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO d SELECT g, g FROM generate_series(1, 20) g",
+            "ALTER TABLE d OWNER TO own",
+            "ALTER TABLE d ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE d FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY s ON d FOR SELECT USING (id < 10)",
+            "CREATE POLICY x ON d FOR DELETE USING (true)",
+            "CREATE POLICY u ON d FOR UPDATE USING (true) WITH CHECK (a < 1000)",
+            "CREATE POLICY i ON d FOR INSERT WITH CHECK (a < 500)",
+            "CREATE VIEW v AS SELECT id, a FROM d WHERE id < 18",
+            "ALTER VIEW v OWNER TO own",
+            "GRANT ALL ON v TO wr",
+        ],
+        &[
+            ("wr", "UPDATE v SET a = 2000 WHERE id = 1", "42501 new row violates row-level security policy for table \"d\""),
+            ("wr", "INSERT INTO v VALUES (50, 1)", "INSERT 0 1"),
+            ("wr", "INSERT INTO v VALUES (51, 1) RETURNING id", "42501 new row violates row-level security policy for table \"d\""),
+            ("wr", "INSERT INTO v VALUES (51, 600)", "42501 new row violates row-level security policy for table \"d\""),
+            ("wr", "INSERT INTO v VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.a", "INSERT 0 1"),
+            (
+                "wr",
+                "INSERT INTO v VALUES (12, 7) ON CONFLICT (id) DO UPDATE SET a = excluded.a",
+                "42501 new row violates row-level security policy for table \"d\"",
+            ),
+            ("wr", "UPDATE v SET a = 5 WHERE id > 0", "UPDATE 9"),
+            ("wr", "UPDATE v SET a = 6", "UPDATE 17"),
+            ("wr", "DELETE FROM v WHERE id > 0", "DELETE 9"),
+            ("wr", "DELETE FROM v", "DELETE 8"),
+            ("wr", "SELECT count(*) FROM v", "0; SELECT 1"),
+            ("", "SELECT id, a FROM d ORDER BY id", "18|18; 19|19; 20|20; 50|1; SELECT 4"),
+        ],
+    )
+    .await;
+}
+
+/// Local, cascaded, from a view above, and changed later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_option_holds_new_rows() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW low AS SELECT id, a FROM t WHERE id < 100",
+            "CREATE VIEW loc AS SELECT id, a FROM low WHERE a < 50 WITH LOCAL CHECK OPTION",
+            "CREATE VIEW cas AS SELECT id, a FROM low WHERE a < 50 WITH CHECK OPTION",
+            "CREATE VIEW top AS SELECT id AS k, a AS x FROM cas WHERE id <> 9",
+        ],
+        &[
+            ("", "INSERT INTO loc VALUES (4, 60)", "44000 new row violates check option for view \"loc\""),
+            ("", "INSERT INTO loc VALUES (400, 1) RETURNING id", "400; INSERT 0 1"),
+            ("", "INSERT INTO cas VALUES (401, 1)", "44000 new row violates check option for view \"low\""),
+            ("", "INSERT INTO cas VALUES (5, 60)", "44000 new row violates check option for view \"cas\""),
+            ("", "INSERT INTO cas VALUES (5, 40)", "INSERT 0 1"),
+            ("", "UPDATE cas SET a = 70 WHERE id = 5", "44000 new row violates check option for view \"cas\""),
+            ("", "UPDATE cas SET a = NULL WHERE id = 5", "44000 new row violates check option for view \"cas\""),
+            ("", "UPDATE cas SET a = 41 WHERE id = 5", "UPDATE 1"),
+            ("", "INSERT INTO top VALUES (402, 1)", "44000 new row violates check option for view \"low\""),
+            ("", "INSERT INTO top VALUES (9, 1)", "INSERT 0 1"),
+            ("", "UPDATE top SET x = 90 WHERE k = 1", "44000 new row violates check option for view \"cas\""),
+            (
+                "",
+                "INSERT INTO cas VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 99",
+                "44000 new row violates check option for view \"cas\"",
+            ),
+            ("", "INSERT INTO cas VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 11", "INSERT 0 1"),
+            ("", "ALTER VIEW cas RESET (check_option)", "ALTER VIEW"),
+            ("", "INSERT INTO cas VALUES (403, 60)", "INSERT 0 1"),
+            ("", "ALTER VIEW cas SET (check_option = cascaded)", "ALTER VIEW"),
+            ("", "INSERT INTO cas VALUES (404, 6)", "44000 new row violates check option for view \"low\""),
+            ("", "ALTER VIEW cas SET (check_option = maybe)", "22023 invalid value for enum option \"check_option\": maybe"),
+            (
+                "",
+                "CREATE VIEW bad AS SELECT DISTINCT a FROM t WITH CHECK OPTION",
+                "0A000 WITH CHECK OPTION is supported only on automatically updatable views",
+            ),
+            ("", "CREATE OR REPLACE VIEW cas AS SELECT id, a FROM low WHERE a < 50", "CREATE VIEW"),
+            ("", "INSERT INTO cas VALUES (405, 60)", "INSERT 0 1"),
+            ("", "SELECT id, a FROM t ORDER BY id", "1|11; 2|20; 3|30; 5|41; 9|1; 400|1; 403|60; 405|60; SELECT 8"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_into_a_view() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE VIEW v AS SELECT id AS k, a AS x FROM t WHERE id < 100 WITH CHECK OPTION",
+            "CREATE TABLE s (k INT, x INT)",
+            "INSERT INTO s VALUES (1, 100), (2, 0), (7, 70), (300, 1)",
+            "CREATE VIEW g AS SELECT a, count(*) AS n FROM t GROUP BY a",
+        ],
+        &[
+            (
+                "",
+                "MERGE INTO v USING s ON s.k = v.k WHEN MATCHED AND s.x = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET x = s.x WHEN NOT MATCHED AND s.k < 100 THEN INSERT (k, x) VALUES (s.k, s.x)",
+                "MERGE 3",
+            ),
+            ("", "SELECT id, a, b FROM t ORDER BY id", "1|100|x; 3|30|z; 7|70|tb; SELECT 3"),
+            (
+                "",
+                "MERGE INTO v USING s ON s.k = v.k WHEN NOT MATCHED THEN INSERT (k, x) VALUES (s.k, s.x)",
+                "44000 new row violates check option for view \"v\"",
+            ),
+            (
+                "",
+                "MERGE INTO v USING s ON s.k = v.k WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED BY SOURCE THEN UPDATE SET x = -1",
+                "MERGE 1",
+            ),
+            ("", "MERGE INTO g USING s ON s.k = g.a WHEN MATCHED THEN DELETE", "55000 cannot delete from view \"g\""),
+            ("", "GRANT SELECT ON s TO wr", "GRANT"),
+            ("", "GRANT SELECT, UPDATE ON v TO wr", "GRANT"),
+            ("wr", "MERGE INTO v USING s ON s.k = v.k WHEN MATCHED THEN DELETE", "42501 permission denied for view v"),
+            ("wr", "MERGE INTO v USING s ON s.k = v.k AND s.k = 7 WHEN MATCHED THEN UPDATE SET x = 8", "MERGE 1"),
+            ("", "SELECT id, a, b FROM t ORDER BY id", "1|100|x; 3|-1|z; 7|8|tb; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+/// The rows a trigger returned none for are not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instead_of_triggers_write_a_view() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE TABLE log (n SERIAL, what TEXT)",
+            "CREATE VIEW v AS SELECT id AS a, count(*) AS c, max(b) AS m FROM t GROUP BY id",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO log (what) VALUES ('INSERT ' || new.a); ELSE INSERT INTO log (what) VALUES (tg_op || ' ' || old.a); END IF; IF tg_op = 'DELETE' THEN IF old.a = 2 THEN RETURN NULL; END IF; RETURN old; END IF; IF new.a = 99 THEN RETURN NULL; END IF; new.m := lower(tg_op); RETURN new; END $$",
+        ],
+        &[
+            ("", "INSERT INTO v (a) VALUES (5)", "55000 cannot insert into view \"v\""),
+            ("", "DELETE FROM v", "55000 cannot delete from view \"v\""),
+            ("", "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION itf()", "CREATE TRIGGER"),
+            ("", "INSERT INTO v (a) VALUES (5), (99), (6) RETURNING *", "5|NULL|insert; 6|NULL|insert; INSERT 0 2"),
+            ("", "INSERT INTO v (a, c) SELECT id, id FROM t", "INSERT 0 3"),
+            ("", "UPDATE v SET c = a + 10 WHERE a > 1 RETURNING a, c, m, old.c, new.c", "2|12|update|1|12; 3|13|update|1|13; UPDATE 2"),
+            ("", "UPDATE v SET a = 99 WHERE a = 1", "UPDATE 0"),
+            ("", "DELETE FROM v RETURNING *", "1|1|x; 3|1|z; DELETE 2"),
+            (
+                "",
+                "INSERT INTO v (a) VALUES (5) ON CONFLICT (a) DO UPDATE SET c = 1",
+                "42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            ),
+            ("", "UPDATE v SET nope = 1", "42703 column \"nope\" of relation \"v\" does not exist"),
+            (
+                "",
+                "SELECT what FROM log ORDER BY what",
+                "DELETE 1; DELETE 2; DELETE 3; INSERT 1; INSERT 2; INSERT 3; INSERT 5; INSERT 6; INSERT 99; UPDATE 1; UPDATE 2; UPDATE 3; SELECT 12",
+            ),
+            (
+                "",
+                "MERGE INTO v USING t ON t.id = v.a WHEN MATCHED AND t.id = 3 THEN UPDATE SET c = 0 WHEN MATCHED THEN DELETE",
+                "MERGE 2",
+            ),
+            ("", "SELECT count(*) FROM log", "15; SELECT 1"),
+            ("", "SELECT * FROM t ORDER BY id", "1|10|x; 2|20|y; 3|30|z; SELECT 3"),
+            ("", "DROP TRIGGER tr ON v", "DROP TRIGGER"),
+            ("", "INSERT INTO v (a) VALUES (5)", "55000 cannot insert into view \"v\""),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instead_of_triggers_are_a_views_alone() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE TABLE log (n SERIAL, what TEXT)",
+            "CREATE VIEW v AS SELECT id AS a, b AS m FROM t",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO log (what) VALUES ('INSERT ' || new.a); ELSE INSERT INTO log (what) VALUES (tg_op || ' ' || old.a); END IF; IF tg_op = 'DELETE' THEN IF old.a = 2 THEN RETURN NULL; END IF; RETURN old; END IF; IF new.a = 99 THEN RETURN NULL; END IF; new.m := lower(tg_op); RETURN new; END $$",
+        ],
+        &[
+            ("", "CREATE TRIGGER x INSTEAD OF INSERT ON t FOR EACH ROW EXECUTE FUNCTION itf()", "42809 \"t\" is a table"),
+            ("", "CREATE TRIGGER x BEFORE INSERT ON v FOR EACH ROW EXECUTE FUNCTION itf()", "42809 \"v\" is a view"),
+            (
+                "",
+                "CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH STATEMENT EXECUTE FUNCTION itf()",
+                "0A000 INSTEAD OF triggers must be FOR EACH ROW",
+            ),
+            (
+                "",
+                "CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW WHEN (new.a > 1) EXECUTE FUNCTION itf()",
+                "0A000 INSTEAD OF triggers cannot have WHEN conditions",
+            ),
+            (
+                "",
+                "CREATE TRIGGER x INSTEAD OF UPDATE OF a ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+                "0A000 INSTEAD OF triggers cannot have column lists",
+            ),
+            ("", "CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION itf()", "CREATE TRIGGER"),
+            (
+                "",
+                "CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+                "42710 trigger \"x\" for relation \"v\" already exists",
+            ),
+            ("", "INSERT INTO v VALUES (9, 'q') RETURNING m", "insert; INSERT 0 1"),
+            ("", "UPDATE v SET m = 'set' WHERE a = 1 RETURNING *", "1|set; UPDATE 1"),
+            ("", "SELECT what FROM log", "INSERT 9; SELECT 1"),
+            ("", "DROP VIEW v", "DROP VIEW"),
+            ("", "SELECT count(*) FROM pg_trigger WHERE tgname = 'x'", "0; SELECT 1"),
+            ("", "SELECT * FROM t ORDER BY id", "1|10|set; 2|20|y; 3|30|z; SELECT 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_asks_the_right_on_itself_with_triggers_too() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE TABLE log (n SERIAL, what TEXT)",
+            "GRANT ALL ON log TO wr",
+            "GRANT ALL ON SEQUENCE log_n_seq TO wr",
+            "CREATE VIEW v AS SELECT id AS a, max(b) AS m FROM t GROUP BY id",
+            "ALTER VIEW v OWNER TO own",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO log (what) VALUES ('INSERT ' || new.a); ELSE INSERT INTO log (what) VALUES (tg_op || ' ' || old.a); END IF; IF tg_op = 'DELETE' THEN IF old.a = 2 THEN RETURN NULL; END IF; RETURN old; END IF; IF new.a = 99 THEN RETURN NULL; END IF; new.m := lower(tg_op); RETURN new; END $$",
+            "CREATE TRIGGER x INSTEAD OF INSERT OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+        ],
+        &[
+            ("wr", "INSERT INTO v VALUES (5, 'q')", "42501 permission denied for view v"),
+            ("", "GRANT INSERT, DELETE, SELECT ON v TO wr", "GRANT"),
+            ("wr", "INSERT INTO v VALUES (5, 'q')", "INSERT 0 1"),
+            ("wr", "DELETE FROM v", "42501 permission denied for table t"),
+            ("", "GRANT SELECT ON t TO own", "GRANT"),
+            ("wr", "DELETE FROM v WHERE a = 1 RETURNING *", "1|x; DELETE 1"),
+        ],
+    )
+    .await;
+}
+
+/// A division by zero would tell of the row the view hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barrier_views_hidden_rows_are_not_asked() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "INSERT INTO t VALUES (4, 0, 'hidden')",
+            "CREATE VIEW v WITH (security_barrier = true) AS SELECT id, a FROM t WHERE b <> 'hidden'",
+            "GRANT ALL ON v TO wr",
+            "CREATE FUNCTION tell(x INT) RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT 10 / x >= 0 $$",
+        ],
+        &[
+            ("wr", "SELECT id FROM v WHERE tell(a) ORDER BY id", "1; 2; 3; SELECT 3"),
+            ("wr", "UPDATE v SET a = a WHERE tell(a)", "UPDATE 3"),
+            ("wr", "SELECT id FROM v WHERE 10 / a = 1", "1; SELECT 1"),
+            ("wr", "UPDATE v SET a = a + 1 WHERE 10 / a = 1 RETURNING a", "11; UPDATE 1"),
+            ("wr", "DELETE FROM v WHERE 20 / a = 1 RETURNING id", "1; 2; DELETE 2"),
+            ("wr", "UPDATE v SET a = 1 WHERE id IN (SELECT id FROM v WHERE 10 / a >= 0)", "UPDATE 1"),
+            ("", "SELECT id, a FROM t ORDER BY id", "3|1; 4|0; SELECT 2"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogue_tells_what_can_be_written() {
+    check(
+        &[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "CREATE TABLE log (n SERIAL, what TEXT)",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO log (what) VALUES ('INSERT ' || new.a); ELSE INSERT INTO log (what) VALUES (tg_op || ' ' || old.a); END IF; IF tg_op = 'DELETE' THEN IF old.a = 2 THEN RETURN NULL; END IF; RETURN old; END IF; IF new.a = 99 THEN RETURN NULL; END IF; new.m := lower(tg_op); RETURN new; END $$",
+            "CREATE VIEW av AS SELECT id, a AS x, b || '!' AS c FROM t WHERE id > 0 WITH LOCAL CHECK OPTION",
+            "CREATE VIEW avc WITH (security_barrier = true, security_invoker = true) AS SELECT id FROM av WITH CASCADED CHECK OPTION",
+            "CREATE VIEW gv AS SELECT a, count(*) AS n FROM t GROUP BY a",
+            "CREATE VIEW nov AS SELECT a + 1 AS z FROM t",
+            "CREATE VIEW iv AS SELECT a, count(*) AS n FROM t GROUP BY a",
+            "CREATE VIEW oiv AS SELECT a FROM iv",
+            "CREATE TRIGGER i INSTEAD OF INSERT ON iv FOR EACH ROW EXECUTE FUNCTION itf()",
+            "CREATE VIEW uv AS SELECT a, count(*) AS n FROM t GROUP BY a",
+            "CREATE TRIGGER u INSTEAD OF UPDATE OR DELETE ON uv FOR EACH ROW EXECUTE FUNCTION itf()",
+            "ALTER VIEW av ALTER x SET DEFAULT 7",
+        ],
+        &[
+            (
+                "",
+                "SELECT table_name, check_option, is_updatable, is_insertable_into, is_trigger_updatable, is_trigger_deletable, is_trigger_insertable_into FROM information_schema.views WHERE table_schema = 'public' ORDER BY 1",
+                "av|LOCAL|YES|YES|NO|NO|NO; avc|CASCADED|YES|YES|NO|NO|NO; gv|NONE|NO|NO|NO|NO|NO; iv|NONE|NO|NO|NO|NO|YES; nov|NONE|NO|NO|NO|NO|NO; oiv|NONE|NO|NO|NO|NO|NO; uv|NONE|NO|NO|YES|YES|NO; SELECT 7",
+            ),
+            (
+                "",
+                "SELECT table_name, is_insertable_into FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1",
+                "av|YES; avc|YES; gv|NO; iv|NO; log|YES; nov|NO; oiv|NO; t|YES; uv|NO; SELECT 9",
+            ),
+            (
+                "",
+                "SELECT table_name, column_name, is_updatable, column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name IN ('av', 'avc', 'nov', 'uv') ORDER BY 1, ordinal_position",
+                "av|id|YES|NULL; av|x|YES|7; av|c|NO|NULL; avc|id|YES|NULL; nov|z|NO|NULL; uv|a|NO|NULL; uv|n|NO|NULL; SELECT 7",
+            ),
+            (
+                "",
+                "SELECT relname, pg_relation_is_updatable(oid, false), pg_relation_is_updatable(oid, true), pg_column_is_updatable(oid, 1::int2, false), pg_column_is_updatable(oid, 1::int2, true) FROM pg_class WHERE relname IN ('t', 'av', 'avc', 'gv', 'nov', 'iv', 'oiv', 'uv', 't_pkey') ORDER BY 1",
+                "av|28|28|t|t; avc|28|28|t|t; gv|0|0|f|f; iv|0|8|f|f; nov|16|16|f|f; oiv|0|8|f|f; t|28|28|t|t; t_pkey|0|0|f|f; uv|0|20|f|t; SELECT 9",
+            ),
+            ("", "SELECT pg_relation_is_updatable('av'::regclass, false)", "28; SELECT 1"),
+            ("", "SELECT pg_relation_is_updatable(0, false)", "0; SELECT 1"),
+            (
+                "",
+                "SELECT relname, reloptions FROM pg_class WHERE relname IN ('av', 'avc', 'gv') ORDER BY 1",
+                "av|{check_option=local}; avc|{security_barrier=true,security_invoker=true,check_option=cascaded}; gv|NULL; SELECT 3",
+            ),
+            ("", "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'av'::regclass", "2|7; SELECT 1"),
+            (
+                "",
+                "SELECT tgtype, pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'u'",
+                "89|CREATE TRIGGER u INSTEAD OF DELETE OR UPDATE ON public.uv FOR EACH ROW EXECUTE FUNCTION itf(); SELECT 1",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_changes_no_row_its_view_hides() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT DEFAULT 'tb')",
+            "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+            "INSERT INTO t VALUES (4, 40, 'hidden'), (5, 500, 'q')",
+            "CREATE VIEW v AS SELECT id, a FROM t WHERE b <> 'hidden'",
+            "CREATE VIEW over AS SELECT id, a FROM v WHERE a < 100",
+            "GRANT ALL ON over, v TO wr",
+        ],
+        &[
+            (
+                "wr",
+                "INSERT INTO v VALUES (4, 1) ON CONFLICT (id) DO UPDATE SET a = 7 RETURNING *",
+                "55000 conflicting row is not visible through view \"v\"",
+            ),
+            (
+                "wr",
+                "INSERT INTO v VALUES (4, 1) ON CONFLICT (id) DO UPDATE SET a = 7 WHERE v.id = 0",
+                "55000 conflicting row is not visible through view \"v\"",
+            ),
+            ("wr", "INSERT INTO v VALUES (4, 1) ON CONFLICT (id) DO NOTHING", "INSERT 0 0"),
+            (
+                "wr",
+                "INSERT INTO over VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET a = 7",
+                "55000 conflicting row is not visible through view \"over\"",
+            ),
+            (
+                "wr",
+                "INSERT INTO over VALUES (4, 1) ON CONFLICT (id) DO UPDATE SET a = 7",
+                "55000 conflicting row is not visible through view \"v\"",
+            ),
+            (
+                "wr",
+                "INSERT INTO over VALUES (1, 1), (6, 6) ON CONFLICT (id) DO UPDATE SET a = excluded.a RETURNING *",
+                "1|1; 6|6; INSERT 0 2",
+            ),
+            ("", "SELECT * FROM t ORDER BY id", "1|1|x; 2|20|y; 3|30|z; 4|40|hidden; 5|500|q; 6|6|tb; SELECT 6"),
+        ],
+    )
+    .await;
+}
+
+/// No DETAIL shows a value the view does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constraint_says_nothing_of_the_table() {
+    check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL CHECK (a < 100), b TEXT DEFAULT 'dark', u INT UNIQUE)",
+            "INSERT INTO t VALUES (1, 1, 'secret', 1)",
+            "CREATE VIEW v AS SELECT id, a, u FROM t WHERE b <> 'secret'",
+            "GRANT INSERT, UPDATE ON v TO wr",
+        ],
+        &[
+            ("wr", "INSERT INTO v VALUES (1, 5, 9)", "23505 duplicate key value violates unique constraint \"t_pkey\""),
+            ("wr", "INSERT INTO v VALUES (2, 500, 9)", "23514 new row for relation \"t\" violates check constraint \"t_a_check\""),
+            (
+                "wr",
+                "INSERT INTO v VALUES (2, NULL, 9)",
+                "23502 null value in column \"a\" of relation \"t\" violates not-null constraint",
+            ),
+            ("wr", "INSERT INTO v VALUES (2, 5, 1)", "23505 duplicate key value violates unique constraint \"t_u_key\""),
+        ],
+    )
+    .await;
+}
+
+/// A `Describe` before the first `Execute` gives the view's columns, and a
+/// parameter the type of the column it is written to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_write_of_a_view_is_described() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b TEXT)",
+        "INSERT INTO t VALUES (1, 10, 'x')",
+        "CREATE VIEW v AS SELECT id AS k, a AS x, b || '!' AS loud FROM t",
+        "CREATE VIEW g AS SELECT id AS k, count(*) AS n FROM t GROUP BY id",
+        "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+        "CREATE TRIGGER x INSTEAD OF INSERT ON g FOR EACH ROW EXECUTE FUNCTION itf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, wanted) in [
+        ("INSERT INTO v (k, x) VALUES ($1, $2) RETURNING *", &[("k", DbType::I32), ("x", DbType::I64), ("loud", DbType::STRING)][..]),
+        ("UPDATE v SET x = $1 WHERE k = $2 RETURNING x AS now, loud", &[("now", DbType::I64), ("loud", DbType::STRING)]),
+        ("DELETE FROM v WHERE k = $1 RETURNING k", &[("k", DbType::I32)]),
+        ("INSERT INTO g (k) VALUES ($1) RETURNING n, k", &[("n", DbType::I64), ("k", DbType::I32)]),
+    ] {
+        let (fields, returns) = describe_query(&db, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}: not described"));
+        assert!(returns, "{sql}");
+        let got: Vec<(&str, DbType)> = fields.iter().map(|(name, ty)| (name.as_str(), ty.clone())).collect();
+        assert_eq!(got, wanted, "{sql}");
+    }
+}
+
+/// `COPY` needs an `INSTEAD OF INSERT` trigger, as in PostgreSQL, and counts
+/// the rows it returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_into_a_view_needs_its_trigger() {
+    use tokio::io::AsyncWriteExt;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE log (what INT)",
+        "CREATE VIEW v AS SELECT id, a FROM t",
+        "CREATE VIEW g AS SELECT a, count(*) AS n FROM t GROUP BY a",
+        "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN IF new.a = 99 THEN RETURN NULL; END IF; INSERT INTO log VALUES (new.a); RETURN new; END'",
+        "CREATE TRIGGER x INSTEAD OF INSERT ON g FOR EACH ROW EXECUTE FUNCTION itf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(said(&db, &mut s, "COPY v FROM STDIN").await, "42809 cannot copy to view \"v\"");
+    let data = b"7\n99\n8\n";
+    let mut frames = vec![b'd'];
+    frames.extend_from_slice(&((data.len() + 4) as i32).to_be_bytes());
+    frames.extend_from_slice(data);
+    frames.push(b'c');
+    frames.extend_from_slice(&4i32.to_be_bytes());
+    s.client.write_all(&frames).await.unwrap();
+    assert_eq!(said(&db, &mut s, "COPY g (a) FROM STDIN").await, "COPY 2");
+    assert_eq!(said(&db, &mut s, "SELECT what FROM log ORDER BY 1").await, "7; 8; SELECT 2");
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM t").await, "0; SELECT 1");
+}
+
+/// What PostgreSQL does and this engine refuses, each leaving its rows as
+/// they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_that_cannot_be_held_to_their_view_are_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO t VALUES (1, 10), (2, 0)",
+        "CREATE VIEW c AS SELECT id, a FROM t WHERE a < 50 WITH CHECK OPTION",
+        "CREATE VIEW b WITH (security_barrier = true) AS SELECT id, a FROM t WHERE id <> 2",
+        "CREATE VIEW g AS SELECT a, count(*) AS n FROM t GROUP BY a",
+        "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN old; END'",
+        "CREATE TRIGGER x INSTEAD OF DELETE ON g FOR EACH ROW EXECUTE FUNCTION itf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "WITH w AS (INSERT INTO c VALUES (3, 1) RETURNING id) SELECT * FROM w",
+        "WITH w AS (DELETE FROM g RETURNING a) SELECT * FROM w",
+        "UPDATE b SET a = 1 WHERE 10 / (SELECT u.a FROM t u WHERE u.id = b.id) > 0",
+    ] {
+        let got = said(&db, &mut s, sql).await;
+        assert!(got.starts_with("0A000 "), "{sql}: {got}");
+    }
+    assert_eq!(said(&db, &mut s, "SELECT id, a FROM t ORDER BY id").await, "1|10; 2|0; SELECT 2");
+}
+
+/// A view made, written and dropped in a block that is rolled back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_of_an_open_transaction_is_written_in_it() {
+    check(
+        &["CREATE TABLE t (id INT PRIMARY KEY, a INT)"],
+        &[
+            ("", "BEGIN", "BEGIN"),
+            ("", "CREATE VIEW v AS SELECT id AS k, a FROM t WITH CHECK OPTION", "CREATE VIEW"),
+            ("", "INSERT INTO v VALUES (1, 1) RETURNING k", "1; INSERT 0 1"),
+            ("", "ALTER VIEW v ALTER a SET DEFAULT 5", "ALTER VIEW"),
+            ("", "INSERT INTO v (k) VALUES (2) RETURNING a", "5; INSERT 0 1"),
+            ("", "ROLLBACK", "ROLLBACK"),
+            ("", "SELECT count(*) FROM t", "0; SELECT 1"),
+            ("", "INSERT INTO v VALUES (1, 1)", "42P01 relation \"v\" does not exist"),
+        ],
+    )
+    .await;
+}

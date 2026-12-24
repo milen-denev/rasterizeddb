@@ -84,7 +84,7 @@ pub(super) struct Relation {
     pub(super) table: Option<String>,
     pub(super) own: Option<Vec<String>>,
     /// Its first token, and the parenthesis of a derived table.
-    start: usize,
+    pub(super) start: usize,
     open: usize,
     lateral: bool,
     pub(super) function: bool,
@@ -462,7 +462,7 @@ impl<'a> Reader<'a> {
     }
 
     /// What the query in `lo..hi` calls its columns.
-    fn query_columns(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
+    pub(super) fn query_columns(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
         if self.depth.get() > 32 {
             return None;
         }

@@ -785,6 +785,46 @@ type's or a domain's comment needs a superuser. The comment of an index, a
 constraint, a sequence, a function, a type, a trigger, a policy or a role is
 lost when that object is renamed.
 
+**Writing through a view.** As in PostgreSQL 18, a view over one table, one
+partitioned table or one other view of this kind takes `INSERT`, `UPDATE`,
+`DELETE`, `MERGE` and `INSERT … ON CONFLICT`, and `UPDATE … FROM` and `DELETE …
+USING` with the view as their target. It has no `DISTINCT`, `GROUP BY`,
+`HAVING`, `LIMIT`, `OFFSET`, `WITH`, set operation, aggregate, window function
+or function that returns rows.
+
+- A column that is a plain column of the table can be written; a write of
+  another is refused (0A000). `UPDATE` and `DELETE` reach only the rows the
+  view shows, and an `ON CONFLICT DO UPDATE` of a row it does not show is
+  refused (55000).
+- `ALTER VIEW v ALTER COLUMN c SET DEFAULT …` gives a view a default of its
+  own, which goes before the table's.
+- `WITH [LOCAL | CASCADED] CHECK OPTION`, also as the option `check_option`,
+  refuses a new row that the view would not show (44000).
+- `WITH (security_barrier = true)` is kept and honoured. A write of such a view
+  whose condition, or the view's, has a query for a value (`a = (SELECT …)`)
+  is refused (0A000); write it with `IN` or `EXISTS`.
+- The writer needs the privilege on the view, and the view's owner on the
+  table; with `security_invoker` the writer needs both. The policies of the
+  table are those of the same role.
+- `INSTEAD OF INSERT`, `UPDATE` and `DELETE` triggers `FOR EACH ROW` do the
+  write of any view, one that is not updatable by itself too. A row they
+  return `NULL` for is not counted, and `RETURNING` gives the row they
+  returned. `COPY v FROM` needs an `INSTEAD OF INSERT` trigger.
+- `information_schema.views`, `information_schema.columns`,
+  `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
+  written.
+
+Refused (0A000) where PostgreSQL does it: in a `WITH`, or beside another write
+of the same statement, a write through a view with a check option, with
+triggers, or to a table with row-level security; `WHERE CURRENT OF` on a view;
+`RETURNING WITH (OLD AS …)`; the view's row named whole (`RETURNING v`); and a
+`MERGE` into a view when a trigger or a policy of the table leaves a row
+unwritten. A violated check option is told without the row's values. In an
+`INSTEAD OF` trigger `NEW` has the values as they were written, not yet rounded
+or cut to a length the view's column declares. Version 1.2.9 opens a database
+with such views, reads them as before, refuses writes of them and does not fire
+their triggers.
+
 **Columns that a view reads.** This holds for views, materialized views and
 continuous views:
 
@@ -1803,8 +1843,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     superuser's read of the view too; `current_user` in a policy is still the
     reader. A view made `WITH (security_invoker = true)`, or changed with
     `ALTER VIEW` or `ALTER TABLE … SET (security_invoker = true)`, reads with
-    its reader's policies and privileges, through another view as well.
-    `security_barrier` and `check_option` are refused.
+    its reader's policies and privileges, through another view as well. A
+    write through a view is held to the same role's.
   - The tables a policy names are read as who it is held for, a view's owner
     among them. A function it calls runs as the reader, and a `SECURITY
     DEFINER` one as its owner, in a view and in a `FROM` list too, where
@@ -2121,7 +2161,7 @@ source) all run now and are no longer gaps. What is still missing:
   needs no key. Rows without a key are named by all their values and cannot be
   locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
-  Refused: a view as the target, as for every write (`55000`).
+  A view that can be written is a target too.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap

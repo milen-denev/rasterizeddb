@@ -759,6 +759,12 @@ pub struct RowChecks {
     pub new: String,
     /// An `INSERT … ON CONFLICT DO UPDATE`'s two more.
     pub conflict: Option<ConflictChecks>,
+    /// The conditions of the views it was written through that ask it
+    /// (`WITH CHECK OPTION`), in the order they are asked.
+    pub views: Vec<crate::core::rql::view_targets::ViewCheck>,
+    /// Those of every view it was written through: what the row an `ON
+    /// CONFLICT DO UPDATE` changes must pass, or the view does not show it.
+    pub shown: Vec<crate::core::rql::view_targets::ViewCheck>,
 }
 
 /// What `ON CONFLICT DO UPDATE` holds the row it changes to. The client
@@ -779,6 +785,14 @@ impl RowChecks {
     }
 }
 
+/// Who a statement writes its table as, where that is a view's owner, and
+/// whether the statement reads the table too.
+#[derive(Debug, Clone)]
+pub(crate) struct Writer {
+    pub who: Who,
+    pub reads: bool,
+}
+
 /// What [`rewrite`] needs, read by [`context`]: the ACL and the policies.
 pub struct Context {
     /// A locking read is held to what a read is, not to the UPDATE policies
@@ -788,6 +802,8 @@ pub struct Context {
     /// Every role something is read as: the statement's first, then the
     /// owners of the views it reads (`view_marks`).
     seats: Vec<Seat>,
+    /// The seat of the statement's [`Writer`], and whether it reads.
+    writes_as: Option<(usize, bool)>,
     /// Whether a policy holds one of them on something.
     holds: bool,
     /// The marks of the views the policies read, good while this is there.
@@ -924,6 +940,7 @@ impl Context {
         for (n, r) in references.iter().enumerate() {
             let seat = match marks.get(n).and_then(Option::as_ref) {
                 Some(marked) => self.seat_of(&marked.read.owner, marked.read.user.as_ref(), policies),
+                None if r.is_written() => self.writes_as.map_or(seat, |(seat, _)| seat),
                 None => seat,
             };
             // Some callers ask before the statement's names are folded.
@@ -1144,12 +1161,23 @@ pub(crate) async fn marked_context(
     actor: &Actor<'_>,
     tx: Option<TxId>,
 ) -> Result<Option<Context>, Refusal> {
+    written_context(database, stmt, actor, None, tx).await
+}
+
+/// [`marked_context`] of a statement that writes its table as `writer`.
+pub(crate) async fn written_context(
+    database: &Arc<Database>,
+    stmt: &str,
+    actor: &Actor<'_>,
+    writer: Option<&Writer>,
+    tx: Option<TxId>,
+) -> Result<Option<Context>, Refusal> {
     let marked = crate::core::rql::view_marks::may_be_in(stmt);
-    if actor.superuser && !marked {
+    if actor.superuser && !marked && writer.is_none() {
         return Ok(None);
     }
     let rows = privileges::load_shared(database, tx).await.map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
-    if !marked && (!rows.iter().any(|r| r.privilege == RLS) || bypasses(&rows, actor.role)) {
+    if !marked && (!rows.iter().any(|r| r.privilege == RLS) || writer.is_none() && bypasses(&rows, actor.role)) {
         return Ok(None);
     }
     let references = crate::core::rql::lock_set::relation_references(stmt);
@@ -1161,6 +1189,7 @@ pub(crate) async fn marked_context(
         locks_read: false,
         rows,
         seats: Vec::new(),
+        writes_as: None,
         holds: false,
         marks: crate::core::rql::view_marks::Marks::new(database),
         parents,
@@ -1168,6 +1197,10 @@ pub(crate) async fn marked_context(
     };
     let mut tables: Vec<(usize, String)> = Vec::new();
     ctx.seat_of(&Who { role: actor.role.to_string(), superuser: actor.superuser }, None, &[]);
+    if let Some(writer) = writer {
+        let seat = ctx.seat_of(&writer.who, None, &[]);
+        ctx.writes_as = Some((seat, writer.reads));
+    }
     ctx.note_reads(0, stmt, &[], &mut tables);
     if tables.is_empty() {
         return Ok(marked.then_some(ctx));
@@ -1487,6 +1520,8 @@ fn rewrite_within(
         // Its items may be read as such later on, and stand in for a table.
         return Err(("42601", "syntax error in the WITH clause".to_string()));
     }
+    // What a policy reads is read as its own seat.
+    let writes_as = ctx.writes_as.filter(|_| within.is_empty());
     let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
         policies_on(ctx, seat, substitute, within, governed, relation, command, check)
     };
@@ -1588,6 +1623,8 @@ fn rewrite_within(
             }
             continue;
         }
+        let writes_as = writes_as.filter(|_| r.is_written());
+        let seat = writes_as.map_or(seat, |(seat, _)| seat);
         let governed = ctx.holding(&ctx.actor(seat), &r.name);
         if governed.is_empty() {
             continue;
@@ -1677,8 +1714,11 @@ fn rewrite_within(
         // it could read back, as in PostgreSQL: one that reads no column of
         // the table needs no right to read it.
         let of_write = crate::core::rql::lock_set::RelationRef { span: r.span.start - began..r.span.end - began, ..r.clone() };
-        let mut reads =
-            reads_target(ctx, &of_write, target.as_ref(), &stmt[began..ended], returning.map(|i| spans[i].end - began));
+        // (The condition of a view it is written through is not its own.)
+        let mut reads = match writes_as {
+            Some((_, reads)) => reads,
+            None => reads_target(ctx, &of_write, target.as_ref(), &stmt[began..ended], returning.map(|i| spans[i].end - began)),
+        };
         let (named, updates) = if head == "INSERT" { conflict_clause(&toks, write.clone()) } else { (false, false) };
         // The key it looks for is read, and the row a DO UPDATE changes.
         reads |= named || updates;
@@ -1695,11 +1735,11 @@ fn rewrite_within(
                 true => Some(ConflictChecks { there: held("UPDATE", false)?, updated: held("UPDATE", true)? }),
                 false => None,
             };
-            checks.push(RowChecks { part, table: r.name.clone(), new, conflict });
+            checks.push(RowChecks { part, table: r.name.clone(), new, conflict, views: Vec::new(), shown: Vec::new() });
             continue;
         }
         if head == "UPDATE" {
-            checks.push(RowChecks { part, table: r.name.clone(), new: held("UPDATE", true)?, conflict: None });
+            checks.push(RowChecks { part, table: r.name.clone(), new: held("UPDATE", true)?, conflict: None, views: Vec::new(), shown: Vec::new() });
         }
         let mut pred = policy(seat, &governed, &r.name, head, false)?;
         if reads {

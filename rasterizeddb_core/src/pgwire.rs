@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod view_locks;
+mod view_writes;
 mod byte_collations;
 pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
@@ -209,6 +210,8 @@ mod write_answers_tests;
 mod policy_rules_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_paths_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod view_write_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -4201,6 +4204,9 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// What the next statement this session runs is held to as the write of a
+    /// view it was made of. Taken by that statement.
+    through: Option<StdArc<view_writes::Through>>,
     /// The reply of the statement running now is held whole by the one it is
     /// run for: that statement's signal, and the bytes charged to it while
     /// the reply came (`trigger_exec::reply_begins`).
@@ -4836,6 +4842,7 @@ impl SessionState {
             partition_internal: false,
             pieces_upserted: None,
             names_resolved: false,
+            through: None,
             reply_held: None,
             as_written: false,
             row_columns: RowColumns::Final,
@@ -5711,7 +5718,10 @@ where
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
             None => {
                 let signal = long_text_signal(state, info.sql.len());
-                match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[])) {
+                let query = cursors::query_of(&info.sql);
+                let through_view = Box::pin(view_writes::described(database, query)).await;
+                let query = through_view.as_deref().unwrap_or(query);
+                match reading(signal, || param_infer::infer_where_placed(database, query, &[])) {
                     Ok(placed) => placed,
                     Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
                 }
@@ -5995,7 +6005,9 @@ where
             Ok(Some(text)) => std::borrow::Cow::Owned(text),
             _ => std::borrow::Cow::Borrowed(read),
         };
-        let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
+        // A write of a view, whose table has the columns' types.
+        let through_view = Box::pin(view_writes::described(database, &domain_free)).await;
+        let reported = param_infer::infer(database, through_view.as_deref().unwrap_or(&domain_free), &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {
             return fail_stopped(state, stream, reason).await;
@@ -6453,7 +6465,7 @@ async fn hold_locks(
         let text = temp_tables::rewrite(&state.temp_tables, &text).unwrap_or(text);
         // A partitioned parent holds no rows to lock.
         let of_parent = lock_set::relation_references(&text).first().is_some_and(|r| database.declared_partitions.contains(&r.name));
-        let held = match Box::pin(held_to_policies(database, state, &text, &[], !of_parent, tx, source)).await? {
+        let held = match Box::pin(held_to_policies(database, state, &text, &[], None, !of_parent, tx, source)).await? {
             Ok(applied) => applied.text,
             Err(e) => return Ok(Err(e)),
         };
@@ -6480,12 +6492,14 @@ async fn hold_locks(
 /// locked ahead of it ([`hold_locks`]). A policy may read a partitioned
 /// parent, which holds no rows of its own: with `expand` such a parent
 /// becomes its partitions, listed as the statement's own are, under its `tx`
-/// and `source` (`declared_partition_statements::rewrite`).
+/// and `source` (`declared_partition_statements::rewrite`). `writer` is who it
+/// writes its table as, where that is another role (`view_writes`).
 async fn held_to_policies(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
     locked: &[(String, String)],
+    writer: Option<&crate::core::rql::policies::Writer>,
     expand: bool,
     tx: &mut OwnedStatementTx<'_>,
     source: &mut Option<crate::core::mvcc::Visibility>,
@@ -6495,7 +6509,7 @@ async fn held_to_policies(
     // A superuser's statement comes here for the views it reads, which their
     // owners' policies hold.
     let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
-    let context = match policies::marked_context(database, stmt, &actor, state.current_tx()).await {
+    let context = match policies::written_context(database, stmt, &actor, writer, state.current_tx()).await {
         Ok(Some(mut context)) => {
             context.locks_read = state.locks_read;
             context
@@ -8259,13 +8273,15 @@ async fn describe_query_text(
     // reads it (`rql::views`), so the description is of the same statement.
     // A `MERGE … RETURNING`: its list, as a query over its source.
     if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(stmt) {
-        return match merge_exec::describe_text(database, &merge) {
+        let of_views = Box::pin(merge_exec::written_views(database, stmt)).await;
+        return match merge_exec::describe_text(database, &merge, &of_views) {
             Some(text) => Box::pin(describe_query(database, &text)).await,
             None => Ok(None),
         };
     }
     if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
-        return match merge_exec::describe_with(database, &statement) {
+        let of_views = Box::pin(merge_exec::written_views(database, stmt)).await;
+        return match merge_exec::describe_with(database, &statement, &of_views) {
             Some(text) => Box::pin(describe_query(database, &text)).await,
             None => Ok(None),
         };
@@ -8278,6 +8294,12 @@ async fn describe_query_text(
         }
         _ => stmt,
     };
+    if let Some(text) = Box::pin(view_writes::returned(database, stmt)).await {
+        return Box::pin(describe_query(database, &text)).await;
+    }
+    // A write of a view, as the one of its table that is run.
+    let through_view = Box::pin(view_writes::described(database, stmt)).await;
+    let stmt = through_view.as_deref().unwrap_or(stmt);
     let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
@@ -8919,6 +8941,17 @@ async fn param_scratch_relations(
     for view in crate::core::rql::catalog_views::views_named(sql) {
         if let Some(columns) = crate::core::rql::catalog_views::columns_of(view) {
             found.push((view.to_string(), columns.iter().map(|(n, t)| (n.to_string(), t.pg_oid() as i32)).collect()));
+        }
+    }
+    // And the views it names, a written one too, whose columns no table has.
+    if crate::core::rql::views::names_a_known_view(database, sql) {
+        for r in crate::core::rql::lock_set::relation_references(sql) {
+            if database.schema_view(&r.name).is_none()
+                && !found.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name))
+                && let Ok(Some(fields)) = Box::pin(trigger_exec::view_instead::fields_of(database, &r.name)).await
+            {
+                add_scratch(&mut found, &r.name, &fields.into_iter().collect());
+            }
         }
     }
     let with = crate::core::rql::cte::split_with(sql).ok().flatten();
@@ -13940,6 +13973,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let resolved = std::mem::take(&mut state.names_resolved);
+    let through = state.through.take();
     let as_written = std::mem::take(&mut state.as_written);
     // This statement's alone: one it runs reports its own errors.
     let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
@@ -14165,6 +14199,7 @@ where
     match Box::pin(signal::run(database, state, stmt)).await? {
         Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
+            state.through = through;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
@@ -14175,6 +14210,7 @@ where
     match Box::pin(advisory::computed(database, state, stmt)).await? {
         Some(Ok(answer)) => {
             crate::core::rql::prepared::note_rewritten();
+            state.through = through;
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
         Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
@@ -14336,6 +14372,7 @@ where
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             state.names_resolved = resolved;
+            state.through = through;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(locks) => locks,
@@ -14862,6 +14899,7 @@ where
         Ok(trigger_exec::RanCalls::None) => stmt,
         Ok(trigger_exec::RanCalls::Wrote) => {
             state.names_resolved = resolved;
+            state.through = through;
             return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
         }
         Ok(trigger_exec::RanCalls::Text(text)) => {
@@ -15061,6 +15099,41 @@ where
         }
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
+    // A write of a view, as the write of the table under it.
+    if view_writes::may_be(database, stmt) {
+        match Box::pin(view_writes::rewrite(database, state, stmt, reader.as_deref(), &view_marks)).await {
+            Ok(None) => {}
+            Ok(Some(view_writes::Rewritten { text, through, instead: Some((verb, view)) })) => {
+                crate::core::rql::prepared::note_rewritten();
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                let write = trigger_exec::view_instead::Write { text: &text, verb, view: &view, through: through.as_deref() };
+                return Box::pin(trigger_exec::view_instead::run(database, state, stream, write, result_formats, omit_description)).await;
+            }
+            Ok(Some(view_writes::Rewritten { text, through, instead: None })) => {
+                crate::core::rql::prepared::note_rewritten();
+                // No table is written by the name the statement gives.
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                // The catalogue was read under a snapshot of the statement's:
+                // the write takes its own.
+                crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                // Its privileges are asked, and its names are tables' own.
+                let was_partition = std::mem::replace(&mut state.partition_internal, true);
+                state.names_resolved = true;
+                state.through = through;
+                let ran = Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await;
+                state.names_resolved = false;
+                state.through = None;
+                state.partition_internal = was_partition;
+                return ran;
+            }
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    }
     if locks_a_view {
         let reader = reader.as_deref().filter(|_| !views_checked);
         return Box::pin(view_locks::run(database, state, stream, stmt, reader, result_formats, omit_description)).await;
@@ -15166,7 +15239,7 @@ where
         && !crate::core::rql::lock_set::relation_references(stmt)
             .iter()
             .any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
-        && (role_scoped || trigger_exec::firing(database, state, stmt).await.is_some());
+        && (role_scoped || through.is_some() || trigger_exec::firing(database, state, stmt).await.is_some());
     // What a view reads of a partitioned table is held to its owner's
     // policies, or to none, while the table still has its name: it is the
     // table then that the partitions are listed for, with the WHERE that
@@ -15181,7 +15254,7 @@ where
         })
         && !crate::core::rql::lock_set::relation_references(stmt).iter().any(|r| r.is_written())
     {
-        match Box::pin(held_to_policies(database, state, stmt, &locked, false, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, None, false, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 held_already = true;
                 match applied.text {
@@ -15235,7 +15308,8 @@ where
                 to_partition = true;
                 partition_text.as_str()
             }
-            Ok(Rewrite::Many { statements, verb, counted }) => {
+            Ok(Rewrite::Many { mut statements, verb, counted }) => {
+                statements.through = through;
                 return Box::pin(declared_partition_statements::run_many(
                     database,
                     state,
@@ -15293,16 +15367,18 @@ where
     let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
-    let stmt = if !held_already && (role_scoped || crate::core::rql::view_marks::may_be_in(stmt)) {
+    let writer = through.as_ref().and_then(|t| t.writer.as_ref());
+    let mut of_no_partition = false;
+    let stmt = if !held_already && (role_scoped || through.is_some() || crate::core::rql::view_marks::may_be_in(stmt)) {
         // A write still naming a partitioned parent reaches no partition: it
         // is held as it stands, and changes no row.
-        let of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
             && ["UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb))
             && crate::core::rql::lock_set::relation_references(stmt)
                 .iter()
                 .find(|r| r.is_written())
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
-        match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, writer, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 if !of_no_partition {
                     rls_checks = applied.checks;
@@ -15323,6 +15399,9 @@ where
     } else {
         stmt
     };
+    if let Some(through) = through.as_ref().filter(|_| !of_no_partition) {
+        view_writes::with_checks(through, stmt, &mut rls_checks);
+    }
     if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
@@ -18546,6 +18625,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A policy's refusals, read back from a statement run for another
         // (a routine's body, a COPY's query).
         if has("violates row-level security policy") { "42501" } else { "0A000" }
+    } else if has("violates check option for view") {
+        "44000"
+    } else if has("is not visible through view") {
+        "55000"
+    } else if has("cannot copy to view") {
+        "42809"
     } else if has("must be owner of table") {
         "42501"
     } else if has("infinite recursion detected in policy") {

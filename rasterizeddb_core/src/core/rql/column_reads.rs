@@ -35,13 +35,13 @@ enum Named {
 
 /// Whether the engine finds a column `name` by the word `written`: it reads
 /// one of another case too.
-fn is_named(name: &str, written: &str) -> bool {
+pub(super) fn is_named(name: &str, written: &str) -> bool {
     name.eq_ignore_ascii_case(written) || (!name.is_ascii() && name.to_lowercase() == written.to_lowercase())
 }
 
-struct Statement<'a> {
-    reader: Reader<'a>,
-    table: &'a str,
+pub(super) struct Statement<'a> {
+    pub(super) reader: Reader<'a>,
+    pub(super) table: &'a str,
 }
 
 impl Statement<'_> {
@@ -235,7 +235,7 @@ impl Statement<'_> {
     }
 
     /// Whether the `*` at `at` stands for the columns of a `FROM` list.
-    fn is_list_star(&self, at: usize) -> bool {
+    pub(super) fn is_list_star(&self, at: usize) -> bool {
         let r = &self.reader;
         let Some(before) = at.checked_sub(1) else { return false };
         match r.t[before].kind {
@@ -294,7 +294,7 @@ impl Statement<'_> {
 
     /// Whether the word at `at` names an alias, a type or a constraint, or is
     /// a field `extract` takes.
-    fn names_no_value(&self, at: usize) -> bool {
+    pub(super) fn names_no_value(&self, at: usize) -> bool {
         let r = &self.reader;
         let Some(before) = at.checked_sub(1) else { return true };
         // `AS x`, `x::date`, `CAST(x AS date)`, `date '2024-01-01'`.
@@ -322,7 +322,7 @@ impl Statement<'_> {
 
     /// `count(*) n`, `1 n`, `t.id n`: an alias without its `AS`. A name that
     /// is a value never comes after a value.
-    fn is_bare_alias(&self, at: usize) -> bool {
+    pub(super) fn is_bare_alias(&self, at: usize) -> bool {
         let r = &self.reader;
         const AFTER: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"];
         // Words a column may be named that a value comes after.
@@ -375,7 +375,7 @@ impl Statement<'_> {
     }
 
     /// Whether the tokens `at..=last` are what a `SET` assigns.
-    fn is_assigned(&self, at: usize, last: usize) -> bool {
+    pub(super) fn is_assigned(&self, at: usize, last: usize) -> bool {
         let r = &self.reader;
         let starts_item = |i: usize| i > 0 && (r.is(i - 1, "SET") || r.kind(i - 1) == Some(Kind::Comma));
         if starts_item(at) && matches!(r.text(last + 1), "=" | "[") && self.in_set(at) {

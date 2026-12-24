@@ -38,6 +38,8 @@ pub type Refusal = (&'static str, String);
 pub enum Timing {
     Before,
     After,
+    /// `INSTEAD OF`: of a view, in place of the write.
+    Instead,
 }
 
 /// What a trigger fires on.
@@ -204,10 +206,11 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
         Timing::Before
     } else if is(i, "AFTER") {
         Timing::After
-    } else if is(i, "INSTEAD") {
-        return Err(("0A000", "INSTEAD OF triggers are not supported: views here are not updatable".to_string()));
+    } else if is(i, "INSTEAD") && is(i + 1, "OF") {
+        i += 1;
+        Timing::Instead
     } else {
-        return Err(syntax("expected BEFORE or AFTER"));
+        return Err(syntax("expected BEFORE, AFTER or INSTEAD OF"));
     };
     i += 1;
     let mut events = Vec::new();
@@ -281,6 +284,22 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
     if !row_level && !when.is_empty() && (when.to_ascii_uppercase().contains("NEW.") || when.to_ascii_uppercase().contains("OLD.")) {
         return Err(("42P17", "statement trigger's WHEN condition cannot reference column values".to_string()));
     }
+    if timing == Timing::Instead {
+        let refused = if events.contains(&Event::Truncate) {
+            Some(("42601", "INSTEAD OF triggers fire on INSERT, UPDATE and DELETE, not on TRUNCATE"))
+        } else if !row_level {
+            Some(("0A000", "INSTEAD OF triggers must be FOR EACH ROW"))
+        } else if !when.is_empty() {
+            Some(("0A000", "INSTEAD OF triggers cannot have WHEN conditions"))
+        } else if !update_columns.is_empty() {
+            Some(("0A000", "INSTEAD OF triggers cannot have column lists"))
+        } else {
+            None
+        };
+        if let Some((code, message)) = refused {
+            return Err((code, message.to_string()));
+        }
+    }
     if events.contains(&Event::Truncate) && row_level {
         return Err(("0A000", "TRUNCATE FOR EACH ROW triggers are not supported".to_string()));
     }
@@ -349,7 +368,11 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
             TriggerDef {
                 name: text(0),
                 table: text(1),
-                timing: if text(2) == "before" { Timing::Before } else { Timing::After },
+                timing: match text(2).as_str() {
+                    "before" => Timing::Before,
+                    "instead" => Timing::Instead,
+                    _ => Timing::After,
+                },
                 events: split_joined(&text(3)).iter().filter_map(|e| Event::from_word(e)).collect(),
                 update_columns: split_joined(&text(4)),
                 row_level: flag(5),
@@ -384,7 +407,11 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
         quote(&trigger.id()),
         quote(&trigger.name),
         quote(&trigger.table),
-        quote(if trigger.timing == Timing::Before { "before" } else { "after" }),
+        quote(match trigger.timing {
+            Timing::Before => "before",
+            Timing::After => "after",
+            Timing::Instead => "instead",
+        }),
         quote(&joined(&events)),
         quote(&joined(&trigger.update_columns)),
         trigger.row_level,
@@ -394,6 +421,16 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
     );
     run(database, &sql, tx).await?;
     database.triggers.tables.insert(trigger.table.clone(), ());
+    Ok(())
+}
+
+/// Gives the triggers of the view `from` to `to`, its new name.
+pub async fn rename_table(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut trigger in load(database, Some(from), tx).await? {
+        remove(database, &trigger, tx).await?;
+        trigger.table = to.to_string();
+        store(database, &trigger, false, tx).await?;
+    }
     Ok(())
 }
 
@@ -1590,7 +1627,16 @@ mod tests {
             parse_trigger_statement("DROP TRIGGER IF EXISTS set_at ON t").unwrap().unwrap(),
             TriggerStatement::Drop { name: "set_at".into(), table: "t".into(), if_exists: true }
         );
-        assert!(parse_trigger_statement("CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f()").unwrap().is_err());
+        let instead = |rest: &str| parse_trigger_statement(&format!("CREATE TRIGGER x INSTEAD OF {rest} EXECUTE FUNCTION f()")).unwrap();
+        let Ok(TriggerStatement::Create { trigger, .. }) = instead("INSERT OR DELETE ON v FOR EACH ROW") else { panic!("a trigger") };
+        assert_eq!((trigger.timing, trigger.events), (Timing::Instead, vec![Event::Insert, Event::Delete]));
+        for (rest, message) in [
+            ("INSERT ON v", "INSTEAD OF triggers must be FOR EACH ROW"),
+            ("INSERT ON v FOR EACH ROW WHEN (NEW.a > 1)", "INSTEAD OF triggers cannot have WHEN conditions"),
+            ("UPDATE OF a ON v FOR EACH ROW", "INSTEAD OF triggers cannot have column lists"),
+        ] {
+            assert_eq!(instead(rest).unwrap_err(), ("0A000", message.to_string()));
+        }
     }
 
     #[test]
