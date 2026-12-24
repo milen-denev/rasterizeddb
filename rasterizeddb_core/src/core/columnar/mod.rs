@@ -102,6 +102,7 @@ fn takes_alter(clause: &str) -> bool {
                 | "VALIDATE CONSTRAINT"
                 | "SET NOT NULL"
                 | "DROP NOT NULL"
+                | "DROP EXPRESSION"
                 | "SET ACCESS METHOD"
         )
 }

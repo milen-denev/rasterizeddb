@@ -295,6 +295,7 @@ impl AlterAction {
                     ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
                     ["SET", "NOT", "NULL"] => "SET NOT NULL",
                     ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
+                    ["DROP", "EXPRESSION", ..] => "DROP EXPRESSION",
                     ["TYPE", ..] => "ALTER COLUMN TYPE",
                     _ => "ALTER COLUMN",
                 }
@@ -963,6 +964,16 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
         "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "INHERIT" | "NO" => AlterAction::NoOp {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
+        "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {
+            let how = rest_upper[2..].join(" ");
+            if how != "DEFAULT" {
+                return Err(format!(
+                    "0A000: ALTER TABLE ... REPLICA IDENTITY {how} is not supported: a changed row is named by its primary key, and by \
+                     all its columns in a table without one"
+                ));
+            }
+            AlterAction::NoOp { reason: "the replica identity every table has" }
+        }
         other => return Err(format!("ALTER TABLE ... {} is not supported yet", other)),
     };
 
@@ -1888,7 +1899,8 @@ mod tests {
             ("ALTER COLUMN v ADD GENERATED ALWAYS AS IDENTITY", "ALTER COLUMN IDENTITY"),
             ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN TYPE"),
             ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
-            ("ALTER COLUMN v DROP EXPRESSION", "ALTER COLUMN"),
+            ("ALTER COLUMN v DROP EXPRESSION", "DROP EXPRESSION"),
+            ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "ALTER COLUMN"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),

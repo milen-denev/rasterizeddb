@@ -157,6 +157,7 @@ A column-only table takes these `ALTER TABLE` clauses without rewriting its rows
 - `DROP COLUMN`, but not of the last column (`0A000`). The space of its values comes back when their
   row groups are written again, not at once.
 - `SET DEFAULT` and `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`.
+- `DROP EXPRESSION`: a generated column becomes a plain one and keeps its values.
 - `ADD CHECK`, `ADD FOREIGN KEY`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
 - `ADD GENERATED … AS IDENTITY`, `SET GENERATED` and `DROP IDENTITY`.
 - `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION`.
@@ -179,7 +180,7 @@ statement replication a `DEFAULT` or `USING` that gives each row another value i
 every node would compute its own.
 
 Adding a primary key, a unique constraint or an index is refused with `0A000`, and so is
-`ALTER COLUMN … DROP EXPRESSION`. An `ALTER TABLE` that fails changes nothing, also when it has several
+`ALTER COLUMN … SET EXPRESSION`. An `ALTER TABLE` that fails changes nothing, also when it has several
 actions.
 
 A table that was given a column with a `DEFAULT` cannot be read by 1.2.9: that version refuses the one table,

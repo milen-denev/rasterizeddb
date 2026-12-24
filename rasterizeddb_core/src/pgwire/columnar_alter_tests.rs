@@ -467,8 +467,8 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         let all = format!("SELECT id, v, coalesce(length(w), 0) FROM {t} ORDER BY id");
         assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
         for what in [
-            // (Done to a row table with a word in the log.)
-            "ALTER COLUMN v DROP EXPRESSION",
+            "ALTER COLUMN v SET EXPRESSION AS (id + 1)",
+            "REPLICA IDENTITY FULL",
             "ADD UNIQUE (id)",
             "ADD PRIMARY KEY (id)",
             "DROP COLUMN w, ADD UNIQUE (id)",
@@ -482,6 +482,36 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN v, DROP COLUMN w")).await;
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN id")).await, "0A000", "{t}");
         assert_eq!(read(&db, &mut s, &format!("SELECT count(*), sum(id) FROM {t}")).await, "8|36", "{t}");
+    }
+}
+
+/// A generated column made a plain one keeps its values and takes others;
+/// the rows and the codes are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_is_made_a_plain_one() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for kind in ["heap", "columnar", "column_only"] {
+        let t = format!("de_{kind}");
+        let all = format!("SELECT * FROM {t} ORDER BY id");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v INT, g INT GENERATED ALWAYS AS (v + 1) STORED) USING {kind}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1), (2, NULL)")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(code_of(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await, "428C9", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (v + 2)")).await, "0A000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET v = 5 WHERE id = 2")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (3, 3, 30)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, v) VALUES (4, 4)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, "1|1|9;2|5|;3|3|30;4|4|", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await, "55000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION IF EXISTS")).await;
+        // What every table has, and what none can be given.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY DEFAULT")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY NOTHING")).await, "0A000", "{t}");
     }
 }
 

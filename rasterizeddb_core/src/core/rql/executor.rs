@@ -28928,6 +28928,45 @@ async fn execute_alter_table_action(
                     Err(e) => ddl_error(&e),
                 };
             }
+            // `DROP EXPRESSION [IF EXISTS]`: the column is a plain one from
+            // here on, and its values stay. It was ignored, and the next
+            // UPDATE of the column refused.
+            if let ["DROP", "EXPRESSION", rest @ ..] = words.as_slice()
+                && (rest.is_empty() || rest == ["IF", "EXISTS"])
+            {
+                if crate::core::rql::generated::expression_for(&field.name, &schema.generated).is_none() {
+                    let message = format!("column \"{}\" of relation \"{}\" is not a generated column", field.name, plan.table_name);
+                    if rest.is_empty() {
+                        return ddl_error(&format!("55000: {message}"));
+                    }
+                    crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
+                    return ddl_ok(0);
+                }
+                let entry = crate::core::rql::generated::GeneratedColumn {
+                    column: field.name.clone(),
+                    expression: String::new(),
+                    written: None,
+                    is_deleted: true,
+                };
+                return match database
+                    .reload_with(&plan.table_name, |old| async move {
+                        crate::core::rql::generated::append(old.io_schema.clone(), &entry)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                {
+                    Ok(()) => ddl_ok(0),
+                    Err(failure) => reload_failed(failure, ""),
+                };
+            }
+            // (Ignored as well, the rows kept the values of the old one.)
+            if upper.starts_with("SET EXPRESSION") {
+                return ddl_error(&format!(
+                    "0A000: ALTER COLUMN {} SET EXPRESSION is not supported: drop the column and add it again with the new expression",
+                    field.name
+                ));
+            }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
             if upper.contains("IDENTITY") || first == "RESTART" {
