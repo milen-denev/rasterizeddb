@@ -506,7 +506,8 @@ impl<'a> Read<'a> {
                     return Err(("0A000", format!("{text}() beside an aggregate of an outer query is not supported")));
                 }
             }
-            let plain = !matches!(before, Some(Tok::Punct('.' | ':'))) && !matches!(next, Some(Tok::Punct('(') | Tok::Other));
+            // (`CAST(a AS date)` names a type.)
+            let plain = !before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':')) || is_kw(t, "AS")) && !matches!(next, Some(Tok::Punct('(') | Tok::Other));
             if direct && plain && (*quoted || !KEYWORDS.iter().any(|k| text.eq_ignore_ascii_case(k))) {
                 if let Some(key) = groups.key(None, text) {
                     edits.push((self.spans[i].clone(), key));
@@ -628,6 +629,10 @@ mod tests {
                 "SELECT __outer_1.k1 AS \"n\", __outer_1.a1 AS \"count\", (SELECT __outer_1.a2 FROM u WHERE u.k = __outer_1.k1) AS m \
                  FROM (SELECT n AS k1, count(*) AS a1, max(t.id) AS a2, min(t.id) AS a3 FROM t WHERE id > 1 GROUP BY n) AS __outer_1 \
                  WHERE __outer_1.a1 > 1 ORDER BY __outer_1.a3, m",
+            ),
+            (
+                "SELECT CAST(id AS n), (SELECT max(t.n) FROM u) AS m FROM t GROUP BY id",
+                "SELECT CAST(__outer_1.k1 AS n) AS \"id\", (SELECT __outer_1.a1 FROM u) AS m FROM (SELECT id AS k1, max(t.n) AS a1 FROM t GROUP BY id) AS __outer_1",
             ),
             (
                 "SELECT (SELECT max(t.id) FROM u) FROM t UNION ALL SELECT 5 ORDER BY 1",
