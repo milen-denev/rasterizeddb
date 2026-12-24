@@ -33,8 +33,8 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 #[path = "trigger_whole.rs"]
 mod trigger_whole;
 pub(super) use trigger_whole::{
-    alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, open_mark, parts_write_a_parent,
-    rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
+    alone as with_alone, clause as with_clause, close_mark, constant as with_constant, definition as with_definition, is_a_part, open_mark,
+    parts_write_a_parent, rows_left_out, run_with_clause, run_with_views, with_before, writes_inside, written_with, OverWrites,
 };
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
