@@ -1798,8 +1798,9 @@ async fn composite_foreign_key_actions_match_postgres() {
             ),
             ("INSERT INTO p VALUES (4, 4)", at(&[], "INSERT 0 1")),
             ("INSERT INTO cr VALUES (1, 4, 4)", at(&[], "INSERT 0 1")),
-            ("UPDATE p SET y = 5 WHERE x = 4", err("23503")),
-            ("DELETE FROM p WHERE x = 4", err("23503")),
+            // (A key of RESTRICT has a code of its own.)
+            ("UPDATE p SET y = 5 WHERE x = 4", err("23001")),
+            ("DELETE FROM p WHERE x = 4", err("23001")),
             // MATCH FULL with a partial SET NULL: the action's own row breaks
             // the key, as in PostgreSQL.
             (

@@ -228,6 +228,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("is_partitioned", "a slot primitive: the partitioned map's lookup"),
     ("is_exact_key", "a slot primitive: resolve()'s own exact-spelling probe of both maps, asked before folded_key scans"),
     ("note_catalogue_change", "has_table's catalogue bit upkeep after a slot comes or goes; reads the slot map for an engine catalogue name only"),
+    ("note_cased", "a slot primitive: notes that a name about to become a key has a capital; reads and writes no map"),
     ("slot_exactly", "a slot primitive: relation_for's exact-spelling slot lookup, before it locks and dispatches"),
     ("is_partitioned_exactly", "a slot primitive: relation_for's exact-spelling probe of the partitioned map"),
     ("partitioned_exactly", "a slot primitive: the express lane's exact-spelling fetch of a partitioned table a learned statement already resolved"),

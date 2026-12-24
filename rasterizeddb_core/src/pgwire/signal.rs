@@ -609,8 +609,8 @@ mod tests {
             ),
             ("SELECT pg_cancel_backend(7) WHERE true", "SELECT NULL::boolean AS pg_cancel_backend WHERE true"),
             ("SELECT count(pg_terminate_backend(pid)) FROM a", "SELECT count(NULL::boolean) FROM a"),
-            ("SELECT * FROM pg_cancel_backend(7)", "SELECT * FROM (SELECT NULL::boolean AS pg_cancel_backend) AS pg_cancel_backend"),
-            ("SELECT x.ok FROM pg_cancel_backend(7) AS x(ok)", "SELECT x.ok FROM (SELECT NULL::boolean AS x) AS x(ok)"),
+            ("SELECT * FROM pg_cancel_backend(7)", "SELECT * FROM (SELECT NULL::boolean AS \"pg_cancel_backend\") AS \"pg_cancel_backend\""),
+            ("SELECT x.ok FROM pg_cancel_backend(7) AS x(ok)", "SELECT x.ok FROM (SELECT NULL::boolean AS \"x\") AS x(ok)"),
         ] {
             assert_eq!(described(sql).as_deref(), Some(want), "{sql}");
         }

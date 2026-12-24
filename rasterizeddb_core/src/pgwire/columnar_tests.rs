@@ -1012,14 +1012,14 @@ async fn a_rolled_back_alter_keeps_a_column_only_tables_rows() {
 /// `ErrorResponse`; the load reports its rows.
 #[tokio::test]
 async fn a_load_whose_commit_fails_is_reported_failed() {
-    let (_dir, db) = on_disk("colcommit").await;
+    let (dir, db) = on_disk("colcommit").await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE lc (id BIGINT NOT NULL, n INT) USING column_only").await;
     ok(&db, &mut s, "INSERT INTO lc VALUES (1, 1)").await;
-    crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+    crate::core::wal::test_hooks::fail_log_sync(dir.path(), 5);
     let answer = send(&db, &mut s, "INSERT INTO lc SELECT g, g FROM generate_series(10, 300) g").await;
-    let armed = crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.take());
-    assert!(armed.is_none(), "the sync ran on another thread, so nothing was failed");
+    let armed = crate::core::wal::test_hooks::disarm_log_sync();
+    assert!(!armed, "the sync ran on another thread, so nothing was failed");
     let message = answer.expect_err("a load reported its rows over a COMMIT that failed");
     assert!(message.contains("could not commit"), "{message}");
 }
@@ -1146,8 +1146,8 @@ async fn the_data_platform_reads_of_a_column_only_table_answer_as_a_row_table() 
     // executor.
     let answered = crate::core::columnar::exec::ANSWERED.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert!(answered >= queries.len() as u64, "{answered} of {} answered by the columnar engine", queries.len());
-    // A row of a row comparison that is no comparison stays refused.
-    failed(&db, &mut s, "SELECT (ts, event_id) FROM se").await;
+    // A row of a row comparison that is no comparison is a value.
+    alike(&db, &mut s, "sr", &["se"], &["SELECT (ts, event_id) FROM {t} ORDER BY ts", "SELECT (event_count, message, net_src_ip) FROM {t} WHERE event_count = 3 ORDER BY ts LIMIT 5"]).await;
 }
 
 

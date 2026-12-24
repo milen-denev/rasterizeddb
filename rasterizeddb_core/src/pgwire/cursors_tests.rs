@@ -330,7 +330,7 @@ async fn where_current_of_writes_the_cursors_row() {
         ok(&db, &mut s, "FETCH d").await;
         ok(&db, &mut s, &format!("UPDATE {t} z SET v = 'four' FROM (SELECT 1 AS id) o WHERE CURRENT OF d")).await;
         ok(&db, &mut s, "COMMIT").await;
-        assert_eq!(cells(&ok(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await), ["1,v1", "2,v2", "4,four", "5,v5"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await), ["1,v1", "2,v2", "3,v3", "4,four", "5,v5"], "{t}");
     }
 }
 

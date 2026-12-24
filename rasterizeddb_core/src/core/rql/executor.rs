@@ -32952,10 +32952,17 @@ async fn execute_with_need_inner(
         ))
         .await
     {
-        return match answer {
-            Ok(rows) => rows,
-            Err(e) => ddl_error(&e),
-        };
+        match answer {
+            Ok(rows) => return rows,
+            // Read in parts, and failed at a row's value: the row executor
+            // gives the rows before it (`row::late_error`), as the front end
+            // left it to.
+            Err(e)
+                if crate::core::row::late_error::watched()
+                    && crate::pgwire::sqlstate_for(&e).starts_with("22")
+                    && !database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_column_only()) => {}
+            Err(e) => return ddl_error(&e),
+        }
     }
     // Below the write floor (`core::write_floor`) a client's statement that
     // adds rows or objects is refused before it writes. Only at the top: a

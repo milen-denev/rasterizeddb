@@ -609,11 +609,11 @@ mod tests {
             ("SELECT id, case when id = 1 then c else d end AS x FROM t", "SELECT id, __rdb_shown(case when id = 1 then c else d end) AS x FROM t"),
             (
                 "SELECT c FROM t UNION SELECT d FROM t ORDER BY c",
-                "SELECT __rdb_shown(c) AS c FROM t UNION SELECT __rdb_shown(d) AS d FROM t ORDER BY c",
+                "SELECT __rdb_shown(c) AS \"c\" FROM t UNION SELECT __rdb_shown(d) AS \"d\" FROM t ORDER BY c",
             ),
             (
                 "SELECT 1, c FROM t UNION ALL SELECT 2, 'q'",
-                "SELECT 1, __rdb_shown(c) AS c FROM t UNION ALL SELECT 2, __rdb_shown(('q')::bpchar) AS \"?column?\"",
+                "SELECT 1, __rdb_shown(c) AS \"c\" FROM t UNION ALL SELECT 2, __rdb_shown(('q')::bpchar) AS \"?column?\"",
             ),
         ] {
             assert_eq!(rewrite(sql, &chars).map(|s| s.replace(" AS coalesce", " AS \"coalesce\"")).as_deref(), Some(expected), "{sql}");

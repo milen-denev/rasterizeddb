@@ -9191,7 +9191,7 @@ async fn describe_resolved(
         // parse that describes it here (`rql::no_from`).
         if recognize_query_purpose(stmt).is_none() {
             if let Some(Ok(select)) = crate::core::rql::no_from::parse(stmt) {
-                return Ok(Some((select.columns(), true)));
+                return Ok(Some((select.sent_columns(), true)));
             }
         }
         // Answered above the engine with one row (B13).
@@ -9806,11 +9806,10 @@ where
     };
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = matches!(sqlstate, "42703" | "42601")
-        .then(|| cursors::current_of(&state.error_text))
-        .flatten()
-        .map(|name| format!("cursor \"{name}\" does not exist"));
+        .then(|| cursors::no_cursor(state, &state.error_text))
+        .flatten();
     let (sqlstate, message) = match &no_cursor {
-        Some(message) => ("34000", message.as_str()),
+        Some((code, message)) => (*code, message.as_str()),
         None => (sqlstate, message),
     };
     if let RowColumns::Written(read) = state.row_columns
@@ -15985,7 +15984,7 @@ where
                             return Ok(());
                         }
                     };
-                    let (columns, scales) = (select.columns(), select.scales());
+                    let (columns, scales) = (select.sent_columns(), select.scales());
                     let tag = format!("SELECT {}", rows.len());
                     // The rows as the engine made them, typed, for a
                     // native-protocol session (`native_session`).
@@ -22750,7 +22749,7 @@ fn from_less_first_branch(query: &str) -> Option<Vec<(String, DbType)>> {
     let first = parts.branches.first()?;
     crate::core::rql::set_ops::constant_branch(first)?;
     match crate::core::rql::no_from::parse(crate::core::sql_scan::without_outer_parentheses(first)) {
-        Some(Ok(select)) => Some(select.columns()),
+        Some(Ok(select)) => Some(select.sent_columns()),
         _ => None,
     }
 }

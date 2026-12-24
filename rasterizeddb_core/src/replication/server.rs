@@ -2208,7 +2208,7 @@ mod tests {
         .await;
         assert_eq!(first.status, ApplyStatus::Applied, "{}", first.message);
 
-        crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+        crate::core::wal::test_hooks::fail_log_sync(dir.path(), 5);
         let outcomes = apply_batch(
             &database,
             &replication,
@@ -2219,7 +2219,7 @@ mod tests {
             NO_SENDER,
         )
         .await;
-        crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(None));
+        crate::core::wal::test_hooks::disarm_log_sync();
 
         assert!(outcomes.iter().all(|o| o.status == ApplyStatus::Failed), "{outcomes:?}");
         assert!(outcomes[0].message.contains("must be restarted"), "{}", outcomes[0].message);
