@@ -264,6 +264,12 @@ impl AlterAction {
         }
     }
 
+    /// Whether it makes a column-only table one that keeps its rows in its
+    /// row files.
+    pub fn leaves_column_only(&self) -> bool {
+        matches!(self, AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
+    }
+
     /// The clause as a column-only table is asked about it
     /// (`columnar::admit`). Not [`Self::ledger_label`]: such a table takes
     /// what changes its schema alone, and a ledger table does not. `fields`
@@ -289,12 +295,20 @@ impl AlterAction {
                     ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
                     ["SET", "NOT", "NULL"] => "SET NOT NULL",
                     ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
+                    ["DROP", "EXPRESSION", ..] => "DROP EXPRESSION",
+                    ["TYPE", ..] => "ALTER COLUMN TYPE",
                     _ => "ALTER COLUMN",
                 }
             }
             // Its documents are in its row groups already.
             AlterAction::InlineJson => "NO-OP",
             AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
+            // What a `CREATE UNIQUE INDEX` is run as.
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::join::find_keyword(description, crate::core::rql::unique_key::AS_INDEX, 0).is_some() =>
+            {
+                "UNIQUE INDEX"
+            }
             AlterAction::ConstraintClause { drop: false, description }
                 if crate::core::rql::unique_key::split_constraint_name(description)
                     .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "CHECK")) =>
@@ -410,7 +424,34 @@ pub fn parse_alter_table_actions_tagged(sql: &str) -> Result<Vec<(AlterTable, bo
         actions.push((action, false));
         actions.extend(inline.into_iter().map(|c| (c, true)));
     }
+    reads_what_it_changed(&actions)?;
     Ok(actions)
+}
+
+/// Refuses a `USING` that reads a column the same statement gave other values
+/// before it: every `USING` reads the rows as they were before the statement
+/// in PostgreSQL, and the actions run one after the other here.
+fn reads_what_it_changed(actions: &[(AlterTable, bool)]) -> Result<(), String> {
+    let mut changed: Vec<String> = Vec::new();
+    for (plan, _) in actions {
+        let AlterAction::AlterColumn { name, detail } = &plan.action else { continue };
+        if !crate::core::sql_scan::starts_with_keyword(detail.trim_start(), "TYPE") {
+            continue;
+        }
+        if changed.contains(name) {
+            return Err(format!("0A000: cannot alter type of column \"{name}\" twice"));
+        }
+        if let Some(at) = crate::core::rql::join::find_keyword(detail, "USING", 0)
+            && let Some(read) = crate::core::rql::check::columns_read(&detail[at + "USING".len()..], &changed).first()
+        {
+            return Err(format!(
+                "0A000: a USING that reads column \"{read}\", whose type the same ALTER TABLE changes before it, is not supported: write it \
+                 first, or as a statement of its own"
+            ));
+        }
+        changed.push(name.clone());
+    }
+    Ok(())
 }
 
 /// The constraints written on an added column — `UNIQUE`, `PRIMARY KEY`,
@@ -929,6 +970,16 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
         "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "INHERIT" | "NO" => AlterAction::NoOp {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
+        "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {
+            let how = rest_upper[2..].join(" ");
+            if how != "DEFAULT" {
+                return Err(format!(
+                    "0A000: ALTER TABLE ... REPLICA IDENTITY {how} is not supported: a changed row is named by its primary key, and by \
+                     all its columns in a table without one"
+                ));
+            }
+            AlterAction::NoOp { reason: "the replica identity every table has" }
+        }
         other => return Err(format!("ALTER TABLE ... {} is not supported yet", other)),
     };
 
@@ -1811,6 +1862,24 @@ pub fn no_op_reason(sql: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// `USING` reads the rows of before the statement: refused where it would
+    /// read what an action before it wrote.
+    #[test]
+    fn a_using_does_not_read_what_the_statement_changed() {
+        for (actions, taken) in [
+            ("ALTER v TYPE INT USING w, ALTER w TYPE INT USING v", false),
+            ("ALTER v TYPE BIGINT, ALTER w TYPE INT USING w + v", false),
+            ("ALTER v TYPE BIGINT, ALTER v TYPE INT", false),
+            ("ALTER w TYPE INT USING w + v, ALTER v TYPE BIGINT", true),
+            ("ALTER v TYPE INT USING v + 1, ALTER w TYPE TEXT USING 'v' || w", true),
+            ("ALTER v SET NOT NULL, ALTER w TYPE INT USING v", true),
+        ] {
+            let parsed = super::parse_alter_table_actions(&format!("ALTER TABLE t {actions}"));
+            assert_eq!(parsed.is_ok(), taken, "{actions}: {parsed:?}");
+            assert!(taken || parsed.unwrap_err().starts_with("0A000"), "{actions}");
+        }
+    }
+
     /// The words of a `CHECK` say nothing about the column itself.
     #[test]
     fn a_check_does_not_make_an_added_column_not_null() {
@@ -1834,8 +1903,13 @@ mod tests {
             ("ALTER COLUMN v SET STATISTICS 100", "ALTER COLUMN SETTING"),
             ("ALTER COLUMN v SET (n_distinct = 5)", "ALTER COLUMN SETTING"),
             ("ALTER COLUMN v ADD GENERATED ALWAYS AS IDENTITY", "ALTER COLUMN IDENTITY"),
-            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN"),
-            ("ALTER COLUMN v DROP EXPRESSION", "ALTER COLUMN"),
+            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN TYPE"),
+            ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
+            ("ALTER COLUMN v DROP EXPRESSION", "DROP EXPRESSION"),
+            ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "ALTER COLUMN"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v)", "CONSTRAINT"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),

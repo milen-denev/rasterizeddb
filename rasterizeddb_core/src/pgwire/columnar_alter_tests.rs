@@ -5,6 +5,9 @@ use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
+#[path = "columnar_rewrite_tests.rs"]
+mod rewrites;
+
 async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
@@ -228,7 +231,7 @@ async fn a_message_reaches_the_client_without_its_code_in_front() {
     // Refused by the table, and by a partition of the table named.
     ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
-    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD COLUMN u INT DEFAULT 5"] {
+    for sql in ["CREATE INDEX dz_v ON dz (v)", "CREATE INDEX oc_v ON oc (v)", "ALTER TABLE dz ADD UNIQUE (v)"] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}: {message}");
         assert!(!message.starts_with("0A000"), "{sql}: {message}");
@@ -464,10 +467,8 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         let all = format!("SELECT id, v, coalesce(length(w), 0) FROM {t} ORDER BY id");
         assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
         for what in [
-            "ALTER COLUMN v TYPE BIGINT",
-            "ADD COLUMN z INT DEFAULT 4",
-            "ADD COLUMN z INT NOT NULL",
-            "ADD COLUMN z INT GENERATED ALWAYS AS (v + 1) STORED",
+            "ALTER COLUMN v SET EXPRESSION AS (id + 1)",
+            "REPLICA IDENTITY FULL",
             "ADD UNIQUE (id)",
             "ADD PRIMARY KEY (id)",
             "DROP COLUMN w, ADD UNIQUE (id)",
@@ -481,6 +482,36 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN v, DROP COLUMN w")).await;
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN id")).await, "0A000", "{t}");
         assert_eq!(read(&db, &mut s, &format!("SELECT count(*), sum(id) FROM {t}")).await, "8|36", "{t}");
+    }
+}
+
+/// A generated column made a plain one keeps its values and takes others;
+/// the rows and the codes are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_is_made_a_plain_one() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for kind in ["heap", "columnar", "column_only"] {
+        let t = format!("de_{kind}");
+        let all = format!("SELECT * FROM {t} ORDER BY id");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v INT, g INT GENERATED ALWAYS AS (v + 1) STORED) USING {kind}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1), (2, NULL)")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(code_of(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await, "428C9", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g SET EXPRESSION AS (v + 2)")).await, "0A000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET g = 9 WHERE id = 1")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET v = 5 WHERE id = 2")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (3, 3, 30)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, v) VALUES (4, 4)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, "1|1|9;2|5|;3|3|30;4|4|", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await, "55000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION IF EXISTS")).await;
+        // What every table has, and what none can be given.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY DEFAULT")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY NOTHING")).await, "0A000", "{t}");
     }
 }
 
@@ -862,14 +893,14 @@ async fn a_column_only_table_is_given_a_json_column() {
             declared_partition_statements::analytics::move_waiting(&db, &t).await.map_err(|e| e.1.clone()).unwrap();
         }
         ok(&db, &mut s, &format!("INSERT INTO {t} (id, j) VALUES (6, '[]')")).await;
-        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN m JSONB DEFAULT '[]'")).await, "0A000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN m JSONB DEFAULT '[]'")).await;
     }
     for restarted in [false, true] {
         for lie in LIES {
             let t = name(lie);
             assert_eq!(
-                read(&db, &mut s, &format!("SELECT id, v, j, k FROM {t} ORDER BY id")).await,
-                "1|10||;2|20||;3|30||;4|40||;5|50|{\"a\": [1, 2], \"b\": 1}|{\"b\":  1};6||[]|",
+                read(&db, &mut s, &format!("SELECT id, v, j, k, m FROM {t} ORDER BY id")).await,
+                "1|10|||[];2|20|||[];3|30|||[];4|40|||[];5|50|{\"a\": [1, 2], \"b\": 1}|{\"b\":  1}|[];6||[]||[]",
                 "{t}, restarted: {restarted}"
             );
             assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE j->>'b' = '1'")).await, "5", "{t}");
@@ -883,4 +914,67 @@ async fn a_column_only_table_is_given_a_json_column() {
         db = Arc::new(Database::new_named(&root, false, "json_added").await);
         s = session(&db);
     }
+}
+
+/// A partition says its own access method, as in PostgreSQL 18 (its rows,
+/// its codes): the parent's rows are the same whatever each is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_is_created_with_an_access_method() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pu (id INT, v INT DEFAULT 4) PARTITION BY RANGE (id)").await;
+    let made = "CREATE TABLE pu9 PARTITION OF pu FOR VALUES FROM (90) TO (99)";
+    for (tail, code) in [
+        ("USING nope", "42704"),
+        ("USING", "42601"),
+        ("WITH (fillfactor = 50) USING heap", "42601"),
+        ("USING heap USING heap", "42601"),
+    ] {
+        assert_eq!(code_of(&db, &mut s, &format!("{made} {tail}")).await, code, "{tail}");
+    }
+    for (name, tail) in [
+        ("pu_only", "FOR VALUES FROM (0) TO (10) USING column_only"),
+        ("pu_columnar", "FOR VALUES FROM (10) TO (20) USING COLUMNAR WITH (fillfactor = 50)"),
+        ("pu_heap", "FOR VALUES FROM (20) TO (25) USING heap"),
+        ("pu_plain", "FOR VALUES FROM (25) TO (30)"),
+        ("pu_rest", "DEFAULT USING \"column_only\""),
+    ] {
+        ok(&db, &mut s, &format!("CREATE TABLE {name} PARTITION OF pu {tail}")).await;
+    }
+    // One that is there is not looked at.
+    ok(&db, &mut s, "CREATE TABLE IF NOT EXISTS pu_heap PARTITION OF pu FOR VALUES FROM (20) TO (25) USING nope").await;
+    assert_eq!(
+        read(&db, &mut s, "SELECT relname, amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname LIKE 'pu\\__%' ORDER BY 1").await,
+        "pu_columnar|columnar;pu_heap|heap;pu_only|column_only;pu_plain|heap;pu_rest|column_only"
+    );
+    ok(&db, &mut s, "INSERT INTO pu SELECT g FROM generate_series(1, 30) g").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(*), sum(id), sum(v) FROM pu").await, "30|465|120");
+    assert_eq!(read(&db, &mut s, "SELECT count(*) FROM pu_only").await, "9");
+    assert_eq!(read(&db, &mut s, "SELECT count(*), sum(id) FROM pu_rest").await, "1|30");
+}
+
+/// A unique index is refused as an index, before a column for its expression
+/// is added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unique_index_of_a_column_only_table_is_refused_as_one() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ui (id INT, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO ui VALUES (1, 'a')").await;
+    for sql in [
+        "CREATE UNIQUE INDEX ui_a ON ui (id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ui_a ON ui (id) WHERE id > 1",
+        "CREATE UNIQUE INDEX ui_b ON ui (lower(v))",
+        "CREATE UNIQUE INDEX ON ui (id, (id + 1))",
+    ] {
+        let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
+        assert_eq!(code, "0A000", "{sql}");
+        assert!(message.starts_with("a unique index is not supported on column-only table \"ui\""), "{sql}: {message}");
+        assert_eq!(read(&db, &mut s, "SELECT * FROM ui").await, "1|a", "{sql}");
+        assert_eq!(read(&db, &mut s, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'ui'::regclass AND attnum > 0").await, "2", "{sql}");
+    }
+    // The same on a table that has keys.
+    ok(&db, &mut s, "ALTER TABLE ui SET ACCESS METHOD heap").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX ui_b ON ui (lower(v))").await;
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO ui VALUES (2, 'A')").await, "23505");
 }

@@ -390,6 +390,10 @@ async fn rewrite_groups<S: StorageIO>(table: &Table<S>, addrs: &[u64], alone: bo
         if g.dropped_tx.is_some_and(|by| !now.aborted(by)) {
             return Ok(Came::Changed);
         }
+        // What was noted for a column added since came to nothing.
+        if g.fields != s.meta.fields {
+            return Ok(Came::Changed);
+        }
         ids.push(g.id);
         // The rows noted as deleted meanwhile are among these.
         for (tx, rows) in state.marks.get(&addr).map_or(&[][..], Marks::sets) {
@@ -430,6 +434,7 @@ async fn rewrite_groups<S: StorageIO>(table: &Table<S>, addrs: &[u64], alone: bo
             changed: false,
             fields: made.fields,
             columns: made.columns,
+            tail: None,
         };
         records.extend(group::whole_records(&meta, Some(&carried)).map_err(io::Error::other)?);
         segment = made.bytes;
@@ -499,11 +504,11 @@ const LONGEST: usize = 96 << 20;
 
 /// The fewest bytes [`filler`] can make, a group with one column; any more
 /// can be made too.
-const LEAST_FILLER: usize = 118;
+pub(super) const LEAST_FILLER: usize = 118;
 
 /// Records of `len` bytes that say nothing: groups without a row, dropped for
 /// good, under ids from `next` on.
-fn filler(len: usize, next: &mut u64) -> Result<Vec<u8>, String> {
+pub(super) fn filler(len: usize, next: &mut u64) -> Result<Vec<u8>, String> {
     /// A group without a column and its drop, and what a column adds.
     const BARE: usize = 90;
     const COLUMN: usize = 28;
@@ -546,6 +551,7 @@ fn filler(len: usize, next: &mut u64) -> Result<Vec<u8>, String> {
             changed: false,
             fields: vec![0; n],
             columns,
+            tail: None,
         };
         let made = group::whole_records(&g, None)?;
         if made.len() != piece {
@@ -590,6 +596,10 @@ pub(super) async fn shorten<S: StorageIO>(table: &Table<S>, can_cut: bool, alway
         // (Whether rows of it changed is noted beside it.)
         let g = GroupMeta { changed: g.changed || state.changed.contains_key(&g.id), ..(**g).clone() };
         head.extend(group::whole_records(&g, state.marks.get(&g.addr)).map_err(io::Error::other)?);
+    }
+    let fills = state.fills_needed();
+    for fill in &fills {
+        head.extend(group::fill_record(fill).map_err(io::Error::other)?);
     }
     let last = state.next_id - 1;
     if last > 0 && state.live().iter().all(|g| g.id != last) {
@@ -637,6 +647,7 @@ pub(super) async fn shorten<S: StorageIO>(table: &Table<S>, can_cut: bool, alway
     state.groups = groups;
     let Some(now) = now else { return Ok(false) };
     state.valid_len = now;
+    state.fills = fills;
     log::info!("columnar: the manifest of {} has {now} bytes of the {len} it had", table.schema.name);
     Ok(true)
 }
@@ -753,7 +764,7 @@ pub struct NotWhole {
 
 /// `VACUUM FULL` of column-only `table`'s row groups, under the statement's
 /// ACCESS EXCLUSIVE: every group that rows were deleted from is written again
-/// without them, the groups are moved together and the manifest is written
+/// without them, and one a column was added to since with that column, the groups are moved together and the manifest is written
 /// anew. An older server reads the table after it, unless rows are left that
 /// some transaction may still see.
 pub async fn make_whole<S: StorageIO>(table: &Table<S>) -> io::Result<NotWhole> {
@@ -768,7 +779,7 @@ pub async fn make_whole<S: StorageIO>(table: &Table<S>) -> io::Result<NotWhole> 
     let marked: Vec<u64> = {
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
-        state.live().iter().map(|g| g.addr).filter(|addr| state.marks.contains_key(addr)).collect()
+        state.live().iter().filter(|g| g.tail.is_some() || state.marks.contains_key(&g.addr)).map(|g| g.addr).collect()
     };
     for addr in marked {
         rewrite_groups(table, &[addr], true, false).await?;

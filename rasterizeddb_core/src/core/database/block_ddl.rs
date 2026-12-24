@@ -400,9 +400,15 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 i += 1;
             }
             let name = name_at(i)?;
-            let mut existing = vec![(name, FileSet::Whole)];
             // `RENAME TO` changes the name the undo would restore under.
             let up = sql.to_ascii_uppercase();
+            // A column-only table may become a row table, and its row groups
+            // go.
+            let leaves = up.contains("ACCESS")
+                && database.schema_view(&name).is_some_and(|v| v.schema().special.is_column_only())
+                && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
+                    .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));
+            let mut existing = vec![(name, if leaves { FileSet::All } else { FileSet::Whole })];
             if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
                 return None;
             }
@@ -653,8 +659,21 @@ impl Database {
     pub(crate) fn block_holds_rows(&self, table: &str) -> bool {
         self.block_ddl.iter().any(|entry| {
             entry.value().iter().any(|s| {
-                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole, .. } if t.eq_ignore_ascii_case(table))
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole | FileSet::All, .. } if t.eq_ignore_ascii_case(table))
             })
+        })
+    }
+
+    /// Whether a block holds a copy of column-only `table`'s row groups as
+    /// well ([`FileSet::All`]), as they were when it last was one.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn block_holds_groups(&self, table: &str) -> bool {
+        self.block_ddl.iter().any(|entry| {
+            let last = entry.value().iter().rev().find_map(|s| match &s.undo {
+                Undo::Restore { table: t, set, .. } if t.eq_ignore_ascii_case(table) => Some(*set),
+                _ => None,
+            });
+            last == Some(FileSet::All)
         })
     }
 
@@ -667,7 +686,7 @@ impl Database {
         let previous = crate::core::columnar::store::note_relaid(key, tx);
         for mut entry in self.block_ddl.iter_mut() {
             let held = entry.value_mut().iter_mut().rev().find(|s| {
-                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole, .. } if t.eq_ignore_ascii_case(table))
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole | FileSet::All, .. } if t.eq_ignore_ascii_case(table))
             });
             if let Some(step) = held {
                 // (The first under this copy is what it goes back to.)
@@ -720,6 +739,12 @@ impl Database {
         let (set, stem) = match self.is_partitioned(table) {
             true => (FileSet::Schema, self.schema_files_stem(table)),
             false => (set, table.to_string()),
+        };
+        // Row groups are moved in their file without the table's lock.
+        #[cfg(feature = "columnar")]
+        let _still = match (set, self.relation(table)) {
+            (FileSet::All, Some(super::relation::Relation::Plain(t))) => Some(crate::core::columnar::store::leave::still(&*t).await),
+            _ => None,
         };
         let seq = self.next_seq(root);
         let copy = format!("{COPY_PREFIX}{root}_{seq}_{stem}");
@@ -1269,7 +1294,7 @@ impl Database {
                 )
                 .await
             }
-            FileSet::Whole => restore.await,
+            FileSet::Whole | FileSet::All => restore.await,
         }
     }
 }
@@ -1628,6 +1653,7 @@ mod tests {
                 set: FileSet::Schema,
                 stem: "__pt_9".into(),
             },
+            Undo::Restore { table: "t".into(), copy: format!("{COPY_PREFIX}7_4_t"), set: FileSet::All, stem: "t".into() },
             Undo::Drop { table: "new_t".into() },
             Undo::DropAtCommit {
                 table: "gone".into(),

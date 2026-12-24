@@ -50,6 +50,9 @@ use crate::core::row::table::Table;
 use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
+pub(crate) mod anew;
+pub(crate) mod fills;
+pub(crate) mod leave;
 pub mod rewrite;
 pub(crate) mod scan;
 pub mod stored;
@@ -180,8 +183,18 @@ pub async fn manifest<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<Manifest> 
     Manifest::replay(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", io.get_name())))
 }
 
-/// Reads one group's segment bytes.
+/// Reads one group's segment bytes, with what columns added since have in it
+/// behind them ([`GroupMeta::tail`]).
 pub async fn read_group<S: StorageIO>(io_schema: &Arc<S>, g: &GroupMeta) -> io::Result<Vec<u8>> {
+    let mut bytes = stored_group(io_schema, g).await?;
+    if let Some(tail) = &g.tail {
+        bytes.extend_from_slice(tail);
+    }
+    Ok(bytes)
+}
+
+/// The bytes group `g` has in the segment file.
+async fn stored_group<S: StorageIO>(io_schema: &Arc<S>, g: &GroupMeta) -> io::Result<Vec<u8>> {
     let io = io_schema.try_create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await?;
     let mut bytes = vec![0u8; g.seg_len as usize];
     let mut at = g.seg_offset;
@@ -435,6 +448,11 @@ struct State {
     /// The addresses of the groups whose records were written again under
     /// another id, by that id. Kept when the groups are read again.
     addrs: HashMap<u64, u64>,
+    /// What the groups written without a column have in it ([`fills`]), and
+    /// the transactions of those counted in `groups` that may still come to
+    /// nothing.
+    fills: Vec<group::Fill>,
+    undecided: Vec<u64>,
     /// Held by the task that writes the manifest until its commit has ended,
     /// also when the statement that asked for it is gone.
     writing: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -444,11 +462,11 @@ impl State {
     /// The live groups, read from the manifest the first time, with the
     /// changed rows of those that have some.
     async fn load<S: StorageIO>(&mut self, table: &Table<S>) -> io::Result<()> {
-        if self.groups.is_some() {
+        if self.groups.is_some() && self.undecided.is_empty() {
             return Ok(());
         }
         if table.schema.special.is_column_only() {
-            return self.load_only(&table.io_schema).await;
+            return self.load_only(&table.io_schema, &table.version_horizon()).await;
         }
         drop(self.writing.clone().lock_owned().await);
         let manifest = manifest(&table.io_schema).await?;
@@ -466,7 +484,8 @@ impl State {
     }
 
     /// [`Self::load`] for a column-only table.
-    async fn load_only<S: StorageIO>(&mut self, io_schema: &Arc<S>) -> io::Result<()> {
+    async fn load_only<S: StorageIO>(&mut self, io_schema: &Arc<S>, horizon: &crate::core::vacuum::VersionHorizon) -> io::Result<()> {
+        self.settle_fills(horizon);
         if self.groups.is_some() {
             return Ok(());
         }
@@ -491,6 +510,8 @@ impl State {
         held.sort_by_key(|g| g.addr);
         self.marks = manifest.marks.into_iter().map(|(id, m)| (self.addrs.get(&id).copied().unwrap_or(id), m)).collect();
         self.segment_end = self.segment_end.max(held.iter().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0));
+        self.fills = manifest.fills;
+        self.fill_in(&mut held, horizon)?;
         self.groups = Some(held.into_iter().map(std::sync::Arc::new).collect());
         Ok(())
     }
@@ -1231,6 +1252,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
         changed: false,
         fields: field_list.iter().map(|f| f.write_order).collect(),
         columns,
+        tail: None,
     };
     // A version stamped since it was read above: its writer noted nothing,
     // for no group had it. One stamped from now on is noted by its writer,
@@ -1324,7 +1346,7 @@ async fn tidy_with<S: StorageIO>(table: &Table<S>, can_cut: bool) -> io::Result<
             end = g.seg_offset + g.seg_len;
         }
         let Some(at) = room else { break };
-        let bytes = read_group(io_schema, &last).await?;
+        let bytes = stored_group(io_schema, &last).await?;
         if state.only {
             // (It keeps its address, and with it the rows deleted from it.)
             let marks = state.marks.get(&last.addr).cloned();
@@ -1391,6 +1413,9 @@ pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
 /// changes: the caller has retired its instance, and none is open.
 pub async fn forget<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
     let manifest = manifest(io_schema).await?;
+    if manifest.marked {
+        return leave::start_anew(io_schema, &manifest).await;
+    }
     let records: Vec<u8> = manifest.live().flat_map(|g| group::drop_record(g.id, 0)).collect();
     if records.is_empty() {
         return Ok(());
@@ -1517,38 +1542,6 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
         at += n;
     }
     Ok(most)
-}
-
-/// Writes the rows of column-only `table`'s row groups into its row files,
-/// as transaction `tx`, and drops the groups as `tx`: what [`move_waiting`]
-/// does, the other way, before the table becomes one that keeps its rows
-/// in its row files. A snapshot that sees `tx` committed reads them there,
-/// any other in the groups: each row once. How many were moved.
-pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
-    if !table.schema.special.is_column_only() {
-        return Ok(0);
-    }
-    let lock = freeze_lock(&table.io_schema.get_name());
-    let _held = lock.lock().await;
-    // The groups keep their ids and their place from here until they are
-    // dropped, as in [`delete_where`].
-    let _segment = held(table).await;
-    let visibility = table.visibility_for(tx);
-    refuse_undecided(table, &visibility).await?;
-    let groups = seen(table, &visibility).await?;
-    if groups.is_empty() {
-        return Ok(0);
-    }
-    let shape = RowShape::of(&table.schema.fields);
-    let mut moved = 0u64;
-    let mut addrs = Vec::with_capacity(groups.len());
-    for (g, gone) in &groups {
-        let left = |i: usize| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i));
-        moved += shape.write_rows(table, g, left, tx).await?;
-        addrs.push(g.addr);
-    }
-    drop_these(table, &visibility, tx, &addrs).await?;
-    Ok(moved)
 }
 
 /// Where each field of a row of the row files comes from in a row group.
@@ -2412,6 +2405,10 @@ async fn add<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64, move
     table.note_columnar_write(tx);
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
+    // A column a group is written without is NULL in it, whatever the groups
+    // of before have there.
+    let mut groups = groups;
+    groups.iter_mut().try_for_each(|g| state.say_null(g, &table.schema.fields)).map_err(io::Error::other)?;
     // Written a batch at a time: one write is one log record, which has a
     // most it can carry. Every batch is `tx`'s, so the groups are seen
     // together, when `tx` commits, or never.
@@ -2436,6 +2433,7 @@ async fn add<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64, move
                 changed: false,
                 fields: g.fields,
                 columns: g.columns,
+                tail: None,
             };
             records.extend(group::add_record(&meta).map_err(io::Error::other)?);
             segment.extend_from_slice(&g.bytes);
@@ -2861,7 +2859,7 @@ async fn sweep_only<S: StorageIO>(
     let horizon = crate::core::vacuum::VersionHorizon::sample(manager);
     let alone = changes.segment.clone().try_write_owned().ok();
     let mut state = changes.state.lock().await;
-    state.load_only(io_schema).await?;
+    state.load_only(io_schema, &horizon).await?;
     let below = |tx: u64| tx != NO_TX && tx != FROZEN_TX && tx < bound;
     let committed = |tx: u64| manager.outcome(tx) == TxOutcome::Committed;
     let nothing = |tx: u64| below(tx) && !committed(tx);
@@ -2886,6 +2884,9 @@ async fn sweep_only<S: StorageIO>(
             again.push((state.again(&g, g.seg_offset, dropped, marks.as_ref(), &mut records)?, marks));
         }
     }
+    // What a column that came to nothing was to have.
+    let withdrawn: Vec<(u64, u64)> = state.fills.iter().filter(|f| nothing(f.tx)).map(|f| (f.field, f.tx)).collect();
+    records.extend(withdrawn.iter().flat_map(|(field, tx)| group::withdrawn_record(*field, *tx)));
     if records.is_empty() {
         return Ok(true);
     }
@@ -2899,6 +2900,7 @@ async fn sweep_only<S: StorageIO>(
         state.replace(now);
     }
     state.forget(&gone);
+    state.fills.retain(|f| !withdrawn.contains(&(f.field, f.tx)));
     if state.live().is_empty() && alone.is_some() && permit.is_some() {
         // Nothing is left to read: the file's room goes back.
         state.segment_end = 0;

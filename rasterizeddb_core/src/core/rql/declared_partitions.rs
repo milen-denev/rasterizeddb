@@ -988,8 +988,9 @@ pub enum Statement {
         /// `WITH (analytics = true, …)` after the clause.
         analytics: Option<Options>,
     },
-    /// `CREATE TABLE name PARTITION OF parent FOR VALUES … | DEFAULT`.
-    CreatePartition { name: String, if_not_exists: bool, parent: String, bound: WrittenBound },
+    /// `CREATE TABLE name PARTITION OF parent FOR VALUES … | DEFAULT [USING
+    /// method]`.
+    CreatePartition { name: String, if_not_exists: bool, parent: String, bound: WrittenBound, method: Option<String> },
     /// `CREATE TABLE name PARTITION OF parent FOR VALUES WITH (MODULUS m,
     /// REMAINDER r)`: a partition of a table the engine partitions by hash,
     /// which places its rows itself. Nothing is created: the statement is
@@ -1233,6 +1234,15 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
                     "a partition that is itself partitioned (sub-partitioning) is not supported",
                 )));
             }
+            // The partition's own access method, where the parent's is not
+            // meant.
+            let method = match toks.get(at + 1) {
+                Some(Tok::Word { text, quoted }) if kw(at, "USING") => {
+                    at += 2;
+                    Some(if *quoted { text.clone() } else { text.to_ascii_lowercase() })
+                }
+                _ => None,
+            };
             // `WITH (…)` and `TABLESPACE x` are storage options with no
             // meaning here.
             while !end_of(at) {
@@ -1244,7 +1254,7 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
                     return Some(Err(refusal("42601", "syntax error at the end of CREATE TABLE … PARTITION OF")));
                 }
             }
-            return Some(Ok(Statement::CreatePartition { name, if_not_exists, parent, bound }));
+            return Some(Ok(Statement::CreatePartition { name, if_not_exists, parent, bound, method }));
         }
         if toks.get(next) != Some(&Tok::Punct('(')) {
             return None;
@@ -2773,6 +2783,7 @@ mod tests {
                 if_not_exists: false,
                 parent: "events".into(),
                 bound: WrittenBound::Range { from: vec!["'2026-01-01'".into()], to: vec!["'2026-02-01'".into()] },
+                method: None,
             }
         );
         assert_eq!(
@@ -2782,8 +2793,22 @@ mod tests {
                 if_not_exists: false,
                 parent: "t".into(),
                 bound: WrittenBound::List(vec!["'eu'".into(), "'us'".into(), "NULL".into()]),
+                method: None,
             }
         );
+        for (tail, want) in [
+            ("DEFAULT USING column_only", Some("column_only")),
+            ("FOR VALUES FROM (1) TO (2) USING HEAP WITH (fillfactor = 50) TABLESPACE pg_default", Some("heap")),
+            ("FOR VALUES IN (1) USING \"Heap\";", Some("Heap")),
+            ("FOR VALUES IN (1) WITH (fillfactor = 50)", None),
+        ] {
+            let Statement::CreatePartition { method, .. } = ok(&format!("CREATE TABLE d PARTITION OF t {tail}")) else { panic!("{tail}") };
+            assert_eq!(method.as_deref(), want, "{tail}");
+        }
+        for tail in ["DEFAULT USING", "DEFAULT WITH (fillfactor = 50) USING heap", "DEFAULT USING heap USING heap"] {
+            let read = parse_statement(&format!("CREATE TABLE d PARTITION OF t {tail}"));
+            assert!(matches!(read, Some(Err(("42601", _)))), "{tail}: {read:?}");
+        }
         assert!(matches!(ok("CREATE TABLE d PARTITION OF t DEFAULT"), Statement::CreatePartition { bound: WrittenBound::Default, .. }));
         assert!(matches!(
             ok("ALTER TABLE t ATTACH PARTITION old FOR VALUES FROM (MINVALUE) TO (10)"),

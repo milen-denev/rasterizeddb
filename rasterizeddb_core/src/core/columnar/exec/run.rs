@@ -1949,6 +1949,9 @@ fn ahead(table: &TableMeta, cols: &[usize], seg: &KeptSegment, g: &super::plan::
         for &c in cols {
             let Some(k) = g.fields.iter().position(|f| *f == table.fields[c].write_order) else { continue };
             let m = &g.columns[k];
+            if g.tail_chunk(m).is_some() {
+                continue;
+            }
             let at = g.seg_offset + m.offset as u64;
             if !seg.unchecked(at) {
                 continue;
@@ -1987,6 +1990,11 @@ fn open_group(
         if let Some(made) = &g.made {
             let at = m.offset as usize;
             bufs.push(Some(Arc::new(Bytes::Read(made[at..at + m.len as usize].to_vec()))));
+            continue;
+        }
+        // A column added after the group was made, with a value for its rows.
+        if let Some(chunk) = g.tail_chunk(m) {
+            bufs.push(Some(Arc::new(Bytes::Read(chunk.to_vec()))));
             continue;
         }
         let at = g.seg_offset + m.offset as u64;

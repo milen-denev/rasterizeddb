@@ -16,9 +16,11 @@ There are two kinds, chosen per table:
 | Column-only | `CREATE TABLE t (…) USING column_only` | The columns alone | Rows that are written once and seldom changed: events, logs, measurements, closed orders |
 
 `ALTER TABLE t SET ACCESS METHOD columnar` (or `column_only`, or `heap`) changes an existing
-table. Changing a column-only table to `heap` or `columnar` writes every row back into row
-files, one row at a time, so it takes as long as inserting them did; it cannot run inside a
-`BEGIN … COMMIT` block (`25001`). A table with a primary key, a unique constraint or an
+table, also inside a `BEGIN … COMMIT` block. Changing a column-only table to `heap` or `columnar` writes
+every row back into row files, one row at a time, so it takes as long as inserting them did. Until the
+transaction ends the disk also holds a copy of the column groups, which a `ROLLBACK` puts back. A block that
+has changed the columns of a column-only table cannot change its access method afterwards (`0A000`): put
+`SET ACCESS METHOD` first. A table with a primary key, a unique constraint or an
 index cannot become column-only (`0A000`).
 
 Other ways to get one:
@@ -71,7 +73,7 @@ What it refuses (SQLSTATE `0A000` unless given):
 
 - Primary keys, unique constraints and indexes. `ON CONFLICT` with a target (`42P10`): there is no
   key to conflict on. No foreign key of another table can name it either.
-- `ALTER TABLE` that would rewrite the rows (see below).
+- `ALTER TABLE` that adds a key or an index (see below).
 - The columns `ctid` (`42703`) and `xmin`.
 - `UPDATE` of the table that holds the settled rows of a [settling table](settling-tables.md).
 
@@ -147,13 +149,15 @@ transaction's own. It differs from a row table, and from PostgreSQL, in this:
 
 ### Changing the table
 
-A column-only table takes these `ALTER TABLE` clauses. None of them rewrites the rows:
+A column-only table takes these `ALTER TABLE` clauses without rewriting its rows:
 
-- `ADD COLUMN` of a nullable column with no default, also of type `JSON` or `JSONB`. Earlier rows
-  read NULL.
+- `ADD COLUMN`, also of type `JSON` or `JSONB`. Earlier rows read NULL, or the `DEFAULT` when that is one
+  value for all of them (a constant, `now()`), with `NOT NULL` or without. The value is noted once for
+  the table.
 - `DROP COLUMN`, but not of the last column (`0A000`). The space of its values comes back when their
   row groups are written again, not at once.
 - `SET DEFAULT` and `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`.
+- `DROP EXPRESSION`: a generated column becomes a plain one and keeps its values.
 - `ADD CHECK`, `ADD FOREIGN KEY`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
 - `ADD GENERATED … AS IDENTITY`, `SET GENERATED` and `DROP IDENTITY`.
 - `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION`.
@@ -162,13 +166,31 @@ A column-only table takes these `ALTER TABLE` clauses. None of them rewrites the
 `SET NOT NULL`, `ADD CHECK` and `ADD FOREIGN KEY` look at the rows that are there first, and fail with
 `23502`, `23514` or `23503` if one does not fit. `ADD CHECK` judges the rows one by one, so its time grows with their number.
 
-These are refused with `0A000`: `ADD COLUMN` with a default, `NOT NULL` or a generated value,
-`ALTER COLUMN … TYPE`, and adding a primary key, a unique constraint or an index. For a new
-column or another type, change the table to `heap` first, then change it back. An `ALTER TABLE` that
-fails changes nothing, also when it has several actions.
+These compute a value for every row and write all row groups again, in one transaction:
+
+- `ALTER COLUMN … TYPE`, with `USING` or without.
+- `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`.
+- `ADD COLUMN` with a `DEFAULT` that gives each row another value (`nextval`, `random`,
+  `gen_random_uuid`), or with a value of more than about 500 bytes.
+
+The memory such a statement needs is that of a row group or two, whatever the size of the table. The disk
+holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old
+ones: have as much free space as the table takes. A rollback or a crash leaves the table as it was. Under
+statement replication a `DEFAULT` or `USING` that gives each row another value is refused (`0A000`), because
+every node would compute its own. There, a transaction that has already changed the table's rows cannot run such
+a statement, an `ADD COLUMN` with a `DEFAULT` or `SET ACCESS METHOD` on it either (`0A000`): use a transaction of
+its own.
+
+Adding a primary key, a unique constraint or an index is refused with `0A000`, and so is
+`ALTER COLUMN … SET EXPRESSION`. An `ALTER TABLE` that fails changes nothing, also when it has several
+actions.
+
+A table that was given a column with a `DEFAULT` cannot be read by 1.2.9: that version refuses the one table,
+and opens the rest of the directory. Run `VACUUM FULL` on the table before going back; it writes the value
+into the row groups.
 
 A `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot is older than an `ADD COLUMN`,
-`SET NOT NULL` or `DROP NOT NULL` gets `40001` when it reads the table afterwards. In a
+`ALTER COLUMN … TYPE`, `SET NOT NULL` or `DROP NOT NULL` gets `40001` when it reads the table afterwards. In a
 `REPEATABLE READ` block, `ADD COLUMN` and `DROP NOT NULL` fail with `40001` when another session wrote
 rows after the block's snapshot. Run the transaction again.
 
@@ -399,7 +421,7 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 | Setup | What happens to a column-only table |
 |---|---|
 | Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. Bring every node to 1.2.10 before the first `UPDATE` of a column-only table: a 1.2.9 node refuses it, and its stream stops there. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the table has no key to name the drained rows by. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `UPDATE`, `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN`, `ALTER COLUMN … TYPE` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
 | Certified replication ([certified-replication.md](certified-replication.md)) | A column-only table cannot be written: certified replication writes only tables with a primary key or a unique column, and a column-only table has neither. Every `INSERT`, `COPY` and load fails at its commit with `0A000` and stores nothing. Use `USING columnar`, which keeps a key. |
 | Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes and an `UPDATE` every row it changes, old and new, read back from the column groups; a row lock reports nothing. Loads stay direct. The rows of one transaction are held in memory for the stream until it commits, so change millions of rows in parts while a slot exists. |
 

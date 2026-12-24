@@ -18,6 +18,11 @@
 //!   deleted ([`super::marks`]). Only a column-only table has them, and only
 //!   once some of a group's rows were deleted; a server before 1.2.10
 //!   refuses a table with such a record.
+//! - `FILL` (kind 5): a schema field's write order, a transaction, and the
+//!   value the rows of every group written without that field have in it
+//!   ([`Fill`]). Only a column-only table has them, and only once a column
+//!   was added with a `DEFAULT` to the rows it had; a server before 1.2.10
+//!   refuses a table with such a record.
 //!
 //! Records are framed by [`crate::core::framed_log`] (length, CRC, torn-tail
 //! rule), one append-only file per table.
@@ -67,13 +72,14 @@ pub const KIND_ADD: u8 = 1;
 pub const KIND_DROP: u8 = 2;
 pub const KIND_CHANGED: u8 = 3;
 pub const KIND_MARKS: u8 = 4;
+pub const KIND_FILL: u8 = 5;
 pub const LAYOUT: u8 = 1;
 
 pub const FORMAT: Format = Format {
     name: "columnar manifest",
     max_record_len: 16 << 20,
     layout: LAYOUT,
-    known_kind: |k| matches!(k, KIND_ADD | KIND_DROP | KIND_CHANGED | KIND_MARKS),
+    known_kind: |k| matches!(k, KIND_ADD | KIND_DROP | KIND_CHANGED | KIND_MARKS | KIND_FILL),
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,12 +122,43 @@ pub struct GroupMeta {
     /// the table never misreads an older group.
     pub fields: Vec<u64>,
     pub columns: Vec<ChunkMeta>,
+    /// The chunks of the columns the group was written without and has a
+    /// value for all the same ([`Fill`]), as if they lay behind its bytes:
+    /// `fields` and `columns` name them last, from offset `seg_len` on. Not
+    /// on disk.
+    pub tail: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// What the rows of the groups written without schema field `field` have in
+/// it: said by transaction `tx`, which added the column. The last one of a
+/// field whose transaction did not come to nothing holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub field: u64,
+    pub tx: u64,
+    /// The value, as the chunk of one row; `None` for NULL.
+    pub chunk: Option<Vec<u8>>,
 }
 
 impl GroupMeta {
     /// One past the last slot the group covers.
     pub fn end_slot(&self) -> u64 {
         self.first_slot + self.slots
+    }
+
+    /// How many of `columns` are in the segment file: all but the `tail`'s.
+    pub fn stored(&self) -> usize {
+        match &self.tail {
+            None => self.columns.len(),
+            Some(_) => self.columns.iter().take_while(|c| u64::from(c.offset) < self.seg_len).count(),
+        }
+    }
+
+    /// The chunk of column `c` when it is the `tail`'s.
+    pub fn tail_chunk(&self, c: &ChunkMeta) -> Option<&[u8]> {
+        let tail = self.tail.as_ref()?;
+        let at = u64::from(c.offset).checked_sub(self.seg_len)? as usize;
+        tail.get(at..at.checked_add(c.len as usize)?)
     }
 }
 
@@ -173,8 +210,9 @@ pub fn add_record(g: &GroupMeta) -> Result<Vec<u8>, String> {
     if g.fields.len() != g.columns.len() {
         return Err(format!("{} field ids for {} columns", g.fields.len(), g.columns.len()));
     }
-    b.extend_from_slice(&(g.columns.len() as u16).to_le_bytes());
-    for (c, field) in g.columns.iter().zip(&g.fields) {
+    let stored = g.stored();
+    b.extend_from_slice(&(stored as u16).to_le_bytes());
+    for (c, field) in g.columns.iter().zip(&g.fields).take(stored) {
         put_u64(&mut b, *field);
         put_u32(&mut b, c.offset);
         put_u32(&mut b, c.len);
@@ -220,6 +258,35 @@ pub fn marks_record(id: u64, tx: u64, rows: &Rows, of: u32) -> Vec<u8> {
     put_u64(&mut b, tx);
     marks::encode(rows, of, &mut b);
     framed_log::finish(&FORMAT, b).expect("a bit a row at most")
+}
+
+/// What a [`KIND_FILL`] record says after its field and transaction.
+const FILL_NULL: u8 = 0;
+const FILL_VALUE: u8 = 1;
+/// That transaction's word on the field no longer counts.
+const FILL_WITHDRAWN: u8 = 2;
+
+pub fn fill_record(fill: &Fill) -> Result<Vec<u8>, String> {
+    let mut b = framed_log::begin(KIND_FILL, LAYOUT);
+    put_u64(&mut b, fill.field);
+    put_u64(&mut b, fill.tx);
+    match &fill.chunk {
+        None => b.push(FILL_NULL),
+        Some(chunk) => {
+            b.push(FILL_VALUE);
+            b.extend_from_slice(chunk);
+        }
+    }
+    framed_log::finish(&FORMAT, b).map_err(|n| format!("manifest record of {n} bytes"))
+}
+
+/// What `tx`, which came to nothing, said of field `field` is not so.
+pub fn withdrawn_record(field: u64, tx: u64) -> Vec<u8> {
+    let mut b = framed_log::begin(KIND_FILL, LAYOUT);
+    put_u64(&mut b, field);
+    put_u64(&mut b, tx);
+    b.push(FILL_WITHDRAWN);
+    framed_log::finish(&FORMAT, b).expect("fixed size")
 }
 
 /// The records that say of group `g` all there is to say: that it is there,
@@ -271,8 +338,10 @@ pub struct Manifest {
     /// The rows deleted from them, by group id; not of a group that is
     /// dropped for good.
     pub marks: HashMap<u64, Marks>,
-    /// Whether it has a record of deleted rows, one that still says something
-    /// or not.
+    /// What the groups written without a field have in it, oldest first.
+    pub fills: Vec<Fill>,
+    /// Whether it has a record a server before 1.2.10 does not read (of
+    /// deleted rows, or a [`Fill`]), one that still says something or not.
     pub marked: bool,
     /// Bytes of intact records; a torn tail after it is cut before appending.
     pub valid_len: usize,
@@ -307,6 +376,7 @@ impl Manifest {
     pub fn replay(bytes: &[u8]) -> Result<Manifest, String> {
         let mut groups: Vec<GroupMeta> = Vec::new();
         let mut marks: HashMap<u64, Marks> = HashMap::new();
+        let mut fills: Vec<Fill> = Vec::new();
         let mut marked = false;
         // Where each id is in `groups`: a record names a group, and a table
         // that lives long has many of both.
@@ -366,6 +436,7 @@ impl Manifest {
                         changed: false,
                         fields,
                         columns,
+                        tail: None,
                     });
                 }
                 KIND_CHANGED => {
@@ -396,11 +467,30 @@ impl Manifest {
                         marks.entry(id).or_default().add(tx, rows, of);
                     }
                 }
+                KIND_FILL => {
+                    marked = true;
+                    let field = c.u64()?;
+                    let tx = c.u64()?;
+                    let chunk = match c.u8()? {
+                        FILL_NULL => None,
+                        FILL_VALUE => {
+                            // (Checked here, where it is read once.)
+                            chunk::spread(c.0, 1).map_err(|e| format!("the value of added column {field}: {e}"))?;
+                            Some(c.0.to_vec())
+                        }
+                        FILL_WITHDRAWN => {
+                            fills.retain(|f| (f.field, f.tx) != (field, tx));
+                            return Ok(());
+                        }
+                        k => return Err(format!("unknown value {k} of added column {field}")),
+                    };
+                    fills.push(Fill { field, tx, chunk });
+                }
                 k => return Err(format!("unknown manifest record kind {k}")),
             }
             Ok(())
         })?;
-        Ok(Manifest { groups, marks, marked, valid_len: end.valid_len })
+        Ok(Manifest { groups, marks, fills, marked, valid_len: end.valid_len })
     }
 }
 
@@ -436,6 +526,7 @@ mod tests {
             changed: false,
             fields: vec![3, 7],
             columns: metas,
+            tail: None,
         };
         let mut log = add_record(&g).unwrap();
         log.extend(drop_record(1, 50));
@@ -474,6 +565,7 @@ mod tests {
             changed: false,
             fields: Vec::new(),
             columns: Vec::new(),
+            tail: None,
         }
     }
 
@@ -516,6 +608,43 @@ mod tests {
             log.extend(bad);
             assert!(Manifest::replay(&log).is_err());
         }
+    }
+
+    /// What an added column has in older groups is read back, and is not
+    /// written as if the groups had it; withdrawn, it is gone.
+    #[test]
+    fn what_an_added_column_has_round_trips() {
+        let int = Class::Int { width: 4, signed: true, big_endian: false };
+        let mut b = ColumnBuilder::new(int, 1);
+        b.push(Some(&5i32.to_le_bytes())).unwrap();
+        let one = chunk::encode(int, &b.finish()).unwrap().bytes;
+        let fills = [
+            Fill { field: 4, tx: 9, chunk: Some(one.clone()) },
+            Fill { field: 4, tx: 11, chunk: None },
+            Fill { field: 6, tx: 11, chunk: Some(one.clone()) },
+        ];
+        let mut log: Vec<u8> = fills.iter().flat_map(|f| fill_record(f).unwrap()).collect();
+        let m = Manifest::replay(&log).unwrap();
+        assert_eq!(m.fills, fills);
+        assert!(m.marked);
+        log.extend(withdrawn_record(4, 11));
+        assert_eq!(Manifest::replay(&log).unwrap().fills, [fills[0].clone(), fills[2].clone()]);
+        // One whose value is no value is refused.
+        let bad = Fill { field: 4, tx: 9, chunk: Some(one[..one.len() - 1].to_vec()) };
+        assert!(Manifest::replay(&fill_record(&bad).unwrap()).is_err());
+
+        let mut a = ColumnBuilder::new(int, 3);
+        (0..3i32).for_each(|i| a.push(Some(&i.to_le_bytes())).unwrap());
+        let (bytes, columns) = encode_group(&[int], &[a.finish()]).unwrap();
+        let mut g = GroupMeta { seg_len: bytes.len() as u64, fields: vec![0], columns, ..group(1, 3) };
+        let without = add_record(&g).unwrap();
+        let more = chunk::spread(&one, 3).unwrap();
+        g.fields.push(4);
+        g.columns.push(ChunkMeta { offset: g.seg_len as u32, len: more.bytes.len() as u32, encoding: more.encoding, stats: more.stats });
+        g.tail = Some(std::sync::Arc::new(more.bytes.clone()));
+        assert_eq!((g.stored(), g.tail_chunk(&g.columns[1])), (1, Some(&more.bytes[..])));
+        assert!(g.tail_chunk(&g.columns[0]).is_none());
+        assert_eq!(add_record(&g).unwrap(), without);
     }
 
     /// Reading a manifest takes time in proportion to its records.

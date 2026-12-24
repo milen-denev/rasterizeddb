@@ -374,6 +374,7 @@ async fn make_them(
             if_not_exists: false,
             parent: name.clone(),
             bound: WrittenBound::Range { from: side(low), to: side(high) },
+            method: None,
         };
         // The role may write the table without owning it.
         let was = std::mem::replace(&mut state.view_internal, true);
@@ -1096,47 +1097,32 @@ pub(crate) async fn rows_of(
     Ok(out)
 }
 
-/// Writes the rows of column-only `table`'s row groups back into its row
-/// files, in a transaction of the server's own that commits before this
-/// returns (`store::move_back`): the first half of `ALTER TABLE … SET ACCESS
-/// METHOD` away from `column_only`, whose statement holds the table's
-/// ACCESS EXCLUSIVE, so none is asked for here. A crash after it leaves a
-/// column-only table whose rows wait in its row files, which is one.
+/// Runs `sql`, an `ALTER TABLE` of a column-only table that no block of its
+/// session holds, in a block of the server's own that commits: a failure or
+/// a crash puts the table's schema back with its rows. Under the locks of the
+/// statement it is run for (`owner::adopt_block`), which goes on to its
+/// peers as itself.
+///
+/// Named, not `async`, as [`Own::run`] is: the statement it runs is one that
+/// may have asked for it.
 #[cfg(feature = "columnar")]
-pub(crate) async fn move_back(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
-    use crate::core::mvcc::owner::{self, OwnerKind};
-    let Some(crate::core::database::relation::Relation::Plain(target)) = database.relation(table) else { return Ok(0) };
-    let mut own = Own::new(database, "rdb_analytics");
-    own.run("BEGIN").await?;
-    let Some(tx) = own.state.current_tx() else {
-        own.rollback().await;
-        return Err(engine("no transaction to move rows in".to_string()));
-    };
-    // The rows change place, not what they are: no slot is told.
-    let work = owner::under(&database.transactions, tx, OwnerKind::Block, async {
-        crate::core::columnar::store::move_back(&target, tx).await.map_err(|e| e.to_string())
-    });
-    #[cfg(feature = "logical_replication")]
-    let moved = crate::core::cdc::unstreamed(work).await;
-    #[cfg(not(feature = "logical_replication"))]
-    let moved = work.await;
-    match moved {
-        Ok(n) if n > 0 => match own.run("COMMIT").await {
-            Ok(()) => Ok(n),
-            Err(e) => {
-                own.rollback().await;
-                Err(e)
-            }
-        },
-        Ok(_) => {
-            own.rollback().await;
-            Ok(0)
+pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
+    use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
+    Box::pin(crate::replication::Replication::local_only(async move {
+        let mut own = Own::new(database, "rdb_analytics");
+        open_own_block(database, &mut own.state).await.map_err(|e| engine(e.to_string()))?.map_err(engine)?;
+        let ran = Box::pin(run_resolved_ddl(database, &mut own.state, sql)).await;
+        let failure = match ran {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e.to_string()),
+        };
+        let ended = Box::pin(crate::pgwire::end_own_block(database, &mut own.state, failure.is_none())).await;
+        match failure {
+            Some(e) => Err(engine(e)),
+            None => ended.map_err(|(code, e)| (code.to_string(), e)),
         }
-        Err(e) => {
-            own.rollback().await;
-            Err(engine(e))
-        }
-    }
+    }))
 }
 
 /// Moves the rows that wait in column-only `table`'s row files into its row

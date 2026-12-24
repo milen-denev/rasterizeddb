@@ -6493,10 +6493,24 @@ impl<S: StorageIO> Table<S> {
     /// retired) must both go in. The caller holds ACCESS EXCLUSIVE, so
     /// nothing else writes the table meanwhile. Indexed and filtered like any
     /// insert.
-    pub(crate) async fn insert_version(&self, mut row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+    pub(crate) async fn insert_version(&self, row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
         self.row_writes()?;
-        let d = self.data()?;
+        self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
+        self.write_version(row_write, xmin, xmax).await
+    }
+
+    /// [`Table::insert_version`] of a row out of a column-only table's row
+    /// groups, before the table keeps its rows in its row files
+    /// (`columnar::store::leave`).
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn insert_version_of_group(&self, row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+        self.data()?;
+        self.write_version(row_write, xmin, xmax).await
+    }
+
+    async fn write_version(&self, mut row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+        let d = self.data()?;
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,

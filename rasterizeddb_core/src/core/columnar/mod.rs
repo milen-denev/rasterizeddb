@@ -46,7 +46,9 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
     if only {
         let what = match write {
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            WriteKind::Alter(clause) if !alters_schema_alone(clause) => {
+            // (Not in the words of the ALTER TABLE it is run as.)
+            WriteKind::Alter("UNIQUE INDEX") if !takes_alter("UNIQUE INDEX") => return Err(refuse_unique_index(table)),
+            WriteKind::Alter(clause) if !takes_alter(clause) => {
                 return Err(format!(
                     "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
                      where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
@@ -77,18 +79,31 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
 }
 
-/// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) leaves
-/// every row group as it is. A column added with no value for the rows there
-/// are reads NULL in a group without it, and one dropped is not asked for;
-/// what is promised of every row is judged over them first (`store::stored`).
-fn alters_schema_alone(clause: &str) -> bool {
+/// The refusal of a `CREATE UNIQUE INDEX` on column-only `table`.
+pub fn refuse_unique_index(table: &str) -> String {
+    format!(
+        "0A000: a unique index is not supported on column-only table \"{table}\": it has no key to find a row by; ALTER TABLE {table} SET \
+         ACCESS METHOD heap makes it a table that has"
+    )
+}
+
+/// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) is one
+/// a column-only table takes. Most leave every row group as it is: a column
+/// added with no value for the rows there are reads NULL in a group without
+/// it, one value for all of them is noted (`store::fills`), a column dropped
+/// is not asked for, and what is promised of every row is judged over them
+/// first (`store::stored`). One that computes a value for each row writes the
+/// groups again (`rql::column_only_rewrite`).
+fn takes_alter(clause: &str) -> bool {
     clause.starts_with("RENAME")
         || matches!(
             clause,
             "NO-OP"
                 | "ADD COLUMN NULL"
+                | "ADD COLUMN"
                 | "DROP COLUMN"
                 | "SET DEFAULT"
+                | "ALTER COLUMN TYPE"
                 | "ALTER COLUMN IDENTITY"
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
@@ -97,6 +112,7 @@ fn alters_schema_alone(clause: &str) -> bool {
                 | "VALIDATE CONSTRAINT"
                 | "SET NOT NULL"
                 | "DROP NOT NULL"
+                | "DROP EXPRESSION"
                 | "SET ACCESS METHOD"
         )
 }

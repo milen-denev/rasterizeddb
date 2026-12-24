@@ -17,6 +17,9 @@ fn owner() -> Option<crate::core::mvcc::owner::StatementOwner> {
 
 #[path = "fk_composite.rs"]
 mod fk_composite;
+#[cfg(feature = "columnar")]
+#[path = "column_only_rewrite.rs"]
+mod column_only_rewrite;
 
 use crate::core::{
     database::Database,
@@ -7981,15 +7984,17 @@ async fn rewrite_table_with_columns(
     // table as any write does (`rewrite_rows`).
     reader: TxId,
 ) -> Result<(), String> {
-    let new_columns = std::sync::Mutex::new(Some((new_columns, new_defaults, new_json, new_modifiers, new_generated)));
-    rewrite_rows_filling(database, table_name, reader, filled, |definition, versions| {
-        let (columns, defaults, json, modifiers, generated) =
-            new_columns.lock().unwrap().take().expect("the definition is built once");
-        definition.columns.extend(columns);
-        definition.defaults.extend(defaults);
-        definition.json_columns.extend(json);
-        definition.type_modifiers.extend(modifiers);
-        definition.generated.extend(generated);
+    // (Built more than once for a column-only table, whose rows come some at
+    // a time.)
+    rewrite_rows_filling(database, table_name, reader, filled, move |definition, versions| {
+        definition.columns.extend(new_columns.iter().map(|c| crate::core::rql::lexer_ct::CreateColumnData {
+            name: c.name.clone(),
+            data_type: c.data_type.clone(),
+        }));
+        definition.defaults.extend(new_defaults.iter().cloned());
+        definition.json_columns.extend(new_json.iter().cloned());
+        definition.type_modifiers.extend(new_modifiers.iter().cloned());
+        definition.generated.extend(new_generated.iter().cloned());
         Ok(versions)
     })
     .await
@@ -8232,7 +8237,7 @@ use super::rewritten_rows::RewrittenVersions;
 /// rather than being released (finding L5).
 async fn rewrite_rows<F>(database: &Arc<Database>, table_name: &str, reader: TxId, reshape: F) -> Result<(), String>
 where
-    F: FnOnce(
+    F: FnMut(
         &mut crate::core::rql::lexer_ct::CreateTable,
         RewrittenVersions,
     ) -> Result<RewrittenVersions, String>,
@@ -8260,10 +8265,10 @@ async fn rewrite_rows_filling<F>(
     table_name: &str,
     reader: TxId,
     filled: Option<crate::core::rql::column_default::ColumnDefault>,
-    reshape: F,
+    mut reshape: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(
+    F: FnMut(
         &mut crate::core::rql::lexer_ct::CreateTable,
         RewrittenVersions,
     ) -> Result<RewrittenVersions, String>,
@@ -8275,8 +8280,11 @@ where
     let canonical = database.resolve_key(table_name);
     let table_name = canonical.as_deref().unwrap_or(table_name);
     // A column-only table made again from its row files would be a row table,
-    // and without the rows in its row groups.
+    // and without the rows in its row groups: it is written again from those.
     if database.schema_view(table_name).is_some_and(|v| v.schema().special.is_column_only()) {
+        #[cfg(feature = "columnar")]
+        return Box::pin(column_only_rewrite::rewrite(database, table_name, reader, filled, reshape)).await;
+        #[cfg(not(feature = "columnar"))]
         return Err(format!(
             "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported: they are kept by column"
         ));
@@ -24778,6 +24786,19 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         plans.insert(at, extra);
     }
 
+    // What gives the rows of a column-only table values runs in a block that
+    // can put the table back.
+    #[cfg(feature = "columnar")]
+    column_only_rewrite::leave_first(database, &mut plans);
+    #[cfg(feature = "columnar")]
+    if let Err(e) = column_only_rewrite::after_own_changes(database, &plans, tx) {
+        return ddl_error(&e);
+    }
+    #[cfg(feature = "columnar")]
+    if column_only_rewrite::takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
+        return column_only_rewrite::in_a_block(database, sql).await;
+    }
+
     // Retyping a column with a nondeterministic collation to a type with
     // none (SQL Server's `ALTER COLUMN c tinyint`, Keycloak 21.1.0): every
     // value is converted first, so a value that does not convert refuses
@@ -26823,6 +26844,7 @@ async fn set_access_method(
     table_name: &str,
     mut schema: crate::core::row::schema::TableSchema,
     kind: crate::core::row::schema::SpecialTable,
+    tx: TxId,
 ) -> Vec<u8> {
     if schema.special == kind {
         return ddl_ok(0);
@@ -26848,14 +26870,11 @@ async fn set_access_method(
         if let Err(e) = database.require_special(kind) {
             return ddl_error(&format!("the database could not be marked for columnar tables: {e}"));
         }
-        // A column-only table's rows go back into its row files first, in
-        // a transaction of their own that is committed before the kind
-        // changes: a crash between the two leaves a column-only table
-        // whose rows wait in its row files.
-        if schema.special.is_column_only() {
-            if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_back(database, table_name)).await {
-                return ddl_error(&format!("the rows of \"{table_name}\" could not be written back into its row files: {e}"));
-            }
+        // A column-only table's rows go back into its row files first.
+        if schema.special.is_column_only()
+            && let Err(e) = Box::pin(column_only_rewrite::write_back(database, table_name, tx)).await
+        {
+            return ddl_error(&e);
         }
         schema.special = kind;
         let changed = database
@@ -26886,7 +26905,7 @@ async fn set_access_method(
     }
     #[cfg(not(feature = "columnar"))]
     {
-        let _ = (database, &mut schema);
+        let _ = (database, &mut schema, tx);
         ddl_error("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)")
     }
 }
@@ -26997,31 +27016,16 @@ async fn execute_alter_table_action(
             Ok(len) => len,
             Err(e) => return ddl_error(&e.to_string()),
         };
-        // A column-only table's rows are in its row groups, which no rewrite
-        // of its row files carries: a column is added to its schema alone
-        // (a group without it reads NULL), after the few rows that wait in
-        // the row files are moved into groups, as this transaction.
-        // (In a shard's Raft group its rows stay in the row files, whose
-        // rewrite is refused while there are any: `rewrite_rows`.)
+        // A column-only table's rows are in its row groups, which its row
+        // files know nothing of: counted there, and the few that wait in the
+        // row files moved into them ahead of another layout, as this
+        // transaction.
         #[cfg(feature = "columnar")]
-        let in_groups = rows_go_to_groups();
-        #[cfg(feature = "columnar")]
-        let row_count = if in_groups && table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
-            // (`stores_json_whole` has it stored whole here.)
-            if matches!(&plan.action, AlterAction::AddColumn { json: true, .. }) {
-                return ddl_error("0A000: a JSON column kept in a table of its own is not supported on a column-only table");
+        let row_count = if table.schema.special.is_column_only() {
+            match Box::pin(column_only_rewrite::begin(database, &plan, &table, row_count, tx)).await {
+                Ok(rows) => rows,
+                Err(e) => return ddl_error(&e),
             }
-            // A column that is there already changes nothing below.
-            let new = match &plan.action {
-                AlterAction::AddColumn { name, .. } => {
-                    !table.schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
-                }
-                _ => true,
-            };
-            if new && let Err(e) = Box::pin(move_ahead_of_layout(database, &plan.table_name, &table, tx)).await {
-                return ddl_error(&format!("the rows waiting in \"{}\" could not be moved into its row groups: {e}", plan.table_name));
-            }
-            0
         } else {
             row_count
         };
@@ -27118,7 +27122,7 @@ async fn execute_alter_table_action(
             };
         }
         AlterAction::SetAccessMethod { kind } => {
-            return Box::pin(set_access_method(database, &plan.table_name, schema, kind)).await;
+            return Box::pin(set_access_method(database, &plan.table_name, schema, kind, tx)).await;
         }
         AlterAction::Recompress => {
             // Boxed: the rewrite's state would otherwise sit in this
@@ -27529,6 +27533,34 @@ async fn execute_alter_table_action(
                 }
                 None => None,
             };
+            // One value for every row of a column-only table is noted beside
+            // its row groups once the column is there, and no row written.
+            #[cfg(feature = "columnar")]
+            let column_only = schema.special.is_column_only();
+            #[cfg(feature = "columnar")]
+            let mut noted = None;
+            #[cfg(feature = "columnar")]
+            let row_count = if column_only && row_count > 0 && !(is_nullable && !fills_existing) && generated.is_none() {
+                match Box::pin(column_only_rewrite::one_value(
+                    database,
+                    &name,
+                    &db_type,
+                    default.as_deref(),
+                    default_written.as_ref(),
+                    tx,
+                ))
+                .await
+                {
+                    Ok(Some(given)) => {
+                        noted = Some(given);
+                        0
+                    }
+                    Ok(None) => row_count,
+                    Err(e) => return ddl_error(&e),
+                }
+            } else {
+                row_count
+            };
             if row_count > 0 {
                 if !is_nullable && !fills_existing {
                     // The existing rows have no value to put there:
@@ -27699,6 +27731,8 @@ async fn execute_alter_table_action(
                     Err(e) => return ddl_error(&e),
                 };
             let table_name = plan.table_name.clone();
+            #[cfg(feature = "columnar")]
+            let added = name.clone();
             // A NUMERIC declared without a precision or scale keeps each value
             // at its own scale, in a seventeen-byte slot; the database is
             // marked for it before the field record is written.
@@ -27810,6 +27844,13 @@ async fn execute_alter_table_action(
                 })
                 .await
             {
+                #[cfg(feature = "columnar")]
+                Ok(()) if column_only => {
+                    match Box::pin(column_only_rewrite::note(database, &plan.table_name, &added, noted, tx)).await {
+                        Ok(()) => ddl_ok(0),
+                        Err(e) => ddl_error(&e),
+                    }
+                }
                 Ok(()) => ddl_ok(0),
                 Err(failure) => reload_failed(failure, ""),
             };
@@ -28928,6 +28969,45 @@ async fn execute_alter_table_action(
                     },
                     Err(e) => ddl_error(&e),
                 };
+            }
+            // `DROP EXPRESSION [IF EXISTS]`: the column is a plain one from
+            // here on, and its values stay. It was ignored, and the next
+            // UPDATE of the column refused.
+            if let ["DROP", "EXPRESSION", rest @ ..] = words.as_slice()
+                && (rest.is_empty() || rest == ["IF", "EXISTS"])
+            {
+                if crate::core::rql::generated::expression_for(&field.name, &schema.generated).is_none() {
+                    let message = format!("column \"{}\" of relation \"{}\" is not a generated column", field.name, plan.table_name);
+                    if rest.is_empty() {
+                        return ddl_error(&format!("55000: {message}"));
+                    }
+                    crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
+                    return ddl_ok(0);
+                }
+                let entry = crate::core::rql::generated::GeneratedColumn {
+                    column: field.name.clone(),
+                    expression: String::new(),
+                    written: None,
+                    is_deleted: true,
+                };
+                return match database
+                    .reload_with(&plan.table_name, |old| async move {
+                        crate::core::rql::generated::append(old.io_schema.clone(), &entry)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                {
+                    Ok(()) => ddl_ok(0),
+                    Err(failure) => reload_failed(failure, ""),
+                };
+            }
+            // (Ignored as well, the rows kept the values of the old one.)
+            if upper.starts_with("SET EXPRESSION") {
+                return ddl_error(&format!(
+                    "0A000: ALTER COLUMN {} SET EXPRESSION is not supported: drop the column and add it again with the new expression",
+                    field.name
+                ));
             }
             // The other identity forms are not built: refused, where they
             // were ignored as above.

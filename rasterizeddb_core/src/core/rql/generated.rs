@@ -559,6 +559,27 @@ pub(crate) fn is_volatile(expression: &str) -> bool {
     })
 }
 
+/// Of [`VOLATILE_CALLS`], those that answer the same all through a statement:
+/// `VOLATILE_WORDS` do too.
+#[cfg(feature = "columnar")]
+const SAME_FOR_A_STATEMENT: &[&str] = &[
+    "now",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "txid_current",
+    "pg_current_xact_id",
+    "current_setting",
+    "pg_backend_pid",
+];
+
+/// Whether `expression` calls one of [`VOLATILE_CALLS`] that may answer
+/// otherwise for the next row of the same statement, as `now()` does not.
+#[cfg(feature = "columnar")]
+pub(crate) fn differs_by_row(expression: &str) -> bool {
+    let among = |list: &[&str], w: &str| list.iter().any(|f| f.eq_ignore_ascii_case(w));
+    words_of(expression).iter().any(|(w, called)| *called && among(VOLATILE_CALLS, w) && !among(SAME_FOR_A_STATEMENT, w))
+}
+
 /// Whether `expression` calls a function that moves a sequence (`nextval`,
 /// `setval`), or one that signals a session (`session_calls`): a call with an effect, which nothing may make on the
 /// statement's behalf before the statement makes it.
@@ -965,6 +986,18 @@ mod tests {
         }
         for text in ["currval('s')", "'nextval(''s'')'", "nextval", "interval '1 day'", "gen_random_uuid()"] {
             assert!(!moves_a_sequence(text), "{text}");
+        }
+    }
+
+    /// One value for every row of a statement, or one for each.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn what_differs_by_row_is_told_from_what_differs_by_statement() {
+        for text in ["random()", "now() + random() * interval '1 day'", "clock_timestamp()", "Gen_Random_UUID ()", "nextval('s')", "timeofday()"] {
+            assert!(differs_by_row(text), "{text}");
+        }
+        for text in ["now()", "current_timestamp", "current_date + 1", "NOW() - interval '1 day'", "current_setting('a.b')", "5", "'random()'"] {
+            assert!(!differs_by_row(text), "{text}");
         }
     }
 

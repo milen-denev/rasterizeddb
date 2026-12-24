@@ -1,0 +1,458 @@
+//! `ALTER TABLE` of a column-only table that gives its rows a value they did
+//! not have: a column added with a `DEFAULT`, a generated column, a column of
+//! another type.
+//!
+//! One value for every row is noted once (`store::fills`) and no row is
+//! written. Values that differ from row to row are computed over the rows,
+//! a row group at a time, and written as new groups by the statement's
+//! transaction ([`rewrite`]); the memory it takes is a group's, the disk that
+//! of both copies until it has ended.
+//!
+//! Either runs in a block that keeps the table's schema files aside
+//! (`database::block_ddl`), a client's or one of the statement's own
+//! ([`takes_a_block`]): the schema goes back with the groups.
+
+use super::*;
+use crate::core::columnar::store;
+use crate::core::rql::column_default::ColumnDefault;
+use crate::core::rql::lexer_alter::{AlterAction, AlterTable};
+use crate::core::rql::lexer_ct::CreateTable;
+use crate::core::storage_providers::backend::DbStorageProvider;
+
+type DbTable = crate::core::row::table::Table<DbStorageProvider>;
+
+/// The rows reshaped at a time.
+const BATCH: usize = 4096;
+
+/// Whether `expression`, a default as a client wrote it, may give another
+/// value on another node or for another row.
+fn draws(database: &Database, expression: &str) -> bool {
+    crate::core::rql::generated::is_volatile(expression) || differs_by_row(database, expression)
+}
+
+/// Whether it may give another row of the statement another value: `now()`
+/// gives all of them one.
+fn differs_by_row(database: &Database, expression: &str) -> bool {
+    crate::core::rql::generated::differs_by_row(expression)
+        || crate::core::rql::generated::moves_a_sequence(expression)
+        || crate::core::rql::replicated_values::calls_volatile(expression)
+        // (Asked of a call alone: where the functions are not known, any may.)
+        || expression.contains('(') && crate::core::rql::stored_calls::calls_volatile(database.id, expression)
+}
+
+/// Whether other nodes make this statement's change by running it again, or
+/// by keeping what it writes in a shard's log.
+fn is_repeated(database: &Database) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    let logged = crate::core::shard::capture::active();
+    #[cfg(not(feature = "sharding_raft"))]
+    let logged = false;
+    logged || database.replication.is_active()
+}
+
+fn says_null(expression: Option<&str>) -> bool {
+    expression.is_none_or(|e| e.trim().eq_ignore_ascii_case("NULL"))
+}
+
+/// Whether `plan` may have to compute or note a value for the rows there are.
+fn needs_rows(plan: &AlterTable) -> bool {
+    match &plan.action {
+        AlterAction::AddColumn { nullable, default, generated, .. } => {
+            !nullable || generated.is_some() || !says_null(default.as_deref())
+        }
+        AlterAction::AlterColumn { detail, .. } => retypes(detail).is_some(),
+        _ => false,
+    }
+}
+
+/// What follows `TYPE` in an `ALTER COLUMN`'s text.
+fn retypes(detail: &str) -> Option<&str> {
+    let detail = detail.trim_start();
+    crate::core::sql_scan::starts_with_keyword(detail, "TYPE").then(|| &detail["TYPE".len()..])
+}
+
+tokio::task_local! {
+    /// The statement runs in the block [`takes_a_block`] asked for.
+    static IN_ITS_BLOCK: ();
+}
+
+/// Whether the statement of `plans` is to run in a block of its own first:
+/// it needs the rows of a column-only table, and no block keeps the table's
+/// files aside (a statement a peer sent, or one of an embedded server).
+pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item = &'a AlterTable>) -> bool {
+    let (mut leaves, mut table) = (false, None);
+    for plan in plans.filter(|plan| needs_rows(plan) || plan.action.leaves_column_only()) {
+        leaves |= plan.action.leaves_column_only();
+        table = Some(&plan.table_name);
+    }
+    let Some(table) = table else { return false };
+    if !rows_go_to_groups()
+        || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
+        || !database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only())
+    {
+        return false;
+    }
+    let name = database.resolve_key(table);
+    let name = name.as_deref().unwrap_or(table);
+    if leaves { !database.block_holds_groups(name) } else { !database.block_holds_rows(name) }
+}
+
+/// Refuses, before anything is done, a statement of `plans` that needs the
+/// rows of a column-only table its own transaction has changed, where a block
+/// of the statement's own does it here ([`takes_a_block`]) or on a peer: that
+/// block does not see those rows, and would leave them in the old layout.
+pub(super) fn after_own_changes(database: &Database, plans: &[(AlterTable, bool)], tx: TxId) -> Result<(), String> {
+    if !plans.iter().any(|(plan, _)| needs_rows(plan) || plan.action.leaves_column_only())
+        || !rows_go_to_groups()
+        || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
+        // (Refused where it was written.)
+        || database.replication.is_applying(tx)
+    {
+        return Ok(());
+    }
+    let by_a_peer = is_repeated(database) && !crate::replication::Replication::is_local_only();
+    if !by_a_peer && !takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
+        return Ok(());
+    }
+    let Some(owner) = owner() else { return Ok(()) };
+    for (plan, _) in plans {
+        let table = &plan.table_name;
+        if !database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only()) {
+            continue;
+        }
+        let name = database.resolve_key(table);
+        let name = name.as_deref().unwrap_or(table);
+        if database.row_locks.table_locks().holds(owner.owner, name).contains(TableMode::RowExclusive) {
+            return Err(format!(
+                "0A000: this ALTER TABLE of column-only table \"{table}\" is not supported in a transaction that has changed the table \
+                 before: run it in a transaction of its own"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Puts a column-only table's change to a row table before the other actions
+/// of its `ALTER TABLE`: what they do is done to the row table then.
+pub(super) fn leave_first(database: &Database, plans: &mut Vec<(AlterTable, bool)>) {
+    let Some(at) = plans.iter().position(|(plan, _)| plan.action.leaves_column_only()) else { return };
+    if at > 0 && database.schema_view(&plans[at].0.table_name).is_some_and(|v| v.schema().special.is_column_only()) {
+        let first = plans.remove(at);
+        plans.insert(0, first);
+    }
+}
+
+/// Writes the rows of `table_name`'s row groups back into its row files, for
+/// the statement of `tx` that makes it a row table.
+pub(super) async fn write_back(database: &Arc<Database>, table_name: &str, tx: TxId) -> Result<(), String> {
+    let table = held_column_only(database, table_name).await?;
+    if !store::leave::any_group(&*table).await.map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if !database.block_holds_groups(table_name) {
+        return Err(format!(
+            "0A000: changing the access method of column-only table \"{table_name}\" is not supported here: nothing keeps its row groups aside"
+        ));
+    }
+    // The rows change place, not what they are: no change stream is told.
+    let work = store::leave::write_back(&*table, tx);
+    #[cfg(feature = "logical_replication")]
+    let work = crate::core::cdc::unstreamed(work);
+    work.await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Runs `sql` in a block of its own, which commits when it succeeds.
+pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str) -> Vec<u8> {
+    let run = crate::pgwire::declared_partition_statements::analytics::alter_in_own_block(database, sql);
+    match Box::pin(IN_ITS_BLOCK.scope((), run)).await {
+        Ok(()) => ddl_ok(0),
+        Err((_, e)) => ddl_error(&e),
+    }
+}
+
+/// The rows `tx` sees in `table`'s row groups.
+async fn in_groups(table: &DbTable, tx: TxId) -> Result<u64, String> {
+    let seen = table.visibility_now_for(tx);
+    store::anew::rows_seen(table, &seen).await.map_err(|e| e.to_string())
+}
+
+/// What an action of an `ALTER TABLE` finds before it begins: how many rows
+/// it has to do something about, those that wait in the row files out of the
+/// way of a new layout. `waiting` are the row files' slots.
+///
+/// 0 for a column added that is NULL in every row there is: a group without
+/// it reads so.
+pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &Arc<DbTable>, waiting: u64, tx: TxId) -> Result<u64, String> {
+    let name = &plan.table_name;
+    match &plan.action {
+        AlterAction::AddColumn { name: column, nullable, default, generated, json, .. } => {
+            // (`stores_json_whole` has it stored whole here.)
+            if *json && rows_go_to_groups() {
+                return Err("0A000: a JSON column kept in a table of its own is not supported on a column-only table".to_string());
+            }
+            // A column that is there already changes nothing.
+            if table.schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) {
+                return Ok(0);
+            }
+            let expression = default.as_deref().filter(|e| !says_null(Some(*e)));
+            let is_null = *nullable && expression.is_none() && generated.is_none();
+            let there = in_groups(table, tx).await? + waiting;
+            if there > 0
+                && is_repeated(database)
+                && expression.is_some_and(|e| draws(database, e))
+            {
+                return Err(format!(
+                    "0A000: adding column \"{column}\" with a DEFAULT that gives each row another value is not supported on column-only \
+                     table \"{name}\" while it is replicated: every node would compute its own. Add it without the DEFAULT, fill it with \
+                     an UPDATE, then ALTER COLUMN … SET DEFAULT"
+                ));
+            }
+            if !rows_go_to_groups() {
+                if there > 0 && !is_null {
+                    return Err(not_in_a_group(name));
+                }
+                return Ok(waiting);
+            }
+            if generated.is_some() && !AddedGenerated::computes(column) && there > 0 {
+                return Err(format!(
+                    "0A000: adding column \"{column}\", which the server keeps beside another, is not supported on column-only table \
+                     \"{name}\" while it has rows"
+                ));
+            }
+            Box::pin(move_ahead_of_layout(database, name, table, tx))
+                .await
+                .map_err(|e| format!("the rows waiting in \"{name}\" could not be moved into its row groups: {e}"))?;
+            if is_null { Ok(0) } else { in_groups(table, tx).await }
+        }
+        AlterAction::AlterColumn { detail, .. } if retypes(detail).is_some() => {
+            // `USING random()`, computed by each node for itself.
+            let using = crate::core::rql::join::find_keyword(detail, "USING", 0).map(|at| &detail[at..]);
+            if is_repeated(database) && using.is_some_and(|e| draws(database, e)) {
+                return Err(format!(
+                    "0A000: ALTER COLUMN … TYPE … USING an expression that gives each row another value is not supported on column-only \
+                     table \"{name}\" while it is replicated: every node would compute its own"
+                ));
+            }
+            Ok(in_groups(table, tx).await? + waiting)
+        }
+        _ => Ok(waiting),
+    }
+}
+
+fn not_in_a_group(table: &str) -> String {
+    format!(
+        "0A000: rewriting the rows of column-only table \"{table}\" is not supported in a shard's Raft group: they wait in its row files there"
+    )
+}
+
+/// What an added column is given in the rows there are, when that is one
+/// value for all of them and may be noted: its default, or for one that
+/// reads a table the constant it gave. `None` when the rows are to be
+/// written again.
+pub(super) async fn one_value(
+    database: &Arc<Database>,
+    column: &str,
+    db_type: &crate::core::db_type::DbType,
+    default: Option<&str>,
+    written: Option<&String>,
+    tx: TxId,
+) -> Result<Option<ColumnDefault>, String> {
+    let Some(expression) = default.filter(|e| !says_null(Some(*e))) else { return Ok(None) };
+    let declared = ColumnDefault {
+        column: column.to_string(),
+        expression: expression.to_string(),
+        written: written.cloned(),
+        is_deleted: false,
+        identity: None,
+    };
+    let field = crate::core::row::schema::SchemaField::new(column.to_string(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
+    let filled = crate::core::rql::table_defaults::for_existing_rows(database, &declared, &field, tx).await?;
+    if filled.is_none() && (differs_by_row(database, expression) || written.is_some_and(|w| differs_by_row(database, w))) {
+        return Ok(None);
+    }
+    let literal = crate::core::rql::column_default::value_for_row(filled.as_ref().unwrap_or(&declared), db_type, database.id)?;
+    if !store::fills::may_note(literal.len()) {
+        return Ok(None);
+    }
+    // The peers are sent a value that was read from a table.
+    if let Some(filled) = &filled {
+        let _ = FILLED_COLUMNS.try_with(|f| f.borrow_mut().push((filled.column.clone(), filled.expression.clone())));
+    }
+    Ok(Some(filled.unwrap_or(declared)))
+}
+
+/// Notes what the rows of `table_name` have in `column`, which was added to
+/// its schema a moment ago: the value `given` gives, or NULL.
+pub(super) async fn note(database: &Arc<Database>, table_name: &str, column: &str, given: Option<ColumnDefault>, tx: TxId) -> Result<(), String> {
+    if !rows_go_to_groups() {
+        return Ok(());
+    }
+    let table = held_column_only(database, table_name).await?;
+    let schema = &table.schema.fields;
+    let Some(field) = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) else { return Ok(()) };
+    let row = match given {
+        None => None,
+        Some(given) => {
+            // As a row written again would have it.
+            let mut only = vec![field.clone()];
+            only.extend(crate::core::rql::nullable::flag_field(&field.name, schema).cloned());
+            let row = rewrite_payload(table_name, &only, &[given], &[], database.id)?;
+            let mut loading = store::Loading::new(&*table);
+            loading.push(&row).map_err(|e| e.to_string())?;
+            loading.encode().map_err(|e| e.to_string())?
+        }
+    };
+    store::fills::note(&*table, field, row.as_ref(), tx).await.map_err(|e| e.to_string())
+}
+
+/// What the reading of the old schema leaves for the filling of the new one.
+struct Plan<F> {
+    reshape: F,
+    old: crate::core::row::schema::TableSchema,
+    ordered: Vec<crate::core::row::schema::SchemaField>,
+    carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
+    carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
+    defaults: Vec<ColumnDefault>,
+    added: AddedGenerated,
+}
+
+/// [`rewrite_rows_filling`] of a column-only table: `reshape` is given the
+/// rows some at a time, each time with a definition made anew, and once
+/// without any for the definition the table is to have.
+///
+/// The versions `tx` does not see any more are left behind in their groups:
+/// a snapshot that might see them is refused from here on
+/// (`move_ahead_of_layout`).
+pub(super) async fn rewrite<F>(
+    database: &Arc<Database>,
+    table_name: &str,
+    tx: TxId,
+    filled: Option<ColumnDefault>,
+    reshape: F,
+) -> Result<(), String>
+where
+    F: FnMut(&mut CreateTable, RewrittenVersions) -> Result<RewrittenVersions, String>,
+{
+    if !rows_go_to_groups() {
+        return Err(not_in_a_group(table_name));
+    }
+    if !database.block_holds_rows(table_name) {
+        return Err(format!(
+            "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported here: nothing keeps its files aside"
+        ));
+    }
+    {
+        let table = held_column_only(database, table_name).await?;
+        // (Said here too, whatever a column-only table may have: `reshape`
+        // looks for equal keys in the rows it is given, which are some of
+        // the table's, and nothing writes the entries of the new groups.)
+        let keyed = (table.schema.primary_key.is_some() || table.schema.unique_keys.iter().any(|k| !k.is_deleted))
+            .then_some("a PRIMARY KEY or UNIQUE constraint");
+        if let Some(what) = keyed.or_else(|| column_only_obstacle(&table.schema)) {
+            return Err(format!(
+                "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported while it has {what}: drop it first and \
+                 add it back"
+            ));
+        }
+        Box::pin(move_ahead_of_layout(database, table_name, &table, tx)).await?;
+        let seen = table.visibility_now_for(tx);
+        store::refuse_undecided(&*table, &seen).await.map_err(|e| e.to_string())?;
+    }
+    database.check_recreatable(table_name).map_err(|e| format!("cannot rewrite '{table_name}': {e}"))?;
+    database
+        .rewrite_table(
+            table_name,
+            move |old| async move {
+                let old = old.schema.clone();
+                let mut ordered: Vec<crate::core::row::schema::SchemaField> =
+                    old.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+                ordered.sort_by_key(|f| f.write_order);
+                let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old, &ordered);
+                definition.special = old.special;
+                let mut reshape = reshape;
+                reshape(&mut definition, RewrittenVersions::default())?;
+                let defaults = defaults_for_rows(&definition.defaults, filled);
+                let added = AddedGenerated::of(&definition, &ordered);
+                Ok((definition, Plan { reshape, old, ordered, carried_indexes, carried_path_indexes, defaults, added }))
+            },
+            |plan: &Plan<F>, created| {
+                let io_schema = created.io_schema.clone();
+                let fields = created.schema.fields.to_vec();
+                carry_rewrite_indexes(io_schema, fields, plan.carried_indexes.clone(), plan.carried_path_indexes.clone())
+            },
+            |plan, table| {
+                // The rows are what they were: no change stream is told.
+                let work = fill(database.clone(), plan, table, tx);
+                #[cfg(feature = "logical_replication")]
+                let work = crate::core::cdc::unstreamed(work);
+                work
+            },
+        )
+        .await
+        .map_err(|failure| format!("{failure}"))?;
+    // The table was written to by `tx`: its lock goes on to the end.
+    database.table_for(table_name, owner(), TableMode::RowExclusive).await?;
+    if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation_for(table_name, owner(), TableMode::AccessExclusive).await? {
+        store::reclaim_soon(table);
+    }
+    Ok(())
+}
+
+/// Writes every row of the old groups again into `table`, whose files are
+/// the new schema's and still name those groups.
+async fn fill<F>(database: Arc<Database>, mut plan: Plan<F>, table: Arc<DbTable>, tx: TxId) -> Result<(), String>
+where
+    F: FnMut(&mut CreateTable, RewrittenVersions) -> Result<RewrittenVersions, String>,
+{
+    use crate::core::mvcc::transaction::NO_TX;
+    let table_name = table.schema.name.clone();
+    let schema = table.schema.fields.clone();
+    let computed = plan.added.compile(&schema)?;
+    let seen = table.visibility_now_for(tx);
+    // Each value by its column's name, as `read_rewrite_versions` gives it.
+    let names: std::collections::HashMap<u32, String> = plan.ordered.iter().map(|f| (f.write_order as u32, f.name.clone())).collect();
+    let said = |e: std::io::Error| e.to_string();
+    let mut before = store::anew::Before::of(&*table, &plan.old.fields, &seen).await.map_err(said)?;
+    let mut loading = store::Loading::new(&*table);
+    let mut cell = Vec::new();
+    let mut n = 0;
+    while let Some(group) = before.next(&*table).await.map_err(said)? {
+        let mut at = 0;
+        while at < group.len() {
+            let mut versions = RewrittenVersions::default();
+            let end = group.len().min(at + BATCH);
+            for i in at..end {
+                let Some(row) = before.row(&group, i, &mut cell) else { continue };
+                let values = row
+                    .columns_writing_data
+                    .into_iter()
+                    .filter_map(|c| names.get(&c.write_order).map(|name| (name.clone(), c.data, c.column_type)))
+                    .collect();
+                versions.push(RewrittenVersion { xmin: tx, xmax: NO_TX, values })?;
+            }
+            at = end;
+            let (mut definition, _, _) = rewrite_definition(&plan.old, &plan.ordered);
+            for version in (plan.reshape)(&mut definition, versions)? {
+                fill_goes_on(n)?;
+                n += 1;
+                let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database.id)?;
+                plan.added.fill(&computed, &table_name, &schema, &mut row, NO_TX)?;
+                loading.push(&row).map_err(said)?;
+                if loading.full() {
+                    let full = std::mem::replace(&mut loading, store::Loading::new(&*table));
+                    if let Some(group) = full.encode().map_err(said)? {
+                        store::anew::add_again(&*table, group, tx).await.map_err(said)?;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    if let Some(group) = loading.encode().map_err(said)? {
+        store::anew::add_again(&*table, group, tx).await.map_err(said)?;
+    }
+    // The new groups are there, and the old ones not yet dropped.
+    crate::core::database::rewrite::point(&database, "mid_fill")?;
+    fill_goes_on(0)?;
+    before.drop_as(&*table, &seen, tx).await.map_err(said)
+}
