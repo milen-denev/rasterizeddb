@@ -1,5 +1,6 @@
-//! `SELECT … FOR UPDATE | SHARE` over a view or a derived table: PostgreSQL
-//! locks the rows of the tables it reads, at every depth.
+//! `SELECT … FOR UPDATE | SHARE` over a view, a derived table or several
+//! partitions of a table: PostgreSQL locks the rows of the tables it reads,
+//! at every depth.
 //!
 //! A view's rows are no table's, so the keys of the rows under them are read
 //! beside them ([`export`]): each table a view's `FROM` reads gives its
@@ -17,6 +18,9 @@
 //! enough: one that was locked elsewhere, or that no longer belongs, is
 //! followed by the next. That is what a job queue behind a view asks for.
 //!
+//! Inside another statement such a query is run first, once, and stands there
+//! as the rows it gave ([`inside`]).
+//!
 //! Also here: a name after `OF` that the `FROM` does not have ([`named`]).
 
 use super::trigger_exec::{Failure, cast_of, failure, field, literal, query_resolved, query_resolved_in, visible_fields};
@@ -32,10 +36,11 @@ use std::ops::Range;
 /// How deep views over views are followed, as `views::expand` does.
 const MAX_DEPTH: usize = 32;
 
-/// The keys one lock statement names, and the most one query may lock: past
-/// it the texts that name them are megabytes.
+/// The keys one lock statement names, and the most that are named in the
+/// query read again: past it the text would be megabytes, and the rows that
+/// were locked are picked out of all it reads.
 const KEYS_AT_ONCE: usize = 500;
-const MOST_KEYS: usize = 50_000;
+const MOST_NAMED: usize = if cfg!(test) { 1_000 } else { 50_000 };
 
 /// What stands in a `FROM`.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +134,111 @@ pub(super) fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize
             (Some(_), None) => return None,
         }
     }
+}
+
+/// A `NATURAL` join: its word, where its right side ends with its alias, and
+/// the columns it joins by.
+pub(super) struct Natural {
+    pub(super) word: Range<usize>,
+    pub(super) after: usize,
+    pub(super) columns: Vec<String>,
+}
+
+/// The columns a `*` over the `FROM` list `toks[range]` of `items` gives when
+/// joins merge some of them, in PostgreSQL's order and as they are written in
+/// a select list, and its `NATURAL` joins. `columns` are each item's own.
+/// `None` where a name cannot be told.
+pub(super) fn merged_columns(
+    toks: &[Tok<'_>],
+    spans: &[Range<usize>],
+    range: Range<usize>,
+    items: &[Item],
+    columns: &[Vec<String>],
+) -> Option<(Vec<String>, Vec<Natural>)> {
+    struct Column {
+        name: String,
+        written: String,
+        merged: bool,
+    }
+    let is = |i: usize, kw: &str| i < range.end && toks.get(i).is_some_and(|t| is_kw(t, kw));
+    let at = |byte: usize| spans.partition_point(|s| s.start < byte);
+    let mut done: Vec<Column> = Vec::new();
+    // What the joins so far of this item of the list give.
+    let mut group: Vec<Column> = Vec::new();
+    let mut naturals = Vec::new();
+    for (item, own) in items.iter().zip(columns) {
+        let label = bare(&item.label);
+        let right: Vec<Column> = own
+            .iter()
+            .map(|c| Column { name: c.clone(), written: format!("{label}.{}", quote_ident(c)), merged: false })
+            .collect();
+        let mut before = at(item.span.start);
+        while before > range.start && (is(before - 1, "ONLY") || is(before - 1, "LATERAL")) {
+            before -= 1;
+        }
+        if before == range.start || !is(before - 1, "JOIN") {
+            done.append(&mut group);
+            group = right;
+            continue;
+        }
+        let mut kind = before - 1;
+        if kind > range.start && is(kind - 1, "OUTER") {
+            kind -= 1;
+        }
+        let side = |kw: &str| kind > range.start && is(kind - 1, kw);
+        let (rights, both) = (side("RIGHT"), side("FULL"));
+        if rights || both || side("LEFT") || side("INNER") || side("CROSS") {
+            kind -= 1;
+        }
+        let after = lock_set::skip_alias(toks, at(item.span.end)).min(range.end);
+        let names: Vec<String> = if kind > range.start && is(kind - 1, "NATURAL") {
+            let names: Vec<String> = group.iter().filter(|l| right.iter().any(|r| r.name == l.name)).map(|l| l.name.clone()).collect();
+            naturals.push(Natural { word: spans[kind - 1].clone(), after: spans[after - 1].end, columns: names.clone() });
+            names
+        } else if is(after, "USING") {
+            let close = lock_set::past_parens(toks, after + 1);
+            toks[after + 2..close.saturating_sub(1).max(after + 2)]
+                .iter()
+                .filter_map(|t| match t {
+                    Tok::Word { text, quoted } => Some(lock_set::column_key(text, *quoted)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut all = Vec::with_capacity(group.len() + right.len());
+        for name in &names {
+            let mut of_left = group.iter().filter(|c| c.name == *name);
+            let mut of_right = right.iter().filter(|c| c.name == *name);
+            let (Some(l), None, Some(r), None) = (of_left.next(), of_left.next(), of_right.next(), of_right.next()) else { return None };
+            let written = if both {
+                format!("COALESCE({}, {})", l.written, r.written)
+            } else if rights {
+                r.written.clone()
+            } else {
+                l.written.clone()
+            };
+            all.push(Column { name: name.clone(), written, merged: true });
+        }
+        all.extend(group.into_iter().chain(right).filter(|c| !names.contains(&c.name)));
+        group = all;
+    }
+    done.append(&mut group);
+    let written = done
+        .iter()
+        .map(|c| {
+            // (By its bare name it has the type both sides are read as.)
+            if c.merged && done.iter().filter(|other| other.name == c.name).count() == 1 {
+                quote_ident(&c.name)
+            } else if c.merged {
+                format!("{} AS {}", c.written, quote_ident(&c.name))
+            } else {
+                c.written.clone()
+            }
+        })
+        .collect();
+    Some((written, naturals))
 }
 
 fn comma_after(toks: &[Tok<'_>], range: Range<usize>) -> Option<usize> {
@@ -339,15 +449,16 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
     None
 }
 
-/// Whether `stmt` ends in a locking clause over a `FROM` with a view or a
-/// derived table: [`run`] runs it.
-pub(super) async fn concerns(database: &Arc<Database>, stmt: &str) -> bool {
+/// Whether `stmt` ends in a locking clause over a `FROM` with a view, a
+/// derived table or several partitions of a table: [`run`] runs it.
+pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> bool {
     if !may_lock(stmt) {
         return false;
     }
     let Ok((plain, Some(_))) = split_locking_clause(&fold_core_statement(stmt)) else { return false };
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
-    if !views && !plain.contains('(') {
+    let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
+    if !views && !parents && !plain.contains('(') {
         return false;
     }
     let (toks, spans) = lock_set::tokens_spanned(&plain);
@@ -360,7 +471,7 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str) -> bool {
     let end = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(toks.len());
     let Some(items) = items(&toks, &spans, from + 1..end) else { return false };
     let ctes = lock_set::cte_items(&toks);
-    items.iter().any(|item| match &item.source {
+    let known = items.iter().any(|item| match &item.source {
         Source::Query(_) => true,
         Source::Relation(name) => {
             views
@@ -368,6 +479,186 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str) -> bool {
                 && views::names_a_known_view(database, &format!("SELECT 1 FROM {}", quote_ident(name)))
         }
         Source::Function => false,
+    });
+    if known || !parents {
+        return known;
+    }
+    let partitioned: Vec<String> = items
+        .iter()
+        .filter_map(|item| match &item.source {
+            Source::Relation(name) if lock_set::cte_at(&ctes, name, from).is_none() => Some(name.clone()),
+            _ => None,
+        })
+        .filter(|name| database.declared_partitions.contains(name))
+        .collect();
+    drop((toks, spans));
+    for name in partitioned {
+        if Box::pin(super::declared_partition_statements::reads_several(database, &plain, &name, tx)).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// The queries in `stmt` that [`concerns`] and read nothing of the statement
+/// around them (`id IN (SELECT id FROM parent … FOR UPDATE SKIP LOCKED)`, a
+/// `WITH` item, an `INSERT`'s source): the statement as its names are read,
+/// and where each stands in it. The engine locks the rows of one table there.
+pub(super) async fn inside(database: &Arc<Database>, stmt: &str, tx: Option<TxId>) -> Option<(String, Vec<Range<usize>>)> {
+    use super::declared_partition_statements::{insert_query, queries_within};
+    let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    let starts = |w: &str| crate::core::sql_scan::starts_with_keyword(head, w);
+    if !may_lock(stmt) || !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "VALUES"].iter().any(|w| starts(w)) {
+        return None;
+    }
+    let inserts = starts("INSERT");
+    if !stmt.contains('(') && !inserts {
+        return None;
+    }
+    let text = fold_core_statement(stmt).to_string();
+    let views = views::may_name_a_view(database, &text).await && views::names_a_known_view(database, &text);
+    if !views && !crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
+        return None;
+    }
+    let mut within = queries_within(&text);
+    if let Some(source) = insert_query(&text).filter(|_| inserts) {
+        within.insert(0, source);
+    }
+    within.retain(|q| may_lock(&text[q.clone()]));
+    if within.is_empty() {
+        return None;
+    }
+    let ctes: Vec<String> = {
+        let (toks, _) = lock_set::tokens_spanned(&text);
+        lock_set::cte_items(&toks).iter().filter_map(|item| match &toks[item.name_at] {
+            Tok::Word { text, quoted } => Some(lock_set::column_key(text, *quoted)),
+            _ => None,
+        }).collect()
+    };
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for query in within {
+        if found.last().is_some_and(|done| query.start < done.end) {
+            continue;
+        }
+        let body = &text[query.clone()];
+        if lock_set::relation_references(body).iter().any(|r| ctes.contains(&r.name)) || !Box::pin(concerns(database, body, tx)).await {
+            continue;
+        }
+        found.push(query);
+    }
+    if found.is_empty() {
+        return None;
+    }
+    // One that reads the row it stands beside is not run without it. (With
+    // the columns it names bare told from its own.)
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, &text);
+    if let Some(read) = qualified.as_deref().filter(|read| *read != text) {
+        let (all, read_all) = (queries_within(&text), queries_within(read));
+        if all.len() != read_all.len() {
+            return None;
+        }
+        let correlated = |q: &Range<usize>| {
+            let at = all.iter().position(|a| a == q);
+            at.is_some_and(|at| crate::core::rql::subquery::is_correlated(&read[read_all[at].clone()]))
+        };
+        found.retain(|q| !correlated(q));
+    }
+    found.retain(|q| !crate::core::rql::subquery::is_correlated(&text[q.clone()]));
+    (!found.is_empty()).then_some((text, found))
+}
+
+/// `stmt` with the locking clauses of the queries [`inside`] finds left out, to
+/// be described by.
+pub(super) async fn unlocked_inside(database: &Arc<Database>, stmt: &str) -> Option<String> {
+    let (mut text, queries) = Box::pin(inside(database, stmt, None)).await?;
+    for query in queries.into_iter().rev() {
+        let plain = unlocked(&text[query.clone()])?;
+        text.replace_range(query, &plain);
+    }
+    Some(text)
+}
+
+/// Runs `text`, in which [`inside`] found `queries`: each of them first, once,
+/// and then the statement with their rows in their places, all in one
+/// transaction, which holds the locks.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_inside<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    text: String,
+    queries: Vec<Range<usize>>,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // No one text to run it by the next time.
+    crate::core::rql::prepared::note_rewritten();
+    if let Some(capture) = state.write_capture.as_mut() {
+        *capture = learned_write::Capture::Spoiled;
+    }
+    let resolved = std::mem::take(&mut state.names_resolved);
+    let own_block = state.transaction.is_none();
+    if own_block {
+        if let Err(e) = super::view_statements::open_own_block(database, state).await? {
+            return send_error_response(stream, sqlstate_for(&e), &e).await;
+        }
+    }
+    let result = with_rows_inside(database, state, text, queries, resolved, result_formats, omit_description).await?;
+    merge_exec::answer(database, state, stream, own_block, result.map(|reply| (reply, None))).await
+}
+
+/// What [`run_inside`] answers. (The box hides the future's type: a statement
+/// is run from inside one.)
+fn with_rows_inside<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    text: String,
+    queries: Vec<Range<usize>>,
+    resolved: bool,
+    result_formats: &'a [i16],
+    omit_description: bool,
+) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Result<Vec<u8>, Failure>>> + Send + 'a>> {
+    use super::declared_partition_statements::{drop_kept, kept_query, writes_a_parent_and_reads};
+    use crate::core::rql::statement_snapshot;
+    Box::pin(async move {
+        let mut temps: Vec<String> = Vec::new();
+        let mut written = String::with_capacity(text.len());
+        let mut copied = 0;
+        for query in queries {
+            state.names_resolved = resolved;
+            let ran = super::trigger_exec::query_as_caller(database, state, &text[query.clone()], &[]).await;
+            state.names_resolved = false;
+            let kept = match ran? {
+                Ok(rows) => kept_query(database, state.current_tx(), &rows, &mut temps).await,
+                Err(e) => Err(failure(e)),
+            };
+            match kept {
+                Ok(kept) => {
+                    written.push_str(&text[copied..query.start]);
+                    written.push_str(&kept);
+                    copied = query.end;
+                }
+                Err(e) => {
+                    drop_kept(database, state.current_tx(), &temps).await;
+                    return Ok(Err(e));
+                }
+            }
+        }
+        written.push_str(&text[copied..]);
+        // The relations made here are the role's to read.
+        let own = state.own_tables.len();
+        state.own_tables.extend(temps.iter().cloned());
+        state.names_resolved = resolved;
+        let one_moment = statement_snapshot::is_write_read_at_the_wire(&written) || Box::pin(writes_a_parent_and_reads(database, &written)).await;
+        let run = Box::pin(merge_exec::run_as_caller(database, state, &written, result_formats, omit_description));
+        let ran = if one_moment && !statement_snapshot::in_scope() { statement_snapshot::write_scope(run).await } else { run.await };
+        state.names_resolved = false;
+        state.own_tables.truncate(own);
+        drop_kept(database, state.current_tx(), &temps).await;
+        ran
     })
 }
 
@@ -430,14 +721,17 @@ fn not_here(what: &str) -> Failure {
 type ExportFuture<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Failure>> + Send + 'f>>;
 
 /// The query `text`, a view's or a derived table's, with the key of every row
-/// it locks as columns after its own: those `locks` has from now on.
-fn export<'f>(locks: &'f mut Locks<'_>, text: String, ctes: Vec<String>, depth: usize) -> ExportFuture<'f> {
+/// it locks as columns after its own: those `locks` has from now on. None for
+/// one of a view (`in_view`) that leaves equal rows out of several queries:
+/// PostgreSQL locks nothing under it.
+fn export<'f>(locks: &'f mut Locks<'_>, text: String, ctes: Vec<String>, depth: usize, in_view: bool) -> ExportFuture<'f> {
     Box::pin(async move {
         if depth >= MAX_DEPTH {
             return Err(("42P17".into(), "infinite recursion detected in the views this statement reads".into()));
         }
         // The parts of a UNION ALL, each row of which is one of theirs.
         let mut pieces: Vec<Range<usize>> = Vec::new();
+        let mut leaves_out = false;
         {
             let (toks, spans) = lock_set::tokens_spanned(&text);
             let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
@@ -447,7 +741,11 @@ fn export<'f>(locks: &'f mut Locks<'_>, text: String, ctes: Vec<String>, depth: 
                 lock_set::find_at_depth(&toks, from..toks.len(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| is(i, w)))
             {
                 if !is(at, "UNION") || !is(at + 1, "ALL") || at + 2 >= toks.len() {
-                    return Err(not_here("a UNION, INTERSECT or EXCEPT that leaves out equal rows"));
+                    if !in_view {
+                        return Err(("0A000".into(), locks.lock.not_allowed_with("UNION/INTERSECT/EXCEPT")));
+                    }
+                    leaves_out = true;
+                    break;
                 }
                 pieces.push(start..spans[at].start);
                 start = spans[at + 2].start;
@@ -455,10 +753,13 @@ fn export<'f>(locks: &'f mut Locks<'_>, text: String, ctes: Vec<String>, depth: 
             }
             pieces.push(start..text.len());
         }
+        if leaves_out {
+            return Ok(text);
+        }
         let first = locks.keys.len();
         let mut branches = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            branches.push(Box::pin(export_one(locks, &text[piece], None, &ctes, depth)).await?);
+            branches.push(Box::pin(export_one(locks, &text[piece], None, &ctes, depth, in_view)).await?);
         }
         let keys = first..locks.keys.len();
         let written: Vec<String> = branches.iter().map(|branch| branch.with_keys(locks, keys.clone())).collect();
@@ -514,6 +815,7 @@ async fn export_one(
     wanted: Option<&[String]>,
     outer_ctes: &[String],
     depth: usize,
+    in_view: bool,
 ) -> Result<Exported, Failure> {
     let clause = locks.lock.clause;
     let parts = match parts(text) {
@@ -526,6 +828,7 @@ async fn export_one(
     let mut keys: Vec<(usize, String)> = Vec::new();
     // The items written anew, with the columns `*` gives of each.
     let mut anew: HashMap<String, Vec<String>> = HashMap::new();
+    let mut of_view = in_view;
     let mut from = String::new();
     let mut copied = parts.from.start;
     for item in &parts.items {
@@ -554,6 +857,7 @@ async fn export_one(
                 match views::lookup(locks.database, name, locks.tx).await.map_err(failure)? {
                     Some(view) if view.kind == ViewKind::View => {
                         let query = views::as_read(locks.database, &view.definition, locks.tx).await.map_err(|(code, e)| (code.to_string(), e))?;
+                        of_view = true;
                         (query, view.columns, Vec::new())
                     }
                     Some(view) => {
@@ -568,7 +872,7 @@ async fn export_one(
                 }
             }
         };
-        let inside = export(locks, query, inner_ctes, depth + 1).await?;
+        let inside = export(locks, query, inner_ctes, depth + 1, std::mem::replace(&mut of_view, in_view)).await?;
         for n in first..locks.keys.len() {
             keys.push((n, format!("{}.{}", bare(&item.label), locks.keys[n].name)));
         }
@@ -581,7 +885,12 @@ async fn export_one(
         anew.insert(item.label.clone(), columns);
     }
     from.push_str(&text[copied..parts.from.end]);
-    let list = visible_list(&text[parts.list.clone()], &parts, &anew)?;
+    let star = if parts.merges_columns && !anew.is_empty() && has_star(&text[parts.list.clone()]) {
+        Some(Box::pin(merged_star(locks.database, text, &parts, &anew)).await?)
+    } else {
+        None
+    };
+    let list = visible_list(&text[parts.list.clone()], &parts, &anew, star.as_deref())?;
     let written = |range: &Range<usize>| text[range.clone()].to_string();
     Ok(Exported {
         head: written(&parts.head),
@@ -594,9 +903,51 @@ async fn export_one(
     })
 }
 
+/// Whether an item of the select list `list` is a `*` alone.
+fn has_star(list: &str) -> bool {
+    list.contains('*') && crate::core::sql_scan::split_top_level(list, b',').iter().any(|item| item.trim() == "*")
+}
+
+/// What a `*` gives over the `FROM` of `parts`, whose joins merge columns,
+/// before its items are written anew.
+async fn merged_star(database: &Arc<Database>, text: &str, parts: &Parts, anew: &HashMap<String, Vec<String>>) -> Result<String, Failure> {
+    let mut columns: Vec<Vec<String>> = Vec::with_capacity(parts.items.len());
+    for item in &parts.items {
+        let own = match (anew.get(&item.label), &item.source) {
+            (Some(own), _) => own.clone(),
+            (None, Source::Relation(name)) if database.has_table(name) => {
+                let view = database.schema_view(name);
+                view.map(|view| visible_fields(view.schema()).into_iter().map(|f| f.name).collect()).unwrap_or_default()
+            }
+            // Read with what stands before it, a WITH query's name among it.
+            _ => {
+                let head = text[parts.head.clone()].trim_end();
+                let end = lock_set::tokens_spanned(&text[item.span.end..parts.from.end]);
+                let past = lock_set::skip_alias(&end.0, 0);
+                let end = past.checked_sub(1).map_or(item.span.end, |last| item.span.end + end.1[last].end);
+                let query = format!("{head} * FROM {}", &text[item.span.start..end]);
+                let described = Box::pin(describe_query_text(database, &query)).await.map_err(|e| failure(e.to_string()))?;
+                described.map(|(fields, _)| fields.into_iter().map(|(name, _)| name).collect()).unwrap_or_default()
+            }
+        };
+        if own.is_empty() {
+            return Err(not_here("a join by USING or NATURAL read as * whose columns are not known"));
+        }
+        columns.push(own);
+    }
+    let from = &text[parts.from.clone()];
+    let (toks, spans) = lock_set::tokens_spanned(from);
+    let items: Option<Vec<Item>> = items(&toks, &spans, 0..toks.len());
+    items
+        .and_then(|items| merged_columns(&toks, &spans, 0..toks.len(), &items, &columns))
+        .map(|(all, _)| all.join(", "))
+        .ok_or_else(|| not_here("a join by USING or NATURAL read as *"))
+}
+
 /// The select list with each `*` over an item written anew as the columns it
-/// had: the keys are not the client's to see.
-fn visible_list(list: &str, parts: &Parts, anew: &HashMap<String, Vec<String>>) -> Result<String, Failure> {
+/// had: the keys are not the client's to see. `star` is what one alone gives
+/// over a join that merges columns.
+fn visible_list(list: &str, parts: &Parts, anew: &HashMap<String, Vec<String>>, star: Option<&str>) -> Result<String, Failure> {
     if anew.is_empty() || !list.contains('*') {
         return Ok(list.to_string());
     }
@@ -611,8 +962,9 @@ fn visible_list(list: &str, parts: &Parts, anew: &HashMap<String, Vec<String>>) 
     for item in crate::core::sql_scan::split_top_level(list, b',') {
         let item = item.trim();
         if item == "*" {
-            if parts.merges_columns {
-                return Err(not_here("a join by USING or NATURAL read as *"));
+            if let Some(star) = star {
+                out.push(star.to_string());
+                continue;
             }
             for source in &parts.items {
                 out.push(columns(&source.label)?);
@@ -697,7 +1049,7 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
-    let refused = "a row lock over a view or a derived table that reads a table with row-level security is not supported here";
+    let refused = "a row lock over a view, a derived table or several partitions that reads a table with row-level security is not supported here";
     if let Some((code, message)) = Box::pin(policy_paths::held_refusal(database, state, &[plain.clone()], refused)).await {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -740,7 +1092,7 @@ async fn locked_rows(
     omit_description: bool,
 ) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
     let mut locks = Locks { database, tx: state.current_tx(), lock, bases: Vec::new(), keys: Vec::new() };
-    let query = match Box::pin(export_one(&mut locks, plain, wanted, &[], 0)).await {
+    let query = match Box::pin(export_one(&mut locks, plain, wanted, &[], 0, false)).await {
         Ok(query) => query,
         Err(e) => return Ok(Err(e)),
     };
@@ -748,6 +1100,9 @@ async fn locked_rows(
         Ok(taken) => taken,
         Err(e) => return Ok(Err(e)),
     };
+    if taken.len() > MOST_NAMED {
+        return Box::pin(picked(state, &locks, &query, &taken, result_formats, omit_description)).await;
+    }
     let only = if locks.bases.is_empty() { String::new() } else { holds(&locks, &query, &taken) };
     let text = query.query(&query.list, &only, true, &query.cut);
     let rows = match query_resolved_in(database, state, &text, result_formats).await? {
@@ -762,6 +1117,122 @@ async fn locked_rows(
     Ok(Ok((out, Some(format!("SELECT {}", rows.data.len())))))
 }
 
+/// The rows of `query` that the keys `taken` name, picked out of all of them:
+/// too many to name in its text.
+async fn picked(
+    state: &mut SessionState,
+    locks: &Locks<'_>,
+    query: &Exported,
+    taken: &[Tuple],
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Result<(Vec<u8>, Option<String>), Failure>> {
+    let cut = match rows_wanted(state, locks, &query.cut).await? {
+        Ok(cut) => cut,
+        Err(e) => return Ok(Err(e)),
+    };
+    if cut.ties {
+        let message = format!("a row lock over more than {MOST_NAMED} rows does not take WITH TIES here");
+        return Ok(Err(("54000".into(), message)));
+    }
+    let count = locks.keys.len();
+    // Each table's keys, and whether a row may be of none of its rows.
+    let mut own: Vec<(Range<usize>, HashSet<&[Option<String>]>, bool)> = Vec::with_capacity(locks.bases.len());
+    for base in &locks.bases {
+        let at = base.first..base.first + base.columns.len();
+        let (absent, named): (Vec<_>, Vec<_>) = taken.iter().map(|key| &key[at.clone()]).partition(|key| key.iter().any(Option::is_none));
+        own.push((at, named.into_iter().collect(), !absent.is_empty()));
+    }
+    let keys: Vec<String> = (0..count).map(|n| format!("{} AS {}", query.key(n).unwrap_or("NULL"), locks.keys[n].name)).collect();
+    let mut formats = result_formats.to_vec();
+    if let [one] = result_formats {
+        // One format is every column's, and the keys are read as text.
+        let text = query.query(&query.list, "", false, "LIMIT 0");
+        let described = match query_resolved(locks.database, state, &text).await? {
+            Ok(rows) => rows.names.len(),
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        formats = vec![*one; described];
+    }
+    if !formats.is_empty() {
+        formats.resize(formats.len() + count, 0);
+    }
+    let text = query.query(&format!("{}, {}", query.list, keys.join(", ")), "", true, "");
+    let wire = match super::trigger_exec::wire_resolved(locks.database, state, &text, &formats).await? {
+        Ok(wire) => wire,
+        Err(e) => return Ok(Err(failure(e))),
+    };
+    let mut room = crate::core::large_memory::Growth::default();
+    let mut out = Vec::new();
+    let (mut skipped, mut sent) = (0usize, 0usize);
+    for (kind, message) in super::trigger_exec::each_message(&wire) {
+        if kind == b'T' && !omit_description {
+            out.extend(without_last_fields(message, count).unwrap_or_default());
+        }
+        if kind != b'D' || cut.limit.is_some_and(|limit| sent >= limit) {
+            continue;
+        }
+        let Some((row, key)) = without_last_values(message, count) else { continue };
+        let belongs = own.iter().all(|(at, named, absent)| {
+            let key = &key[at.clone()];
+            if key.iter().any(Option::is_none) { *absent } else { named.contains(key) }
+        });
+        if !belongs {
+            continue;
+        }
+        if skipped < cut.offset {
+            skipped += 1;
+            continue;
+        }
+        out.extend_from_slice(&row);
+        sent += 1;
+        if sent % 1024 == 0 && let Err(e) = room.reach((wire.len() + out.len()) as u64) {
+            return Ok(Err(failure(e)));
+        }
+    }
+    Ok(Ok((out, Some(format!("SELECT {sent}")))))
+}
+
+/// A message of type `kind` with the count `count` and then `body`.
+fn message_of(kind: u8, count: usize, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 7);
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32 + 6).to_be_bytes());
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// The `RowDescription` `message` without its last `n` columns.
+fn without_last_fields(message: &[u8], n: usize) -> Option<Vec<u8>> {
+    let kept = (u16::from_be_bytes([*message.get(5)?, *message.get(6)?]) as usize).checked_sub(n)?;
+    let mut at = 7;
+    for _ in 0..kept {
+        at += message.get(at..)?.iter().position(|b| *b == 0)? + 1 + 18;
+    }
+    Some(message_of(b'T', kept, message.get(7..at)?))
+}
+
+/// The `DataRow` `message` without its last `n` values, and those.
+fn without_last_values(message: &[u8], n: usize) -> Option<(Vec<u8>, Tuple)> {
+    let kept = (u16::from_be_bytes([*message.get(5)?, *message.get(6)?]) as usize).checked_sub(n)?;
+    let mut at = 7;
+    let mut end = 7;
+    let mut last = Vec::with_capacity(n);
+    for value in 0..kept + n {
+        let len = i32::from_be_bytes(message.get(at..at + 4)?.try_into().ok()?);
+        at += 4;
+        let bytes = message.get(at..at + len.max(0) as usize)?;
+        at += bytes.len();
+        if value < kept {
+            end = at;
+        } else {
+            last.push((len >= 0).then(|| String::from_utf8_lossy(bytes).into_owned()));
+        }
+    }
+    Some((message_of(b'D', kept, message.get(7..end)?), last))
+}
+
 /// Locks the rows `query` reads, in its order, as many as its `LIMIT` takes;
 /// their keys.
 async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> io::Result<Result<Vec<Tuple>, Failure>> {
@@ -770,7 +1241,7 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
         return Ok(Ok(taken));
     }
     let enough = match rows_wanted(state, locks, &query.cut).await? {
-        Ok(enough) => enough,
+        Ok(cut) => cut.limit.map(|limit| limit.saturating_add(cut.offset)),
         Err(e) => return Ok(Err(e)),
     };
     let all = 0..locks.keys.len();
@@ -791,7 +1262,8 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
             Ok(rows) => rows.rows.into_iter().map(|mut row| row.split_off(row.len().saturating_sub(all.len()))).collect(),
             Err(e) => return Ok(Err(failure(e))),
         };
-        held += rows.iter().flatten().map(|v| 48 + v.as_ref().map_or(0, String::len) as u64).sum::<u64>();
+        // (Each key is kept twice more below.)
+        held += rows.iter().flatten().map(|v| 3 * (48 + v.as_ref().map_or(0, String::len) as u64)).sum::<u64>();
         if let Err(e) = room.reach(held) {
             return Ok(Err(failure(e)));
         }
@@ -808,9 +1280,6 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
                     known.insert(row.clone(), false);
                     new.push(row.clone());
                 }
-            }
-            if known.len() > MOST_KEYS {
-                return Ok(Err(("54000".into(), format!("a row lock over a view takes at most {MOST_KEYS} rows here: lock the rows of the tables it reads"))));
             }
             if !new.is_empty() {
                 let mut got = match Box::pin(lock_rows(state, locks, new)).await? {
@@ -842,12 +1311,19 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported) -> 
     }
 }
 
-/// How many rows the `LIMIT`, `OFFSET` and `FETCH` of `cut` read; `None` for
-/// all of them.
-async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> io::Result<Result<Option<usize>, Failure>> {
+/// What the `LIMIT`, `OFFSET` and `FETCH` of a query say.
+struct Cut {
+    /// `None` for all rows, and for `WITH TIES`, which takes the rows equal to
+    /// the last one: how many is not known.
+    limit: Option<usize>,
+    offset: usize,
+    ties: bool,
+}
+
+async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> io::Result<Result<Cut, Failure>> {
     let (toks, spans) = lock_set::tokens_spanned(cut);
     let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
-    let (mut limit, mut offset) = (None, None);
+    let (mut limit, mut offset, mut ties) = (None, None, false);
     let mut i = 0;
     while i < toks.len() {
         let after = i + 1;
@@ -865,13 +1341,14 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
         } else if is(i, "WITH") && locks.lock.behaviour == LockWait::Skip {
             return Ok(Err(("0A000".into(), "SKIP LOCKED and WITH TIES options cannot be used together".into())));
         } else if is(i, "WITH") {
-            // The rows equal to the last one: how many is not known.
-            limit = None;
+            (limit, ties) = (None, true);
         }
         i = end.max(after);
     }
-    let Some(limit) = limit else { return Ok(Ok(None)) };
-    let text = format!("SELECT ({limit})::bigint, ({})::bigint", offset.as_deref().unwrap_or("0"));
+    if limit.is_none() && offset.is_none() {
+        return Ok(Ok(Cut { limit: None, offset: 0, ties }));
+    }
+    let text = format!("SELECT ({})::bigint, ({})::bigint", limit.as_deref().unwrap_or("NULL"), offset.as_deref().unwrap_or("0"));
     let row = match query_resolved(locks.database, state, &text).await? {
         Ok(rows) => rows.rows.into_iter().next().unwrap_or_default(),
         Err(e) => return Ok(Err(failure(e))),
@@ -884,7 +1361,7 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
         return Ok(Err(("2201X".into(), "OFFSET must not be negative".into())));
     }
     // A LIMIT of NULL is none.
-    Ok(Ok(number(0).map(|n| (n as usize).saturating_add(number(1).unwrap_or(0) as usize))))
+    Ok(Ok(Cut { limit: number(0).map(|n| n as usize), offset: number(1).unwrap_or(0) as usize, ties }))
 }
 
 /// Locks the rows of every table that `keys` name; those whose rows are all
@@ -916,18 +1393,35 @@ async fn lock_rows(state: &mut SessionState, locks: &Locks<'_>, keys: Vec<Tuple>
         let casts: Vec<Option<&'static str>> = base.columns.iter().map(cast_of).collect();
         let mut got: HashSet<Tuple> = HashSet::new();
         let whole = [base.table.clone()];
-        let tables: &[String] = if base.partitions.is_empty() { &whole } else { &base.partitions };
+        let mut tables: Vec<&String> = if base.partitions.is_empty() { whole.iter().collect() } else { base.partitions.iter().collect() };
+        // A row that another session moves meanwhile may come to a partition
+        // that was asked before it did: those not found are asked for again.
+        let count = tables.len();
+        let rounds = if base.partitions.len() > 1 && !skips { 2 } else { 1 };
         for some in named.chunks(KEYS_AT_ONCE) {
-            let only = among(&columns, &casts, some);
-            for table in tables {
-                let text = format!("SELECT {} FROM {} WHERE {only} {}{wait}", columns.join(", "), quote_ident(table), locks.lock.clause);
-                match query_resolved(locks.database, state, &text).await? {
-                    Ok(rows) => got.extend(rows.rows.iter().map(|row| same(row))),
-                    Err(e) => return Ok(Err(failure(e))),
+            let mut left: Vec<Tuple> = some.to_vec();
+            for at in (0..rounds).flat_map(|_| 0..count) {
+                if left.is_empty() {
+                    break;
                 }
+                let only = among(&columns, &casts, &left);
+                let text = format!("SELECT {} FROM {} WHERE {only} {}{wait}", columns.join(", "), quote_ident(tables[at]), locks.lock.clause);
+                let found: HashSet<Tuple> = match query_resolved(locks.database, state, &text).await? {
+                    Ok(rows) => rows.rows.iter().map(|row| same(row)).collect(),
+                    Err(e) => return Ok(Err(failure(e))),
+                };
+                if found.is_empty() {
+                    continue;
+                }
+                // A key is in one partition, and the next keys are most
+                // often in the same.
+                left.retain(|key| !found.contains(&same(key)));
+                got.extend(found);
+                tables[..=at].rotate_right(1);
             }
         }
-        if skips {
+        // One no partition has now is not read again without its lock.
+        if skips || !base.partitions.is_empty() {
             keys.retain(|key| key[own.clone()].iter().any(Option::is_none) || got.contains(&same(&key[own.clone()])));
         }
     }

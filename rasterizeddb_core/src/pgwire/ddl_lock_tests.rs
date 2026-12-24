@@ -93,6 +93,7 @@ async fn create_index_waits_for_a_reader_holding_access_share() {
         let io = db.table_for_tests("t").unwrap().io_schema.clone();
         crate::core::index::decl::load(io)
             .await
+            .unwrap()
             .iter()
             .any(|i| i.name == "t_v" && !i.is_deleted)
     }

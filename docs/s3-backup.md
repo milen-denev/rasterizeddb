@@ -329,7 +329,7 @@ RESTORE DATABASE FROM COPY TO '/tmp/verify';   -- from the second copy; VERIFY B
 | `stored_bytes` | what this backup itself put into the bucket |
 | `restored_bytes` | what a restore writes from it, reused objects included |
 | `sealed` | whether all its objects are encrypted before upload (§10.18) |
-| `in_second_copy` | whether the second copy has all of it (§10.19); NULL without one, or while it does not answer |
+| `in_second_copy` | whether the second copy has all of it (§10.19); NULL without one. A copy that does not answer within a second leaves it NULL too, and `detail` says so |
 
 An `rdb-shard` older than 1.2.10 expects the first eight columns alone: use the
 one that came with the server for `backup` and `restore`.

@@ -428,7 +428,14 @@ async fn a_merge_without_a_key_beside_triggers_and_collations() {
         "CREATE FUNCTION keeps() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.v = 20 THEN RETURN NULL; END IF; RETURN NEW; END $$",
         "CREATE TRIGGER keeps BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION keeps()",
         "CREATE TABLE ci (id int, n text COLLATE rdb_ci)",
-        "INSERT INTO ci VALUES (1, 'x'), (1, 'X')",
+        "INSERT INTO ci VALUES (1, 'x'), (1, 'X'), (2, 'y')",
+        "CREATE TABLE ex (id int, v int)",
+        "INSERT INTO ex VALUES (1, 1), (2, 2)",
+        "CREATE TABLE sw (id int, n int)",
+        "INSERT INTO sw VALUES (1, 2), (2, 1)",
+        "CREATE FUNCTION keep2() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.id = 2 THEN RETURN NULL; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER k BEFORE UPDATE ON ex FOR EACH ROW EXECUTE FUNCTION keep2()",
+        "CREATE VIEW va AS SELECT id, v FROM a",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -436,20 +443,102 @@ async fn a_merge_without_a_key_beside_triggers_and_collations() {
     assert_eq!(said(&db, &mut s, sql).await, "1|11");
     assert_eq!(said(&db, &mut s, "SELECT id, v FROM a ORDER BY id").await, "1|11;2|20;2|20");
 
-    let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
-    for sql in [
-        "MERGE INTO ci USING b ON ci.id = b.id WHEN MATCHED THEN DELETE".to_string(),
-        format!("WITH m AS ({merge} RETURNING a.id) SELECT id INTO made FROM m"),
+    // Two rows that take each other's values, and one is kept as it is.
+    let sql = "MERGE INTO ex USING sw ON ex.id = sw.id WHEN MATCHED THEN UPDATE SET id = sw.n, v = sw.n RETURNING ex.id, ex.v";
+    assert_eq!(said(&db, &mut s, sql).await, "2|2");
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM ex ORDER BY id").await, "2|2;2|2");
+
+    // `x` and `X` are equal in the column, and two rows.
+    for (sql, answer) in [
+        ("MERGE INTO ci USING b ON ci.id = b.id WHEN MATCHED AND ascii(ci.n) = 88 THEN UPDATE SET id = 9 RETURNING ci.id, ci.n", "9|X"),
+        ("SELECT id, n FROM ci ORDER BY id", "1|x;2|y;9|X"),
+        ("MERGE INTO ci USING (VALUES ('X')) s(n) ON ci.n = s.n WHEN MATCHED THEN DELETE RETURNING merge_action()", "DELETE;DELETE"),
+        ("SELECT id, n FROM ci", "2|y"),
     ] {
-        let said = said(&db, &mut s, &sql).await;
-        assert!(said.starts_with("0A000 "), "{sql}: {said}");
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
-    // Neither is run.
+
+    let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
+    let into_view = said(&db, &mut s, "MERGE INTO va USING b ON va.id = b.id WHEN MATCHED THEN DELETE").await;
+    assert!(into_view.starts_with("55000 cannot merge into view \"va\""), "{into_view}");
+    // Not run.
     ok(&db, &mut s, "CREATE TABLE stays (id int)").await;
     let _ = said(&db, &mut s, &format!("WITH m AS ({merge}) DROP TABLE stays")).await;
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM stays").await, "0");
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a").await, "3");
-    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM ci").await, "2");
+}
+
+/// A `WITH` query of the target's name, and the table a `MERGE` in a `WITH`
+/// fills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE a1 (id int, v int)",
+        "INSERT INTO a1 VALUES (1, 10), (2, 20)",
+        "CREATE TABLE sw (id int, n int)",
+        "INSERT INTO sw VALUES (1, 2), (2, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        (
+            "WITH a1 AS (SELECT 1 AS id, 50 AS v) MERGE INTO a1 AS t USING a1 ON a1.id = t.id \
+             WHEN MATCHED THEN UPDATE SET v = a1.v + (SELECT max(v) FROM a1) RETURNING t.*",
+            "1|100",
+        ),
+        (
+            "WITH a1 AS (SELECT * FROM a1 WHERE id = 1), b AS (SELECT a1.id, a1.v FROM a1) MERGE INTO a1 AS t USING b \
+             ON b.id = t.id AND EXISTS (SELECT 1 FROM a1 WHERE a1.id = t.id) \
+             WHEN MATCHED THEN UPDATE SET v = (SELECT count(*) FROM a1) RETURNING t.id, t.v",
+            "1|1",
+        ),
+        ("SELECT id, v FROM a1 ORDER BY id", "1|1;2|20"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    // A row of a query: NULLs when it gives none, and one row at most.
+    for (sql, answer) in [
+        ("MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT s.id + 10, s.n FROM sw s WHERE s.id = a1.id) RETURNING a1.*", "11|2;12|1"),
+        ("MERGE INTO a1 USING sw ON a1.id = sw.id + 10 AND sw.id = 2 WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT 5, 2 WHERE sw.n > 1) RETURNING a1.*", "NULL|NULL"),
+        ("MERGE INTO a1 USING sw ON a1.id = 11 AND sw.id = 1 WHEN MATCHED THEN UPDATE SET (v, id) = (SELECT max(s.n), sw.id FROM sw s) RETURNING a1.*", "1|2"),
+        ("MERGE INTO a1 USING sw ON a1.v IS NULL AND sw.id = 2 WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT 2, 20) RETURNING a1.*", "2|20"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let two = "MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT s.id, s.n FROM sw s)";
+    assert!(said(&db, &mut s, two).await.starts_with("21000 "));
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM a1 ORDER BY id").await, "1|2;2|20");
+    let sql = "MERGE INTO a1 t USING sw s ON s.id = t.id AND t.id = 1 WHEN MATCHED THEN UPDATE SET v = 1 \
+               RETURNING (t.v), ((s.n)), (t.v)::text, t.v AS \"cast\", (t.v) + 1";
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["v", "n", "v", "cast", "?column?"]);
+    assert_eq!(said(&db, &mut s, sql).await, "1|2|1|1|2");
+
+    let merge = |then: &str| format!("WITH m AS (MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN {then} RETURNING a1.id, a1.v)");
+    ok(&db, &mut s, &format!("{} SELECT id, v INTO made FROM m", merge("UPDATE SET v = 7"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM made ORDER BY id").await, "1|7;2|7");
+    // The MERGE is not run for a table without its rows.
+    ok(&db, &mut s, &format!("CREATE TABLE made2 AS {} SELECT v FROM m WITH NO DATA", merge("UPDATE SET v = 8"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(v) FROM made2").await, "0");
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM a1 ORDER BY id").await, "1|7;2|7");
+    ok(&db, &mut s, &format!("CREATE TEMP TABLE made4 AS {} SELECT v FROM m", merge("UPDATE SET v = 9"))).await;
+    assert_eq!(said(&db, &mut s, "SELECT v FROM made4").await, "9;9");
+    // A block takes back the table as it does the rows.
+    for sql in [
+        format!("{} SELECT id INTO made3 FROM m", merge("DELETE")),
+        format!("CREATE TABLE made3 AS {} SELECT id FROM m", merge("DELETE")),
+        "WITH q AS (SELECT id FROM a1) SELECT id INTO made3 FROM q".to_string(),
+        "SELECT id INTO made3 FROM a1".to_string(),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &sql).await;
+        assert_eq!(said(&db, &mut s, "SELECT count(*) FROM made3").await, "2", "{sql}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert!(said(&db, &mut s, "SELECT * FROM made3").await.starts_with("42P01 "), "{sql}");
+        assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a1").await, "2", "{sql}");
+    }
 }
 
 /// A table that takes no UPDATE yet still takes the other actions.
@@ -555,6 +644,152 @@ async fn a_row_lock_over_a_view_is_on_the_rows_of_its_tables() {
     };
     let (took, ()) = tokio::join!(waits, commits);
     assert_eq!(took, "2|20");
+}
+
+/// Tables of the two tests below: `qp` in two partitions, and `qk`.
+async fn partitioned(db: &Arc<Database>, s: &mut Session) {
+    for sql in [
+        "CREATE TABLE qp (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE qp1 PARTITION OF qp FOR VALUES FROM (0) TO (3)",
+        "CREATE TABLE qp2 PARTITION OF qp FOR VALUES FROM (3) TO (10000)",
+        "INSERT INTO qp VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "CREATE TABLE qk (id int PRIMARY KEY, n text)",
+        "INSERT INTO qk VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    ] {
+        ok(db, s, sql).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_on_a_partitioned_table_is_on_all_its_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    partitioned(&db, &mut s).await;
+    for sql in [
+        "CREATE VIEW qu AS SELECT id FROM qk UNION SELECT id FROM qp",
+        "CREATE VIEW qus AS SELECT * FROM qk JOIN qp USING (id)",
+        "CREATE VIEW qna AS SELECT * FROM qk NATURAL JOIN qp",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("SELECT * FROM qp ORDER BY id FOR UPDATE", "1|10;2|20;3|30;4|40"),
+        ("SELECT id FROM qp WHERE v > 10 ORDER BY v DESC LIMIT 2 FOR UPDATE", "4;3"),
+        ("SELECT id FROM qp ORDER BY id LIMIT 2 OFFSET 1 FOR SHARE", "2;3"),
+        ("SELECT v FROM qp ORDER BY id FOR UPDATE NOWAIT", "10;20;30;40"),
+        ("SELECT q.v FROM qp q ORDER BY q.id FOR UPDATE OF q SKIP LOCKED", "10;20;30;40"),
+        ("SELECT id, n, v FROM qk JOIN qp USING (id) ORDER BY 1 FOR UPDATE", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT id, n, v FROM qk JOIN qp USING (id) ORDER BY 1 FOR UPDATE OF qp", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT * FROM qus ORDER BY id FOR UPDATE", "1|a|10;2|b|20;3|c|30"),
+        ("SELECT * FROM qna ORDER BY id DESC FOR UPDATE", "3|c|30;2|b|20;1|a|10"),
+        ("SELECT * FROM qu ORDER BY id FOR UPDATE", "1;2;3;4"),
+        ("SELECT count(*) FROM qp FOR UPDATE", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        (
+            "SELECT * FROM (SELECT id FROM qk UNION SELECT id FROM qp) d FOR UPDATE",
+            "0A000 FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+        ),
+        // Inside another statement.
+        ("SELECT id FROM qk WHERE id IN (SELECT id FROM qp WHERE v > 10 FOR UPDATE) ORDER BY id", "2;3"),
+        ("WITH q AS (SELECT id FROM qp ORDER BY id DESC LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT * FROM q", "4"),
+        (
+            "UPDATE qp SET v = v + 1 WHERE id = (SELECT id FROM qp WHERE v > 10 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             RETURNING id, v",
+            "2|21",
+        ),
+        ("UPDATE qp SET v = v + 1 WHERE id IN (SELECT id FROM qk WHERE n > 'a' ORDER BY id FOR UPDATE) RETURNING id, v", "2|22;3|31"),
+        (
+            "WITH q AS (SELECT id FROM qp WHERE v > 30 ORDER BY id LIMIT 1 FOR UPDATE) \
+             UPDATE qp SET v = 0 FROM q WHERE qp.id = q.id RETURNING qp.id, qp.v",
+            "3|0",
+        ),
+        ("SELECT * FROM qp ORDER BY id", "1|10;2|22;3|0;4|40"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let sql = "UPDATE qp SET v = $1 WHERE id = (SELECT id FROM qp ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id, v";
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["id", "v"]);
+
+    // What another session meets, in either partition.
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(said(&db, &mut s, "SELECT id FROM qp WHERE id IN (2, 3) ORDER BY id FOR UPDATE").await, "2;3");
+    for (sql, answer) in [
+        ("SELECT id FROM qp ORDER BY id FOR UPDATE SKIP LOCKED", "1;4"),
+        ("SELECT id FROM qp ORDER BY id DESC LIMIT 2 FOR UPDATE SKIP LOCKED", "4;1"),
+        ("SELECT id FROM qp WHERE id > 1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "4"),
+        ("DELETE FROM qp WHERE id IN (SELECT id FROM qp WHERE id > 1 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id", "4"),
+    ] {
+        assert_eq!(said(&db, &mut other, sql).await, answer, "{sql}");
+    }
+    for sql in ["SELECT id FROM qp ORDER BY id FOR UPDATE NOWAIT", "SELECT id FROM qp2 WHERE id = 3 FOR UPDATE NOWAIT"] {
+        assert!(said(&db, &mut other, sql).await.starts_with("55P03 "), "{sql}");
+    }
+    ok(&db, &mut s, "COMMIT").await;
+
+    // More rows than are named one by one in the text that reads them again.
+    ok(&db, &mut s, "INSERT INTO qp SELECT g, g FROM generate_series(11, 1210) g").await;
+    let all = q(&db, &mut s, "SELECT id FROM qp WHERE id > 10 ORDER BY id FOR UPDATE").await.unwrap();
+    assert_eq!((all.len(), all[0][0].as_deref(), all[1199][0].as_deref()), (1200, Some("11"), Some("1210")));
+    let some = q(&db, &mut s, "SELECT v, id FROM qp WHERE id > 10 ORDER BY id LIMIT 1100 OFFSET 50 FOR UPDATE").await.unwrap();
+    assert_eq!((some.len(), some[0].len(), some[0][1].as_deref(), some[1099][0].as_deref()), (1100, 2, Some("61"), Some("1160")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_writes_a_partitioned_table_in_any_of_its_parts() {
+    let db = db().await;
+    let mut s = session(&db);
+    partitioned(&db, &mut s).await;
+    ok(&db, &mut s, "UPDATE qp SET v = 0 WHERE id = 3").await;
+    ok(&db, &mut s, "UPDATE qp SET v = 22 WHERE id = 2").await;
+    for (sql, answer) in [
+        ("WITH u AS (UPDATE qp SET v = v + 1 WHERE id > 1 RETURNING id, v) SELECT * FROM u ORDER BY id", "2|23;3|1;4|41"),
+        // The rows as they were, beside what was written.
+        (
+            "WITH u AS (UPDATE qp SET v = v + 1 RETURNING id, v) SELECT q.id, q.v, u.v FROM qp q JOIN u ON u.id = q.id ORDER BY 1",
+            "1|10|11;2|23|24;3|1|2;4|41|42",
+        ),
+        (
+            "WITH d AS (DELETE FROM qk WHERE id = 1 RETURNING id) UPDATE qp SET v = 100 FROM d WHERE qp.id = d.id RETURNING qp.*",
+            "1|100",
+        ),
+        (
+            "WITH u AS (UPDATE qp SET v = 7 WHERE id = 4 RETURNING id) INSERT INTO qp SELECT 4, 1 WHERE NOT EXISTS (SELECT 1 FROM u)",
+            "",
+        ),
+        (
+            "WITH u AS (UPDATE qp SET v = 7 WHERE id = 5 RETURNING id) INSERT INTO qp SELECT 5, 1 WHERE NOT EXISTS (SELECT 1 FROM u)",
+            "",
+        ),
+        ("WITH d AS (DELETE FROM qp WHERE id < 3 RETURNING *) INSERT INTO qp SELECT id + 100, v FROM d", ""),
+        (
+            "WITH i AS (INSERT INTO qk VALUES (8, 'h') RETURNING id) DELETE FROM qp USING i WHERE qp.id = 5 RETURNING qp.id, i.id",
+            "5|8",
+        ),
+        ("SELECT * FROM qp ORDER BY id", "3|2;4|7;101|100;102|24"),
+        ("WITH m AS (UPDATE qp SET id = id + 200 WHERE id = 3 RETURNING id, v) SELECT * FROM m", "203|2"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    // A row two parts would change.
+    let twice = "WITH u AS (UPDATE qp SET v = 1 RETURNING id) UPDATE qp SET v = 2";
+    assert!(said(&db, &mut s, twice).await.starts_with("0A000 "));
+    assert_eq!(said(&db, &mut s, "SELECT min(v), max(v) FROM qp").await, "2|100");
+
+    // What answers anew each time it is asked is asked once for both.
+    ok(&db, &mut s, "CREATE SEQUENCE qs").await;
+    ok(&db, &mut s, "INSERT INTO qp SELECT g, g FROM generate_series(1001, 1600) g").await;
+    ok(&db, &mut s, "INSERT INTO qp VALUES (1, 1), (2, 2)").await;
+    let numbered = "WITH r AS (SELECT id, nextval('qs') AS n FROM qp) UPDATE qp SET v = 0 FROM r WHERE r.id = qp.id";
+    ok(&db, &mut s, numbered).await;
+    assert_eq!(said(&db, &mut s, "SELECT sum(v), count(*) FROM qp").await, "0|606");
+    assert_eq!(said(&db, &mut s, "SELECT nextval('qs')").await, "607");
+    let one = "WITH r AS (SELECT id FROM qp ORDER BY random() LIMIT 1) DELETE FROM qp WHERE id IN (SELECT id FROM r)";
+    ok(&db, &mut s, one).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM qp").await, "605");
+    let many = "DELETE FROM qp WHERE id IN (SELECT id FROM qp WHERE random() < 2)";
+    ok(&db, &mut s, many).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM qp").await, "0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -669,11 +904,365 @@ async fn a_partitioned_tables_tableoid_is_the_partitions() {
     }
     assert_eq!(said(&db, &mut s, "SELECT count(*) FROM pt").await, "3");
     for sql in [
-        "UPDATE pt SET k = 19 WHERE id = 1 RETURNING tableoid::regclass",
-        "SELECT tableoid::regclass, count(*) FROM pt GROUP BY ROLLUP (tableoid)",
+        "CREATE TABLE pk (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM (2) TO (20)",
+        "INSERT INTO pk VALUES (1, 5), (2, 6)",
     ] {
-        assert!(said(&db, &mut s, sql).await.starts_with("0A000 "), "{sql}");
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        // Grouped, in rows where it is NULL too.
+        ("SELECT tableoid::regclass, count(*) FROM pt GROUP BY ROLLUP (tableoid) ORDER BY 2", "p2|1;p1|2;NULL|3"),
+        (
+            "SELECT tableoid::regclass, id, count(*) FROM pt GROUP BY CUBE (tableoid, id) ORDER BY 1, 2",
+            "p1|1|1;p1|2|1;p1|NULL|2;p2|3|1;p2|NULL|1;NULL|1|1;NULL|2|1;NULL|3|1;NULL|NULL|3",
+        ),
+        (
+            "SELECT tableoid::regclass, a, count(*), GROUPING(tableoid) FROM u GROUP BY GROUPING SETS ((tableoid, a), (tableoid), ()) ORDER BY 1, 2",
+            "u|1|1|0;u|4|1|0;u|NULL|2|0;NULL|NULL|2|1",
+        ),
+        ("SELECT p.tableoid::regclass, sum(u.a) FROM pt p JOIN u USING (id) GROUP BY ROLLUP (p.tableoid) ORDER BY 1", "p1|1;NULL|1"),
+        ("SELECT tableoid::regclass, count(*) FROM u WHERE tableoid = 'u'::regclass GROUP BY ROLLUP (1) ORDER BY 1", "u|2;NULL|2"),
+        ("SELECT id, tableoid::regclass FROM u GROUP BY id ORDER BY id", "1|u;4|u"),
+        ("SELECT id, tableoid::regclass, count(*) FROM pk GROUP BY id ORDER BY id", "1|pk1|1;2|pk2|1"),
+        ("SELECT count(*) FILTER (WHERE tableoid = 'p1'::regclass), max(tableoid::regclass::text) FROM pt", "2|p2"),
+        ("SELECT count(*) OVER (), tableoid::regclass FROM u", "2|u;2|u"),
+        ("SELECT max(id) AS tableoid FROM u ORDER BY tableoid", "4"),
+        ("SELECT tableoid, count(*) FROM pt", "42803 column \"pt.tableoid\" MUST"),
+        ("SELECT x.tableoid::regclass, count(*) FROM u x", "42803 column \"x.tableoid\" MUST"),
+        ("SELECT count(*) FROM u HAVING tableoid = 1", "42803 column \"u.tableoid\" MUST"),
+        ("SELECT a, u.tableoid FROM pt JOIN u USING (id) GROUP BY a", "42803 column \"u.tableoid\" MUST"),
+        // Beside a `*` over a join that merges columns.
+        ("SELECT pt.tableoid::regclass, * FROM pt JOIN u USING (id)", "p1|1|1|1"),
+        ("SELECT pt.tableoid::regclass, * FROM u NATURAL JOIN pt", "p1|1|1|1"),
+        ("SELECT pt.tableoid::regclass, * FROM u FULL JOIN pt USING (id) ORDER BY id", "p1|1|1|1;p1|2|NULL|2;p2|3|NULL|15;NULL|4|4|NULL"),
+        (
+            "SELECT x.tableoid::regclass, y.tableoid::regclass, * FROM pt x NATURAL JOIN pt y ORDER BY id",
+            "p1|p1|1|1;p1|p1|2|2;p2|p2|3|15",
+        ),
+        ("SELECT x.id FROM pt x NATURAL JOIN pt AS y WHERE x.tableoid = y.tableoid ORDER BY 1", "1;2;3"),
+        // Of the partition a row is in once it is written.
+        ("UPDATE pt SET k = 19 WHERE id = 1 RETURNING tableoid::regclass, *", "p2|1|19"),
+        ("UPDATE pt x SET k = k - 9 WHERE id = 1 RETURNING x.tableoid::regclass::text || '!', x.k", "p2!|10"),
+        (
+            "MERGE INTO u USING pt ON pt.id = u.id WHEN MATCHED THEN UPDATE SET a = 0 RETURNING pt.tableoid::regclass, *",
+            "p2|1|10|1|0",
+        ),
+        (
+            "MERGE INTO u USING pt ON pt.id = u.id AND pt.tableoid = 'p2'::regclass WHEN MATCHED THEN DELETE \
+             WHEN NOT MATCHED THEN INSERT VALUES (pt.id + 10, pt.tableoid::int * 0) \
+             RETURNING pt.tableoid::regclass, u.tableoid::regclass, u.*",
+            "p1|u|12|0;p2|u|1|0;p2|u|13|0",
+        ),
+        (
+            "MERGE INTO pt USING u ON u.id = pt.id + 10 WHEN MATCHED AND pt.tableoid = 'p1'::regclass THEN UPDATE SET id = 9 \
+             WHEN MATCHED THEN DELETE RETURNING merge_action(), pt.tableoid::regclass, pt.*",
+            "DELETE|p2|3|15;UPDATE|p1|9|2",
+        ),
+        (
+            "MERGE INTO pt USING (VALUES (50, 11), (51, 3)) v(i, n) ON pt.id = v.i WHEN NOT MATCHED THEN INSERT VALUES (i, n) \
+             RETURNING pt.tableoid::regclass, pt.*",
+            "p1|51|3;p2|50|11",
+        ),
+        (
+            "MERGE INTO pt USING (VALUES (50)) v(i) ON pt.id = v.i WHEN MATCHED THEN UPDATE SET k = 5 \
+             RETURNING pt.tableoid::regclass, pt.*",
+            "p1|50|5",
+        ),
+        ("SELECT tableoid::regclass, * FROM pt ORDER BY id", "p2|1|10;p1|9|2;p1|50|5;p1|51|3"),
+    ] {
+        let mut found = said(&db, &mut s, sql).await;
+        // A MERGE's rows come in no order of their own.
+        if sql.starts_with("MERGE") {
+            let mut rows: Vec<&str> = found.split(';').collect();
+            rows.sort_unstable();
+            found = rows.join(";");
+        }
+        let answer = answer.replace("MUST", "must appear in the GROUP BY clause or be used in an aggregate function");
+        assert_eq!(found, answer, "{sql}");
     }
     let (_, columns) = described(&db, &mut s, "SELECT tableoid::regclass, * FROM pt WHERE k = $1").await.unwrap();
     assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "id", "k"]);
+}
+
+#[tokio::test]
+async fn an_upsert_names_the_expression_of_a_unique_index() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[allow(unused_mut)]
+    let mut kinds = vec![""];
+    #[cfg(feature = "columnar")]
+    kinds.push(" USING columnar");
+    for kind in kinds {
+        for sql in [
+            format!("CREATE TABLE oc (id int PRIMARY KEY, a text, v int){kind}"),
+            "CREATE UNIQUE INDEX oc_l ON oc (lower(a))".to_string(),
+            "INSERT INTO oc VALUES (1, 'Ab', 1)".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("INSERT INTO oc VALUES (2, 'aB', 2) ON CONFLICT (lower(a)) DO UPDATE SET v = oc.v + excluded.v RETURNING *", "1|Ab|3"),
+            ("INSERT INTO oc VALUES (2, 'aB', 2), (3, 'n', 3), (4, 'N', 4) ON CONFLICT (LOWER( \"a\" )) DO NOTHING RETURNING *", "3|n|3"),
+            ("INSERT INTO oc SELECT 9, 'AB', 100 ON CONFLICT (lower(a)) DO UPDATE SET a = 'ab2', v = excluded.v WHERE oc.id = 1 RETURNING id, a, v", "1|ab2|100"),
+            (
+                "WITH x AS (INSERT INTO oc VALUES (5, 'N', 2), (6, 'r', 1) ON CONFLICT (lower(a)) DO UPDATE SET v = oc.v + 1 \
+                 RETURNING *) SELECT * FROM x ORDER BY id",
+                "3|n|4;6|r|1",
+            ),
+            ("SELECT * FROM oc ORDER BY id", "1|ab2|100;3|n|4;6|r|1"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{kind}: {sql}");
+        }
+        for (sql, code) in [
+            // Two rows of one key, one of them written by this statement.
+            ("INSERT INTO oc VALUES (7, 'x', 2), (8, 'X', 2) ON CONFLICT (lower(a)) DO UPDATE SET v = 0", "21000"),
+            // The row the first made `z`, met by the second.
+            ("INSERT INTO oc VALUES (7, 'R', 2), (8, 'Z', 2) ON CONFLICT (lower(a)) DO UPDATE SET a = 'z'", "21000"),
+            // A clash on another key is not the clause's.
+            ("INSERT INTO oc VALUES (1, 'zz', 2) ON CONFLICT (lower(a)) DO NOTHING", "23505"),
+            ("INSERT INTO oc VALUES (9, 'n', 2) ON CONFLICT (upper(a)) DO NOTHING", "42P10"),
+            ("INSERT INTO oc VALUES (9, 'n', 2) ON CONFLICT (id, lower(a)) DO NOTHING", "42P10"),
+        ] {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with(code), "{kind}: {sql}: {answer}");
+        }
+        assert_eq!(said(&db, &mut s, "SELECT * FROM oc ORDER BY id").await, "1|ab2|100;3|n|4;6|r|1");
+        ok(&db, &mut s, "DROP TABLE oc").await;
+    }
+}
+
+#[tokio::test]
+async fn an_upsert_names_a_partial_index_over_an_expression() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE op (id int PRIMARY KEY, a text, v int)",
+        "CREATE UNIQUE INDEX op_p ON op (upper(a), v) WHERE v > 5",
+        "INSERT INTO op VALUES (1, 'q', 7), (2, 'q', 1)",
+        "CREATE TABLE od (id int, a text, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE od1 PARTITION OF od FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE od2 PARTITION OF od FOR VALUES FROM (10) TO (20)",
+        "CREATE UNIQUE INDEX od_l ON od (id, lower(a))",
+        "INSERT INTO od VALUES (1, 'Q', 1), (11, 'R', 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO op VALUES (3, 'Q', 7), (4, 'Q', 1) ON CONFLICT (upper(a), v) WHERE v > 5 DO NOTHING RETURNING *", "4|Q|1"),
+        ("INSERT INTO op VALUES (5, 'Q', 7) ON CONFLICT (upper(a), v) WHERE v > 5 DO UPDATE SET v = 101, a = 'w' RETURNING *", "1|w|101"),
+        (
+            "INSERT INTO od VALUES (1, 'q', 2), (11, 'r', 3), (12, 'q', 4) ON CONFLICT (id, lower(a)) DO UPDATE SET v = od.v + excluded.v \
+             RETURNING id, a, v",
+            "1|Q|3;11|R|4;12|q|4",
+        ),
+        ("INSERT INTO od VALUES (1, 'q', 2), (13, 'n', 3) ON CONFLICT (id, lower(a)) DO NOTHING RETURNING id, a, v", "13|n|3"),
+        ("SELECT id, a, v FROM od ORDER BY id", "1|Q|3;11|R|4;12|q|4;13|n|3"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    for (sql, code) in [
+        // Without its predicate the clause names no index.
+        ("INSERT INTO op VALUES (6, 'W', 101) ON CONFLICT (upper(a), v) DO NOTHING", "42P10"),
+        ("INSERT INTO od VALUES (14, 'q', 2), (14, 'Q', 3) ON CONFLICT (id, lower(a)) DO UPDATE SET v = 0", "21000"),
+    ] {
+        let answer = said(&db, &mut s, sql).await;
+        assert!(answer.starts_with(code), "{sql}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn an_upsert_by_an_expression_beside_triggers() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ot (id int PRIMARY KEY, a text, v int)",
+        "CREATE UNIQUE INDEX ot_l ON ot (lower(a))",
+        "INSERT INTO ot VALUES (1, 'w', 101)",
+        "CREATE FUNCTION ot_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v = NEW.v + 1; RETURN NEW; END $$",
+        "CREATE TRIGGER ot_t BEFORE INSERT OR UPDATE ON ot FOR EACH ROW EXECUTE FUNCTION ot_f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("INSERT INTO ot VALUES (20, 'W', 5) ON CONFLICT (lower(a)) DO UPDATE SET v = ot.v + excluded.v RETURNING *", "1|w|108"),
+        ("INSERT INTO ot VALUES (20, 'W', 5), (21, 'new', 1) ON CONFLICT (lower(a)) DO NOTHING RETURNING *", "21|new|2"),
+        ("SELECT * FROM ot ORDER BY id", "1|w|108;21|new|2"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_joined_write_beside_triggers_returns_the_other_relations_columns() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[allow(unused_mut)]
+    let mut kinds = vec![""];
+    #[cfg(feature = "columnar")]
+    kinds.push(" USING columnar");
+    for sql in [
+        "CREATE TABLE rs (id int, tag text, \"N x\" int[])",
+        "INSERT INTO rs VALUES (1, 'a', '{1,2}'), (2, NULL, NULL), (9, 'z', '{}')",
+        "CREATE FUNCTION rt_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; \
+         NEW.v = NEW.v + 1; RETURN NEW; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for kind in kinds {
+        for sql in [
+            format!("CREATE TABLE rt (id int PRIMARY KEY, v int){kind}"),
+            "INSERT INTO rt VALUES (1, 10), (2, 20), (3, 30)".to_string(),
+            "CREATE TRIGGER rt_t BEFORE UPDATE OR DELETE ON rt FOR EACH ROW EXECUTE FUNCTION rt_f()".to_string(),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        for (sql, answer) in [
+            ("UPDATE rt SET v = 0 FROM rs WHERE rs.id = rt.id AND rt.id = 1 RETURNING *", "1|1|1|a|{1,2}"),
+            (
+                "UPDATE rt AS t SET v = s.id * 100 FROM rs AS s WHERE s.id = t.id AND t.id = 1 \
+                 RETURNING t.id, upper(s.tag) AS u, old.v, t.v + s.id, s.*, tag",
+                "1|A|1|102|1|a|{1,2}|a",
+            ),
+            (
+                "UPDATE rt SET v = 5 FROM rs s JOIN (SELECT 1 AS k) x ON x.k = s.id WHERE s.id = rt.id \
+                 RETURNING rt.v, x.k, (SELECT count(*) FROM rs WHERE rs.id < s.id + 1), *",
+                "6|1|1|1|6|1|a|{1,2}|1",
+            ),
+            (
+                "UPDATE rt SET v = 7 FROM (VALUES (3, 'three'), (4, 'four')) AS d(id, w) WHERE d.id = rt.id RETURNING w, d.id, rt.*",
+                "three|3|3|8",
+            ),
+            ("WITH q AS (SELECT 2 AS id, 'q' AS w) UPDATE rt SET v = 8 FROM q WHERE q.id = rt.id RETURNING q.w, rt.v", "q|9"),
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id AND rs.id > 10 RETURNING rs.tag", ""),
+            ("DELETE FROM rt USING rs WHERE rs.id = rt.id AND rt.id = 1 RETURNING rt.id, rs.tag, rs.\"N x\"", "1|a|{1,2}"),
+            ("SELECT * FROM rt ORDER BY id", "2|9;3|8"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{kind}: {sql}");
+        }
+        for (sql, code) in [
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id RETURNING id, rs.tag", "42702"),
+            ("UPDATE rt SET v = 7 FROM rs WHERE rs.id = rt.id RETURNING rs.nosuch", "42703"),
+        ] {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with(code), "{kind}: {sql}: {answer}");
+        }
+        ok(&db, &mut s, "DROP TABLE rt").await;
+    }
+}
+
+/// Keys that change places are refused for the unique key, as in PostgreSQL:
+/// no action has two of them to exchange.
+#[tokio::test]
+async fn keys_that_change_places_are_refused_before_their_actions() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE xp (k text COLLATE rdb_ci PRIMARY KEY, n int)",
+        "CREATE TABLE xc (id int PRIMARY KEY, k text COLLATE rdb_ci REFERENCES xp ON UPDATE CASCADE, v int)",
+        "INSERT INTO xp VALUES ('a', 1), ('B', 2)",
+        "INSERT INTO xc VALUES (1, 'A', 0), (2, 'b', 0)",
+        "CREATE FUNCTION xc_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v = NEW.v + 1; RETURN NEW; END $$",
+        "CREATE TRIGGER xc_t BEFORE UPDATE ON xc FOR EACH ROW EXECUTE FUNCTION xc_f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let answer = said(&db, &mut s, "UPDATE xp SET k = CASE n WHEN 1 THEN 'B' ELSE 'A' END").await;
+    assert!(answer.starts_with("23505"), "{answer}");
+    assert_eq!(said(&db, &mut s, "SELECT * FROM xc ORDER BY id").await, "1|A|0;2|b|0");
+    ok(&db, &mut s, "UPDATE xp SET k = CASE n WHEN 1 THEN 'x' ELSE 'A' END").await;
+    assert_eq!(said(&db, &mut s, "SELECT * FROM xc ORDER BY id").await, "1|x|1;2|A|1");
+}
+
+/// A signal to another session is sent for the rows the statement reaches,
+/// and for no other: which sessions each statement ended.
+#[tokio::test]
+async fn a_signal_is_sent_for_the_rows_that_are_reached() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sone (n INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO sone VALUES (2)").await;
+    ok(&db, &mut s, "CREATE TABLE snone (n INT PRIMARY KEY)").await;
+    let mut kinds = vec![""];
+    if cfg!(feature = "columnar") {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    kinds.push(" PARTITION BY RANGE (n)");
+    const F: &str = "pg_terminate_backend";
+    for kind in kinds {
+        ok(&db, &mut s, &format!("CREATE TABLE sg (n INT, pid INT){kind}")).await;
+        let parts = kind.contains("PARTITION");
+        if parts {
+            ok(&db, &mut s, "CREATE TABLE sg_1 PARTITION OF sg FOR VALUES FROM (1) TO (2)").await;
+            ok(&db, &mut s, "CREATE TABLE sg_2 PARTITION OF sg FOR VALUES FROM (2) TO (9)").await;
+        }
+        let mut cases: Vec<(String, &str, &[i32])> = vec![
+            (format!("SELECT n, CASE WHEN n = 2 THEN {F}(pid) END FROM sg ORDER BY n"), "1|NULL;2|t;3|NULL", &[2][..]),
+            (format!("SELECT n, coalesce(n = 3, {F}(pid)) FROM sg ORDER BY n"), "1|f;2|f;3|t", &[][..]),
+            (format!("SELECT count(*) FILTER (WHERE n > 1 AND {F}(pid)) FROM sg"), "2", &[2, 3][..]),
+            (format!("SELECT n FROM sg WHERE n = 1 OR {F}(pid) ORDER BY n"), "1;2;3", &[2, 3][..]),
+            (format!("SELECT n FROM sg WHERE n <> 2 ORDER BY {F}(pid), n"), "1;3", &[1, 3][..]),
+            (format!("SELECT t.n FROM sg t JOIN sone o ON o.n = t.n AND {F}(t.pid)"), "2", &[2][..]),
+            (format!("SELECT t.n, x.ok FROM sg t, LATERAL (SELECT {F}(t.pid) AS ok) x WHERE t.n = 3"), "3|t", &[3][..]),
+            (format!("SELECT t.n, ok FROM sg t, {F}(t.pid) AS ok ORDER BY n"), "1|t;2|t;3|t", &[1, 2, 3][..]),
+            (format!("SELECT n, (SELECT {F}(t.pid) WHERE t.n = 1) FROM sg t ORDER BY n"), "1|t;2|NULL;3|NULL", &[1][..]),
+            (format!("SELECT * FROM (SELECT n, {F}(pid) AS ok FROM sg) x WHERE n = 2"), "2|t", &[2][..]),
+            (format!("SELECT n, count(*) FROM sg GROUP BY n, pid HAVING n > 1 AND {F}(pid) ORDER BY n"), "2|1;3|1", &[2, 3][..]),
+            (format!("SELECT (SELECT count({F}(pid)) FROM sg WHERE n < 3)"), "2", &[1, 2][..]),
+            (format!("SELECT EXISTS (SELECT {F}(pid) FROM sg)"), "t", &[][..]),
+            (format!("WITH v AS (SELECT {F}(pid) FROM sg) SELECT 1"), "1", &[][..]),
+        ];
+        if !parts {
+            cases.push((format!("SELECT n FROM sg WHERE n < 3 AND {F}(pid) LIMIT 1"), "1", &[1][..]));
+        }
+        // The pids are constants of the statement: they are judged for a row
+        // too, and a relation without one judges none.
+        for (sql, answer, ended) in [
+            ("SELECT 1 FROM snone WHERE false OR pg_terminate_backend(PID1)", "", &[][..]),
+            ("SELECT CASE WHEN true THEN pg_terminate_backend(PID1) END FROM snone", "", &[][..]),
+            ("SELECT CASE WHEN 1 = 2 THEN pg_terminate_backend(PID1) ELSE pg_terminate_backend(PID2) END AS x", "t", &[2][..]),
+            ("SELECT CASE WHEN true THEN pg_terminate_backend(-5) END AS x", "f", &[][..]),
+        ] {
+            if kind.is_empty() {
+                cases.push((sql.to_string(), answer, ended));
+            }
+        }
+        for (sql, answer, ended) in cases {
+            let others: Vec<_> = (1..=3u8).map(|n| crate::core::cancel::register_session([9, 9, 9, n])).collect();
+            for other in &others {
+                other.session.activity.lock().unwrap().database = db.name.clone();
+            }
+            let pid = |n: usize| others[n - 1].session.pid();
+            ok(&db, &mut s, "DELETE FROM sg WHERE n > 0").await;
+            ok(&db, &mut s, &format!("INSERT INTO sg VALUES (1, {}), (2, {}), (3, {})", pid(1), pid(2), pid(3))).await;
+            let sql = sql.replace("PID1", &pid(1).to_string()).replace("PID2", &pid(2).to_string());
+            assert_eq!(said(&db, &mut s, &sql).await, answer, "{kind}: {sql}");
+            let gone: Vec<i32> = (1..=3).filter(|n| others[*n as usize - 1].session.is_terminated()).collect();
+            assert_eq!(gone, ended, "{kind}: {sql}");
+        }
+        // Where the engine reads further than PostgreSQL, nobody is signalled.
+        let other = crate::core::cancel::register_session([9, 9, 9, 9]);
+        other.session.activity.lock().unwrap().database = db.name.clone();
+        ok(&db, &mut s, "DELETE FROM sg WHERE n > 0").await;
+        ok(&db, &mut s, &format!("INSERT INTO sg VALUES (1, {0}), (2, {0})", other.session.pid())).await;
+        let mut refused = vec![
+            "SELECT t.n FROM sg t JOIN sone o ON true WHERE pg_terminate_backend(t.pid) LIMIT 1",
+            "SELECT n, CASE WHEN n > 5 THEN (SELECT count(pg_terminate_backend(pid)) FROM sg) END FROM sg",
+            "SELECT n, pg_terminate_backend(max(pid)) FROM sg GROUP BY n",
+            "SELECT CASE WHEN n > 5 THEN pg_terminate_backend(pid, 100) END FROM sg",
+        ];
+        if parts {
+            refused.push("SELECT n FROM sg WHERE pg_terminate_backend(pid) LIMIT 1");
+        }
+        for sql in refused {
+            let answer = said(&db, &mut s, sql).await;
+            assert!(answer.starts_with("0A000"), "{kind}: {sql}: {answer}");
+            assert!(!other.session.is_terminated(), "{kind}: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE sg").await;
+    }
+    // Nobody signals by the engine's own function.
+    let answer = said(&db, &mut s, "SELECT rdb_signal_backend('0', 0, 1)").await;
+    assert!(answer.starts_with("42501"), "{answer}");
 }

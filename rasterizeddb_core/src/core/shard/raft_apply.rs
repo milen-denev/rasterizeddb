@@ -393,6 +393,8 @@ fn asks(stmt: &str) -> (String, Asks) {
         Asks::Write
     } else if !READS.contains(&head.as_str()) {
         Asks::Nothing
+    } else if let Some(verb) = write_within(text, &head) {
+        return (verb.to_string(), Asks::Write);
     } else if [" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE"]
         .iter()
         .any(|lock| contains_ignore_ascii_case(stmt, lock.as_bytes()))
@@ -402,6 +404,66 @@ fn asks(stmt: &str) -> (String, Asks) {
         Asks::Read
     };
     (head, asked)
+}
+
+/// The write that `text`, whose first word `head` is a read's, runs all the
+/// same: one of a `WITH`, or after it, and one that `EXPLAIN ANALYZE` runs.
+/// Told apart here, a follower refuses it by its name; taken for a read, it
+/// waited for the leader's read point, ran, and failed at its commit.
+fn write_within(text: &str, head: &str) -> Option<&'static str> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    const VERBS: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+    if !matches!(head, "WITH" | "EXPLAIN") || !VERBS.iter().any(|v| contains_ignore_ascii_case(text, v.as_bytes())) {
+        return None;
+    }
+    let verb = |text: &str| {
+        let text = after_leading_comments(text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()));
+        VERBS.into_iter().find(|v| starts_with_keyword(text, v))
+    };
+    let explained;
+    let mut text = text;
+    if head == "EXPLAIN" {
+        // (Without ANALYZE nothing is run.)
+        explained = crate::pgwire::explain::parse_explain(text)?.ok().filter(|e| e.analyze)?.statement;
+        text = after_leading_comments(&explained);
+        if let Some(verb) = verb(text) {
+            return Some(verb);
+        }
+    }
+    let (defs, rest) = crate::core::rql::cte::split_with(text).ok()??;
+    // A part may be a write after a `WITH` of its own, whose parts only read.
+    let part = |body: &str| {
+        let body = after_leading_comments(body);
+        verb(body).or_else(|| verb(&crate::core::rql::cte::split_with(body).ok()??.1))
+    };
+    defs.iter().find_map(|d| part(&d.body)).or_else(|| verb(&rest))
+}
+
+/// Whether `COMMIT PREPARED` may run here: on the leader, once it has
+/// applied what earlier leaders committed. Before that an entry may still
+/// come that the prepared transaction is in the way of
+/// ([`past_prepared`]), and the two would wait for each other.
+pub async fn may_commit_prepared() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else {
+        return Ok(());
+    };
+    if super::certified::enabled() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    while group.reads().serves() {
+        if group.reads().caught_up() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    Err(format!(
+        "25006: cannot run COMMIT PREPARED on a follower of this shard's Raft group (leader: {}); it stays prepared here",
+        group.status().leader.map_or("unknown".to_string(), |l| l.to_string())
+    ))
 }
 
 /// Before a statement on a session of this replica (B4.1). On the leader:
@@ -606,7 +668,97 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
-async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
+/// How long an entry waits for a lock before it asks who holds it, and then
+/// again.
+#[cfg(feature = "sharding_2pc")]
+const ASK_WHO: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `work`, an entry's writes under `tx`. Where it waits for a prepared
+/// transaction of this member, prepared while it led, that one is rolled
+/// back (`Database::overtake_prepared`): its decision goes to the leader of
+/// now, which does not know it, so an `ALTER TABLE` waited here for ever,
+/// and every entry behind it.
+#[cfg(feature = "sharding_2pc")]
+pub(crate) async fn past_prepared<F: std::future::Future>(db: &Arc<Database>, tx: TxId, work: F) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    let mut ask = tokio::time::interval_at(tokio::time::Instant::now() + ASK_WHO, ASK_WHO);
+    ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = ask.tick() => {
+                let ahead = waited_for(db, tx);
+                if !ahead.is_empty() {
+                    db.overtake_prepared(|prepared| ahead.contains(&prepared));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "sharding_2pc"))]
+pub(crate) async fn past_prepared<F: std::future::Future>(_db: &Arc<Database>, _tx: TxId, work: F) -> F::Output {
+    work.await
+}
+
+/// Every transaction `tx` waits for, through others too.
+#[cfg(feature = "sharding_2pc")]
+fn waited_for(db: &Database, tx: TxId) -> std::collections::HashSet<TxId> {
+    let mut found = std::collections::HashSet::new();
+    let mut next = vec![db.row_locks.owner_of(tx)];
+    while let Some(waiter) = next.pop() {
+        let mut ahead: Vec<TxId> = db.row_locks.waiting_on(waiter).to_vec();
+        if let Some(owner) = crate::core::mvcc::owner::LockOwner::block(waiter) {
+            ahead.extend(db.row_locks.table_locks().blockers(owner).iter().map(|o| o.id()));
+        }
+        next.extend(ahead.into_iter().filter(|t| *t != tx && found.insert(*t)));
+    }
+    found
+}
+
+/// Whether a session of this node waits for its entry `index`, which it then
+/// commits itself. A certified entry's waits elsewhere (`certified::claim`).
+fn claimed_by_its_session(index: Index, c: &Command) -> bool {
+    if c.cert.is_none()
+        && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
+        && slot.is_none()
+    {
+        *slot = Some(index);
+        UNSETTLED.lock().unwrap().insert(index);
+        return true;
+    }
+    false
+}
+
+/// Rolls back the prepared transactions that hold what an entry could not
+/// write, by its error `message`: the one it names, or else those with a
+/// lock on a table of `ops`. Whether there was one.
+#[cfg(feature = "sharding_2pc")]
+fn overtake_for(db: &Database, ops: &[Op], message: &str) -> bool {
+    if let Some(blocker) = blocking_transaction(message) {
+        let root = db.transactions.top_level(blocker);
+        if db.overtake_prepared(|tx| tx == root) {
+            return true;
+        }
+    }
+    let tables: Vec<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => {
+                Some(crate::core::mvcc::fold_lock_name(table).to_string())
+            }
+            Op::Ddl { .. } => None,
+        })
+        .collect();
+    let holds = |tx: TxId| {
+        crate::core::mvcc::owner::LockOwner::block(tx)
+            .is_some_and(|owner| db.row_locks.table_locks().tables_of(owner).iter().any(|(name, _)| tables.contains(name)))
+    };
+    !tables.is_empty() && db.overtake_prepared(holds)
+}
+
+pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let out = match tx {
@@ -790,13 +942,7 @@ impl ShardMachine {
             foreign_keys = Some(cert.keys.clone());
         }
         // The leader's own, still waiting: its transaction commits the rows.
-        if c.cert.is_none()
-            && c.origin_node == self.node
-            && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
-            && slot.is_none()
-        {
-            *slot = Some(index);
-            UNSETTLED.lock().unwrap().insert(index);
+        if c.origin_node == self.node && claimed_by_its_session(index, &c) {
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -838,6 +984,36 @@ impl ShardMachine {
         if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed() {
             log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
             return Ok(());
+        }
+        // Or prepared here still: its session asked for the commit and did not
+        // see it applied, or the server stopped in between. The rows are
+        // here, and written beside them they would be there twice.
+        // A session that is ending it just now (its proposal came back
+        // unknown) is waited for: it leaves it prepared, or has ended it.
+        #[cfg(feature = "sharding_2pc")]
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
+            let mut waited = 0u32;
+            loop {
+                if db.commit_prepared_by_the_group(c.origin_tx) || committed() {
+                    log::debug!("raft apply: entry {index} commits this node's prepared transaction {}", c.origin_tx);
+                    return Ok(());
+                }
+                if !db.is_prepared(c.origin_tx) {
+                    break;
+                }
+                // One that asks for the commit anew takes this entry for it.
+                if claimed_by_its_session(index, &c) {
+                    return Ok(());
+                }
+                if waited >= 6000 {
+                    return Err(format!(
+                        "entry {index} of {} is this node's prepared transaction {}, which could not be committed",
+                        c.database, c.origin_tx
+                    ));
+                }
+                waited += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
         if let Some(i) = &self.installed
             && i.source == c.origin_node
@@ -891,7 +1067,7 @@ impl ShardMachine {
             // ever.
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
-            let result = super::ownership::as_replica(async {
+            let result = super::ownership::as_replica(past_prepared(&db, tx, async {
                 for op in &c.ops {
                     match op {
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
@@ -945,7 +1121,7 @@ impl ShardMachine {
                     db.sync_own_location().map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
-            })
+            }))
             .await;
             APPLYING.remove(&(db.id, tx));
             let Err(e) = result else { break (tx, owner) };
@@ -962,6 +1138,12 @@ impl ShardMachine {
                 || e.contains("40P01")
                 || e.contains("duplicate key")
                 || e.contains("being written by another transaction");
+            // A prepared transaction of this member may hold it, and be
+            // waited for in vain. (One being rolled back is gone in a moment.)
+            #[cfg(feature = "sharding_2pc")]
+            if (!retryable || attempt % 50 == 20) && attempt < attempts && overtake_for(&db, &c.ops, &e) {
+                continue;
+            }
             if !retryable || attempt >= attempts {
                 return Err(format!("entry {index} of {}: {e}", c.database));
             }
@@ -1070,6 +1252,15 @@ mod asks_tests {
             ("SELECT*FROM t", Asks::Read),
             ("WITH a AS (SELECT 1) TABLE a", Asks::Read),
             ("DECLARE c CURSOR FOR SELECT * FROM t", Asks::Read),
+            ("WITH a AS (SELECT 'DELETE FROM t' AS x) SELECT * FROM a", Asks::Read),
+            ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", Asks::Write),
+            ("WITH a AS (SELECT 1 AS x), b AS ( /* n */ insert into t values (1)) SELECT * FROM a", Asks::Write),
+            ("WITH a AS (WITH b AS (SELECT 1 AS x) INSERT INTO t SELECT x FROM b RETURNING x) TABLE a", Asks::Write),
+            ("/* n */ WITH a AS (SELECT 1 AS x) UPDATE t SET v = x FROM a", Asks::Write),
+            ("WITH a AS (SELECT 1 AS id) MERGE INTO t USING a ON t.id = a.id WHEN MATCHED THEN DELETE", Asks::Write),
+            ("EXPLAIN DELETE FROM t", Asks::Read),
+            ("EXPLAIN ANALYZE DELETE FROM t", Asks::Write),
+            ("EXPLAIN (ANALYZE, FORMAT JSON) WITH a AS (SELECT 1) DELETE FROM t", Asks::Write),
             ("COPY t TO STDOUT", Asks::Read),
             ("COPY (SELECT * FROM t) TO STDOUT", Asks::Read),
             ("COPY t (a, b) FROM STDIN", Asks::Write),
@@ -1085,5 +1276,6 @@ mod asks_tests {
             assert_eq!(asks(stmt).1, asked, "{stmt}");
         }
         assert_eq!(asks("/* x */ insert into t values (1)").0, "INSERT");
+        assert_eq!(asks("WITH a AS (SELECT 1) DELETE FROM t").0, "DELETE");
     }
 }

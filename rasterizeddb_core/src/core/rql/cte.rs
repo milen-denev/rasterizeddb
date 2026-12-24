@@ -1373,7 +1373,7 @@ tokio::task_local! {
 }
 
 /// Runs `create`, a `CREATE TABLE` of a temporary this module named.
-async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
+pub(crate) async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
     if let Some(name) = create.strip_prefix("CREATE TABLE ").and_then(|rest| rest.split([' ', '(']).next()) {
         crate::core::cancel::note_temporary(database, name);
     }

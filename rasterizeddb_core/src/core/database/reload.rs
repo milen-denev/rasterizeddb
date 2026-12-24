@@ -338,8 +338,9 @@ impl Database {
         let mut table = Table::new(table_name, seed, Vec::new()).await;
         if table.schema_unreadable {
             return Err(io::Error::other(format!(
-                "table '{}' could not be reopened: its schema could not be read",
-                table_name
+                "table '{}' could not be reopened: its schema could not be read: {}",
+                table_name,
+                table.schema_unread_why.take().unwrap_or_default()
             )));
         }
         table.scope_cache_to_database(self.id);

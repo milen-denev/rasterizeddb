@@ -1289,7 +1289,7 @@ impl PartitionedTable {
         // The live generation (§3.2): the highest a compaction sealed.
         let generation = files::live_generation(root, uid)?;
         files::require_existing(root, &[files::map_file(uid, generation)]).map_err(e)?;
-        let map_io = StdArc::new(ctx.seed.create_new(files::map_file(uid, generation)).await);
+        let map_io = StdArc::new(ctx.seed.try_create_new(files::map_file(uid, generation)).await.map_err(e)?);
         let (log, replay) = MapLogFile::open(map_io).await.map_err(e)?;
         *torn = replay.torn.as_ref().map(|t| t.reason.clone());
         let state = replay.state;
@@ -1312,12 +1312,12 @@ impl PartitionedTable {
         let spec = spec_from_header(state.header(), &shell.schema)?;
 
         files::require_existing(root, &[files::ids_file(uid)]).map_err(e)?;
-        let ids_io = Arc::new(ctx.seed.create_new(files::ids_file(uid)).await);
+        let ids_io = Arc::new(ctx.seed.try_create_new(files::ids_file(uid)).await.map_err(e)?);
         let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(e)?);
         // The `SERIAL` reservations (§10), created here for a table that
         // has none yet: one made before phase 3 P5a, or a new one.
         files::ensure_seq_file(root, uid).map_err(e)?;
-        let seq_io = StdArc::new(ctx.seed.create_new(files::seq_file(uid)).await);
+        let seq_io = StdArc::new(ctx.seed.try_create_new(files::seq_file(uid)).await.map_err(e)?);
         let serials = SerialSource::open(ctx.db_id, seq_io).await.map_err(e)?;
         // No entry the defaults stopped reading survives an open: a crash
         // after a RENAME's commit and before its reopen pruned it.
@@ -1476,7 +1476,7 @@ impl PartitionedTable {
                     // retired its partitions first: nothing opens a second
                     // instance of a file set through it beside the new one.
                     old.retired.store(true, Ordering::SeqCst);
-                    let ids_io = Arc::new(old.seed.create_new(files::ids_file(self.uid)).await);
+                    let ids_io = Arc::new(old.seed.try_create_new(files::ids_file(self.uid)).await.map_err(|e| e.to_string())?);
                     let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(|e| e.to_string())?);
                     // The slots from the map as the log has it now: the old
                     // instance's after a schema change, a new layout after a

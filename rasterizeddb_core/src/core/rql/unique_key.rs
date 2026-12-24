@@ -616,13 +616,13 @@ pub(crate) fn paired_predicate(raw: &[u8], name: &str) -> Option<String> {
 }
 
 /// Reads a table's unique constraints.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<UniqueKey> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<UniqueKey>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<UniqueKey> = Vec::new();
     if len < UNIQUE_KEY_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let count = len / UNIQUE_KEY_SIZE;
@@ -631,11 +631,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<UniqueKey> {
     let mut awaiting: Option<UniqueKey> = None;
     for i in 0..count {
         let mut position = i * UNIQUE_KEY_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A predicate belongs to the record right before it and to no other,
@@ -687,7 +683,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<UniqueKey> {
         unpaired(&orphan);
     }
 
-    out
+    Ok(out)
 }
 
 /// A partial key whose predicate record is missing. Enforcing it over every

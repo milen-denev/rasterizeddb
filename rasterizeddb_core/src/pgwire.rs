@@ -55,7 +55,7 @@ mod copy;
 pub(crate) mod notify;
 #[cfg(feature = "broker")]
 pub mod broker_outbox;
-mod explain;
+pub(crate) mod explain;
 mod table_oids;
 mod temp_tables;
 mod known_settings;
@@ -63,6 +63,7 @@ mod session_values;
 mod set_config;
 mod advisory;
 mod signal;
+mod signal_rows;
 mod called_values;
 mod alter_objects;
 mod pg_dump;
@@ -83,6 +84,8 @@ pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 mod startup_tests;
 #[cfg(test)]
 mod quiet_login_tests;
+#[cfg(all(test, feature = "sharding_2pc", feature = "sharding_raft"))]
+mod prepared_ahead_tests;
 #[cfg(test)]
 mod owner_tests;
 #[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
@@ -6928,8 +6931,13 @@ async fn describe_for_wire(
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
     if view_locks::may_lock(query)
-        && Box::pin(view_locks::concerns(database, query)).await
+        && Box::pin(view_locks::concerns(database, query, None)).await
         && let Some(plain) = view_locks::unlocked(query)
+    {
+        return Box::pin(describe_for_wire(database, &plain)).await;
+    }
+    if view_locks::may_lock(query)
+        && let Some(plain) = Box::pin(view_locks::unlocked_inside(database, query)).await
     {
         return Box::pin(describe_for_wire(database, &plain)).await;
     }
@@ -10791,6 +10799,11 @@ where
         }
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     };
+    // `SELECT … INTO t` is the `CREATE TABLE … AS` it stands for before
+    // anything asks what the statement makes: read later, its table had no
+    // owner and stayed when the block was rolled back.
+    let into_table = if prepared.is_none() { crate::core::sql_scan::select_into(stmt) } else { None };
+    let stmt = into_table.as_deref().unwrap_or(stmt);
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries they are.
     let as_query;
     let stmt = match crate::core::rql::analytics::as_query(database, stmt) {
@@ -12603,6 +12616,13 @@ async fn run_statement_plain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Before the statement has a snapshot: what it locks it may wait for.
+    if prepared.is_none()
+        && view_locks::may_lock(stmt)
+        && let Some((text, queries)) = Box::pin(view_locks::inside(database, stmt, state.current_tx())).await
+    {
+        return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
+    }
     match prepared {
         // A learned parse reads under the statement's one snapshot, as the
         // text path below reads a read-only statement: a partitioned table's
@@ -12723,6 +12743,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use crate::core::rql::statement_snapshot;
+    if view_locks::may_lock(stmt)
+        && let Some((text, queries)) = Box::pin(view_locks::inside(database, stmt, state.current_tx())).await
+    {
+        return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
+    }
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()
@@ -13399,6 +13424,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // moved to the front, where everything below expects a `WITH` to be.
     let hoisted = crate::core::rql::cte::hoist_insert_with(&stmt);
     take(&mut stmt, hoisted);
+    // `ON CONFLICT (lower(name))` as the key the index over it is
+    // (`core::rql::expression_key`).
+    let target = crate::core::rql::expression_key::conflict_target(database, &stmt);
+    take(&mut stmt, target);
     Ok(stmt)
 }
 
@@ -13869,7 +13898,7 @@ where
     let stmt = configured.as_deref().unwrap_or(stmt);
     // `pg_cancel_backend` and `pg_terminate_backend` (`signal`).
     match Box::pin(signal::run(database, state, stmt)).await? {
-        Some(Ok(answer)) => {
+        Some(Ok((answer, _held))) => {
             crate::core::rql::prepared::note_rewritten();
             return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
         }
@@ -14033,7 +14062,7 @@ where
     if let Some((code, message)) = view_locks::named(stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
-    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt)).await;
+    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt, state.current_tx())).await;
     // A role held to policies has them held by the split, where no view is read.
     let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
     let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
@@ -14762,6 +14791,20 @@ where
         // statement's snapshot in a block. It is taken anew once the parents
         // are locked: what committed while they were waited for is read.
         crate::core::rql::statement_snapshot::rewind(snapshots_before);
+    }
+    // A WITH that writes one, and writes in a definition: a part at a time.
+    if names_a_parent
+        && let Some((defs, rest)) = trigger_exec::parts_write_a_parent(database, stmt)
+        && (!role_scoped || {
+            let role = state.principal.name.clone();
+            let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
+            matches!(crate::core::rql::policies::context(database, stmt, &actor, state.current_tx()).await, Ok(None))
+        })
+    {
+        return Box::pin(trigger_exec::run_with_clause(
+            database, state, stream, &defs, &rest, result_formats, omit_description, &[], source,
+        ))
+        .await;
     }
     let partition_text;
     let mut to_partition = false;
@@ -19538,6 +19581,16 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(Some(true));
     }
+    // Its changes go to the shard's Raft group, which its leader alone can
+    // tell, and only one that has applied all before them.
+    #[cfg(feature = "sharding_raft")]
+    if kind == 1
+        && let Err(e) = crate::core::shard::raft_apply::may_commit_prepared().await
+    {
+        let (code, message) = fail(e);
+        fail_statement(state, stream, &code, &message).await?;
+        return Ok(Some(true));
+    }
     let mut held = None;
     let finished = database.finish_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
@@ -19563,6 +19616,13 @@ where
         }
     }
     Ok(Some(true))
+}
+
+/// The prepared transaction `tx` was ended by its Raft group's log: its
+/// advisory locks go with it.
+#[cfg(all(feature = "sharding_2pc", feature = "sharding_raft"))]
+pub(crate) fn prepared_advisory_ended(database: &Database, tx: TxId) {
+    advisory::prepared::release(database, tx);
 }
 
 /// The notifications of prepared transactions, by global id: in memory, and

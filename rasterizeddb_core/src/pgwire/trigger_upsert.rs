@@ -142,39 +142,54 @@ pub(super) async fn with_generated(
         if !crate::core::sql_scan::contains_ignore_ascii_case(read, g.column.to_ascii_lowercase().as_bytes()) {
             continue;
         }
-        let expression = match g.current(Some(database.id)) {
-            Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
-            // The engine computes the column under UTC; this query runs
-            // in the session's zone, so its bare constants say theirs.
-            Ok(expression) => crate::core::session_zone::in_utc(|| {
-                let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
-                crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
-            }),
-            Err(e) => return Ok(Err(failure(e))),
-        };
-        let expression = match cast_of(f) {
-            Some(cast) => format!("CAST(({expression}) AS {cast})"),
-            None => expression,
-        };
-        let expression = if crate::core::session_zone::current().is_utc() {
-            expression
-        } else {
-            format!("__rdb_in_zone({expression}, 'UTC')")
-        };
-        let cells: Vec<String> = row
-            .iter()
-            .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
-            .collect();
-        let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
-        let value = match query_resolved(database, state, &sql).await? {
-            Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-            Err(e) => return Ok(Err(failure(e))),
+        let value = match generated_value(database, state, g, f, fields, &row).await? {
+            Ok(value) => value,
+            Err(e) => return Ok(Err(e)),
         };
         if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
             cell.1 = value;
         }
     }
     Ok(Ok(row))
+}
+
+/// What the generated column `g`, declared as `f`, is of `row`.
+async fn generated_value(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    g: &crate::core::rql::generated::GeneratedColumn,
+    f: &SchemaField,
+    fields: &[SchemaField],
+    row: &Values,
+) -> io::Result<Result<Option<String>, Failure>> {
+    let expression = match g.current(Some(database.id)) {
+        Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
+        // The engine computes the column under UTC; this query runs
+        // in the session's zone, so its bare constants say theirs.
+        Ok(expression) => crate::core::session_zone::in_utc(|| {
+            let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
+            crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
+        }),
+        Err(e) => return Ok(Err(failure(e))),
+    };
+    let expression = match cast_of(f) {
+        Some(cast) => format!("CAST(({expression}) AS {cast})"),
+        None => expression,
+    };
+    let expression = if crate::core::session_zone::current().is_utc() {
+        expression
+    } else {
+        format!("__rdb_in_zone({expression}, 'UTC')")
+    };
+    let cells: Vec<String> = row
+        .iter()
+        .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
+        .collect();
+    let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
+    Ok(match query_resolved(database, state, &sql).await? {
+        Ok(rows) => Ok(rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten()),
+        Err(e) => Err(failure(e)),
+    })
 }
 
 impl DoUpdate<'_> {
@@ -210,10 +225,25 @@ impl DoUpdate<'_> {
         let lock = if key_columns(schema).is_some() { " FOR UPDATE" } else { "" };
         let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
         for (key, predicate) in &self.arbiters {
+            // An index over an expression keeps it in a column no client
+            // sees: computed over the proposed row.
+            let mut kept: Vec<(&SchemaField, Option<String>)> = Vec::new();
+            for column in key.iter().filter(|c| field(fields, c).is_none()) {
+                let of = |name: &str| name.eq_ignore_ascii_case(column);
+                let declared = schema.generated.iter().find(|g| !g.is_deleted && of(&g.column));
+                let (Some(g), Some(f)) = (declared, schema.fields.iter().find(|f| !f.is_deleted && of(&f.name))) else { continue };
+                match generated_value(database, state, g, f, fields, proposed).await? {
+                    Ok(value) => kept.push((f, value)),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
             // A NULL in a key conflicts with nothing.
             let holds: Option<Vec<String>> = key
                 .iter()
                 .map(|column| {
+                    if let Some((f, value)) = kept.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(column)) {
+                        return value.is_some().then(|| format!("{} = {}", quote_ident(&f.name), stored(f, value)));
+                    }
                     let f = field(fields, column)?;
                     let value = proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v).filter(|v| v.is_some())?;
                     Some(format!("{} = {}", quote_ident(&f.name), stored(f, value)))

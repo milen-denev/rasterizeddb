@@ -677,6 +677,11 @@ second key's violation was reported as 0 rows. `DO UPDATE` follows the same
 rule, and finds the conflicting row by its arbiter key as the column stores it
 (`1.254` into a `NUMERIC(10,2)` key is `1.25`).
 
+The arbiter may name the expressions of a unique index: `ON CONFLICT
+(lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
+expression is the index's when it reads as the same one, and one that is no
+index's is refused with 42P10, as is a partial index without its predicate.
+
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
 column stores them: `5.0` and `5.00`, `'A0EE…'` and `'a0ee…'`, `'2020-01-01'`
@@ -1040,12 +1045,17 @@ those before it wrote.) What differs:
 - A part runs whole when it is read; PostgreSQL takes its rows as they are
   asked for. Row triggers of two such parts fire part by part, not in turns.
 - Refused (0A000) where one part writes a table another reads or writes: `FOR
-  UPDATE` in a part that reads it, a `MERGE` on it that is not the first to
-  run, and a `RETURNING` that names a joined table's columns. A row of it that
-  another transaction changes meanwhile, where the part has a subquery or a
-  join, fails the statement with 40001.
-- Over the library's own statement interface, without a server's session, the
-  parts still run in the order they are written.
+  UPDATE` in a part that reads it, and a `MERGE` on it that is not the first to
+  run. A row of it that another transaction changes meanwhile, where the part
+  has a subquery or a join, fails the statement with 40001.
+- A `RETURNING *` of such a part, or of any `UPDATE … FROM` or `DELETE … USING`
+  of a table with triggers or policies, is refused where the relations beside
+  the table are joined by `USING` or `NATURAL`; their columns by name are not.
+- An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
+  into one, may be any part, unless it reads or changes what another part of
+  the same `WITH` writes, or is held to row-level security policies (0A000).
+
+The embedded library's own statement interface runs a `WITH` the same way.
 
 ### Triggers of the tables a statement reaches
 
@@ -1835,17 +1845,20 @@ change to the committed version if the row still qualifies (or skips it).
 The oid of the table a row is in, as `pg_class` shows it; of a partitioned
 table's row, the partition's. It is a `bigint` on the wire, as every oid here,
 and `tableoid::regclass` is the table's name as text where it is shown.
-Refused (0A000): grouping by it in `ROLLUP`, `CUBE` or `GROUPING SETS`; that of
-a partitioned table in a `MERGE`; returning it from an `UPDATE` of a partition
-key; and `*` beside it over a partitioned table joined by `USING` or `NATURAL`.
+Refused (0A000), of an analytics table, whose partitions are made as rows come:
+as the target of a `MERGE`, and returned from an `UPDATE` of its time column.
+Refused too: `*` beside it over a partitioned table joined by `USING` or
+`NATURAL` with a derived table, a view or a `WITH` query.
 
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 
-Over a view or a derived table the rows of the tables it reads are locked, at
-every depth, by their primary keys. Refused (0A000): a view that is a `UNION`
-leaving out equal rows, one over a table without a key or with row-level
-security, a view joined by `USING` or `NATURAL` and read as `*`, and more than
-50,000 rows.
+Over a view, a derived table or a partitioned table the rows of the tables it
+reads are locked, at every depth, by their primary keys; inside another
+statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
+done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
+gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
+tables here, and none in PostgreSQL. Refused (0A000): a view or a partitioned
+table over a table without a key, or one with row-level security.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:
@@ -2001,10 +2014,8 @@ source) all run now and are no longer gaps. What is still missing:
   needs no key. Rows without a key are named by all their values and cannot be
   locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
-  Refused: a view as the target, `SET (a, b) = (SELECT …)`, a `WITH` item
-  named as the target that a condition or a value reads, `SELECT INTO` after a
-  `WITH` that has a `MERGE`, and an `UPDATE` or `DELETE` of a table without a
-  key that has a case-insensitive column.
+  Refused: a view as the target, as for every write (`55000`), and `SET (a, b)
+  = (SELECT …)` with a volatile function, `DISTINCT` or a set operation.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
@@ -2133,11 +2144,16 @@ Refused by name rather than run in part:
   a superuser's, and only the server's administrator a session of another
   database (42501 otherwise). An unknown pid answers `f` with a warning. An
   ended native session answers 57P01 from then on; its socket closes when the
-  client leaves, or by the idle limit. The calls are refused (0A000), and
-  nobody is signalled, where it is not known which rows they are evaluated
-  for: in a `CASE`, a `COALESCE`, a `FILTER` or beside an `OR`, in a `WHERE`
-  beside a `LIMIT`, in an `ORDER BY` or a join's condition, and in a subquery
-  that is not read whole or stands beside a `WITH` that writes. In a `WHERE` they reach only rows the other
+  client leaves, or by the idle limit. A call is made for the rows the
+  statement reaches and no other, once for each session it names, in a `CASE`,
+  a `COALESCE`, a `FILTER`, beside an `OR`, in an `ORDER BY`, a `HAVING`, a
+  join's condition, a lateral item and a subquery too. The calls are refused
+  (0A000), and nobody is signalled, where the engine may read further than
+  PostgreSQL: in a subquery with a `FROM` of its own under a `CASE`, in a
+  `WHERE` or beside one, in a `WHERE` over a join or a partitioned table beside
+  a `LIMIT` without `ORDER BY`, in a lateral item beside a join, outside the
+  aggregates of a grouped `SELECT`, and with a timeout where it is not known
+  beforehand which rows they are made for. In a `WHERE` they reach only rows the other
   conditions take, whatever the order they are written in.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,

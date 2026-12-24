@@ -134,23 +134,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's generated columns.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<GeneratedColumn>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<GeneratedColumn> = Vec::new();
     if len < GENERATED_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; GENERATED_SIZE as usize];
     for i in 0..(len / GENERATED_SIZE) {
         let mut position = i * GENERATED_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -171,7 +167,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a record, superseding any earlier one for the same column.
@@ -529,6 +525,7 @@ const VOLATILE_CALLS: &[&str] = &[
     "currval",
     "lastval",
     "setval",
+    "rdb_signal_backend",
     "txid_current",
     "pg_current_xact_id",
     "current_setting",
@@ -563,10 +560,11 @@ pub(crate) fn is_volatile(expression: &str) -> bool {
 }
 
 /// Whether `expression` calls a function that moves a sequence (`nextval`,
-/// `setval`): a call with an effect, which nothing may make on the
+/// `setval`), or one that signals a session (`session_calls`): a call with an effect, which nothing may make on the
 /// statement's behalf before the statement makes it.
 pub(crate) fn moves_a_sequence(expression: &str) -> bool {
-    crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
+    crate::core::rql::session_calls::named_in(expression)
+        || crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
         && words_of(expression)
             .iter()
             .any(|(w, called)| *called && (w.eq_ignore_ascii_case("nextval") || w.eq_ignore_ascii_case("setval")))
@@ -962,7 +960,7 @@ mod tests {
         for text in ["pn + 1", "abs(-3)", "'nextval(''s'')'", "upper('random()')", "nextval", "random_seed + 1"] {
             assert!(!is_volatile(text), "{text}");
         }
-        for text in ["nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
+        for text in ["rdb_signal_backend('k', 0, (7)::bigint)", "nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
             assert!(moves_a_sequence(text), "{text}");
         }
         for text in ["currval('s')", "'nextval(''s'')'", "nextval", "interval '1 day'", "gen_random_uuid()"] {

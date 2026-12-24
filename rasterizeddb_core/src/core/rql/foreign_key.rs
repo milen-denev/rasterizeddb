@@ -640,15 +640,15 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 /// Every record of a table's sidecar, slot by slot: `None` for a slot that
 /// is unwritten (a record of zeros is an append a power cut kept the length
 /// of and dropped, `torn_tail::is_unwritten`) or unreadable.
-async fn read_records<S: StorageIO>(schema_io: &Arc<S>) -> Vec<Option<ForeignKeyRecord>> {
-    let io = schema_io.create_new(sidecar_name(schema_io)).await;
+async fn read_records<S: StorageIO>(schema_io: &Arc<S>) -> io::Result<Vec<Option<ForeignKeyRecord>>> {
+    let io = crate::core::torn_tail::open_sidecar(&**schema_io, sidecar_name(schema_io)).await?;
     let len = io.get_len().await;
     let count = len / FOREIGN_KEY_SIZE;
     let mut out = Vec::with_capacity(count as usize);
     let mut buffer = vec![0u8; FOREIGN_KEY_SIZE as usize];
     for i in 0..count {
         let mut position = i * FOREIGN_KEY_SIZE;
-        if io.read_data_into_buffer(&mut position, &mut buffer).await.is_err() {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         if crate::core::torn_tail::is_unwritten(&buffer) {
@@ -663,13 +663,13 @@ async fn read_records<S: StorageIO>(schema_io: &Arc<S>) -> Vec<Option<ForeignKey
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Reads a table's foreign keys.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<ForeignKey> {
-    let records = read_records(&schema_io).await;
-    assemble(&records, false).unwrap_or_default()
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> io::Result<Vec<ForeignKey>> {
+    let records = read_records(&schema_io).await?;
+    Ok(assemble(&records, false).unwrap_or_default())
 }
 
 /// Whether `raw`, a table's whole foreign-key sidecar, holds a live pair of

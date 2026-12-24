@@ -68,6 +68,8 @@ pub struct Table<S: StorageIO> {
     /// the same reason and with the same remedy — leave it out, and let the
     /// query say the table does not exist.
     pub schema_unreadable: bool,
+    /// Why, where `schema_unreadable` is set.
+    pub schema_unread_why: Option<String>,
     pub io_schema: Arc<S>,
     /// Everything that reads or writes rows. `None` on a partition shell
     /// ([`Table::partition_shell`]), whose rows live in its partitions: every
@@ -581,6 +583,7 @@ struct Assembly<'a, S: StorageIO> {
     stem: &'a str,
     schema: TableSchema,
     schema_unreadable: bool,
+    schema_unread_why: Option<String>,
     io_schema: Arc<S>,
     io_pointers: Arc<S>,
     io_rows: Arc<S>,
@@ -1376,6 +1379,7 @@ impl<S: StorageIO> Table<S> {
         Self {
             schema,
             schema_unreadable: false,
+            schema_unread_why: None,
             io_schema,
             data: None,
             in_place_column_updates: AtomicU64::new(0).into(),
@@ -1495,15 +1499,21 @@ impl<S: StorageIO> Table<S> {
         // table — and fabricating one both answers every later query wrongly
         // and *overwrites* whatever was still on disk.
         let mut schema_unreadable = false;
+        let mut schema_unread_why = None;
         let schema = {
-            if let Ok(schema) = TableSchema::load(io_schema.clone()).await {
+            let loaded = TableSchema::load(io_schema.clone()).await;
+            // Files that are there and could not be read are not written over.
+            let unread = loaded.as_ref().is_err_and(|e| !crate::core::torn_tail::says_no_schema(e));
+            if let Ok(schema) = loaded {
                 schema
-            } else if columns.is_empty() {
+            } else if columns.is_empty() || unread {
+                let why = loaded.err().map(|e| e.to_string()).unwrap_or_default();
                 error!(
                     "table '{}' was opened but its schema could not be read; it is left \
-                     unusable rather than answering queries with no columns",
-                    table_name
+                     unusable rather than answering queries with no columns: {}",
+                    table_name, why
                 );
+                schema_unread_why = Some(why);
                 schema_unreadable = true;
                 // Deliberately not saved: the bytes on disk are the only copy
                 // of the real schema, and a recovery that could not read them
@@ -1525,6 +1535,7 @@ impl<S: StorageIO> Table<S> {
                     Err(e) => {
                         error!("table '{}': its schema could not be written: {}", table_name, e);
                         schema_unreadable = true;
+                        schema_unread_why = Some(e.to_string());
                         TableSchema::new(table_name.to_string(), false)
                     }
                 }
@@ -1544,6 +1555,7 @@ impl<S: StorageIO> Table<S> {
             stem: table_name,
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             io_pointers,
             io_rows,
@@ -1654,6 +1666,7 @@ impl<S: StorageIO> Table<S> {
             stem: &physical,
             schema,
             schema_unreadable: false,
+            schema_unread_why: None,
             io_schema,
             io_pointers,
             io_rows,
@@ -1733,6 +1746,7 @@ impl<S: StorageIO> Table<S> {
             stem,
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             io_pointers,
             io_rows,
@@ -2301,6 +2315,7 @@ impl<S: StorageIO> Table<S> {
         Self {
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             data: Some(TableData {
                 seal,

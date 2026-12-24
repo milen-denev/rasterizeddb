@@ -450,6 +450,25 @@ async fn show_backups_says_what_each_backup_is_and_whether_the_copy_has_it() {
     site.reconnect(|_| {}).await.unwrap();
     assert!(site.service.copy_status().is_none());
     assert!(listed(&site.service).await.iter().all(|r| r.4 == Some(true)));
+
+    // One that takes the connection and says nothing holds the list up for a
+    // moment only, and each row says so.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let mut target = copy_target(&site.s3, "dr");
+    target.endpoint.port = port;
+    target.endpoint.host = "127.0.0.1".to_string();
+    site.reconnect(move |c| c.options.copy = Some(target)).await.unwrap();
+    let asked = std::time::Instant::now();
+    let rows = crate::core::rql::backup_exec::show_rows(&site.service).await;
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(!rows.is_empty());
+    for row in &rows {
+        let detail = String::from_utf8_lossy(row.columns[7].data.into_slice()).to_string();
+        assert!(detail.ends_with("; the second copy did not answer"), "{detail}");
+        assert!(row.columns[12].data.into_slice().is_empty(), "in_second_copy is NULL");
+    }
+    drop(silent);
     site.end();
 }
 

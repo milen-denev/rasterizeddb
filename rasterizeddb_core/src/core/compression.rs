@@ -466,22 +466,21 @@ pub mod sidecar {
     }
 
     /// Reads a table's dictionaries and registers each.
-    pub async fn load<S: StorageIO>(schema_io: &Arc<S>) {
-        let io = schema_io.create_new(crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX)).await;
+    pub async fn load<S: StorageIO>(schema_io: &Arc<S>) -> std::io::Result<()> {
+        let file = crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX);
+        let io = crate::core::torn_tail::open_sidecar(&**schema_io, file.clone()).await?;
         let len = io.get_len().await;
         if len == 0 {
-            return;
+            return Ok(());
         }
         let mut bytes = vec![0u8; len as usize];
-        if let Err(e) = io.read_data_into_buffer(&mut 0, &mut bytes).await {
-            log::error!("Could not read the compression dictionaries of {}: {}", schema_io.get_name(), e);
-            return;
-        }
+        io.read_data_into_buffer(&mut 0, &mut bytes).await.map_err(|e| crate::core::torn_tail::unread(&file, &e))?;
         for dictionary in parse(&bytes) {
             if let Err(e) = super::register(Arc::new(dictionary)) {
                 log::error!("{} ({})", e, schema_io.get_name());
             }
         }
+        Ok(())
     }
 
     /// Adds `dictionary`'s record to the statement's sidecar writes.

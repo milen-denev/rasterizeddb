@@ -480,11 +480,17 @@ fn mark_row(m: &backup::marks::BackupMark, archived: bool, restorable: bool) -> 
 }
 
 pub(crate) async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
-    let copied = service.copy_holds().await;
-    let manifest = service.manifest_snapshot().await;
+    use backup::copy::CopyHolds;
+    // Both at once: neither waits for the other.
+    let (copied, manifest) = tokio::join!(service.copy_holds(), service.manifest_snapshot());
     let in_copy = |keys: Vec<&str>| match &copied {
-        Some(held) => Cell::Flag(keys.iter().all(|key| held.contains(*key))),
-        None => Cell::Null,
+        CopyHolds::Objects(held) => Cell::Flag(keys.iter().all(|key| held.contains(*key))),
+        CopyHolds::NotConfigured | CopyHolds::Unknown(_) => Cell::Null,
+    };
+    // Said in the row, or its NULL would read as if there were no copy.
+    let silent = match &copied {
+        CopyHolds::Unknown(why) => format!("; {why}"),
+        _ => String::new(),
     };
     let sealed = |key: &str| backup::crypt::key_id_of(key).is_some();
     let mut out = Vec::with_capacity(manifest.snapshots.len() + manifest.segments.len());
@@ -499,7 +505,7 @@ pub(crate) async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
             Cell::Number(snapshot.uncompressed_bytes),
             Cell::Number(snapshot.compressed_bytes),
             Cell::Text(format!(
-                "{}{}{} files, zstd level {}, s3://{}/{}{}",
+                "{}{}{} files, zstd level {}, s3://{}/{}{}{silent}",
                 coverage_warning(snapshot),
                 reuse_note(snapshot),
                 snapshot.file_count,
@@ -526,7 +532,7 @@ pub(crate) async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
             Cell::Number(segment.uncompressed_bytes),
             Cell::Number(segment.compressed_bytes),
             Cell::Text(format!(
-                "{} segments, s3://{}/{}",
+                "{} segments, s3://{}/{}{silent}",
                 segment.segment_count,
                 service.config().bucket,
                 segment.key

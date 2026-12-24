@@ -11,6 +11,17 @@
 //! from which an open takes both again. A block
 //! that changed the schema is not prepared: its DDL copies and deferred
 //! drops are a commit-time step this does not carry.
+//!
+//! In a Raft group a transaction is prepared on the leader alone: another
+//! member learns of it when its commit is proposed. So the changes to be
+//! proposed are kept with it over a restart, only a leader that has applied
+//! all before it commits one, and a leader that lost its place and meets an
+//! entry of the group which the prepared transaction is in the way of rolls
+//! it back ([`Database::overtake_prepared`]): what a quorum committed cannot
+//! wait for a decision that may never come here, and the prepared changes
+//! were made to rows, or to a table, that are no longer as they were. Its
+//! global id stays until `ROLLBACK PREPARED`, and `COMMIT PREPARED` says
+//! what became of it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,6 +47,15 @@ struct Kept {
     savepoints: Vec<TxId>,
     #[serde(default)]
     locks: HeldLocks,
+    /// What it is to propose to its Raft group (`shard::capture::encode`, in
+    /// base64). Without it, prepared again after a restart, it committed on
+    /// this member alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes: Option<String>,
+    /// How the group's log ended it: committed or rolled back. Its outcome
+    /// by its id is forgotten in time, and this is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<bool>,
 }
 
 /// The lines of [`HELD_FILE`] in `dir`, by transaction. One may be of a
@@ -63,7 +83,7 @@ fn kept_in(dir: &std::path::Path) -> Result<Vec<Kept>, String> {
         .map(|tx| match held.remove(&tx) {
             Some(line) => serde_json::from_str(&line).map_err(|e| e.to_string()),
             // (Prepared by a server before 1.2.10.)
-            None => Ok(Kept { tx, savepoints: Vec::new(), locks: HeldLocks::default() }),
+            None => Ok(Kept { tx, savepoints: Vec::new(), locks: HeldLocks::default(), changes: None, ended: None }),
         })
         .collect()
 }
@@ -243,7 +263,8 @@ impl Database {
         let savepoints =
             self.transactions.prepare(tx).map_err(|e| format!("could not record the transaction prepared: {e}"))?;
         let locks = LockOwner::block(tx).map(|owner| self.row_locks.held_by(owner)).unwrap_or_default();
-        let line = serde_json::to_string(&Kept { tx, savepoints, locks }).map_err(|e| e.to_string())?;
+        let changes = self.changes_to_propose(tx);
+        let line = serde_json::to_string(&Kept { tx, savepoints, locks, changes, ended: None }).map_err(|e| e.to_string())?;
         // Read again under the lock: another session may have prepared, or
         // finished, since the check above. On an error here the caller
         // aborts the transaction, as it does when the file cannot be written.
@@ -278,10 +299,35 @@ impl Database {
             *self.prepared()?.get(gid).ok_or_else(missing)?
         };
         let _gate = GATE.read();
-        if commit {
+        let kept = self.kept(tx)?;
+        let by_the_group = kept.as_ref().and_then(|k| k.ended);
+        if by_the_group.is_some_and(|committed| committed != commit) {
+            return Err(if commit {
+                format!(
+                    "40001: prepared transaction \"{gid}\" was rolled back: the Raft group had committed a change it was in \
+                     the way of; ROLLBACK PREPARED removes its identifier"
+                )
+            } else {
+                format!("55000: prepared transaction \"{gid}\" was committed already")
+            });
+        }
+        if by_the_group.is_some() && self.transactions.outcome(tx) != TxOutcome::InProgress {
+            // Nothing is left of it but its line.
+        } else if commit {
+            #[cfg(feature = "sharding_raft")]
+            let changes = self.changes_kept(gid, tx, kept)?;
             crate::core::shard::clock::note_decided(self.id, tx, at);
-            let family = self.commit_written_transaction(tx).map_err(|e| e.to_string())?;
-            drop(family);
+            match self.commit_written_transaction(tx) {
+                Ok(family) => drop(family),
+                Err(e) => {
+                    // Still prepared, and to be committed another time.
+                    #[cfg(feature = "sharding_raft")]
+                    if self.transactions.outcome(tx) == TxOutcome::InProgress {
+                        crate::core::shard::capture::put_back(self.id, tx, changes);
+                    }
+                    return Err(e.to_string());
+                }
+            }
         } else {
             self.abort_transaction(tx);
             crate::core::shard::clock::note_undone(self.id, tx);
@@ -299,5 +345,146 @@ impl Database {
         self.save_prepared(&all)?;
         ended();
         Ok(tx)
+    }
+
+    /// What `tx`, being prepared, will propose to its Raft group; `None`
+    /// where there is no group.
+    #[cfg(feature = "sharding_raft")]
+    fn changes_to_propose(&self, tx: TxId) -> Option<String> {
+        use base64::Engine as _;
+        use crate::core::shard::capture;
+        if !capture::active() {
+            return None;
+        }
+        let members: Vec<(TxId, bool)> = self
+            .transactions
+            .family_of(tx)
+            .into_iter()
+            .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
+            .collect();
+        let ops = capture::ops_of(self.id, &members);
+        let command = capture::Command { origin_node: 0, origin_tx: tx, database: self.name.clone(), ops, cert: None, clock: 0 };
+        Some(base64::engine::general_purpose::STANDARD.encode(capture::encode(&command)))
+    }
+
+    #[cfg(not(feature = "sharding_raft"))]
+    fn changes_to_propose(&self, _tx: TxId) -> Option<String> {
+        None
+    }
+
+    /// What the prepared transaction `tx` keeps, if it is written down.
+    fn kept(&self, tx: TxId) -> Result<Option<Kept>, String> {
+        let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.prepared_path()?;
+        let mut held = held_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        held.remove(&tx).map(|line| serde_json::from_str(&line).map_err(|e| e.to_string())).transpose()
+    }
+
+    /// The changes `tx` proposes when it commits, which `kept` has over a
+    /// restart, made ready for it. Empty without a Raft group.
+    #[cfg(feature = "sharding_raft")]
+    fn changes_kept(&self, gid: &str, tx: TxId, kept: Option<Kept>) -> Result<Vec<crate::core::shard::capture::Op>, String> {
+        use base64::Engine as _;
+        use crate::core::shard::capture;
+        if !capture::active() {
+            return Ok(Vec::new());
+        }
+        let Some(changes) = kept.and_then(|k| k.changes) else {
+            // Committed here, it would be on no other member.
+            return Err(format!(
+                "55000: prepared transaction \"{gid}\" was prepared by a server that did not keep what it changed for its \
+                 Raft group; roll it back and run it again"
+            ));
+        };
+        let bytes = base64::engine::general_purpose::STANDARD.decode(changes).map_err(|e| format!("{HELD_FILE}: {e}"))?;
+        let ops = capture::decode(&bytes)?.ops;
+        // One buffer in the place of its savepoints' own.
+        for id in self.transactions.family_of(tx) {
+            capture::drop_ops(self.id, id);
+        }
+        capture::put_back(self.id, tx, ops.clone());
+        Ok(ops)
+    }
+
+    /// Rolls back the prepared transactions `in_the_way` says, for an entry
+    /// of the Raft group that waits for them (module docs), and answers
+    /// whether there was one. One a session is finishing is left to it.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn overtake_prepared(&self, in_the_way: impl Fn(TxId) -> bool) -> bool {
+        let mut ended = false;
+        for (gid, tx) in self.prepared().unwrap_or_default() {
+            if self.transactions.outcome(tx) == TxOutcome::InProgress && in_the_way(tx) {
+                ended |= self.end_by_the_group(&gid, tx, false);
+            }
+        }
+        ended
+    }
+
+    /// Commits `tx` where it is prepared here: its own commit came back in
+    /// the group's log, proposed by a session that did not see it applied.
+    /// Its rows are here already.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn commit_prepared_by_the_group(&self, tx: TxId) -> bool {
+        if self.transactions.outcome(tx) != TxOutcome::InProgress {
+            return false;
+        }
+        let Some((gid, _)) = self.prepared().unwrap_or_default().into_iter().find(|(_, id)| *id == tx) else { return false };
+        self.end_by_the_group(&gid, tx, true)
+    }
+
+    /// Whether `tx` is prepared here and not ended.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn is_prepared(&self, tx: TxId) -> bool {
+        self.transactions.outcome(tx) == TxOutcome::InProgress && self.prepared().unwrap_or_default().values().any(|id| *id == tx)
+    }
+
+    #[cfg(feature = "sharding_raft")]
+    fn end_by_the_group(&self, gid: &str, tx: TxId, commit: bool) -> bool {
+        let Ok(path) = self.prepared_path() else { return false };
+        let Some(_claim) = Finishing::claim(format!("{}\0{gid}", path.display())) else { return false };
+        if self.transactions.outcome(tx) != TxOutcome::InProgress {
+            return false;
+        }
+        let _gate = GATE.read();
+        // Written down first: after a crash in between, it is prepared still
+        // and the entry, met again, ends it again.
+        let noted = self.kept(tx).and_then(|kept| {
+            let mut kept = kept.unwrap_or(Kept { tx, savepoints: Vec::new(), locks: HeldLocks::default(), changes: None, ended: None });
+            kept.ended = Some(commit);
+            kept.changes = None;
+            let line = serde_json::to_string(&kept).map_err(|e| e.to_string())?;
+            let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut others = self.prepared()?;
+            others.remove(gid);
+            self.save_held(&others, &line)?;
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            crate::core::sync_path::sync_dir(dir).map_err(|e| e.to_string())
+        });
+        if let Err(e) = noted {
+            log::error!("prepared transaction \"{gid}\" of {} could not be ended for its Raft group: {e}", self.name);
+            return false;
+        }
+        if commit {
+            for id in self.transactions.family_of(tx) {
+                crate::core::shard::capture::drop_ops(self.id, id);
+            }
+            let family = self.family_of(tx);
+            drop(self.commit_family(tx, family));
+        } else {
+            log::warn!(
+                "prepared transaction \"{gid}\" of {} is rolled back: the Raft group committed a change that it is in the way of",
+                self.name
+            );
+            self.abort_transaction(tx);
+            crate::core::shard::clock::note_undone(self.id, tx);
+        }
+        if let Err(e) = self.transactions.flush_deferred().and_then(|()| self.sync_own_location()) {
+            log::error!("the end of prepared transaction \"{gid}\" of {} is not on disk yet: {e}", self.name);
+        }
+        if let Some(owner) = LockOwner::block(tx) {
+            self.row_locks.release_owner(owner);
+        }
+        crate::pgwire::prepared_advisory_ended(self, tx);
+        true
     }
 }
