@@ -123,6 +123,32 @@ async fn a_block_reads_the_rows_it_wrote_again() {
     }
 }
 
+/// The same of a time rounded to fewer digits, and of one that keeps them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_reads_the_times_it_rounded() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for using in storages() {
+        for (change, within) in [
+            ("ALTER v TYPE TIMESTAMP(3)", "2|2024-01-02 00:00:00.5 / 3|2024-01-01 13:00:00.123 / 4|2024-01-04 00:00:01"),
+            ("ALTER v TYPE TIMESTAMP(6)", "1|2024-01-01 11:00:00.123456 / 2|2024-01-01 12:00:00.123456 / 3|2024-01-01 13:00:00.123456"),
+        ] {
+            ok(&db, &mut b, "DROP TABLE IF EXISTS r").await;
+            ok(&db, &mut b, &format!("CREATE TABLE r (id INT PRIMARY KEY, v TIMESTAMP){using}")).await;
+            let rows = "INSERT INTO r VALUES (1, '2024-01-01 11:00:00.123456'), (2, '2024-01-01 12:00:00.123456'), (3, '2024-01-01 13:00:00.123456')";
+            ok(&db, &mut b, rows).await;
+            ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+            ok(&db, &mut a, "SELECT 1").await;
+            ok(&db, &mut b, "INSERT INTO r VALUES (4, '2024-01-04 00:00:00.9996')").await;
+            ok(&db, &mut b, "DELETE FROM r WHERE id = 1").await;
+            ok(&db, &mut b, "UPDATE r SET v = '2024-01-02 00:00:00.5' WHERE id = 2").await;
+            ok(&db, &mut a, &format!("ALTER TABLE r {change}")).await;
+            assert_eq!(read(&db, &mut a, ALL).await, within, "{change}{using}");
+            ok(&db, &mut a, "COMMIT").await;
+        }
+    }
+}
+
 /// Breaks when a program that uses the engine without a session keeps the
 /// first changes of a statement that failed at a later one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

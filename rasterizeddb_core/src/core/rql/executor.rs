@@ -26958,6 +26958,19 @@ async fn retype_array(
     Ok(())
 }
 
+/// Whether a time column's values of the declared precision `had` may be
+/// others in `wanted`: fewer digits, or other interval fields.
+fn rounds_times(had: Option<crate::core::rql::type_modifier::TextTypmod>, wanted: Option<crate::core::rql::type_modifier::TextTypmod>) -> bool {
+    use crate::core::rql::type_modifier::{INTERVAL_FIELDS_SHIFT, PRECISION_DIGITS, TextTypmod};
+    match (had, wanted) {
+        (_, None) => false,
+        (Some(TextTypmod::Precision(h)), Some(TextTypmod::Precision(w))) => {
+            w & PRECISION_DIGITS < h & PRECISION_DIGITS || w >> INTERVAL_FIELDS_SHIFT != h >> INTERVAL_FIELDS_SHIFT
+        }
+        _ => true,
+    }
+}
+
 /// What `ALTER COLUMN column TYPE declared` changes about a text column's
 /// declared length (`type_modifier::TextTypmod`), which shares text's
 /// storage: the marker records to write, after the stored values have been
@@ -26997,16 +27010,7 @@ async fn text_type_change(
         if wanted == had {
             return Ok(Vec::new());
         }
-        let narrower = match (had, wanted) {
-            (_, None) => false,
-            // Fewer digits, or other interval fields, change stored values.
-            (Some(TextTypmod::Precision(h)), Some(TextTypmod::Precision(w))) => {
-                use type_modifier::{INTERVAL_FIELDS_SHIFT, PRECISION_DIGITS};
-                w & PRECISION_DIGITS < h & PRECISION_DIGITS || w >> INTERVAL_FIELDS_SHIFT != h >> INTERVAL_FIELDS_SHIFT
-            }
-            _ => true,
-        };
-        if row_count > 0 && narrower {
+        if row_count > 0 && rounds_times(had, wanted) {
             let column = format!("\"{}\"", field.name.replace('"', "\"\""));
             let sql = format!("UPDATE {table_name} SET {column} = CAST({column} AS {})", declared.trim());
             let purpose = recognize_query_purpose(&sql)
@@ -28891,20 +28895,29 @@ fn writes_every_row(database: &Database, schema: &crate::core::row::schema::Tabl
             if using.is_some_and(|at| !using_is_the_column(declared[at + "USING".len()..].trim(), &field.name)) {
                 return true;
             }
-            let declared = declared[..using.unwrap_or(declared.len())].trim();
+            let declared = &declared[..using.unwrap_or(declared.len())];
+            let declared = declared[..crate::core::rql::join::find_keyword(declared, "COLLATE", 0).unwrap_or(declared.len())].trim();
             let words: Vec<&str> = declared.split_whitespace().collect();
             let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words) else { return true };
             let from = field.literal_type();
             let stamps = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
-            if to != from {
-                return !(stamps(&to) && stamps(&from) && crate::core::session_zone::current().is_utc());
+            if to != from && !(stamps(&to) && stamps(&from) && crate::core::session_zone::current().is_utc()) {
+                return true;
             }
             match to {
+                // (Their values are rounded by an UPDATE.)
+                DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL => {
+                    let to = type_modifier::parse_time_precision(declared).and_then(Result::ok);
+                    to != field.text_typmod() && rounds_times(field.text_typmod(), to)
+                }
                 DbType::STRING => {
-                    let to = type_modifier::parse_text_typmod(declared).and_then(Result::ok);
+                    let to = type_modifier::parse_text_typmod(declared)
+                        .and_then(Result::ok)
+                        .or_else(|| type_modifier::parse_catalogue_type(declared));
                     match (field.text_typmod(), to) {
-                        (a, b) if a == b => false,
-                        (Some(TextTypmod::Bpchar(_)), _) | (_, Some(TextTypmod::Bpchar(_))) => true,
+                        (a, b) if a == b => type_modifier::is_legacy_bpchar(&field.name, &schema.type_modifiers),
+                        // (`Precision`: a `name` or a `"char"`.)
+                        (Some(TextTypmod::Bpchar(_) | TextTypmod::Precision(_)), _) | (_, Some(TextTypmod::Bpchar(_))) => true,
                         (_, None | Some(TextTypmod::Varchar(0))) => false,
                         (Some(TextTypmod::Varchar(had)), Some(TextTypmod::Varchar(now))) => had == 0 || now < had,
                         _ => true,
