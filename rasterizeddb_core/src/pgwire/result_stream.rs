@@ -223,7 +223,7 @@ where
     match send_serialized_rows(stream, columns, under.scales.as_deref(), rows, result_formats).await {
         Ok(()) => Ok(count),
         Err(e) => Err(match CellDecodeError::of(&e) {
-            Some(bad) => Stopped::Damaged("XX001", bad.to_string()),
+            Some(bad) => Stopped::Damaged(bad.sqlstate(), bad.to_string()),
             None => match cursors::refused(&e) {
                 Some((code, message)) => Stopped::Damaged(code, message),
                 None => Stopped::Io(e),

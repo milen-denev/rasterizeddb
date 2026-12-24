@@ -30,6 +30,9 @@ pub const OID_INT2: i32 = 21;
 pub const OID_INT4: i32 = 23;
 pub const OID_TEXT: i32 = 25;
 pub const OID_OID: i32 = 26;
+pub const OID_XID: i32 = 28;
+pub const OID_CID: i32 = 29;
+pub const OID_XID8: i32 = 5069;
 pub const OID_FLOAT4: i32 = 700;
 pub const OID_FLOAT8: i32 = 701;
 pub const OID_BPCHAR: i32 = 1042;
@@ -83,7 +86,7 @@ pub fn oid_to_db_type(oid: i32) -> Option<DbType> {
         OID_BOOL => DbType::BOOL,
         OID_INT2 => DbType::I16,
         OID_INT4 | OID_OID => DbType::I32,
-        OID_INT8 => DbType::I64,
+        OID_INT8 | OID_XID | OID_CID | OID_XID8 => DbType::I64,
         OID_FLOAT4 => DbType::F32,
         OID_FLOAT8 => DbType::F64,
         OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_BYTEA => DbType::STRING,
@@ -150,7 +153,7 @@ pub fn statement_select_items_text(sql: &str, oids: &[i32]) -> Option<String> {
 /// here.
 fn statement_stand_in(oid: i32) -> Option<&'static str> {
     Some(match oid {
-        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_XID | OID_CID | OID_XID8 | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
         OID_BOOL => "t",
         0 | OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR => "1",
         OID_DATE => "2000-01-01",
@@ -1529,7 +1532,7 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             push_quoted_literal(out, text.trim());
             out.push_str(if oid == OID_FLOAT4 { "::real" } else { "::float8" });
         }
-        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC => {
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_XID | OID_CID | OID_XID8 | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC => {
             // Numeric shapes pass through; anything else is quoted so a
             // malformed value fails as a value rather than as syntax.
             if is_numeric_literal(text) {
@@ -1592,8 +1595,10 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         }
         .to_string()),
         OID_INT2 => Ok(be_i16(raw)?.to_string()),
-        OID_INT4 | OID_OID => Ok(be_i32(raw)?.to_string()),
-        OID_INT8 => Ok(be_i64(raw)?.to_string()),
+        OID_INT4 => Ok(be_i32(raw)?.to_string()),
+        // They have no sign.
+        OID_OID | OID_XID | OID_CID => Ok((be_i32(raw)? as u32).to_string()),
+        OID_INT8 | OID_XID8 => Ok(be_i64(raw)?.to_string()),
         // Typed, as a text-format one is (`push_text_param_literal`).
         OID_FLOAT4 => Ok(format!(
             "'{}'::real",
@@ -1815,6 +1820,9 @@ pub(crate) fn array_element_oid(oid: i32) -> Option<i32> {
         1002 => OID_CHAR,
         1003 => OID_NAME,
         1028 => OID_OID,
+        1011 => OID_XID,
+        1012 => OID_CID,
+        271 => OID_XID8,
         199 => OID_JSON,
         3807 => OID_JSONB,
         1041 => OID_INET,

@@ -203,10 +203,17 @@ are `bigint` and `text`, so:
   COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
   declared `"char"`;
 - a constant that is no `oid` is refused (22003, 22P02), as is a sign before
-  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), but a computed value
-  past 32 bits is not in the text form (in the binary form it is, XX001);
-- `x::regclass` and the other `reg` types but `regtype` are described as
-  `text`, and `xmin` is a `bigint`: a row's version here has more than 32 bits;
+  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), and a computed value past
+  32 bits where it is sent (22003). One that is only compared is not refused,
+  and a `bigint` below zero is taken as an `integer` is;
+- `xid`, `cid` and `xid8` are described so too, and `xmin` as an `xid`: a row's
+  version here has more than 32 bits, of which a client reads, and compares
+  with, the lower 32;
+- `regclass`, `regtype` and `regnamespace` are described so, four bytes in the
+  binary form. `regproc`, `regprocedure` and `regrole` are described as `text`,
+  and so are their arrays. An array of a `reg` type is names where it is shown
+  and oids where it is compared; given to a function it is refused (0A000)
+  until it is cast on to `oid[]` or `text[]`;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 

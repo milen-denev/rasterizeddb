@@ -1825,14 +1825,12 @@ impl<'a> Pass<'a> {
         ty.filter(|_| self.wire && unnamed).and_then(wire_types::cast_name)
     }
 
-    /// Refuses a constant cast to `oid`, the type `ty`, that is none.
+    /// Refuses a constant cast to `ty`, `oid` or a type like it, that is none.
     fn is_an_oid(&self, prim: &Prim, ty: Option<usize>) -> Read<()> {
-        if !self.checks || !ty.is_some_and(wire_types::is_oid) {
-            return Ok(());
-        }
+        let Some(ty) = ty.filter(|ty| self.checks && wire_types::is_unsigned(*ty)) else { return Ok(()) };
         let refusal = match &prim.kind {
-            Kind::Literal(text) if prim.ty == Some(wire_types::UNKNOWN) => wire_types::no_oid(text, true),
-            Kind::Other if prim.ty.is_some() => wire_types::no_oid(&self.sql[prim.span.clone()], false),
+            Kind::Literal(text) if prim.ty == Some(wire_types::UNKNOWN) => wire_types::no_oid(text, true, ty),
+            Kind::Other if prim.ty.is_some() => wire_types::no_oid(&self.sql[prim.span.clone()], false, ty),
             _ => None,
         };
         refusal.map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))

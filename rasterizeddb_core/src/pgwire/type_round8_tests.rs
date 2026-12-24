@@ -3,7 +3,10 @@
 //! that is not there. Every answer is PostgreSQL 18's, written as in
 //! `type_round_tests`.
 
+use super::feature_round_tests::{db, ok};
+use super::owner_tests::session;
 use super::type_round_tests::{answers, once_in, storages};
+use super::wire_type_tests::{binary, simple};
 
 const PADDED: &[&str] = &[
     "CREATE TABLE ch (id int, c char(4), d char(6), v varchar(6), t text){u}",
@@ -51,7 +54,7 @@ async fn a_char_keeps_its_blanks_through_a_query() {
 
 const CAST_ARRAYS: &[&str] = &[
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
-    "CREATE TABLE an (id int PRIMARY KEY, k bigint, t text, m mood, e text){u}",
+    "CREATE TABLE an (id int, k bigint, t text, m mood, e text){u}",
     "INSERT INTO an VALUES (1, 1, '1', 'sad', 'sad'), (2, 4, '4', 'ok', 'ok'), (3, 9, 'x--y', 'happy', 'happy')",
 ];
 
@@ -83,4 +86,96 @@ async fn any_of_a_cast_array_compares_each_value() {
         ("SELECT a.id, b.id FROM an a JOIN an b ON a.id = ANY (ARRAY[b.k]::int[]) ORDER BY a.id", "1|1"),
     ])
     .await;
+}
+
+const REG_ROWS: &[&str] = &[
+    "CREATE TABLE rt (id int, b bigint){u}",
+    "INSERT INTO rt VALUES (5, 5000000000), (7, -1)",
+];
+
+/// `xid`, `cid` and `xid8`, arrays of the `reg` types, and an `oid` past 32 bits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn casts_to_the_types_of_the_catalogues() {
+    answers(REG_ROWS, &[
+        ("SELECT '{5}'::xid[]", "{5}"),
+        ("SELECT '{5,NULL}'::cid[], '5'::xid, '5'::cid, '5'::xid8, '{7}'::xid8[]", "{5,NULL}|5|5|5|{7}"),
+        ("SELECT '{rt}'::regclass[]", "{rt}"),
+        ("SELECT '{rt,pg_class}'::regclass[], ARRAY['rt'::regclass], ARRAY['rt']::regclass[]", "{rt,pg_class}|{rt}|{rt}"),
+        ("SELECT '{int4,text}'::regtype[], '{public}'::regnamespace[]", "{integer,text}|{public}"),
+        ("SELECT '{lower(text)}'::regprocedure[], '{now}'::regproc[]", "{lower(text)}|{now}"),
+        ("SELECT '{nosuch}'::regclass[]", "!42P01 relation \"nosuch\" does not exist"),
+        ("SELECT '{nosuch}'::regtype[]", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT '{x}'::xid[]", "!22P02 invalid input syntax for type xid: \"x\""),
+        ("SELECT ('{rt}'::regclass[])[1]", "rt"),
+        ("SELECT count(*) FROM pg_class WHERE oid = ANY ('{rt}'::regclass[])", "1"),
+        ("SELECT relname FROM pg_class WHERE oid = ANY (ARRAY['rt']::regclass[])", "rt"),
+        ("SELECT ('{rt}'::regclass[])[1]::oid = 'rt'::regclass::oid", "t"),
+        ("SELECT '{rt}'::regclass[]::oid[] = ARRAY['rt'::regclass::oid]", "t"),
+        ("SELECT '{23,25}'::oid[]::regtype[]", "{integer,text}"),
+        ("SELECT '5'::xid = '5'::xid, '{4294967295}'::xid[], '-1'::xid", "t|{4294967295}|4294967295"),
+        ("SELECT b::oid FROM rt WHERE id = 5", "!22003 OID out of range"),
+        ("SELECT (id + 5000000000)::oid FROM rt", "!22003 OID out of range"),
+        ("SELECT (id - 8)::oid FROM rt ORDER BY id", "4294967293 / 4294967295"),
+        ("SELECT CAST(b AS oid) FROM rt WHERE id = 5", "!22003 OID out of range"),
+        ("SELECT (5000000000)::oid", "!22003 OID out of range"),
+        ("SELECT 4294967295::oid, (4294967295 + 0)::oid, 4294967296::oid", "!22003 OID out of range"),
+        ("SELECT 'public'::regnamespace", "public"),
+        ("SELECT 'pg_catalog'::regnamespace::oid", "11"),
+        ("SELECT 'public'::regnamespace::oid = (SELECT oid FROM pg_namespace WHERE nspname = 'public')", "t"),
+        ("SELECT 'nosuch'::regnamespace", "!3F000 schema \"nosuch\" does not exist"),
+        ("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname = 'rt'", "1"),
+        ("SELECT '5x'::xid", "!22P02 invalid input syntax for type xid: \"5x\""),
+        ("SELECT '99999999999'::cid", "!22003 value \"99999999999\" is out of range for type cid"),
+        ("SELECT 5::xid", "!42846 cannot cast type integer to xid"),
+        ("SELECT 'r8t_nosuch'::regrole", "!42704 role \"r8t_nosuch\" does not exist"),
+    ])
+    .await;
+}
+
+/// What these are described as, and their binary form: four bytes, the oid of
+/// what a `reg` type names. A row's version is read and compared as 32 bits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_types_of_the_catalogues_are_described_and_sent_as_themselves() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rx (id int PRIMARY KEY, b bigint)").await;
+    ok(&db, &mut s, "INSERT INTO rx VALUES (1, 5000000000)").await;
+    let mut wrong = Vec::new();
+    let table = format!("{:08x}", crate::core::rql::catalog_model::regclass_oid("rx"));
+    let index = format!("{:08x}", crate::core::rql::catalog_model::index_oid("rx", "rx_pkey"));
+    let array = format!("0000000100000000000008 9d0000000100000001000000 04{table}").replace(' ', "");
+    for (sql, described, bytes) in [
+        ("SELECT '5'::xid, '7'::cid, '9'::xid8", "xid 28, cid 29, xid8 5069", "00000005 00000007 0000000000000009".to_string()),
+        ("SELECT 'rx'::regclass, 'pg_class'::regclass AS c", "regclass 2205, c 2205", format!("{table} 000004eb")),
+        ("SELECT 'rx_pkey'::regclass", "regclass 2205", index),
+        ("SELECT '{rx}'::regclass[]", "regclass 2210", array),
+        ("SELECT 'public'::regnamespace", "regnamespace 4089", "00000898".to_string()),
+        ("SELECT b::oid FROM rx", "ERROR", String::new()),
+    ] {
+        for what in [b'S', b'P'] {
+            let (said, got) = binary(&db, &mut s, sql, what).await;
+            let same = if described == "ERROR" { said.contains("22003") } else { said == described && got == bytes };
+            if !same {
+                wrong.push(format!("[{}] {sql}\n  expected {described} {bytes}\n  got      {said} {got}", what as char));
+            }
+        }
+    }
+    ok(&db, &mut s, "UPDATE rx SET b = 1").await;
+    let (described, shown) = simple(&db, &mut s, "SELECT xmin FROM rx").await;
+    let digits: String = shown.as_bytes().chunks(2).filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).map(char::from).collect();
+    if described != "xmin 28" || digits.parse::<u32>().is_err() {
+        wrong.push(format!("xmin: {described} {digits}"));
+    }
+    for (sql, expected) in [
+        (format!("SELECT id FROM rx WHERE xmin = {digits}"), "31"),
+        (format!("SELECT id FROM rx WHERE xmin::text = '{digits}'"), "31"),
+        (format!("SELECT id FROM rx WHERE xmin <> {digits}"), ""),
+        ("SELECT a.id FROM rx a JOIN rx b ON a.xmin = b.xmin".to_string(), "31"),
+    ] {
+        let (_, got) = simple(&db, &mut s, &sql).await;
+        if got != expected {
+            wrong.push(format!("{sql}\n  expected {expected}\n  got      {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

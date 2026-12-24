@@ -47,7 +47,12 @@ const INT2: i32 = 21;
 const INT4: i32 = 23;
 const TEXT: i32 = 25;
 const OID: i32 = 26;
+const XID: i32 = 28;
+const CID: i32 = 29;
+const XID8: i32 = 5069;
+const REGCLASS: i32 = 2205;
 const REGTYPE: i32 = 2206;
+const REGNAMESPACE: i32 = 4089;
 const BPCHAR: i32 = 1042;
 const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
@@ -61,6 +66,12 @@ const ARRAYS: &[(i32, i32)] = &[
     (1007, INT4),
     (1009, TEXT),
     (1028, OID),
+    (1011, XID),
+    (1012, CID),
+    (271, XID8),
+    (2210, REGCLASS),
+    (2211, REGTYPE),
+    (4090, REGNAMESPACE),
     (1014, BPCHAR),
     (1015, VARCHAR),
     (1231, NUMERIC),
@@ -196,6 +207,7 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
     match word {
         "current_user" | "current_role" | "session_user" | "user" | "current_catalog" | "current_schema" if alone => typed(NAME, -1),
         "tableoid" => typed(OID, -1),
+        "xmin" => typed(XID, -1),
         _ => None,
     }
 }
@@ -205,6 +217,9 @@ pub(crate) fn of_word(word: &str, alone: bool) -> Option<usize> {
 pub(crate) fn cast_name(ty: usize) -> Option<&'static str> {
     match (ty & ARRAY, oid(ty)) {
         (0, OID) => Some("oid"),
+        (0, XID) => Some("xid"),
+        (0, CID) => Some("cid"),
+        (0, XID8) => Some("xid8"),
         (0, NAME) => Some("name"),
         (0, CHAR) => Some("char"),
         _ => None,
@@ -215,18 +230,36 @@ pub(crate) fn is_oid(ty: usize) -> bool {
     ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == OID
 }
 
-/// What PostgreSQL refuses the constant `text` for as an `oid`, a string
-/// (`quoted`) or a number.
-pub(crate) fn no_oid(text: &str, quoted: bool) -> Option<user_types::Refusal> {
+/// Whether `ty` is an `oid` or another of the numbers without a sign, or an
+/// array of them: a constant cast to one is looked at ([`no_oid`]).
+pub(crate) fn is_unsigned(ty: usize) -> bool {
+    ty != UNKNOWN && matches!(oid(ty & !ARRAY), OID | XID | CID | XID8)
+}
+
+/// What PostgreSQL refuses the constant `text` for as a value of `ty`, one of
+/// [`is_unsigned`]: a string (`quoted`) or a number.
+pub(crate) fn no_oid(text: &str, quoted: bool, ty: usize) -> Option<user_types::Refusal> {
+    if ty & ARRAY != 0 {
+        // (Text that is no array is the engine's to refuse.)
+        let parsed = crate::core::value_codec::parse_nested_array(text).filter(|_| quoted)?;
+        return parsed.elements.iter().flatten().find_map(|element| no_oid(element, true, ty & !ARRAY));
+    }
+    let name = cast_name(ty)?;
+    if !quoted && name != "oid" {
+        let of = constant(text.trim_matches(['(', ')', ' '])).and_then(shown)?;
+        return Some(user_types::refusal("42846", format!("cannot cast type {of} to {name}")));
+    }
     let bare = if quoted { text.trim() } else { text.trim_matches(['(', ')', ' ']) };
     let digits = if quoted { bare.trim_start_matches(['-', '+']) } else { bare };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         // (A `0x1F` is one too, in a string.)
-        let none = quoted && !digits.starts_with(|c: char| c.is_ascii_digit());
-        return none.then(|| user_types::refusal("22P02", format!("invalid input syntax for type oid: \"{text}\"")));
+        let other = digits.as_bytes().get(..2).is_some_and(|w| w[0] == b'0' && matches!(w[1].to_ascii_lowercase(), b'x' | b'o' | b'b'));
+        let none = quoted && !other;
+        return none.then(|| user_types::refusal("22P02", format!("invalid input syntax for type {name}: \"{text}\"")));
     }
-    let fits = bare.parse::<i64>().is_ok_and(|n| u32::try_from(n).is_ok() || i32::try_from(n).is_ok());
-    let message = if quoted { format!("value \"{text}\" is out of range for type oid") } else { "OID out of range".to_string() };
+    // (An `xid8` is a `bigint` here, which refuses what it does not hold.)
+    let fits = name == "xid8" || bare.parse::<i64>().is_ok_and(|n| u32::try_from(n).is_ok() || i32::try_from(n).is_ok());
+    let message = if quoted { format!("value \"{text}\" is out of range for type {name}") } else { "OID out of range".to_string() };
     (!fits).then(|| user_types::refusal("22003", message))
 }
 
@@ -240,7 +273,12 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
         "char" if quoted => typed(CHAR, -1),
         "name" => typed(NAME, -1),
         "oid" => typed(OID, -1),
+        "xid" => typed(XID, -1),
+        "cid" => typed(CID, -1),
+        "xid8" => typed(XID8, -1),
         "regtype" => typed(REGTYPE, -1),
+        "regclass" => typed(REGCLASS, -1),
+        "regnamespace" => typed(REGNAMESPACE, -1),
         "text" => typed(TEXT, -1),
         "varchar" => typed(VARCHAR, length()?),
         "timestamp" | "timestamptz" | "time" | "timetz" => {
@@ -384,7 +422,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     let has = |word: &str| contains_ignore_ascii_case(sql, word.as_bytes());
     let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
     let extreme = has("max") || has("min");
-    if casts_a_constant_to_oid(sql) || has(" as oid") {
+    if casts_a_constant_to_oid(sql) || has(" as oid") || has(" as xid") || has(" as cid") {
         return true;
     }
     if !sql.contains(['=', '<', '>'])
@@ -419,6 +457,9 @@ fn casts_a_constant_to_oid(sql: &str) -> bool {
         let (before, after) = (rest[..at].trim_end(), rest[at + 2..].trim_start());
         rest = &rest[at + 2..];
         let after = after.strip_prefix("pg_catalog.").unwrap_or(after);
+        if ["xid", "cid"].iter().any(|ty| after.get(..3).is_some_and(|word| word.eq_ignore_ascii_case(ty))) {
+            return true;
+        }
         if !after.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("oid")) {
             continue;
         }
@@ -497,7 +538,7 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     let kept = || KEEP.iter().any(|word| contains_ignore_ascii_case(rest, word));
     (open(&[25, 1009, 1042, 1231, 1700, 1083, 1114, 1184, 1266]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
         || (open(&[20, 25]) && super::type_modifier::has_catalogue_columns())
-        || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"pg_") || !views::names_no_view(database, sql)))
+        || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"xid") || has(b"cid") || has(b"xmin") || has(b"pg_") || !views::names_no_view(database, sql)))
 }
 
 /// The types of `fields`, what `sql` puts out, that are not the engine's own.
@@ -578,7 +619,7 @@ pub(crate) fn named_by_the_engine(name: &str) -> bool {
 /// Whether [`cast_names`] may find a name in `sql`: one of the types
 /// [`cast_name`] has a name for is written in it.
 pub(crate) fn may_name_a_cast(sql: &str) -> bool {
-    sql.len() <= LONGEST && ["oid", "name", "char"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
+    sql.len() <= LONGEST && ["oid", "name", "char", "xid", "cid"].iter().any(|word| contains_ignore_ascii_case(sql, word.as_bytes()))
 }
 
 /// The names of `fields` that casts to a type of the catalogues give
@@ -593,8 +634,9 @@ pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &st
 /// when it says nothing more, or is another kind of value.
 fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
-        (25, CHAR | NAME | BPCHAR | VARCHAR | REGTYPE) | (20 | 23, OID) => *own != DbType::U8,
-        (1009, 1002 | 1003 | 1014 | 1015) | (1007 | 1016, 1028) => true,
+        (25, CHAR | NAME | BPCHAR | VARCHAR | REGTYPE | REGCLASS | REGNAMESPACE) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
+        (20, XID8) | (1016, 271) => true,
+        (1009, 1002 | 1003 | 1014 | 1015 | 2210 | 2211 | 4090) | (1007 | 1016, 1028 | 1011 | 1012) => true,
         (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
         (2249 | 2287, oid) => is_row(oid),
@@ -608,7 +650,7 @@ pub(crate) fn size(oid: i32, own: &DbType) -> i16 {
     match oid {
         CHAR => 1,
         NAME => 64,
-        OID | REGTYPE => 4,
+        OID | XID | CID | REGTYPE | REGCLASS | REGNAMESPACE => 4,
         _ => own.pg_type_size(),
     }
 }
@@ -714,52 +756,86 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
 /// Whether a value described as `oid` differs, in the binary form, from what
 /// the engine writes for its own type.
 pub(crate) fn differs_in_binary(oid: i32) -> bool {
-    matches!(oid, CHAR | OID | REGTYPE | 1002 | 1003 | 1014 | 1015 | 1028) || is_row(oid)
+    matches!(
+        oid,
+        CHAR | OID | XID | CID | REGTYPE | REGCLASS | REGNAMESPACE | 1002 | 1003 | 1014 | 1015 | 1028 | 1011 | 1012 | 271 | 2210 | 2211 | 4090
+    ) || is_row(oid)
 }
 
-/// Makes the cell at `at` of `frame`, the text of a value described as an
-/// `oid`, one: below zero it is counted from the top, as `oid` has no sign.
-pub(crate) fn write_oid_text(frame: &mut Vec<u8>, at: usize) {
+/// What a value cannot be sent as the type it was described with for.
+pub(crate) type Unsent = (&'static str, String);
+
+fn out_of_range(oid: i32) -> Unsent {
+    let message = if matches!(oid, OID | 1028) { "OID out of range" } else { "a value is out of range for its type" };
+    ("22003", message.to_string())
+}
+
+/// Makes the cell at `at` of `frame`, the text of a value described as the
+/// type `ty`, an `oid` or an `xid`, one: below zero it is counted from the
+/// top, as they have no sign.
+pub(crate) fn write_oid_text(ty: i32, frame: &mut Vec<u8>, at: usize) -> Result<(), Unsent> {
     let data = at + 4;
-    if frame.get(data) != Some(&b'-') {
-        return;
+    // Nine digits always fit.
+    if frame.len() - data < 10 && frame.get(data) != Some(&b'-') {
+        return Ok(());
     }
-    let below = std::str::from_utf8(&frame[data..]).ok().and_then(|text| text.parse::<i32>().ok());
-    if let Some(below) = below {
-        let text = (below as u32).to_string();
-        frame.truncate(data);
-        frame.extend_from_slice(text.as_bytes());
-        frame[at..data].copy_from_slice(&(text.len() as i32).to_be_bytes());
-    }
+    let Some(value) = std::str::from_utf8(&frame[data..]).ok().and_then(|text| text.parse::<i64>().ok()) else { return Ok(()) };
+    let text = short_oid(ty, value.to_be_bytes()).map(u32::from_be_bytes).ok_or_else(|| out_of_range(ty))?.to_string();
+    frame.truncate(data);
+    frame.extend_from_slice(text.as_bytes());
+    frame[at..data].copy_from_slice(&(text.len() as i32).to_be_bytes());
+    Ok(())
 }
 
 /// Whether `oid` is the type `oid`, whose text may differ from a `bigint`'s.
 pub(crate) fn unsigned_text(oid: i32) -> bool {
-    oid == OID
+    matches!(oid, OID | XID | CID)
 }
 
 /// Makes the cell at `at` of `frame`, its length and its value in the binary
-/// form of the engine's type, one of the type `oid`. `false` when the value
-/// does not fit.
-pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
+/// form of the engine's type, one of the type `oid`. `relation` gives the oid
+/// of a relation by the name `regclass` prints.
+pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, relation: &dyn Fn(&str) -> Option<u32>) -> Result<(), Unsent> {
     let data = at + 4;
-    let Some(length) = frame.get(at..data).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes) else { return true };
+    let Some(length) = frame.get(at..data).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes) else { return Ok(()) };
     // A NULL.
     if length < 0 {
-        return true;
+        return Ok(());
     }
+    // The four bytes of the value `text` of a type that prints a name.
+    let of_name = |ty: i32, text: &[u8]| -> Result<[u8; 4], Unsent> {
+        let text = String::from_utf8_lossy(text);
+        let found = match ty {
+            _ if text == "-" => Some(0),
+            REGTYPE => Some(type_named(&text)),
+            _ if text.bytes().all(|b| b.is_ascii_digit()) => text.parse::<u32>().ok(),
+            REGNAMESPACE => match &*text {
+                "pg_catalog" => Some(catalog_model::NS_CATALOG as u32),
+                "public" => Some(catalog_model::NS_PUBLIC as u32),
+                "information_schema" => Some(catalog_model::NS_INFORMATION_SCHEMA as u32),
+                _ => None,
+            },
+            _ => relation(&text),
+        };
+        found.map(u32::to_be_bytes).ok_or_else(|| ("0A000", format!("the oid of \"{text}\" is not known here: read it as text")))
+    };
     match oid {
-        OID if length == 8 => match frame[data..].try_into().ok().and_then(short_oid) {
-            Some(short) => {
-                frame.truncate(data);
-                frame.extend_from_slice(&short);
-            }
-            None => return false,
-        },
-        REGTYPE => {
-            let ty = String::from_utf8_lossy(&frame[data..]).into_owned();
+        OID | XID | CID if length == 8 => {
+            let value = frame[data..].try_into().map_err(|_| out_of_range(oid))?;
+            let short = short_oid(oid, value).ok_or_else(|| out_of_range(oid))?;
             frame.truncate(data);
-            frame.extend_from_slice(&type_named(&ty).to_be_bytes());
+            frame.extend_from_slice(&short);
+        }
+        REGTYPE | REGCLASS | REGNAMESPACE => {
+            let short = of_name(oid, &frame[data..])?;
+            frame.truncate(data);
+            frame.extend_from_slice(&short);
+        }
+        2210 | 2211 | 4090 if element_oid(frame, data) == Some(TEXT) => {
+            let ty = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(REGTYPE, |(_, element)| *element);
+            let array = short_elements(&frame[data..], ty, &|text| of_name(ty, text))?;
+            frame.truncate(data);
+            frame.extend_from_slice(&array);
         }
         // One byte, a zero for the empty one.
         CHAR => {
@@ -768,14 +844,14 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
                 frame.push(0);
             }
         }
-        1028 if element_oid(frame, data) == Some(INT8) => match short_oids(&frame[data..]) {
-            Some(array) => {
-                frame.truncate(data);
-                frame.extend_from_slice(&array);
-            }
-            None => return false,
-        },
-        1002 | 1003 | 1014 | 1015 | 1028 if element_oid(frame, data).is_some() => {
+        1028 | 1011 | 1012 if element_oid(frame, data) == Some(INT8) => {
+            let ty = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(OID, |(_, element)| *element);
+            let short = |value: &[u8]| value.try_into().ok().and_then(|value| short_oid(ty, value)).ok_or_else(|| out_of_range(ty));
+            let array = short_elements(&frame[data..], ty, &short)?;
+            frame.truncate(data);
+            frame.extend_from_slice(&array);
+        }
+        1002 | 1003 | 1014 | 1015 | 1028 | 1011 | 1012 | 271 if element_oid(frame, data).is_some() => {
             let element = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(TEXT, |(_, element)| *element);
             frame[data + 8..data + 12].copy_from_slice(&element.to_be_bytes());
         }
@@ -787,7 +863,7 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize) -> bool {
     }
     let length = i32::try_from(frame.len() - data).unwrap_or(i32::MAX);
     frame[at..data].copy_from_slice(&length.to_be_bytes());
-    true
+    Ok(())
 }
 
 /// The oid of the type `regtype` prints as `name`.
@@ -800,7 +876,9 @@ fn type_named(name: &str) -> u32 {
         "bit varying" => 1562,
         "bit varying[]" => 1563,
         "regtype" => REGTYPE.into(),
-        "regclass" => 2205,
+        "regclass" => REGCLASS.into(),
+        "xid" => XID.into(),
+        "cid" => CID.into(),
         _ => name.parse::<i64>().unwrap_or_else(|_| catalog_model::type_oid_by_name(name)),
     };
     if known != 0 {
@@ -812,9 +890,13 @@ fn type_named(name: &str) -> u32 {
 }
 
 /// An `int8` as the four bytes of an `oid`; one below zero is what it is in
-/// PostgreSQL's cast, counted from the top.
-fn short_oid(value: [u8; 8]) -> Option<[u8; 4]> {
+/// PostgreSQL's cast, counted from the top. A row's version, its `xmin`, is
+/// wider here (`row_version`): what a client reads of it is the lower half.
+fn short_oid(ty: i32, value: [u8; 8]) -> Option<[u8; 4]> {
     let value = i64::from_be_bytes(value);
+    if ty == XID {
+        return Some((value as u32).to_be_bytes());
+    }
     let short = u32::try_from(value).ok().or_else(|| i32::try_from(value).ok().map(|v| v as u32))?;
     Some(short.to_be_bytes())
 }
@@ -824,25 +906,27 @@ fn element_oid(frame: &[u8], data: usize) -> Option<i32> {
     Some(i32::from_be_bytes(frame.get(data + 8..data + 12)?.try_into().ok()?))
 }
 
-/// The binary form of an `int8[]` as that of an `oid[]`: the dimensions, then
-/// each element with its length, four bytes instead of eight.
-fn short_oids(array: &[u8]) -> Option<Vec<u8>> {
-    let dimensions = usize::try_from(i32::from_be_bytes(array.get(..4)?.try_into().ok()?)).ok()?;
-    let mut at = 12 + dimensions.checked_mul(8)?;
-    let mut out = array.get(..at)?.to_vec();
-    out[8..12].copy_from_slice(&OID.to_be_bytes());
+/// The binary form of an array as that of an array of `ty`: the dimensions,
+/// then each element with its length, the four bytes `short` makes of it.
+fn short_elements(array: &[u8], ty: i32, short: &dyn Fn(&[u8]) -> Result<[u8; 4], Unsent>) -> Result<Vec<u8>, Unsent> {
+    let damaged = || ("XX001", "an array could not be read: the value is damaged".to_string());
+    let int = |at: usize| Some(i32::from_be_bytes(array.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let dimensions = int(0).and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= 6).ok_or_else(damaged)?;
+    let mut at = 12 + dimensions * 8;
+    let mut out = array.get(..at).ok_or_else(damaged)?.to_vec();
+    out[8..12].copy_from_slice(&ty.to_be_bytes());
     while at < array.len() {
-        let length: [u8; 4] = array.get(at..at + 4)?.try_into().ok()?;
+        let length = int(at).ok_or_else(damaged)?;
         at += 4;
-        if i32::from_be_bytes(length) < 0 {
-            out.extend_from_slice(&length);
+        let Ok(length) = usize::try_from(length) else {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
             continue;
-        }
+        };
         out.extend_from_slice(&4i32.to_be_bytes());
-        out.extend_from_slice(&short_oid(array.get(at..at + 8)?.try_into().ok()?)?);
-        at += 8;
+        out.extend_from_slice(&short(at.checked_add(length).and_then(|end| array.get(at..end)).ok_or_else(damaged)?)?);
+        at += length;
     }
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -902,6 +986,7 @@ mod tests {
             ("SELECT array_agg(o), array_agg(DISTINCT v ORDER BY v), ARRAY[a], ARRAY(SELECT v FROM t), os[1], os[1:2] FROM t", "1028 1015 1003 1015:11 26 1028"),
             ("SELECT x FROM t, unnest(t.os) AS x", "26"),
             ("SELECT 5::oid, 'a'::name, 'a'::\"char\", '1.5'::numeric(5,2), 'a'::varchar(3), CAST('a' AS character varying(4)), 'a'::char, '{1}'::oid[]", "26 19 18 1700:327686 1043:7 1043:8 1042:5 1028"),
+            ("SELECT '5'::xid, '{5}'::cid[], xmin, 'x'::regclass, '{x}'::regclass[], b::xid8, 'x'::regnamespace FROM t", "28 1012 28 2205 2210 5069 4089"),
             ("SELECT -n, n::numeric, v || 'x', o = 5, v COLLATE \"C\" FROM t", "1700 1700 - - 1043:11"),
             ("SELECT current_user, session_user, current_schemas(true), pg_get_userbyid(o) FROM t", "19 19 1003 19"),
             ("SELECT lag(o, 1, 5) OVER (), lag(v) OVER (), first_value(n) OVER (ORDER BY v) FROM t", "26 1043 1700"),
@@ -928,8 +1013,21 @@ mod tests {
     fn a_binary_value_is_one_of_the_type_told() {
         let written = |oid: i32, value: &[u8]| {
             let mut frame = cell(value);
-            write_as(oid, &mut frame, 1).then_some(frame)
+            write_as(oid, &mut frame, 1, &|name| (name == "items").then_some(77)).ok().map(|()| frame)
         };
+        // A row's version goes out as its lower half.
+        assert_eq!(written(28, &((5i64 << 32) + 7).to_be_bytes()), Some(cell(&7u32.to_be_bytes())));
+        assert_eq!(written(2205, b"items"), Some(cell(&77u32.to_be_bytes())));
+        assert_eq!(written(2205, b"nosuch"), None);
+        assert_eq!(written(4089, b"public"), Some(cell(&2200u32.to_be_bytes())));
+        let text = |ty: i32, value: &str| {
+            let mut frame = cell(value.as_bytes());
+            write_oid_text(ty, &mut frame, 1).map(|()| String::from_utf8_lossy(&frame[5..]).into_owned())
+        };
+        assert_eq!(text(26, "4294967295").as_deref(), Ok("4294967295"));
+        assert_eq!(text(26, "-3").as_deref(), Ok("4294967293"));
+        assert_eq!(text(26, "4294967296"), Err(("22003", "OID out of range".to_string())));
+        assert_eq!(text(28, "1798113764577148").as_deref(), Ok("4231270268"));
         assert_eq!(written(26, &1259i64.to_be_bytes()), Some(cell(&1259u32.to_be_bytes())));
         assert_eq!(written(26, &4_294_967_295i64.to_be_bytes()), Some(cell(&u32::MAX.to_be_bytes())));
         assert_eq!(written(26, &(-1i64).to_be_bytes()), Some(cell(&u32::MAX.to_be_bytes())));
@@ -950,9 +1048,10 @@ mod tests {
         };
         let (long, short) = (23i64.to_be_bytes(), 23u32.to_be_bytes());
         assert_eq!(written(1028, &array(20, &[Some(&long), None])), Some(cell(&array(26, &[Some(&short), None]))));
+        assert_eq!(written(2210, &array(25, &[Some(b"items"), None])), Some(cell(&array(2205, &[Some(&77u32.to_be_bytes()), None]))));
         assert_eq!(written(1003, &array(25, &[Some(b"ab")])), Some(cell(&array(19, &[Some(b"ab")]))));
         // A NULL stays one.
         let mut null = vec![0xFF; 4];
-        assert!(write_as(26, &mut null, 0) && null == [0xFF; 4]);
+        assert!(write_as(26, &mut null, 0, &|_| None).is_ok() && null == [0xFF; 4]);
     }
 }

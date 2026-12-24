@@ -61,7 +61,7 @@ fn answer(said: &[(u8, Vec<u8>)]) -> (String, String) {
 }
 
 /// `sql` by the simple protocol.
-async fn simple(db: &Arc<Database>, s: &mut Session, sql: &str) -> (String, String) {
+pub(super) async fn simple(db: &Arc<Database>, s: &mut Session, sql: &str) -> (String, String) {
     Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap();
     let said = frames(s, b"Z").await;
     if said.last().is_some_and(|(kind, _)| *kind == b'E') {
@@ -72,7 +72,7 @@ async fn simple(db: &Arc<Database>, s: &mut Session, sql: &str) -> (String, Stri
 
 /// `sql` prepared, described (`what`: the statement or the portal) and run
 /// with binary results.
-async fn binary(db: &Arc<Database>, s: &mut Session, sql: &str, what: u8) -> (String, String) {
+pub(super) async fn binary(db: &Arc<Database>, s: &mut Session, sql: &str, what: u8) -> (String, String) {
     s.state.error_in_batch = false;
     let parse = [&b"\0"[..], sql.as_bytes(), &b"\0\0\0"[..]].concat();
     Box::pin(handle_parse(db, &mut s.state, &mut s.server, &parse)).await.unwrap();
@@ -276,7 +276,7 @@ async fn a_cast_to_a_type_of_the_catalogues_names_its_column() {
         wrong.push(got);
     }
     let (described, _) = simple(&db, &mut s, "SELECT xmin FROM ot").await;
-    if described != "xmin 20" {
+    if described != "xmin 28" {
         wrong.push(described);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

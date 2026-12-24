@@ -164,8 +164,9 @@ pub fn string_literal_end(bytes: &[u8], start: usize, escapes: bool) -> usize {
 /// Borrowed when the text holds none of them.
 fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
     let has = |needle: &[u8]| contains_ignore_ascii_case(sql, needle);
-    if !(has(b"pg_catalog.") || has(b"operator(") || has(b"collate") || has(b"_is_visible") || has(b"\"char\"") || has(b"::oid")
-        || has(b"::name") || (has(b"cast") && (has(b" as oid") || has(b" as name"))))
+    if !(has(b"pg_catalog.") || has(b"operator(") || has(b"collate") || has(b"_is_visible") || has(b"\"char\"")
+        || (sql.contains("::") && (has(b"::oid") || has(b"::name") || has(b"::xid") || has(b"::cid")))
+        || (has(b"cast") && [b" as oid".as_slice(), b" as name", b" as xid", b" as cid"].into_iter().any(has)))
     {
         return Cow::Borrowed(sql);
     }
@@ -260,7 +261,7 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
                 ty_at += 11;
             }
             if let Some(ty) = catalogue_type(sql, ty_at) {
-                if ty.name == "oid" {
+                if matches!(ty.name, "oid" | "xid" | "cid") {
                     without_sign(&mut out);
                 }
                 out.push_str("::");
@@ -335,9 +336,12 @@ fn without_sign(out: &mut String) {
 
 /// The one of them named at `at`.
 fn catalogue_type(sql: &str, at: usize) -> Option<CatalogueType> {
-    const TYPES: [CatalogueType; 3] = [
+    const TYPES: [CatalogueType; 6] = [
         CatalogueType { name: "\"char\"", here: "text" },
         CatalogueType { name: "oid", here: "bigint" },
+        CatalogueType { name: "xid", here: "bigint" },
+        CatalogueType { name: "cid", here: "bigint" },
+        CatalogueType { name: "xid8", here: "bigint" },
         CatalogueType { name: "name", here: "varchar(63)" },
     ];
     let rest = sql.as_bytes().get(at..)?;
@@ -4329,8 +4333,8 @@ pub(crate) fn whole_select_item(sql: &str, start: usize, end: usize) -> bool {
             continue;
         }
         match b[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
             _ => {}
         }
         i += 1;

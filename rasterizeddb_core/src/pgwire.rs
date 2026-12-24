@@ -17340,7 +17340,7 @@ where
                 match CellDecodeError::of(&e) {
                     Some(bad) => {
                         let message = bad.to_string();
-                        fail_statement(state, stream, "XX001", &message).await?;
+                        fail_statement(state, stream, bad.sqlstate(), &message).await?;
                     }
                     None => match cursors::refused(&e) {
                         Some((code, message)) => fail_statement(state, stream, code, &message).await?,
@@ -22959,7 +22959,7 @@ fn encode_result_cell(
         let column = col_meta.get(i).map(|(name, _)| name.as_str()).unwrap_or("?");
         return Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(format!(
             "a stored jsonb value of column \"{column}\" could not be decoded: the value is damaged"
-        ))));
+        ), "XX001")));
     }
     let len: i32 = if present {
         (frame.len() - len_at - 4).try_into().unwrap_or(i32::MAX)
@@ -23011,15 +23011,36 @@ fn write_as_told(
     };
     if format_of(result_formats, i) != 1 {
         if crate::core::rql::wire_types::unsigned_text(oid) {
-            crate::core::rql::wire_types::write_oid_text(frame, at);
+            crate::core::rql::wire_types::write_oid_text(oid, frame, at).map_err(unsent)?;
         }
         return Ok(());
     }
-    if crate::core::rql::wire_types::write_as(oid, frame, at) {
-        return Ok(());
-    }
-    let message = format!("a value of column {} is out of range for type oid", i + 1);
-    Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message)))
+    crate::core::rql::wire_types::write_as(oid, frame, at, &relation_shown).map_err(unsent)
+}
+
+fn unsent((code, message): crate::core::rql::wire_types::Unsent) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message, code))
+}
+
+/// The oid of the relation `regclass` printed as `name`, for its binary form.
+fn relation_shown(name: &str) -> Option<u32> {
+    use crate::core::rql::catalog_model;
+    let name = crate::core::rql::reg_casts::relation_name(name)?;
+    let database = DESCRIBED.try_with(|d| d.database.clone()).ok()?;
+    let relation = catalog_model::catalogue_relation_oid(&name).is_some()
+        || database.schema_view(&name).is_some()
+        || database.is_partitioned(&name)
+        || database.views.contains(&name);
+    let oid = if relation {
+        catalog_model::regclass_oid(&name)
+    } else {
+        // An index of one table, or a name that is not told here.
+        let mut of = database.relation_names().into_iter().filter(|table| {
+            catalog_model::table_parts(&database, table).is_some_and(|(_, indexes, _)| indexes.iter().any(|i| i.name == name))
+        });
+        catalog_model::index_oid(&of.next()?, &name)
+    };
+    u32::try_from(oid).ok()
 }
 
 /// Whether `sql` may give its columns `fields` types past the engine's own
@@ -23055,7 +23076,7 @@ fn integer_as(db_type: &DbType, data: &[u8]) -> Option<smallvec::SmallVec<[u8; 8
 /// sender returns, so the statement fails with XX001 (`data_corrupted`)
 /// rather than the connection, and rather than the value going out as NULL.
 #[derive(Debug)]
-pub(crate) struct CellDecodeError(String);
+pub(crate) struct CellDecodeError(String, &'static str);
 
 impl std::fmt::Display for CellDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -23069,6 +23090,12 @@ impl CellDecodeError {
     /// The decode failure inside a sender's error, if that is what it is.
     pub(crate) fn of(e: &io::Error) -> Option<&CellDecodeError> {
         e.get_ref().and_then(|inner| inner.downcast_ref::<CellDecodeError>())
+    }
+
+    /// Its SQLSTATE: XX001 for a damaged value, 22003 for one that its type
+    /// does not hold.
+    pub(crate) fn sqlstate(&self) -> &'static str {
+        self.1
     }
 }
 

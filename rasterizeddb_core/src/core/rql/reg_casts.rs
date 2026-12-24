@@ -44,6 +44,12 @@ const TYPE_OID_OR_NULL: &str = "__pg_reg_type_oid_or_null";
 const TYPE_TEXT_OR_NULL: &str = "__pg_reg_type_text_or_null";
 /// `'f'::regproc::oid`.
 const ROUTINE_OID: &str = "__pg_reg_routine_oid";
+/// `'r'::regrole`, and shown.
+const ROLE_OID: &str = "__pg_reg_role_oid";
+const ROLE_TEXT: &str = "__pg_reg_role_text";
+
+/// The types whose casts are read here.
+const REG_TYPES: [&str; 6] = ["regclass", "regtype", "regprocedure", "regproc", "regnamespace", "regrole"];
 
 /// Calls whose `regclass` argument is read off the text by their own code.
 const READS_ITS_ARGUMENT: &[&str] = &[
@@ -316,13 +322,198 @@ fn rewrite_as(
     if ["create", "alter", "comment", "drop"].iter().any(|k| head.starts_with(k)) {
         return Ok(None);
     }
+    // `'{a,b}'::regclass[]`, as the array of its elements' casts.
+    let arrays = if sql.contains('[') { reg_arrays(sql)? } else { None };
+    let sql = arrays.as_deref().unwrap_or(sql);
     // `23::regtype`: an oid written as a number, read as the quoted form
     // below reads it. It was "cast to 'regtype' is not supported yet".
     let numbered = quote_numeric_operands(sql);
     let rewritten = rewrite_literals(numbered.as_deref().unwrap_or(sql), relation_exists, user_type, user_function, runs)?.or(numbered);
     // What is left is a cast of something other than a literal.
     let named = column_regtype_casts(rewritten.as_deref().unwrap_or(sql))?;
-    Ok(named.or(rewritten))
+    Ok(named.or(rewritten).or(arrays))
+}
+
+/// The type of [`REG_TYPES`] that `text` begins with.
+fn reg_type(text: &str) -> Option<&'static str> {
+    REG_TYPES.into_iter().find(|ty| crate::core::sql_scan::starts_with_keyword(text, ty))
+}
+
+/// The bytes of `[]`, or `[3]`, that `text` begins with; 0 for none.
+fn array_mark(text: &str) -> usize {
+    let open = text.len() - text.trim_start().len();
+    let digits = text[open..].strip_prefix('[').map_or(0, |rest| rest.bytes().take_while(|b| b.is_ascii_digit() || *b == b' ').count());
+    if text[open..].starts_with('[') && text.as_bytes().get(open + 1 + digits) == Some(&b']') { open + digits + 2 } else { 0 }
+}
+
+/// `sql` with each array cast to an array of one of [`REG_TYPES`] as the
+/// `ARRAY[…]` of its elements' casts, which the passes after this one read:
+/// `'{a,b}'::regclass[]`, `ARRAY['a', 'b']::regclass[]`, `CAST('{23}' AS
+/// regtype[])`, and `ARRAY['a'::regclass]` where it is shown. An element is
+/// cast on to `oid` where the array is compared, and to the text it prints as
+/// where it is shown. Elsewhere it might be either, and is refused.
+fn reg_arrays(sql: &str) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::sql_scan::{split_top_level, starts_with_keyword};
+    let bytes = sql.as_bytes();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        let word = i == 0 || !(is_identifier_byte(bytes[i - 1]) || matches!(bytes[i - 1], b'.' | b'"'));
+        let list = if word && starts_with_keyword(&sql[i..], "ARRAY") {
+            let open = i + 5 + (sql[i + 5..].len() - sql[i + 5..].trim_start().len());
+            i += 5;
+            let Some(close) = (bytes.get(open) == Some(&b'[')).then(|| matching_close(sql, open)).flatten() else { continue };
+            Some((open + 1..close, close + 1))
+        } else if bytes[i] == b'\'' {
+            i = quoted_end(bytes, i, b'\'').max(i + 1).min(bytes.len());
+            None
+        } else if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        } else {
+            i += sql[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let value_end = list.as_ref().map_or(i, |(_, end)| *end);
+        // The cast after it, past one to `oid[]`.
+        let mut end = value_end;
+        let mut from = start;
+        let mut ty = None;
+        while let Some(after) = sql[end..].trim_start().strip_prefix("::").map(str::trim_start) {
+            let word = after.bytes().take_while(|b| is_identifier_byte(*b)).count();
+            let mark = array_mark(&after[word..]);
+            if mark == 0 || ty.is_some() {
+                break;
+            }
+            ty = reg_type(after);
+            if ty.is_none() && !["oid", "bigint", "text"].iter().any(|t| after[..word].eq_ignore_ascii_case(t)) {
+                break;
+            }
+            end = sql.len() - after.len() + word + mark;
+        }
+        if ty.is_none()
+            && let Some(rest) = sql[value_end..].trim_start().get(2..).filter(|_| starts_with_keyword(sql[value_end..].trim_start(), "AS"))
+            && let Some(named) = reg_type(rest.trim_start())
+            && let Some(open) = sql[..start].trim_end().strip_suffix('(')
+            && strip_word(open, "CAST").is_some()
+        {
+            let mark = array_mark(&rest.trim_start()[named.len()..]);
+            let close = sql.len() - rest.trim_start().len() + named.len() + mark;
+            let after = sql[close..].trim_start();
+            if mark > 0 && after.starts_with(')') {
+                ty = Some(named);
+                from = open.trim_end().len() - 4;
+                end = sql.len() - after.len() + 1;
+            }
+        }
+        let elements: Vec<Option<String>> = match (&list, ty) {
+            // Its elements are cast one by one, or are of another type.
+            (Some((inner, _)), None) => {
+                let elements = split_top_level(&sql[inner.clone()], b',');
+                let cast = |e: &str| e.starts_with('\'') && e.rfind("::").is_some_and(|at| {
+                    let ty = e[at + 2..].trim();
+                    reg_type(ty).is_some_and(|known| known.len() == ty.len())
+                });
+                let null = |e: &str| e.trim().eq_ignore_ascii_case("NULL");
+                if !elements.iter().any(|e| cast(e.trim())) || !elements.iter().all(|e| null(e) || cast(e.trim())) {
+                    i = inner.start;
+                    continue;
+                }
+                elements.into_iter().map(|e| (!null(e)).then(|| e.trim().to_string())).collect()
+            }
+            (None, None) => continue,
+            (Some((inner, _)), Some(ty)) => split_top_level(&sql[inner.clone()], b',')
+                .into_iter()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(|e| match e {
+                    e if e.eq_ignore_ascii_case("NULL") => None,
+                    e if e.bytes().all(|b| b.is_ascii_digit()) => Some(format!("'{e}'::{ty}")),
+                    e if joined_literals(e).is_some() => Some(format!("{}::{ty}", sql_literal(&joined_literals(e).unwrap_or_default()))),
+                    e => Some(format!("({e})::{ty}")),
+                })
+                .collect(),
+            (None, Some(ty)) => {
+                let text = sql[start + 1..value_end - 1].replace("''", "'");
+                let Some(parsed) = crate::core::value_codec::parse_nested_array(&text) else {
+                    return Err(("22P02", format!("malformed array literal: \"{text}\"")));
+                };
+                parsed.elements.into_iter().map(|e| e.map(|e| format!("{}::{ty}", sql_literal(&e)))).collect()
+            }
+        };
+        // Compared, or cast on to its oids: `x = ANY (…)`, `(…)[1] = x`.
+        let (mut left, mut right) = (sql[..from].trim_end(), sql[end..].trim_start());
+        let (mut single, mut oids, mut shown) = (false, false, false);
+        loop {
+            if let Some(rest) = right.strip_prefix("::") {
+                let ty = rest.trim_start();
+                oids = ["oid", "bigint", "int8"].iter().any(|t| starts_with_keyword(ty, t));
+                // One of the elements keeps its cast, and so does an array to text.
+                if oids && !single {
+                    let word = ty.bytes().take_while(|b| is_identifier_byte(*b)).count();
+                    end = sql.len() - ty.len() + word + array_mark(&ty[word..]);
+                }
+                shown |= !oids;
+                break;
+            }
+            if !single && right.starts_with('[') {
+                let Some(close) = matching_close(right, 0) else { break };
+                right = right[close + 1..].trim_start();
+                single = true;
+                continue;
+            }
+            let operator = |text: &str| ["=", "<", ">", "@>", "&&", "!="].iter().any(|op| text.starts_with(op));
+            let quantifier = left.strip_suffix('(').and_then(|l| ["ANY", "ALL", "SOME"].iter().find_map(|w| strip_word(l, w)));
+            if operator(right) || left.ends_with(['=', '<', '>', '&']) || quantifier.is_some() {
+                // (`pg_typeof` answers a name here.)
+                shown = quantifier.is_some_and(|l| ty.is_none_or(|ty| ty == "regtype") && compared_with_pg_typeof(sql, l.len(), end));
+                oids = !shown;
+                break;
+            }
+            match (left.strip_suffix('('), right.strip_prefix(')')) {
+                // Not a call's.
+                (Some(l), Some(r)) if !l.trim_end().bytes().last().is_some_and(is_identifier_byte) || strip_word(l, "SELECT").is_some() => {
+                    (left, right) = (l.trim_end(), r.trim_start());
+                }
+                _ => {
+                    shown = crate::core::sql_scan::whole_select_item(sql, left.len(), sql.len() - right.len());
+                    break;
+                }
+            }
+        }
+        if !shown && !oids {
+            let Some(ty) = ty else {
+                i = list.as_ref().map_or(i, |(inner, _)| inner.start);
+                continue;
+            };
+            if !enclosing_call(sql, from).is_some_and(|f| ["array_to_string", "array_length", "cardinality"].iter().any(|k| f.eq_ignore_ascii_case(k))) {
+                return Err(("0A000", format!("an array of {ty} is not supported here: cast it on to oid[] or to text[]")));
+            }
+        }
+        let on = if oids { "oid" } else { "text" };
+        let mut text = String::from("ARRAY[");
+        for (k, element) in elements.iter().enumerate() {
+            text.push_str(if k == 0 { "" } else { ", " });
+            match element {
+                Some(element) => text.push_str(&format!("{element}::{on}")),
+                None => text.push_str("NULL"),
+            }
+        }
+        text.push(']');
+        if elements.iter().all(Option::is_none) {
+            text.push_str(if oids { "::bigint[]" } else { "::text[]" });
+        }
+        if list.is_none()
+            && let Some(ty) = ty
+            && crate::core::sql_scan::whole_select_item(sql, from, end)
+        {
+            text.push_str(&format!(" AS {}", if oids { "oid" } else { ty }));
+        }
+        edits.push((from..end, text));
+        i = end.max(i);
+    }
+    Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits)))
 }
 
 /// Why a `regtype` value cannot be an `ORDER BY` key of a grouped query or
@@ -941,7 +1132,7 @@ fn rewrite_literals(
         } else {
             continue;
         };
-        if !matches!(kind.as_str(), "regclass" | "regtype" | "regproc" | "regprocedure") {
+        if !REG_TYPES.contains(&kind.as_str()) {
             continue;
         }
         if enclosing_call(sql, span_start).is_some_and(|f| READS_ITS_ARGUMENT.iter().any(|r| f.eq_ignore_ascii_case(r))) {
@@ -988,6 +1179,29 @@ fn rewrite_literals(
                 sql_literal(&regclass_text(&name))
             } else {
                 crate::core::rql::catalog_model::regclass_oid(&name).to_string()
+            }
+        } else if kind == "regnamespace" {
+            use crate::core::rql::catalog_model::{NS_CATALOG, NS_INFORMATION_SCHEMA, NS_PUBLIC};
+            const SCHEMAS: [(&str, i64); 3] =
+                [("pg_catalog", NS_CATALOG), ("public", NS_PUBLIC), ("information_schema", NS_INFORMATION_SCHEMA)];
+            let name = match split_name(text.trim()).as_deref() {
+                Some([name]) => name.clone(),
+                _ => return Err(("42602", "invalid name syntax".to_string())),
+            };
+            let number = text.trim().parse::<i64>().ok();
+            match SCHEMAS.iter().find(|(known, oid)| *known == name || number == Some(*oid)) {
+                Some((known, _)) if shown => sql_literal(known),
+                Some((_, oid)) => oid.to_string(),
+                None if number.is_some() && shown => sql_literal(&name),
+                None if number.is_some() => name,
+                None => return Err(("3F000", format!("schema \"{name}\" does not exist"))),
+            }
+        } else if kind == "regrole" {
+            match (runs, shown) {
+                (true, true) => format!("{ROLE_TEXT}({})", sql_literal(&text)),
+                (true, false) => format!("{ROLE_OID}({})", sql_literal(&text)),
+                (false, true) => sql_literal(&text),
+                (false, false) => "0".to_string(),
             }
         } else if kind.starts_with("regproc") {
             let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
@@ -1111,6 +1325,21 @@ pub(crate) async fn resolve(
                     return Err(("0A000", format!("the oid of the built-in function \"{name}\" is not known here")));
                 }
                 None => return Err(("42883", format!("function \"{}\" does not exist", text.trim()))),
+            }
+        } else if call == ROLE_OID || call == ROLE_TEXT {
+            let roles = Box::pin(crate::core::rql::catalog_model::role_oids(database)).await;
+            let (name, number) = (split_name(text.trim()), text.trim().parse::<i64>().ok());
+            let name = match (name.as_deref(), number) {
+                (Some([name]), _) => name.clone(),
+                _ => return Err(("42602", "invalid name syntax".to_string())),
+            };
+            let found = roles.iter().find(|(oid, role)| if let Some(n) = number { *oid == n } else { *role == name });
+            match (found, number) {
+                (Some((oid, _)), _) if call == ROLE_OID => oid.to_string(),
+                (Some((_, role)), _) => sql_literal(&regclass_text(role)),
+                (None, Some(n)) if call == ROLE_OID => n.to_string(),
+                (None, Some(n)) => sql_literal(&n.to_string()),
+                (None, None) => return Err(("42704", format!("role \"{name}\" does not exist"))),
             }
         } else if call == TYPE_OID_OR_NULL || call == TYPE_TEXT_OR_NULL {
             match user_type_name(&text) {
@@ -1501,6 +1730,29 @@ mod tests {
 
     fn r(sql: &str) -> Option<String> {
         rewrite(sql, &|name| name == "items" || name == "Items", &|name| name == "mood").unwrap()
+    }
+
+    #[test]
+    fn an_array_of_names_is_one_of_oids_or_of_text() {
+        let items = crate::core::rql::catalog_model::regclass_oid("items");
+        assert_eq!(r("SELECT '{items, Items}'::regclass[]").as_deref(), Some("SELECT ARRAY['items', 'items'] AS regclass"));
+        assert_eq!(r("SELECT ('{23,NULL}'::regtype[])[1]").as_deref(), Some("SELECT (ARRAY['integer', NULL])[1]"));
+        assert_eq!(r("SELECT '{23}'::bigint[]::regtype[]").as_deref(), Some("SELECT ARRAY['integer'] AS regtype"));
+        assert_eq!(r("SELECT ARRAY['items'::regclass, 'items'::regclass, 'items'::regclass], 1").as_deref(), Some("SELECT ARRAY['items', 'items', 'items'], 1"));
+        assert_eq!(r("SELECT CAST('{}' AS regclass[])").as_deref(), Some("SELECT ARRAY[]::text[] AS regclass"));
+        let compared = format!("SELECT 1 FROM c WHERE oid = ANY (ARRAY[{items}])");
+        assert_eq!(r("SELECT 1 FROM c WHERE oid = ANY ('{items}'::regclass[])").as_deref(), Some(compared.as_str()));
+        assert_eq!(r("SELECT 1 FROM c WHERE oid = ANY (ARRAY['items']::regclass[])").as_deref(), Some(compared.as_str()));
+        assert_eq!(r("SELECT '{public}'::regnamespace[]::bigint[]").as_deref(), Some("SELECT ARRAY[2200] AS oid"));
+        assert_eq!(
+            r("SELECT pg_typeof(a) = ANY ('{int4}'::regtype[]) FROM t").as_deref(),
+            Some("SELECT pg_typeof(a) = ANY (ARRAY['integer']) FROM t")
+        );
+        let refused = |sql: &str| rewrite(sql, &|_| true, &|_| false).unwrap_err().0;
+        assert_eq!(refused("SELECT * FROM unnest('{items}'::regclass[])"), "0A000");
+        assert_eq!(refused("SELECT '{nosuch}'::regtype[]"), "42704");
+        assert_eq!(refused("SELECT 'nosuch'::regnamespace"), "3F000");
+        assert_eq!(r("SELECT regs[1], ARRAY[a] FROM t"), None);
     }
 
     #[test]
