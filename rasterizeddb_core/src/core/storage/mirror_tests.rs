@@ -232,6 +232,38 @@ async fn a_failed_backup_append_is_marked_and_made_good() {
     assert!(pair.notes().is_empty(), "{:?}", pair.notes());
 }
 
+/// The database is closed and opened again in one process, and something of
+/// the closed one has the copy open still: a table's background tasks do for
+/// up to two seconds. Taken for an instance that had tried, it kept the copy
+/// behind. One that did try, in this open, is not followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_left_behind_is_rebuilt_at_a_reopen_beside_a_closed_tables_tasks() {
+    let pair = Pair::with_logs();
+    let (root, backup) = (pair.root.path().to_string_lossy().into_owned(), pair.backup.path().to_string_lossy().into_owned());
+    let old = pair.attach("mh.db").await;
+    old.append_data(&[1u8; 100], true).await;
+    FAIL_INPLACE_IN.lock().push(backup.clone());
+    let token = old.write_data_txn(old.begin_txn(), 10, &[2u8; 20]).await;
+    old.commit_durable(token).await.unwrap();
+    assert_eq!(pair.copy("mh.db"), [1u8; 100], "the copy was written");
+    assert_eq!(pair.notes(), ["__mirror_behind.mh.db", "__mirror_incomplete"]);
+    // The table's second open, in the open that found it wrong.
+    drop(pair.attach("mh.db").await);
+    assert_eq!(pair.copy("mh.db"), [1u8; 100], "a copy that was left wrong is emptied under who has it open");
+    pair.close_logs();
+
+    pair.open_logs();
+    begin(&root, std::slice::from_ref(&backup)).unwrap();
+    let new = pair.attach("mh.db").await;
+    pair.assert_same("mh.db", "after the reopen");
+    copy_check::complete(pair.backup.path());
+    assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+    new.append_data(&[3u8; 50], true).await;
+    drop((old, new));
+    pair.close_logs();
+    pair.assert_same("mh.db", "after an append");
+}
+
 /// An append the primary refuses reaches no copy. Taken by the copy, it made
 /// a file longer than accounted for and its copy equally long with other
 /// bytes, which no later open looks at again.

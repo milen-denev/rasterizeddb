@@ -217,16 +217,19 @@ impl MirrorStorageProvider {
 /// end to end, which at every open would cost more than the copy it is trying
 /// to avoid.
 ///
-/// Not when it is open here already and was found, or left, wrong by this
-/// process: whoever has it open tried, and could only be followed by emptying
-/// it. It has its mark, and the next start replaces it.
+/// Not when it is open here already and was found, or left, wrong since the
+/// database began to open: whoever has it open tried, and could only be
+/// followed by emptying it. It has its mark, and the next start replaces it.
+/// What an earlier open in this process left behind is rebuilt like what
+/// another process did ([`BehindMark::begin`]): a closed table's background
+/// tasks have its files open for up to two seconds more, and nobody has tried.
 async fn open_backup(primary: &LocalStorageProvider, location: &str, name: &str) -> LocalStorageProvider {
     let dir = Path::new(location);
     let path = dir.join(name);
     let mark = BehindMark::at(dir, name);
     let in_use = OpenCopies::holds(&path);
     let stuck = BehindMark::is_stuck(&mark);
-    if in_use && stuck {
+    if in_use && BehindMark::was_tried(&mark) {
         return LocalStorageProvider::new(location, Some(name)).await;
     }
     let len = primary.get_len().await;
@@ -576,6 +579,7 @@ pub(crate) fn begin(root: &str, backups: &[String]) -> Result<(), String> {
     for dir in backups {
         let dir = Path::new(dir);
         copy_check::begin(dir);
+        BehindMark::begin(dir);
         // Written to without its copy: what was found the same once is not
         // known to be now, and is compared again.
         if !crate::core::mvcc::decides_alike(&outcomes, dir).unwrap_or(false)
@@ -994,6 +998,9 @@ pub(crate) struct BehindMark {
 struct MarkState {
     in_flight: usize,
     stuck: bool,
+    /// `stuck` is from before the database last began to open, and nothing
+    /// has tried to rebuild the copy since.
+    earlier: bool,
 }
 
 static MARKS: std::sync::LazyLock<
@@ -1035,12 +1042,33 @@ impl BehindMark {
         state.is_some_and(|state| state.lock().stuck)
     }
 
+    /// Whether the copy was left behind, or could not be rebuilt, since its
+    /// database began to open.
+    fn was_tried(path: &Path) -> bool {
+        let state = MARKS.lock().get(path).cloned();
+        state.is_some_and(|state| {
+            let held = state.lock();
+            held.stuck && !held.earlier
+        })
+    }
+
+    /// The database that copies into `dir` begins to open: each copy there is
+    /// to be rebuilt once, whatever an earlier open in this process left.
+    fn begin(dir: &Path) {
+        for (_, state) in MARKS.lock().iter().filter(|(path, _)| path.parent() == Some(dir)) {
+            state.lock().earlier = true;
+        }
+    }
+
     /// The commit this mark covered is done; `copied` says whether its
     /// writes reached the copy.
     fn release(self, copied: bool) {
         let mut held = self.state.lock();
         held.in_flight = held.in_flight.saturating_sub(1);
-        held.stuck |= !copied;
+        if !copied {
+            held.stuck = true;
+            held.earlier = false;
+        }
         if held.in_flight == 0 && !held.stuck {
             let _ = std::fs::remove_file(&self.path);
         }
