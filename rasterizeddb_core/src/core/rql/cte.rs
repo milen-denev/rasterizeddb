@@ -5138,15 +5138,27 @@ pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
             let tail = &sql[close + 1..];
             let tail_trimmed = tail.trim_start();
             let lead_alias = tail.len() - tail_trimmed.len();
-            let mut words = tail_trimmed.split_whitespace();
-            let first = words.next().unwrap_or("");
-            let (alias, alias_len) = if first.eq_ignore_ascii_case("AS") {
-                let name = words.next().unwrap_or("");
-                (name, first.len() + 1 + name.len())
-            } else {
-                (first, first.len())
+            // A name in quotes ends with them: the comma of `(…) AS "v", t`,
+            // as a view is written into a list, is not its own.
+            let word = |at: usize| {
+                let at = at + tail_trimmed[at..].len() - tail_trimmed[at..].trim_start().len();
+                let end = match tail_trimmed.as_bytes().get(at) {
+                    Some(b'"') => crate::core::sql_scan::quoted_end(tail_trimmed.as_bytes(), at, b'"').min(tail_trimmed.len()),
+                    _ => tail_trimmed[at..].find(char::is_whitespace).map_or(tail_trimmed.len(), |n| at + n),
+                };
+                (at, end)
             };
-            let alias = alias.trim_matches('"');
+            let (mut at, mut alias_len) = word(0);
+            if tail_trimmed[at..alias_len].eq_ignore_ascii_case("AS") {
+                (at, alias_len) = word(alias_len);
+            }
+            let written = &tail_trimmed[at..alias_len];
+            let alias = written.trim_matches('"');
+            // One that is no word keeps them.
+            let spelled = match written.starts_with('"') && alias.bytes().any(|b| !crate::core::sql_scan::is_identifier_byte(b)) {
+                true => written,
+                false => alias,
+            };
             if alias.is_empty()
                 || !alias
                     .chars()
@@ -5162,7 +5174,7 @@ pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
                 open,
                 close + 1 + lead_alias + alias_len,
                 inner.to_string(),
-                alias.to_string(),
+                spelled.to_string(),
             ));
         }
     }
@@ -5238,6 +5250,17 @@ mod derived_tests {
     fn the_as_spelling_is_accepted() {
         let (_, _, _, alias) = next_derived_table("SELECT * FROM (SELECT 1) AS r").expect("found");
         assert_eq!(alias, "r");
+        // A name in quotes ends with them.
+        for (list, name, left) in [
+            ("(SELECT 1 AS a) AS \"v\", t", "v", ", t"),
+            ("(SELECT 1 AS a)  as   \"v\"(b), t", "v", "(b), t"),
+            ("(SELECT 1 AS a) \"v\") x", "v", ") x"),
+            ("(SELECT 1 AS a) AS \"My, v\" JOIN t", "\"My, v\"", " JOIN t"),
+        ] {
+            let sql = format!("SELECT * FROM {list}");
+            let (_, end, _, alias) = next_derived_table(&sql).expect("found");
+            assert_eq!((alias.as_str(), &sql[end..]), (name, left), "{list}");
+        }
     }
 
     #[test]
