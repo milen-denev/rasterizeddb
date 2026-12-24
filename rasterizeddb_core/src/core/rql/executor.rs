@@ -22820,7 +22820,8 @@ async fn seed_before_rows_go(
 pub(crate) fn settle_restarts(database: &Database) {
     crate::core::rql::sequence::settle_restarts(database.id, |tx| {
         (!database.transactions.unfinished(tx))
-            .then(|| database.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed)
+            // Unknown is not committed: the counter goes back up, a gap at most.
+            .then(|| database.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed))
     });
 }
 
