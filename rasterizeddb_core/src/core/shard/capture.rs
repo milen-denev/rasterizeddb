@@ -710,6 +710,12 @@ mod named_tests {
             s.fields.push(SchemaField::new("a".into(), of.clone(), 0, 0, 0, false));
             // (No group: nobody that could not.)
             assert!(addressable(&s).is_ok(), "{of:?}");
+            // One that could not is waited for, but for what it can match.
+            use crate::core::shard::members::tests::as_leader;
+            let refused = as_leader(&[2, 3], &[2], || addressable(&s));
+            assert_eq!(refused.is_err(), of != DbType::I32, "{of:?}");
+            assert!(refused.err().is_none_or(|e| e.starts_with("0A000: ") && e.contains("member 3")), "{of:?}");
+            assert!(as_leader(&[2, 3], &[2, 3], || addressable(&s)).is_ok(), "{of:?}");
         }
     }
 

@@ -35,6 +35,12 @@ pub fn answer() -> Vec<u8> {
     vec![READS_NAMED_ROWS]
 }
 
+/// Whether `answer` is a yes. An older build gives an empty one, a newer one
+/// may set more bits and add bytes.
+fn is_yes(answer: &[u8]) -> bool {
+    answer.first().is_some_and(|bits| bits & READS_NAMED_ROWS != 0)
+}
+
 /// The members that have said yes, one id a line.
 const FILE: &str = "members_read_named_rows";
 
@@ -78,12 +84,21 @@ pub fn settle() {
 /// `Err`, with the reason, unless every member of this node's group reads
 /// entries that name the rows of column-only tables. Cheap when they do.
 pub fn all_know() -> Result<(), String> {
+    #[cfg(test)]
+    if let Some((asked, said)) = tests::group() {
+        return all_said(&asked, Some(&said));
+    }
     if ALL.load(Ordering::Acquire) {
         return Ok(());
     }
     let Some(asked) = asked() else { return Ok(()) };
-    let member = known().as_ref().map_or(asked.first().copied(), |k| missing(&asked, &k.members));
-    match member {
+    all_said(&asked, known().as_ref().map(|k| &k.members))
+}
+
+/// `Err` with the first of `asked` that is not among `known`; `None` before
+/// what was kept is read.
+fn all_said(asked: &[NodeId], known: Option<&BTreeSet<NodeId>>) -> Result<(), String> {
+    match known.map_or(asked.first().copied(), |known| missing(asked, known)) {
         // (The next look makes it cheap.)
         None => Ok(()),
         Some(id) => Err(format!(
@@ -92,11 +107,20 @@ pub fn all_know() -> Result<(), String> {
     }
 }
 
+/// Whether this node is given statements whose entries other members apply.
+fn is_leading() -> bool {
+    #[cfg(test)]
+    if tests::group().is_some() {
+        return true;
+    }
+    super::capture::active() && !super::ownership::is_replica()
+}
+
 /// Whether a column-only table may have a key: 1.2.9 refuses one, and a member
 /// of it would halt at the entry that makes it. Asked where the statement
 /// is given, never where an entry is applied.
 pub fn may_have_keys(table: &str) -> Result<(), String> {
-    if !super::capture::active() || super::ownership::is_replica() {
+    if !is_leading() {
         return Ok(());
     }
     all_know().map_err(|why| format!("0A000: a key on column-only table \"{table}\" is not supported yet: {why}"))
@@ -105,7 +129,7 @@ pub fn may_have_keys(table: &str) -> Result<(), String> {
 /// Whether a key of `table` may be `NULLS NOT DISTINCT`: 1.2.9 refuses one
 /// too. Asked where the statement is given.
 pub fn may_have_equal_nulls(table: &str) -> Result<(), String> {
-    if !super::capture::active() || super::ownership::is_replica() {
+    if !is_leading() {
         return Ok(());
     }
     all_know().map_err(|why| format!("0A000: UNIQUE NULLS NOT DISTINCT on \"{table}\" is not supported yet: {why}"))
@@ -115,7 +139,7 @@ pub fn may_have_equal_nulls(table: &str) -> Result<(), String> {
 /// 1.2.9 does nothing about it and says it did. Asked where the statement is
 /// given.
 pub fn may_set_expression(table: &str) -> Result<(), String> {
-    if !super::capture::active() || super::ownership::is_replica() {
+    if !is_leading() {
         return Ok(());
     }
     all_know().map_err(|why| format!("0A000: ALTER COLUMN … SET EXPRESSION on \"{table}\" is not supported yet: {why}"))
@@ -125,7 +149,7 @@ pub fn may_set_expression(table: &str) -> Result<(), String> {
 /// time zone is not UTC: 1.2.9 has no zone to read the times in, and would
 /// keep other instants. Asked where the statement is given.
 pub fn may_change_type_in_a_zone(table: &str) -> Result<(), String> {
-    if !super::capture::active() || super::ownership::is_replica() {
+    if !is_leading() {
         return Ok(());
     }
     all_know().map_err(|why| {
@@ -137,6 +161,10 @@ pub fn may_change_type_in_a_zone(table: &str) -> Result<(), String> {
 /// likes. Beside a member of an older release they stay in the row files,
 /// where that one looks for them.
 pub fn rows_may_move() -> bool {
+    #[cfg(test)]
+    if tests::group().is_some() {
+        return all_know().is_ok();
+    }
     !super::capture::active() || all_know().is_ok()
 }
 
@@ -163,6 +191,11 @@ fn keep(k: &Known) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What [`keep`] wrote; nobody where there is no file, or none to read.
+fn kept(file: &std::path::Path) -> BTreeSet<NodeId> {
+    std::fs::read_to_string(file).map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default()
+}
+
 /// Member `id` is somewhere else now, and is asked again.
 pub fn forget(id: NodeId) {
     if let Some(k) = known().as_mut()
@@ -177,8 +210,7 @@ pub fn forget(id: NodeId) {
 /// Asks member `id`: whether it reads such entries, or `Err` when it could
 /// not be asked.
 async fn ask(transport: &std::sync::Arc<RastcpTransport>, id: NodeId) -> Result<bool, String> {
-    let answer = transport.request(id, QUESTION.to_vec()).await?;
-    Ok(answer.first().is_some_and(|bits| bits & READS_NAMED_ROWS != 0))
+    Ok(is_yes(&transport.request(id, QUESTION.to_vec()).await?))
 }
 
 /// Refuses a member about to join that says it runs an older release: it
@@ -201,7 +233,7 @@ const EVERY: Duration = Duration::from_secs(5);
 /// group's own directory.
 pub fn start(transport: std::sync::Arc<RastcpTransport>, dir: &std::path::Path) {
     let file = dir.join(FILE);
-    let members = std::fs::read_to_string(&file).map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default();
+    let members = kept(&file);
     *known() = Some(Known { file, members });
     settle();
     tokio::spawn(async move {
@@ -236,8 +268,86 @@ pub fn start(transport: std::sync::Arc<RastcpTransport>, dir: &std::path::Path) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The members asked, and those that said yes, of the group this
+        /// thread's test is the leader of.
+        static GROUP: std::cell::RefCell<Option<(Vec<NodeId>, BTreeSet<NodeId>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn group() -> Option<(Vec<NodeId>, BTreeSet<NodeId>)> {
+        GROUP.with_borrow(Clone::clone)
+    }
+
+    /// Runs `what` as the leader of the members `asked`, of which `said` have
+    /// said yes.
+    pub(crate) fn as_leader<T>(asked: &[NodeId], said: &[NodeId], what: impl FnOnce() -> T) -> T {
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                GROUP.set(None);
+            }
+        }
+        GROUP.set(Some((asked.to_vec(), said.iter().copied().collect())));
+        let _over = Over;
+        what()
+    }
+
+    /// Breaks when a group with a member of an older release takes a statement
+    /// that member cannot apply, or one of this release alone refuses it.
+    #[test]
+    fn what_an_older_member_cannot_apply_waits_for_it() {
+        let gates: [(fn(&str) -> Result<(), String>, &str); 4] = [
+            (may_have_keys, "a key on column-only table \"t\""),
+            (may_have_equal_nulls, "UNIQUE NULLS NOT DISTINCT on \"t\""),
+            (may_set_expression, "SET EXPRESSION on \"t\""),
+            (may_change_type_in_a_zone, "whose TimeZone is not UTC"),
+        ];
+        for (gate, what) in gates {
+            for (said, silent) in [(vec![], 2), (vec![2], 3), (vec![3], 2)] {
+                let refused = as_leader(&[2, 3], &said, || gate("t")).unwrap_err();
+                assert!(refused.starts_with("0A000: ") && refused.contains(what), "{refused}");
+                assert!(refused.contains(&format!("member {silent} has not said")) && refused.contains("1.2.10"), "{refused}");
+            }
+            assert_eq!(as_leader(&[2, 3], &[2, 3], || gate("t")), Ok(()));
+            // One that has left the group may still be known.
+            assert_eq!(as_leader(&[2], &[2, 9], || gate("t")), Ok(()));
+            // A node of no group.
+            assert_eq!(gate("t"), Ok(()));
+        }
+        assert!(!as_leader(&[2, 3], &[2], rows_may_move));
+        assert!(as_leader(&[2, 3], &[2, 3], rows_may_move));
+    }
+
+    /// Breaks when a member counts as having said yes before what was kept is
+    /// read.
+    #[test]
+    fn nobody_is_known_before_the_file_is_read() {
+        assert!(all_said(&[4, 5], None).unwrap_err().contains("member 4"));
+        assert_eq!(all_said(&[], None), Ok(()));
+    }
+
+    /// Breaks when a member that is down after a restart takes the statements
+    /// away again, or one with another address is not asked anew.
+    #[test]
+    fn what_a_member_said_is_kept_until_it_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        assert!(kept(&file).is_empty());
+        let said = Known { file: file.clone(), members: [2, 3, 11].into() };
+        keep(&said).unwrap();
+        assert_eq!(kept(&file), said.members);
+        // (No other test has it: a node of no group does not look here.)
+        *known() = Some(said);
+        forget(3);
+        forget(7);
+        *known() = None;
+        assert_eq!(kept(&file), [2, 11].into());
+        std::fs::write(&file, "2\nx\n\n 5 \n").unwrap();
+        assert_eq!(kept(&file), [2, 5].into());
+    }
 
     /// Breaks when one member that has not answered counts as having done so.
     #[test]
@@ -254,7 +364,9 @@ mod tests {
     #[test]
     fn an_older_build_cannot_mistake_the_question() {
         assert!(rasterizeddb_raft::codec::decode_message(QUESTION).is_err());
-        assert_eq!(answer()[0] & READS_NAMED_ROWS, READS_NAMED_ROWS);
-        assert!(!Vec::<u8>::new().first().is_some_and(|bits| bits & READS_NAMED_ROWS != 0));
+        assert!(is_yes(&answer()));
+        assert!(!is_yes(&[]) && !is_yes(&[READS_NAMED_ROWS << 1]));
+        // One of a later release.
+        assert!(is_yes(&[0xff, 1]));
     }
 }
