@@ -4140,6 +4140,33 @@ pub async fn substitute_in_subqueries(
         } else {
             literal
         };
+        // An array of no rows (`array_agg` over none, as `ARRAY(SELECT …)` is
+        // written), or no array: a NULL of its own array type in a select
+        // list, which the bare word left `text[]` to a client, and to the
+        // column of a `CREATE TABLE … AS`.
+        let literal = if literal == "NULL"
+            && (listed
+                || crate::core::sql_scan::starts_with_keyword(current.trim_start(), "CREATE")
+                    && crate::core::rql::join::find_keyword(&current, "SELECT", 0)
+                        .is_some_and(|at| at < found.start && in_select_list(&current[at..], found.start - at)))
+            && (crate::core::sql_scan::contains_ignore_ascii_case(&found.inner_sql, b"array")
+                || crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first() == Some(&Some(crate::core::db_type::DbType::ARRAY)))
+        {
+            let name = match described_columns(&found.inner_sql, database).await.first() {
+                Some((_, crate::core::db_type::DbType::ARRAY)) => Some("TEXT[]".to_string()),
+                Some((_, ty @ crate::core::db_type::DbType::ARRAYOF(_))) => {
+                    Some(crate::core::rql::table_functions::values_sql_type(ty, None))
+                }
+                _ => None,
+            };
+            match name {
+                Some(name) if current[found.end..].trim_start().starts_with('[') => format!("(CAST(NULL AS {name}))"),
+                Some(name) => format!("CAST(NULL AS {name})"),
+                None => literal,
+            }
+        } else {
+            literal
+        };
         let literal = match scalar_subquery_label(&current, found.start, found.end, &found.inner_sql) {
             Some(label) => format!("{} AS \"{}\"", typed(literal), label.replace('"', "\"\"")),
             None if aliased_select_item(&current, found.start, found.end) => typed(literal),

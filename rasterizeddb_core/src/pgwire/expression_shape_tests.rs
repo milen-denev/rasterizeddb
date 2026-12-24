@@ -590,6 +590,7 @@ const COLLECTED_REFUSED: &[Refusal] = &[
 const WINDOW_TYPES: &[Types] = &[
     ("SELECT array_agg(v) OVER (), json_agg(u) OVER (), jsonb_agg(v) OVER (), string_agg(w, ',') OVER () FROM u", &[1007, 114, 3802, 25]),
     ("SELECT ARRAY(SELECT id FROM u ORDER BY id), ARRAY(SELECT w FROM u), ARRAY(SELECT id FROM u WHERE id > 99)", &[1007, 1009, 1007]),
+    ("SELECT (SELECT array_agg(id) FROM u WHERE id > 99), (SELECT array_agg(w) FROM u WHERE id > 99)", &[1007, 1009]),
     ("SELECT stddev(v) OVER (), bit_or(v) OVER (), any_value(w) OVER (), array_agg(n) OVER () FROM u, t", &[1700, 23, 25, 1231]),
 ];
 
