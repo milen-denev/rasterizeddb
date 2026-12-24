@@ -1131,8 +1131,9 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         return Err("syntax error at or near \"NULLS\"".to_string());
     }
     let predicate = match where_at {
-        Some(0) => {
-            let text = tail["WHERE".len()..].trim();
+        // (Behind the index's `NULLS [NOT] DISTINCT`, if it has one.)
+        Some(at) if at == 0 || after.is_some() => {
+            let text = tail[at + "WHERE".len()..].trim();
             if text.is_empty() {
                 return Err("a partial unique index needs a predicate after WHERE".to_string());
             }
