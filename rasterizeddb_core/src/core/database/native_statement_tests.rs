@@ -2400,7 +2400,7 @@ async fn an_error_names_its_code_once_over_native() {
     ok(&c, "CREATE TABLE dz (id INT, v BIGINT, w BIGINT) USING column_only").await;
     ok(&c, "INSERT INTO dz (id, v, w) SELECT g, g, 0 FROM generate_series(1, 5) g").await;
     assert_eq!(refused(&c, "SELECT sum(v / w) FROM dz").await, "division by zero (SQLSTATE 22012)");
-    let e = refused(&c, "UPDATE dz SET v = 0").await;
+    let e = refused(&c, "CREATE INDEX dz_v ON dz (v)").await;
     assert!(e.ends_with(" (SQLSTATE 0A000)") && !e.starts_with("0A000"), "{e}");
 }
 
