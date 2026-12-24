@@ -50,7 +50,8 @@ From each captured op, at commit, as 64-bit hashes of
 | insert | the identifying key and every unique key, of the new image | the table; each referenced parent key (foreign keys) |
 | delete | the identifying key and every unique key, of the old image | the table |
 | update | both images' identifying and unique keys | the table; the new image's parent keys |
-| DDL | the database | — |
+| DDL | the database; the layout of every table it holds in ACCESS EXCLUSIVE | — |
+| delete of a column-only table's rows | each row, by what it held (over 4096 rows: the table's rows as a whole) | the table |
 
 - Two exclusive keys conflict.
 - A shared key conflicts with an exclusive key of the same hash.
@@ -60,9 +61,15 @@ So a child inserted on B while its parent is deleted on A conflicts. A DDL
 conflicts with every concurrent write in its database. Concurrent row writes
 to the same table do not conflict unless their rows do.
 
+Every row write also holds the layout of its table as a shared key. A schema
+change does not fail for rows of other tables written before it, but it does
+for rows of the table it changes: `ALTER TABLE` on one node while another node
+writes the table fails with `40001`, and is run again.
+
 A table with no identifying key (no primary key and no unique column) cannot
 be written in certified mode. Its rows cannot be named on another node, so the
-commit is refused with `0A000` before anything is proposed.
+commit is refused with `0A000` before anything is proposed. A column-only
+table is the exception: its rows are named by what they held.
 
 ## 4. Certification
 
@@ -114,6 +121,17 @@ The apply finds `L` three ways:
 
 A passed entry can only meet local transactions that cannot commit, so the
 applier never loses.
+
+A transaction that waits for its verdict is doomed by its keys only when the
+certifier will fail it, by the same rule. Its session is woken at once,
+undoes what it did, a schema change included, and reports `40001`. One that
+held something else the entry needed (a row it had locked) may still pass: its
+session reports `08007`, and its entry is then applied here as on any node.
+
+An entry that writes a table whose schema an open transaction of this node has
+changed waits until that transaction is undone. A client that leaves such a
+block open holds up replication on its node: set
+`idle_in_transaction_session_timeout`.
 
 The transaction manager refuses to commit a transaction that has already
 aborted. A commit recorded over an abort brought its given-up row versions
