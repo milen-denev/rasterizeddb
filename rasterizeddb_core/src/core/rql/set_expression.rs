@@ -123,6 +123,7 @@ async fn keys_hold(
         };
         format!("CAST(({text}) AS {declared})")
     };
+    let numbers = !matches!(field.db_type, crate::core::db_type::DbType::STRING | crate::core::db_type::DbType::UUID);
     // The values of a side of a key, each as its text.
     let read = |of: &str, side: &str| {
         let value = if of.eq_ignore_ascii_case(&name) && side.eq_ignore_ascii_case(column) { value.clone() } else { quote_ident(side) };
@@ -138,8 +139,9 @@ async fn keys_hold(
             for row in &rows {
                 let Some(cell) = row.columns.first() else { continue };
                 let text = String::from_utf8_lossy(cell.data.into_slice()).into_owned();
-                // Equal numbers of other scales are one key.
-                let key = if field.db_type == crate::core::db_type::DbType::DECIMAL { converted_numeric_text(&text, None)?.1 } else { text.clone() };
+                // Equal numbers of other scales are one key, and the other
+                // side of an integer's may be a NUMERIC.
+                let key = if numbers { converted_numeric_text(&text, None)?.1 } else { text.clone() };
                 texts.push((key, text));
             }
             sides.push(texts);
