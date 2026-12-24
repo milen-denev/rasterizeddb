@@ -20925,6 +20925,14 @@ where
     if local && state.transaction.is_none() {
         send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
         if !state.settings_scope {
+            // Nothing is set, and a value that is none is refused all the same.
+            if key == "timezone"
+                && let Err(e) = crate::core::session_zone::read_set(stmt.trim())
+            {
+                let code = if e.starts_with("syntax") { "42601" } else { "22023" };
+                fail_statement(state, stream, code, &e).await?;
+                return Ok(true);
+            }
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
