@@ -534,6 +534,8 @@ pub fn parse_interval_in(text: &str, range: u32) -> Result<Interval, IntervalFau
 /// reads it so and has no short form of it. The other front ends' databases
 /// have none.
 fn infinity_word(text: &str) -> Option<bool> {
+    // (`@ infinity` as `@ 1 day`.)
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '@' | ','));
     let (last, word) = match text.as_bytes().first()? {
         b'-' => (false, text[1..].trim_start()),
         b'+' => (true, text[1..].trim_start()),
@@ -2480,6 +2482,12 @@ mod interval_unit_tests {
             ("P1.5D", 0, "1 day 12:00:00"),
             ("PT1.5H", 0, "01:30:00"),
             ("PT", 0, "00:00:00"),
+            ("infinity", 0, "infinity"),
+            (" +Infinity ", 0, "infinity"),
+            ("-infinity", 0, "-infinity"),
+            ("- infinity", 0, "-infinity"),
+            ("@ infinity", 0, "infinity"),
+            ("infinity", 1, "infinity"),
         ] {
             let read = parse_interval_in(text, range).unwrap_or_else(|e| panic!("{text}: {e:?}"));
             assert_eq!(format_interval(&encode_interval(read)).as_deref(), Some(shown), "{text}");
@@ -2488,7 +2496,8 @@ mod interval_unit_tests {
             ("1 2", 0), ("1 1", 12), ("1 2", 11), ("1 2", 13), ("1 2 3", 9), ("2 30", 0), ("1 day ago 2 hours", 0), ("ago 1 day", 0),
             ("ago", 0), ("5 ago", 0), ("1 day 1 day", 0), ("1 hour 2:00", 0), ("1.5 seconds 2 ms", 0), ("1year2mons", 0), ("1 foo", 0),
             ("1 quarter", 0), ("2:03:04:05", 0), ("1/2", 0), ("-.5 days", 0), ("1e2 days", 0), ("day", 0), ("1 day day", 0), ("x", 0),
-            ("", 0), ("P", 0), ("P1M2", 0), ("P1H", 0), ("é", 0), ("1 é", 0), ("infinity", 0),
+            ("", 0), ("P", 0), ("P1M2", 0), ("P1H", 0), ("é", 0), ("1 é", 0), ("inf", 0), ("infinity ago", 0),
+            ("infinity 1 day", 0), ("1 infinity", 0), ("@", 0),
         ] {
             assert_eq!(parse_interval_in(text, range), Err(IntervalFault::Syntax), "{text}");
         }
