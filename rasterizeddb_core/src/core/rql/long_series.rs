@@ -4,7 +4,7 @@
 //! as far as that reads ([`most_rows`]), and under aggregates that can be put
 //! together from the parts' own ([`parts`]) a part at a time.
 
-use std::sync::Arc;
+use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
@@ -84,7 +84,7 @@ pub(super) fn most_rows(sql: &str, item: &Item) -> Option<u64> {
             return None;
         }
         // An aggregate, or a function that gives more rows or none.
-        let called = list.name(i).is_some() && list.next(i).is_some_and(|n| list.paren(n));
+        let called = list.name(i).is_some() && list.paren(i + 1);
         if called && !crate::core::rql::lateral::is_immutable_function(list.text(i)) {
             return None;
         }
