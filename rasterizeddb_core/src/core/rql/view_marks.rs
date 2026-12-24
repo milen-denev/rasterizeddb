@@ -7,7 +7,8 @@
 //! (`rql::policies`), when nothing tells the view's tables from the reader's
 //! any more. So a table with row-level security that a view reads is put in
 //! as `(SELECT * FROM t AS mark)`, and the mark says whose policies hold it.
-//! It is taken out again as they are put in.
+//! It is taken out again as they are put in. What the body of a `SECURITY
+//! DEFINER` function reads is marked as its owner's (`rql::read_as`).
 //!
 //! A mark is good only while the statement that made it runs, and has 128
 //! random bits in it: one that a client writes is a name like any other, and
@@ -23,12 +24,22 @@ const PREFIX: &str = "view_reads_";
 /// The name that stands in a mark's place once it was read.
 pub const TAKEN: &str = "view_read";
 
+/// A role, and whether it is a superuser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    pub role: String,
+    pub superuser: bool,
+}
+
 /// What is read under a mark, and as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
     pub relation: String,
-    pub owner: String,
-    pub superuser: bool,
+    pub owner: Who,
+    /// What `current_user` is there, when it is not the statement's: in the
+    /// body of a `SECURITY DEFINER` function. The functions a policy calls
+    /// run as that role.
+    pub user: Option<Who>,
 }
 
 #[derive(Debug)]
@@ -71,6 +82,11 @@ impl Marks {
             reads.len() - 1
         });
         format!("{PREFIX}{random}_{at}")
+    }
+
+    /// All that was marked.
+    pub fn reads(&self) -> Vec<Read> {
+        self.made.get().map(|(_, made)| made.reads.lock().clone()).unwrap_or_default()
     }
 }
 

@@ -310,11 +310,14 @@ where
         ViewStatement::Rename { from, to, kind, if_exists } => {
             rename_view(database, state, stream, &from, &to, Some(kind), if_exists, verb).await
         }
-        ViewStatement::Invoker { name, if_exists, invoker } => set_invoker(database, state, stream, &name, if_exists, invoker).await,
+        ViewStatement::Invoker { name, if_exists, invoker } => {
+            set_invoker(database, state, stream, &name, if_exists, invoker, verb).await
+        }
     }
 }
 
-/// `ALTER VIEW v SET (security_invoker = …)`; `None` changes nothing.
+/// `ALTER VIEW v SET (security_invoker = …)`, or `ALTER TABLE` (`verb`);
+/// `None` changes nothing.
 async fn set_invoker<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -322,6 +325,7 @@ async fn set_invoker<S>(
     name: &str,
     if_exists: bool,
     invoker: Option<bool>,
+    verb: &str,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -334,7 +338,7 @@ where
         }
         Ok(None) if if_exists => {
             crate::core::notice::push("NOTICE", "42P01", format!("relation \"{name}\" does not exist, skipping"));
-            return send_command_complete(stream, "ALTER VIEW").await;
+            return send_command_complete(stream, verb).await;
         }
         Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
@@ -348,7 +352,7 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
-    send_command_complete(stream, "ALTER VIEW").await
+    send_command_complete(stream, verb).await
 }
 
 /// The first of a view's columns `fields` that is a record, or an array of
@@ -1366,10 +1370,28 @@ where
         }
         TableDdl::Alter { name, rename_to } => {
             if let Ok(Some(view)) = views::lookup(database, &name, tx).await {
+                let options = if view.kind == ViewKind::View { views::altered_options(stmt) } else { None };
                 match rename_to {
                     Some(to) => {
                         let verb = "ALTER TABLE";
                         rename_view(database, state, stream, &name, &to, None, false, verb).await?;
+                    }
+                    None if options.is_some() => {
+                        if read_only(state) {
+                            fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+                            return Ok(true);
+                        }
+                        if let Some((code, message)) = privilege_statements::require_view_owner(database, state, std::slice::from_ref(&name)).await {
+                            fail_statement(state, stream, code, &message).await?;
+                            return Ok(true);
+                        }
+                        match options {
+                            Some(Ok(ViewStatement::Invoker { invoker, .. })) => {
+                                set_invoker(database, state, stream, &name, false, invoker, "ALTER TABLE").await?;
+                            }
+                            Some(Err((code, message))) => fail_statement(state, stream, code, &message).await?,
+                            _ => {}
+                        }
                     }
                     None => {
                         let noun = view.kind.noun();
@@ -1377,7 +1399,11 @@ where
                             state,
                             stream,
                             "42809",
-                            &format!("\"{name}\" is not a table (ALTER {} supports RENAME TO)", noun.to_ascii_uppercase()),
+                            &format!(
+                                "\"{name}\" is not a table (ALTER {} supports RENAME TO{})",
+                                noun.to_ascii_uppercase(),
+                                if view.kind == ViewKind::View { " and SET (security_invoker)" } else { "" }
+                            ),
                         )
                         .await?;
                     }

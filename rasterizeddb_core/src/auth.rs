@@ -967,6 +967,7 @@ pub async fn trust_login(
     if customer {
         return Err(format!("role \"{user}\" does not exist"));
     }
+    note_trust(database.id, bootstrap_user);
     if all_roles(database).await.is_empty() {
         return Ok(true);
     }
@@ -974,6 +975,50 @@ pub async fn trust_login(
         return Ok(true);
     }
     Err(format!("role \"{user}\" does not exist"))
+}
+
+/// The databases, by `Database::id`, that names without a role have logged
+/// in to under `trust`, each with the bootstrap role's name where the
+/// listener has one.
+static TRUSTED: std::sync::LazyLock<parking_lot::RwLock<std::collections::HashMap<u64, Option<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_trust(database: u64, bootstrap_user: Option<&str>) {
+    let known = |kept: Option<&Option<String>>| kept.is_some_and(|b| b.is_some() || bootstrap_user.is_none());
+    if !known(TRUSTED.read().get(&database)) {
+        TRUSTED.write().insert(database, bootstrap_user.map(str::to_string));
+    }
+}
+
+/// Whether `name`, the owner of an object, is a superuser: its role is one
+/// or, where names log in without a role, it is what [`trust_login`] makes an
+/// administrator of. Any other name with no role is not, a dropped role's
+/// too, nor is any when the roles cannot be read.
+pub async fn is_superuser(
+    database: &rclite::Arc<crate::core::database::Database>,
+    name: &str,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> bool {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    if let Some(role) = lookup_role_in(database, name, tx).await {
+        return role.is_superuser;
+    }
+    let Some(bootstrap) = TRUSTED.read().get(&database.id).cloned() else { return false };
+    if !database.has_table(ROLE_TABLE) {
+        return true;
+    }
+    // Read again, all of them: a lookup that failed found nobody either.
+    let Some(purpose) = recognize_query_purpose(&format!("SELECT name FROM {ROLE_TABLE}")) else { return false };
+    let response = match tx {
+        Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
+        None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+    };
+    if response.first() != Some(&2) {
+        return false;
+    }
+    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else { return false };
+    let is_named = |row: &crate::core::row::row::Row| row.columns.first().is_some_and(|c| c.data.into_slice() == name.as_bytes());
+    rows.is_empty() || (bootstrap.as_deref() == Some(name) && !rows.iter().any(is_named))
 }
 
 /// Before the first `CREATE ROLE` of a `trust` server: makes the name the

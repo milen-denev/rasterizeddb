@@ -1480,7 +1480,7 @@ async fn writer(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Princi
     let acl = crate::core::rql::privileges::load_shared(database, Some(tx)).await.map_err(engine)?;
     Ok(match crate::core::rql::privileges::owner_of(&acl, name) {
         Some(owner) => {
-            let superuser = crate::auth::lookup_role_in(database, owner, Some(tx)).await.is_some_and(|r| r.is_superuser);
+            let superuser = crate::auth::is_superuser(database, owner, Some(tx)).await;
             Principal { name: owner.to_string(), superuser, authenticated: true }
         }
         None => Principal { name: "rdb_analytics".to_string(), superuser: true, authenticated: true },

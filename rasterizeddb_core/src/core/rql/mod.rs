@@ -150,6 +150,7 @@ pub mod unique_key;
 pub mod window;
 pub mod views;
 pub mod view_marks;
+pub(crate) mod read_as;
 pub mod vector_sql;
 pub mod analytics;
 pub(crate) mod applied_names;
