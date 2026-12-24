@@ -174,6 +174,8 @@ mod columnar_marks_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_update_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_keys_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_scan_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
@@ -6365,6 +6367,9 @@ fn skip_locked_by_key(database: &Database, inner: &str, plain: &str, n: usize) -
     let relations = crate::core::rql::join::parse_from_clause(from_text[..source_end].trim()).ok()?;
     let [relation] = relations.as_slice() else { return None };
     let view = database.schema_view(&relation.table)?;
+    if view.schema().special.is_column_only() {
+        return None;
+    }
     let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
     let [column] = key.columns.as_slice() else { return None };
     let key_ref = format!("{}.{}", relation.label, crate::core::rql::ctas::quote_ident(column));
@@ -6643,7 +6648,10 @@ fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<Str
         let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&alias))?;
         let view = database.schema_view(&relation.table)?;
         // One whose rows no single column names is locked another way
-        // (`view_locks`).
+        // (`view_locks`), and a column-only one by writing its rows.
+        if view.schema().special.is_column_only() {
+            return None;
+        }
         let key = crate::core::rql::unique_key::primary_key_of_named(view.schema(), &relation.table)?;
         let [column] = key.columns.as_slice() else { return None };
         let column = crate::core::rql::ctas::quote_ident(column);
@@ -14232,6 +14240,10 @@ where
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
     if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        if database.schema_view(&table).is_some_and(|view| view.schema().special.is_column_only()) {
+            let message = format!("\"{table}\" is a column-only table, which takes no key USING INDEX: name the columns of the key, ADD {} (…)", constraints[0].1);
+            return fail_statement(state, stream, "0A000", &message).await;
+        }
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
         // Every index named, read before anything runs: a missing one fails
         // the statement before any of its actions is applied.

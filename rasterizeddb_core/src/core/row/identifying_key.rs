@@ -134,7 +134,14 @@ impl IdentifyingKey {
 /// so the same refusal covers such a row. A partial key is never chosen:
 /// rows outside its predicate share its values, and writing back by it would
 /// reach every one of them.
+///
+/// A column-only table's rows are named by all their values, with a key as
+/// without one ([`whole_row_key`], [`lock_key`]): what locks, writes back and
+/// replicates its rows goes by those.
 pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    if schema.special.is_column_only() {
+        return None;
+    }
     let live = |name: &str| {
         schema
             .fields

@@ -967,6 +967,13 @@ async fn drained(database: &Arc<Database>, state: &SessionState, table: &str) ->
         let schema = view.schema().clone();
         drop(view);
         let key = settling::key_columns(&schema);
+        if schema.special.is_column_only() {
+            return Err(refuse(
+                "0A000",
+                format!("EXPORT CRDB with DRAIN: \"{name}\" is column-only, and this node has replication peers, to which the rows of such \
+                         a table are not named by a key: export it without DRAIN"),
+            ));
+        }
         if key.is_empty() {
             return Err(refuse(
                 "0A000",

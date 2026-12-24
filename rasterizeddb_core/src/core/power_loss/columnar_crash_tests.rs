@@ -95,6 +95,14 @@ async fn a_cut_inside_a_delete_from_row_groups_keeps_the_step_whole() {
     cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", MARK_STEPS).await;
 }
 
+/// The same table with a primary key: every image keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_a_keyed_tables_step_keeps_the_key() {
+    let ddl = "CREATE TABLE os (id BIGINT PRIMARY KEY, n BIGINT, s TEXT) USING column_only";
+    cut_each(ddl, STEPS).await;
+    cut_each(ddl, MARK_STEPS).await;
+}
+
 /// Deletes and compactions over a row table, cut the same way: what a
 /// column-only table's row files go through when its rows leave them.
 const ROW_STEPS: &[&str] = &[
@@ -316,6 +324,15 @@ async fn cut_each(ddl: &str, steps: &[&str]) {
             match open(&img, "col_cut").await {
                 Err(e) => problems.push(format!("{label}: does not open: {e}")),
                 Ok(db) => {
+                    if ddl.contains("PRIMARY KEY")
+                        && let Some(Ok(id)) = sorted(&db).await.ok().and_then(|got| got.first().map(|r| r[0][..].try_into()))
+                    {
+                        // A key that is there is not taken again.
+                        let again = format!("INSERT INTO os (id, n, s) VALUES ({}, 0, 'again')", i64::from_le_bytes(id));
+                        if !exec(&db, &again).await.is_err_and(|e| e.contains("duplicate key value")) {
+                            problems.push(format!("{label}: a key was taken twice"));
+                        }
+                    }
                     match sorted(&db).await {
                         Ok(got) if got == states[at + 1] => after += 1,
                         Ok(got) if got == states[at] => before += 1,

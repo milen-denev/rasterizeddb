@@ -46,7 +46,7 @@ async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
     let mut s = session(&db);
     for (n, (what, code)) in [
         ("ADD COLUMN u BIGINT CHECK (u IS NOT NULL)", "C23514"),
-        ("ADD COLUMN u BIGINT UNIQUE", "C0A000"),
+        ("ADD COLUMN u BIGINT, ADD UNIQUE (no_such)", "C42703"),
         ("ADD COLUMN u INT REFERENCES no_such_table (id)", "C42P01"),
         ("ADD COLUMN a INT, ADD COLUMN u INT CHECK (u IS NOT NULL)", "C23514"),
     ]
@@ -468,9 +468,8 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
             "ADD COLUMN z INT DEFAULT 4",
             "ADD COLUMN z INT NOT NULL",
             "ADD COLUMN z INT GENERATED ALWAYS AS (v + 1) STORED",
-            "ADD UNIQUE (id)",
-            "ADD PRIMARY KEY (id)",
-            "DROP COLUMN w, ADD UNIQUE (id)",
+            "ADD UNIQUE USING INDEX no_such",
+            "ADD UNIQUE NULLS NOT DISTINCT (id)",
         ] {
             assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, "0A000", "{t}: {what}");
             assert_eq!(read(&db, &mut s, &all).await, rows, "{t}: {what}");

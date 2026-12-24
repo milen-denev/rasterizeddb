@@ -1388,6 +1388,12 @@ impl UniqueViolations {
     }
 }
 
+/// The row a duplicate met, as its message names it. A column-only table's
+/// has no id (`column_keys::NO_ID`).
+fn holder(id: u64) -> String {
+    if id == u64::MAX { "a row".to_string() } else { format!("row {id}") }
+}
+
 /// What one UPDATE has already written, for its uniqueness checks.
 ///
 /// The check probes the table through its index or filter, whose
@@ -1415,7 +1421,7 @@ impl OwnKeys {
     /// A key as the check compares it: each value length-prefixed, a
     /// document in its canonical form (`same_unique_value` compares documents
     /// by value and everything else by bytes).
-    fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
+    pub(crate) fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
         let mut out = Vec::new();
         for (field, value) in values {
             let mut one = Vec::new();
@@ -4354,10 +4360,16 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_value(field, value, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by)
-                .await?
-            {
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?;
+            if let Some((existing, in_flight)) = found {
                 if in_flight {
                     // Another transaction is writing this value and has not
                     // finished. Whether that is a duplicate depends on whether
@@ -4389,9 +4401,9 @@ impl<S: StorageIO> Table<S> {
                     vec![field.name.clone()],
                     "",
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
+                        "duplicate key value violates unique constraint \"{}\" ({} already holds it): {} = {}{}",
                         self.column_constraint_name(&field.name),
-                        existing,
+                        holder(existing),
                         field.name,
                         rendered,
                         updated
@@ -4406,8 +4418,10 @@ impl<S: StorageIO> Table<S> {
                     vec![field.name.clone()],
                     "",
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.column_constraint_name(&field.name)
+                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it): {} = {}",
+                        self.column_constraint_name(&field.name),
+                        field.name,
+                        crate::core::rql::subquery::stored_value_literal(field, value).unwrap_or_else(|| format!("{value:02x?}"))
                     ),
                 );
             }
@@ -4486,10 +4500,16 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_tuple(&tuple, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by, condition)
-                .await?
-            {
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?;
+            if let Some((existing, in_flight)) = found {
                 // Another transaction's unfinished write: replayed, not
                 // guessed at — the single-column rule above, for the reason
                 // given there.
@@ -4509,20 +4529,6 @@ impl<S: StorageIO> Table<S> {
                 // and a table with no duplicate values at all has produced it.
                 // Printing what the two rows are said to share is what makes
                 // the next occurrence diagnosable rather than another hunt.
-                let shown: Vec<String> = tuple
-                    .iter()
-                    .map(|(field, value)| {
-                        let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                            .unwrap_or_else(|| format!("{:02x?}", value));
-                        // An expression of a unique index is kept in a hidden
-                        // column: the client reads the expression it wrote.
-                        format!(
-                            "{} = {}",
-                            crate::core::rql::expression_key::shown(&field.name, &self.schema.generated),
-                            rendered
-                        )
-                    })
-                    .collect();
                 // An update names the row it moves; an insert's row has no id
                 // yet, and printed as `None` it read like a lost value.
                 let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
@@ -4530,10 +4536,10 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     &key.name,
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
+                        "duplicate key value violates unique constraint \"{}\" ({} already holds it): {}{}",
                         self.shown_key_name(key),
-                        existing,
-                        shown.join(", "),
+                        holder(existing),
+                        self.shown_tuple(&tuple),
                         updated
                     ),
                 );
@@ -4546,14 +4552,30 @@ impl<S: StorageIO> Table<S> {
                     key.columns.clone(),
                     &key.name,
                     format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.shown_key_name(key)
+                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it): {}",
+                        self.shown_key_name(key),
+                        self.shown_tuple(&tuple)
                     ),
                 );
             }
         }
 
         violations.into_result()
+    }
+
+    /// A key's columns and values as an error shows them: `b = 'x', c = 1`.
+    fn shown_tuple(&self, tuple: &[(&SchemaField, &[u8])]) -> String {
+        tuple
+            .iter()
+            .map(|(field, value)| {
+                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
+                    .unwrap_or_else(|| format!("{:02x?}", value));
+                // An expression of a unique index is kept in a hidden
+                // column: the client reads the expression it wrote.
+                format!("{} = {}", crate::core::rql::expression_key::shown(&field.name, &self.schema.generated), rendered)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Id of a live row whose whole tuple equals `tuple`, other than
@@ -5974,6 +5996,10 @@ impl<S: StorageIO> Table<S> {
     /// one: a full-key equality on it is not a point.
     pub(crate) fn point_indexes(&self) -> Result<Vec<Vec<(u32, DbType, StdArc<str>)>>> {
         let d = self.data()?;
+        // (A column-only table's index knows the rows of its row files alone.)
+        if self.schema.special.is_column_only() {
+            return Ok(Vec::new());
+        }
         let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else {
             return Ok(Vec::new());
         };
@@ -6276,11 +6302,9 @@ impl<S: StorageIO> Table<S> {
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
-        // (A column-only table has no unique key.)
         if !self.has_unique {
             return Ok(());
         }
-        self.row_writes()?;
         // The key as the insert would compare it (`character(n)` padding).
         self.hold_text_lengths(&mut row_write, |_| true, true)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -7533,6 +7557,11 @@ impl<S: StorageIO> Table<S> {
         out: &mut Vec<u8>,
     ) -> Option<u64> {
         let d = self.data().ok()?;
+        // Nor is a column-only table read by its index, which knows the rows
+        // of its row files alone.
+        if self.schema.special.is_column_only() {
+            return None;
+        }
         // A table that checks each row it reads against its checksum reads
         // through its scan, which does.
         // With the scan-less read of a key switched off (`set_point_rows`)
@@ -10051,6 +10080,9 @@ mod snapshot_order_tests;
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 #[path = "table_load.rs"]
 pub(crate) mod load;
+#[cfg(feature = "columnar")]
+#[path = "table_column_keys.rs"]
+mod column_keys;
 #[path = "table_seal.rs"]
 pub(crate) mod table_seal;
 

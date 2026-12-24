@@ -147,8 +147,8 @@ async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
         "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
         "ALTER TABLE ro ALTER COLUMN note TYPE BIGINT USING length(note)",
-        "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
-        "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
+        "CREATE UNIQUE INDEX ro_u ON ro (id) WHERE id > 5",
+        "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY, up BIGINT REFERENCES ro_bad (id)) USING column_only",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") || e.contains("not supported"), "{sql}: {e}");
@@ -1051,9 +1051,8 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     let columns = "ts TIMESTAMPTZ NOT NULL, v BIGINT, k TEXT";
     // What a column-only table cannot keep is refused when the setting is
     // written, not at the first row.
-    let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad (id BIGINT, {columns}, PRIMARY KEY (id, ts)) WITH (column_only_after = '0')")).await;
-    assert!(e.contains("column-only"), "{e}");
-    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE keyed (id BIGINT, {columns}, PRIMARY KEY (id, ts))")).await;
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE keyed (id BIGINT, {columns})")).await;
+    ok(&db, &mut s, "CREATE INDEX keyed_v ON keyed (v)").await;
     let e = failed(&db, &mut s, "ALTER TABLE keyed SET (column_only_after = '0 days')").await;
     assert!(e.contains("column-only"), "{e}");
 
@@ -2241,28 +2240,24 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     let columns = "id BIGINT NOT NULL, ts TIMESTAMPTZ NOT NULL";
-    for (body, with) in [
-        (format!("{columns}, PRIMARY KEY (id, ts)"), "'2 days'"),
-        (format!("{columns}, UNIQUE (id, ts)"), "'2 days'"),
-    ] {
-        let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad ({body}) WITH (column_only_after = {with})")).await;
-        assert!(e.contains("0A000") && e.contains("column_only_after"), "{body}: {e}");
-        assert!(!db.has_table("bad"), "{body}");
-    }
     // (A JSON column is no obstacle, but in a shadow table.)
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE js ({columns}, j JSONB) WITH (column_only_after = '1 month')")).await;
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE kd ({columns}, PRIMARY KEY (id, ts)) WITH (columnar_after = '1 day')")).await;
+    // A key is none, unless another table references it.
+    ok(&db, &mut s, "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))").await;
     let e = failed(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
     assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
+    ok(&db, &mut s, "DROP TABLE kd_child").await;
+    ok(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
+    let e = failed(&db, &mut s, "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))").await;
+    assert!(e.contains("0A000"), "{e}");
     ok(&db, &mut s, "ALTER TABLE kd SET (retention = '1 year')").await;
     ok(&db, &mut s, "ALTER TABLE kd RESET (column_only_after)").await;
     // The other way round: the setting first, then the key, or the index.
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ag ({columns}, v INT) WITH (partition_interval = '1 day', column_only_after = '2 days')")).await;
     ok(&db, &mut s, "INSERT INTO ag VALUES (1, now(), 1)").await;
-    for sql in ["ALTER TABLE ag ADD PRIMARY KEY (id, ts)", "CREATE INDEX agv ON ag (v)"] {
-        let e = failed(&db, &mut s, sql).await;
-        assert!(e.contains("0A000") && e.contains("column_only_after"), "{sql}: {e}");
-    }
+    let e = failed(&db, &mut s, "CREATE INDEX agv ON ag (v)").await;
+    assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
     ok(&db, &mut s, "ALTER TABLE ag ADD COLUMN w INT").await;
     ok(&db, &mut s, "ALTER TABLE ag RESET (column_only_after)").await;
     ok(&db, &mut s, "ALTER TABLE ag ADD PRIMARY KEY (id, ts)").await;

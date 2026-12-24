@@ -307,6 +307,18 @@ impl AlterAction {
             {
                 "ADD FOREIGN KEY"
             }
+            // Checked against the rows where they are, and kept in the schema.
+            AlterAction::ConstraintClause { drop: false, description }
+                if matches!(
+                    crate::core::rql::unique_key::parse_clause(
+                        &crate::core::rql::unique_key::strip_if_not_exists(description).0,
+                        ""
+                    ),
+                    Ok(Some(_))
+                ) =>
+            {
+                "ADD KEY"
+            }
             _ => self.ledger_label(),
         }
     }
@@ -1838,7 +1850,9 @@ mod tests {
             ("ALTER COLUMN v DROP EXPRESSION", "ALTER COLUMN"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
-            ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),
+            ("ADD CONSTRAINT \"check\" UNIQUE (v)", "ADD KEY"),
+            ("ADD CONSTRAINT IF NOT EXISTS k PRIMARY KEY (v)", "ADD KEY"),
+            ("ADD CONSTRAINT k UNIQUE USING INDEX i", "CONSTRAINT"),
             ("ADD FOREIGN KEY (v) REFERENCES p", "ADD FOREIGN KEY"),
             ("ADD CONSTRAINT \"foreign\" FOREIGN KEY (v) REFERENCES p (id) NOT VALID", "ADD FOREIGN KEY"),
             ("DROP CONSTRAINT c", "DROP CONSTRAINT"),

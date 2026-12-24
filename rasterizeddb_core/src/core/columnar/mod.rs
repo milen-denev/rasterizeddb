@@ -40,23 +40,16 @@ use crate::core::ledger_hooks::WriteKind;
 ///
 /// A column-only table (`only`) takes new rows and lets rows be changed and
 /// deleted (`store::mark_out`, `store::delete_where`); the rest is refused:
-/// no row of it is in a place an ALTER that rewrites rows, or a key's check,
-/// would find it.
+/// no row of it is in a place an ALTER that rewrites rows would
+/// find it.
 pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
     if only {
-        let what = match write {
-            WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            WriteKind::Alter(clause) if !alters_schema_alone(clause) => {
-                return Err(format!(
-                    "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
-                     where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
-                ));
-            }
-            _ => String::new(),
-        };
-        if !what.is_empty() {
+        if let WriteKind::Alter(clause) = write
+            && !alters_schema_alone(clause)
+        {
             return Err(format!(
-                "0A000: {what} is not supported on column-only table \"{table}\": it has no key an INSERT could meet a row by"
+                "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
+                 where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
             ));
         }
     }
@@ -92,6 +85,7 @@ fn alters_schema_alone(clause: &str) -> bool {
                 | "ALTER COLUMN IDENTITY"
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
+                | "ADD KEY"
                 | "ADD CHECK"
                 | "ADD FOREIGN KEY"
                 | "VALIDATE CONSTRAINT"

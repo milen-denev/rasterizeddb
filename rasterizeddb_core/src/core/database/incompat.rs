@@ -109,6 +109,11 @@ pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
 /// them.
 pub const ROLLUP_DISTINCT_V1: &str = "rollup_distinct_v1";
 
+/// A column-only table in the directory has a PRIMARY KEY or a UNIQUE
+/// constraint (`columnar::store::keys`). A build before 1.2.10 would write
+/// rows into it without looking for their keys in its row groups.
+pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -145,6 +150,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
+    (COLUMN_ONLY_KEYS_V1, "column-only tables with a PRIMARY KEY or UNIQUE constraint"),
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
 ];
@@ -177,6 +183,7 @@ fn built_in() -> &'static [&'static str] {
         }
         if cfg!(feature = "columnar") {
             k.push(COLUMNAR_V1);
+            k.push(COLUMN_ONLY_KEYS_V1);
         }
         k
     })
