@@ -566,6 +566,44 @@ fn default_name(table: &str, items: &str) -> String {
     crate::core::rql::unique_key::name_with_label(&format!("{table}_{}", parts.join("_")), "_idx")
 }
 
+/// PostgreSQL's refusal of `predicate`, over a row of `table`, where its type
+/// is certain and no boolean.
+pub(crate) fn not_boolean(database: &Database, table: &str, predicate: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::{assignment, catalog_model, expr};
+    let predicate = predicate.trim();
+    if expr::is_one_literal(predicate) {
+        let text = crate::core::value_codec::unquote_sql(predicate);
+        let word = text.trim().to_ascii_lowercase();
+        let read = !word.is_empty()
+            && (word == "1" || word == "0" || word == "on" || word == "off" || word == "of"
+                || ["true", "false", "yes", "no"].iter().any(|w| w.starts_with(&word)));
+        return (!read).then(|| ("22P02", format!("invalid input syntax for type boolean: \"{text}\"")));
+    }
+    let named = |oid: i64| (oid != 16).then(|| catalog_model::format_type(oid, None)).flatten();
+    let from = crate::core::rql::views::quote_ident(table);
+    let said = match assignment::known_type(database, Some(&from), predicate).filter(|oid| *oid > 0) {
+        Some(oid) => named(oid),
+        None => {
+            // A calculation: what it is read as. (A comparison is read as
+            // something else, and is a boolean.)
+            let view = database.schema_view(table)?;
+            let fields: Vec<SchemaField> = view.schema().fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+            let read = expr::parse(predicate, &fields).ok()?;
+            let oid = match expr::static_type(&read) {
+                DbType::I16 => 21,
+                DbType::I32 => 23,
+                DbType::I64 => 20,
+                DbType::F32 => 700,
+                DbType::F64 => 701,
+                DbType::DECIMAL => 1700,
+                _ => return None,
+            };
+            named(oid)
+        }
+    }?;
+    Some(("42804", format!("argument of WHERE must be type boolean, not type {said}")))
+}
+
 /// Records `declared`. `Ok(false)` for `IF NOT EXISTS` over a name taken;
 /// `Err((code, message))`: 42P01 for a table that is not there, 42P07 for a
 /// name taken.

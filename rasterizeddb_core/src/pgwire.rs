@@ -231,6 +231,8 @@ mod rights_in_force_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod r11_rights_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod r12_fnread_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod held_rows_tests;
@@ -10078,6 +10080,46 @@ fn foreseen_in(
     undefined_names::foresee(text, &undefined_names::Known { columns_of: &columns_of, relation: &relation, function: &function })
 }
 
+/// PostgreSQL's refusal (42883) of a call in `expression`, one a declaration
+/// over `columns` (each with its type's name) keeps, of a function there is
+/// none of.
+pub(crate) fn undefined_function(database: &Database, columns: &[(String, String)], expression: &str) -> Option<String> {
+    const ROW: &str = "declared_row";
+    let columns_of = |table: &str| (table == ROW).then(|| columns.to_vec());
+    let relation = |_: &str| true;
+    let function = |name: &str| {
+        crate::core::rql::expr::is_function(name) || database.functions.may_hold(name) || name.starts_with("rdb_") || name.starts_with("__rdb_")
+    };
+    let known = undefined_names::Known { columns_of: &columns_of, relation: &relation, function: &function };
+    undefined_names::foresee(&format!("SELECT ({expression}) FROM {ROW}"), &known).filter(|(code, _)| *code == "42883").map(|(_, message)| message)
+}
+
+/// PostgreSQL's refusal of the predicate or an expression of the index `s`
+/// creates: a call of a function there is none of, and a predicate that is no
+/// boolean. The engine keeps most such texts without reading them.
+fn index_refusal(database: &Database, s: &str) -> Option<(&'static str, String)> {
+    let words: Vec<&str> = s.split_whitespace().take(3).collect();
+    let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
+    if !is(0, "CREATE") || !(is(1, "INDEX") || is(1, "UNIQUE") && is(2, "INDEX")) {
+        return None;
+    }
+    let plain;
+    let s = match is(1, "UNIQUE") {
+        true => {
+            plain = format!("CREATE {}", &s[s.to_ascii_uppercase().find("INDEX")?..]);
+            plain.as_str()
+        }
+        false => s,
+    };
+    let declared = crate::core::rql::declared_indexes::parse_create(s)?;
+    let columns = columns_by_name(database, &declared.table)?;
+    let expressions = crate::core::sql_scan::split_top_level(&declared.items, b',').into_iter().filter(|item| item.contains('('));
+    if let Some(message) = declared.predicate.as_deref().into_iter().chain(expressions).find_map(|e| undefined_function(database, &columns, e)) {
+        return Some(("42883", message));
+    }
+    crate::core::rql::declared_indexes::not_boolean(database, &declared.table, declared.predicate.as_deref()?)
+}
+
 /// Those of the definitions `unread` that name nothing undefined and can be
 /// described: PostgreSQL reads one it does not run, and refuses its mistakes.
 /// The others are run, for their error. Boxed, its type hidden: describing
@@ -15217,6 +15259,7 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     let using_ran;
+    let of_rows;
     let stmt = if policy_paths::works_out_values(database, stmt) {
         // The functions an `ALTER … USING` calls with constant arguments are
         // run here, once for a parent and its partitions, and as statements
@@ -15244,7 +15287,24 @@ where
         if let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
         }
-        stmt
+        // An `ALTER … USING` that calls a function reading a table over a
+        // column: asked for the rows there are, by the engine.
+        if crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER") {
+            let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+            match Box::pin(crate::core::rql::asked::of_rows(database, stmt, tx)).await {
+                Ok(None) => stmt,
+                Ok(Some(marked)) => {
+                    of_rows = marked;
+                    of_rows.as_str()
+                }
+                Err(e) => {
+                    let (code, message) = trigger_exec::failure(e);
+                    return fail_statement(state, stream, &code, &message).await;
+                }
+            }
+        } else {
+            stmt
+        }
     } else {
         stmt
     };
@@ -16056,6 +16116,23 @@ where
                 });
             }
         }
+        // So is a change of rows whose checks or generated columns ask more
+        // than the row itself (`rql::asked`): each is asked for alone.
+        for (part, table) in crate::core::rql::asked::writes(database, stmt) {
+            if !rls_checks.iter().any(|check| check.part == part) && !state.triggers_suppressed.contains(&table) {
+                rls_checks.push(crate::core::rql::policies::RowChecks {
+                    part,
+                    table,
+                    held_by: Vec::new(),
+                    new: crate::core::rql::held_rows::UNHELD.to_string(),
+                    new_steps: Vec::new(),
+                    conflict: None,
+                    views: Vec::new(),
+                    shown: Vec::new(),
+                    rows: None,
+                });
+            }
+        }
     }
     if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);
@@ -16152,6 +16229,9 @@ where
             crate::core::rql::functions::ready(database, state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX))
     {
         wait.await;
+    }
+    if let Some((code, message)) = index_refusal(database, stmt) {
+        return fail_statement(state, stream, code, &message).await;
     }
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,
@@ -22945,6 +23025,10 @@ where
         .filter(|_| crate::core::rql::lexer_alter::no_op_reason(s).is_some())
     {
         if let Some(database) = state.catalog.get(&state.database_name) {
+            if let Some((code, message)) = index_refusal(&database, s) {
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
             if let Err((code, message)) = crate::core::rql::declared_indexes::store(&database, &declared, state.current_tx()).await {
                 fail_statement(state, stream, code, &message).await?;
                 return Ok(true);

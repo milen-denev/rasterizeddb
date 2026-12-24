@@ -421,7 +421,7 @@ async fn an_attached_table_has_the_generated_columns() {
 }
 
 /// `RETURNING WITH (OLD AS o)` over a partition with its columns in another
-/// order. A whole row of it is refused here, where PostgreSQL answers.
+/// order, and a whole row of it, which has the parent's order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rows_returned_from_another_order() {
     in_order(&[""], &[
@@ -445,15 +445,15 @@ async fn rows_returned_from_another_order() {
     ] {
         assert_eq!(said(q(&db, &mut s, sql).await), "", "{sql}");
     }
-    for sql in [
-        "update wp set c = 3 returning row_to_json(wp)",
-        "update wp p set c = 3 returning a, p::text",
-        "update wp set b = wp::text",
-        "update wp set c = 3 returning with (old as o) to_json(o)",
-        "delete from wp returning (wp).c",
-        "insert into wp values (2, 'y', 3) returning to_json(wp)",
+    for (sql, row) in [
+        ("update wp set c = 3 returning row_to_json(wp)", "{\"a\":1,\"b\":\"x\",\"c\":3}"),
+        ("update wp p set c = 3 returning a, p::text", "1|(1,x,3)"),
+        ("update wp set c = 4 returning with (old as o) to_json(o)", "{\"a\":1,\"b\":\"x\",\"c\":3}"),
+        ("update wp set b = wp::text returning b", "(1,x,4)"),
+        ("delete from wp returning (wp).c", "4"),
+        ("insert into wp values (1, 'x', 2) returning to_json(wp)", "{\"a\":1,\"b\":\"x\",\"c\":2}"),
     ] {
-        assert!(said(q(&db, &mut s, sql).await).starts_with("!0A000 a whole row"), "{sql}");
+        assert_eq!(said(q(&db, &mut s, sql).await), row, "{sql}");
     }
     assert_eq!(said(q(&db, &mut s, "select * from wp").await), "1|x|2");
 }

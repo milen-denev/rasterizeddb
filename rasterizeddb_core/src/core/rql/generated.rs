@@ -99,6 +99,7 @@ impl GeneratedColumn {
 
         let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
             .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))?;
+        super::asked::note(&written);
         Ok(GeneratedColumn {
             column: read(0, 129)?,
             expression,
@@ -562,6 +563,8 @@ const VOLATILE_CALLS: &[&str] = &[
     "pg_current_xact_id",
     "current_setting",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
 ];
 // The same, spelled without parentheses.
 const VOLATILE_WORDS: &[&str] = &[
@@ -601,6 +604,8 @@ const SAME_FOR_A_STATEMENT: &[&str] = &[
     "pg_current_xact_id",
     "current_setting",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
 ];
 
 /// Whether `expression` calls one of [`VOLATILE_CALLS`] that may answer

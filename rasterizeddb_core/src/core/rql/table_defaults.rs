@@ -43,13 +43,20 @@ pub(crate) fn may_ask_the_session() -> bool {
     MAY_ASK.load(Ordering::Relaxed)
 }
 
+/// Notes that a table opened here may ask the session.
+pub(super) fn may_ask_from_now_on() {
+    MAY_ASK.store(true, Ordering::Relaxed);
+}
+
 /// Whether `expression` names a value of the session, by itself or in the
 /// body of a function put in it.
 pub(crate) fn asks_the_session(expression: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case as contains;
     const WORDS: &[&str] = &["current_user", "current_role", "session_user", "current_catalog"];
-    const CALLS: &[&str] = &["current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id"];
-    if !["current_", "user", "backend_pid"].iter().any(|part| contains(expression, part.as_bytes())) {
+    const CALLS: &[&str] = &[
+        "current_database", "current_setting", "pg_backend_pid", "txid_current", "pg_current_xact_id", "inet_client_addr", "inet_client_port",
+    ];
+    if !["current_", "user", "backend_pid", "inet_client_"].iter().any(|part| contains(expression, part.as_bytes())) {
         return false;
     }
     // (`user` is a column's name in a query, as `session_values` reads it.)
@@ -245,8 +252,58 @@ pub(crate) fn validate(
     answerable(database, expression)
 }
 
+/// PostgreSQL's 42804 for a `DEFAULT` that is a value of the session, for the
+/// column `column`, whose type does not take one: a text there is no number.
+pub(crate) fn mistyped(expression: &str, column: &str, db_type: &DbType) -> Option<String> {
+    let from = session_type(expression)?;
+    let to = match db_type {
+        DbType::I16 => "smallint",
+        DbType::I32 => "integer",
+        DbType::I64 => "bigint",
+        DbType::F32 => "real",
+        DbType::F64 => "double precision",
+        DbType::DECIMAL => "numeric",
+        DbType::BOOL => "boolean",
+        DbType::DATE => "date",
+        DbType::TIME => "time without time zone",
+        DbType::TIMETZ => "time with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::INTERVAL => "interval",
+        DbType::UUID => "uuid",
+        DbType::BYTEA => "bytea",
+        DbType::JSONB => "jsonb",
+        DbType::JSONTEXT => "json",
+        _ => return None,
+    };
+    let numbers = matches!(from, "integer" | "bigint")
+        && matches!(db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL);
+    (!numbers).then(|| format!("42804: column \"{column}\" is of type {to} but default expression is of type {from}"))
+}
+
+/// The type of `expression` where the whole of it is one value of the session.
+fn session_type(expression: &str) -> Option<&'static str> {
+    let text = super::column_default::peel_enclosing_parens(expression);
+    let word = text.split('(').next().unwrap_or(text).trim().to_ascii_lowercase();
+    if word.len() < text.len() {
+        let open = text.find('(')?;
+        if crate::core::sql_scan::matching_close(text, open)? + 1 != text.len() {
+            return None;
+        }
+        return Some(match word.as_str() {
+            "current_database" => "name",
+            "current_setting" => "text",
+            "pg_backend_pid" | "inet_client_port" => "integer",
+            "txid_current" => "bigint",
+            "inet_client_addr" => "inet",
+            _ => return None,
+        });
+    }
+    matches!(word.as_str(), "current_user" | "current_role" | "session_user" | "user" | "current_catalog").then_some("name")
+}
+
 /// Refuses what [`compute`] cannot run.
-fn answerable(database: &Database, expression: &str) -> Result<(), String> {
+pub(super) fn answerable(database: &Database, expression: &str) -> Result<(), String> {
     if opens(expression, &["WITH"]) {
         return Err(
             "0A000: a DEFAULT that calls a function whose body has a WITH clause is not supported: write the function \
@@ -280,6 +337,8 @@ pub(crate) struct Kept {
     /// The columns whose default the role was found to be allowed, and that
     /// default, with its queries where a policy holds one ([`Held::As`]).
     allowed: Vec<(String, String, Option<String>)>,
+    /// What the calls of a `CHECK` or a generated column gave (`rql::asked`).
+    pub(super) calls: super::asked::Calls,
 }
 
 impl Kept {
@@ -357,14 +416,24 @@ async fn compute(
             .await
             .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
         let constant = constant.trim_start().strip_prefix("SELECT ").unwrap_or(&constant);
+        let constant = without_a_name(constant);
         let literal = super::column_default::evaluate(constant, &field.db_type, database.id)?;
         Ok::<_, String>((as_written(literal, &field.db_type), same))
     })
     .await
 }
 
+/// `item`, a select item, without the name a rewrite gave it: a function's
+/// call is answered under the function's.
+pub(super) fn without_a_name(item: &str) -> &str {
+    match super::join::find_keyword(item, "AS", 0) {
+        Some(at) => item[..at].trim_end(),
+        None => item,
+    }
+}
+
 /// `query`, that of `default`, with what it asks of the session in it.
-async fn with_session(database: &Arc<Database>, default: &ColumnDefault, query: String, tx: TxId) -> Result<String, String> {
+pub(super) async fn with_session(database: &Arc<Database>, default: &ColumnDefault, query: String, tx: TxId) -> Result<String, String> {
     if !asks_the_session(&query) {
         return Ok(query);
     }
@@ -419,7 +488,7 @@ async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Re
 }
 
 /// `query` with the views it reads as their queries.
-async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
+pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
     use super::{functions, views};
     let tx = in_block(tx);
     let Some(expanded) = views::expand(database, &query, tx, views::ExpandOptions::default()).await.map_err(said)? else {
@@ -433,7 +502,7 @@ async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result
 
 /// Whether `default`, whose queries are `query`, has one value for every row
 /// a statement writes to `target` and to the tables `beside` it.
-fn same_for_every_row(database: &Database, target: &str, beside: &[String], default: &ColumnDefault, query: &str) -> bool {
+pub(super) fn same_for_every_row(database: &Database, target: &str, beside: &[String], default: &ColumnDefault, query: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     let draws = super::replicated_values::calls_volatile(query)
         || query.contains(crate::core::js::CALL_FUNCTION)
@@ -487,7 +556,7 @@ pub(crate) fn allowed<'a>(
 
 /// [`allowed`], and the queries of `default` with the policies of what they
 /// read in them; `None` where none holds the role.
-fn held_to_policies<'a>(
+pub(super) fn held_to_policies<'a>(
     database: &'a Arc<Database>,
     default: &'a ColumnDefault,
     tx: TxId,
@@ -795,6 +864,21 @@ pub(crate) fn for_existing_rows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_goes_without_the_name_a_rewrite_gave_it() {
+        assert_eq!(without_a_name("(SELECT sum(v) AS x FROM s) AS \"sum\""), "(SELECT sum(v) AS x FROM s)");
+        assert_eq!(without_a_name("CAST(20 AS bigint)"), "CAST(20 AS bigint)");
+    }
+
+    #[test]
+    fn a_text_of_the_session_is_no_number() {
+        let said = mistyped("current_user", "a", &DbType::I32).unwrap();
+        assert_eq!(said, "42804: column \"a\" is of type integer but default expression is of type name");
+        assert_eq!(mistyped("current_user", "a", &DbType::STRING), None);
+        assert_eq!(mistyped("pg_backend_pid()", "a", &DbType::I64), None);
+        assert_eq!(mistyped("7", "a", &DbType::I32), None);
+    }
 
     #[test]
     fn a_query_in_parentheses_is_told_from_its_words() {

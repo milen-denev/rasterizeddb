@@ -590,9 +590,12 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
 
 /// Whether an `UPDATE` (of `columns`, or of any when `None`) or a `DELETE`
 /// of `table` reaches, through `CASCADE`, `SET NULL` and `SET DEFAULT`
-/// actions, a table that may have triggers.
+/// actions, a table that may have triggers, or one whose rows are changed one
+/// at a time.
 pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, event: Event, columns: Option<&[String]>) -> bool {
-    if !database.has_table(TRIGGER_TABLE) {
+    // (A table whose checks ask more than their row is changed a row at a
+    // time too: `rql::asked`.)
+    if !database.has_table(TRIGGER_TABLE) && !super::asked::any_declared() {
         return false;
     }
     let mut seen: Vec<(String, Event, Option<Vec<String>>)> = vec![(table.to_string(), event, columns.map(<[String]>::to_vec))];
@@ -625,6 +628,9 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
                 let written: Vec<String> = fk.columns.iter().map(|c| crate::core::rql::collation::base_of_key(c)).collect();
                 (child, Event::Update, Some(written))
             };
+            if next.1 == Event::Update && super::asked::of_table(database, &next.0) {
+                return true;
+            }
             if !seen.contains(&next) {
                 seen.push(next);
             }
@@ -685,7 +691,14 @@ pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, t
     if HELD.try_with(|(all, _)| *all).unwrap_or(false) {
         return Ok(true);
     }
-    if !is_holding() || !may_have_triggers(database, child).await {
+    if !is_holding() {
+        return Ok(false);
+    }
+    // Its rows are changed one at a time (`rql::asked`).
+    if event == Event::Update && super::asked::of_table(database, child) {
+        return Ok(true);
+    }
+    if !may_have_triggers(database, child).await {
         return Ok(false);
     }
     Ok(load(database, Some(child), Some(tx)).await?.iter().any(|t| t.events.contains(&event)))

@@ -1017,6 +1017,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             for statement in attached::keys_to_add(database, &loaded, &name) {
                 step!(run_plain(database, state, &statement, true).await?);
             }
+            // And its other indexes.
+            for statement in step!(attached::indexes_to_add(database, state, &loaded, &name).await?) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
             // The parent's foreign keys, which its rows are held to from now
             // on: last, for one may reference another of its own rows.
@@ -3065,15 +3069,19 @@ fn plan_into(
         .iter()
         .map(|p| {
             let mut all = edits.clone();
-            let name = if keep_name {
+            let by_name = match attached::in_parents_order(database, loaded, &p.name) {
+                true => Vec::new(),
+                false => attached::returned_by_name(stmt, start, target, loaded)?,
+            };
+            // (They may say whose the columns are, where the client did not.)
+            let own = format!("{}.", quote_ident(&target.name));
+            let name = if keep_name || !target.aliased && by_name.iter().any(|(_, text)| text.starts_with(&own)) {
                 format!("{} AS {}", quote_ident(&p.name), quote_ident(&target.name))
             } else {
                 quote_ident(&p.name)
             };
             all.push((target.span.clone(), name));
-            if !attached::in_parents_order(database, loaded, &p.name) {
-                all.extend(attached::returned_by_name(stmt, start, target, loaded)?);
-            }
+            all.extend(by_name);
             Ok(with_target(apply(&all), &p.name))
         })
         .collect::<Result<_, Failure>>()?;
