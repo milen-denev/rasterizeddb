@@ -642,6 +642,9 @@ What differs from PostgreSQL:
   read of one table, a join or a `UNION ALL`, unsorted or, of one table, in the
   order of a key. So does one in a `WITH` item or a derived table, where the
   query reads that alone and is not sorted, grouped, limited or made distinct.
+  A column of a `WITH` item, a derived table or a view that nothing reads is not
+  computed, so it cannot fail. It still is where the item is a set operation, `DISTINCT`
+  or grouped, or calls a function not known to be harmless.
   An error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
   the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
   PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
@@ -653,8 +656,14 @@ What differs from PostgreSQL:
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
   (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
   `53400`). A plain read of one table, or of its partitions, goes there while it
-  is scanned, and the rows of a join as they are made, sorted or not: the tables
-  joined are held in memory, and for a sort its rows. A query
+  is scanned, and the rows of a join as they are made: the tables
+  joined are held in memory. `ORDER BY`, `SELECT DISTINCT` and `UNION` over
+  tables of 20,000 rows or 4 MB and more are done over that file, a few MB at a
+  time. They are done in memory where a column they compare is a `char(n)`, a
+  document, an array, an interval or of another rare type, where a table has an
+  enum or a case-insensitive column, and for a query with `LIMIT`, `FOR UPDATE`,
+  `GROUP BY`, a window, `INTERSECT` or `EXCEPT` without `ORDER BY`, or a function
+  made with `CREATE FUNCTION`. A query
   that is gathered whole before it is sent (see "Large results are sent while
   they are read") is gathered whole here too, and is held to
   `statement_memory`. Over the native protocol, and for an `Execute` with a row

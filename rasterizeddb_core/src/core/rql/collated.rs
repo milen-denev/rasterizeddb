@@ -113,9 +113,13 @@ pub(crate) fn undecided() -> String {
 }
 
 fn of_all<'e>(parts: impl Iterator<Item = &'e Expr>, schema: &[SchemaField]) -> Result<By, String> {
+    of_each(parts, &|part| by(part, schema))
+}
+
+fn of_each<'e>(parts: impl Iterator<Item = &'e Expr>, by: &dyn Fn(&Expr) -> Result<By, String>) -> Result<By, String> {
     let mut found = By::Either;
     for part in parts {
-        match (by(part, schema)?, found) {
+        match (by(part)?, found) {
             (By::Bytes, _) => return Ok(By::Bytes),
             (By::Key(a), By::Key(b)) if a != b => return Err(undecided()),
             (By::Key(a), _) => found = By::Key(a),
@@ -142,6 +146,23 @@ fn by(expr: &Expr, schema: &[SchemaField]) -> Result<By, String> {
         // A key is compared as it is.
         Expr::Call(TextFunc::CiKey | TextFunc::CiAiKey | TextFunc::GuidKey, _) => Ok(By::Either),
         Expr::Call(_, args) if is_text(&static_type(expr)) => of_all(args.iter(), schema),
+        _ => Ok(By::Either),
+    }
+}
+
+/// What the elements of the array `expr` compare by: as the texts it is made
+/// of. An array column has no collation.
+fn elements_by(expr: &Expr, schema: &[SchemaField]) -> Result<By, String> {
+    crate::core::stack_limit::check()?;
+    let of = |part: &Expr| match static_type(part) {
+        DbType::ARRAY => elements_by(part, schema),
+        t if is_text(&t) => by(part, schema),
+        _ => Ok(By::Either),
+    };
+    match expr {
+        Expr::Call(_, args) | Expr::Coalesce(args) => of_each(args.iter(), &of),
+        Expr::Concat(a, b) => of_each([&**a, &**b].into_iter(), &of),
+        Expr::Cast(value, _) => elements_by(value, schema),
         _ => Ok(By::Either),
     }
 }
@@ -199,12 +220,44 @@ fn key_of(expr: Expr, strength: Strength) -> Expr {
 /// Puts the two sides of a comparison on their keys, when they compare
 /// under a nondeterministic collation. Whether it did.
 pub(crate) fn on_keys(left: &mut Expr, right: &mut Expr, schema: &[SchemaField]) -> Result<bool, String> {
-    let Some(strength) = between(left, right, schema)? else { return Ok(false) };
+    let Some(strength) = between(left, right, schema)? else { return arrays_on_keys(left, right, schema) };
     for side in [left, right] {
         let value = std::mem::replace(side, Expr::Null);
         *side = key_of(value, strength);
     }
     Ok(true)
+}
+
+/// Puts two arrays that are compared (`=`, `<`, `@>`, `&&`) on their elements'
+/// keys, when a text one is made of has a nondeterministic collation. Whether
+/// it did.
+pub(crate) fn arrays_on_keys(left: &mut Expr, right: &mut Expr, schema: &[SchemaField]) -> Result<bool, String> {
+    if !may_compare(schema) {
+        return Ok(false);
+    }
+    let constant = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
+    let is_array = |e: &Expr| static_type(e) == DbType::ARRAY;
+    if !(is_array(left) && (is_array(right) || constant(right)) || constant(left) && is_array(right)) {
+        return Ok(false);
+    }
+    let strength = match (elements_by(left, schema)?, elements_by(right, schema)?) {
+        (By::Bytes, _) | (_, By::Bytes) | (By::Either, By::Either) => return Ok(false),
+        (By::Key(a), By::Key(b)) if a != b => return Err(undecided()),
+        (By::Key(a), _) | (_, By::Key(a)) => a,
+    };
+    for side in [left, right] {
+        let value = super::expr::array_constant(std::mem::replace(side, Expr::Null), None)?;
+        *side = keys_of_array(value, strength)?;
+    }
+    Ok(true)
+}
+
+/// The array `array` with each element as its key.
+fn keys_of_array(array: Expr, strength: Strength) -> Result<Expr, String> {
+    let Some(Ok(keys)) = super::pg_functions::lookup("__RDB_CI_KEYS", 2) else {
+        return Err("an array under a case-insensitive collation is not supported yet".to_string());
+    };
+    Ok(Expr::Call(TextFunc::Pg(keys), vec![array, tag_of(strength)]))
 }
 
 fn compared(left: &Expr, cmp: Cmp, right: &Expr, schema: &[SchemaField]) -> Result<Cond, String> {
@@ -233,6 +286,10 @@ pub(crate) fn null_if(value: &Expr, other: &Expr, schema: &[SchemaField]) -> Res
 ///
 /// The MySQL and SQL Server front ends have rules of their own for these.
 pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) -> Result<Vec<Expr>, String> {
+    let of_an_array = matches!(name, "ARRAY_REMOVE" | "ARRAY_REPLACE" | "ARRAY_POSITION" | "ARRAY_POSITIONS");
+    if of_an_array && args.len() >= 2 && may_compare(schema) && static_type(&args[0]) == DbType::ARRAY {
+        return searched_array(name, args, schema);
+    }
     let searches = matches!(name, "REPLACE" | "STRPOS" | "SPLIT_PART" | "STRING_TO_ARRAY");
     let refused = match name {
         "STARTS_WITH" => "substring searches",
@@ -258,16 +315,40 @@ pub(crate) fn searched(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) 
     Ok(args)
 }
 
+/// [`searched`] of the functions that look for a value among an array's
+/// elements: those that tell its place look among the keys, those that give
+/// the array back look in one whose equal elements are spelled as the value.
+fn searched_array(name: &str, mut args: Vec<Expr>, schema: &[SchemaField]) -> Result<Vec<Expr>, String> {
+    let given = |part: &Expr| match static_type(part) {
+        DbType::ARRAY => elements_by(part, schema),
+        t if is_text(&t) => by(part, schema),
+        _ => Ok(By::Either),
+    };
+    let By::Key(strength) = of_each(args.iter(), &given)? else { return Ok(args) };
+    if strength.orders_only() {
+        return Ok(args);
+    }
+    let array = std::mem::replace(&mut args[0], Expr::Null);
+    if name.starts_with("ARRAY_POSITION") {
+        let value = std::mem::replace(&mut args[1], Expr::Null);
+        args[0] = keys_of_array(array, strength)?;
+        args[1] = key_of(value, strength);
+        return Ok(args);
+    }
+    let Some(Ok(spell)) = super::pg_functions::lookup("__RDB_CI_SPELL_ARRAY", 3) else {
+        return Err(format!("{} under a case-insensitive collation is not supported yet", name.to_ascii_lowercase()));
+    };
+    args[0] = Expr::Call(TextFunc::Pg(spell), vec![array, args[1].clone(), tag_of(strength)]);
+    Ok(args)
+}
+
 /// Puts `left op ANY (array)` on keys, the array's elements too. An array
 /// column has no collation, one made of texts has theirs.
 pub(crate) fn on_keys_of_array(left: &mut Expr, array: &mut Expr, schema: &[SchemaField]) -> Result<(), String> {
     if !may_compare(schema) {
         return Ok(());
     }
-    let elements = match &*array {
-        Expr::Call(_, args) => of_all(args.iter(), schema)?,
-        _ => By::Either,
-    };
+    let elements = elements_by(array, schema)?;
     let strength = match (by(left, schema)?, elements) {
         (By::Bytes, _) | (_, By::Bytes) | (By::Either, By::Either) => return Ok(()),
         (By::Key(a), By::Key(b)) if a != b => return Err(undecided()),
@@ -276,19 +357,25 @@ pub(crate) fn on_keys_of_array(left: &mut Expr, array: &mut Expr, schema: &[Sche
     if !(matches!(left, Expr::Null) || is_text(&static_type(left))) {
         return Ok(());
     }
-    let Some(Ok(keys)) = super::pg_functions::lookup("__RDB_CI_KEYS", 2) else {
-        return Err("ANY or ALL of an array under a case-insensitive collation is not supported yet".to_string());
-    };
     let value = std::mem::replace(left, Expr::Null);
     *left = key_of(value, strength);
     let value = std::mem::replace(array, Expr::Null);
-    *array = Expr::Call(TextFunc::Pg(keys), vec![value, tag_of(strength)]);
+    *array = keys_of_array(value, strength)?;
     Ok(())
 }
 
 /// The nondeterministic collation the text `expr` groups under.
 pub(crate) fn grouped_under(expr: &Expr, schema: &[SchemaField]) -> Option<Strength> {
     strength_of(expr, schema).filter(|s| !s.orders_only() && is_text(&static_type(expr)))
+}
+
+/// `expr` as what tells its groups apart (`DISTINCT ON`): its key, where it is
+/// a text under a nondeterministic collation.
+pub(crate) fn as_a_group(expr: Expr, schema: &[SchemaField]) -> Expr {
+    match grouped_under(&expr, schema) {
+        Some(strength) => key_of(expr, strength),
+        None => expr,
+    }
 }
 
 /// Groups by the keys of the computed `keys` that are text under a

@@ -101,6 +101,7 @@ pub(crate) mod case_marks;
 pub(crate) mod closer_operators;
 pub(crate) mod exact_names;
 pub(crate) mod tested_subqueries;
+pub(crate) mod unread_columns;
 pub(crate) mod subscript_assignments;
 pub mod literal_spellings;
 pub mod more_syntax;

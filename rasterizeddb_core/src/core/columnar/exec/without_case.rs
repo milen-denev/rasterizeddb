@@ -70,6 +70,12 @@ pub fn compares(database: &Database, q: &Query, names: &HashSet<String>) -> bool
     mentioned != shown || !q.order_by.iter().all(|o| by_another(&o.expr))
 }
 
+/// Whether `sql` gives a text such a collation (`rql::collated::given_text`),
+/// which its values do not say to this engine.
+pub fn given(sql: &str) -> bool {
+    [b"__rdb_ci_text(".as_slice(), b"__rdb_ci_ai_text("].iter().any(|f| crate::core::sql_scan::contains_ignore_ascii_case(sql, f))
+}
+
 /// What a text compares by: `None` when nothing it reads says.
 #[derive(Clone, Copy, PartialEq)]
 enum By {

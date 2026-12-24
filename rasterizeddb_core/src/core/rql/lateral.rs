@@ -1074,16 +1074,10 @@ fn outer_text_on_keys(body: &str, every: &[(String, String, Vec<String>)], datab
     for (alias, relation, columns) in every {
         let relation = relation.trim();
         // A derived table's columns, by its query's.
-        let derived = relation.starts_with('(').then(|| {
-            let query = relation[1..relation.len() - 1].trim();
-            (crate::core::rql::cte::output_names(query), collation_given::output_strengths(query, database))
-        });
+        let derived = relation.starts_with('(').then(|| relation[1..relation.len() - 1].trim());
         for column in columns {
-            let strength = match &derived {
-                Some((names, strengths)) => {
-                    let at = names.iter().position(|n| n.as_deref().is_some_and(|n| n.trim_matches('"').eq_ignore_ascii_case(column.trim_matches('"'))));
-                    at.and_then(|at| strengths.get(at).copied().flatten())
-                }
+            let strength = match derived {
+                Some(query) => collation_given::output_strength(query, column.trim_matches('"'), database),
                 None => database
                     .schema_view(relation.trim_matches('"'))
                     .map(|view| collation::of(column.trim_matches('"'), &view.schema().fields))

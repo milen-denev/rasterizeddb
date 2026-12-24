@@ -1052,7 +1052,7 @@ fn is_text_constant(e: &Expr) -> bool {
 
 /// The constant `e` as an array of elements of the type `of`, text for none;
 /// anything else as it is.
-fn array_constant(e: Expr, of: Option<u8>) -> Result<Expr, String> {
+pub(super) fn array_constant(e: Expr, of: Option<u8>) -> Result<Expr, String> {
     if !is_text_constant(&e) {
         return Ok(e);
     }
@@ -1737,6 +1737,9 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
                 PgFunc::ArrayAppend | PgFunc::ArrayPrepend | PgFunc::ArrayCat => joined_element(args.iter()),
                 PgFunc::ArrayFill => constructed_element(args.iter().take(1)),
                 func if crate::core::rql::pg_functions::yields_integers(*func) => Some(DbType::I32.to_byte()),
+                PgFunc::More(index) if crate::core::rql::pg_functions::more::name(*index) == "__RDB_CI_SPELL_ARRAY" => {
+                    args.first().and_then(typed_array_element)
+                }
                 _ => None,
             }
         }
@@ -2169,11 +2172,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         if rhs.is_empty() {
             return Err(format!("'{op}' has no right operand"));
         }
+        let (mut lhs, mut rhs) = (parse(lhs, schema)?, parse(rhs, schema)?);
+        if matches!(op, "@>" | "<@" | "&&") {
+            crate::core::rql::collated::arrays_on_keys(&mut lhs, &mut rhs, schema)?;
+        }
         return Ok(Expr::Call(
             TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::StructOp),
             vec![
-                parse(lhs, schema)?,
-                parse(rhs, schema)?,
+                lhs,
+                rhs,
                 Expr::Literal { bytes: op.as_bytes().to_vec(), db_type: DbType::STRING },
             ],
         ));

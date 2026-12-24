@@ -289,6 +289,8 @@ mod r11_query_tests;
 #[cfg(test)]
 mod r12_cursor_tests;
 #[cfg(test)]
+mod r14_stream_tests;
+#[cfg(test)]
 mod r13_forms_tests;
 mod fixed_rows;
 mod native_session;

@@ -870,20 +870,6 @@ pub fn plan_single(
             return refuse("SELECT DISTINCT", &f.name);
         }
     }
-    // The select list's words, for what it does with such a column.
-    let words = words_of_list(select_list);
-    for (k, w) in words.iter().enumerate() {
-        let Some(column) = ci(w) else { continue };
-        let before = |n: usize| k.checked_sub(n).and_then(|i| words.get(i)).map(|s| s.to_ascii_uppercase());
-        // `min`, `max` and DISTINCT aggregates compare by the key
-        // (`mark_aggregates`), and a window partitions and sorts by it
-        // (`collate_rewrite::rewrite_windows`); `min`/`max` as a window
-        // function does not yet.
-        let windowed = words.iter().any(|w| w.eq_ignore_ascii_case("OVER"));
-        if windowed && matches!(before(1).as_deref(), Some("MIN" | "MAX")) {
-            return refuse("min/max as a window function", &column);
-        }
-    }
     // A sort key in SQL Server's `uniqueidentifier` order: by its key, then
     // the value. Under DISTINCT or grouping the key is not among the rows
     // sorted, and it sorts by the bytes.
@@ -1154,8 +1140,7 @@ pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fi
 
 /// Refuses a multi-table query that compares a column with a
 /// nondeterministic collation (in a join condition, `WHERE`, `GROUP BY`,
-/// `HAVING`, `ORDER BY`, or the select list's `DISTINCT`, `min`/`max` and
-/// windows): the join planner reads the relations' columns under labels of
+/// `HAVING`, `ORDER BY`, or the select list's `DISTINCT`): the join planner reads the relations' columns under labels of
 /// its own, where the key companions are not found, and would compare by
 /// the bytes. Selecting such a column is fine. `relations` is each
 /// relation's label and fields.
@@ -1194,15 +1179,10 @@ pub fn refuse_in_join(
         }
     }
     let words = words_of_list(select_list);
-    let distinct = words.first().is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT"));
-    let window = words.iter().any(|w| w.eq_ignore_ascii_case("OVER"));
-    for (k, w) in words.iter().enumerate() {
-        let Some(c) = ci(w) else { continue };
-        let before = k.checked_sub(1).map(|i| words[i].to_ascii_uppercase());
-        // `min`, `max` and DISTINCT aggregates compare by the key, and a
-        // window partitions and sorts by it; a DISTINCT over more than plain
-        // columns and `min`/`max` as a window function do not yet.
-        if distinct || window && matches!(before.as_deref(), Some("MIN" | "MAX")) {
+    // Aggregates and windows compare by the key; a DISTINCT that is no
+    // grouping (`join::distinct_texts`) does not.
+    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+        if let Some(c) = words.iter().find_map(|w| ci(w)) {
             return refuse(c);
         }
     }
@@ -1607,16 +1587,26 @@ pub fn set_op_collations(
     branches: &[String],
     table_fields: &dyn Fn(&str) -> Option<Vec<SchemaField>>,
 ) -> Result<Vec<Option<Strength>>, String> {
+    Ok(set_op_columns(branches, table_fields)?.into_iter().map(|(_, strength)| strength).collect())
+}
+
+/// [`set_op_collations`] with the name each column has, the first branch's.
+/// `table_fields` is asked of a derived table too, by its text in
+/// parentheses.
+pub(crate) fn set_op_columns(
+    branches: &[String],
+    table_fields: &dyn Fn(&str) -> Option<Vec<SchemaField>>,
+) -> Result<Vec<(String, Option<Strength>)>, String> {
     use crate::core::rql::join::find_keyword;
-    let mut out: Vec<Option<Strength>> = Vec::new();
+    let mut out: Vec<(String, Option<Strength>)> = Vec::new();
     for branch in branches {
         let branch = crate::core::sql_scan::without_outer_parentheses(branch.trim());
         let upper = branch.to_ascii_uppercase();
         let Some(select) = find_keyword(&upper, "SELECT", 0) else { continue };
-        let Some(from) = find_keyword(&upper, "FROM", select) else { continue };
+        let from = find_keyword(&upper, "FROM", select);
         let end = ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "WINDOW"]
             .iter()
-            .filter_map(|k| find_keyword(&upper, k, from))
+            .filter_map(|k| find_keyword(&upper, k, from.unwrap_or(select)))
             .min()
             .unwrap_or(branch.len());
         // The relations: `table [AS] alias`, between commas and JOINs.
@@ -1624,7 +1614,7 @@ pub fn set_op_collations(
         // A relation whose columns are not known here (a derived table, a
         // name not found): a `*` over it says nothing of the positions.
         let mut unresolved = false;
-        let from_text = &branch[from + 4..end];
+        let from_text = from.map_or("", |from| &branch[from + 4..end]);
         let from_upper = from_text.to_ascii_uppercase();
         let mut cuts = vec![0usize];
         let mut at = 0;
@@ -1642,12 +1632,21 @@ pub fn set_op_collations(
                 .min()
                 .unwrap_or(piece.len());
             for rel in crate::core::sql_scan::split_top_level(&piece[..piece_end], b',') {
-                let words: Vec<&str> = rel.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
-                let Some(first) = words.first() else { continue };
-                if first.starts_with('(') {
-                    unresolved = true;
+                let rel = rel.trim();
+                if rel.starts_with('(') {
+                    let close = crate::core::sql_scan::matching_close(rel, 0);
+                    let named = close.map_or("", |close| rel[close + 1..].trim());
+                    let alias = named.split_whitespace().find(|w| !w.eq_ignore_ascii_case("AS"));
+                    // (One whose columns are given other names is not read.)
+                    let alias = alias.filter(|_| !named.contains('(')).map(crate::core::sql_scan::bare_name);
+                    match close.zip(alias).and_then(|(close, alias)| Some((alias, table_fields(&rel[..=close])?))) {
+                        Some((alias, fields)) => relations.push((String::new(), alias, fields)),
+                        None => unresolved = true,
+                    }
                     continue;
                 }
+                let words: Vec<&str> = rel.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
+                let Some(first) = words.first() else { continue };
                 let table = crate::core::sql_scan::bare_name(first);
                 let alias = words.get(1).map(|a| crate::core::sql_scan::bare_name(a)).unwrap_or_else(|| table.clone());
                 match table_fields(&table) {
@@ -1656,7 +1655,7 @@ pub fn set_op_collations(
                 }
             }
         }
-        let mut list = branch[select + 6..from].trim();
+        let mut list = branch[select + 6..from.unwrap_or(end)].trim();
         for kw in ["DISTINCT", "ALL"] {
             if let Some(rest) = crate::core::rql::lexer_query::leading_word(list, kw) {
                 list = rest;
@@ -1671,9 +1670,15 @@ pub fn set_op_collations(
             };
             let expr = whole.split_whitespace().next().unwrap_or(whole);
             // A text made of a column, or given a collation by the statement.
+            let is_made = whole.contains(['(', '|']) || crate::core::sql_scan::starts_with_keyword(whole, "CASE");
             let made = || match relations.as_slice() {
-                [(_, alias, fields)] if whole.contains(['(', '|']) => {
+                [(_, alias, fields)] if is_made => {
                     crate::core::rql::collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(whole, &[alias.as_str()]), fields)
+                }
+                [_, _, ..] if !unresolved && is_made => {
+                    let labelled: Vec<(&str, &[SchemaField])> =
+                        relations.iter().map(|(_, alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+                    crate::core::rql::join::strength_over(whole, &labelled)
                 }
                 _ => crate::core::rql::collated::strength_given(whole),
             };
@@ -1681,7 +1686,7 @@ pub fn set_op_collations(
             // the star expands: refused before ("UNION, INTERSECT or EXCEPT
             // of * over a column with a case-insensitive collation is not
             // supported yet"), which protocheck's TDS branches hit 14 times.
-            let strengths: Vec<Option<Strength>> = if expr == "*" || expr.ends_with(".*") {
+            let strengths: Vec<(String, Option<Strength>)> = if expr == "*" || expr.ends_with(".*") {
                 // Over a relation whose columns are unknown the positions
                 // from here on are too: refused when a known one is
                 // case-insensitive, as before; otherwise nothing more is
@@ -1708,11 +1713,15 @@ pub fn set_op_collations(
                         fields
                             .iter()
                             .filter(|f| !f.is_deleted && !is_companion(&f.name) && !crate::core::rql::nullable::is_hidden(&f.name))
-                            .map(|f| Some(of(&f.name, fields)).filter(|s| !s.is_binary()))
+                            .map(|f| (f.name.clone(), Some(of(&f.name, fields)).filter(|s| !s.is_binary())))
                     })
                     .collect()
             } else {
-                vec![{
+                let name = match crate::core::rql::join::split_expr_alias(item) {
+                    (_, Some(alias)) => alias.trim_matches('"').to_string(),
+                    (expr, None) => crate::core::rql::join::pg_column_name(expr),
+                };
+                vec![(name, {
                 let (qualifier, column) = match crate::core::sql_scan::last_name_segment(expr).len() < expr.len() {
                     true => {
                         let col = crate::core::sql_scan::bare_name(expr);
@@ -1732,17 +1741,17 @@ pub fn set_op_collations(
                     })
                     .filter(|s| !s.is_binary())
                     .or_else(made)
-                }]
+                })]
             };
-            for strength in strengths {
+            for (name, strength) in strengths {
                 if out.len() <= position {
-                    out.resize(position + 1, None);
+                    out.push((name, None));
                 }
-                match (out[position], strength) {
+                match (out[position].1, strength) {
                     (Some(a), Some(b)) if a != b => {
                         return Err("could not determine which collation to use for string comparison".to_string());
                     }
-                    (None, Some(b)) => out[position] = Some(b),
+                    (None, Some(b)) => out[position].1 = Some(b),
                     _ => {}
                 }
                 position += 1;

@@ -43,7 +43,21 @@ pub(crate) fn on_keys<'a>(
 ) -> Option<super::collation_given::PutIn<'a>> {
     let sources: Vec<(String, String, Vec<String>)> =
         source_relations(source_clause).into_iter().filter_map(|s| Some((s.label, s.table?, s.columns))).collect();
-    super::collation_given::PutIn::of(&sources, vec![(target_alias.to_string(), table.to_string())], database)
+    super::collation_given::PutIn::of(&sources, vec![(target_alias.to_string(), table.to_string())], &[], database)
+}
+
+/// The same for a correlated condition, which each joined row's values are put
+/// into, the target's too.
+pub(crate) fn on_keys_of_both<'a>(
+    table: &str,
+    target_alias: &str,
+    source_clause: &str,
+    database: &'a Database,
+) -> Option<super::collation_given::PutIn<'a>> {
+    let mut read: Vec<(String, String, Vec<String>)> =
+        source_relations(source_clause).into_iter().filter_map(|s| Some((s.label, s.table?, s.columns))).collect();
+    read.push((target_alias.trim_matches('"').to_string(), table.to_string(), Vec::new()));
+    super::collation_given::PutIn::of(&read, Vec::new(), &[], database)
 }
 
 /// Each relation of the list `clause`, those of its `JOIN`s among them, in

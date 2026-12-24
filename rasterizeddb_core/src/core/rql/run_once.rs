@@ -191,7 +191,39 @@ pub(crate) fn for_no_row(
         return None;
     }
     let listed = if volatile { rows_of_list(database, sql, at, calls) } else { None };
-    listed.or_else(|| one_row(database, sql, at, calls))
+    listed.or_else(|| one_row(database, sql, at, calls)).or_else(|| {
+        // `(SELECT f(1))` in the list of another query: worked out when that
+        // one gives its first row, if it gives any.
+        let mut at = at;
+        while volatile && let Some(open) = subquery_around(sql, at) {
+            if beside_the_rows(sql, open) {
+                return None;
+            }
+            if let Some(found) = rows_of_list(database, sql, open, calls) {
+                return Some(found);
+            }
+            at = open;
+        }
+        None
+    })
+}
+
+/// Where the parenthesis opens of the query that the call at byte `at` of
+/// `sql` stands in, when another query is around it.
+fn subquery_around(sql: &str, at: usize) -> Option<usize> {
+    let (toks, spans) = tokens_spanned(sql);
+    let mut depth = 0usize;
+    for i in (0..spans.partition_point(|s| s.start < at)).rev() {
+        match toks[i] {
+            Tok::Punct(')') => depth += 1,
+            Tok::Punct('(') if depth > 0 => depth -= 1,
+            Tok::Punct('(') if toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES"].iter().any(|w| is_kw(t, w))) => {
+                return Some(spans[i].start);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether the call at byte `at` is run whatever the part of the query before
@@ -208,7 +240,8 @@ fn beside_the_rows(sql: &str, at: usize) -> bool {
 
 /// [`for_no_row`] of a call in the list of a `SELECT` that no other query is
 /// around, a set operation's among them, whose `FROM` and `WHERE` call
-/// nothing: they are asked for a row alone.
+/// nothing: they are asked for a row alone. For one in its `WHERE` the `FROM`
+/// is asked.
 fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::ops::Range<usize>]) -> Option<ForNoRow> {
     let (toks, spans) = tokens_spanned(sql);
     let is = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)));
@@ -263,17 +296,27 @@ fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::op
                 || super::distinct_on::may_call_an_aggregate(&sql[spans[verb].start..spans[arm - 1].end])
         }
     };
-    if everything {
-        return None;
-    }
     let from = own_words().find(|&i| is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
     let within = own_words().find(|&i| i > from.unwrap_or(verb) && is(i, &["WHERE"]));
+    // A call in the condition is run for no row where the `FROM` has none.
+    let in_condition = within.is_some_and(|w| own > w);
+    if everything && !in_condition {
+        return None;
+    }
     let after = from.or(within)?;
     let ends = |i: usize| {
         is(i, &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"]) || is(i, &["ON"]) && is(i + 1, &["CONFLICT"])
     };
     let last = own_words().find(|&i| i > after && ends(i)).unwrap_or(arm);
-    let read = spans[after].start..spans[last - 1].end;
+    // (One that a key pins is asked for by the key: [`one_row`].)
+    if in_condition && (own >= last || one_by_key(database, &sql[spans[verb].start..spans[arm - 1].end])) {
+        return None;
+    }
+    let condition_end = spans[last - 1].end;
+    let read = match within.filter(|_| in_condition) {
+        Some(within) => spans[from?].start..spans[within - 1].end,
+        None => spans[after].start..condition_end,
+    };
     let text = &sql[read.clone()];
     if calls.iter().any(|c| c.start < read.end && read.start < c.end)
         || !super::functions::called_routines(database, text).is_empty()
@@ -282,7 +325,7 @@ fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::op
         return None;
     }
     let edits = match within {
-        Some(within) => vec![(spans[within].end, " (".to_string()), (read.end, "\n) AND FALSE ".to_string())],
+        Some(within) => vec![(spans[within].end, " (".to_string()), (condition_end, "\n) AND FALSE ".to_string())],
         None => vec![(read.end, " WHERE FALSE ".to_string())],
     };
     Some(ForNoRow { asked: Some(format!("{with}SELECT 1 {text}\nLIMIT 1")), edits })
@@ -388,4 +431,18 @@ pub(crate) async fn may_hide_a_write(database: &Arc<Database>, body: &str, tx: O
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_query_around_a_call_is_found() {
+        let sql = "SELECT (SELECT coalesce(f(1), 0)) FROM t LIMIT 0";
+        let at = sql.find("f(1)").unwrap();
+        assert_eq!(subquery_around(sql, at), sql.find("(SELECT"));
+        assert_eq!(subquery_around(sql, sql.find("(SELECT").unwrap()), None);
+        assert_eq!(subquery_around("SELECT (f(1)) LIMIT 0", 8), None);
+    }
 }

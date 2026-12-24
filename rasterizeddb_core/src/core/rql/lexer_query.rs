@@ -2809,6 +2809,9 @@ fn parse_select_query(
             };
             distinct_on.push(expr);
         }
+        if crate::core::rql::collated::may_compare(schema) {
+            distinct_on = distinct_on.into_iter().map(|key| crate::core::rql::collated::as_a_group(key, schema)).collect();
+        }
     }
 
     // Which select item each key names, if it names one (a position, or a

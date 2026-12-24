@@ -3381,6 +3381,7 @@ fn left_operand_start(text: &str) -> Option<usize> {
             b'(' => depth -= 1,
             b',' if depth == 0 => break,
             b'+' | b'-' | b'*' | b'/' | b'%' | b',' => {}
+            b'|' if i > 1 && bytes[i - 2] == b'|' => i -= 1,
             // A string constant, back to the quote that opens it (`''` inside
             // it is one quote): `'a' IN (SELECT …)` had no left side here,
             // and its correlated subquery was run on its own.
@@ -3434,8 +3435,13 @@ fn left_operand_start(text: &str) -> Option<usize> {
 
 /// `text` with each bare column name qualified by `alias()`: `id + 0` as
 /// `a.id + 0`. `None` when one is bare and there is no single alias, or the
-/// text holds a call.
+/// text holds a call but for these, which give one value for one argument and
+/// have no words of their own between their arguments.
 fn qualify_bare_columns(text: &str, alias: impl Fn() -> Option<String>) -> Option<String> {
+    const CALLS: [&str; 18] = [
+        "upper", "lower", "abs", "coalesce", "length", "left", "right", "substr", "replace", "concat", "round", "floor", "ceil", "md5",
+        "btrim", "ltrim", "rtrim", "date_trunc",
+    ];
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 8);
     let mut i = 0;
@@ -3455,7 +3461,11 @@ fn qualify_bare_columns(text: &str, alias: impl Fn() -> Option<String>) -> Optio
             let qualifier_after = bytes.get(i) == Some(&b'.');
             let called = text[i..].trim_start().starts_with('(');
             if called {
-                return None;
+                if qualified_before || !CALLS.iter().any(|name| word.eq_ignore_ascii_case(name)) {
+                    return None;
+                }
+                out.push_str(word);
+                continue;
             }
             if !qualified_before && !qualifier_after {
                 out.push_str(&alias()?);
@@ -12294,6 +12304,33 @@ impl CorrelatedTerm {
         self.op.is_empty()
     }
 
+    /// Writes what the term compares under a case-insensitive collation by the
+    /// keys: the values of the joined row are put in as text, which says none
+    /// (`collation_given::PutIn`), and so is what its subquery gives.
+    fn compare_on_keys(
+        &mut self,
+        keys: Option<&crate::core::rql::collation_given::PutIn<'_>>,
+        aliases: &[String],
+        database: &Database,
+    ) -> Result<(), String> {
+        let gives_one =
+            |sql: &str| crate::core::rql::collation_given::output_strengths(sql, database).first().copied().flatten().is_some();
+        if !self.whole() && gives_one(&self.inner_sql) {
+            // Decided by a statement, which knows the column's collation.
+            self.inner_sql = format!("({}) {} {}", self.inner_sql, self.op, self.literal);
+            self.op.clear();
+            self.literal.clear();
+            self.pieces = correlated_pieces(&self.inner_sql, aliases)?.0;
+        }
+        let Some(text) = keys.and_then(|keys| keys.on_keys(&self.inner_sql, self.whole())) else { return Ok(()) };
+        self.pieces = match self.whole() {
+            true => correlated_pieces(&text, aliases)?.0,
+            false => vec![(text.clone(), std::mem::take(&mut self.pieces[0].1))],
+        };
+        self.inner_sql = text;
+        Ok(())
+    }
+
     /// The text to run for a joined row whose outer values are `bindings`.
     fn resolved(&self, bindings: &[(String, String)]) -> String {
         self.pieces
@@ -12320,11 +12357,27 @@ impl CorrelatedTerm {
 fn redeclared(sql: &str, aliases: &[String]) -> Vec<String> {
     use crate::core::rql::lock_set::{tokens_spanned, Tok};
     let (tokens, _) = tokens_spanned(sql);
+    let is_word = |token: &Tok, word: &str| matches!(token, Tok::Word { text, quoted: false } if text.eq_ignore_ascii_case(word));
     let mut out: Vec<String> = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         let Tok::Word { text, .. } = token else { continue };
         let Some(alias) = aliases.iter().find(|a| a.eq_ignore_ascii_case(text)) else { continue };
         if tokens.get(i + 1) == Some(&Tok::Punct('.')) || i == 0 || out.contains(alias) {
+            continue;
+        }
+        // (`FROM b x`: the relation `b`, which goes by another name.)
+        let renamed = match tokens.get(i + 1) {
+            Some(Tok::Word { quoted: true, .. }) => true,
+            Some(Tok::Word { text, quoted: false }) => ![
+                "where", "group", "having", "order", "limit", "offset", "fetch", "union", "intersect", "except", "window", "join", "inner",
+                "left", "right", "full", "cross", "natural", "on", "using", "for",
+            ]
+            .iter()
+            .any(|k| text.eq_ignore_ascii_case(k)),
+            _ => false,
+        };
+        let is_a_relation = matches!(&tokens[i - 1], Tok::Punct(',')) || is_word(&tokens[i - 1], "from") || is_word(&tokens[i - 1], "join");
+        if renamed && is_a_relation {
             continue;
         }
         let declares = match &tokens[i - 1] {
@@ -13170,7 +13223,13 @@ async fn update_from_join(
     }
     let condition = names.qualified(&evenly_spaced(condition))?;
     let condition = condition.as_str();
-    let (mut join_condition, correlated) = split_correlated_terms(condition, &aliases)?;
+    let (mut join_condition, mut correlated) = split_correlated_terms(condition, &aliases)?;
+    if !correlated.is_empty() {
+        let keys = crate::core::rql::join_write::on_keys_of_both(table, target_alias, source_clause, database);
+        for term in correlated.iter_mut() {
+            term.compare_on_keys(keys.as_ref(), &aliases, database)?;
+        }
+    }
     if join_condition.trim().is_empty() {
         // Every pair of rows, each decided by the correlated condition.
         join_condition = "1 = 1".to_string();
@@ -15603,7 +15662,7 @@ impl HeldUpserts {
         let spec = row_data.on_conflict_update.as_ref()?;
         let target = target?;
         let schema = target.schema();
-        if schema.special.is_special() || !schema.json_columns.is_empty() {
+        if schema.special.is_special() {
             return None;
         }
         // As `apply_conflict_update` reads it.
@@ -15616,6 +15675,17 @@ impl HeldUpserts {
         });
         let texts = || std::iter::once(spec.assignments.as_str()).chain(spec.where_clause.as_deref()).chain(returning.as_deref());
         if texts().any(|text| holds_query(text) || !calls_answer_alike(text)) {
+            return None;
+        }
+        // A document taken apart (`json_map`) is written and read by a table of
+        // its own, one row at a time; one stored whole is a value as any other.
+        let apart = |text: &str| {
+            let is_all = |list: &str| crate::core::sql_scan::split_top_level(list, b',').iter().any(|i| i.trim() == "*");
+            schema.json_columns.iter().filter(|c| !c.is_deleted).any(|c| {
+                crate::core::sql_scan::contains_ignore_ascii_case(text, c.column.to_ascii_lowercase().as_bytes()) || is_all(text)
+            })
+        };
+        if !schema.json_columns.is_empty() && texts().any(apart) {
             return None;
         }
         let computed = |name: &str| crate::core::rql::generated::expression_for(name, &schema.generated).is_some();
