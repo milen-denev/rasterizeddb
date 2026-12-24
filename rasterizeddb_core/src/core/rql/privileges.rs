@@ -1117,7 +1117,8 @@ fn run(
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let database = database.clone();
     let sql = sql.to_string();
-    if !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    let writes = !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
+    if writes {
         cache::wrote(database.id, tx);
     }
     // A spawned task does not inherit the caller's task-local scopes, so the
@@ -1131,7 +1132,16 @@ fn run(
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
             None => {
-                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                let id = database.id;
+                let work = async move {
+                    let response = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database).await;
+                    // Again, now that it is committed: a load since the first
+                    // time read the rows as they were, and may have kept them.
+                    if writes {
+                        cache::wrote(id, None);
+                    }
+                    response
+                };
                 #[cfg(feature = "sharding_raft")]
                 let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
                     Box::pin(crate::core::shard::certified::uncaptured(work))
@@ -1887,6 +1897,19 @@ mod r2r3_tests {
 
     fn row(relation: &str, grantee: &str, privilege: &str, grantor: &str, grantable: bool) -> AclRow {
         AclRow { relation: relation.into(), grantee: grantee.into(), privilege: privilege.into(), grantor: grantor.into(), grantable }
+    }
+
+    /// Rows loaded while a write outside a transaction ran are loaded again
+    /// after it: it counts at its start and at its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_of_its_own_transaction_counts_at_its_end_too() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        put(&db, &row("t", "a", "SELECT", "o", false), None).await.unwrap();
+        let before = settled_generation(&db);
+        put(&db, &row("t", "b", "SELECT", "o", false), None).await.unwrap();
+        assert_eq!(settled_generation(&db), before + 2);
+        load_shared(&db, None).await.unwrap();
+        assert_eq!(settled_generation(&db), before + 2, "a read counts too");
     }
 
     #[test]
