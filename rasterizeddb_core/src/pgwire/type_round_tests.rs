@@ -1180,3 +1180,84 @@ async fn an_update_assigns_where_an_array_does_not_reach() {
     ])
     .await;
 }
+
+const DIAGNOSED: &[&str] = &[
+    "CREATE TABLE gt (id int PRIMARY KEY, c varchar(3), n int CONSTRAINT pos CHECK (n > 0), nn int NOT NULL DEFAULT 1)",
+    "CREATE TABLE gc (id int PRIMARY KEY, g int CONSTRAINT gfk REFERENCES gt (id))",
+    "CREATE DOMAIN gd AS int CONSTRAINT small CHECK (VALUE < 10)",
+    "INSERT INTO gt VALUES (1, 'a', 1)",
+    "CREATE FUNCTION told(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; b text; c text; d text; e text; f text; g text; BEGIN EXECUTE q; RETURN 'none'; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = CONSTRAINT_NAME, b = TABLE_NAME, c = SCHEMA_NAME, d = COLUMN_NAME, e = PG_DATATYPE_NAME, f = RETURNED_SQLSTATE, g = MESSAGE_TEXT; RETURN concat_ws('|', a, b, d, e, f, g, c <> ''); END $$",
+    "CREATE FUNCTION own() RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE o oid; BEGIN GET DIAGNOSTICS o = PG_ROUTINE_OID; RETURN o::text = ('own'::regproc::oid)::text; END $$",
+    "CREATE FUNCTION outside() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET STACKED DIAGNOSTICS a = MESSAGE_TEXT; RETURN a; END $$",
+    "CREATE FUNCTION detail() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN INSERT INTO gc VALUES (1, 7); RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = PG_EXCEPTION_DETAIL; RETURN a; END $$",
+];
+
+/// What a handler asks of its error: the names it holds, empty where it has
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handler_reads_what_its_error_names() {
+    once_in(&[""], DIAGNOSED, &[
+        ("SELECT told('INSERT INTO gt VALUES (1)')", "gt_pkey|gt|||23505|duplicate key value violates unique constraint \"gt_pkey\"|t"),
+        ("SELECT told('INSERT INTO gt VALUES (2, ''a'', -1)')", "pos|gt|||23514|new row for relation \"gt\" violates check constraint \"pos\"|t"),
+        ("SELECT told('INSERT INTO gt VALUES (2, ''a'', 1, NULL)')", "|gt|nn||23502|null value in column \"nn\" of relation \"gt\" violates not-null constraint|t"),
+        ("SELECT told('INSERT INTO gc VALUES (1, 7)')", "gfk|gc|||23503|insert or update on table \"gc\" violates foreign key constraint \"gfk\"|t"),
+        ("SELECT told('SELECT 11::gd')", "small|||gd|23514|value for domain gd violates check constraint \"small\"|t"),
+        ("SELECT told('SELECT 1/0')", "||||22012|division by zero|f"),
+        ("SELECT detail()", "Key (g)=(7) is not present in table \"gt\"."),
+        ("SELECT own()", "t"),
+        ("SELECT outside()", "!0Z002 GET STACKED DIAGNOSTICS cannot be used outside an exception handler"),
+        ("CREATE FUNCTION w() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN GET DIAGNOSTICS a = TABLE_NAME; RETURN a; END $$", "!42601 diagnostics item TABLE_NAME is not allowed in GET CURRENT DIAGNOSTICS"),
+    ])
+    .await;
+}
+
+const RETURNED: &[&str] = &[
+    "CREATE TABLE rr (a int, b text, v varchar(5)){u}",
+    "INSERT INTO rr VALUES (1, 'x', 'p'), (2, 'y', 'q')",
+    "CREATE FUNCTION wide() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a::bigint FROM rr; END $$",
+    "CREATE FUNCTION narrow() RETURNS SETOF bigint LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a FROM rr; END $$",
+    "CREATE FUNCTION as_text() RETURNS SETOF text LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a FROM rr; END $$",
+    "CREATE FUNCTION constant() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; RETURN QUERY VALUES (2), (3); END $$",
+    "CREATE FUNCTION nothing() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT NULL; END $$",
+    "CREATE FUNCTION scaled() RETURNS SETOF numeric(5,1) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1.25; END $$",
+    "CREATE FUNCTION computed() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY EXECUTE 'SELECT 1.5'; END $$",
+    "CREATE FUNCTION tabled() RETURNS TABLE (x int, y varchar(5)) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT a, v FROM rr; END $$",
+    "CREATE FUNCTION one_row() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r rr; BEGIN SELECT rr INTO r FROM rr ORDER BY a; RETURN r.a; END $$",
+    "CREATE FUNCTION one_record() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT rr INTO r FROM rr ORDER BY a; RETURN r.rr; END $$",
+    "CREATE FUNCTION in_a_loop() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; o text := ''; BEGIN FOR r IN SELECT rr FROM rr ORDER BY a LOOP o := o || r.rr::text; END LOOP; RETURN o; END $$",
+];
+
+/// The rows of `RETURN QUERY` are of the types the function says, and a row
+/// that is one value of a query is one value of the row it is put into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_returns_the_types_it_says() {
+    const OTHER: &str = "!42804 structure of query does not match function result type";
+    answers(RETURNED, &[
+        ("SELECT * FROM wide()", OTHER),
+        ("SELECT * FROM narrow()", OTHER),
+        ("SELECT * FROM as_text()", OTHER),
+        ("SELECT * FROM constant()", "1 / 2 / 3"),
+        ("SELECT * FROM nothing()", OTHER),
+        ("SELECT * FROM scaled()", "1.25"),
+        ("SELECT * FROM computed()", OTHER),
+        ("SELECT * FROM tabled() ORDER BY x", "1|p / 2|q"),
+        ("SELECT one_row()", "!22P02 invalid input syntax for type integer: \"(1,x,p)\""),
+        ("SELECT one_record()", "(1,x,p)"),
+        ("SELECT in_a_loop()", "(1,x,p)(2,y,q)"),
+    ])
+    .await;
+}
+
+/// A body that returns rows where its function returns none is refused where
+/// it is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_of_no_set_returns_no_rows() {
+    once_in(&[""], &["CREATE TABLE unused (a int)"], &[
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; END $$", "!42804 cannot use RETURN NEXT in a non-SETOF function"),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF false THEN RETURN QUERY SELECT 1; END IF; RETURN 1; END $$", "!42804 cannot use RETURN QUERY in a non-SETOF function"),
+        ("SET check_function_bodies = off", ""),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; END $$", ""),
+        ("SELECT f()", "!42804 cannot use RETURN NEXT in a non-SETOF function"),
+    ])
+    .await;
+}

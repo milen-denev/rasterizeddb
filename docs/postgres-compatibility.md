@@ -2042,8 +2042,11 @@ source) all run now and are no longer gaps. What is still missing:
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with `ROW_COUNT`, `RETURNED_SQLSTATE` and `MESSAGE_TEXT` (no
-  other item), `RETURN NEXT` and `RETURN QUERY [EXECUTE]`. A function that
+  DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
+  (`PG_EXCEPTION_DETAIL` is empty where the server sends no detail with the
+  error, as for a duplicate key, and `PG_EXCEPTION_HINT` always is),
+  `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
+  types the function returns. A function that
   returns a set or a table's row is called in a `FROM` list, with constant
   arguments; its rows are made before the statement runs and are held in
   memory, at most 64 MB of them (4 MB where customers share the server).

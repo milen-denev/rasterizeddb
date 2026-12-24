@@ -1287,6 +1287,23 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
 /// (`trigger_records::counters`), under a name none is given.
 pub(crate) const ROW_COUNT: &str = "__rdb_row_count";
 
+/// What `GET DIAGNOSTICS o = PG_ROUTINE_OID` reads, as [`ROW_COUNT`].
+pub(crate) const ROUTINE_OID: &str = "__rdb_routine_oid";
+
+/// What `GET STACKED DIAGNOSTICS` reads: each item with the variable a
+/// handler has for it. Its first two are the error's code and its text.
+pub(crate) const STACKED: [(&str, &str); 9] = [
+    ("RETURNED_SQLSTATE", "__rdb_stacked_sqlstate"),
+    ("MESSAGE_TEXT", "__rdb_stacked_message"),
+    ("PG_EXCEPTION_DETAIL", "__rdb_stacked_detail"),
+    ("PG_EXCEPTION_HINT", "__rdb_stacked_hint"),
+    ("SCHEMA_NAME", "__rdb_stacked_schema"),
+    ("TABLE_NAME", "__rdb_stacked_table"),
+    ("COLUMN_NAME", "__rdb_stacked_column"),
+    ("PG_DATATYPE_NAME", "__rdb_stacked_datatype"),
+    ("CONSTRAINT_NAME", "__rdb_stacked_constraint"),
+];
+
 /// `GET [CURRENT | STACKED] DIAGNOSTICS target = item [, …]`, as the
 /// assignments it is: the rows of the last statement, or what a handler knows
 /// of its error.
@@ -1304,19 +1321,19 @@ fn diagnostics(item: &str) -> Result<PlStmt, Refusal> {
     for one in crate::core::sql_scan::split_top_level(&rest["DIAGNOSTICS".len()..], b',') {
         let PlStmt::Assign { target, expr } = assignment(one.trim())? else { continue };
         let read = expr.to_ascii_uppercase();
-        let expr = match (read.as_str(), stacked) {
-            ("ROW_COUNT", false) => ROW_COUNT,
-            ("RETURNED_SQLSTATE", true) => "sqlstate",
-            ("MESSAGE_TEXT", true) => "sqlerrm",
-            ("ROW_COUNT", true) | ("RETURNED_SQLSTATE" | "MESSAGE_TEXT", false) => {
+        let of_the_error = STACKED.iter().find(|(item, _)| *item == read).map(|(_, held)| *held);
+        let expr = match (read.as_str(), stacked, of_the_error) {
+            ("ROW_COUNT", false, _) => ROW_COUNT,
+            ("PG_ROUTINE_OID", false, _) => ROUTINE_OID,
+            (_, true, Some(held)) => held,
+            ("ROW_COUNT" | "PG_ROUTINE_OID", true, _) | ("PG_EXCEPTION_CONTEXT", false, _) | (_, false, Some(_)) => {
                 let which = if stacked { "STACKED" } else { "CURRENT" };
                 return Err(("42601", format!("diagnostics item {read} is not allowed in GET {which} DIAGNOSTICS")));
             }
-            (
-                "PG_CONTEXT" | "PG_ROUTINE_OID" | "PG_EXCEPTION_DETAIL" | "PG_EXCEPTION_HINT" | "PG_EXCEPTION_CONTEXT" | "COLUMN_NAME"
-                | "CONSTRAINT_NAME" | "PG_DATATYPE_NAME" | "TABLE_NAME" | "SCHEMA_NAME",
-                _,
-            ) => return Err(("0A000", format!("PL/pgSQL GET DIAGNOSTICS {read} is not supported yet"))),
+            // (The lines of a body are not kept.)
+            ("PG_CONTEXT" | "PG_EXCEPTION_CONTEXT", ..) => {
+                return Err(("0A000", format!("PL/pgSQL GET DIAGNOSTICS {read} is not supported yet")));
+            }
             _ => return Err(("42601", format!("unrecognized GET DIAGNOSTICS item at or near \"{expr}\""))),
         };
         assigned.push(PlStmt::Assign { target, expr: expr.to_string() });

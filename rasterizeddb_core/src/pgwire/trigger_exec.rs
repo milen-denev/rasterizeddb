@@ -960,6 +960,16 @@ async fn run_statements(
                 return Ok(Err(("0A000".into(), format!("javascript function {function}() can only run as a trigger"))));
             }
             PlStmt::Assign { target, expr } => {
+                let read;
+                let expr: &str = if expr.starts_with("__rdb_") {
+                    read = match Box::pin(returned_rows::diagnosed(database, ctx, expr, vars)).await {
+                        Ok(read) => read,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    &read
+                } else {
+                    expr
+                };
                 if let Err(e) = Box::pin(trigger_records::assign(database, state, ctx, target, expr, new, old.as_ref(), vars)).await? {
                     return Ok(Err(e));
                 }
@@ -1456,10 +1466,13 @@ async fn run_handled_block(
     state.statement_failed = false;
     state.statement_error = None;
     state.error_in_batch = batch_error;
+    let [(_, stacked_code), (_, stacked_message), ..] = triggers::STACKED;
+    vars.push((stacked_code.to_string(), "text".to_string(), Some(code.clone())));
+    vars.push((stacked_message.to_string(), "text".to_string(), Some(message.clone())));
     vars.push(("sqlstate".to_string(), "text".to_string(), Some(code)));
     vars.push(("sqlerrm".to_string(), "text".to_string(), Some(message)));
     let ran = Box::pin(run_statements(database, state, ctx, stmts, new, old, vars)).await?;
-    for name in ["sqlerrm", "sqlstate"] {
+    for name in ["sqlerrm", "sqlstate", stacked_message, stacked_code] {
         if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
             vars.remove(at);
         }
@@ -1904,6 +1917,8 @@ pub(super) async fn run_function(
         }
         vars.push((format!("${}", n + 1), ty, value));
     }
+    let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
+    vars.push((triggers::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
     // The body from here on, its arguments the caller's: with the caller's
     // rights and policies, or a SECURITY DEFINER function's owner's.
     let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", routine.name)).await {

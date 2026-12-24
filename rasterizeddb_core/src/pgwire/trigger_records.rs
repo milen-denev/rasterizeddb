@@ -601,9 +601,6 @@ pub(super) async fn place_row(
     if let [target] = targets
         && is_row(vars, target)
     {
-        if types == [2249] {
-            return Ok(Err(("0A000".into(), format!("a row selected as one value is not put into \"{target}\"; select its columns"))));
-        }
         if !vars.iter().rev().any(|(name, ty, value)| name == target && ty == RECORD && value.is_some()) {
             return Ok(assign_row(database, vars, targets, names, types, row));
         }
