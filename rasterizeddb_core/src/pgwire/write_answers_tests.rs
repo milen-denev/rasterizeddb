@@ -542,6 +542,16 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
         ("SELECT id FROM wo WHERE (SELECT count(*) FROM wo b WHERE b.n = wo.n) = 2 ORDER BY id", "1;2;3;4"),
         ("SELECT (SELECT wo.n || b.id FROM wo b WHERE b.id = 1) FROM wo WHERE id < 5 ORDER BY id", "x1;X1;y1;Y1"),
         ("SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE (SELECT count(*) FROM wo c WHERE c.n = a.n AND c.id >= b.id) = 2 ORDER BY a.id", "1;3"),
+        (
+            "SELECT a.id || l.s FROM wo a LEFT JOIN wo b ON b.id = a.id LEFT JOIN LATERAL \
+             (SELECT coalesce(b.n, '-') || count(*) AS s FROM wo c WHERE c.n = b.n) l ON true ORDER BY a.id",
+            "1x2;2X2;3y2;4Y2;5-0",
+        ),
+        (
+            "SELECT a.id || l.s FROM wo a LEFT JOIN wo b ON b.id = a.id LEFT JOIN LATERAL \
+             (SELECT coalesce(b.n, '-') || a.id || count(*) AS s FROM wo c WHERE c.n = b.n AND c.id >= a.id) l ON true ORDER BY a.id",
+            "1x12;2X21;3y32;4Y41;5-50",
+        ),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id AND a.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT a.id FROM wo a JOIN wo b ON a.id = b.id WHERE b.n = 'X' COLLATE "C""#, "2"),
         (r#"SELECT count(*) FROM wo WHERE n = 'X' COLLATE "C""#, "1"),
@@ -558,6 +568,16 @@ async fn a_write_by_the_bytes_of_a_case_insensitive_column() {
         let found = cells(&db, &mut s, &format!("WITH w AS ({write} RETURNING id) SELECT id FROM w ORDER BY id")).await;
         ok(&db, &mut s, "ROLLBACK").await;
         assert_eq!(found.join(";"), ids, "{write}");
+    }
+
+    // The rows a function gives for each row, too.
+    let body = "BEGIN RETURN NEXT a || '1'; RETURN NEXT a || '2'; END";
+    ok(&db, &mut s, &format!("CREATE FUNCTION wo_f(a TEXT) RETURNS SETOF TEXT LANGUAGE plpgsql AS $${body}$$")).await;
+    for query in [
+        "SELECT wo.id || r FROM wo, wo_f(wo.n) r WHERE wo.id < 3 ORDER BY wo.id, r",
+        "SELECT id || r FROM (SELECT id, wo_f(n) AS r FROM wo WHERE id < 3) q ORDER BY id, r",
+    ] {
+        assert_eq!(cells(&db, &mut s, query).await.join(";"), "1x1;1x2;2X1;2X2", "{query}");
     }
 
     // By the primary key, in a join and in a function's body.

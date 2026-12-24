@@ -1051,9 +1051,18 @@ fn key_of(text: Option<&str>) -> String {
 /// nondeterministic collation `x` and `X` were one value, and the rows of the
 /// other had no item.
 fn distinct_key(database: &Arc<Database>, relation: &str, alias: &str, column: &str) -> String {
-    let collated = database.schema_view(relation.trim().trim_matches('"')).is_some_and(|view| {
+    by_its_bytes(alias, column, is_collated(database, relation, column))
+}
+
+/// Whether `relation`'s `column` takes text written otherwise for equal.
+fn is_collated(database: &Arc<Database>, relation: &str, column: &str) -> bool {
+    database.schema_view(relation.trim().trim_matches('"')).is_some_and(|view| {
         !crate::core::rql::collation::of(column.trim_matches('"'), &view.schema().fields).is_binary()
-    });
+    })
+}
+
+/// The text of `alias.column`, compared by its bytes though it is `collated`.
+fn by_its_bytes(alias: &str, column: &str, collated: bool) -> String {
     match collated {
         // (As `COLLATE "C"` is written: `rql::collated`.)
         true => format!("(CASE WHEN TRUE THEN {alias}.{column}::text END)"),
@@ -1637,7 +1646,7 @@ pub(crate) async fn null_body_over(
 /// condition alone when it reads nothing outside.
 pub(crate) fn rewrite(sql: &str, item: &Item, relation: &str, outer_alias: Option<&str>, outer_columns: &[String]) -> String {
     let keyed: Vec<(&str, &str)> = outer_columns.iter().map(|c| (outer_alias.unwrap_or_default(), c.as_str())).collect();
-    rewrite_keyed(sql, item, relation, &keyed, &|_| false)
+    rewrite_keyed(sql, item, relation, &keyed, &|_| false, &|_, _| false)
 }
 
 /// [`rewrite`] with each key's outer item named beside its column: the keys
@@ -1645,15 +1654,24 @@ pub(crate) fn rewrite(sql: &str, item: &Item, relation: &str, outer_alias: Optio
 ///
 /// `padded` says of an outer item whether its columns may be the NULLs of a
 /// row that matched nothing. Its key is computed in a copy of the item, which
-/// has no such row: there the NULL is asked of the joined row.
-fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)], padded: &dyn Fn(&str) -> bool) -> String {
+/// has no such row: there the NULL is asked of the joined row. `collated` says
+/// of an outer item's column whether it is to be read by its bytes: a row of
+/// `x` would be joined with the item's rows for `X` too.
+fn rewrite_keyed(
+    sql: &str,
+    item: &Item,
+    relation: &str,
+    keyed: &[(&str, &str)],
+    padded: &dyn Fn(&str) -> bool,
+    collated: &dyn Fn(&str, &str) -> bool,
+) -> String {
     let keys: Vec<String> = keyed
         .iter()
         .enumerate()
         .map(|(n, (o, c))| {
             let key = format!("{}.__lat_k{}", item.alias, n + 1);
             if padded(o) {
-                format!("({key} = 'v' || {o}.{c}::text OR ({key} = 'n' AND {o}.{c} IS NULL))")
+                format!("({key} = 'v' || {} OR ({key} = 'n' AND {o}.{c} IS NULL))", by_its_bytes(o, c, collated(o, c)))
             } else {
                 format!("{key} = coalesce('v' || {o}.{c}::text, 'n')")
             }
@@ -2588,7 +2606,9 @@ pub(crate) async fn materialize(
                     }
                 }
                 let keyed: Vec<(&str, &str)> = columns.iter().map(|c| (alias.as_str(), c.as_str())).collect();
-                current = rewrite_keyed(&current, &item, &temp, &keyed, &|_| null_matches);
+                current = rewrite_keyed(&current, &item, &temp, &keyed, &|_| null_matches, &|_, column| {
+                    is_collated(database, relation, column)
+                });
                 if let Some(others) = &over_nulls {
                     let there = format!("{}.__lat_k1 IS NOT NULL", item.alias);
                     current = read_where(&current, &item.alias, &there, others, false);
@@ -2767,7 +2787,10 @@ async fn over_several(
         tuples.iter().any(|tuple| own.iter().all(|&n| tuple.get(n).is_some_and(Option::is_none)))
     };
     let padded = |alias: &str| null_of(alias) && may_be_padded(current, item.start, alias);
-    let mut current = rewrite_keyed(current, item, &temp, &keyed, &padded);
+    let collated = |alias: &str, column: &str| {
+        outers.iter().any(|(name, relation, _)| name == alias && is_collated(database, relation, column))
+    };
+    let mut current = rewrite_keyed(current, item, &temp, &keyed, &padded, &collated);
     // The keys are expressions over the outer items, which a join takes as
     // derived columns (`join_on`), each materialised as the join reads
     // relations only.
