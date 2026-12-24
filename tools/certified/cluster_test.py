@@ -41,6 +41,12 @@ Leader mode (a shard's Raft group, only the leader serving):
                  applies nothing twice.
   leader-sequence  the leader is killed: the next one gives no value of a
                  sequence again.
+  leader-sequence-again  a leader stands still while another leads, takes
+                 values, and alters, makes, renames and drops sequences; it
+                 follows and leads again: no value is given twice, SERIAL ids
+                 included, and the sequences are what the other left.
+  sequence-altered  a sequence altered, made, moved by setval or dropped on
+                 one node is so on the others.
   leader-names   what the leader made last (a partitioned table, a view, a
                  trigger) is known to the member that takes over from its
                  first write.
@@ -518,6 +524,113 @@ def leader_sequence(c):
     assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
     got = int(c.leader().sql("SELECT nextval('sq');"))
     assert got > last, f"{got} after {last} on the leader before"
+
+
+def another_leads(c, node):
+    """Another member leads while `node` stands still, which it still does
+    when this returns; that member."""
+    os.killpg(node.proc.pid, signal.SIGSTOP)
+    found = []
+
+    def led():
+        for n in c.nodes:
+            if n is not node and not n.sql("CREATE TABLE IF NOT EXISTS __probe (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                found.append(n)
+                return True
+        return False
+
+    assert wait_for(led, 60), f"no new leader while node {node.nid} stood still"
+    return found[0]
+
+
+def leader_sequence_again(c):
+    """A leader that has counted stands still while another leads and goes
+    on; back, it follows, and leads again. It went on from its own counters,
+    and gave out again what the leader between had."""
+    old = c.leader()
+    old.sql("CREATE SEQUENCE sq; CREATE SEQUENCE sa; CREATE SEQUENCE sr; CREATE SEQUENCE sd;"
+            "CREATE TABLE plain (id BIGSERIAL, k INT PRIMARY KEY);"
+            "CREATE TABLE hashed (id BIGSERIAL, k INT PRIMARY KEY) PARTITION BY HASH (k);"
+            "CREATE TABLE ranged (id BIGSERIAL, k INT NOT NULL) PARTITION BY RANGE (k);"
+            "CREATE TABLE ranged_1 PARTITION OF ranged FOR VALUES FROM (0) TO (15);"
+            "CREATE TABLE ranged_2 PARTITION OF ranged FOR VALUES FROM (15) TO (1000);")
+    old.sql("SELECT nextval('sq'), nextval('sa'), nextval('sr'), nextval('sd');" * 5)
+    tables = ("plain", "hashed", "ranged")
+    for t in tables:
+        old.sql(f"INSERT INTO {t} (k) SELECT g FROM generate_series(1, 5) g;")
+    try:
+        new = another_leads(c, old)
+        last = int(new.sql("SELECT nextval('sq');" * 60).split()[-1])
+        new.sql("ALTER SEQUENCE sa RESTART WITH 1000 INCREMENT BY 10; ALTER SEQUENCE sr RENAME TO renamed; DROP SEQUENCE sd;"
+                "CREATE SEQUENCE made START WITH 500;")
+        for t in tables:
+            new.sql(f"INSERT INTO {t} (k) SELECT g FROM generate_series(11, 30) g;")
+        # The ids of rows that are gone are not given again either.
+        top = {t: int(new.sql(f"SELECT max(id) FROM {t};")) for t in tables}
+        for t in tables:
+            new.sql(f"DELETE FROM {t} WHERE k > 25;")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM ranged;", check=False) == "20\n", 60), "the old leader does not follow"
+    # A follower takes no value, and shows the leader's.
+    said = old.sql("SELECT nextval('sq');", check=False)
+    assert said.startswith("ERROR") and "follower" in said, f"nextval on a follower: {said!r}"
+    assert int(old.sql("SELECT last_value FROM sq;")) >= last, "a follower shows an old last_value"
+    lead = new
+    for _ in range(25):
+        if lead is old:
+            break
+        stopped, lead = lead, another_leads(c, lead)
+        os.killpg(stopped.proc.pid, signal.SIGCONT)
+    assert lead is old, "the old leader was not elected again"
+    got = int(old.sql("SELECT nextval('sq');"))
+    assert got > last, f"{got} after {last} on the leader between"
+    assert old.sql("SELECT nextval('sa'); SELECT nextval('sa'); SELECT nextval('made');").split() == ["1000", "1010", "500"]
+    assert int(old.sql("SELECT nextval('renamed');")) > 5
+    for name in ("sr", "sd"):
+        said = old.sql(f"SELECT nextval('{name}');", check=False)
+        assert "does not exist" in said, f"{name}: {said!r}"
+    for t in tables:
+        got = int(old.sql(f"INSERT INTO {t} (k) VALUES (100) RETURNING id;"))
+        assert got > top[t], f"{t}: id {got} after {top[t]} on the leader between"
+
+
+def sequence_altered(c):
+    a, b, d = c.nodes
+
+    def run(node, sql):
+        """A schema change may give way to another node's; it is run again."""
+        assert wait_for(lambda: not node.sql(sql, check=False).startswith("ERROR"), 30), f"node {node.nid}: {sql}"
+
+    for name in ("sa", "sv", "sd"):
+        run(a, f"CREATE SEQUENCE {name};")
+    # Every node counts on its own from here on.
+    for n in c.nodes:
+        run(n, "SELECT nextval('sa'), nextval('sv'), nextval('sd');")
+    run(a, "ALTER SEQUENCE sa RESTART WITH 1000 INCREMENT BY 10;")
+    run(a, "CREATE SEQUENCE made START WITH 500;")
+    run(a, "SELECT setval('sv', 300);")
+    run(a, "DROP SEQUENCE sd;")
+    run(a, "CREATE TABLE after (id INT PRIMARY KEY);")
+    c.same("SELECT count(*) FROM after;")
+
+    def value(node, name):
+        said = node.sql(f"SELECT nextval('{name}');", check=False)
+        return None if said.startswith("ERROR") else int(said)
+
+    got = {name: [] for name in ("sa", "sv", "made")}
+    for n in (b, d):
+        assert wait_for(lambda: (value(n, "sa") or 0) >= 1000, 30), f"node {n.nid} goes on with the sequence as it was"
+        assert wait_for(lambda: (value(n, "sv") or 0) > 300, 30), f"node {n.nid} has not heard of the setval"
+        assert wait_for(lambda: value(n, "sd") is None, 30), f"node {n.nid} counts a dropped sequence"
+    for n in c.nodes:
+        for name in got:
+            got[name] += [value(n, name) for _ in range(20)]
+    for name, least in (("sa", 1000), ("sv", 300), ("made", 500)):
+        values = got[name]
+        assert None not in values and len(set(values)) == len(values), f"{name}: {sorted(map(str, values))}"
+        assert min(values) >= least, f"{name}: {min(values)}"
+    assert all(v % 10 == 0 for v in got["sa"]), f"sa counts by 10: {got['sa']}"
 
 
 def restart(c):
@@ -1040,7 +1153,7 @@ def leader_refused(c):
     assert c.same(rows) == "1|one+later\n", c.same(rows)
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-sequence", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
@@ -1049,10 +1162,10 @@ CLUSTER_OPTIONS = {
 }
 
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
-             ("parent-child", parent_child), ("serial", serial), ("sequence", sequence), ("restart", restart),
+             ("parent-child", parent_child), ("serial", serial), ("sequence", sequence), ("sequence-altered", sequence_altered), ("restart", restart),
              ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
-             ("leader-failover", leader_failover), ("leader-sequence", leader_sequence),
+             ("leader-failover", leader_failover), ("leader-sequence", leader_sequence), ("leader-sequence-again", leader_sequence_again),
              ("leader-names", leader_names),
              ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),

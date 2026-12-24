@@ -99,6 +99,127 @@ async fn the_entry_that_makes_the_partitions_table_does_not_wait_for_itself() {
     assert_eq!(applied, Ok(Ok(())), "the apply waits for its own lock");
 }
 
+/// A row of `table` as an entry carries it: the columns `cells` names, by the
+/// bytes they are stored as.
+fn image(db: &Arc<Database>, table: &str, cells: &[(&str, Vec<u8>)]) -> Image {
+    let relation = db.relation(table).unwrap();
+    let of = |name: &str| cells.iter().find(|(n, _)| *n == name).map(|(_, bytes)| bytes.clone());
+    relation.schema().fields.iter().filter_map(|f| Some((f.write_order as u32, f.db_type.to_byte(), of(&f.name)?))).collect()
+}
+
+/// This member led and took values of a sequence; then others lead, take
+/// more, and alter, make and drop sequences, and their entries are applied
+/// here. When it hands out the next value it goes on after theirs. It read the
+/// rows once per process, and went on from its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequence_goes_on_after_what_other_leaders_took() {
+    use crate::core::rql::sequence::{explicit, next_checked};
+    use crate::core::rql::sequence_catalog::{SEQUENCE_TABLE, SequenceDef, ensure_loaded, store};
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    let def = |name: &str, last_value: i64, is_called: bool, increment: i64| SequenceDef {
+        name: name.to_string(),
+        data_type: "bigint".to_string(),
+        increment,
+        min: 1,
+        max: i64::MAX,
+        start: 1,
+        cache: 1,
+        cycle: false,
+        last_value,
+        is_called,
+        owned_by: String::new(),
+    };
+    let row = |d: &SequenceDef| {
+        let int = |v: i64| v.to_le_bytes().to_vec();
+        let text = |v: &str| v.as_bytes().to_vec();
+        image(
+            &db,
+            SEQUENCE_TABLE,
+            &[
+                ("name", text(&d.name)),
+                ("data_type", text(&d.data_type)),
+                ("increment", int(d.increment)),
+                ("minvalue", int(d.min)),
+                ("maxvalue", int(d.max)),
+                ("start_value", int(d.start)),
+                ("cache_size", int(d.cache)),
+                ("cycle", vec![u8::from(d.cycle)]),
+                ("last_value", int(d.last_value)),
+                ("is_called", vec![u8::from(d.is_called)]),
+                ("owned_by", text(&d.owned_by)),
+            ],
+        )
+    };
+    let table = || SEQUENCE_TABLE.to_string();
+    for name in ["s", "altered", "dropped"] {
+        store(&db, &def(name, 32, true, 1), None, None).await.unwrap();
+    }
+    ensure_loaded(&db).await.unwrap();
+    for name in ["s", "altered", "dropped"] {
+        assert_eq!(next_checked(db.id, name), Ok(33));
+    }
+
+    let update = |old: SequenceDef, new: SequenceDef| Op::Update { table: table(), old: row(&old), new: row(&new) };
+    machine.apply(1, &entry(900, update(def("s", 32, true, 1), def("s", 128, true, 1)))).unwrap();
+    machine.apply(2, &entry(901, update(def("altered", 32, true, 1), def("altered", 1000, false, 10)))).unwrap();
+    machine.apply(3, &entry(902, Op::Insert { table: table(), row: row(&def("made", 500, false, 1)) })).unwrap();
+    machine.apply(4, &entry(903, Op::Delete { table: table(), old: row(&def("dropped", 32, true, 1)) })).unwrap();
+    ensure_loaded(&db).await.unwrap();
+    assert_eq!(next_checked(db.id, "s"), Ok(129));
+    assert_eq!((next_checked(db.id, "altered"), next_checked(db.id, "altered")), (Ok(1000), Ok(1010)));
+    assert_eq!(next_checked(db.id, "made"), Ok(500));
+    assert!(explicit(db.id, "dropped").is_none());
+
+    // An entry that wrote no sequence changes nothing.
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    machine.apply(5, &entry(904, Op::Insert { table: "t".to_string(), row: self::row(&db, 1, 0) })).unwrap();
+    assert!(!crate::core::rql::sequence_catalog::is_behind(&db));
+    ensure_loaded(&db).await.unwrap();
+    assert_eq!(next_checked(db.id, "s"), Ok(130));
+}
+
+/// The same for the counter behind a `SERIAL` column, which has no row: the
+/// rows other leaders wrote say how far they counted, a deleted one too, on a
+/// member that has led (`led`) and on one that has only followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serial_goes_on_after_the_ids_other_leaders_gave() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    let mut index = 0;
+    for led in [true, false] {
+        let table = if led { "had_led" } else { "followed" };
+        exec(&db, &format!("CREATE TABLE {table} (id BIGSERIAL PRIMARY KEY, n INT NOT NULL)"), None).await.unwrap();
+        let row = |id: i64| image(&db, table, &[("id", id.to_le_bytes().to_vec()), ("n", 0i32.to_le_bytes().to_vec())]);
+        let mut ids = 1..=9i64;
+        if led {
+            for id in ids.by_ref().take(2) {
+                exec(&db, &format!("INSERT INTO {table} (n) VALUES ({id})"), None).await.unwrap();
+            }
+        }
+        for id in ids {
+            index += 1;
+            machine.apply(index, &entry(900 + index, Op::Insert { table: table.to_string(), row: row(id) })).unwrap();
+        }
+        index += 1;
+        machine.apply(index, &entry(900 + index, Op::Delete { table: table.to_string(), old: row(9) })).unwrap();
+        exec(&db, &format!("INSERT INTO {table} (n) VALUES (77)"), None).await.unwrap();
+        let out = exec(&db, &format!("SELECT id FROM {table} WHERE n = 77"), None).await.unwrap();
+        let rows = crate::core::row::row::vec_into_rows(&out[1..]).unwrap();
+        assert_eq!(rows[0].columns[0].data.into_slice(), 10i64.to_le_bytes(), "{table}");
+    }
+}
+
 /// The same for a session's open block, which has nobody else to end it. One
 /// whose own entry is on its way to the group is left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

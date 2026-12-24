@@ -160,8 +160,24 @@ that starts again, takes over as leader, or starts from another's snapshot
 goes on past every value handed out. When nodes write it at once, all but one
 give way (`40001`) and try again; a node that finds the row far enough by then
 has nothing to write. A sequence that every node takes values from at a high
-rate therefore costs commits through the group. `SERIAL` and identity columns
-have no such row.
+rate therefore costs commits through the group.
+
+A node keeps its counters in memory and reads the rows again when an entry of
+another node has written one, before the next statement. An `ALTER`, `CREATE`
+or `DROP SEQUENCE`, and a `setval` past the reservation, are then followed on
+every node. In certified mode a node goes on from about where the other one
+is, not from the end of what that one reserved; in leader mode it goes on
+after the reservation. `ALTER SEQUENCE` without `RESTART` leaves a gap in
+certified mode, since other nodes may be further than the one that runs it.
+
+`SERIAL` and identity columns have no such row. In leader mode a follower
+raises its counter to the ids of the rows it applies, so it goes on after them
+when it leads, deleted ones included. In certified mode each node counts its
+own class of values and needs nothing of the others'.
+
+In leader mode only the leader takes values: `nextval` and `setval` on a
+follower are refused (`25006`). `last_value` read there is what the row says,
+up to 32 values further than the leader's, as on a PostgreSQL standby.
 
 There are gaps, as PostgreSQL allows, and no two nodes collide.
 
@@ -383,6 +399,9 @@ Tests:
   - serial: concurrent SERIAL inserts with no collision;
   - sequence, leader-sequence: a value of a `CREATE SEQUENCE` sequence is not
     given again after every node is killed, or by the next leader;
+  - leader-sequence-again, sequence-altered: a leader that followed for a
+    while goes on after what the one between gave out, `SERIAL` ids too; an
+    altered, new, moved or dropped sequence is so on every node;
   - restart: a node restarts and catches up, and each node in turn is
     killed while writes go on;
   - planned-stop: each node in turn, the leader first, stopped with
@@ -402,5 +421,7 @@ Tests:
   other data node to lead.
 - Snapshot copies of databases with storage locations outside the data
   directory point those at the follower's same paths.
-- `ALTER SEQUENCE` on one node rewrites the sequence row everywhere, and a
-  restart then loads that node's reservation.
+- `setval` and a bare `nextval` of a `SERIAL` or identity column's sequence
+  are not sent to the other nodes until a row holds such a value: a leader that
+  takes over before that does not know of them. `setval` to a lower value of a
+  `CREATE SEQUENCE` sequence is known only to the node it ran on.
