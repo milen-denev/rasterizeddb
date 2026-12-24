@@ -2007,6 +2007,8 @@ tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
 refused as in PostgreSQL. Row-level security holds such a lock as it does in
 PostgreSQL: the rows that are given and locked are those that the policies FOR
 SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
+Refused (0A000) here alone: reading a view whose own query has the clause over
+a join or a derived table. Put the clause in the query that reads the view.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row

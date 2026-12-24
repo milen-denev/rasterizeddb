@@ -755,6 +755,28 @@ pub(super) async fn unlocked_inside(database: &Arc<Database>, stmt: &str) -> Opt
     Some(text)
 }
 
+/// The refusal of `text`, a statement with its views written out, one of which
+/// locks the rows of several tables or of a derived one itself: the statement
+/// has no such clause, so nothing locked them ahead of it.
+pub(super) fn several_in_a_view(text: &str) -> Option<&'static str> {
+    if !may_lock(text) {
+        return None;
+    }
+    let several = |body: &str| {
+        let Some(plain) = unlocked(body) else { return false };
+        // (A table a view reads under policies is written as a derived one.)
+        let derived = |item: &Item| matches!(&item.source, Source::Query(at) if !crate::core::rql::view_marks::may_be_in(&plain[at.clone()]));
+        match parts(&plain) {
+            Ok(Some(parts)) => parts.items.len() > 1 || parts.items.iter().any(derived),
+            _ => false,
+        }
+    };
+    super::declared_partition_statements::queries_within(text)
+        .into_iter()
+        .any(|q| several(&text[q]))
+        .then_some("a view whose own query has a locking clause over a join or a derived table is not supported here: lock the rows in the query that reads the view")
+}
+
 /// Runs `text`, in which [`inside`] found `queries`: each of them first, once,
 /// and then the statement with their rows in their places, all in one
 /// transaction, which holds the locks.

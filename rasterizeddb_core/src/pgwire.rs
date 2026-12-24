@@ -15272,6 +15272,11 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
+                if !view_locks::may_lock(stmt)
+                    && let Some(message) = view_locks::several_in_a_view(&text)
+                {
+                    return fail_statement(state, stream, "0A000", message).await;
+                }
                 // A function a view's query calls is put in here: the view's
                 // text is new to this statement, and its calls were not there
                 // when the statement's own were put in. EXECUTE is asked of

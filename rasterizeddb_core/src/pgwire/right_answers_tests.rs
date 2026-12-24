@@ -1079,6 +1079,11 @@ async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
         (MGR, "CREATE VIEW hlk AS SELECT id FROM f WHERE id < 3 FOR UPDATE", ""),
         (BOSS, "GRANT SELECT ON lk TO rd", ""),
         (MGR, "GRANT SELECT ON hlk TO rd", ""),
+        // One over a join says what to do instead.
+        (BOSS, "CREATE VIEW lkj AS SELECT f.id, n FROM f JOIN lines l ON l.f = f.id FOR UPDATE", ""),
+        (BOSS, "SELECT * FROM lkj", "0A000"),
+        (BOSS, "CREATE VIEW lks AS SELECT id, (SELECT max(n) FROM lines) AS n FROM f WHERE id = 1 FOR UPDATE", ""),
+        (BOSS, "SELECT * FROM lks", "1|40"),
     ])
     .await;
     // What each locks: all it gives, and no row that it hides.
