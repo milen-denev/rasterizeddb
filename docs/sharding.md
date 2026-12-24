@@ -694,8 +694,10 @@ DDL is not transactional ("DDL is not transactional"), so a fan-out to 128
 shards can half-apply. It is a resumable procedure.
 
 1. The gateway takes the authority's DDL lock (`55P03` on timeout); the
-   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. Physical-rewrite DDL
-   stays refused, as on one node until partitioning phase 6.
+   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
+   reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
+   the partitions it holds; a client's statement over all rows stays refused
+   there (`RDB02`).
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and

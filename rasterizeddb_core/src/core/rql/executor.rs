@@ -985,6 +985,19 @@ async fn run_subquery(
     run_subquery_for(sql, database, tx, SubqueryNeed::All).await
 }
 
+/// [`run_subquery`] for a schema change's own look at `table`'s rows: on a
+/// shard, those it holds. The other shards run the statement on theirs, and
+/// a client's query over all of them is refused here.
+async fn run_over_rows_held_here(
+    table: &str,
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Vec<crate::core::row::row::Row>, String> {
+    let key = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    crate::core::partition::table::on_rows_held_here(vec![key], Box::pin(run_subquery(sql, database, tx))).await
+}
+
 /// [`run_subquery`] for a caller that needs only part of the result — see
 /// [`SubqueryNeed`]. The rows returned are then only good for that question.
 async fn run_subquery_for(
@@ -8856,7 +8869,7 @@ async fn retype_by_cast(
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => {
                 return Err(format!(
@@ -9111,7 +9124,7 @@ async fn retype_using(
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => {
                 return Err(format!(
@@ -9318,7 +9331,7 @@ async fn retype_legacy_char(
         }
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
-        if !run_subquery(&probe, database, tx).await?.is_empty() {
+        if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
             return Err(format!(
                 "check constraint \"{}\" of relation \"{}\" is violated by some row",
                 check.name, table_name
@@ -15018,7 +15031,11 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         let Some(purpose) = recognize_query_purpose(&delete) else {
             return ddl_error(&format!("could not empty \"{table}\""));
         };
-        let emptied = execute_with_context_boxed(purpose, database.clone(), depth + 1, tx);
+        // On a shard, the rows it holds: every shard runs the statement.
+        let emptied = crate::core::partition::table::on_rows_held_here(
+            tables.clone(),
+            execute_with_context_boxed(purpose, database.clone(), depth + 1, tx),
+        );
         // In a shard's Raft group a column-only table's rows are not sent
         // one by one: the statement is, noted below.
         #[cfg(feature = "sharding_raft")]
@@ -22755,11 +22772,7 @@ async fn seed_from_rows(
         }
         let wanted = unseeded;
         let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
-        let partitions = match pt.epoch() {
-            Ok(epoch) => pt.materialized(&epoch, &crate::core::partition::Route::All).await,
-            Err(e) => Err(e),
-        }
-        .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
+        let partitions = pt.all_partitions().await.map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
         let mut largest: Vec<Option<i64>> = vec![None; wanted.len()];
         for (pid, partition) in partitions {
             #[cfg(feature = "columnar")]
@@ -23292,7 +23305,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             None => format!("CAST({quoted} AS {ty})"),
         };
         let table = format!("\"{}\"", plan.table_name.replace('"', "\"\""));
-        if let Err(e) = run_subquery(&format!("SELECT ({value}) FROM {table}"), database, tx).await {
+        if let Err(e) = run_over_rows_held_here(&plan.table_name, &format!("SELECT ({value}) FROM {table}"), database, tx).await {
             return ddl_error(e.strip_prefix("subquery failed: ").unwrap_or(&e));
         }
         // The companion gone, the column is retyped.
@@ -23730,7 +23743,7 @@ async fn text_type_change(
                 "SELECT {column} FROM {table} WHERE length({column}) {} {n} LIMIT 1",
                 if fixed { "<>" } else { ">" }
             );
-            if let Some(cell) = Box::pin(run_subquery(&probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
+            if let Some(cell) = Box::pin(run_over_rows_held_here(table_name, &probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
                 crate::core::pg_types::check_bit_length(cell.data.into_slice(), n, fixed)?;
                 // The row says one does not fit, whatever form its cell came in.
                 return Err(if fixed {
@@ -23789,7 +23802,7 @@ async fn text_type_change(
             let shrinks = !matches!(had, Some(TextTypmod::Bpchar(m) | TextTypmod::Varchar(m)) if !legacy && m != 0 && m <= n);
             if shrinks {
                 let probe = format!("SELECT 1 FROM {table_name} WHERE length(rtrim({column})) > {n} LIMIT 1");
-                if !run_subquery(&probe, database, tx).await?.is_empty() {
+                if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
                     return Err(format!("value too long for type {}", wanted.expect("has a length").type_name()));
                 }
             }
@@ -23846,7 +23859,7 @@ async fn text_type_change(
                 }
                 let normalized = crate::core::rql::check::normalize_expression(&judged);
                 let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
-                if !run_subquery(&probe, database, tx).await?.is_empty() {
+                if !run_over_rows_held_here(table_name, &probe, database, tx).await?.is_empty() {
                     return Err(format!(
                         "check constraint \"{}\" of relation \"{}\" is violated by some row",
                         check.name, table_name
@@ -24120,12 +24133,12 @@ async fn foreign_keys_hold_after_retype(
         let read = |table: &str, col: &str| {
             format!("SELECT {col}::text FROM {table} WHERE {col} IS NOT NULL")
         };
-        let parents = texts(run_subquery(&read(&fk.parent_table, fk_parent_column), database, reader).await?);
+        let parents = texts(run_over_rows_held_here(&fk.parent_table, &read(&fk.parent_table, fk_parent_column), database, reader).await?);
         let mut held = std::collections::HashSet::new();
         for text in parents {
             held.insert(converted_numeric_text(&text, parent_converts.then_some(to))?.1);
         }
-        let children = texts(run_subquery(&read(&child, fk_column), database, reader).await?);
+        let children = texts(run_over_rows_held_here(&child, &read(&child, fk_column), database, reader).await?);
         for text in children {
             let (shown, key) = converted_numeric_text(&text, child_converts.then_some(to))?;
             if !held.contains(&key) {
@@ -24194,7 +24207,7 @@ async fn retype_numeric(
             let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-            match run_subquery(&probe, database, reader).await {
+            match run_over_rows_held_here(table_name, &probe, database, reader).await {
                 Ok(rows) if !rows.is_empty() => {
                     return Err(format!(
                         "check constraint \"{}\" of relation \"{}\" is violated by some row",
@@ -24826,10 +24839,10 @@ async fn add_check_constraint(
         (Some(u), false) => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) AND NOT ({u}) LIMIT 1"),
         _ => format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1"),
     };
-    let result = if unenforced { Ok(Vec::new()) } else { run_subquery(&probe, database, tx).await };
+    let result = if unenforced { Ok(Vec::new()) } else { run_over_rows_held_here(table_name, &probe, database, tx).await };
     if let (Ok(rows), Some(u), false) = (&result, &uncertain, unenforced) {
         if rows.is_empty() {
-            if let Ok(found) = run_subquery(&format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
+            if let Ok(found) = run_over_rows_held_here(table_name, &format!("SELECT count(*) FROM {table_name} WHERE {u}"), database, tx).await {
                 let n = found
                     .first()
                     .and_then(|r| r.columns.first())
@@ -27226,7 +27239,7 @@ async fn execute_alter_table_action(
                         "SELECT {} FROM {} WHERE {} IS NULL",
                         name, plan.table_name, name
                     );
-                    match run_subquery(&probe, database, tx).await {
+                    match run_over_rows_held_here(&plan.table_name, &probe, database, tx).await {
                         Ok(rows) if !rows.is_empty() => {
                             return ddl_error(&format!(
                                 "column \"{}\" of relation \"{}\" contains null values",
@@ -27418,7 +27431,7 @@ async fn add_primary_key(
             continue;
         };
         let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", table_name, column);
-        match run_subquery(&probe, database, tx).await {
+        match run_over_rows_held_here(table_name, &probe, database, tx).await {
             Ok(rows) if rows.is_empty() => flags.push(flag.name.clone()),
             Ok(_) => {
                 return ddl_error(&format!(
@@ -33563,13 +33576,7 @@ async fn vacuum_targets(
     Vec<rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>>,
 > {
     pt.check()?;
-    let epoch = pt.epoch()?;
-    Ok(pt
-        .materialized(&epoch, &crate::core::partition::Route::All)
-        .await?
-        .into_iter()
-        .map(|(_, part)| part)
-        .collect())
+    Ok(pt.all_partitions().await?.into_iter().map(|(_, part)| part).collect())
 }
 
 /// `VACUUM FULL` of one partition, `pid` of partitioned table `name`, for the

@@ -1114,6 +1114,28 @@ fn fan_out_part() -> bool {
     }
 }
 
+tokio::task_local! {
+    /// The tables whose rows on this shard the running DDL reads or empties
+    /// ([`on_rows_held_here`]).
+    static HELD_HERE: Vec<String>;
+}
+
+/// Runs `work`, a schema change's or a `TRUNCATE`'s own statement over
+/// `tables` (their catalogue names), on the partitions of them this shard
+/// holds: DDL runs on every shard, each on its own rows. Only those tables,
+/// and never around a client's statement: that one is refused, since an
+/// answer without the other shards' rows would read as the whole.
+pub(crate) fn on_rows_held_here<F: std::future::Future>(
+    tables: Vec<String>,
+    work: F,
+) -> impl std::future::Future<Output = F::Output> + use<F> {
+    HELD_HERE.scope(tables, work)
+}
+
+fn held_here_only(table: &str) -> bool {
+    HELD_HERE.try_with(|tables| tables.iter().any(|t| t == table)).unwrap_or(false)
+}
+
 /// For a fan-out's part (`part`) on a shard: whether a partition over
 /// `range` holds none of the blocks the map gives this shard
 /// (`Ownership::owns_none_of`). Always false elsewhere.
@@ -1624,11 +1646,14 @@ impl PartitionedTable {
 
     /// Every materialized partition, by pid, under the current map epoch,
     /// each opened if it was closed: what a schema change validates existing
-    /// rows in. Never only the open ones: a closed partition's rows would
-    /// escape the check (phase 3 P5b).
+    /// rows in, and what it rewrites. Never only the open ones: a closed
+    /// partition's rows would escape the check (phase 3 P5b). On a shard,
+    /// those it holds: another shard's range has no rows here, and that shard
+    /// runs the statement on its own.
     pub(crate) async fn all_partitions(&self) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let epoch = self.epoch()?;
-        self.materialized(&epoch, &Route::All).await
+        let planned = self.planned_from(&epoch, &Route::All, true)?;
+        self.opened(planned).await
     }
 
     /// The partitions open now, by pid, opening none: what holds in-memory
@@ -1894,6 +1919,12 @@ impl PartitionedTable {
         route: &Route,
     ) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let planned = self.planned(epoch, route)?;
+        self.opened(planned).await
+    }
+
+    /// The partitions of `planned`, the closed ones opened, for
+    /// [`Self::materialized`] and [`Self::all_partitions`].
+    async fn opened(&self, planned: Planned) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let routed = planned.len() == 1;
         let mut out = Vec::with_capacity(planned.len());
         let mut opened: SmallVec<[u32; 4]> = SmallVec::new();
@@ -1942,9 +1973,15 @@ impl PartitionedTable {
     /// are read here, so a caller that took its snapshot first skips only
     /// partitions holding nothing it may see (§4.3, §4.4).
     pub fn planned(&self, epoch: &MapEpoch, route: &Route) -> io::Result<Planned> {
+        self.planned_from(epoch, route, false)
+    }
+
+    /// [`Self::planned`]; with `held`, of the partitions this shard holds
+    /// alone, whatever the statement: for [`Self::all_partitions`].
+    fn planned_from(&self, epoch: &MapEpoch, route: &Route, held: bool) -> io::Result<Planned> {
         let live = self.live()?;
         let mut out = Planned::new();
-        let part = fan_out_part();
+        let part = !held && fan_out_part();
         let unowned = unowned_by_the_map(part);
         for pid in route.pids(&epoch.map) {
             let slot = Self::slot(live, pid)?;
@@ -1958,6 +1995,11 @@ impl PartitionedTable {
             // failed) is another shard's to answer too: read here, its rows
             // would be counted twice.
             if part && (slot.foreign || unowned(slot.range)) {
+                continue;
+            }
+            // A schema change's own reads go by what the shard holds, a
+            // move's copy coming in included: that is to fit the schema too.
+            if slot.foreign && (held || held_here_only(&self.name)) {
                 continue;
             }
             slot.refuse_foreign(&self.name)?;
@@ -2180,6 +2222,15 @@ impl PartitionedTable {
     /// [`declared_in`]). `None` when the log did not replay: unknown, not 0.
     pub(crate) fn declared(&self) -> Option<u32> {
         self.declared
+    }
+
+    /// The partitions to lay this table out in again with: those declared,
+    /// without a shard's stand-ins for the ranges between its own, which the
+    /// new layout adds itself (`RangeMap::within`). Counted in, every rewrite
+    /// on a shard would leave one more partition.
+    pub(crate) fn declared_for_rewrite(&self) -> Option<u32> {
+        let foreign = self.live().ok()?.parts.slots.iter().filter(|s| s.foreign).count() as u32;
+        self.declared.map(|n| n.saturating_sub(foreign))
     }
 
     /// A partition's (rows, pointers, filters) file lengths.

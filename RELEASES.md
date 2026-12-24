@@ -316,6 +316,7 @@ All of these are off unless set.
 - **`08007` in place of `40001` when a shard's leader loses sight of a commit.** The write may still be applied on every member, so look for it before you run it again; `40001` told clients to repeat it. **Check applications that retry on `40001` only.**
 - **A member that has halted refuses sessions that were open before, too** (`57P03`). In certified mode they went on reading its data.
 - **A member made from a snapshot no longer confuses its own transactions with those of the member the snapshot came from.** If the first start after the install was cut short, or the member had written before the install, it could skip an entry of the group's log it did not have.
+- **Schema changes and `VACUUM` work on a table spread over several shards.** A shard refused them with `RDB02` once the table had rows: every `ADD COLUMN`, `ALTER COLUMN … TYPE`, `SET` and `DROP NOT NULL`, adding a `CHECK`, a unique constraint or a foreign key, `CREATE UNIQUE INDEX`, `TRUNCATE`, `VACUUM`, `VACUUM FULL` and `RECOMPRESS`; a bare `VACUUM` left the table out with a warning. Now each shard runs them on its own rows, as `rdb-shard ddl` sends them. **`TRUNCATE` sent to one shard empties that shard only.** A query or a write that needs another shard's rows is still refused with `RDB02`.
 - **`rdb-shard resolve` goes on past what it cannot end**, a shard that does not answer included, and ends with a list of it and an exit code that is not zero. It stopped at the first error, and what came after stayed prepared.
 
 ### Tenants

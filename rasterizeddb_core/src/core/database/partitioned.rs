@@ -24,7 +24,6 @@ use super::{
 };
 use crate::core::partition::files;
 use crate::core::partition::key::KeySpec;
-use crate::core::partition::route::Route;
 use crate::core::partition::table::{
     MAX_DECLARED_PER_DATABASE, MirrorsConfigured, OpenCtx, PartitionedTable, Placement, check_declared_cap,
     declared_in,
@@ -164,17 +163,17 @@ pub(crate) fn unique_key_refusal<K: AsRef<str>>(key: &[K], columns: &[String]) -
 }
 
 /// `VACUUM` of a partitioned table: [`Table::vacuum_now`] on every
-/// materialized partition, summed into one report. An unmaterialized one
-/// holds no row. A partition's failure fails the whole call, as a broken
-/// table does: a sum that skipped one would read as the table vacuumed.
+/// materialized partition (on a shard, of those it holds), summed into one
+/// report. An unmaterialized one holds no row. A partition's failure fails
+/// the whole call, as a broken table does: a sum that skipped one would read
+/// as the table vacuumed.
 pub(super) async fn vacuum_partitions(table: &PartitionedTable) -> io::Result<VacuumReport> {
     use crate::core::mvcc::transaction::NO_TX;
-    let epoch = table.epoch()?;
     let mut sum = VacuumReport {
         held_min_xmax: NO_TX,
         ..VacuumReport::default()
     };
-    for (pid, partition) in table.materialized(&epoch, &Route::All).await? {
+    for (pid, partition) in table.all_partitions().await? {
         let r = partition
             .vacuum_now()
             .await
@@ -1569,7 +1568,7 @@ impl Database {
         };
         old.check().map_err(|e| e.to_string())?;
         let key = old.key_columns().map_err(|e| e.to_string())?;
-        let partitions = old.declared().ok_or("the partition count is unknown")?;
+        let partitions = old.declared_for_rewrite().ok_or("the partition count is unknown")?;
         let root = self.partition_root().map_err(|e| e.to_string())?;
         let _snapshot_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();
