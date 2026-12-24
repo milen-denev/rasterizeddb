@@ -72,6 +72,8 @@ struct Sidecar {
     stride: u64,
     raw: Vec<Vec<u8>>,
     dirty: std::collections::BTreeSet<usize>,
+    /// How many of `raw` the file has; the others go to its end.
+    kept: usize,
 }
 
 impl Sidecar {
@@ -92,6 +94,7 @@ impl Sidecar {
         Sidecar {
             io,
             stride,
+            kept: raw.len(),
             raw,
             dirty: Default::default(),
         }
@@ -108,10 +111,21 @@ impl Sidecar {
     /// Logs every rewritten record under `txn`; the last token handed back.
     async fn write(&self, txn: u64) -> u64 {
         let mut token = 0;
-        for &i in &self.dirty {
+        for &i in self.dirty.range(..self.kept) {
             let t = self
                 .io
                 .write_data_txn(txn, i as u64 * self.stride, &self.raw[i])
+                .await;
+            if t != 0 {
+                token = t;
+            }
+        }
+        // The new ones in one write: the file is as long as it was until the
+        // transaction commits.
+        if self.raw.len() > self.kept {
+            let t = self
+                .io
+                .write_data_txn(txn, self.kept as u64 * self.stride, &self.raw[self.kept..].concat())
                 .await;
             if t != 0 {
                 token = t;
@@ -129,6 +143,42 @@ trait LastWins: Sized + Clone {
     fn set_key(&mut self, key: &str);
     fn deleted(&self) -> bool;
     fn set_deleted(&mut self);
+    /// Every record of the file, one for each of `raw`.
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        raw.iter().map(|r| Self::decode(r)).collect()
+    }
+    /// The records that have to stand before this one's own.
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+}
+
+impl LastWins for check::CheckConstraint {
+    fn decode(raw: &[u8]) -> Option<Self> {
+        check::CheckConstraint::from_vec(raw).ok()
+    }
+    fn encode(&self) -> Vec<u8> {
+        self.into_vec()
+    }
+    fn key(&self) -> &str {
+        &self.name
+    }
+    fn set_key(&mut self, key: &str) {
+        self.name = key.to_string();
+    }
+    fn deleted(&self) -> bool {
+        self.is_deleted
+    }
+    fn set_deleted(&mut self) {
+        self.is_deleted = true;
+    }
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        let mut pieces = check::Pieces::default();
+        raw.iter().map(|r| pieces.read(r).and_then(Result::ok)).collect()
+    }
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        check::CheckConstraint::pieces(self)
+    }
 }
 
 macro_rules! last_wins {
@@ -159,7 +209,6 @@ last_wins!(column_default::ColumnDefault, column);
 last_wins!(generated::GeneratedColumn, column);
 last_wins!(type_modifier::TypeModifier, column);
 last_wins!(json_map::JsonColumn, column);
-last_wins!(check::CheckConstraint, name);
 last_wins!(path_index::PathIndex, name);
 
 /// The edits of [`LastWins`] records, on one sidecar.
@@ -171,7 +220,7 @@ struct Keyed<T: LastWins> {
 impl<T: LastWins> Keyed<T> {
     async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Self {
         let file = Sidecar::read(io_schema, suffix, stride).await;
-        let records = file.raw.iter().map(|r| T::decode(r)).collect();
+        let records = T::decode_all(&file.raw);
         Keyed { file, records }
     }
 
@@ -201,8 +250,29 @@ impl<T: LastWins> Keyed<T> {
     }
 
     fn put(&mut self, i: usize, record: T) {
+        let pieces = record.pieces();
+        if !pieces.is_empty() {
+            return self.append(i, pieces, record);
+        }
         self.file.set(i, record.encode());
         self.records[i] = Some(record);
+    }
+
+    /// [`put`](Self::put) for a record of several, which may be more than
+    /// stand before `i`: they go to the end of the file, and what `i` held
+    /// is retired.
+    fn append(&mut self, i: usize, pieces: Vec<Vec<u8>>, record: T) {
+        if let Some(mut old) = self.records[i].take() {
+            old.set_deleted();
+            self.file.set(i, old.encode());
+            self.records[i] = Some(old);
+        }
+        for piece in pieces {
+            self.file.raw.push(piece);
+            self.records.push(None);
+        }
+        self.file.raw.push(record.encode());
+        self.records.push(Some(record));
     }
 
     /// `key` loads as absent.

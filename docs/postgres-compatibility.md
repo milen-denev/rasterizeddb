@@ -506,8 +506,9 @@ Where it differs from PostgreSQL:
 - A view made by 1.2.9 or earlier says `text` where its query named the type,
   until it is dropped and created again.
 - A row's column is typed `text` on the wire.
-- The labels of a type a column has are kept in a constraint of at most 512
-  characters: a column of a type with more is refused.
+- The labels of a type a column has are kept in a constraint of at most 16 KiB,
+  as is every CHECK: a column of a type with more is refused. Releases before
+  1.2.10 do not read one of more than 512 bytes.
 
 ### Domains
 

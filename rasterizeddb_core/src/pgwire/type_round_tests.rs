@@ -752,3 +752,35 @@ async fn a_domain_over_a_domain_asks_what_both_ask() {
     ])
     .await;
 }
+
+/// A type whose labels take more than one record of the constraint that keeps
+/// a column to them. It was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enum_may_have_many_long_labels() {
+    let labels: Vec<String> = (0..60).map(|i| format!("'a rather long label {i:02}'")).collect();
+    let made = format!("CREATE TYPE lots AS ENUM ({})", labels.join(", "));
+    once_in(&storages(), &[&made, "CREATE TABLE lo (id int, e lots, a lots[]){u}"], &[
+        ("INSERT INTO lo VALUES (1, 'a rather long label 59', '{a rather long label 00,a rather long label 58}'), \
+          (2, 'a rather long label 07', NULL)", ""),
+        ("INSERT INTO lo VALUES (3, 'a rather long label 60', NULL)", "!22P02 invalid input value for enum lots: \"a rather long label 60\""),
+        ("INSERT INTO lo VALUES (3, NULL, '{b}')", "!22P02 invalid input value for enum lots: \"b\""),
+        ("SELECT id FROM lo ORDER BY e", "2 / 1"),
+        ("SELECT id FROM lo WHERE e > 'a rather long label 07'", "1"),
+    ])
+    .await;
+    once_in(kinds(), &[&made, "CREATE TABLE lo (id int, e lots){u}", "INSERT INTO lo VALUES (1, 'a rather long label 59')"], &[
+        ("ALTER TABLE lo RENAME COLUMN e TO quite_another_name", ""),
+        ("INSERT INTO lo VALUES (2, 'x')", "!22P02 invalid input value for enum lots: \"x\""),
+        ("ALTER TABLE lo ADD COLUMN f lots", ""),
+        ("UPDATE lo SET f = 'a rather long label 03'", ""),
+        ("UPDATE lo SET f = 'x'", "!22P02 invalid input value for enum lots: \"x\""),
+        ("ALTER TABLE lo RENAME COLUMN quite_another_name TO e", ""),
+        ("SELECT * FROM lo", "1|a rather long label 59|a rather long label 03"),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'lo'::regclass AND attnum > 0", "integer,lots,lots"),
+        ("ALTER TABLE lo DROP COLUMN f", ""),
+        ("INSERT INTO lo VALUES (2, 'x')", "!22P02 invalid input value for enum lots: \"x\""),
+        ("INSERT INTO lo VALUES (2, 'a rather long label 10')", ""),
+    ])
+    .await;
+}
