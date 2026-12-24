@@ -111,16 +111,18 @@ impl<S: StorageIO> Table<S> {
         }
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Insert)?;
-        // Something started to read written rows since they were packed.
-        if batch.rows.is_empty() && self.reads_written_rows(d) {
-            return Ok(Appended::Clash);
-        }
         // The order `insert_row_in_txn` takes them in.
         let _watch = self.enter_write().await?;
         let ticket = gate::ticket(&self.gate, self.family()).await?;
         let _gate = self.compaction_gate.read().await;
         crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert, &self.schema.name)?;
         self.note_write(written_by);
+        // Something started to read written rows since they were packed. Asked
+        // once the transaction counts as a writer: a new replication slot
+        // waits for those, and has the changes of any other.
+        if batch.rows.is_empty() && self.reads_written_rows(d) {
+            return Ok(Appended::Clash);
+        }
 
         let _write = if self.has_unique {
             // Two rows of the batch with one key: the second has to see the

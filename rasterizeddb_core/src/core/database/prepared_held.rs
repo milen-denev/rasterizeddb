@@ -1,5 +1,6 @@
 //! What a prepared transaction needs again after a restart and only memory
-//! held: its locks, and in a Raft group its captured changes. One file per
+//! held: its locks, in a Raft group its captured changes, and under statement
+//! replication its statements. One file per
 //! transaction beside `rdb_prepared`, `rdb_prepared.<id>`, written and
 //! synced before the transaction's line is, removed after it. Its name
 //! becomes durable with the sync of the directory that ends the write of
@@ -22,6 +23,9 @@ pub(super) struct Kept {
     /// The certified snapshot (`u64::MAX`: none) and the changes, as
     /// `shard::capture::encode` writes them; `None` when no Raft group ran.
     pub changes: Option<(u64, Vec<u8>)>,
+    /// Its statements and their tables, for the replication peers
+    /// (`Replication::copy_capture`); `None` when replication was off.
+    pub statements: Option<(Vec<String>, Vec<String>)>,
 }
 
 pub(super) fn path(dir: &Path, tx: TxId) -> PathBuf {
@@ -102,6 +106,15 @@ fn encode(kept: &Kept) -> Vec<u8> {
         out.extend_from_slice(&(changes.len() as u64).to_le_bytes());
         out.extend_from_slice(changes);
     }
+    // Last, and only when there are any: a file without them ends here.
+    if let Some((statements, tables)) = &kept.statements {
+        for list in [statements, tables] {
+            count(&mut out, list.len());
+            for text in list {
+                put(&mut out, text.as_bytes());
+            }
+        }
+    }
     let sum = crc32fast::hash(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
@@ -137,6 +150,10 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         let snapshot = at.long()?;
         let len = usize::try_from(at.long()?).ok()?;
         kept.changes = Some((snapshot, at.take(len)?.to_vec()));
+    }
+    if !at.0.is_empty() {
+        let mut list = || (0..at.count()?).map(|_| at.text()).collect::<Option<Vec<String>>>();
+        kept.statements = Some((list()?, list()?));
     }
     at.0.is_empty().then_some(kept)
 }
@@ -183,12 +200,15 @@ mod tests {
                 table_marks: vec!["ch".into()],
             },
             changes: Some((u64::MAX, vec![9; 300])),
+            statements: Some((vec!["INSERT INTO par VALUES (1)".into(), "é".into()], vec!["par".into()])),
         }
     }
 
     #[test]
     fn what_is_kept_reads_back_and_a_torn_file_does_not() {
-        for kept in [kept(), Kept::default(), Kept { changes: None, ..kept() }] {
+        let none = Some((vec![], vec![]));
+        let without = Kept { statements: None, ..kept() };
+        for kept in [kept(), Kept::default(), Kept { changes: None, ..kept() }, without, Kept { statements: none, ..Kept::default() }] {
             let bytes = encode(&kept);
             assert_eq!(decode(&bytes).as_ref(), Some(&kept));
             for cut in 0..bytes.len() {

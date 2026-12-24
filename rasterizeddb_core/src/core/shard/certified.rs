@@ -201,6 +201,24 @@ pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
 }
 
+/// Dooms block `root` of `db` in a group with one leader, which `proposed`
+/// says has no entry on its way: whether it was. The mark first, as the
+/// commit looks for it once its entry is registered
+/// (`raft_apply::propose_commit`): one of the two sees the other.
+pub fn doom_block(db: &Database, root: TxId, proposed: impl FnOnce() -> bool) -> bool {
+    if !DOOMED.insert((db.id, root)) {
+        return false;
+    }
+    if proposed() {
+        DOOMED.remove(&(db.id, root));
+        return false;
+    }
+    db.abort_transaction(root);
+    // As in [`doom_conflicting`]: its COMMIT reaches the doom check.
+    db.transactions.mark_wrote(root);
+    true
+}
+
 /// In the error of [`propose_commit`] when the group refused the entry: the
 /// transaction can never commit, nor can an earlier entry of the same writes.
 const REFUSED_BY: &str = "(replication entry";

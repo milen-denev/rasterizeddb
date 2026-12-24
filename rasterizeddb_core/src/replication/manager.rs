@@ -1101,6 +1101,41 @@ impl Replication {
         }
     }
 
+    /// What a transaction being prepared has buffered, for its commit after a
+    /// restart: the statements that survived, in the order they ran, and their
+    /// tables. `None` where nothing is buffered of anyone, as replication is
+    /// off.
+    pub fn copy_capture(&self, members: &[(TxId, bool)]) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.is_active() {
+            return None;
+        }
+        let (mut statements, mut tables) = (Vec::new(), Vec::new());
+        for (id, _) in members.iter().filter(|(_, survived)| *survived) {
+            let Some(capture) = self.capture.get(id) else { continue };
+            statements.extend(capture.statements.iter().cloned());
+            for table in &capture.tables {
+                if !tables.contains(table) {
+                    tables.push(table.clone());
+                }
+            }
+        }
+        statements.sort_unstable_by_key(|(order, _)| *order);
+        Some((statements.into_iter().map(|(_, sql)| sql).collect(), tables))
+    }
+
+    /// Gives prepared transaction `tx`, whose family is `members`, what
+    /// [`Self::copy_capture`] read, unless something of it is still buffered.
+    pub fn put_capture_back(&self, tx: TxId, members: &[(TxId, bool)], (statements, tables): (Vec<String>, Vec<String>)) {
+        if statements.is_empty() || members.iter().any(|(id, _)| self.capture.contains_key(id)) {
+            return;
+        }
+        let ordered = |sql| (self.capture_order.fetch_add(1, Ordering::Relaxed), sql);
+        let capture = Capture { statements: statements.into_iter().map(ordered).collect(), tables };
+        // Before the entry, as in `note_statement`.
+        self.ever_captured.store(true, Ordering::Release);
+        self.capture.insert(tx, capture);
+    }
+
     /// Drops what `tx` had buffered. A rolled-back transaction ships nothing.
     pub fn on_abort(&self, tx: TxId) {
         self.on_abort_family(&[tx]);
@@ -1780,6 +1815,30 @@ mod tests {
         assert_eq!(record.tables, vec!["t".to_string(), "u".to_string()]);
         assert_eq!(record.origin, 1);
         assert_eq!(record.seq, 1);
+    }
+
+    /// A savepoint rolled back stays out, the rest keeps its order, and what
+    /// is still buffered is not put there twice.
+    #[test]
+    fn a_prepared_transactions_statements_are_put_back_whole() {
+        let replication = configured();
+        for (tx, sql, table) in [(7, "a", "t"), (8, "b", "u"), (9, "undone", "v"), (7, "c", "t")] {
+            replication.note_statement(tx, sql, Some(table));
+        }
+        let members = [(7, true), (8, true), (9, false)];
+        let kept = replication.copy_capture(&members).unwrap();
+        assert_eq!(replication.open_captures(), 3, "a copy");
+        replication.put_capture_back(7, &members, kept.clone());
+
+        let next = configured();
+        next.put_capture_back(7, &members, kept.clone());
+        next.put_capture_back(7, &members, kept);
+        for replication in [replication, next] {
+            let record = replication.commit_record_family(&members).unwrap();
+            assert_eq!((record.statements.join(" "), record.tables.join(" ")), ("a b c".to_string(), "t u".to_string()));
+            assert_eq!(replication.open_captures(), 0);
+        }
+        assert_eq!(Replication::new().copy_capture(&members), None);
     }
 
     #[test]

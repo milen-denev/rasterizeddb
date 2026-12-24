@@ -315,7 +315,11 @@ impl Database {
         // What only memory holds of it, before the line that will say it is
         // there. All its statements have ended: it takes no more locks.
         let dir = self.prepared_dir()?;
-        let kept = Kept { locks: self.row_locks.held_by_block(tx), changes: self.changes_of(tx) };
+        let kept = Kept {
+            locks: self.row_locks.held_by_block(tx),
+            changes: self.changes_of(tx),
+            statements: self.replication.copy_capture(&self.members_of(tx)),
+        };
         let named = held::write(&dir, tx, &kept)
             .map_err(|e| format!("58030: the transaction's locks could not be kept for its outcome: {e}"))
             .and_then(|()| self.name_prepared(tx, gid, in_use, keep));
@@ -417,7 +421,6 @@ impl Database {
         Some((certified::noted(self, &members).unwrap_or(u64::MAX), capture::encode(&command)))
     }
 
-    #[cfg(feature = "sharding_raft")]
     fn members_of(&self, tx: TxId) -> Vec<(TxId, bool)> {
         let family = self.transactions.family_of(tx).into_iter();
         family.map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted)).collect()
@@ -502,15 +505,22 @@ impl Database {
     /// elsewhere. Kept, it would halt this member, which no session could
     /// repair. Its COMMIT PREPARED answers 40001. One that is being ended
     /// this moment is left to that: its own entry may have been committed.
+    ///
+    /// Answers whether it is prepared here, or may be: the file cannot be
+    /// read. If not, a session's open block has it
+    /// (`raft_apply::block_gives_way`).
     #[cfg(feature = "sharding_raft")]
-    pub(crate) fn prepared_gives_way(&self, blocker: TxId) {
+    pub(crate) fn prepared_gives_way(&self, blocker: TxId) -> bool {
         let tx = self.transactions.top_level(blocker);
-        let Some(gid) = self.prepared().ok().and_then(|all| all.into_iter().find(|(_, t)| *t == tx)).map(|(gid, _)| gid) else {
-            return;
+        let Ok(all) = self.prepared() else { return self.location.is_some() };
+        let Some(gid) = all.into_iter().find(|(_, t)| *t == tx).map(|(gid, _)| gid) else {
+            return false;
         };
-        let Some(_claim) = self.prepared_path().ok().and_then(|path| Finishing::claim(finishing_key(&path, &gid))) else { return };
+        let Some(_claim) = self.prepared_path().ok().and_then(|path| Finishing::claim(finishing_key(&path, &gid))) else {
+            return true;
+        };
         if self.transactions.outcome(tx) != TxOutcome::InProgress {
-            return;
+            return true;
         }
         log::warn!(
             "prepared transaction \"{gid}\" is rolled back: the Raft group committed a write to a row it wrote or locked, under \
@@ -518,6 +528,7 @@ impl Database {
         );
         self.abort_transaction(tx);
         self.release_prepared(tx);
+        true
     }
 
     /// Gives up the table locks of the transactions prepared here, for a
@@ -556,6 +567,8 @@ impl Database {
         };
         let tx = t.tx;
         let _gate = GATE.read();
+        // Whether its outcome is in the log already.
+        let mut logged = false;
         let running = || self.transactions.outcome(tx) == TxOutcome::InProgress;
         let committed = || in_set(&COMMITTED, |c| c.contains(&(self.id, tx)));
         if running() {
@@ -585,6 +598,7 @@ impl Database {
             if !running() {
                 return Err(gone());
             }
+            let unsent = !self.statements_ready(tx);
             crate::core::shard::clock::note_decided(self.id, tx, at);
             match self.commit_written_transaction(tx) {
                 Ok(family) => {
@@ -593,6 +607,7 @@ impl Database {
                         return Err(gone());
                     }
                     in_set(&COMMITTED, |c| c.insert((self.id, tx)));
+                    logged = family.logged;
                     drop(family);
                 }
                 Err(e) => {
@@ -604,9 +619,7 @@ impl Database {
                     }
                 }
             }
-            if tx < self.transactions.opened_at() {
-                self.note_unsent(gid);
-            }
+            self.note_unsent(gid, unsent, tx < self.transactions.opened_at());
         } else if !commit {
             if committed() {
                 return Err(format!("55000: prepared transaction \"{gid}\" has been committed; COMMIT PREPARED ends it"));
@@ -620,7 +633,7 @@ impl Database {
         for id in std::iter::once(&tx).chain(&t.savepoints) {
             crate::core::shard::capture::discard(self.id, *id);
         }
-        self.transactions.flush_deferred().map_err(|e| e.to_string())?;
+        self.log_ended(logged).map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
         // Its locks, whichever session or run took them: they are held by
         // the transaction's id. After the outcome is durable, as a block's.
@@ -637,6 +650,14 @@ impl Database {
         in_set(&UNKNOWN, |u| u.remove(&(self.id, tx)));
         ended();
         Ok(tx)
+    }
+
+    /// The outcome of a transaction that was prepared, into the log without a
+    /// sync. `logged`: a Raft group has it as an entry, and its commit put it
+    /// there ([`Database::log_committed`]); what this call could fail on is
+    /// another transaction's.
+    pub(crate) fn log_ended(&self, logged: bool) -> std::io::Result<()> {
+        if logged { Ok(()) } else { self.transactions.flush_deferred() }
     }
 
     /// The answer for a COMMIT PREPARED whose commit failed: the transaction
@@ -662,18 +683,40 @@ impl Database {
         said
     }
 
-    /// A transaction prepared before this start has committed: what
-    /// statement replication and change streams had gathered of it was in
-    /// memory, and is gone.
-    fn note_unsent(&self, gid: &str) {
-        if self.replication.is_active() {
+    /// Before a COMMIT PREPARED: `tx`'s statements where the commit takes
+    /// them from for the peers. A restart emptied that, or an attempt before
+    /// this one took them. `false` when they were not kept.
+    fn statements_ready(&self, tx: TxId) -> bool {
+        if !self.replication.is_active() {
+            return true;
+        }
+        let kept = self.prepared_dir().and_then(|dir| held::read(&dir, tx).map_err(|e| e.to_string()));
+        if let Err(e) = &kept {
+            log::error!("the statements of prepared transaction {tx} could not be read: {e}");
+        }
+        match kept.ok().flatten().and_then(|kept| kept.statements) {
+            Some(statements) => self.replication.put_capture_back(tx, &self.members_of(tx), statements),
+            // Of this run, they are still where they were gathered.
+            None => return tx >= self.transactions.opened_at(),
+        }
+        true
+    }
+
+    /// A prepared transaction has committed: says what will not get it.
+    /// `statements`: the peers, as nothing was kept for them. `earlier_run`:
+    /// it was prepared before this start, and what the change streams had
+    /// gathered of it was in memory, and is gone.
+    fn note_unsent(&self, gid: &str, statements: bool, earlier_run: bool) {
+        if statements {
             self.replication.note_capture_failure(format!(
-                "Prepared transaction \"{gid}\" was committed after a restart; its statements were in memory, and the peers \
-                 will not receive them"
+                "Prepared transaction \"{gid}\" was committed after a restart, and its statements had not been kept (it was \
+                 prepared by a server older than 1.2.10, or while replication was off); the peers will not receive them"
             ));
         }
+        #[cfg(not(feature = "logical_replication"))]
+        let _ = earlier_run;
         #[cfg(feature = "logical_replication")]
-        if crate::core::cdc::active() {
+        if earlier_run && crate::core::cdc::active() {
             log::error!("prepared transaction \"{gid}\" was committed after a restart: the change streams do not carry it");
         }
     }

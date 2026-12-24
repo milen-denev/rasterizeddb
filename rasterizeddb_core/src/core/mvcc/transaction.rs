@@ -1716,6 +1716,27 @@ impl TransactionManager {
             .any(|id| inner.wrote.contains(id))
     }
 
+    /// The transactions still open that have stamped a row version, each as
+    /// its top-level one.
+    pub fn open_writers(&self) -> Vec<TxId> {
+        let inner = self.inner.read();
+        let mut open: Vec<TxId> = inner
+            .wrote
+            .iter()
+            .filter(|tx| inner.running.contains(tx))
+            .map(|tx| {
+                let mut top = *tx;
+                while let Some(parent) = inner.parent.get(&top) {
+                    top = *parent;
+                }
+                top
+            })
+            .collect();
+        open.sort_unstable();
+        open.dedup();
+        open
+    }
+
     /// Prepares `tx` (PostgreSQL's `PREPARE TRANSACTION`): its outcome
     /// recorded `0b11` and made durable, the transaction left running and
     /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
@@ -2778,6 +2799,24 @@ mod tests {
 
         assert!(a < b && b < c, "{} {} {}", a, b, c);
         assert!(a >= FIRST_TX);
+    }
+
+    #[test]
+    fn open_writers_are_the_transactions_that_wrote_and_go_on() {
+        let m = TransactionManager::in_memory();
+        let [reader, writer, over, outer] = [(); 4].map(|()| m.begin());
+        let savepoint = m.begin_savepoint(outer);
+        for tx in [writer, over, savepoint] {
+            m.mark_wrote(tx);
+        }
+        m.commit(over);
+        assert_eq!(m.open_writers(), [writer, outer]);
+        m.release_savepoint(savepoint);
+        assert_eq!(m.open_writers(), [writer, outer], "its writes are the transaction's");
+        m.abort(writer);
+        m.commit(outer);
+        m.commit(reader);
+        assert!(m.open_writers().is_empty());
     }
 
     /// Nothing below `oldest_active` can still be running, which is what lets

@@ -11,6 +11,7 @@
 pub mod anchor;
 pub mod clauses;
 pub mod clock;
+pub mod member;
 pub mod policy;
 #[cfg(feature = "pqc")]
 pub mod sign;
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
-use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
+use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, SidecarPart, WriteKind};
 use rasterizeddb_core::core::mvcc::TxId;
 use rasterizeddb_core::core::row::schema::{SpecialTable, TableSchema};
 
@@ -49,6 +50,11 @@ pub struct LedgerGuard {
     /// DELETE a ROLLBACK undid stayed in the audit as done. A prepared one is
     /// written at its PREPARE, and the audit says how it ended ([`audited`]).
     audits: Mutex<HashMap<TxId, Vec<(String, u128, String)>>>,
+    /// The purges among the rows running transactions wrote, `(vault id,
+    /// secret, its newest version then)`: on a replica that applies one, the
+    /// keys go here too, at its commit. Where it ran they are gone already.
+    #[cfg(feature = "vault")]
+    purges: Mutex<HashMap<TxId, Vec<(u128, String, i64)>>>,
     /// Policy records an `ALTER LEDGER TABLE` returned, by their bytes: the
     /// chain items for each and its ledger id, chained and put in force
     /// once core has written the record (`records_written`).
@@ -116,6 +122,8 @@ impl LedgerGuard {
             overlay: RwLock::new(HashMap::new()),
             anchors_of: RwLock::new(HashMap::new()),
             audits: Mutex::new(HashMap::new()),
+            #[cfg(feature = "vault")]
+            purges: Mutex::new(HashMap::new()),
             policy_pending: Mutex::new(HashMap::new()),
         }
     }
@@ -336,6 +344,12 @@ impl LedgerHooks for LedgerGuard {
 
     fn on_insert(&self, table: &TableSchema, tx: TxId, ts: i64, cells: &[(u32, &[u8])]) {
         let Ok(policy) = self.policy(table) else { return };
+        #[cfg(feature = "vault")]
+        if policy.kind == SpecialTable::Vault
+            && let Some((name, through)) = crate::vault::purge_in(table, cells)
+        {
+            self.purges.lock().entry(tx).or_default().push((policy.id, name, through));
+        }
         let (width, leaf) = store::leaf(policy.id, ts, cells);
         self.note_anchors(&policy);
         self.pending
@@ -422,6 +436,8 @@ impl LedgerHooks for LedgerGuard {
     fn discard(&self, tx: TxId) {
         self.pending.lock().remove(&tx);
         self.audits.lock().remove(&tx);
+        #[cfg(feature = "vault")]
+        self.purges.lock().remove(&tx);
     }
 
     fn prepare_commit(&self, store_key: &str, members: &[(TxId, bool)]) -> Result<(), String> {
@@ -454,6 +470,18 @@ impl LedgerHooks for LedgerGuard {
                 }
             }
         }
+        #[cfg(feature = "vault")]
+        let mut purges: HashMap<u128, HashMap<String, i64>> = HashMap::new();
+        #[cfg(feature = "vault")]
+        {
+            let mut noted = self.purges.lock();
+            for (vault, name, through) in
+                members.iter().filter_map(|(id, survives)| noted.remove(id).filter(|_| *survives)).flatten()
+            {
+                let at = purges.entry(vault).or_default().entry(name).or_insert(through);
+                *at = (*at).max(through);
+            }
+        }
         if items.is_empty() && audits.is_empty() {
             return Ok(());
         }
@@ -476,6 +504,11 @@ impl LedgerHooks for LedgerGuard {
         #[cfg(feature = "vault")]
         for (_, vault, line) in &audits {
             items.push(crate::vault::audit_line(store_key, *vault, line)?);
+        }
+        // Before the commit: after it, a crash would leave the keys for good.
+        #[cfg(feature = "vault")]
+        for (vault, purged) in &purges {
+            crate::vault::destroy(store_key, *vault, purged).map_err(|e| crate::server_names::without_paths(store_key, e))?;
         }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
         let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
@@ -505,6 +538,27 @@ impl LedgerHooks for LedgerGuard {
 
     fn copy_chain(&self, store_key: &str, into: &std::path::Path) -> Result<(), String> {
         store::copy_chain(store_key, into)
+    }
+
+    fn member_logs(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::logs(store_key)
+    }
+
+    fn member_keys(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::keys(store_key)
+    }
+
+    fn adopt_sidecars(&self, store_key: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+        member::adopt(store_key, shipped, own)
+    }
+
+    fn claim_sidecar_dir(&self, store_key: &str) -> Result<std::path::PathBuf, String> {
+        store::claim_dir(store_key)
+    }
+
+    #[cfg(feature = "vault")]
+    fn settle_vault(&self, store_key: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        crate::vault::settle(self, store_key, table, rows)
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {

@@ -2385,6 +2385,16 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     }
+    // Where the ledgers' files are is known now, and nothing has read one.
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some()
+        && !rasterizeddb_core::handover::taking_over()
+        && let Some(root) = args.location.as_deref()
+        && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::adopt_ledgers(std::path::Path::new(root))
+    {
+        eprintln!("the ledger files of the raft snapshot just installed: {e}");
+        std::process::exit(2);
+    }
 
     // Before the database opens: a shard's directory is marked, its map
     // epoch checked and its ownership installed, so no statement ever runs
@@ -3140,6 +3150,12 @@ fn main() -> std::io::Result<()> {
                     && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::record_horizons(std::path::Path::new(root), &catalog)
                 {
                     eprintln!("the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
+                if let Some(root) = args.location.as_deref()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::settle_vaults(std::path::Path::new(root), &catalog).await
+                {
+                    eprintln!("the vaults of the raft snapshot just installed: {e}");
                     std::process::exit(2);
                 }
                 if restored.snapshot.is_some()

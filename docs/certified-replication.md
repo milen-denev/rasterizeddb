@@ -221,6 +221,33 @@ the leader:
 5. At the next start, before anything reads the directory, the old data
    moves aside and the copy moves in, two phases each redone after a crash.
    The node keeps its own `raft/` directory and `rasterizeddb.conf`.
+6. The files of ledgers and vaults are put in place next, once the node knows
+   where it keeps them (`RDB_LEDGER_DIR` or the data directory): the leader's
+   chain, audit log and acknowledged rollbacks, its vaults' keyrings and its
+   registry of encrypted columns. Keys travel wrapped, as they are stored;
+   the leader writes no copy of them, and the node writes them only where it
+   keeps its own. The key that signs anchors stays with its node.
+
+Where `RDB_LEDGER_DIR` is inside the data directory, an install leaves it.
+Inside the directory of one of the databases it cannot: the node then refuses
+the snapshot and logs why. Move the directory out.
+
+**Update every member before one gets a snapshot.** A member of 1.2.9 or older
+that takes a snapshot from a newer leader gets the rows without the keys, as
+before. After its own update, give it a new snapshot.
+
+What the node had of those files itself is not deleted. Keys only it has go
+into the leader's keyring. A chain, an audit log or a keyring that cannot be
+joined with the leader's stays beside it as `<file>.before-<unix time>`.
+
+`VAULT … PURGE SECRET` holds on every member: each destroys its copies of the
+secret's keys, those kept aside too, when it applies the purge. After an
+install, before the group starts, the node also destroys any key of a secret
+that the rows say was purged. A member of 1.2.9 or older does neither.
+
+The log does not carry keys. A vault key or an encrypted column made after the
+snapshot is on the leader that made it only, until the next snapshot. Every
+member must be able to open the vaults' key provider.
 
 A copy may hold entries past its index, and replay sorts them out exactly
 once:
