@@ -97,7 +97,7 @@ mod linux {
             _ => (KEPT, format!("cannot listen for the server's reports: {e}")),
         })?;
         // Still the process asked above.
-        if start_time(pid) != Some(started) {
+        if start_time(pid).as_ref() != Some(&started) {
             return Err(gone());
         }
         // SAFETY: a signal the process was just seen to catch.
@@ -110,7 +110,7 @@ mod linux {
         loop {
             // Asked before the reading: a report sent just before the end is
             // read below.
-            let runs = start_time(pid) == Some(started);
+            let runs = start_time(pid).as_ref() == Some(&started);
             match receive(&inbox, &mut buf) {
                 Ok((n, Some(from))) if from == pid => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();

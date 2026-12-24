@@ -1788,7 +1788,9 @@ impl Session {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = stopping.wait_for(|s| *s >= close_at) => {
+                // The value is let go here: its guard must not be held while the
+                // client is told.
+                _ = async { let _ = stopping.wait_for(|s| *s >= close_at).await; } => {
                     // Only a session cut in its transaction is told. SqlClient
                     // finds an idle connection closed and opens another without
                     // a word; with a message waiting in it, the application's

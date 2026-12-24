@@ -1275,7 +1275,9 @@ impl Session {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = stopping.wait_for(|s| *s >= close_at) => return self.say_goodbye().await,
+                // The value is let go here: its guard must not be held while the
+                // client is told.
+                _ = async { let _ = stopping.wait_for(|s| *s >= close_at).await; } => return self.say_goodbye().await,
             };
             let Some(&command) = packet.first() else {
                 continue;

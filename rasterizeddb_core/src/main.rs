@@ -3943,9 +3943,10 @@ fn main() -> std::io::Result<()> {
         )
         .await;
 
-        rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
+        // Before a hand-over may begin, which asks it for the databases.
         rasterizeddb_core::prepare::set_handover_secs(args.handover_prepare_secs);
         rasterizeddb_core::prepare::serve(catalog.clone());
+        rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
         let sealing = catalog.clone();
         let native_catalog = catalog.clone();
         let native_side = async move {

@@ -440,6 +440,8 @@ mod unix {
         child: Child,
         sockets: Vec<OwnedFd>,
         open: Duration,
+        /// What it said of the customer-controlled databases' keys.
+        keys: Vec<(String, Result<(), String>)>,
     }
 
     impl Offer {
@@ -553,6 +555,12 @@ mod unix {
         }
         if new_process_ended() {
             return off(ENDED.into());
+        }
+        // The prepare and the wait may have taken minutes: a database that was
+        // created or opened since was not tried. The next update does.
+        let refused = offered().as_ref().and_then(|new| keys_refuse(&new.keys));
+        if let Some(why) = refused {
+            return off(why);
         }
         // Only once this is what begins the stop: a stop that came first ends
         // for good, and its socket files go with it. And before any listener
@@ -690,7 +698,7 @@ mod unix {
         STARTED.store(child.id() as i32, Ordering::SeqCst);
         // Its end: closed here, so its death closes the link.
         drop(link);
-        let mut offer = Offer { link: mine, child, sockets: listening, open };
+        let mut offer = Offer { link: mine, child, sockets: listening, open, keys: Vec::new() };
         // A stop that began before it was noted above did not end it.
         if crate::shutdown::leaving() {
             offer.withdraw();
@@ -698,11 +706,10 @@ mod unix {
         }
         let _ = offer.link.set_read_timeout(Some(START));
         let until = Instant::now() + START + KEYS;
-        let mut keys = Vec::new();
         loop {
             let line = if speaks(&offer.link, until) { read_line(&mut offer.link) } else { Err(String::new()) };
             if line.as_deref() == Ok("S") {
-                return match keys_refuse(keys) {
+                return match keys_refuse(&offer.keys) {
                     None => Ok(offer),
                     Some(why) => {
                         offer.withdraw();
@@ -711,7 +718,7 @@ mod unix {
                 };
             }
             if let Some(key) = line.ok().as_deref().and_then(read_key_line) {
-                keys.push(key);
+                offer.keys.push(key);
                 continue;
             }
             let ended = offer.child.try_wait().ok().flatten();
@@ -740,15 +747,17 @@ mod unix {
     /// Why the new process, which could have `keys`, must not take over: a
     /// customer-controlled database that is open here would stay closed there.
     #[cfg(feature = "tde")]
-    fn keys_refuse(keys: Vec<(String, Result<(), String>)>) -> Option<String> {
+    fn keys_refuse(keys: &[(String, Result<(), String>)]) -> Option<String> {
         let open = crate::prepare::serving()?.open_customer_databases();
         let trials: Vec<_> =
-            keys.into_iter().map(|(database, result)| crate::core::tde::KeyTrial { database, result }).collect();
+            keys.iter()
+                .map(|(database, result)| crate::core::tde::KeyTrial { database: database.clone(), result: result.clone() })
+                .collect();
         crate::core::tde::replacement_refused(&trials, &open)
     }
 
     #[cfg(not(feature = "tde"))]
-    fn keys_refuse(_: Vec<(String, Result<(), String>)>) -> Option<String> {
+    fn keys_refuse(_: &[(String, Result<(), String>)]) -> Option<String> {
         None
     }
 
@@ -774,7 +783,7 @@ mod unix {
             end_started();
             return;
         };
-        let Offer { link, child, sockets: listening, open } = offer;
+        let Offer { link, child, sockets: listening, open, .. } = offer;
         let link = [OwnedFd::from(link)];
         // Held back over the exec: until the watcher looks for them, a stop
         // would end it and leave the new process behind.
