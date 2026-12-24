@@ -69,6 +69,33 @@ struct JoinPage {
     scanned: u64,
     limit: u64,
     ordered: bool,
+    /// The other relations an inner join takes rows of by a condition of
+    /// their own: the table and the condition.
+    chosen: Vec<(String, String)>,
+}
+
+/// The most rows an index gives of another relation for which a join whose
+/// first page is short is made whole at once ([`few_rows_chosen`]).
+const FEW_CHOSEN: usize = 5_000;
+
+/// Whether an index gives few rows of a relation the paged join takes rows of
+/// by a condition: the whole join is then read from those. Page after page of
+/// the first relation, `JOIN t ON t.a = f.id WHERE t.k IN (5, 77) ORDER BY
+/// f.id LIMIT 10` read a hundred thousand rows of it for the two there are.
+async fn few_rows_chosen(page: &JoinPage, database: &Arc<Database>) -> bool {
+    for (table, condition) in &page.chosen {
+        let Ok(Some(crate::core::database::Relation::Plain(table))) =
+            database.relation_for(table, owner(), TableMode::AccessShare).await
+        else {
+            continue;
+        };
+        if let Ok(Some(rows)) = table.build_candidates(condition, None).await
+            && (rows.is_nothing() || rows.sparse_slots().is_some_and(|slots| slots.len() <= FEW_CHOSEN))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The first relation's rows a paged join asks for, at most; past it the
@@ -219,6 +246,11 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
             }
             // In no order a second short page says the join drops most rows.
             if page.take >= JOIN_PAGE_CAP || (!page.ordered && factor > 4) {
+                break;
+            }
+            // Nor is a page read that by the rows so far would be too large.
+            let wanted = page.take.saturating_mul(page.limit) / rows.max(1);
+            if wanted > JOIN_PAGE_CAP || (factor == 4 && Box::pin(few_rows_chosen(&page, &database)).await) {
                 break;
             }
             factor = factor.saturating_mul(8);
@@ -572,7 +604,17 @@ async fn execute_join_with(
         match set {
             Ok(set) => {
                 if let (Some((spec, take, limit)), 0) = (&driving, index) {
-                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit, ordered: spec.is_some() });
+                    let inner = |r: &&crate::core::rql::join::Relation| {
+                        matches!(r.join.as_ref().map(|j| &j.kind), Some(crate::core::rql::join::JoinKind::Inner))
+                    };
+                    let chosen = plan
+                        .relations
+                        .iter()
+                        .filter(inner)
+                        .filter(|r| !r.predicate.trim().is_empty())
+                        .map(|r| (r.table.clone(), r.predicate.clone()))
+                        .collect();
+                    *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit, ordered: spec.is_some(), chosen });
                 }
                 sets[index] = Some(set)
             }

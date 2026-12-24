@@ -1093,6 +1093,24 @@ async fn a_joins_page_reads_its_first_relation_a_page_at_a_time() {
         assert_eq!(JOIN_PAGES.load(Ordering::Relaxed) > before, paged, "{sql}");
     }
 
+    // An index names the few rows of the other relation: after one short page
+    // the join is made whole, from those.
+    run(&mut conn, "CREATE TABLE jk (id BIGINT PRIMARY KEY, kind BIGINT NOT NULL)").await;
+    run(&mut conn, "INSERT INTO jk SELECT id, kind FROM ji").await;
+    run(&mut conn, "CREATE INDEX jk_kind ON jk (kind)").await;
+    for sql in [
+        "SELECT o.id, i.kind FROM jo o JOIN jk i ON i.id = o.item WHERE i.kind = 7 ORDER BY o.id LIMIT 100",
+        "SELECT o.id, i.kind FROM jo o JOIN jk i ON i.id = o.item WHERE i.kind = 99 ORDER BY o.id LIMIT 5",
+    ] {
+        set_join_pages(false);
+        let want = simple(&mut conn, sql).await;
+        set_join_pages(true);
+        let before = JOIN_PAGES.load(Ordering::Relaxed);
+        assert_eq!(simple(&mut conn, sql).await, want, "{sql}");
+        assert!(want.is_ok(), "{sql}: {want:?}");
+        assert_eq!(JOIN_PAGES.load(Ordering::Relaxed), before, "{sql}");
+    }
+
     // In no order: any rows of the join, as many as are asked for.
     run(&mut conn, "CREATE TABLE jn (item BIGINT NOT NULL, note TEXT)").await;
     run(&mut conn, "INSERT INTO jn SELECT id, name FROM ji").await;
