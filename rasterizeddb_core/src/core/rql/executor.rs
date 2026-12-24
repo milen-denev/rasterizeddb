@@ -541,7 +541,7 @@ async fn execute_join_with(
         // here would drop rows that the join still needs.
         let set = match &source {
             crate::core::database::Relation::Plain(table) => {
-                let visibility = match table.read_visibility_for(tx) {
+                let visibility = match table.shared_visibility_for(tx) {
                     crate::core::mvcc::Visibility::All => crate::core::mvcc::Visibility::All,
                     // A relation the statement filled itself is read by its
                     // own rule, and its snapshot is not the other tables':
@@ -549,7 +549,7 @@ async fn execute_join_with(
                     // filled, it was empty, and `UPDATE … FROM (SELECT …) x
                     // WHERE … EXISTS (… > x.m)` wrote no row.
                     own if table.is_statement_relation() => own,
-                    own => statement_snapshot.get_or_insert(own).clone(),
+                    own => table.renewed(statement_snapshot.get_or_insert(own).clone()),
                 };
                 let from_keys = match &key_list {
                     Some((column, keys)) if !legacy_rows && scan_limit.is_none() => {
@@ -622,7 +622,7 @@ async fn execute_join_with(
             // nothing.
             crate::core::database::Relation::Partitioned(pt) => {
                 let visibility =
-                    statement_snapshot.get_or_insert_with(|| pt.read_visibility_for(tx)).clone();
+                    pt.renewed(statement_snapshot.get_or_insert_with(|| pt.shared_visibility_for(tx)).clone());
                 if let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
                     match Box::pin(fold_fact(fold, &source, &relation.predicate, query_fetch.clone(), visibility.clone(), tx, true)).await {
                         Ok(groups) => fact_groups = groups,
@@ -17330,6 +17330,18 @@ fn special_create(
     Ok((QueryPurpose::CreateTable(split.create_sql), Some((split.kind, policy, written))))
 }
 
+/// Has the block of `tx`, when it keeps its snapshot, read `table` as it is
+/// now (`TransactionManager::renew`): `tx`, which holds it in ACCESS EXCLUSIVE,
+/// has emptied it or written every row again.
+fn read_anew(database: &Arc<Database>, table: &str, tx: TxId) {
+    let Some(relation) = database.relation(table) else { return };
+    database.transactions.renew(tx, &relation.schema().name);
+    // (What the block has read by its snapshot is not to answer it again.)
+    if let crate::core::database::Relation::Plain(table) = &relation {
+        table.invalidate_query_caches();
+    }
+}
+
 /// `TRUNCATE` (`rql::truncate`): every named table's rows deleted, as one
 /// statement of transaction `tx`, under ACCESS EXCLUSIVE on each.
 ///
@@ -17436,6 +17448,10 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             return ddl_error(&e);
         }
     }
+    // Every row there is goes, those committed since the snapshot of a
+    // REPEATABLE READ block too, and none that others have deleted since is
+    // in the way: nobody else changes the tables now.
+    let _of_every_row = database.transactions.unpinned(tx);
     // Referencing tables first: a parent's rows go only once nothing in the
     // statement still points at them. A cycle (a table referencing itself,
     // or two referencing each other) is broken where the walk meets it.
@@ -17481,6 +17497,9 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         if response.first() == Some(&3) {
             return response;
         }
+    }
+    for table in &order {
+        read_anew(database, table, tx);
     }
     if statement.restart_identity {
         settle_restarts(database);
@@ -28814,7 +28833,91 @@ fn mark_layout(
     }
 }
 
+/// Whether PostgreSQL writes every row of `schema`'s table again for `action`,
+/// so that a block that keeps its snapshot reads all rows there are from then
+/// on. What only the catalogue takes (a longer `varchar`, a constant
+/// `DEFAULT`) leaves the block its snapshot.
+fn writes_every_row(database: &Database, schema: &crate::core::row::schema::TableSchema, action: &crate::core::rql::lexer_alter::AlterAction) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::AlterAction;
+    use crate::core::rql::type_modifier::{self, TextTypmod};
+    let field_of = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+    match action {
+        AlterAction::AddColumn { name, default, generated, .. } => {
+            field_of(name).is_none() && (generated.is_some() || default.as_deref().is_some_and(|e| repeated::differs_by_row(database, e)))
+        }
+        AlterAction::SetAccessMethod { kind } => schema.special != *kind,
+        AlterAction::AlterColumn { name, detail } => {
+            let detail = detail.trim_start();
+            if set_expression::clause(detail).is_some() {
+                return true;
+            }
+            let Some(field) = field_of(name).filter(|_| crate::core::sql_scan::starts_with_keyword(detail, "TYPE")) else {
+                return false;
+            };
+            let declared = &detail["TYPE".len()..];
+            let using = crate::core::rql::join::find_keyword(declared, "USING", 0);
+            if using.is_some_and(|at| !using_is_the_column(declared[at + "USING".len()..].trim(), &field.name)) {
+                return true;
+            }
+            let declared = declared[..using.unwrap_or(declared.len())].trim();
+            let words: Vec<&str> = declared.split_whitespace().collect();
+            let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words) else { return true };
+            let from = field.literal_type();
+            let stamps = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+            if to != from {
+                return !(stamps(&to) && stamps(&from) && crate::core::session_zone::current().is_utc());
+            }
+            match to {
+                DbType::STRING => {
+                    let to = type_modifier::parse_text_typmod(declared).and_then(Result::ok);
+                    match (field.text_typmod(), to) {
+                        (a, b) if a == b => false,
+                        (Some(TextTypmod::Bpchar(_)), _) | (_, Some(TextTypmod::Bpchar(_))) => true,
+                        (_, None | Some(TextTypmod::Varchar(0))) => false,
+                        (Some(TextTypmod::Varchar(had)), Some(TextTypmod::Varchar(now))) => had == 0 || now < had,
+                        _ => true,
+                    }
+                }
+                DbType::DECIMAL => {
+                    let had = schema.type_modifiers.iter().find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&field.name));
+                    match (had, type_modifier::parse_numeric_modifier(declared).and_then(Result::ok)) {
+                        (_, None) => false,
+                        (Some(had), Some((precision, scale))) => scale != had.scale || precision < had.precision,
+                        (None, Some(_)) => true,
+                    }
+                }
+                DbType::ARRAY => type_modifier::parse_array_element(declared) != field.text_typmod().filter(|t| matches!(t, TextTypmod::Element(_))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// [`alter_table_action`], and what a block that keeps its snapshot reads of
+/// the table afterwards.
 async fn execute_alter_table_action(
+    plan: crate::core::rql::lexer_alter::AlterTable,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Vec<u8> {
+    let anew = match database.transactions.kept_snapshot(tx) {
+        Some(_) => database.relation(&plan.table_name).is_some_and(|r| writes_every_row(database, r.schema(), &plan.action)),
+        None => false,
+    };
+    if !anew {
+        return Box::pin(alter_table_action(plan, database, tx)).await;
+    }
+    let table = plan.table_name.clone();
+    let response = Box::pin(alter_table_action(plan, database, tx)).await;
+    if response.first() != Some(&3) {
+        read_anew(database, &table, tx);
+    }
+    response
+}
+
+async fn alter_table_action(
     plan: crate::core::rql::lexer_alter::AlterTable,
     database: &Arc<Database>,
     tx: TxId,
@@ -30049,6 +30152,7 @@ async fn execute_alter_table_action(
                     plan.table_name, to, e
                 ));
             }
+            database.transactions.renewed_renamed(tx, &plan.table_name, &to);
             // SERIAL floor marks are by table name: the new name's are a
             // dropped table's, whose rows are not this table's, and the old
             // name's would let a table created under it skip its seed.

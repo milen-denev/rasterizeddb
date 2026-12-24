@@ -543,10 +543,11 @@ async fn answer_taken(
     }
     // The statement's snapshot, taken with every table locked and before any
     // of them is looked into (`store::view`).
-    let visibility = tables[0].1.read_visibility_for(tx);
+    let shared = tables[0].1.shared_visibility_for(tx);
     let mut catalog = Catalog::new();
     let plain = plain_read(&q);
     for (name, table) in tables {
+        let visibility = table.renewed(shared.clone());
         let passing = crate::core::rql::statement_snapshot::passed_over(table.writer_mark(), &visibility);
         match load_meta(&name, table, wanted.as_ref(), passing.as_ref().unwrap_or(&visibility), raw, plain, true).await {
             Ok(Some(mut meta)) => {

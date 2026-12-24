@@ -62,7 +62,8 @@ What it takes:
   See [Changing rows](#changing-rows).
 - `SELECT … FOR UPDATE` and `FOR SHARE`, with `NOWAIT` and `SKIP LOCKED`. See
   [Locking rows](#locking-rows).
-- `TRUNCATE`, which can be rolled back.
+- `TRUNCATE`, which can be rolled back. In a `REPEATABLE READ` transaction it also removes the rows that others
+  committed after the snapshot.
 - `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and triggers of every kind.
 - Primary keys and unique constraints, and `INSERT … ON CONFLICT` with one of them. See
   [Keys](#keys).

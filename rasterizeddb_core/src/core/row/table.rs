@@ -1691,7 +1691,7 @@ impl<S: StorageIO> Table<S> {
     /// concurrent scan had not inserted yet, so a `DELETE` racing a `SELECT`
     /// left the deleted rows cached.
     #[inline]
-    fn invalidate_query_caches(&self) {
+    pub(crate) fn invalidate_query_caches(&self) {
         self.cache_generation.fetch_add(1, AtomicOrdering::AcqRel);
     }
 
@@ -3496,10 +3496,29 @@ impl<S: StorageIO> Table<S> {
     /// snapshot: the statement is outside any transaction, but other
     /// transactions may be in flight and their rows must stay hidden.
     pub fn visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.kept_visibility_for(tx))
+    }
+
+    /// [`Self::visibility_for`] before what `tx` has done to this table is
+    /// asked: the rule for any table, which a statement may share.
+    fn kept_visibility_for(&self, tx: TxId) -> Visibility {
         match self.versions.load_full() {
             Some(manager) => Visibility::for_snapshot(manager.snapshot(tx), manager),
             None => Visibility::All,
         }
+    }
+
+    /// `seen` as it is for this table: a block that keeps its snapshot, and
+    /// has emptied the table or written every row of it again, reads it as of
+    /// then (`TransactionManager::renew`).
+    #[inline]
+    pub(crate) fn renewed(&self, seen: Visibility) -> Visibility {
+        if let Visibility::AsOf { snapshot, manager } = &seen
+            && let Some(now) = manager.renewed_as(snapshot, &self.schema.name)
+        {
+            return Visibility::for_snapshot(now, manager.clone());
+        }
+        seen
     }
 
     /// Whether this is a relation a statement made for itself (a CTE's or a
@@ -3515,6 +3534,12 @@ impl<S: StorageIO> Table<S> {
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
     /// everything, whatever the statement holds.
     pub fn read_visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.shared_visibility_for(tx))
+    }
+
+    /// [`Self::read_visibility_for`] for a statement that reads several tables
+    /// by the one it gets: each is asked for its own of it ([`Self::renewed`]).
+    pub(crate) fn shared_visibility_for(&self, tx: TxId) -> Visibility {
         let versions = self.versions.load();
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
@@ -3532,10 +3557,10 @@ impl<S: StorageIO> Table<S> {
             if filled_by > crate::core::mvcc::transaction::FROZEN_TX {
                 return self.visibility_for(filled_by);
             }
-            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
+            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.kept_visibility_for(tx));
         }
         let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
-        crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.kept_visibility_for(tx))
     }
 
     /// What this table is known by to `statement_snapshot::passing_over`.
@@ -3566,20 +3591,20 @@ impl<S: StorageIO> Table<S> {
         if crate::core::rql::statement_snapshot::defer_target(manager, tx, &self.max_writer) {
             return None;
         }
-        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.kept_visibility_for(tx)).map(|seen| self.renewed(seen))
     }
 
     /// The snapshot a write scans under when its caller passed none: taken
     /// now, under the write lock, and settled against a deferred target
     /// (`statement_snapshot::settle_target`).
     fn target_visibility_under_lock(&self, tx: TxId) -> Visibility {
-        crate::core::rql::statement_snapshot::settle_target(&self.max_writer, tx, self.visibility_for(tx))
+        self.renewed(crate::core::rql::statement_snapshot::settle_target(&self.max_writer, tx, self.kept_visibility_for(tx)))
     }
 
     pub fn statement_visibility(&self, tx: TxId) -> Option<Visibility> {
         let versions = self.versions.load();
         let manager = versions.as_ref()?;
-        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.kept_visibility_for(tx)).map(|seen| self.renewed(seen))
     }
 
     /// The rule for `tx` as of now, ignoring a snapshot it has pinned.

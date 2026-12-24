@@ -2120,6 +2120,14 @@ serializable snapshot isolation: a transaction that would complete a write
 skew fails with 40001 (tracked by table, and by key for `column = constant`
 statements, so with more false conflicts than PostgreSQL; `docs/mvcc.md` §9). `READ UNCOMMITTED` behaves as `READ COMMITTED`.
 
+A `TRUNCATE` in a `REPEATABLE READ` block empties the whole table, also of rows
+committed after the block's snapshot, and the block sees none of them. After an
+`ALTER TABLE` that writes every row again (another type, a generated column, a
+`DEFAULT` that differs from row to row) the block reads all committed rows of
+that table. Both are as in PostgreSQL. When another session truncates a table or
+writes it again, the block goes on reading the rows of its snapshot; in
+PostgreSQL the table looks empty to it.
+
 A failure inside a block poisons it: later statements are refused with `25P02`
 until the block is closed, and committing a poisoned block rolls it back. A
 connection dropped mid-block rolls it back too.
