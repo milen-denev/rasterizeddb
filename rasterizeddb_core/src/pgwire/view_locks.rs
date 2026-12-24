@@ -339,6 +339,54 @@ pub(super) fn named(stmt: &str) -> Option<Failure> {
     None
 }
 
+/// Whether a locking clause anywhere in `stmt` locks rows of a column-only
+/// table. They are locked by writing them (`executor::lock_columns`), in the
+/// statement's transaction: it has to have one. An error for a join, whose
+/// rows are locked by the keys of its tables, and such a table has none: they
+/// were read and not locked.
+#[cfg(feature = "columnar")]
+pub(super) fn by_column(database: &Database, stmt: &str) -> Result<bool, Failure> {
+    if !crate::core::columnar::exec::any_columnar() || !may_lock(stmt) {
+        return Ok(false);
+    }
+    let folded = fold_core_statement(stmt);
+    let stmt: &str = &folded;
+    let only = |name: &str| database.schema_view(name).is_some_and(|v| v.schema().special.is_column_only());
+    if !lock_set::locked_relations(stmt).iter().any(|(name, _)| only(name)) {
+        return Ok(false);
+    }
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
+    for at in 0..toks.len() {
+        let Some((clause, past)) = clause_at(&toks, at) else { continue };
+        let of = names_of(&toks, past).map(|(names, _)| names);
+        let query = lock_set::query_around(&toks, at);
+        let Some(from) = lock_set::find_at_depth(&toks, query.start..at, |i| is(i, "FROM") && i > 0 && !is(i - 1, "DISTINCT")) else {
+            continue;
+        };
+        let end = lock_set::find_at_depth(&toks, from + 1..at, |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(at);
+        let items = items(&toks, &spans, from + 1..end);
+        // (What is not read here is a join in parentheses.)
+        let Some(items) = items else {
+            return Err(("0A000".into(), format!("{clause} of this join is not supported beside column-only tables")));
+        };
+        if items.len() < 2 {
+            continue;
+        }
+        let locked = items.iter().find_map(|item| match &item.source {
+            Source::Relation(name) if of.as_ref().is_none_or(|of| of.contains(&item.label)) && only(name) => Some(name),
+            _ => None,
+        });
+        if let Some(name) = locked {
+            return Err((
+                "0A000".into(),
+                format!("{clause} of column-only table \"{name}\" is not supported in a join: lock its rows by a query of that table alone"),
+            ));
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `stmt` ends in a locking clause over a `FROM` with a view or a
 /// derived table: [`run`] runs it.
 pub(super) async fn concerns(database: &Arc<Database>, stmt: &str) -> bool {

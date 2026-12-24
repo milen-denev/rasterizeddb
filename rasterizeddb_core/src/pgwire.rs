@@ -167,6 +167,8 @@ mod columnar_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_marks_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_update_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_alter_tests;
@@ -13961,6 +13963,20 @@ where
     if let Some((code, message)) = view_locks::named(stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
+    // The rows of a column-only table are locked by writing them, so the
+    // statement runs in a transaction whose end lets go of them.
+    #[cfg(feature = "columnar")]
+    let locks_columns = match view_locks::by_column(database, stmt) {
+        Ok(true) if state.transaction.is_none() => {
+            if let Err(e) = view_statements::open_own_block(database, state).await? {
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            }
+            state.names_resolved = resolved;
+            return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
+        }
+        Ok(locks) => locks,
+        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+    };
     let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt)).await;
     // A role held to policies has them held by the split, where no view is read.
     let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
@@ -15109,6 +15125,8 @@ where
     #[cfg(feature = "columnar")]
     let asked = catalog.is_none()
         && !state.transaction.as_ref().is_some_and(|t| t.failed)
+        // (Rows it is to lock are read, and locked, by the executor.)
+        && !locks_columns
         && crate::core::columnar::exec::may_answer(stmt);
     #[cfg(feature = "columnar")]
     if asked {

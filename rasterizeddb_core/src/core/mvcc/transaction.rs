@@ -83,6 +83,9 @@ pub struct Snapshot {
     /// Keeps `xmin` in the manager's registry of live snapshots for as long as
     /// any clone of this snapshot exists. `None` for a snapshot built by hand.
     registration: Option<Arc<SnapshotRegistration>>,
+    /// Whether a version some other transaction is deleting is left out, not
+    /// only one it has deleted ([`Snapshot::skipping_held`]).
+    skips_held: bool,
 }
 
 /// The `xmin` of every live snapshot, as a multiset.
@@ -316,6 +319,7 @@ impl Snapshot {
             own,
             family: if just_own { None } else { Some(Arc::new(family)) },
             registration: None,
+            skips_held: false,
         }
     }
 
@@ -331,7 +335,17 @@ impl Snapshot {
             own,
             family: None,
             registration: None,
+            skips_held: false,
         }
+    }
+
+    /// This snapshot, without the versions another transaction is deleting and
+    /// has not finished with: what `SKIP LOCKED` reads of a table whose rows
+    /// are locked by writing them (a column-only one).
+    #[cfg(feature = "columnar")]
+    pub(crate) fn skipping_held(mut self) -> Snapshot {
+        self.skips_held = true;
+        self
     }
 
     /// Whether `tx` is this transaction or one of its savepoints.
@@ -445,7 +459,7 @@ impl Snapshot {
             // not happen, so the row is alive again.
             outcome(xmax) != TxOutcome::Aborted
         } else if !self.started_before(xmax) {
-            false
+            self.skips_held && outcome(xmax) == TxOutcome::InProgress
         } else {
             outcome(xmax) == TxOutcome::Committed
         };
@@ -2184,6 +2198,7 @@ impl TransactionManager {
         }
         let mut seen = Snapshot::at_with_family(snapshot.xmax, (*snapshot.running).clone(), tx, family);
         seen.registration = snapshot.registration.clone();
+        seen.skips_held = snapshot.skips_held;
         Some(seen)
     }
 
@@ -2194,6 +2209,7 @@ impl TransactionManager {
         let family = Self::family_locked(&self.inner.read(), tx);
         let mut seen = Snapshot::at_with_family(snapshot.xmax, (*snapshot.running).clone(), tx, family);
         seen.registration = snapshot.registration.clone();
+        seen.skips_held = snapshot.skips_held;
         seen
     }
 

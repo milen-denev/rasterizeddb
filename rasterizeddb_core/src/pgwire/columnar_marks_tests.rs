@@ -9,30 +9,30 @@ use super::*;
 use crate::core::columnar::store::{self, rewrite};
 use std::time::Duration;
 
-type Stored = Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>;
+pub(super) type Stored = Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>;
 
 /// A switch is the process's: the test that turns one off has it alone, and
 /// those that count on it share it.
-static SWITCH: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(super) static SWITCH: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-fn stored(db: &Arc<Database>, name: &str) -> Stored {
+pub(super) fn stored(db: &Arc<Database>, name: &str) -> Stored {
     let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation(name) else { panic!("{name}") };
     table
 }
 
 /// The first row of an answer, its cells joined by `|`.
-async fn line(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn line(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     let cells: Vec<String> = pg_rows(db, s, sql).await[0].iter().map(|c| c.clone().unwrap_or_else(|| "NULL".to_string())).collect();
     cells.join("|")
 }
 
-async fn move_now(db: &Arc<Database>, name: &str) -> u64 {
+pub(super) async fn move_now(db: &Arc<Database>, name: &str) -> u64 {
     crate::pgwire::declared_partition_statements::analytics::move_waiting(db, name).await.unwrap_or_else(|(_, e)| panic!("{name}: {e}"))
 }
 
 /// `name (id INT, v INT)`, column-only, with ids 1 to `n` in one row group,
 /// `v` the id.
-async fn grouped(db: &Arc<Database>, s: &mut Session, name: &str, n: u32) -> Stored {
+pub(super) async fn grouped(db: &Arc<Database>, s: &mut Session, name: &str, n: u32) -> Stored {
     ok(db, s, &format!("CREATE TABLE {name} (id INT, v INT) USING column_only")).await;
     ok(db, s, &format!("INSERT INTO {name} SELECT i, i FROM generate_series(1, {n}) i")).await;
     move_now(db, name).await;
@@ -57,7 +57,7 @@ async fn tidied(table: &Stored, done: impl Fn(&crate::core::columnar::group::Man
     panic!("{}: {} groups, {} with rows deleted", table.schema.name, m.live().count(), m.marks.len());
 }
 
-async fn on_disk(dir: &std::path::Path, name: &str) -> Arc<Database> {
+pub(super) async fn on_disk(dir: &std::path::Path, name: &str) -> Arc<Database> {
     crate::replication::test_support::init_globals();
     Arc::new(Database::new_named(&dir.to_string_lossy(), false, name).await)
 }
@@ -583,7 +583,8 @@ async fn a_column_only_table_answers_as_a_row_table() {
     }
     let db = crate::replication::test_support::in_memory_database().await;
     let (mut s, mut old) = (session(&db), session(&db));
-    ok(&db, &mut s, "CREATE TABLE rh (id INT, v INT)").await;
+    // (A row lock asks a row table for a key.)
+    ok(&db, &mut s, "CREATE TABLE rh (id INT PRIMARY KEY, v INT)").await;
     ok(&db, &mut s, "CREATE TABLE rc (id INT, v INT) USING column_only").await;
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let mut roll = move |n: u64| {
@@ -602,7 +603,7 @@ async fn a_column_only_table_answers_as_a_row_table() {
         }
         let mut saved = false;
         for _ in 0..steps {
-            let sql = match roll(8) {
+            let sql = match roll(12) {
                 0..3 => {
                     let n = 1 + roll(60);
                     let rows: Vec<String> =
@@ -615,6 +616,13 @@ async fn a_column_only_table_answers_as_a_row_table() {
                     format!("DELETE FROM {{t}} WHERE id BETWEEN {from} AND {}", from + roll(80))
                 }
                 5 => format!("DELETE FROM {{t}} WHERE v = {}", roll(23)),
+                8 => {
+                    let from = roll(next);
+                    format!("UPDATE {{t}} SET v = v + 1 WHERE id BETWEEN {from} AND {}", from + roll(80))
+                }
+                9 => format!("UPDATE {{t}} SET v = CASE WHEN id % 5 > 0 THEN {} END WHERE v = {} OR v IS NULL", roll(23), roll(23)),
+                10 => format!("UPDATE {{t}} AS x SET v = (SELECT max(y.v) FROM {{t}} y WHERE y.id < {}) WHERE x.id % 13 = {}", 5 + roll(50), roll(13)),
+                11 => format!("SELECT id FROM {{t}} WHERE id % 7 = {} ORDER BY id LIMIT {} FOR UPDATE", roll(7), 1 + roll(9)),
                 6 if block && !saved => {
                     saved = true;
                     ok(&db, &mut s, "SAVEPOINT p").await;

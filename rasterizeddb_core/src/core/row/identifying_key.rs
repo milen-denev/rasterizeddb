@@ -188,23 +188,43 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
 /// column's values do not compare exactly as stored (a float, JSON, an
 /// array): a predicate over them could miss the row, silently.
 pub(crate) fn whole_row_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    let fields = own_fields(schema);
+    fields.iter().all(compares_exactly).then_some(())?;
+    by_values(schema, fields)
+}
+
+/// The columns of `schema` whose values compare exactly as stored, as a key:
+/// it names a row and every row equal to it in those. For a lock, which may
+/// take more rows than it was asked for and never fewer. `None` when there
+/// is no such column.
+#[cfg(feature = "columnar")]
+pub(crate) fn exact_columns_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    let mut fields = own_fields(schema);
+    fields.retain(compares_exactly);
+    by_values(schema, fields)
+}
+
+/// The columns a user of the table sees.
+fn own_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
+    schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).cloned().collect()
+}
+
+fn compares_exactly(f: &crate::core::row::schema::SchemaField) -> bool {
     use crate::core::db_type::DbType;
-    let fields: Vec<crate::core::row::schema::SchemaField> = schema
-        .fields
-        .iter()
-        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-        .cloned()
-        .collect();
-    let exact = |f: &crate::core::row::schema::SchemaField| {
-        !f.json_text
-            && matches!(
-                f.db_type,
-                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
-                    | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
-                    | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
-            )
-    };
-    if fields.is_empty() || !fields.iter().all(exact) {
+    !f.json_text
+        && matches!(
+            f.db_type,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+                | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
+                | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
+        )
+}
+
+fn by_values(
+    schema: &crate::core::row::schema::TableSchema,
+    fields: Vec<crate::core::row::schema::SchemaField>,
+) -> Option<IdentifyingKey> {
+    if fields.is_empty() {
         return None;
     }
     let scales = fields
