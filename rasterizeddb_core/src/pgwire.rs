@@ -3625,6 +3625,8 @@ where
         ready = match tag[0] {
             b'Q' | b'S' => true,
             b'P' | b'B' | b'D' | b'E' | b'C' | b'H' | SYSTEM_STATEMENT_TAG => false,
+            // The rest of a `COPY` that failed: dropped, and answered nothing.
+            b'd' | b'c' | b'f' => ready,
             _ => !state.error_in_batch,
         };
         // The announcement covers the very next message only, and only a
@@ -3733,7 +3735,11 @@ where
                 // first statement of a batch cut off after it.
                 // So is a `Flush`: it asks for the answer, and what ran is
                 // still undone by an error before the Sync.
-                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
+                // Never before a `COPY … FROM STDIN`: what follows it is its
+                // data, which a client may send without waiting for the
+                // `CopyInResponse`. Read here, the copy waited for it forever.
+                let batch = !(state.copy_prepared && copies_in(state, &payload))
+                    && matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -3794,6 +3800,9 @@ where
             SYSTEM_STATEMENT_TAG if PROXIED_SESSION.try_with(|_| ()).is_ok() && payload.is_empty() => {
                 state.system_next = true;
             }
+            // `CopyData`, `CopyDone`, `CopyFail` outside a `COPY`: the client
+            // had sent them before it read that the copy failed.
+            b'd' | b'c' | b'f' => {}
             _ => {
                 send_error_response(
                     stream,
@@ -5445,6 +5454,7 @@ where
             (Vec::new(), PreparedSelect::Unknown, None)
         }
     };
+    state.copy_prepared |= crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(&query), "COPY");
     let named = !stmt_name.is_empty();
     // Shared with every other session that prepared the same text.
     let sql = statement_intern::sql(&query);
@@ -24617,6 +24627,13 @@ fn portal_sql(state: &SessionState, execute: &[u8]) -> Option<StdArc<str>> {
     let portal = std::str::from_utf8(&execute[..end]).ok()?;
     let info = state.portals.get(portal)?;
     state.statements.get(&info.stmt_name).map(|s| s.sql.clone())
+}
+
+/// Whether the portal an `Execute` payload names is a `COPY … FROM STDIN`.
+fn copies_in(state: &SessionState, execute: &[u8]) -> bool {
+    portal_sql(state, execute).is_some_and(|sql| {
+        matches!(copy::parse_copy(crate::core::sql_scan::after_leading_comments(&sql)), Some(Ok(copy)) if copy.from)
+    })
 }
 
 /// The frames that say where an extended-query batch stands after an
