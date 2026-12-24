@@ -256,3 +256,47 @@ async fn r2r3_native_role_catalogue_is_closed_to_an_ordinary_user() {
     let role = crate::auth::lookup_role(&context.database, "bob").await.expect("bob still exists");
     assert!(!role.is_superuser, "bob made himself superuser");
 }
+
+/// What an integrity error tells of a key or a row, in a statement of its own
+/// and in a block, is what a PostgreSQL client of the same role reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_integrity_error_tells_a_role_what_it_may_read() {
+    let context = NativeContext {
+        database: in_memory_db().await,
+        authentication_required: true,
+        catalog: None,
+        statement_timeout: None,
+    };
+    let admin = StdArc::new(Principal::new("admin", true));
+    let admins = native_session_for(&context, &admin, false);
+    for sql in [
+        "CREATE USER ned PASSWORD 'pw'",
+        "CREATE TABLE er (id int PRIMARY KEY, n int CONSTRAINT er_n CHECK (n > 0), t text DEFAULT 'd')",
+        "INSERT INTO er VALUES (1, 1, 'y')",
+        "GRANT INSERT ON er TO ned",
+    ] {
+        let r = process_native_request(context.clone(), admin.clone(), Some(&admins), sql.as_bytes().to_vec()).await;
+        assert_ne!(r.first(), Some(&3), "{sql}: {}", text_of(&r));
+    }
+    let ned = StdArc::new(Principal::new("ned", false));
+    let neds = native_session_for(&context, &ned, false);
+    let (key, check) = ("duplicate key value violates unique constraint \"er_pkey\"", "new row for relation \"er\" violates check constraint \"er_n\"");
+    for (who, session, twice, broken) in [
+        (&admin, &admins, format!("{key}: key (id)=(1) already exists (SQLSTATE 23505)"), format!("{check}: failing row contains (2, -1, d) (SQLSTATE 23514)")),
+        (&ned, &neds, format!("{key} (SQLSTATE 23505)"), format!("{check}: failing row contains (id, n) = (2, -1) (SQLSTATE 23514)")),
+    ] {
+        for in_a_block in [false, true] {
+            for (sql, expected) in [("INSERT INTO er (id, n) VALUES (1, 1)", &twice), ("INSERT INTO er (id, n) VALUES (2, -1)", &broken)] {
+                let send = |sql: &str| process_native_request(context.clone(), who.clone(), Some(session), sql.as_bytes().to_vec());
+                if in_a_block {
+                    send("BEGIN").await;
+                }
+                let said = text_of(&send(sql).await);
+                if in_a_block {
+                    send("ROLLBACK").await;
+                }
+                assert_eq!(said, *expected, "{} in a block {in_a_block}: {sql}", who.user);
+            }
+        }
+    }
+}

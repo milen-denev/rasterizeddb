@@ -113,6 +113,9 @@ pub struct StatementCancel {
     /// scoped to exactly the statement, and a scope of its own would wrap
     /// (and copy) the statement's future once more.
     notices: Option<parking_lot::Mutex<Vec<crate::core::notice::Notice>>>,
+    /// The row the last integrity error of the statement is about
+    /// (`rql::failing_row`).
+    failing_row: parking_lot::Mutex<Option<Box<crate::core::rql::failing_row::FailingRow>>>,
     /// When the statement began: the memory guard ends the oldest first
     /// among statements that charged nothing.
     started: Instant,
@@ -216,6 +219,7 @@ impl StatementCancel {
             acts_for: AtomicU64::new(crate::core::mvcc::transaction::NO_TX),
             held_reply: None,
             notices: None,
+            failing_row: parking_lot::Mutex::new(None),
             started: Instant::now(),
             id: NEXT_STATEMENT.fetch_add(1, Ordering::Relaxed),
             charged: AtomicU64::new(0),
@@ -346,6 +350,15 @@ impl StatementCancel {
             .as_ref()
             .map(|kept| std::mem::take(&mut *kept.lock()))
             .unwrap_or_default()
+    }
+
+    /// Keeps the row of an integrity error for whoever tells the error.
+    pub(crate) fn keep_failing_row(&self, row: crate::core::rql::failing_row::FailingRow) {
+        *self.failing_row.lock() = Some(Box::new(row));
+    }
+
+    pub(crate) fn take_failing_row(&self) -> Option<Box<crate::core::rql::failing_row::FailingRow>> {
+        self.failing_row.lock().take()
     }
 
     /// Holds back the end of this statement's reply (see [`HeldReply`]).

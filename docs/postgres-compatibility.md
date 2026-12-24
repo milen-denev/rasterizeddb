@@ -875,7 +875,19 @@ inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;
 that would duplicate a value fails and names the constraint, its columns and the
 key in PostgreSQL's words (`DETAIL: Key (id)=(1) already exists.`), rather than reporting a generic failure an application
 cannot branch on. Absent values are exempt, since SQL lets a unique column hold
-any number of `NULL`s.
+any number of `NULL`s. An index or constraint over rows that share a key already
+fails with `could not create unique index "k"` and `Key (a)=(1) is duplicated.`.
+Both carry the schema, table and constraint as fields of their own.
+
+**An error's DETAIL names values as PostgreSQL's does**: a key as above, a foreign
+key's (`Key (a)=(77) is not present in table "p".`), and the row that breaks a
+`CHECK` or a view's `WITH CHECK OPTION` (`Failing row contains (3, -1, null).`),
+each value cut at 64 bytes. A role reads there what it may read in the table: a
+key whose every column it may `SELECT`, of a row those columns and the ones its
+statement wrote (`Failing row contains (id, n) = (3, -1).`), and nothing where row
+security holds it. For a row with a document kept in a table of its own, or in a
+table with encrypted columns, there is no DETAIL. A `NOT NULL` violation has none
+yet.
 
 Single-column constraints declared inline live on `SchemaField.is_unique`;
 everything table-level lives in a per-table sidecar, because a schema flag
@@ -2197,7 +2209,7 @@ source) all run now and are no longer gaps. What is still missing:
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
   DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
   (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
-  sends neither with the error, as for a duplicate key),
+  sends neither with the error),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns. A function that
   returns a set is called in a `FROM` list, or in a select list, as

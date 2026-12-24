@@ -522,7 +522,14 @@ async fn write_rows(
                 match Box::pin(row_passes(database, state, &held.label, &fields, new, &held.condition, None, false)).await? {
                     Ok(true) => {}
                     Ok(false) => {
-                        return Ok(Err(("44000".into(), format!("new row violates check option for view \"{}\"", held.view))));
+                        let message = format!("new row violates check option for view \"{}\"", held.view);
+                        state.failing_row = Some(Box::new(crate::core::rql::failing_row::FailingRow {
+                            message: message.clone(),
+                            table: view.to_string(),
+                            columns: new.clone(),
+                            written: assigned.clone(),
+                        }));
+                        return Ok(Err(("44000".into(), message)));
                     }
                     Err(e) => return Ok(Err(e)),
                 }

@@ -74,6 +74,9 @@ pub(super) struct Told<'m> {
 
 const CAST_IT: &str = "You will need to rewrite or cast the expression.";
 
+/// How a message goes on that tells its row (`told_keys::with_its_row`).
+pub(super) const ROW_FOLLOWS: &str = " (DETAIL: Failing row contains ";
+
 /// `message (DETAIL: …)` as its two parts.
 fn detailed(message: &str) -> Option<(&str, &str)> {
     message.strip_suffix(')')?.rsplit_once(" (DETAIL: ")
@@ -92,6 +95,10 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
         }
         text
     };
+    // A row's values may say anything, a DETAIL or a HINT too.
+    if let Some((head, detail)) = message.strip_suffix(')').and_then(|m| m.split_once(ROW_FOLLOWS)) {
+        return Told { message: head, detail: Some(format!("{}{detail}", &ROW_FOLLOWS[" (DETAIL: ".len()..])), hint: None };
+    }
     if let Some((head, hint)) = message.strip_suffix(')').and_then(|m| m.rsplit_once(" (HINT: ")) {
         let (head, detail) = detailed(head).map_or((head, None), |(head, detail)| (head, Some(sentence(detail))));
         return Told { message: head, detail, hint: Some(sentence(hint)) };

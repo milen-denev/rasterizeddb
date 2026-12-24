@@ -4324,7 +4324,9 @@ impl<S: StorageIO> Table<S> {
             });
             // (What a collation compares is not the value written.)
             if base.is_none() && crate::core::rql::collation::is_companion(&field.name) {
-                return format!("duplicate key value violates unique constraint \"{name}\"");
+                let message = format!("duplicate key value violates unique constraint \"{name}\"");
+                crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+                return message;
             }
             let (field, value) = base.unwrap_or((*field, *value));
             // An expression of a unique index is kept in a hidden column: the
@@ -4343,11 +4345,13 @@ impl<S: StorageIO> Table<S> {
                     .unwrap_or_else(|| format!("{value:02x?}")),
             });
         }
-        format!(
+        let message = format!(
             "duplicate key value violates unique constraint \"{name}\": key ({})=({}) already exists",
             columns.join(", "),
             values.join(", ")
-        )
+        );
+        crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+        message
     }
 
     async fn check_unique(

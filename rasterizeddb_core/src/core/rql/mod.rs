@@ -121,6 +121,7 @@ pub mod collation;
 pub mod pg_regex;
 pub mod executor;
 pub mod expression_key;
+pub(crate) mod failing_row;
 pub mod generated;
 pub mod lexer_alter;
 pub mod nullable;

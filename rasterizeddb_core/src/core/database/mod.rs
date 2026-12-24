@@ -8689,7 +8689,10 @@ async fn run_native_query_in(
                 ),
             )
             .await;
-            let response = timed_out_answer(response, &signal);
+            let mut response = timed_out_answer(response, &signal);
+            if response.first() == Some(&3) {
+                response = Box::pin(session.told(response, &signal, query)).await;
+            }
             if notices {
                 crate::pgwire::native_engine_notices_answer(response, signal.take_notices())
             } else {

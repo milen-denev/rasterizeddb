@@ -62,6 +62,10 @@ An answer's first byte says what follows:
 | 4 | PostgreSQL backend messages (the simple-query form, below) |
 | 5 | notices, then one of 0 to 3 (only on a connection that asked for them) |
 
+The message of a broken key or check ends with the key or the row, as much of it as the role may
+read: `…"t_pkey": key (id)=(1) already exists (SQLSTATE 23505)`,
+`…"t_n_check": failing row contains (3, -1) (SQLSTATE 23514)`.
+
 A row is `[u32 payload length]`, then per column `[u64 size][u64 schema id][data][u8 type tag]`.
 There are **no column names**: column *i* is item *i* of the select list. Tags and their data, all
 little endian unless said: 2/3/4 `smallint`/`integer`/`bigint`; 9 unsigned 64-bit; 5 128-bit; 11/12

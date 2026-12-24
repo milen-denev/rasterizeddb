@@ -1617,6 +1617,28 @@ fn insert_targets(database: &Arc<Database>, table: &str, after: &str, of_view: O
     Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).take(width).collect())
 }
 
+/// The columns of `table` that `stmt`, one `INSERT` or `UPDATE` of it,
+/// writes; none where that cannot be told.
+pub(super) fn written_columns(database: &Arc<Database>, stmt: &str, table: &str) -> Vec<String> {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    let is = |verb: &str| crate::core::sql_scan::starts_with_keyword(stmt, verb);
+    let refs = crate::core::rql::lock_set::relation_references(stmt);
+    let mut written = refs.iter().filter(|r| r.is_written());
+    let (Some(r), None) = (written.next(), written.next()) else { return Vec::new() };
+    if !r.name.eq_ignore_ascii_case(table) {
+        return Vec::new();
+    }
+    let after = stmt.get(r.span.end..).unwrap_or("");
+    let columns = if is("INSERT") {
+        insert_targets(database, table, after, None)
+    } else if is("UPDATE") {
+        set_targets(to_its_end(after))
+    } else {
+        None
+    };
+    columns.unwrap_or_default()
+}
+
 /// The columns an UPDATE's SET assigns, `None` when they cannot be read.
 fn set_targets(stmt: &str) -> Option<Vec<String>> {
     let at = crate::core::rql::join::find_keyword(stmt, "SET", 0)?;

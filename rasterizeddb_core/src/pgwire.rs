@@ -240,6 +240,8 @@ mod type_round8_tests;
 #[cfg(test)]
 mod type_round9_tests;
 #[cfg(test)]
+mod error_detail_tests;
+#[cfg(test)]
 mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
@@ -4332,6 +4334,8 @@ struct SessionState {
     /// (`error_position`) counts from the start of that text.
     error_text: String,
     error_base: Option<usize>,
+    /// What the last integrity error is about (`rql::failing_row`).
+    failing_row: Option<Box<crate::core::rql::failing_row::FailingRow>>,
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
@@ -4883,6 +4887,7 @@ impl SessionState {
             zone: Default::default(),
             native: false,
             error_text: String::new(),
+            failing_row: None,
             error_base: Some(0),
             listener: None,
             advisory: advisory::Held::new(),
@@ -6080,6 +6085,7 @@ where
         && let Some((code, message)) = Box::pin(undefined_when_prepared(database, state, &sql)).await
     {
         state.error_text.clear();
+        state.failing_row = None;
         state.error_text.push_str(&sql);
         return fail_statement(state, stream, code, &message).await;
     }
@@ -10019,12 +10025,17 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
-    // A duplicate's key, to whom it is told.
-    let short_message = match state.catalog.get(&state.database_name) {
-        Some(database) if sqlstate == "23505" => Box::pin(told_keys::shortened(&database, state, message)).await,
+    // The row or the table the engine kept for the error it reported last.
+    if let Some(row) = crate::core::cancel::current().and_then(|statement| statement.take_failing_row()) {
+        state.failing_row = Some(row);
+    }
+    // A key's values and a row's, to whom they are told.
+    let told_message = match state.catalog.get(&state.database_name) {
+        Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
+        Some(database) if matches!(sqlstate, "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
     };
-    let message = short_message.as_deref().unwrap_or(message);
+    let message = told_message.as_deref().unwrap_or(message);
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
     let missing = error_position::missing_type(&state.error_text, message, &|name| {
         state.catalog.get(&state.database_name).is_none_or(|d| {
@@ -10134,7 +10145,12 @@ where
     let message = worded.as_deref().unwrap_or(message);
     let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
     let called = !error_position::is_about_functions(&state.error_text);
-    send_error_response_at(stream, sqlstate, message, position, called).await
+    // The table of a key, which the message does not name.
+    let table = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "23505" && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
+        _ => None,
+    };
+    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
 }
 
 /// The code a failure the planning paths report as a syntax error (42601)
@@ -11030,6 +11046,7 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    state.failing_row = None;
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
     // function's name in a dump (`stored_calls::client_text`). A statement
@@ -11470,6 +11487,7 @@ where
     // An error reported outside a statement (a Parse's) has no text here to
     // point into, rather than the last statement's.
     state.error_text.clear();
+    state.failing_row = None;
     result
 }
 
@@ -11886,6 +11904,7 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
     state.statement_error = None;
     state.statement_sqlstate = None;
     state.error_text.clear();
+    state.failing_row = None;
     state.error_text.push_str(query);
     crate::idle_trim::express_statement();
     PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -17768,6 +17787,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
     const PHRASES: &[(&str, &str)] = &[
         ("duplicate value for unique", "23505"),
         ("duplicate key value", "23505"),
+        ("could not create unique index", "23505"),
         ("violates foreign key constraint", "23503"),
         ("violates restrict setting of foreign key constraint", "23001"),
         ("violates not-null constraint", "23502"),
@@ -18039,9 +18059,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // The key a constraint's message ends with (`…: key (a)=(x) already
     // exists`) is the client's too, and stands outside any quotes.
     let m = match m.find(": key (") {
-        Some(at) if m[..at].contains("violates") && m[..at].contains(" constraint ") => &m[..at],
+        Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") => &m[..at],
         _ => m.as_str(),
     };
+    // And so is a row told with it (`rql::failing_row`).
+    let m = m.split("failing row contains ").next().unwrap_or(m);
     let has = |needle: &str| m.contains(needle);
     let has_raw = |needle: &str| raw.contains(needle);
 
@@ -18682,7 +18704,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // Postgres-shaped retry loop already branches on it — which beats every
         // caller learning one more bespoke message to match on.
         "40001"
-    } else if has("duplicate value for unique") || has("duplicate key value") {
+    } else if has("duplicate value for unique") || has("duplicate key value") || has("could not create unique index") {
         "23505"
     } else if has("violates restrict setting of foreign key constraint") {
         // restrict_violation.
@@ -25066,7 +25088,10 @@ where
 
 /// The name in an error's `constraint "name"`, its first.
 fn quoted_constraint(message: &str) -> Option<&str> {
-    let at = message.find("constraint \"")? + "constraint \"".len();
+    let at = match message.strip_prefix("could not create unique index \"") {
+        Some(name) => message.len() - name.len(),
+        None => message.find("constraint \"")? + "constraint \"".len(),
+    };
     let end = message[at..].find('"')?;
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
@@ -25124,7 +25149,8 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
         let end = rest.find('"')?;
         Some(rest[..end].to_string())
     };
-    let (head, detail) = match message.find(": key (") {
+    // (`: key is …` where its values are not told: `told_keys`.)
+    let (head, detail) = match message.find(": key (").or_else(|| message.find(": key is ")) {
         Some(at) => {
             let key = &message[at + ": key ".len()..];
             (&message[..at], Some(format!("Key {key}.")))
@@ -25150,8 +25176,12 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
 /// A duplicate key's message as PostgreSQL sends it, and its DETAIL: `duplicate
 /// key value violates unique constraint "k"` and `Key (a)=(1) already exists.`,
 /// which the engine writes after a colon (`Table::duplicate_key`).
+/// Or of two rows that share the key of an index that is to be: `could not
+/// create unique index "k"` and `Key (a)=(1) is duplicated.`.
 fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
-    let name = message.strip_prefix("duplicate key value violates unique constraint \"")?;
+    let name = ["duplicate key value violates unique constraint \"", "could not create unique index \""]
+        .iter()
+        .find_map(|lead| message.strip_prefix(lead))?;
     let at = message.len() - name.len() + name.find("\": key (")? + 1;
     Some((&message[..at], format!("Key {}.", &message[at + ": key ".len()..])))
 }
@@ -25178,18 +25208,19 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true).await
+    send_error_response_at(stream, sqlstate, message, None, true, None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
 /// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
-/// is `error_position::told`'s.
+/// is `error_position::told`'s, `table` that of a duplicate key.
 async fn send_error_response_at<S>(
     stream: &mut S,
     sqlstate: &str,
     message: &str,
     position: Option<usize>,
     called: bool,
+    table: Option<&str>,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -25302,6 +25333,14 @@ where
     // What a NOT NULL or CHECK violation names, as fields of its own.
     if matches!(sqlstate, "23502" | "23514") {
         for (field, name) in violated(message) {
+            payload.push(field);
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+        }
+    }
+
+    if let Some(table) = table {
+        for (field, name) in [(b's', "public"), (b't', table)] {
             payload.push(field);
             payload.extend_from_slice(name.as_bytes());
             payload.push(0);

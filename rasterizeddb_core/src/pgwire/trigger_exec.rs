@@ -3382,12 +3382,15 @@ async fn fire_write(
     let mut missed = 0usize;
     // `excluded` is the row with its defaults, as a trigger sees it.
     let seen_before = event == Event::Insert && (upsert.is_some() || !row_triggers(Timing::Before, event).is_empty());
+    // The columns an INSERT names, without the defaults filled for a trigger.
+    let mut insert_names: Vec<String> = Vec::new();
     loop {
         let next = match work.pop_front() {
             Some(next) => next,
             None => {
                 let Some(tuple) = proposed.next() else { break };
-                let mut assigned = tuple.iter().map(|(c, _)| c.clone()).collect();
+                let mut assigned: Vec<String> = tuple.iter().map(|(c, _)| c.clone()).collect();
+                insert_names.clone_from(&assigned);
                 // Every column, the ones written given, the rest NULL: filled
                 // below for a BEFORE trigger, else by the engine as it stores
                 // the row (a default, a serial).
@@ -3697,7 +3700,14 @@ async fn fire_write(
                     match Box::pin(row_passes(database, state, &held.label, fields, &after, &held.condition, began.as_ref(), false)).await? {
                         Ok(true) => {}
                         Ok(false) => {
-                            return Ok(Err(("44000".into(), format!("new row violates check option for view \"{}\"", held.view))));
+                            let message = format!("new row violates check option for view \"{}\"", held.view);
+                            state.failing_row = Some(Box::new(crate::core::rql::failing_row::FailingRow {
+                                message: message.clone(),
+                                table: table.to_string(),
+                                columns: after.clone(),
+                                written: if event == Event::Insert { insert_names.clone() } else { assigned.clone() },
+                            }));
+                            return Ok(Err(("44000".into(), message)));
                         }
                         Err(e) => return Ok(Err(e)),
                     }
