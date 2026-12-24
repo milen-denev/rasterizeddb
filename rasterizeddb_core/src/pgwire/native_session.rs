@@ -383,6 +383,11 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
     Some(Ok((options, &rest[end + 1..])))
 }
 
+/// A statement's answer to come, its type hidden: a crate that serves
+/// connections proves its own future `Send` up to here, at its own recursion
+/// limit, and not through all a statement may run.
+type Answering<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>>;
+
 /// Answers a request starting with [`MARK`]: a simple query (with or without
 /// a header), or a cancel. `user` is who the connection authenticated as, in
 /// the database whose id is `database`; `session` is the connection's, which a
@@ -420,7 +425,10 @@ pub(crate) async fn answer_marked(
             return simple_error("22021", "the statement is not valid UTF-8", b'I');
         };
         return match session {
-            Some(session) => Box::pin(session.describe(text)).await,
+            Some(session) => {
+                let describing: Answering<'_> = Box::pin(session.describe(text));
+                describing.await
+            }
             None => simple_error(
                 "0A000",
                 "describing a statement needs a connection session, which this caller does not have",
@@ -1525,12 +1533,15 @@ impl NativeSession {
         // which an autocommitted one left on this node alone.
         let block = state.transaction.is_none() && super::certified_ddl(query.trim());
         if block {
-            let _ = Box::pin(self.run_in(state, "BEGIN", alone)).await;
+            let opening: Answering<'_> = Box::pin(self.run_in(state, "BEGIN", alone));
+            let _ = opening.await;
         }
-        let mut answer = Box::pin(self.run_in(state, query, alone)).await;
+        let answering: Answering<'_> = Box::pin(self.run_in(state, query, alone));
+        let mut answer = answering.await;
         if block && state.transaction.is_some() {
             let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
-            let end = Box::pin(self.run_in(state, if failed { "ROLLBACK" } else { "COMMIT" }, alone)).await;
+            let ending: Answering<'_> = Box::pin(self.run_in(state, if failed { "ROLLBACK" } else { "COMMIT" }, alone));
+            let end = ending.await;
             if !failed && end.first() == Some(&3) {
                 answer = end;
             }
@@ -1691,7 +1702,9 @@ impl NativeSession {
         };
         if self.multiplexed {
             let mut state = self.new_state();
-            let mut answer = Box::pin(self.simple_in(&mut state, query, &run)).await;
+            // Of an erased type, as below.
+            let answering: Answering<'_> = Box::pin(self.simple_in(&mut state, query, &run));
+            let mut answer = answering.await;
             // The connection's temporary tables outlive the request, as
             // `run_alone` keeps them; without this one made by a simple
             // query was gone by the next ("Table not found").
@@ -1725,8 +1738,7 @@ impl NativeSession {
         let state = slot.get_or_insert_with(|| self.new_state());
         // Of an erased type: a connection proves its own future `Send` up to
         // here, and not through every statement's to the compiler's limit.
-        let answering: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
-            Box::pin(self.simple_in(state, query, &run));
+        let answering: Answering<'_> = Box::pin(self.simple_in(state, query, &run));
         let answer = answering.await;
         self.keep_temp_tables(state);
         self.settle(&mut slot);

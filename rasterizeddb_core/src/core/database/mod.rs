@@ -8662,6 +8662,11 @@ async fn run_native_query_in(
                 StdArc::new(if notices { base.collecting_notices() } else { base })
             };
             session.js_statement(&signal);
+            // Of an erased type: an embedding crate proves a request's future
+            // `Send` up to here, at its own recursion limit, and not through
+            // all a statement may run.
+            let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
+                Box::pin(run_native_query_learning(query, database.clone(), session, template, ready));
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).
@@ -8671,13 +8676,7 @@ async fn run_native_query_in(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    crate::core::stack_limit::answered(Box::pin(run_native_query_learning(
-                        query,
-                        database.clone(),
-                        session,
-                        template,
-                        ready,
-                    ))),
+                    crate::core::stack_limit::answered(running),
                 ),
             )
             .await;
@@ -8688,7 +8687,11 @@ async fn run_native_query_in(
                 response
             }
         }
-        None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
+        None => {
+            let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
+                Box::pin(run_native_query(query, database.clone()));
+            crate::core::stack_limit::answered(running).await
+        }
     };
     crate::core::rql::sequence_catalog::flush(&database).await;
     response
