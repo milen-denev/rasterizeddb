@@ -204,6 +204,48 @@ pub(super) fn members_know(database: &Database, table: &str, what: &str, tx: TxI
     Ok(())
 }
 
+/// Refuses on the leader a `CHECK`, a generated column or a `DEFAULT` of
+/// `table` that calls a `CREATE FUNCTION` function (`written`), while a member
+/// may be of 1.2.9: that one knows no function where it reads a declaration,
+/// and would halt at the entry.
+pub(super) fn members_call(database: &Database, table: &str, written: Option<&str>, tx: TxId) -> Result<(), String> {
+    match written {
+        Some(_) => members_know(database, table, "a declaration that calls a function or names the session", tx),
+        None => Ok(()),
+    }
+}
+
+/// [`members_call`] for the `DEFAULT` `expression` of a column of `db_type`,
+/// also where 1.2.9 refuses what it says without a call.
+pub(super) fn members_default(
+    database: &Database,
+    table: &str,
+    expression: &str,
+    written: Option<&str>,
+    db_type: &crate::core::db_type::DbType,
+    tx: TxId,
+) -> Result<(), String> {
+    members_call(database, table, written, tx)?;
+    match is_refused_by_older(expression, db_type) {
+        Some(what) => members_know(database, table, what, tx),
+        None => Ok(()),
+    }
+}
+
+/// What 1.2.9 refuses in a `DEFAULT` of a column of `db_type` that this
+/// release takes, without a function of the client's.
+fn is_refused_by_older(expression: &str, db_type: &crate::core::db_type::DbType) -> Option<&'static str> {
+    use crate::core::rql::column_default::{out_of_range, peel_enclosing_parens, strip_redundant_cast};
+    let text = peel_enclosing_parens(expression);
+    if out_of_range(strip_redundant_cast(text), db_type).is_some() {
+        return Some("a DEFAULT outside the range of its column");
+    }
+    if crate::core::rql::table_defaults::asks_the_session(text) {
+        return Some("a DEFAULT that names the session");
+    }
+    crate::core::rql::expr::is_predicate(text).then_some("a condition as a DEFAULT")
+}
+
 /// Refuses on the leader a change of `table` while a member does not say that
 /// it goes by the rows and the schema: `what` says which change.
 pub(super) fn members_agree(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
@@ -461,6 +503,28 @@ mod tests {
             let of = field("a", from, 0);
             schema.fields = [of.clone()].into_iter().collect();
             assert_eq!(every_value_converts(&schema, &of, detail), wanted, "{detail}");
+        }
+    }
+
+    /// Breaks when a `DEFAULT` a member of 1.2.9 halts at is sent to it, or
+    /// one it takes waits for every member.
+    #[test]
+    fn an_older_member_refuses_some_defaults() {
+        for (expression, db_type, refused) in [
+            ("99999999999", DbType::I32, true),
+            ("(100000)", DbType::I16, true),
+            ("99999999999", DbType::I64, false),
+            ("5", DbType::I32, false),
+            ("current_user", DbType::STRING, true),
+            ("current_setting('a.b')", DbType::STRING, true),
+            ("(1 = 1)", DbType::BOOL, true),
+            ("true", DbType::BOOL, false),
+            ("'a = b'", DbType::STRING, false),
+            ("now()", DbType::DATETIME, false),
+            ("nextval('s')", DbType::I32, false),
+            ("'{\"a\": 1}'::jsonb", DbType::JSONB, false),
+        ] {
+            assert_eq!(is_refused_by_older(expression, &db_type).is_some(), refused, "{expression}");
         }
     }
 

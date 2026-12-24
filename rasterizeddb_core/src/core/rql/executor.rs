@@ -21015,6 +21015,16 @@ async fn declare_calls(
         for expression in kept.chain(create_table.generated.iter().map(|g| &g.expression)) {
             known_functions(database, &columns, expression)?;
         }
+        let table = &create_table.table_name;
+        let calls = create_table.checks.iter().map(|c| &c.written).chain(create_table.generated.iter().map(|g| &g.written));
+        for written in calls {
+            repeated::members_call(database, table, written.as_deref(), tx)?;
+        }
+        for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
+            if let Some(column) = create_table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&default.column)) {
+                repeated::members_default(database, table, &default.expression, default.written.as_deref(), &column.data_type, tx)?;
+            }
+        }
     }
     for default in create_table.defaults.iter().filter(|d| d.identity.is_none()) {
         // One that calls no function was judged as the statement was read.
@@ -28124,6 +28134,7 @@ async fn add_check_constraint(
     }
     if !repeated::applies_an_entry(database, tx)
         && let Err(e) = known_functions(database, &field_kinds(&schema.fields), &expression)
+            .and_then(|()| repeated::members_call(database, table_name, written.as_deref(), tx))
     {
         return ddl_error(&e);
     }
@@ -29404,6 +29415,13 @@ async fn alter_table_action(
                     if let Some(message) = refusal {
                         return ddl_error(&message);
                     }
+                }
+                let known = match default.is_some() {
+                    true => repeated::members_default(database, &plan.table_name, kept, default_written.as_deref(), &db_type, tx),
+                    false => repeated::members_call(database, &plan.table_name, generated_written.as_deref(), tx),
+                };
+                if let Err(e) = known {
+                    return ddl_error(&e);
                 }
             }
             if let Some(expression) = default.as_deref() {
@@ -30704,6 +30722,11 @@ async fn alter_table_action(
                 }
                 if let Err(e) =
                     crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
+                {
+                    return ddl_error(&e);
+                }
+                if let Err(e) =
+                    repeated::members_default(database, &plan.table_name, &stored, written.as_deref(), &field.db_type, tx)
                 {
                     return ddl_error(&e);
                 }
