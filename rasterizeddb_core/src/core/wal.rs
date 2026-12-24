@@ -300,7 +300,26 @@ fn write_mark(path: &Path, partial: &str, audit: &'static str, value: u64) -> io
 
 /// Refuses absurd record lengths before allocating for them, so a corrupt header
 /// cannot make recovery try to reserve gigabytes.
+///
+/// A write longer than this is logged as several records of its transaction
+/// ([`record_payloads`]), so it bounds a record and not a row.
 const MAX_RECORD_PAYLOAD: usize = 256 * 1024 * 1024;
+
+/// The payloads a write of `bytes` at `offset` is logged as, each with its
+/// place: itself, unless it is longer than one record may be. All are records
+/// of one transaction, so a replay applies all of them or none.
+#[inline]
+fn record_payloads(offset: u64, bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    #[cfg(test)]
+    let max = test_hooks::RECORD_PAYLOAD.with(|n| n.get()).unwrap_or(MAX_RECORD_PAYLOAD);
+    #[cfg(not(test))]
+    let max = MAX_RECORD_PAYLOAD;
+    // An empty write is a record too, which `chunks` would leave out.
+    let (first, rest) = bytes.split_at(bytes.len().min(max));
+    let after = offset + first.len() as u64;
+    std::iter::once((offset, first))
+        .chain(rest.chunks(max).enumerate().map(move |(i, part)| (after + (i * max) as u64, part)))
+}
 
 /// One process-wide order for writers coming to be and for fences being taken:
 /// see [`Incarnation`].
@@ -1578,6 +1597,10 @@ impl Wal {
 
     /// [`Wal::log`] for a file's writer born at `born`: refused, and nothing
     /// logged, when the file was deleted since (see [`Wal::forget_files`]).
+    ///
+    /// A write longer than a record is several ([`record_payloads`]). An error
+    /// may come after some of them: `txn` must not commit then, and without
+    /// its marker they replay as nothing.
     pub fn log_from(
         &self,
         txn: u64,
@@ -1586,8 +1609,11 @@ impl Wal {
         bytes: &[u8],
         born: Incarnation,
     ) -> io::Result<u64> {
-        self.log_at(txn, file_id, offset, bytes, None, born)
-            .map(|(seq, _)| seq)
+        let mut last = 0;
+        for (at, part) in record_payloads(offset, bytes) {
+            last = self.log_at(txn, file_id, at, part, None, born)?.0;
+        }
+        Ok(last)
     }
 
     /// As [`Wal::log`], but also reports the payload's offset within the log.
@@ -1728,8 +1754,14 @@ impl Wal {
             )));
         };
 
-        let (seq, _) = self.log_at(txn, file_id, offset, bytes, Some(path), born)?;
-        Ok(seq)
+        let mut path = Some(path);
+        let mut last = 0;
+        let mut parts = record_payloads(offset, bytes).peekable();
+        while let Some((at, part)) = parts.next() {
+            let path = if parts.peek().is_some() { path.clone() } else { path.take() };
+            last = self.log_at(txn, file_id, at, part, path, born)?.0;
+        }
+        Ok(last)
     }
 
     /// Commits `txn`: makes its records durable, then applies the overwrites it
@@ -3208,18 +3240,21 @@ impl Wal {
         // durable once the sync returns, and recorded as its floor only once
         // every sync of the pass has.
         let mut floors: Vec<(crate::core::torn_tail::FileIdentity, String, u64)> = Vec::new();
+        self.floors.lock().forget_samples();
         for path in paths {
             match File::options().read(true).write(true).open(&path) {
                 Ok(f) => {
-                    if let Some(kind) = crate::core::torn_tail::classify_path(&path)
-                        && let Ok(meta) = f.metadata()
-                    {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        floors.push((
-                            crate::core::torn_tail::FileIdentity::of(&path, &meta),
-                            name.into_owned(),
-                            kind.whole(meta.len()),
-                        ));
+                    if let Some(kind) = crate::core::torn_tail::classify_path(&path) {
+                        // Read under the floors' lock, which a cut takes after
+                        // it shortened the file: either the length is the cut
+                        // one, or the cut is remembered against this sample.
+                        let mut kept = self.floors.lock();
+                        if let Ok(meta) = f.metadata() {
+                            let id = crate::core::torn_tail::FileIdentity::of(&path, &meta);
+                            kept.sampled(id);
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            floors.push((id, name.into_owned(), kind.whole(meta.len())));
+                        }
                     }
                     #[cfg(test)]
                     test_hooks::CHECKPOINT_SYNCS.with(|n| n.set(n.get() + 1));
@@ -3248,6 +3283,12 @@ impl Wal {
             }
         }
 
+        #[cfg(test)]
+        test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
         self.record_floors(floors);
 
         #[cfg(test)]
@@ -3319,7 +3360,8 @@ impl Wal {
     /// refuses, so one that does not land costs a check at the next open,
     /// while failing the checkpoint would let the log grow without bound. The
     /// floors already stored are no higher than the truth, since every
-    /// in-place shrink lowers them durably first.
+    /// in-place shrink lowers them durably first. One made since a file was
+    /// sampled bounds what is stored for it.
     fn record_floors(&self, synced: Vec<(crate::core::torn_tail::FileIdentity, String, u64)>) {
         if synced.is_empty() {
             return;
@@ -3327,8 +3369,9 @@ impl Wal {
         let mut floors = self.floors.lock();
         let mut changed = false;
         for (id, name, floor) in synced {
-            changed |= floors.set(id, &name, floor);
+            changed |= floors.set_sampled(id, &name, floor);
         }
+        floors.forget_samples();
         if changed {
             let at = crate::core::torn_tail::Floors::path_for(&self.path);
             if let Err(e) = floors.store(&at) {
@@ -3345,7 +3388,7 @@ impl Wal {
     /// Lowers the floor of `path` to `len`, durably, for a shrink in place.
     /// Called before the file is shortened, so no floor on disk is ever above
     /// a file's synced length, and again after, to undo a checkpoint that
-    /// sampled the old length in between.
+    /// sampled the old length in between, or bound one that has yet to store it.
     pub fn lower_floor(&self, path: &Path, len: u64) -> io::Result<()> {
         let mut floors = self.floors.lock();
         crate::core::torn_tail::lower_floor_in(&mut floors, &self.path, path, len)
@@ -3478,7 +3521,7 @@ impl Wal {
         resolve: impl Fn(u64) -> Option<PathBuf>,
         upto: Option<u64>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] over files restored from a copy taken when the
@@ -3505,7 +3548,7 @@ impl Wal {
         upto: Option<u64>,
         copied_at: u64,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), None, None, &mut Vec::new())
     }
 
     /// [`Wal::recover_restoring`] over only the records `span` selects
@@ -3518,7 +3561,7 @@ impl Wal {
         copied_at: u64,
         span: &ReplaySpan,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), None, &mut Vec::new())
     }
 
     /// [`Wal::recover_span`] that also leaves out every commit stamped after
@@ -3534,7 +3577,7 @@ impl Wal {
         span: &ReplaySpan,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until)
+        Self::replay_log(path.as_ref(), resolve, upto, Some(copied_at), Some(span), until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`] with [`Wal::recover_span_until`]'s time cut.
@@ -3544,10 +3587,13 @@ impl Wal {
         upto: Option<u64>,
         until: Option<TimeCut>,
     ) -> io::Result<RecoveryStats> {
-        Self::replay_log(path.as_ref(), resolve, upto, None, None, until)
+        Self::replay_log(path.as_ref(), resolve, upto, None, None, until, &mut Vec::new())
     }
 
     /// [`Wal::recover_upto`], and with `copied_at`, [`Wal::recover_restoring`].
+    /// `synced` takes the ids of the files it wrote, all durable when it
+    /// returns `Ok`.
+    #[allow(clippy::too_many_arguments)]
     fn replay_log(
         path: &Path,
         resolve: impl Fn(u64) -> Option<PathBuf>,
@@ -3555,6 +3601,7 @@ impl Wal {
         copied_at: Option<u64>,
         span: Option<&ReplaySpan>,
         until: Option<TimeCut>,
+        synced: &mut Vec<u64>,
     ) -> io::Result<RecoveryStats> {
         let inside = |ordinal: u64| span.is_none_or(|s| s.contains(ordinal));
         let mut stats = RecoveryStats::default();
@@ -3761,9 +3808,11 @@ impl Wal {
         }
 
         // Recovery is only complete once what it wrote is itself durable.
-        for target in open_files.values_mut().flatten() {
+        for (file_id, target) in &open_files {
+            let Some(target) = target else { continue };
             let _synced = crate::core::sync_audit::note_file("wal.recover.data_file", target);
             target.sync_data()?;
+            synced.push(*file_id);
         }
 
         Ok(stats)
@@ -4042,6 +4091,10 @@ pub(crate) mod test_hooks {
         /// Fails the next extension of the log with zeros, on this thread.
         pub static FAIL_PREALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
+        /// The longest payload one record takes on this thread, for a write
+        /// logged as several without 256 MiB of it.
+        pub static RECORD_PAYLOAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+
         /// Makes the next WAL write on this thread put only this many bytes
         /// in the file and then fail, as a full disk or EIO would.
         pub static SHORT_WAL_WRITE: std::cell::Cell<Option<usize>> =
@@ -4076,6 +4129,16 @@ pub(crate) mod test_hooks {
         /// Runs inside `Wal::checkpoint` after its first pending check and
         /// before it captures what its sync pass covers.
         pub static BEFORE_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+
+        /// Runs inside `Wal::checkpoint` after its data-file sync pass and
+        /// before the lengths it sampled are recorded as floors.
+        pub static BEFORE_FLOORS_RECORDED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+
+        /// Runs after a replay settled the floors and before its log is
+        /// emptied.
+        pub static BEFORE_REPLAYED_LOG_DROPPED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
 
         /// Runs inside `Wal::checkpoint` after its data-file sync pass and
@@ -4436,7 +4499,8 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
     cut_torn_tails_before_replay(dir, &wal)?;
 
     let files = wal.clone();
-    let stats = Wal::recover(&wal_path, move |id| files.resolve_for_replay(id))?;
+    let mut synced = Vec::new();
+    let stats = Wal::replay_log(&wal_path, move |id| files.resolve_for_replay(id), None, None, None, None, &mut synced)?;
 
     // Resume the commit sequence where the previous run left off, so it stays
     // monotonic across restarts and can serve as a durable point-in-time token.
@@ -4464,6 +4528,15 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
             stats.unresolved,
             stats.truncated_tail
         );
+        // The replay may have cut files below their floors, and once the log is
+        // gone nothing says so.
+        settle_floors_after_replay(dir, &wal, &synced)?;
+        #[cfg(test)]
+        test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
         // The log has served its purpose; a fresh one starts empty.
         wal.truncate()?;
     } else {
@@ -4479,11 +4552,114 @@ pub fn open_and_recover(dir: &str) -> io::Result<(Arc<Wal>, RecoveryStats)> {
 /// a durable floor, then clamps the floors to what is there.
 fn cut_torn_tails_before_replay(dir: &str, wal: &Wal) -> io::Result<()> {
     let mut floors = wal.floors.lock();
-    crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors)?;
+    if let Err(refused) = crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors) {
+        // A replay that was itself cut short may have cut a file below its
+        // floor and written only some of what follows. The log still holds
+        // that cut and everything after it.
+        if !lower_floors_to_logged_cuts(wal, &mut floors) {
+            return Err(refused);
+        }
+        crate::core::torn_tail::cut_torn_tails(Path::new(dir), &floors)?;
+    }
     if floors.reconcile(Path::new(dir)) {
         let at = crate::core::torn_tail::Floors::path_for(&wal.path);
         if let Err(e) = floors.store(&at) {
             log::error!("Could not update the durable floors in {}: {}", at.display(), e);
+        }
+    }
+    Ok(())
+}
+
+/// Lowers the floor of each file the log's committed records cut to its lowest
+/// such cut: every byte past that is in the log. In memory only, for the check
+/// before the replay that makes those cuts again. Whether any floor changed.
+fn lower_floors_to_logged_cuts(wal: &Wal, floors: &mut crate::core::torn_tail::Floors) -> bool {
+    let cuts = match committed_cuts(&wal.path) {
+        Ok(cuts) => cuts,
+        Err(e) => {
+            log::error!("Could not read the cuts in {}: {}", wal.path.display(), e);
+            return false;
+        }
+    };
+    let mut changed = false;
+    for (file_id, len) in cuts {
+        if let Some(path) = wal.resolve_for_replay(file_id)
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let to = crate::core::torn_tail::classify_path(&path).map_or(len, |kind| kind.whole(len));
+            changed |= floors.lower(crate::core::torn_tail::FileIdentity::of(&path, &meta), to);
+        }
+    }
+    changed
+}
+
+/// The lowest length each file is cut to by the records a replay of the log at
+/// `path` would apply.
+fn committed_cuts(path: &Path) -> io::Result<HashMap<u64, u64>> {
+    let mut committed: HashSet<u64> = HashSet::new();
+    let mut cuts: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut barriers: Vec<(u64, u64, u64)> = Vec::new();
+    let mut scan = LogScanner::open(path)?;
+    let mut at = 0u64;
+    while let Some(h) = scan.next()? {
+        at += 1;
+        // A stamp's `txn` is a time.
+        if h.flags & FLAG_TIME != 0 {
+            continue;
+        }
+        if h.flags & FLAG_COMMIT != 0 {
+            committed.insert(h.txn);
+        } else if h.flags & FLAG_FORGET != 0 {
+            barriers.push((h.txn, h.file_id, at));
+        } else if h.flags & FLAG_TRUNCATE != 0 {
+            cuts.push((h.txn, h.file_id, h.offset, at));
+        }
+    }
+    let mut lowest: HashMap<u64, u64> = HashMap::new();
+    for (txn, file_id, len, at) in cuts {
+        let voided = barriers.iter().any(|&(by, id, after)| id == file_id && after > at && committed.contains(&by));
+        if committed.contains(&txn) && !voided {
+            let kept = lowest.entry(file_id).or_insert(len);
+            *kept = (*kept).min(len);
+        }
+    }
+    Ok(lowest)
+}
+
+/// Takes the lengths a replay left as the floors, and stores them before its
+/// log is emptied. A crash before the store replays the same log again.
+///
+/// Raised as well as lowered for the files it wrote, `synced`: they are
+/// durable to their ends, and with the log goes the only other copy. Left at a
+/// cut the file has since grown past, the floor would let a later loss of
+/// those records pass for a torn append.
+///
+/// Where they cannot be stored, the file on disk goes instead: without it the
+/// next open checks nothing, while one naming a floor above a file it was
+/// rightly cut below would refuse the database after its next torn append.
+fn settle_floors_after_replay(dir: &str, wal: &Wal, synced: &[u64]) -> io::Result<()> {
+    use crate::core::torn_tail::{FileIdentity, Floors, classify_path};
+    let mut floors = wal.floors.lock();
+    let at = Floors::path_for(&wal.path);
+    for &file_id in synced {
+        if let Some(path) = wal.resolve_for_replay(file_id)
+            && let Some(kind) = classify_path(&path)
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            floors.set(FileIdentity::of(&path, &meta), &name, kind.whole(meta.len()));
+        }
+    }
+    floors.reconcile(Path::new(dir));
+    // Compared with the disk's: the store before the replay may have failed.
+    if Floors::load(&at) == *floors {
+        return Ok(());
+    }
+    if let Err(e) = floors.store(&at) {
+        log::error!("Could not update the durable floors in {}: {}; removing them", at.display(), e);
+        match std::fs::remove_file(&at) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => sync_parent_dir(&at)?,
         }
     }
     Ok(())

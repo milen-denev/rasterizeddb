@@ -264,6 +264,50 @@ async fn an_append_the_primary_refuses_is_in_no_copy() {
     }
 }
 
+/// A record the primary's log refuses is zeros in its file, and as many zeros
+/// in the copy. Left out of the copy, as it was, it put every later record one
+/// place too low there, and the copy was behind until the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_the_primarys_log_refuses_is_zeros_in_the_copy_too() {
+    use crate::core::wal::test_hooks::SHORT_WAL_WRITE;
+    for at_once in [false, true] {
+        let pair = Pair::with_logs();
+        for dir in [&pair.root, &pair.backup] {
+            std::fs::write(dir.path().join("mz_schema.db"), b"x").unwrap();
+        }
+        let io = pair.attach("mz_pointers.db").await;
+        io.append_data(&[1u8; 74], true).await;
+        // The primary's log is the first one written to.
+        SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+        if at_once {
+            io.append_data(&[2u8; 37], true).await;
+        } else {
+            let (_, token) = io.append_data_txn(io.begin_txn(), &[2u8; 37]).await;
+            io.commit_durable(token).await.expect_err("a refused append committed");
+        }
+        assert_eq!(pair.primary("mz_pointers.db")[74..], [0u8; 37], "the append was not refused");
+        pair.assert_same("mz_pointers.db", "after the refusal");
+
+        let (at, token) = io.append_data_txn(io.begin_txn(), &[3u8; 37]).await;
+        io.commit_durable(token).await.unwrap();
+        assert_eq!(at, 111);
+        pair.assert_same("mz_pointers.db", "after the next append");
+        assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+
+        // Row bytes stay in both.
+        let rows = pair.attach("mz.db").await;
+        SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+        let (_, token) = rows.append_data_txn(rows.begin_txn(), &[4u8; 50]).await;
+        rows.commit_durable(token).await.expect_err("a refused append committed");
+        let (_, token) = rows.append_data_txn(rows.begin_txn(), &[5u8; 50]).await;
+        rows.commit_durable(token).await.unwrap();
+        pair.assert_same("mz.db", "after a refused row");
+        assert!(pair.notes().is_empty(), "{:?}", pair.notes());
+        drop((io, rows));
+        pair.close_logs();
+    }
+}
+
 /// An overwrite the primary refuses, or fails and puts back, reaches no copy.
 /// The copy took it: the same length, other bytes, and no mark, so a failover
 /// brought back a write its statement had been told had failed.

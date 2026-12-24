@@ -1388,7 +1388,7 @@ pub async fn collect_live<S: StorageIO>(
     let mut torn: Vec<u64> = Vec::new();
     let mut unclaimed = 0u64;
 
-    let stopped = sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| asked_to_stop().is_some(), None, |pointer| {
+    let stopped = sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| asked_to_stop().is_some(), None, None, |pointer| {
         // Compaction *discards* what it does not collect, so a version still
         // visible to an open snapshot has to be carried across even though it is
         // invisible to newer ones. Same predicate as the sweep, for the same
@@ -1809,7 +1809,7 @@ async fn sweep_pointers<S: StorageIO, F: FnMut(&RowPointer)>(
     io: &S,
     visit: F,
 ) -> std::io::Result<()> {
-    sweep_pointers_until(io, SCAN_RECORDS_PER_CHUNK, &|| false, None, visit)
+    sweep_pointers_until(io, SCAN_RECORDS_PER_CHUNK, &|| false, None, None, visit)
         .await
         .map(|_| ())
 }
@@ -1817,11 +1817,15 @@ async fn sweep_pointers<S: StorageIO, F: FnMut(&RowPointer)>(
 /// [`sweep_pointers`], `records_per_chunk` at a time, asking `stop` after
 /// each chunk: `Ok(true)` when it stopped there, with the rest unread.
 /// `park_key` names the sweep to the test park points; unused otherwise.
+/// `gate` is the table's compaction gate, held shared for each chunk, for a
+/// caller that does not hold it: a chunk is copied out of the file's mapping,
+/// and a compaction that cut the file meanwhile would end the process.
 async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
     io: &S,
     records_per_chunk: usize,
     stop: &(dyn Fn() -> bool + Sync),
     park_key: Option<&FreeSpace>,
+    gate: Option<&tokio::sync::RwLock<()>>,
     mut visit: F,
 ) -> std::io::Result<bool> {
     const RECORD: usize = ROW_POINTER_RECORD_LEN;
@@ -1844,6 +1848,10 @@ async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
             let want = ((boundary - scanned_to) as usize).min(buffer.len());
             let chunk = &mut buffer[..want];
             let mut position = scanned_to;
+            let held = match gate {
+                Some(gate) => Some(gate.read().await),
+                None => None,
+            };
             match io.read_data_into_buffer(&mut position, chunk).await {
                 Ok(()) => {}
                 // A concurrent append can leave the length ahead of the bytes
@@ -1851,6 +1859,7 @@ async fn sweep_pointers_until<S: StorageIO, F: FnMut(&RowPointer)>(
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(e),
             }
+            drop(held);
 
             for record in chunk.chunks_exact(RECORD) {
                 visit(&RowPointer::from_slice_unknown(record));
@@ -2000,7 +2009,7 @@ async fn scan_pointers<S: StorageIO>(
     #[cfg(not(test))]
     let records_per_chunk = SCAN_RECORDS_PER_CHUNK;
     let retired = || ctx.retired();
-    result.retired = sweep_pointers_until(io_pointers, records_per_chunk, &retired, Some(free_space), |pointer| {
+    result.retired = sweep_pointers_until(io_pointers, records_per_chunk, &retired, Some(free_space), None, |pointer| {
         let slot = result.slots;
         result.slots += 1;
 
@@ -2322,8 +2331,13 @@ fn push_dead(dead: &mut Vec<Extent>, extent: Extent) {
 /// `None` when live rows overlap each other: nothing may be handed out then
 /// ([`FreeSpace::withhold_all`]). With it, whether every live row was looked
 /// at for that ([`LiveRuns`]).
+///
+/// Runs without the compaction gate, `gate`, and takes it for each chunk. A
+/// compaction between two makes the answer worthless, and `FreeSpace::layout`
+/// keeps it from being published.
 async fn live_extents_overlapping<S: StorageIO>(
     io_pointers: &S,
+    gate: Option<&tokio::sync::RwLock<()>>,
     dead: &[Extent],
     rows_len: u64,
     horizon: &VersionHorizon,
@@ -2334,7 +2348,7 @@ async fn live_extents_overlapping<S: StorageIO>(
     }
     let mut live = LiveRuns::new(MAX_TRACKED_LIVE_EXTENTS);
 
-    sweep_pointers(io_pointers, |pointer| {
+    sweep_pointers_until(io_pointers, SCAN_RECORDS_PER_CHUNK, &|| false, None, gate, |pointer| {
         if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
             return;
         }
@@ -2708,7 +2722,8 @@ pub async fn run_once<S: StorageIO>(
             scan.live_rows, config.max_tracked_live_extents
         );
         let dead = merge_overlapping(scan.dead);
-        let (conflicts, whole) = live_extents_overlapping(io_pointers, &dead, rows_len, horizon).await?;
+        let (conflicts, whole) =
+            live_extents_overlapping(io_pointers, ctx.compaction_gate, &dead, rows_len, horizon).await?;
         if !whole && conflicts.is_some() && !free_space.unchecked_told.swap(true, Ordering::AcqRel) {
             log::warn!(
                 "Table {} ({}): its live rows are too many and too scattered for the sweep to check them all for \

@@ -66,6 +66,20 @@ pub(crate) enum InPlace {
     InDoubt,
 }
 
+/// What an append left in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Landed {
+    /// The bytes.
+    Written,
+    /// Zeros, as many as the bytes: a record the log refused.
+    Zeros,
+    /// Nothing: refused, or cut back off.
+    Nothing,
+    /// Refused, and it may hold any part of them.
+    InDoubt,
+}
+
 pub enum FastPathResult {
     Done,              // fully satisfied
     EofPartial(usize), // partial bytes copied (usize) then EOF
@@ -533,21 +547,16 @@ impl LocalStorageProvider {
         // A poisoned log refuses every commit, and a non-zero token is refused
         // by the log itself below. Asked here for the rest, because `0` does
         // not mean "nothing to do with the log": it is also what a bulk load
-        // or an append that fell back to a direct flush hands back. A poisoned
-        // log is never dropped again, so a restart replays every committed
-        // record still in it — over whatever was written directly since.
+        // hands back. A poisoned log is never dropped again, so a restart
+        // replays every committed record still in it — over whatever was
+        // written directly since.
         // Acknowledging such a write is a revert waiting for the next restart.
         // A failed write is reported as the permanent kind too, since retrying
         // it on this log cannot succeed.
         if (token == 0 || failed.is_some())
-            && let Some(why) = self.wal_poison_reason()
+            && let Some(poisoned) = self.wal_poison_error()
         {
-            return Err(io::Error::other(format!(
-                "{}: the log of {} is poisoned ({})",
-                super::traits::POISONED_LOG,
-                self.location,
-                why
-            )));
+            return Err(poisoned);
         }
         if let Some(e) = failed {
             return Err(e);
@@ -807,6 +816,16 @@ pub(crate) mod failed_appends {
         let taken = remove(map, &txn_key(location, file, token))
             .or_else(|| remove(map, &Key::Dir(crate::core::wal::dir_key(location), GATE)));
         taken.map(reported)
+    }
+
+    /// The failure `token`'s commit will report, left for it to take.
+    pub(super) fn recorded(location: &str, token: u64) -> Option<io::Error> {
+        if token == 0 || COUNT.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let guard = FAILED.lock();
+        let e = guard.as_ref()?.get(&Key::Dir(crate::core::wal::dir_key(location), token))?;
+        Some(reported(io::Error::new(e.kind(), e.to_string())))
     }
 
     /// A failed staged append of `file`, for the commit that lands staged
@@ -1798,7 +1817,12 @@ impl LocalStorageProvider {
     /// Cuts what a failed append left back off the file, which ended at `at`.
     fn cut_failed_append(&self, file: &std::fs::File, at: u64, what: &str, why: &io::Error) {
         match self.inplace.cut_back(at, || cut_append_file(file, &self.file_str, at)) {
-            Ok(true) => {}
+            // A checkpoint may have sampled the length with the bytes in it.
+            Ok(true) => {
+                if let Err(e) = crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), at) {
+                    error!("{}: could not lower its durable floor after a cut: {}", self.file_str, e);
+                }
+            }
             Ok(false) => error!(
                 "{what} {} failed ({why}) and was not cut back: another write made the file longer",
                 self.file_str
@@ -2184,12 +2208,25 @@ impl LocalStorageProvider {
         })
     }
 
+    /// What a write fails with once the directory's log is poisoned: the
+    /// permanent kind.
+    fn wal_poison_error(&self) -> Option<io::Error> {
+        self.wal_poison_reason().map(|why| {
+            io::Error::other(format!(
+                "{}: the log of {} is poisoned ({})",
+                super::traits::POISONED_LOG,
+                self.location,
+                why
+            ))
+        })
+    }
+
     /// Publishes this file so a replay can find it by path.
     ///
     /// Fails only when another file's name has the same log id. The log then
-    /// refuses every record under that id, for both files: appends fall back
-    /// to flushing the file directly, each saying so, and in-place writes
-    /// fail. Said here as well, because the constructors cannot return it.
+    /// refuses every record under that id, for both files, and with it every
+    /// write of theirs. Said here as well, because the constructors cannot
+    /// return it.
     #[inline]
     fn register_with_wal(&self) {
         crate::core::wal::with_wal_for(&self.location, |w| {
@@ -2703,20 +2740,20 @@ impl LocalStorageProvider {
         InPlace::Written
     }
 
-    /// `StorageIO::append_data_txn`, and whether the bytes are in the file: a
-    /// refused or failed append is otherwise told only by `txn`'s commit, too
-    /// late for a copy of the file to leave it out as well (`storage::mirror`).
-    pub(crate) async fn append_in_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64, bool) {
+    /// `StorageIO::append_data_txn`, and what it left in the file: a refused or
+    /// failed append is otherwise told only by `txn`'s commit, too late for a
+    /// copy of the file to do the same (`storage::mirror`).
+    pub(crate) async fn append_in_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64, Landed) {
         // As `write_data_txn`: a skipped append reports the allocator's end,
         // which nothing may use, since `txn`'s commit fails.
         let _registered = gated!(self, Site::Append, |e| {
             GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
-            return (self.file_len.load(Ordering::Acquire), txn, false);
+            return (self.file_len.load(Ordering::Acquire), txn, Landed::Nothing);
         });
         #[cfg(test)]
         if failed_appends::injected_append_failure(&self.file_str) {
             failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
-            return (self.file_len.load(Ordering::Acquire), txn, false);
+            return (self.file_len.load(Ordering::Acquire), txn, Landed::Nothing);
         }
         // The append lock is released before any flush. Holding it across the
         // flush would serialize appends behind the device and leave nothing for
@@ -2736,7 +2773,7 @@ impl LocalStorageProvider {
                 };
                 error!("append to {} failed: {}", self.file_str, e);
                 failed_appends::record(&self.location, &self.file_str, txn, e);
-                return (at, txn, false);
+                return (at, txn, Landed::Nothing);
             }
         };
         let new_len = offset + buffer.len() as u64;
@@ -2744,28 +2781,30 @@ impl LocalStorageProvider {
         // A directory being bulk-loaded takes neither a log record nor a flush:
         // the loader syncs every file once at the end, and a load that dies
         // before then is discarded whole. See `core::bulk_load`.
+        let mut landed = Landed::Written;
         let token = if crate::core::bulk_load::is_active(&self.location) {
             0
         } else {
-            crate::core::wal::with_wal_for(&self.location, |w| match w {
-                Some(w) => match w.log_from(txn, self.wal_file_id(), offset, buffer, self.commit.born) {
-                    Ok(_) => txn,
-                    // The `0` this falls back to is refused by
-                    // `commit_durable` when the failure poisoned the log.
-                    Err(e) => {
-                        error!(
-                            "WAL append failed ({}); flushing {} directly",
-                            e, self.file_str
-                        );
-                        self.flush_self(seq);
-                        0
-                    }
-                },
+            let logged = crate::core::wal::with_wal_for(&self.location, |w| {
+                w.map(|w| w.log_from(txn, self.wal_file_id(), offset, buffer, self.commit.born))
+            });
+            match logged {
+                Some(Ok(_)) => txn,
+                // Refused, as `write_held` is. Flushing the file instead made
+                // the bytes durable only until a replay: one that cuts the
+                // file, where the log says it was once shorter, had no record
+                // to put them back from.
+                Some(Err(e)) => {
+                    error!("WAL append for {} failed: {}", self.file_str, e);
+                    failed_appends::record(&self.location, &self.file_str, txn, e);
+                    landed = self.unwrite_record(offset, buffer.len());
+                    txn
+                }
                 None => {
                     self.flush_self(seq);
                     0
                 }
-            })
+            }
         };
 
         let mmap_len = self.mapped.memory_map.load().len() as u64;
@@ -2773,12 +2812,37 @@ impl LocalStorageProvider {
             self.update_memory_map();
         }
 
-        (offset, token, true)
+        (offset, token, landed)
+    }
+
+    /// Zeroes the records an append whose log record was refused left at
+    /// `offset`, as a power cut before their sync would: a fixed-record file's
+    /// readers take every record for one that was written. Row bytes are left,
+    /// since nothing names them. Not cut off: another append may be past them,
+    /// and a reader may have them mapped. What the file holds there now.
+    #[cold]
+    fn unwrite_record(&self, offset: u64, len: usize) -> Landed {
+        use crate::core::pos_io::FileExt;
+        if crate::core::torn_tail::classify_path(Path::new(&self.file_str)).is_none() {
+            return Landed::Written;
+        }
+        let _writing = self.write_file.write();
+        self.mapped.note_use();
+        let zeroed = self
+            .files
+            .main
+            .get()
+            .and_then(|file| self.inplace.write(offset + len as u64, || file.write_all_at(&vec![0; len], offset)));
+        if let Err(e) = &zeroed {
+            error!("{}: a refused append at {offset} could not be taken back: {e}", self.file_str);
+            return Landed::InDoubt;
+        }
+        Landed::Zeros
     }
 
     /// An append of its own transaction, committed but not synced: where it
-    /// went, and whether it did, as [`Self::append_in_txn`].
-    pub(crate) async fn append_at_once(&self, buffer: &[u8]) -> (u64, bool) {
+    /// went, and what is there, as [`Self::append_in_txn`].
+    pub(crate) async fn append_at_once(&self, buffer: &[u8]) -> (u64, Landed) {
         let (offset, token, landed) = self.append_in_txn(self.begin_txn(), buffer).await;
         if let Err(e) = self.commit_durable_with(token, false).await {
             error!("append to {} is not durable: {}", self.file_str, e);
@@ -2814,6 +2878,11 @@ impl StorageIO for LocalStorageProvider {
     fn begin_txn(&self) -> u64 {
         // Borrowed, not cloned: see `wal::with_wal_for`.
         crate::core::wal::with_wal_for(&self.location, |w| w.map_or(0, |w| w.begin()))
+    }
+
+    fn refused_in_txn(&self, txn: u64) -> Option<io::Error> {
+        let refused = failed_appends::recorded(&self.location, txn)?;
+        Some(self.wal_poison_error().unwrap_or(refused))
     }
 
     fn defers_in_place_writes(&self) -> bool {
@@ -4501,8 +4570,8 @@ mod test {
         // be visible to every later read in this process.
         assert_eq!(std::fs::read(dir.path().join("revert.db")).unwrap(), b"committed");
 
-        // An append whose record the poisoned log will not take falls back to
-        // a direct flush, and must be refused rather than acknowledged.
+        // An append whose record the poisoned log will not take must be
+        // refused rather than acknowledged.
         test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
         let txn = provider.begin_txn();
         let (_, token) = provider.append_data_txn(txn, b"appended").await;
@@ -4521,6 +4590,95 @@ mod test {
         assert!(crate::core::storage_providers::traits::is_poisoned(&err), "{err}");
 
         crate::core::wal::remove_for(&location);
+    }
+
+    /// A write longer than one log record is logged whole, as several of its
+    /// transaction. It used to be left out of the log and acknowledged: a
+    /// replay that cut the file, at a place the log said it once ended, left
+    /// the pointer of a row whose bytes were gone.
+    #[tokio::test]
+    async fn a_write_longer_than_a_log_record_replays_whole() {
+        use crate::core::wal::{open_and_recover, remove_for, test_hooks};
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().to_str().unwrap().to_string();
+        let path = dir.path().join("long.db");
+        let (wal, _) = open_and_recover(&location).unwrap();
+        crate::core::wal::install_for(&location, wal.clone());
+        let p = LocalStorageProvider::new(&location, Some("long.db")).await;
+        p.append_data(&[1u8; 100], true).await;
+        p.truncate_logged(20).await.unwrap();
+
+        test_hooks::RECORD_PAYLOAD.with(|n| n.set(Some(16)));
+        let row: Vec<u8> = (0..99).collect();
+        let (at, token) = p.append_data_txn(p.begin_txn(), &row).await;
+        assert_eq!(at, 20);
+        p.commit_durable(token).await.unwrap();
+        let token = p.write_data_txn(p.begin_txn(), 2, &row[..40]).await;
+        p.commit_durable(token).await.unwrap();
+        // One that never commits, of as many records.
+        let _ = p.append_data_txn(p.begin_txn(), &[9u8; 50]).await;
+        test_hooks::RECORD_PAYLOAD.with(|n| n.set(None));
+        wal.sync_pending().unwrap();
+        let want = [&[1u8, 1][..], &row[..40], &row[22..]].concat();
+        assert!(std::fs::read(&path).unwrap()[..119] == want, "the live file");
+
+        drop((p, wal));
+        remove_for(&location);
+        let (_, stats) = open_and_recover(&location).unwrap();
+        assert_eq!(stats.truncated_tail, 0);
+        assert!(std::fs::read(&path).unwrap() == want, "the replayed file");
+    }
+
+    /// An append whose log record is refused fails its transaction, and says
+    /// so before a pointer to it is written. It was flushed directly and
+    /// acknowledged, for the next replay to remove. What was refused is named
+    /// by nothing: a pointer record reads as one never written.
+    #[tokio::test]
+    async fn an_append_the_log_refuses_fails_its_commit_and_nothing_after() {
+        use crate::core::wal::{open_and_recover, remove_for, test_hooks};
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().to_str().unwrap().to_string();
+        std::fs::write(dir.path().join("t_schema.db"), b"schema").unwrap();
+        let (wal, _) = open_and_recover(&location).unwrap();
+        crate::core::wal::install_for(&location, wal.clone());
+        let rows = LocalStorageProvider::new(&location, Some("t.db")).await;
+        let pointers = LocalStorageProvider::new(&location, Some("t_pointers.db")).await;
+        rows.append_data(&[1u8; 100], true).await;
+        pointers.append_data(&[1u8; 74], true).await;
+        rows.truncate_logged(50).await.unwrap();
+
+        // The row's record is refused.
+        let txn = rows.begin_txn();
+        test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+        let _ = rows.append_data_txn(txn, &[2u8; 30]).await;
+        assert!(rows.refused_in_txn(txn).is_some());
+        assert!(pointers.refused_in_txn(txn).is_some(), "told by any file of the directory");
+        assert!(rows.refused_in_txn(txn + 1).is_none());
+        assert!(pointers.commit_durable(txn).await.is_err(), "a row that is not in the log was acknowledged");
+        assert!(rows.refused_in_txn(txn).is_none(), "reported twice");
+
+        // The pointer's is.
+        let txn = rows.begin_txn();
+        let _ = rows.append_data_txn(txn, &[3u8; 30]).await;
+        test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+        let (record, token) = pointers.append_data_txn(txn, &[3u8; 37]).await;
+        assert_eq!(record, 74);
+        assert!(pointers.commit_durable(token).await.is_err());
+        assert_eq!(std::fs::read(dir.path().join("t_pointers.db")).unwrap()[74..], [0u8; 37]);
+        assert!(!wal.is_poisoned());
+
+        // The table goes on, and what it acknowledges survives.
+        let txn = rows.begin_txn();
+        let (at, _) = rows.append_data_txn(txn, &[4u8; 30]).await;
+        let (record, token) = pointers.append_data_txn(txn, &[4u8; 37]).await;
+        pointers.commit_durable(token).await.unwrap();
+        assert_eq!((at, record), (110, 111));
+        wal.sync_pending().unwrap();
+        drop((rows, pointers, wal));
+        remove_for(&location);
+        open_and_recover(&location).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("t.db")).unwrap()[110..], [4u8; 30]);
+        assert_eq!(std::fs::read(dir.path().join("t_pointers.db")).unwrap()[111..], [4u8; 37]);
     }
 
     /// A data-file flush failure is the whole directory's: a commit through

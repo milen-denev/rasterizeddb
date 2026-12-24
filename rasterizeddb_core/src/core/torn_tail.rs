@@ -76,9 +76,18 @@
 //! its name, so a dropped, recreated, renamed, copied or restored file never
 //! inherits another file's floor. A file shrunk in place (`VACUUM`'s pointer
 //! compaction, a mirror rebuild) lowers its floor durably before and again
-//! after the shrink, through the provider's `truncate`. Each open clamps every
-//! floor to its file's length after the cut and forgets files that are gone,
-//! so a floor never outlives the run that could not lower it.
+//! after the shrink, through the provider's `truncate`. A checkpoint that
+//! sampled the length before a cut would raise the floor again after it, so
+//! the lowest cut since each sample is kept with the floors ([`Floors::sampled`])
+//! and bounds what the checkpoint stores; the file's length then is no answer,
+//! since what was appended after the cut may not be synced. Each open clamps
+//! every floor to its file's length after the cut and forgets files that are
+//! gone, so a floor never outlives the run that could not lower it; and again
+//! after the replay, which cuts files too, before the log is emptied; the files
+//! it wrote and synced take their whole length as their floor there. A crash
+//! inside that replay leaves the floors as they were: a refused file is
+//! checked once more against the lowest cut the log itself holds for it, past
+//! which every byte is in the log.
 //!
 //! # Which files
 //!
@@ -421,7 +430,7 @@ pub fn truncate_to_whole_records(
                 "{} ends inside a record: it is {len} bytes, its records are {stride} bytes \
                  after a {header_len}-byte header, so its last whole record ends at {to}; \
                  but its durable floor is {durable_floor} bytes, the whole records the last \
-                 checkpoint synced before dropping them from the log. Cutting it back would \
+                 checkpoint or restart synced before dropping them from the log. Cutting it back would \
                  remove a committed record that nothing else holds, so the database was not \
                  opened. The file lost bytes after they were synced: a storage fault, or \
                  something outside the database shortened it. Restore the file (or the \
@@ -534,6 +543,9 @@ const FLOORS_MAGIC: &str = "rdb-floors 1";
 pub struct Floors {
     /// identity -> (file name when recorded, floor)
     entries: HashMap<FileIdentity, (String, u64)>,
+    /// The files the running checkpoint has sampled, and the lowest cut of
+    /// each since (`u64::MAX`: none). Never stored; empty between checkpoints.
+    cut_since: HashMap<FileIdentity, u64>,
 }
 
 impl Floors {
@@ -565,8 +577,30 @@ impl Floors {
         self.entries.insert(id, new.clone()) != Some(new)
     }
 
+    /// A checkpoint is about to take `id`'s length as its floor: cuts from
+    /// here on bound it. Called before the length is read, under the same
+    /// lock.
+    pub fn sampled(&mut self, id: FileIdentity) {
+        self.cut_since.insert(id, u64::MAX);
+    }
+
+    /// [`Floors::set`] for a length sampled at [`Floors::sampled`], or the
+    /// lowest cut since if that is less.
+    pub fn set_sampled(&mut self, id: FileIdentity, name: &str, floor: u64) -> bool {
+        let cut = self.cut_since.remove(&id).unwrap_or(u64::MAX);
+        self.set(id, name, floor.min(cut))
+    }
+
+    /// Forgets the samples of a checkpoint that ended, or never got to record.
+    pub fn forget_samples(&mut self) {
+        self.cut_since.clear();
+    }
+
     /// Lowers `id`'s floor to `to` if it is above. Whether anything changed.
     pub fn lower(&mut self, id: FileIdentity, to: u64) -> bool {
+        if let Some(cut) = self.cut_since.get_mut(&id) {
+            *cut = (*cut).min(to);
+        }
         match self.entries.get_mut(&id) {
             Some((_, floor)) if *floor > to => {
                 *floor = to;
@@ -651,7 +685,7 @@ impl Floors {
             let name = parts.next()?.to_string();
             entries.insert(FileIdentity { dev, ino, born }, (name, floor));
         }
-        Some(Floors { entries })
+        Some(Floors { entries, ..Default::default() })
     }
 
     fn render(&self) -> String {
@@ -682,7 +716,8 @@ impl Floors {
 }
 
 /// Lowers `path`'s floor in `floors`, the floors of the log at `wal_path`,
-/// to `len` cut back to whole records, and stores them if that changed it.
+/// to `len` cut back to whole records, and stores them if that changed it. A
+/// failed store leaves the floor as it was, so the next try stores again.
 pub fn lower_floor_in(floors: &mut Floors, wal_path: &Path, path: &Path, len: u64) -> io::Result<()> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -690,8 +725,13 @@ pub fn lower_floor_in(floors: &mut Floors, wal_path: &Path, path: &Path, len: u6
         Err(e) => return Err(e),
     };
     let to = classify_path(path).map_or(len, |kind| kind.whole(len));
-    if floors.lower(FileIdentity::of(path, &meta), to) {
-        floors.store(&Floors::path_for(wal_path))?;
+    let id = FileIdentity::of(path, &meta);
+    let before = floors.entries.get(&id).cloned();
+    if floors.lower(id, to)
+        && let Err(e) = floors.store(&Floors::path_for(wal_path))
+    {
+        floors.entries.extend(before.map(|entry| (id, entry)));
+        return Err(e);
     }
     Ok(())
 }

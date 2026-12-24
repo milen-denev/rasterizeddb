@@ -214,6 +214,14 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         async move { (self.append_data_returning_offset(buffer, true).await, 0) }
     }
 
+    /// The failure a write already made in `txn` left for its commit to
+    /// report, if one did, without taking it. For a writer about to name what
+    /// it wrote in another file: a pointer to a refused row need not be written
+    /// at all.
+    fn refused_in_txn(&self, _txn: u64) -> Option<std::io::Error> {
+        None
+    }
+
     /// Whether [`StorageIO::write_data_txn`] holds its bytes back until its
     /// transaction commits (`true`), so an abort or a failure before the
     /// commit leaves the old bytes; or applies them at once (`false`), where

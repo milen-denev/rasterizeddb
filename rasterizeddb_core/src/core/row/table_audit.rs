@@ -24,6 +24,7 @@ use crate::core::index_store::gate_word::GateState;
 use crate::core::index_store::load;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::FROZEN_TX;
+use crate::core::row::gate_turns::GateTurns;
 use crate::core::row::row::Row;
 use crate::core::row::row_pointer::{ROW_POINTER_RECORD_LEN, RowPointerIterator};
 use crate::core::row::schema::SchemaField;
@@ -35,6 +36,8 @@ pub(crate) struct AuditParts<S: StorageIO> {
     pub(super) seal: StdArc<SealParts<S>>,
     pub(super) fields: SmallVec<[SchemaField; 20]>,
     pub(super) readers: StdArc<ReaderRegistry>,
+    /// The table's compaction gate: the check and its rebuild take turns on it.
+    pub(super) compactions: StdArc<tokio::sync::RwLock<()>>,
     pub(super) alive: StdArc<CacheGuard<AtomicBool>>,
     pub(super) cache_generation: StdArc<CacheGuard<AtomicU64>>,
 }
@@ -84,7 +87,7 @@ pub(super) fn spawn_after_load<S: StorageIO>(parts: AuditParts<S>) {
     // snapshot was good and, after a `VACUUM FULL`, believed one that was
     // not (the power-loss suites on busy Windows runners, 2026-12-13).
     let barrier = parts.seal.gate.loads().clone();
-    let AuditParts { seal, fields, readers, alive, cache_generation } = parts;
+    let AuditParts { seal, fields, readers, compactions, alive, cache_generation } = parts;
     let waiting = StdArc::downgrade(&seal);
     drop(seal);
     tokio::spawn(async move {
@@ -111,7 +114,7 @@ pub(super) fn spawn_after_load<S: StorageIO>(parts: AuditParts<S>) {
         audit::hooks::at(dir.as_deref(), Point::Queued).await;
         let slot = load::admit_audit().await;
         let Some(seal) = waiting.upgrade() else { return };
-        let parts = AuditParts { seal, fields, readers, alive, cache_generation };
+        let parts = AuditParts { seal, fields, readers, compactions, alive, cache_generation };
         if parts.gone() {
             return;
         }
@@ -135,6 +138,7 @@ impl<S: StorageIO> Table<S> {
             seal: d.seal_parts().clone(),
             fields: self.schema.fields.clone(),
             readers: d.readers.clone(),
+            compactions: self.compaction_gate.clone(),
             alive: self.maintenance_alive.clone(),
             cache_generation: self.cache_generation.clone(),
         };
@@ -253,6 +257,12 @@ async fn run<S: StorageIO>(parts: &AuditParts<S>, kind: Kind, queue_slot: load::
     let mut scratch: Vec<IndexScratch> = list.iter().map(|_| IndexScratch::default()).collect();
     {
         let _read = parts.readers.enter();
+        // A compaction takes a ticket before it asks for the gate, so one
+        // that ran before a turn, and cut the files, shows as `moved`.
+        let mut turns = GateTurns::start(Some(&parts.compactions)).await;
+        if moved() {
+            return Outcome::Abandoned("a write overlapped the check".into());
+        }
         let n_slots = seal.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         let fetch = Table::<S>::build_fetch_for(&parts.fields, &cols);
         let mut iterator = match RowPointerIterator::new(seal.io_pointers.clone()).await {
@@ -262,6 +272,9 @@ async fn run<S: StorageIO>(parts: &AuditParts<S>, kind: Kind, queue_slot: load::
         let mut row = Row::default();
         let mut seen = 0u64;
         loop {
+            if turns.next().await && moved() {
+                return Outcome::Abandoned("a write overlapped the check".into());
+            }
             let next = match iterator.next_row_pointer_with_offset().await {
                 Ok(next) => next,
                 Err(e) => return Outcome::Abandoned(format!("the pointers could not be read: {e:?}")),
@@ -390,7 +403,17 @@ async fn rebuild_in_place<S: StorageIO>(parts: &AuditParts<S>, findings: &Findin
     let mut ready = true;
     if let (Some(ix), Some(epoch)) = (indexes, epoch) {
         let build = gate::build_token();
-        match build_indexes(ix, &seal.io_pointers, &seal.io_rows, &parts.fields, Some(&parts.readers), 0).await {
+        match build_indexes(
+            ix,
+            &seal.io_pointers,
+            &seal.io_rows,
+            &parts.fields,
+            Some(&parts.readers),
+            Some(&parts.compactions),
+            0,
+        )
+        .await
+        {
             Ok(_) if ix.set_ready_at(Proof::from(&build), epoch) => {}
             Ok(_) => {
                 info!("{}: the audit's rebuild overlapped a compaction; its result is not used", seal.name);
@@ -404,7 +427,18 @@ async fn rebuild_in_place<S: StorageIO>(parts: &AuditParts<S>, findings: &Findin
     }
     if let Some(f) = filters {
         let epoch = f.renumber_epoch();
-        match backfill_into(f, &seal.io_pointers, &seal.io_rows, &parts.fields, 0, Some(&parts.readers), None).await {
+        match backfill_into(
+            f,
+            &seal.io_pointers,
+            &seal.io_rows,
+            &parts.fields,
+            0,
+            Some(&parts.readers),
+            Some(&parts.compactions),
+            None,
+        )
+        .await
+        {
             Ok(_) if f.renumber_epoch() == epoch => seal.filters_ready.store(true, Ordering::Release),
             Ok(_) => ready = false,
             Err(e) => {

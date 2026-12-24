@@ -1503,3 +1503,140 @@ async fn a_refused_batch_releases_its_transaction() {
     drop(io);
     close(&dir, db);
 }
+
+// ---------------------------------------------------------------------------
+// Cuts a checkpoint or a replay races
+// ---------------------------------------------------------------------------
+
+/// A directory holding `t`'s schema and `records` pointer records, and its log.
+fn pointers_and_log(records: u64) -> (tempfile::TempDir, PathBuf, std::sync::Arc<crate::core::wal::Wal>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("t_schema.db"), b"x").unwrap();
+    let file = dir.path().join("t_pointers.db");
+    let (wal, _) = crate::core::wal::open_and_recover(&path_str(dir.path())).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    append_logged(&wal, &file, records);
+    (dir, file, wal)
+}
+
+/// Appends `records` records to `file` as the provider does: written, then
+/// logged.
+fn append_logged(wal: &crate::core::wal::Wal, file: &Path, records: u64) {
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let id = crate::core::wal::file_id_for_name("t_pointers.db");
+    wal.register_file(id, file).unwrap();
+    for _ in 0..records {
+        let at = len(file);
+        File::options().append(true).open(file).unwrap().write_all(&vec![7; stride as usize]).unwrap();
+        wal.log_and_commit(id, at, &vec![7; stride as usize]).unwrap();
+    }
+}
+
+fn stored_floor(file: &Path) -> u64 {
+    let at = Floors::path_for(&file.with_file_name(crate::core::wal::DEFAULT_WAL_NAME));
+    Floors::load(&at).floor_of(file, &std::fs::metadata(file).unwrap())
+}
+
+fn tear(file: &Path) {
+    File::options().append(true).open(file).unwrap().write_all(&[0x5A; 9]).unwrap();
+}
+
+/// A cut between a checkpoint's sample of a file and its record of it. The
+/// records appended since are longer than the cut and not synced, so the
+/// floor is the cut, not the length the file has by then.
+#[test]
+fn a_cut_after_a_checkpoint_sampled_bounds_the_floor() {
+    use crate::core::wal::{open_and_recover, test_hooks};
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    let (w, f) = (wal.clone(), file.clone());
+    test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            w.log_truncate(crate::core::wal::file_id_for_name("t_pointers.db"), 10 * stride).unwrap();
+            w.lower_floor(&f, 10 * stride).unwrap();
+            File::options().write(true).open(&f).unwrap().set_len(10 * stride).unwrap();
+            w.lower_floor(&f, 10 * stride).unwrap();
+            append_logged(&w, &f, 5);
+        }));
+    });
+    let done = wal.checkpoint();
+    test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| *hook.borrow_mut() = None);
+    assert!(done.unwrap());
+    assert_eq!(stored_floor(&file), 10 * stride, "the floor is above what is known to be synced");
+    drop(wal);
+    tear(&file);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    assert_eq!(len(&file), 15 * stride);
+    // The next checkpoint's sample is its own.
+    let (wal, _) = open_and_recover(&path_str(dir.path())).unwrap();
+    append_logged(&wal, &file, 1);
+    assert!(wal.checkpoint().unwrap());
+    assert_eq!(stored_floor(&file), 16 * stride);
+}
+
+/// A crash after the cut was logged and before the file was shortened: the
+/// replay makes the cut, and the floor follows before the log is emptied.
+#[test]
+fn a_replays_cut_lowers_the_floor_before_the_log_goes() {
+    use crate::core::wal::{open_and_recover, test_hooks};
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    assert!(wal.checkpoint().unwrap());
+    wal.log_truncate(crate::core::wal::file_id_for_name("t_pointers.db"), 10 * stride).unwrap();
+    drop(wal);
+    assert_eq!(stored_floor(&file), 100 * stride);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at, f) = (seen.clone(), file.clone());
+    test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || at.set(Some(stored_floor(&f)))));
+    });
+    let opened = open_and_recover(&path_str(dir.path()));
+    test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| *hook.borrow_mut() = None);
+    drop(opened.unwrap());
+    assert_eq!(len(&file), 10 * stride);
+    assert_eq!(seen.get(), Some(10 * stride), "the log went before the floor came down");
+    tear(&file);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    assert_eq!(len(&file), 10 * stride);
+}
+
+/// A replay cut short after it cut the file, part-way through what follows:
+/// the log still holds the cut and the rest, so the file is no loss. Below the
+/// cut it is one, and refused.
+#[test]
+fn a_crash_inside_a_replay_that_cut_a_file_opens() {
+    use crate::core::wal::open_and_recover;
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    assert!(wal.checkpoint().unwrap());
+    let id = crate::core::wal::file_id_for_name("t_pointers.db");
+    let wal_file = dir.path().join(crate::core::wal::DEFAULT_WAL_NAME);
+    wal.log_truncate(id, 10 * stride).unwrap();
+    for at in 10..15 {
+        wal.log_and_commit(id, at * stride, &vec![8; stride as usize]).unwrap();
+    }
+    drop(wal);
+    let (whole, log) = (std::fs::read(&file).unwrap(), std::fs::read(&wal_file).unwrap());
+    // In place, so it is the file its floor names.
+    let crashed_at = |to: u64| {
+        std::fs::write(&file, &whole).unwrap();
+        File::options().write(true).open(&file).unwrap().set_len(to).unwrap();
+    };
+
+    crashed_at(9 * stride + 5);
+    let refused = open_and_recover(&path_str(dir.path())).map(|_| ()).expect_err("a synced record is gone");
+    assert!(refused.to_string().contains("durable floor"), "{refused}");
+    assert_eq!(std::fs::read(&wal_file).unwrap(), log, "a refused open changed the log");
+
+    crashed_at(12 * stride + 5);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    let mut want = whole[..(10 * stride) as usize].to_vec();
+    want.extend_from_slice(&vec![8; 5 * stride as usize]);
+    assert!(std::fs::read(&file).unwrap() == want, "the replay did not finish the cut and what follows it");
+    assert_eq!(stored_floor(&file), 15 * stride, "the floor of what the replay synced");
+
+    // With the log empty, a loss of any of it is one, not a torn append.
+    File::options().write(true).open(&file).unwrap().set_len(12 * stride + 5).unwrap();
+    let refused = open_and_recover(&path_str(dir.path())).map(|_| ()).expect_err("replayed records are gone");
+    assert!(refused.to_string().contains("durable floor"), "{refused}");
+}
