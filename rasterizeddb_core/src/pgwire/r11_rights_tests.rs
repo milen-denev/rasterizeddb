@@ -390,3 +390,41 @@ async fn a_moved_row_is_judged_as_the_trigger_where_it_goes_leaves_it() {
     let e = told(&db, &mut s, "UPDATE mv SET k = 3 WHERE id = 3", "C").await;
     assert_eq!(e, "23514");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_the_restrictive_policy() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE yp (id INT PRIMARY KEY, v INT, w INT)",
+            "INSERT INTO yp VALUES (1, 1, 1), (9, 1, 1)",
+            "ALTER TABLE yp ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY z ON yp USING (id < 100)",
+            "CREATE POLICY zi ON yp AS RESTRICTIVE FOR INSERT WITH CHECK (v < 10)",
+            "CREATE POLICY zs ON yp AS RESTRICTIVE FOR SELECT USING (w < 10)",
+            "CREATE POLICY zu ON yp AS RESTRICTIVE FOR UPDATE USING (id < 5) WITH CHECK (v < 20)",
+            "GRANT ALL ON yp TO ra",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    for (sql, says) in [
+        ("INSERT INTO yp VALUES (2, 2, 20) RETURNING id", "new row violates row-level security policy \"zs\" for table \"yp\""),
+        ("INSERT INTO yp VALUES (2, 20, 20)", "new row violates row-level security policy \"zi\" for table \"yp\""),
+        ("INSERT INTO yp VALUES (200, 20, 20)", "new row violates row-level security policy for table \"yp\""),
+        ("INSERT INTO yp VALUES (9, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 3", "new row violates row-level security policy \"zu\" (USING expression) for table \"yp\""),
+        ("INSERT INTO yp VALUES (1, 2, 2) ON CONFLICT (id) DO UPDATE SET v = 30", "new row violates row-level security policy \"zu\" for table \"yp\""),
+        ("INSERT INTO yp VALUES (1, 2, 2) ON CONFLICT (id) DO UPDATE SET w = 30", "new row violates row-level security policy \"zs\" for table \"yp\""),
+        ("UPDATE yp SET v = 30", "new row violates row-level security policy \"zu\" for table \"yp\""),
+        ("UPDATE yp SET w = 30 WHERE id = 1", "new row violates row-level security policy \"zs\" for table \"yp\""),
+        (
+            "MERGE INTO yp USING (VALUES (9)) s(id) ON s.id = yp.id WHEN MATCHED THEN UPDATE SET v = 3",
+            "target row violates row-level security policy \"zu\" (USING expression) for table \"yp\"",
+        ),
+        ("WITH x AS (INSERT INTO yp VALUES (4, 30, 3) RETURNING id) SELECT * FROM x", "new row violates row-level security policy \"zi\" for table \"yp\""),
+    ] {
+        assert_eq!(told(&db, &mut s, sql, "CM").await, format!("42501|{says}"), "{sql}");
+    }
+}

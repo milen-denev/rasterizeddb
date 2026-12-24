@@ -793,6 +793,7 @@ pub(super) fn with_checks(database: &Database, through: &Through, stmt: &str, ch
                     table,
                     held_by: Vec::new(),
                     new: trigger_exec::UNHELD.to_string(),
+                    new_steps: Vec::new(),
                     conflict: None,
                     views: Vec::new(),
                     shown: Vec::new(),

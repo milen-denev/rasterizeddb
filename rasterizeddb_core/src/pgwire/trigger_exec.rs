@@ -3775,7 +3775,10 @@ async fn fire_write(
             };
             match Box::pin(row_passes(database, state, table, fields, &whole, &checks.new, began.as_ref(), true)).await? {
                 Ok(true) => {}
-                Ok(false) => return Ok(Err(violates(checks.named()))),
+                Ok(false) => {
+                    let policy = Box::pin(refused_by(database, state, table, fields, &whole, &checks.new_steps, began.as_ref(), true)).await?;
+                    return Ok(Err(violates(checks.named(), policy)));
+                }
                 Err(e) => return Ok(Err(e)),
             }
         }
@@ -3871,9 +3874,10 @@ async fn fire_write(
                 };
                 // An upsert's new row was asked for above.
                 if let (Some(checks), Some(new)) = (rls_check.filter(|_| event != Event::Insert || upsert.is_none()), &new)
-                    && Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
+                    && let Some(policy) =
+                        Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
                 {
-                    return Ok(Err(violates(checks.named())));
+                    return Ok(Err(violates(checks.named(), policy)));
                 }
                 return Ok(Err(e));
             }
@@ -3933,8 +3937,11 @@ async fn fire_write(
                 match Box::pin(row_passes(database, state, table, fields, &old, &checks.there, began.as_ref(), false)).await? {
                     Ok(true) => {}
                     Ok(false) => {
+                        let steps = &checks.there_steps;
+                        let policy = Box::pin(refused_by(database, state, table, fields, &old, steps, began.as_ref(), false)).await?;
+                        let policy = policy_named(policy);
                         let named = rls_check.map_or(table, RowChecks::named);
-                        let message = format!("new row violates row-level security policy (USING expression) for table \"{named}\"");
+                        let message = format!("new row violates row-level security policy{policy} (USING expression) for table \"{named}\"");
                         return Ok(Err(("42501".into(), message)));
                     }
                     Err(e) => return Ok(Err(e)),
@@ -4020,13 +4027,16 @@ async fn fire_write(
             // Row-level security: the row as stored, defaults filled.
             if let Some(checks) = rls_check {
                 // The row an `ON CONFLICT` changed, as an `UPDATE`'s.
-                let check = match &checks.conflict {
-                    Some(conflict) if event == Event::Update => &conflict.updated,
-                    _ => &checks.new,
+                let (check, steps) = match &checks.conflict {
+                    Some(conflict) if event == Event::Update => (&conflict.updated, &conflict.updated_steps),
+                    _ => (&checks.new, &checks.new_steps),
                 };
                 match Box::pin(row_passes(database, state, table, fields, &after, check, began.as_ref(), false)).await? {
                     Ok(true) => {}
-                    Ok(false) => return Ok(Err(violates(checks.named()))),
+                    Ok(false) => {
+                        let policy = Box::pin(refused_by(database, state, table, fields, &after, steps, began.as_ref(), false)).await?;
+                        return Ok(Err(violates(checks.named(), policy)));
+                    }
                     Err(e) => return Ok(Err(e)),
                 }
                 for held in checks.views.iter().filter(|_| event != Event::Delete) {
@@ -4183,14 +4193,45 @@ pub(super) async fn act_on_held(
 /// rows only the views they are written through ask something of.
 pub(super) const UNHELD: &str = crate::core::rql::held_rows::UNHELD;
 
-/// The refusal of a row the policies of `table` do not let be stored.
-fn violates(table: &str) -> Failure {
-    ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))
+/// The refusal of a row the policies of `table` do not let be stored, for the
+/// restrictive one `policy` or for want of a permissive one.
+fn violates(table: &str, policy: Option<String>) -> Failure {
+    ("42501".into(), format!("new row violates row-level security policy{} for table \"{table}\"", policy_named(policy)))
+}
+
+/// A policy's name where a refusal has it.
+pub(super) fn policy_named(policy: Option<String>) -> String {
+    policy.map_or_else(String::new, |policy| format!(" \"{policy}\""))
+}
+
+/// Of the conditions `steps` of `table`'s policies, that refuse `row`
+/// together, the policy of the first to do so, if it has a name.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn refused_by(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    row: &Values,
+    steps: &[crate::core::rql::policies::Step],
+    began: Option<&crate::core::mvcc::Visibility>,
+    proposed: bool,
+) -> io::Result<Option<String>> {
+    for (policy, condition) in steps {
+        match Box::pin(row_passes(database, state, table, fields, row, condition, began, proposed)).await? {
+            Ok(true) => {}
+            Ok(false) => return Ok(policy.clone()),
+            // (The row is refused all the same, without a name.)
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the policies refuse the row `new` too, whose write failed with
-/// `error`: PostgreSQL asks them before a constraint of the table, and so
-/// reports them. Only a write that failed pays for it.
+/// `error`, and the one that does if it is named: PostgreSQL asks them before a
+/// constraint of the table, and so reports them. Only a write that failed pays
+/// for it.
 #[allow(clippy::too_many_arguments)]
 async fn policy_is_first(
     database: &Arc<Database>,
@@ -4203,10 +4244,10 @@ async fn policy_is_first(
     checks: &RowChecks,
     event: Event,
     error: &Failure,
-) -> io::Result<bool> {
+) -> io::Result<Option<Option<String>>> {
     let (code, message) = error;
     if checks.new == UNHELD && checks.conflict.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     // A domain's or an enum's constraint is the value's own, asked before.
     let of_the_table = match code.as_str() {
@@ -4220,7 +4261,7 @@ async fn policy_is_first(
         }
         _ => false,
     };
-    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(false) };
+    let Some(transaction) = state.transaction.as_mut().filter(|_| of_the_table) else { return Ok(None) };
     // Asked beside the transaction that ended at the error, its locks with
     // it. Under a savepoint it goes on, and is asked in it: a query beside it
     // could wait for it. Either is put back whatever ends this. The failure
@@ -4256,18 +4297,21 @@ async fn policy_is_first(
         let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());
         let filled = Box::pin(fill_defaults(database, &mut *beside.state, schema, fields, &mut row, &mut given, &mut constants));
         if filled.await?.is_err() {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let check = match &checks.conflict {
-        Some(conflict) if event == Event::Update => &conflict.updated,
-        _ => &checks.new,
+    let (check, steps) = match &checks.conflict {
+        Some(conflict) if event == Event::Update => (&conflict.updated, &conflict.updated_steps),
+        _ => (&checks.new, &checks.new_steps),
     };
     let Ok(row) = Box::pin(trigger_upsert::with_generated(database, &mut *beside.state, schema, fields, row, check)).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     // One that cannot be worked out here leaves the error there was.
-    Ok(matches!(Box::pin(row_passes(database, &mut *beside.state, table, fields, &row, check, None, true)).await?, Ok(false)))
+    if !matches!(Box::pin(row_passes(database, &mut *beside.state, table, fields, &row, check, None, true)).await?, Ok(false)) {
+        return Ok(None);
+    }
+    Ok(Some(Box::pin(refused_by(database, &mut *beside.state, table, fields, &row, steps, None, true)).await?))
 }
 
 /// Whether the condition `check` of `table`'s policies is true of the row

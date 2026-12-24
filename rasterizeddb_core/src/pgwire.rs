@@ -15933,6 +15933,7 @@ where
                     table,
                     held_by: Vec::new(),
                     new: crate::core::rql::held_rows::UNHELD.to_string(),
+                    new_steps: Vec::new(),
                     conflict: None,
                     views: Vec::new(),
                     shown: Vec::new(),

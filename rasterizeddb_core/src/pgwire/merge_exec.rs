@@ -1889,9 +1889,10 @@ async fn merge_rows(
         };
         if let (Some(may), Some(row)) = (may, &row) {
             match Box::pin(policy_paths::row_meets(database, state, &table, &fields, row, may)).await? {
-                Ok(true) => {}
-                Ok(false) => {
-                    let message = format!("target row violates row-level security policy (USING expression) for table \"{}\"", merge.target);
+                Ok(None) => {}
+                Ok(Some(policy)) => {
+                    let policy = super::trigger_exec::policy_named(policy);
+                    let message = format!("target row violates row-level security policy{policy} (USING expression) for table \"{}\"", merge.target);
                     return Ok(Err(("42501".into(), message)));
                 }
                 Err(e) => return Ok(Err(e)),

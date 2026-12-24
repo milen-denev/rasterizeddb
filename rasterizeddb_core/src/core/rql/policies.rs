@@ -860,6 +860,8 @@ pub struct Applied {
     /// A table a view reads stands in the text by itself again: what the
     /// rewrites of a statement's text do for a table they have still to do.
     pub bare: bool,
+    /// What [`row_condition`] is made of.
+    pub steps: Vec<Step>,
 }
 
 /// The policies the rows one write stores are held to.
@@ -873,6 +875,8 @@ pub struct RowChecks {
     pub held_by: Vec<String>,
     /// What a new row must pass, or a changed one of an `UPDATE`.
     pub new: String,
+    /// What `new` is made of, asked of a row it refuses.
+    pub new_steps: Vec<Step>,
     /// An `INSERT … ON CONFLICT DO UPDATE`'s two more.
     pub conflict: Option<ConflictChecks>,
     /// The conditions of the views it was written through that ask it
@@ -894,6 +898,9 @@ pub struct ConflictChecks {
     pub there: String,
     /// What it must pass once changed.
     pub updated: String,
+    /// What each is made of, as in [`RowChecks::new_steps`].
+    pub there_steps: Vec<Step>,
+    pub updated_steps: Vec<Step>,
 }
 
 impl RowChecks {
@@ -1497,10 +1504,14 @@ pub fn row_condition(
     if governed.is_empty() {
         return Ok(None);
     }
-    let text = policies_on(ctx, ctx.own_seat(actor)?, substitute, &mut Vec::new(), &governed, table, command, false)?;
+    let seat = ctx.own_seat(actor)?;
+    let mut policy =
+        |command: &str, check: bool, only: Only<'_>| policies_on(ctx, seat, substitute, &mut Vec::new(), &governed, table, command, check, only);
+    let text = policy(command, false, Only::All)?;
+    let steps = steps_of(ctx, seat, &governed, &[(command, false)], &mut policy)?;
     let names = names_written(std::iter::once(text.as_str()));
     let reads = relations_read(std::iter::once(text.as_str()));
-    Ok(Some(Applied { text: Some(text), names, reads, ..Applied::default() }))
+    Ok(Some(Applied { text: Some(text), names, reads, steps, ..Applied::default() }))
 }
 
 /// Every name `texts` write, lowercased.
@@ -1522,6 +1533,53 @@ fn read_by(pred: String, user: &Who) -> String {
     }
 }
 
+/// Which policies' condition is asked for.
+#[derive(Clone, Copy)]
+enum Only<'a> {
+    All,
+    Permissive,
+    /// The restrictive one of this name.
+    Restrictive(&'a str),
+}
+
+/// A condition a row must pass and the policy a refusal names for it: a
+/// restrictive one's name, none for what the permissive ones make together.
+pub type Step = (Option<String>, String);
+
+/// The conditions of `commands`, each with whether its WITH CHECK is asked, one
+/// by one as PostgreSQL asks them: the permissive policies of a command, then
+/// its restrictive ones by name. Empty where no policy could be named.
+fn steps_of(
+    ctx: &Context,
+    seat: usize,
+    governed: &[String],
+    commands: &[(&str, bool)],
+    policy: &mut dyn FnMut(&str, bool, Only<'_>) -> Result<String, Refusal>,
+) -> Result<Vec<Step>, Refusal> {
+    let mut named = Vec::with_capacity(commands.len());
+    for (command, _) in commands {
+        let mut names = std::collections::BTreeSet::new();
+        for table in governed {
+            names.extend(ctx.policies_for(table, seat, command)?.into_iter().filter(|p| !p.permissive).map(|p| p.name));
+        }
+        named.push(names);
+    }
+    if named.iter().all(|names| names.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let mut steps = Vec::new();
+    for ((command, check), names) in commands.iter().zip(named) {
+        steps.push((None, policy(command, *check, Only::Permissive)?));
+        for name in names {
+            let condition = policy(command, *check, Only::Restrictive(&name))?;
+            if !condition.is_empty() {
+                steps.push((Some(name), condition));
+            }
+        }
+    }
+    Ok(steps)
+}
+
 /// The policies of `command` on the tables `governed`, `relation` being the
 /// one they hold, with the session's values in them and their own reads held.
 #[allow(clippy::too_many_arguments)]
@@ -1534,10 +1592,25 @@ fn policies_on(
     relation: &str,
     command: &str,
     check: bool,
+    only: Only<'_>,
 ) -> Result<String, Refusal> {
     let mut all = Vec::with_capacity(governed.len());
     for table in governed {
-        let pred = predicate(&ctx.policies_for(table, seat, command)?, &ctx.rows, &ctx.actor(seat), command, check);
+        let mut policies = ctx.policies_for(table, seat, command)?;
+        let pred = match only {
+            Only::All => predicate(&policies, &ctx.rows, &ctx.actor(seat), command, check),
+            Only::Permissive => {
+                policies.retain(|p| p.permissive);
+                predicate(&policies, &ctx.rows, &ctx.actor(seat), command, check)
+            }
+            Only::Restrictive(name) => {
+                let found = policies.iter().find(|p| !p.permissive && p.name == name);
+                match found.and_then(|p| if check { p.check.as_ref().or(p.using.as_ref()) } else { p.using.as_ref() }) {
+                    Some(expression) => format!("({expression})"),
+                    None => continue,
+                }
+            }
+        };
         let pred = requalified(pred, table, &crate::core::rql::views::quote_ident(relation));
         let pred = match &ctx.seats[seat].user {
             Some(user) => read_by(pred, user),
@@ -1696,8 +1769,8 @@ fn rewrite_within(
     }
     // What a policy reads is read as its own seat.
     let writers: &[(Option<usize>, usize, bool)] = if within.is_empty() { &ctx.writes_as } else { &[] };
-    let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
-        policies_on(ctx, seat, substitute, within, governed, relation, command, check)
+    let mut policy = |seat: usize, governed: &[String], relation: &str, command: &str, check: bool, only: Only<'_>| -> Result<String, Refusal> {
+        policies_on(ctx, seat, substitute, within, governed, relation, command, check, only)
     };
     let marks = marks_in(&ctx.database, &ctx.parents, stmt, &references);
     // Where the views' tables stand: no `WITH` item of the reader's is read
@@ -1740,7 +1813,7 @@ fn rewrite_within(
                 let seat = seat.ok_or_else(|| {
                     ("0A000", format!("the row-level security policies of table \"{}\" were not read for role \"{}\"", r.name, read.owner.role))
                 })?;
-                policy(seat, &governed, &r.name, command, false)
+                policy(seat, &governed, &r.name, command, false, Only::All)
             };
             if !governed.is_empty()
                 && let Some(whole) = &whole
@@ -1843,9 +1916,9 @@ fn rewrite_within(
                 ));
             };
             lockable_alone(ctx, stmt, &toks, &spans, whole_query, &r.name)?;
-            let mut pred = policy(seat, &governed, &r.name, "SELECT", false)?;
+            let mut pred = policy(seat, &governed, &r.name, "SELECT", false, Only::All)?;
             if !ctx.locks_read {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false, Only::All)?);
             }
             let pred = own_rows(ctx, r, &alias, pred)?;
             match condition {
@@ -1858,7 +1931,7 @@ fn rewrite_within(
             continue;
         }
         if !r.is_written() {
-            let mut pred = policy(seat, &governed, &r.name, "SELECT", false)?;
+            let mut pred = policy(seat, &governed, &r.name, "SELECT", false, Only::All)?;
             // By its label where the table is read more than once; a
             // partition by its parent's name, whose label it lost.
             let alone = references.iter().filter(|x| x.name == r.name).count() == 1;
@@ -1866,7 +1939,7 @@ fn rewrite_within(
                 (*name == r.name && (alone || *of == label)) || governed.iter().any(|g| g == name && *g != r.name)
             });
             if was_locked && !ctx.locks_read {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false, Only::All)?);
             }
             let quoted = quote_ident(&r.name);
             let derived = format!("(SELECT * FROM {quoted} WHERE {pred})");
@@ -1910,28 +1983,43 @@ fn rewrite_within(
         // The key it looks for is read, and the row a DO UPDATE changes.
         reads |= named || updates;
         let mut held = |command: &str, check: bool| -> Result<String, Refusal> {
-            let mut pred = policy(seat, &governed, &r.name, command, check)?;
+            let mut pred = policy(seat, &governed, &r.name, command, check, Only::All)?;
             if reads {
-                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false)?);
+                pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false, Only::All)?);
             }
             Ok(pred)
         };
         if head == "INSERT" {
             let new = held("INSERT", true)?;
-            let conflict = match updates {
-                true => Some(ConflictChecks { there: held("UPDATE", false)?, updated: held("UPDATE", true)? }),
+            let updated = match updates {
+                true => Some((held("UPDATE", false)?, held("UPDATE", true)?)),
                 false => None,
             };
-            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
+            let mut steps = |command: &str, check: bool| {
+                let commands = [(command, check), ("SELECT", false)];
+                let mut policy = |command: &str, check: bool, only: Only<'_>| policy(seat, &governed, &r.name, command, check, only);
+                steps_of(ctx, seat, &governed, &commands[..1 + usize::from(reads)], &mut policy)
+            };
+            let new_steps = steps("INSERT", true)?;
+            let conflict = match updated {
+                Some((there, updated)) => {
+                    Some(ConflictChecks { there, updated, there_steps: steps("UPDATE", false)?, updated_steps: steps("UPDATE", true)? })
+                }
+                None => None,
+            };
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps, conflict, views: Vec::new(), shown: Vec::new(), rows: None });
             continue;
         }
         if head == "UPDATE" {
-            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new: held("UPDATE", true)?, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
+            let new = held("UPDATE", true)?;
+            let mut policy = |command: &str, check: bool, only: Only<'_>| policy(seat, &governed, &r.name, command, check, only);
+            let new_steps = steps_of(ctx, seat, &governed, &[("UPDATE", true), ("SELECT", false)][..1 + usize::from(reads)], &mut policy)?;
+            checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps, conflict: None, views: Vec::new(), shown: Vec::new(), rows: None });
         }
-        let mut pred = policy(seat, &governed, &r.name, head, false)?;
+        let mut pred = policy(seat, &governed, &r.name, head, false, Only::All)?;
         if reads {
             // The rows it changes are rows it can see.
-            pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false)?);
+            pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "SELECT", false, Only::All)?);
         }
         // Beside another relation the policy's own column names would be
         // ambiguous: its rows are named by their key instead, or they are
@@ -1964,7 +2052,7 @@ fn rewrite_within(
                     Some(check) => check.rows = rows,
                     None => {
                         let new = UNHELD.to_string();
-                        checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, conflict: None, views: Vec::new(), shown: Vec::new(), rows });
+                        checks.push(RowChecks { part, table: r.name.clone(), held_by: governed.clone(), new, new_steps: Vec::new(), conflict: None, views: Vec::new(), shown: Vec::new(), rows });
                     }
                 }
             }
