@@ -405,7 +405,7 @@ pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> 
 
 /// Runs `sql` in `tx`, or on a task of its own as a statement of its own;
 /// boxed, as `views::run` is and for its reason.
-fn run(
+pub(super) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -417,9 +417,12 @@ fn run(
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the sequence catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -661,10 +664,13 @@ async fn write_value(database: &Arc<Database>, name: &str, last_value: i64, is_c
         if is_called { "TRUE" } else { "FALSE" },
         spellings(name)
     );
-    // Each node's own reservation under certified replication: not
-    // replicated (a sequence's row would be every writer's hot spot).
+    // In a Raft group the row goes to every member, in either mode: one that
+    // takes over from the leader, or that starts from another's snapshot,
+    // goes on past every value handed out. The nodes of a certified group
+    // write it at once and all but one give way; each asks again, and has
+    // nothing to write if the row is far enough by then ([`only_ahead`]).
     #[cfg(feature = "sharding_raft")]
-    let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
+    let written = crate::core::shard::certified::until_it_holds(|| run(database, &sql, None)).await;
     #[cfg(not(feature = "sharding_raft"))]
     let written = run(database, &sql, None).await;
     written.map(|_| ())

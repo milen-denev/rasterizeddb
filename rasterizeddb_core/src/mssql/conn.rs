@@ -796,6 +796,7 @@ pub(crate) async fn serve_connection(
     };
     match session.open(&database).await {
         Ok(()) => {
+            crate::pgwire::left_tables::claim(&session.login.user, || session.later());
             let out = session.wire.reply();
             tds::env_change_text(out, 1, &shown, "master");
             tds::message(

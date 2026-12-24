@@ -1121,7 +1121,7 @@ pub fn note_catalogue_write(database: u64, tx: TxId) {
     cache::wrote(database, Some(tx));
 }
 
-fn run(
+pub(super) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -1134,7 +1134,8 @@ fn run(
     }
     // A spawned task does not inherit the caller's task-local scopes, so the
     // ones that keep a write on this node (statement replication's
-    // local-only, certified replication's uncaptured) are taken along.
+    // local-only, certified replication's uncaptured) are taken along, and
+    // whose session it is (`statement_clock::as_the_session`).
     let local_only = crate::replication::Replication::is_local_only();
     #[cfg(feature = "sharding_raft")]
     let uncaptured = crate::core::shard::certified::is_uncaptured();
@@ -1155,7 +1156,9 @@ fn run(
                 } else {
                     Box::pin(work)
                 };
-                tokio::spawn(work).await.map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the privilege catalogue statement did not finish: {e}"))?
             }
         };
         if response.first() == Some(&3) {

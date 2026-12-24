@@ -6,16 +6,19 @@
 //! them ([`end_session`]), waiting a moment for one that another session
 //! holds; the rest are tried again from a task until they are gone. What a
 //! server that did not stop in order left is dropped when it starts
-//! ([`sweep`]).
+//! ([`sweep`]): where the tables may be another server's, those that this
+//! server wrote down (`left_runs`), and on a front-end node when their user
+//! logs in again ([`claim`]).
 
 use rclite::Arc;
 
 use super::ConnectionLimits;
+use super::left_runs;
 use super::proxied::{BridgeOptions, ENDING, OpenRefused, PgBridge, ProxiedLogin, upstream};
 use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
 use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
-use crate::sqlcompat::{fit_name, ident_sql};
+use crate::sqlcompat::{fit_name, ident_sql, run_of};
 
 /// How long one try waits for the table's lock, in milliseconds.
 const LOCK_WAIT_MS: u64 = 1000;
@@ -36,7 +39,11 @@ impl MadeTables {
         if bridge.database.has_table(&fit_name(table.to_lowercase())) {
             return false;
         }
-        self.note(&bridge.database_name, table)
+        let noted = self.note(&bridge.database_name, table);
+        if noted && bridge.is_remote() && run_of(table).is_some() {
+            on_record(|tables| tables.made(&bridge.database_name, table, &bridge.login.user));
+        }
+        noted
     }
 
     fn note(&mut self, database: &str, table: &str) -> bool {
@@ -52,6 +59,9 @@ impl MadeTables {
     pub(crate) fn forget(&mut self, bridge: &PgBridge, table: &str) {
         if !bridge.in_block() {
             self.0.retain(|(d, t)| !(*d == bridge.database_name && t == table));
+            if bridge.is_remote() {
+                on_record(|tables| tables.gone(&bridge.database_name, table));
+            }
         }
     }
 
@@ -171,7 +181,12 @@ impl Later {
                     made.drop_on(&mut bridge).await;
                     bridge.terminate().await;
                 }
-                Err(OpenRefused::NoDatabase) => made.0.retain(|(d, _)| *d != database),
+                Err(OpenRefused::NoDatabase) => {
+                    for table in made.of(&database) {
+                        on_record(|tables| tables.gone(&database, &table));
+                    }
+                    made.0.retain(|(d, _)| *d != database);
+                }
                 Err(e) => log::debug!("no session of {database} to drop temporary tables over: {e:?}"),
             }
         }
@@ -239,33 +254,79 @@ pub(crate) async fn end_session(bridge: Option<PgBridge>, mut made: MadeTables, 
     }
 }
 
+/// What a front-end node writes down of its connections' tables, once
+/// [`sweep`] has opened it.
+static RECORD: std::sync::Mutex<Option<left_runs::Tables>> = std::sync::Mutex::new(None);
+
+fn on_record<R>(f: impl FnOnce(&mut left_runs::Tables) -> R) -> Option<R> {
+    RECORD.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(f)
+}
+
+/// `user` has logged in. On a front-end node, drops the tables that an
+/// earlier run of this node made for them, over a session of theirs: the node
+/// has no login of its own.
+pub(crate) fn claim(user: &str, later: impl FnOnce() -> Later) {
+    let left = on_record(|tables| tables.take_left(user)).unwrap_or_default();
+    if !left.is_empty() {
+        log::info!("dropping {} temporary table(s) an earlier run left of {user}'s", left.len());
+        drop(later().drop_all(MadeTables(left)));
+    }
+}
+
+/// Whether tables here may have been made by another server that is alive,
+/// or for its clients: a peer, a shard or a front-end node of the cluster.
+fn is_shared(catalog: &DatabaseCatalog) -> bool {
+    #[cfg(feature = "sharding")]
+    if crate::core::shard::ownership::current().is_some() || crate::core::shard::map_state::current().is_some() {
+        return true;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::group().is_some() {
+        return true;
+    }
+    catalog.replicating()
+}
+
+/// Which node of its cluster this server is now.
+fn node(catalog: &DatabaseCatalog) -> String {
+    let peer = catalog.get(catalog.default_name()).map_or(0, |d| d.replication.node_id());
+    #[cfg(feature = "sharding_raft")]
+    let member = crate::core::shard::raft_apply::group().map_or(0, |(_, id)| id);
+    #[cfg(not(feature = "sharding_raft"))]
+    let member = 0;
+    format!("{peer}.{member}")
+}
+
 /// Before a front end takes its first connection: drops the tables that
-/// `left` says an earlier run of this server made. Not on a node whose tables
-/// may be another's that is alive: a peer's, a shard's.
+/// `left` says an earlier run of this server made. Where they may be another
+/// server's that is alive, only those of a run this server wrote down; there
+/// a `##table`, whose name says no run, stays.
 pub(crate) async fn sweep(
     catalog: &Arc<DatabaseCatalog>,
     stopping: tokio::sync::watch::Receiver<u8>,
     left: impl Fn(&str) -> bool,
 ) {
-    if upstream().is_some() || catalog.replicating() {
+    let root = catalog.root_path();
+    if upstream().is_some() {
+        let mut record = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+        if record.is_none()
+            && let Some(root) = &root
+        {
+            match left_runs::Tables::open(root) {
+                Ok(tables) => *record = Some(tables),
+                Err(e) => log::warn!("temporary tables a killed run leaves on the cluster will not be known: {e}"),
+            }
+        }
         return;
     }
-    #[cfg(feature = "sharding")]
-    if crate::core::shard::ownership::current().is_some() || crate::core::shard::map_state::current().is_some() {
-        return;
-    }
-    #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::raft_apply::group().is_some() {
-        return;
-    }
+    let own = root.map(|root| left_runs::earlier(&root, &crate::sqlcompat::this_run(), &node(catalog))).unwrap_or_default();
+    let shared = is_shared(catalog);
     let mut made = MadeTables::default();
     for name in catalog.names() {
         let Some(database) = catalog.get(&name) else { continue };
-        if database.replication.is_active() || database.has_replication_files() {
-            continue;
-        }
+        let shared = shared || database.replication.is_active() || database.has_replication_files();
         for table in database.table_names() {
-            if left(&table) {
+            if left(&table) && (!shared || run_of(&table).is_some_and(|run| own.contains(run))) {
                 made.note(&name, &table);
             }
         }
@@ -274,25 +335,46 @@ pub(crate) async fn sweep(
         return;
     }
     log::info!("dropping {} temporary table(s) an earlier run left", made.0.len());
-    let made = drop_directly(catalog, made).await;
+    let made = drop_where_it_can(catalog, made).await;
     if !made.is_empty() {
-        tokio::spawn(try_again(catalog.clone(), made, stopping));
+        tokio::spawn(try_again(catalog.clone(), made, stopping, PAUSES));
     }
 }
 
-/// [`Later::until_gone`] for [`sweep`], which no connection asked for.
-async fn try_again(catalog: Arc<DatabaseCatalog>, made: MadeTables, stopping: tokio::sync::watch::Receiver<u8>) {
-    let login = ProxiedLogin {
-        user: String::new(),
-        superuser: false,
-        authenticated: false,
-        database: String::new(),
-        verifier: None,
-        bootstrap_user: None,
-        upstream_password: None,
-    };
-    let later = Later { catalog, login, limits: ConnectionLimits::default(), port: None, stopping };
-    let _ = later.drop_all(made).await;
+/// [`drop_directly`] for the tables of the databases whose peers would be
+/// told of it now; the ones left. A replicated database that is not
+/// connected to its peers yet, or a replica that does not lead its group,
+/// would drop them here alone.
+async fn drop_where_it_can(catalog: &Arc<DatabaseCatalog>, made: MadeTables) -> MadeTables {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::serving().is_err() {
+        return made;
+    }
+    let (now, wait): (Vec<_>, Vec<_>) = made.0.into_iter().partition(|(name, _)| {
+        catalog.get(name).is_none_or(|d| d.replication.is_active() || !d.has_replication_files())
+    });
+    let mut left = drop_directly(catalog, MadeTables(now)).await;
+    left.0.extend(wait);
+    left
+}
+
+/// Tries [`sweep`]'s again until they are gone.
+async fn try_again(
+    catalog: Arc<DatabaseCatalog>,
+    mut made: MadeTables,
+    mut stopping: tokio::sync::watch::Receiver<u8>,
+    pauses: (std::time::Duration, std::time::Duration),
+) {
+    let mut pause = pauses.0;
+    while let Some((database, table)) = made.0.first() {
+        log::debug!("{} left temporary table(s) wait to be dropped ({table} of {database})", made.0.len());
+        tokio::select! {
+            _ = async { let _ = stopping.wait_for(|s| *s > 0).await; } => return,
+            _ = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(pauses.1);
+        made = drop_where_it_can(&catalog, made).await;
+    }
 }
 
 #[cfg(test)]
@@ -456,12 +538,69 @@ mod tests {
         bridge.terminate().await;
     }
 
+    /// On a node with peers, a killed server's tables are dropped at its next
+    /// start, and the peers are told; a table of a server that is alive, its
+    /// name being all that is known of it, stays.
+    ///
+    /// Mutation: [`sweep`] returning at a replicated database leaves the
+    /// first table; one that asks nothing of `own` drops the second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_with_peers_sweeps_its_own_runs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(dir.path().to_str().unwrap()), "app").await.unwrap();
+        let database = catalog.get("app").unwrap();
+        let config = crate::replication::config::ReplicationConfig { node_id: 1, ..Default::default() };
+        database.replication.set_config(config).unwrap();
+        database.replication.open_storage(None).unwrap();
+        database.replication.set_active(true);
+        let mut bridge = open(&catalog, "app").await;
+        let peers = "__rdb_tmp_my_0000beef_1_t";
+        for table in [TABLE, peers] {
+            bridge.quietly(&format!("CREATE TABLE {table} (id INT)")).await.unwrap();
+        }
+        bridge.terminate().await;
+        // The run that made `TABLE`.
+        let earlier = left_runs::note_run_for_tests(dir.path(), "0000abcd", &node(&catalog));
+        assert!(earlier.is_empty());
+        let before = database.replication.local_seq();
+        let (stopping, _) = tokio::sync::watch::channel(0u8);
+        sweep(&catalog, stopping.subscribe(), |t| crate::sqlcompat::of_another_run("my", t)).await;
+        gone(&catalog, "app").await;
+        assert!(database.has_table(peers), "a peer's table was dropped");
+        let (records, _) = database.replication.log().unwrap().read_after(1, before, 10, 1 << 20).unwrap();
+        assert!(records.iter().flat_map(|r| r.statements.iter()).any(|s| s.contains("DROP TABLE") && s.contains(TABLE)));
+    }
+
+    /// A replicated database that has not begun to replicate yet keeps them
+    /// until it has: its peers would not hear of the drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_table_waits_for_its_databases_replication() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(dir.path().to_str().unwrap()), "app").await.unwrap();
+        let database = catalog.get("app").unwrap();
+        let mut bridge = open(&catalog, "app").await;
+        bridge.quietly(&format!("CREATE TABLE {TABLE} (id INT)")).await.unwrap();
+        bridge.terminate().await;
+        std::fs::write(dir.path().join("db_replication.test"), b"").unwrap();
+        let mut made = MadeTables::default();
+        made.note("app", TABLE);
+        let made = drop_where_it_can(&catalog, made).await;
+        assert!(!made.is_empty() && database.has_table(TABLE));
+        let (stopping, _) = tokio::sync::watch::channel(0u8);
+        let pauses = (Duration::from_millis(20), Duration::from_millis(20));
+        let again = tokio::spawn(try_again(catalog.clone(), made, stopping.subscribe(), pauses));
+        std::fs::remove_file(dir.path().join("db_replication.test")).unwrap();
+        gone(&catalog, "app").await;
+        again.await.unwrap();
+    }
+
     #[test]
     fn a_table_of_another_run_is_told_by_its_name() {
         use crate::sqlcompat::{of_another_run, temp_table_prefix};
         assert!(of_another_run("my", TABLE));
         assert!(!of_another_run("tds", TABLE));
         assert!(!of_another_run("my", &format!("{}t", temp_table_prefix("my", 7))));
+        assert_eq!(crate::sqlcompat::run_of(TABLE), Some("0000abcd"));
         for other in ["__rdb_tmp_my_t", "__rdb_tmp_tds_global_t", "__rdb_views", "t"] {
             assert!(!of_another_run("my", other) && !of_another_run("tds", other), "{other}");
         }

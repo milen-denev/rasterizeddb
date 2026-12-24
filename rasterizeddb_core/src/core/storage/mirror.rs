@@ -37,7 +37,7 @@
 //! a [`BehindMark`] is rebuilt, and so is one that was never compared with its
 //! primary byte for byte ([`compared`]) and turns out to differ.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 

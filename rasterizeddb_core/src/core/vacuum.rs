@@ -403,15 +403,14 @@ struct Appends {
 /// An append's place in [`Appends`], from before it writes until its pointer
 /// is written (or it gives up). Dropping it marks the pointer written.
 pub struct AppendTicket<'a> {
-    free_space: Option<&'a FreeSpace>,
+    free_space: &'a FreeSpace,
     ticket: u64,
 }
 
 impl AppendTicket<'_> {
     /// The append put its row at `start`, `len` bytes: shielded from here.
     pub fn landed(&mut self, start: u64, len: u64) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if len > 0 {
             appends.ranges.insert(self.ticket, (Extent { start, len }, false));
@@ -421,8 +420,7 @@ impl AppendTicket<'_> {
 
 impl Drop for AppendTicket<'_> {
     fn drop(&mut self) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if appends.sweeping > 0 {
             if let Some(range) = appends.ranges.get_mut(&self.ticket) {
@@ -488,17 +486,15 @@ impl FreeSpace {
         }
     }
 
-    /// Before an append to the rows file: see [`Appends`]. Inert while
-    /// reclamation is off, as reader tickets are.
+    /// Before an append to the rows file: see [`Appends`]. Taken while
+    /// reclamation is off too: it may be switched on, and sweep, before this
+    /// append has written its pointer.
     pub fn begin_append(&self) -> AppendTicket<'_> {
-        if !self.is_enabled() {
-            return AppendTicket { free_space: None, ticket: 0 };
-        }
         let mut appends = self.appends.lock();
         let ticket = appends.next;
         appends.next += 1;
         appends.writing.insert(ticket);
-        AppendTicket { free_space: Some(self), ticket }
+        AppendTicket { free_space: self, ticket }
     }
 
     /// A sweep starts: before it reads the rows file's length.
@@ -2841,7 +2837,7 @@ pub async fn run_once<S: StorageIO>(
             drained = false;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        crate::shutdown::pause(std::time::Duration::from_millis(25)).await;
     }
 
     if !drained {
@@ -3633,7 +3629,7 @@ pub async fn neutralize_aborted_from<S: StorageIO>(
         if std::time::Instant::now() >= deadline || retired() {
             return Ok(report);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        crate::shutdown::pause(std::time::Duration::from_millis(10)).await;
     }
     // Reader tickets mean nothing across a toggle of reclamation.
     if !parts.free_space.is_enabled() || parts.free_space.toggles() != toggles {
@@ -3890,7 +3886,7 @@ async fn sleep_until_due(interval: std::time::Duration, alive: &AtomicBool) -> b
         if now >= deadline {
             return alive.load(Ordering::Relaxed);
         }
-        tokio::time::sleep(SLICE.min(deadline - now)).await;
+        crate::shutdown::pause(SLICE.min(deadline - now)).await;
     }
 }
 
@@ -4240,6 +4236,28 @@ mod tests {
         assert!(!fs.appends_landed_before(barrier), "an append still writing was taken as recorded");
         early.landed(0, 50);
         assert!(fs.appends_landed_before(barrier), "an append begun after the barrier held it up");
+    }
+
+    /// An append under way when reclamation is switched on is shielded as
+    /// one that began afterwards: the first sweep waits for its range and
+    /// leaves its bytes out.
+    ///
+    /// Mutation: a ticket that does nothing while reclamation is off fails
+    /// the first assert.
+    #[test]
+    fn an_append_from_before_reclamation_was_switched_on_is_shielded() {
+        let fs = FreeSpace::new(false);
+        let mut append = fs.begin_append();
+        fs.set_enabled(true);
+        let sweep = fs.begin_sweep();
+        assert!(!fs.appends_landed_before(fs.append_barrier()), "the sweep did not see the append under way");
+        append.landed(1000, 100);
+        assert!(fs.appends_landed_before(fs.append_barrier()));
+        fs.publish(vec![e(900, 300)]);
+        assert_eq!(fs.free_bytes(), 200, "an appended row's bytes were published");
+        drop(append);
+        drop(sweep);
+        assert!(fs.unseen_appends().is_empty());
     }
 
     /// A quarantined batch leaves out appended rows whose pointer the sweep

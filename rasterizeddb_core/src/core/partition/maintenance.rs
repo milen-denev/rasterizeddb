@@ -389,7 +389,7 @@ impl Scheduler {
                         Some(s) => *s.period.lock(),
                         None => break,
                     };
-                    tokio::time::sleep(period).await;
+                    crate::shutdown::pause(period).await;
                     let Some(s) = weak.upgrade() else {
                         break;
                     };

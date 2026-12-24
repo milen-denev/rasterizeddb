@@ -454,6 +454,7 @@ pub(crate) async fn serve_connection(
     let serving = async {
         match session.open(&database).await {
             Ok(()) => {
+                crate::pgwire::left_tables::claim(&session.login.user, || session.later());
                 let status = session.status(false);
                 results::write_ok(&mut session.io, 0, 0, status, 0, "", false);
                 session.io.flush().await?;

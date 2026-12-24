@@ -416,9 +416,13 @@ impl Broker {
             topics.by_name.insert(t.name.clone(), topic.clone());
             topics.by_id.insert(id, topic);
         }
+        // The broker's own from here on: when a subscription or anything after
+        // it cannot be opened, the broker's end parts the topics from the
+        // subscriptions opened so far, and their files close.
+        *broker.topics.write() = topics;
         // Subscriptions.
         for (&id, s) in &state.subs {
-            let Some(topic) = topics.by_id.get(&s.topic) else { continue };
+            let Some(topic) = broker.topic_by_id(s.topic) else { continue };
             let sub = Subscription::open(&broker, id, topic.clone(), &s.name, s.config.clone()).map_err(|e| {
                 BrokerError::new(Code::Storage, format!("subscription \"{}\" on \"{}\": {e}", s.name, topic.name))
             })?;
@@ -434,11 +438,10 @@ impl Broker {
             exchanges.insert(name.clone(), Exchange::new(name, x.kind, alt, true));
         }
         for b in &state.bindings {
-            if let (Some(x), Some(t)) = (exchanges.get_mut(&b.exchange), topics.by_name.get(&b.topic)) {
+            if let (Some(x), Some(t)) = (exchanges.get_mut(&b.exchange), broker.topic(&b.topic)) {
                 x.bind(b.clone(), t.id);
             }
         }
-        *broker.topics.write() = topics;
         *broker.exchanges.write() = exchanges;
         *broker.meta.lock() = Meta { log, state };
         start_housekeeping(&broker);

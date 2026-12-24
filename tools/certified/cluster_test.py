@@ -18,6 +18,8 @@ Scenarios (one cluster per scenario, every server killed when it ends):
                  under it on another: one fails; no orphan anywhere.
   serial         concurrent SERIAL inserts on every node: no collision,
                  no 40001, every row on every node.
+  sequence       concurrent nextval on every node, then every node killed:
+                 no value is given twice, and every reservation is written.
   restart        a follower restarts and catches up; then the leader is
                  killed, a new one is elected, and writes go on.
   crash-under-load  writers on every node while a random node is SIGKILLed
@@ -37,6 +39,8 @@ Leader mode (a shard's Raft group, only the leader serving):
                  drain and a DELETE are refused.
   leader-failover  the leader is killed, another takes over; a full restart
                  applies nothing twice.
+  leader-sequence  the leader is killed: the next one gives no value of a
+                 sequence again.
   leader-names   what the leader made last (a partitioned table, a view, a
                  trigger) is known to the member that takes over from its
                  first write.
@@ -473,6 +477,47 @@ def serial(c, per_node=60):
     assert not errors, f"{len(errors)} failed inserts, e.g. {errors[:2]}"
     got = c.same("SELECT count(*), count(DISTINCT id) FROM ev;").strip()
     assert got == f"{per_node * 3}|{per_node * 3}", got
+
+
+def sequence(c, per_node=300):
+    a = c.nodes[0]
+    assert wait_for(lambda: not a.sql("CREATE SEQUENCE IF NOT EXISTS sq;", check=False).startswith("ERROR"), 30)
+    for n in c.nodes:
+        assert wait_for(lambda: not n.sql("SELECT nextval('sq');", check=False).startswith("ERROR"), 30), f"node {n.nid} has no sequence"
+    given = [[] for _ in c.nodes]
+
+    def take(i, count):
+        given[i] += c.nodes[i].sql("SELECT nextval('sq');" * count, timeout=300).split()
+
+    threads = [threading.Thread(target=take, args=(i, per_node)) for i in range(len(c.nodes))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(300)
+    for n in c.nodes:
+        n.stop(signal.SIGKILL)
+    for n in c.nodes:
+        n.start()
+    assert wait_for(lambda: all(not n.sql("CREATE TABLE IF NOT EXISTS sq_up (id INT PRIMARY KEY);", check=False).startswith("ERROR")
+                                for n in c.nodes), 60), "no writes after the restart"
+    for i in range(len(c.nodes)):
+        take(i, 20)
+    every = [v for g in given for v in g]
+    assert len(every) == (per_node + 20) * len(c.nodes), f"{len(every)} values"
+    assert len(every) == len(set(every)), f"{len(every) - len(set(every))} values given twice"
+    late = sum("reservation could not be written ahead" in line and "committed on another node" in line
+               for log in {n.log for n in c.nodes} for line in open(log, errors="replace"))
+    assert late == 0, f"{late} reservations given up for another node's"
+
+
+def leader_sequence(c):
+    lead = c.leader()
+    lead.sql("CREATE SEQUENCE sq;")
+    last = int(lead.sql("SELECT nextval('sq');" * 100).split()[-1])
+    lead.stop(signal.SIGKILL)
+    assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
+    got = int(c.leader().sql("SELECT nextval('sq');"))
+    assert got > last, f"{got} after {last} on the leader before"
 
 
 def restart(c):
@@ -995,7 +1040,7 @@ def leader_refused(c):
     assert c.same(rows) == "1|one+later\n", c.same(rows)
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-sequence", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
@@ -1004,10 +1049,11 @@ CLUSTER_OPTIONS = {
 }
 
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
-             ("parent-child", parent_child), ("serial", serial), ("restart", restart),
+             ("parent-child", parent_child), ("serial", serial), ("sequence", sequence), ("restart", restart),
              ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
-             ("leader-failover", leader_failover), ("leader-names", leader_names),
+             ("leader-failover", leader_failover), ("leader-sequence", leader_sequence),
+             ("leader-names", leader_names),
              ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
