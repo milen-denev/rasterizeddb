@@ -24998,6 +24998,17 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         plans.insert(at, extra);
     }
 
+    // Outside UTC the values a new type gives depend on the zone.
+    #[cfg(feature = "sharding_raft")]
+    if let Some((plan, _)) = plans.iter().find(|(plan, _)| {
+        matches!(&plan.action, lexer_alter::AlterAction::AlterColumn { detail, .. }
+            if crate::core::sql_scan::starts_with_keyword(detail.trim_start(), "TYPE"))
+    }) && !crate::core::session_zone::current().is_utc()
+        && !crate::core::shard::raft_apply::is_applying(database.id, tx)
+        && let Err(e) = crate::core::shard::members::may_change_type_in_a_zone(&plan.table_name)
+    {
+        return ddl_error(&e);
+    }
     // What gives the rows of a column-only table values runs in a block that
     // can put the table back.
     #[cfg(feature = "columnar")]
@@ -32716,11 +32727,13 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() && crate::core::shard::capture::is_ddl(sql) {
-            crate::core::shard::capture::record(
-                database.id,
-                tx,
-                crate::core::shard::capture::Op::Ddl { sql: sql.to_string() },
-            );
+            // With the zone it ran in, for members that read it.
+            let sql = if crate::core::shard::members::all_know().is_ok() {
+                crate::core::session_zone::marked(sql).into_owned()
+            } else {
+                sql.to_string()
+            };
+            crate::core::shard::capture::record(database.id, tx, crate::core::shard::capture::Op::Ddl { sql });
             // A schema change stamps no row, so nothing marked the
             // transaction as writing, and its commit took the read-only
             // path, which proposes nothing: the change stayed on this node.

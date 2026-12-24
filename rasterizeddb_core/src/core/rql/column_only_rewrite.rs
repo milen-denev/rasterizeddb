@@ -79,9 +79,15 @@ tokio::task_local! {
 /// Whether the statement of `plans` is to run in a block of its own first:
 /// it needs the rows of a column-only table, and no block keeps the table's
 /// files aside (a statement a peer sent, or one of an embedded server).
+///
+/// In an entry of a Raft group's log, also what only moves the waiting rows
+/// out of the way of a new layout: the entry may have changed those rows
+/// before, and no transaction but its own can move them then.
 pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item = &'a AlterTable>, tx: TxId) -> bool {
     let (mut leaves, mut table) = (false, None);
-    for plan in plans.filter(|plan| needs_rows(plan) || plan.action.leaves_column_only()) {
+    let applied = applies_an_entry(database, tx);
+    let moves = |plan: &AlterTable| applied && matches!(plan.action, AlterAction::AddColumn { .. } | AlterAction::AlterColumn { .. });
+    for plan in plans.filter(|plan| needs_rows(plan) || plan.action.leaves_column_only() || moves(plan)) {
         leaves |= plan.action.leaves_column_only();
         table = Some(&plan.table_name);
     }
@@ -99,8 +105,10 @@ pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item =
 
 /// Refuses, before anything is done, a statement of `plans` that needs the
 /// rows of a column-only table its own transaction has changed, where a block
-/// of the statement's own does it here ([`takes_a_block`]) or on a peer: that
-/// block does not see those rows, and would leave them in the old layout.
+/// of the statement's own does it here ([`takes_a_block`]) or on a peer that
+/// runs the statement again: that block does not see those rows, and would
+/// leave them in the old layout. (A member of a Raft group runs it in the
+/// transaction of the entry, which does.)
 pub(super) fn after_own_changes(database: &Database, plans: &[(AlterTable, bool)], tx: TxId) -> Result<(), String> {
     if !plans.iter().any(|(plan, _)| needs_rows(plan) || plan.action.leaves_column_only())
         || !rows_go_to_groups(database, tx)
@@ -111,7 +119,7 @@ pub(super) fn after_own_changes(database: &Database, plans: &[(AlterTable, bool)
     {
         return Ok(());
     }
-    let by_a_peer = is_repeated(database) && !crate::replication::Replication::is_local_only();
+    let by_a_peer = database.replication.is_active() && !crate::replication::Replication::is_local_only();
     if !by_a_peer && !takes_a_block(database, plans.iter().map(|(plan, _)| plan), tx) {
         return Ok(());
     }
@@ -201,12 +209,17 @@ async fn in_groups(table: &DbTable, tx: TxId) -> Result<u64, String> {
 
 /// What an action of an `ALTER TABLE` finds before it begins: how many rows
 /// it has to do something about, those that wait in the row files out of the
-/// way of a new layout. `waiting` are the row files' slots.
+/// way of a new layout. `slots` are the row files', dead ones too: how many
+/// of those there are differs from one member of a Raft group to another, so
+/// what is refused or rewritten goes by the rows `tx` sees.
+///
+/// What the leader refuses is not asked again of an entry of its log.
 ///
 /// 0 for a column added that is NULL in every row there is: a group without
 /// it reads so.
-pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &Arc<DbTable>, waiting: u64, tx: TxId) -> Result<u64, String> {
+pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &Arc<DbTable>, slots: u64, tx: TxId) -> Result<u64, String> {
     let name = &plan.table_name;
+    let asked = !applies_an_entry(database, tx);
     match &plan.action {
         AlterAction::AddColumn { name: column, nullable, default, generated, json, .. } => {
             // (`stores_json_whole` has it stored whole here.)
@@ -219,8 +232,17 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
             }
             let expression = default.as_deref().filter(|e| !says_null(Some(*e)));
             let is_null = *nullable && expression.is_none() && generated.is_none();
-            let there = in_groups(table, tx).await? + waiting;
+            // (Where rows stay in the row files, what is there is asked of
+            // those files alone.)
+            if !rows_go_to_groups(database, tx) {
+                if !is_null && in_groups(table, tx).await? + slots > 0 {
+                    return Err(not_in_a_group(name));
+                }
+                return Ok(slots);
+            }
+            let there = seen(table, slots, tx).await?;
             if there > 0
+                && asked
                 && is_repeated(database)
                 && expression.is_some_and(|e| draws(database, e))
             {
@@ -230,13 +252,7 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
                      an UPDATE, then ALTER COLUMN … SET DEFAULT"
                 ));
             }
-            if !rows_go_to_groups(database, tx) {
-                if there > 0 && !is_null {
-                    return Err(not_in_a_group(name));
-                }
-                return Ok(waiting);
-            }
-            if generated.is_some() && !AddedGenerated::computes(column) && there > 0 {
+            if asked && generated.is_some() && !AddedGenerated::computes(column) && there > 0 {
                 return Err(format!(
                     "0A000: adding column \"{column}\", which the server keeps beside another, is not supported on column-only table \
                      \"{name}\" while it has rows"
@@ -250,19 +266,30 @@ pub(super) async fn begin(database: &Arc<Database>, plan: &AlterTable, table: &A
         AlterAction::AlterColumn { detail, .. } if retypes(detail).is_some() => {
             // `USING random()`, computed by each node for itself.
             let using = crate::core::rql::join::find_keyword(detail, "USING", 0).map(|at| &detail[at..]);
-            if is_repeated(database) && using.is_some_and(|e| draws(database, e)) {
+            if asked && is_repeated(database) && using.is_some_and(|e| draws(database, e)) {
                 return Err(format!(
                     "0A000: ALTER COLUMN … TYPE … USING an expression that gives each row another value is not supported on column-only \
                      table \"{name}\" while it is replicated: every node would compute its own"
                 ));
             }
-            Ok(in_groups(table, tx).await? + waiting)
+            let there = seen(table, slots, tx).await?;
+            if there == 0 {
+                // Changed in place then, and an older snapshot may still see
+                // rows of the old type.
+                mark_layout(database, name, table, tx);
+            }
+            Ok(there)
         }
-        AlterAction::AlterColumn { detail, .. } if set_expression::clause(detail).is_some() => {
-            Ok(in_groups(table, tx).await? + waiting)
-        }
-        _ => Ok(waiting),
+        AlterAction::AlterColumn { detail, .. } if set_expression::clause(detail).is_some() => seen(table, slots, tx).await,
+        _ => Ok(slots),
     }
+}
+
+/// The rows `tx` sees in `table`, those that wait in its row files counted
+/// as one.
+async fn seen(table: &DbTable, slots: u64, tx: TxId) -> Result<u64, String> {
+    let waits = slots > 0 && store::stored::any_waiting(table, &table.visibility_now_for(tx)).await.map_err(|e| e.to_string())?;
+    Ok(in_groups(table, tx).await? + u64::from(waits))
 }
 
 fn not_in_a_group(table: &str) -> String {

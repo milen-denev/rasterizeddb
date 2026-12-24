@@ -686,6 +686,109 @@ fn rows_given_a_value_by_a_schema_change_are_named_alike() {
     group.agree("v", "a row table");
 }
 
+/// A schema change in one transaction with changes of the rows: a member,
+/// whose rows may wait where the leader's do not, makes it as the entry's own
+/// transaction and goes on.
+#[test]
+fn a_schema_change_behind_changes_of_waiting_rows() {
+    let mut group = Group::of(3);
+    for (n, alter) in [
+        "ALTER TABLE w ADD COLUMN c INT",
+        "ALTER TABLE w ALTER COLUMN b DROP NOT NULL",
+        "ALTER TABLE w ADD COLUMN c INT DEFAULT 5",
+        "ALTER TABLE w ALTER COLUMN b TYPE BIGINT USING b * 2",
+        "ALTER TABLE w ALTER COLUMN b TYPE TEXT",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table = format!("w{n}");
+        let alter = alter.replace(" w ", &format!(" {table} "));
+        group.run(&format!("CREATE TABLE {table} (a INT, b INT NOT NULL) USING column_only"));
+        group.run(&format!("INSERT INTO {table} SELECT i, i FROM generate_series(1, 200) i"));
+        // Each keeps them elsewhere.
+        group.nodes[2].move_rows(&table);
+        let mut client = group.nodes[0].client();
+        for sql in [
+            "BEGIN",
+            &format!("DELETE FROM {table} WHERE a <= 10"),
+            &format!("UPDATE {table} SET b = 0 WHERE a = 20"),
+            &format!("INSERT INTO {table} (a, b) VALUES (1000, 1)"),
+            &alter,
+            &format!("INSERT INTO {table} (a, b) VALUES (1001, 2)"),
+            &format!("DELETE FROM {table} WHERE a = 30"),
+            "COMMIT",
+        ] {
+            client.ok(sql);
+        }
+        group.pass_on(&alter);
+        group.agree(&table, &alter);
+        assert_eq!(group.nodes[1].rows(&table).len(), 191, "{alter}");
+        group.run(&format!("DELETE FROM {table} WHERE a BETWEEN 40 AND 60"));
+        group.agree(&table, &alter);
+    }
+}
+
+/// How many dead rows a member's row files keep is its own affair: a change
+/// the leader takes on an emptied table is taken by every member.
+#[test]
+fn a_schema_change_of_an_emptied_table_does_not_ask_for_dead_rows() {
+    let mut group = Group::of(2);
+    for (n, (alter, column)) in [
+        ("ALTER TABLE x ADD COLUMN u UUID DEFAULT gen_random_uuid()", "u"),
+        ("ALTER TABLE x ALTER COLUMN b TYPE BIGINT", "b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for full in [true, false] {
+            let table = format!("x{n}{full}");
+            let alter = alter.replace(" x ", &format!(" {table} "));
+            group.run(&format!("CREATE TABLE {table} (a INT, b INT) USING column_only"));
+            group.run(&format!("INSERT INTO {table} SELECT i, i FROM generate_series(1, 10) i"));
+            group.run(&format!("DELETE FROM {table}"));
+            if full {
+                group.run(&format!("VACUUM FULL {table}"));
+            }
+            group.run(&alter);
+            group.run(&format!("INSERT INTO {table} (a, {column}) VALUES (1, NULL)"));
+            group.agree(&table, &alter);
+        }
+    }
+}
+
+/// A time without an offset is another instant in another zone: a member
+/// reads it in the zone of the session that changed the column's type.
+#[test]
+fn a_type_change_is_made_in_the_zone_of_its_session() {
+    let mut group = Group::of(2);
+    for kind in ["", " USING column_only"] {
+        for (n, (from, to, wanted)) in [
+            ("TIMESTAMP", "TIMESTAMPTZ", "2026-01-01 00:00:00+00"),
+            ("TIMESTAMPTZ", "TIMESTAMP", "2026-01-01 18:00:00"),
+            ("TIMESTAMPTZ", "TEXT USING t::text", "2026-01-01 18:00:00+09"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let table = format!("z{n}{}", kind.len());
+            group.run(&format!("CREATE TABLE {table} (a INT, t {from}){kind}"));
+            group.run(&format!("INSERT INTO {table} VALUES (1, '2026-01-01 09:00')"));
+            let mut client = group.nodes[0].client();
+            client.ok("SET TIME ZONE 'Asia/Tokyo'");
+            let alter = format!("ALTER TABLE {table} ALTER COLUMN t TYPE {to}");
+            client.ok(&alter);
+            group.pass_on(&alter);
+            for node in &mut group.nodes {
+                let id = node.id;
+                assert_eq!(node.read(&table), vec![vec![Some("1".to_string()), Some(wanted.to_string())]], "node {id}: {alter}{kind}");
+            }
+            group.run(&format!("UPDATE {table} SET a = 2"));
+            assert_eq!(group.nodes[1].read(&table)[0][0].as_deref(), Some("2"));
+        }
+    }
+}
+
 /// A member copied from the leader while the leader moves its rows and
 /// changes them has each row once, and goes on from there.
 #[cfg(feature = "db_branching")]

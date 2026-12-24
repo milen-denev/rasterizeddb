@@ -771,6 +771,16 @@ pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Res
     Ok(out)
 }
 
+/// Runs a schema change of the log in the zone of the session that made it
+/// (`session_zone::marked`): a time without an offset is another instant in
+/// another one.
+async fn in_its_zone(db: &Arc<Database>, sql: &str, tx: TxId) -> Result<Vec<u8>, String> {
+    use crate::core::statement_clock::{StatementClock, scope};
+    let (sql, zone) = crate::core::session_zone::unmarked(sql);
+    let run = exec(db, sql, Some(tx));
+    if zone.is_utc() { run.await } else { scope(StatementClock { zone, ..StatementClock::starting(None) }, run).await }
+}
+
 /// The highest index applied to `db` (0 for none); makes the table.
 async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
     // IF NOT EXISTS, and read back either way: at a restart the table can be
@@ -1092,7 +1102,7 @@ impl ShardMachine {
                         }
                         Op::Ddl { sql } => {
                             by_value.flush().await?;
-                            exec(&db, sql, Some(tx)).await?;
+                            in_its_zone(&db, sql, tx).await?;
                         }
                     }
                 }

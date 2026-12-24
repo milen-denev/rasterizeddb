@@ -121,6 +121,18 @@ pub fn may_set_expression(table: &str) -> Result<(), String> {
     all_know().map_err(|why| format!("0A000: ALTER COLUMN … SET EXPRESSION on \"{table}\" is not supported yet: {why}"))
 }
 
+/// Whether a column of `table` may be given another type in a session whose
+/// time zone is not UTC: 1.2.9 has no zone to read the times in, and would
+/// keep other instants. Asked where the statement is given.
+pub fn may_change_type_in_a_zone(table: &str) -> Result<(), String> {
+    if !super::capture::active() || super::ownership::is_replica() {
+        return Ok(());
+    }
+    all_know().map_err(|why| {
+        format!("0A000: ALTER COLUMN … TYPE on \"{table}\" in a session whose TimeZone is not UTC is not supported yet: {why}")
+    })
+}
+
 /// Whether this member may keep the rows of its column-only tables where it
 /// likes. Beside a member of an older release they stay in the row files,
 /// where that one looks for them.
