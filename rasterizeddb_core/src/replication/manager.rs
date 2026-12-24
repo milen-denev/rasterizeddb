@@ -725,7 +725,7 @@ impl Replication {
     /// no write-ahead log, and nobody to ask how a transaction ended. For an
     /// in-memory database, and for tests of the pieces.
     pub fn open_storage(&self, dir: Option<&std::path::Path>) -> std::io::Result<()> {
-        self.open_storage_logged(dir, None, &|_| false)
+        self.open_storage_logged(dir, None, &|_| Ok(false))
     }
 
     /// Opens the log and the applied-position state, and settles what a crash
@@ -739,8 +739,10 @@ impl Replication {
     /// written ahead of the commit they describe (see [`ReplicationLog`] and
     /// [`AppliedState`]), so each may end in an entry whose transaction never
     /// committed. They are decided here, once, at the first open after the
-    /// crash: an aborted transaction's id is eventually forgotten and reads as
-    /// committed from then on.
+    /// crash. `committed` answers by what is on disk
+    /// (`TransactionManager::recorded_outcome`): in memory an aborted
+    /// transaction's id is eventually forgotten and reads as committed. Its
+    /// error is this open's.
     ///
     /// Opening twice is opening once: a `REPLICATION ENABLE` after the server
     /// start finds the storage as the start left it.
@@ -748,7 +750,7 @@ impl Replication {
         &self,
         dir: Option<&std::path::Path>,
         wal: Option<Arc<crate::core::wal::Wal>>,
-        committed: &dyn Fn(TxId) -> bool,
+        committed: &dyn Fn(TxId) -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
         let mut storage = self.storage.lock();
         let wanted = dir.map(std::path::Path::to_path_buf);
@@ -777,8 +779,14 @@ impl Replication {
             self.stamp_tables(&[table], hlc, node);
         }
         let mut voided = 0usize;
-        for (origin, seq, tx) in log.take_undecided() {
-            if committed(tx) {
+        // All asked before any is voided: an error leaves the log as it was.
+        let undecided = log
+            .take_undecided()
+            .into_iter()
+            .map(|(origin, seq, tx)| Ok((origin, seq, committed(tx)?)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for (origin, seq, committed) in undecided {
+            if committed {
                 log.confirm(seq);
             } else {
                 voided += 1;

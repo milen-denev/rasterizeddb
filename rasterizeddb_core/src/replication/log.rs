@@ -1534,18 +1534,18 @@ impl AppliedState {
     /// about transactions: an intent whose transaction would have to be asked
     /// about counts as not applied.
     pub fn open(dir: &Path) -> io::Result<AppliedState> {
-        Self::open_logged(dir, None, &|_| false)
+        Self::open_logged(dir, None, &|_| Ok(false))
     }
 
     /// Opens the state in `dir` and settles what a crash left.
     ///
     /// `committed` answers for a transaction id of this database. Every
-    /// intent still standing is decided by it, once, here: before anything
-    /// can forget how that transaction ended.
+    /// intent still standing is decided by it, once, here. Its error is this
+    /// open's, with the intents left standing.
     pub fn open_logged(
         dir: &Path,
         wal: Option<Arc<Wal>>,
-        committed: &dyn Fn(u64) -> bool,
+        committed: &dyn Fn(u64) -> io::Result<bool>,
     ) -> io::Result<AppliedState> {
         let path = dir.join(STATE_FILE);
         let mut handle = OpenOptions::new()
@@ -1697,7 +1697,14 @@ impl AppliedState {
                 }
                 // A record tried twice has two intents from one position; at
                 // most one of their transactions committed.
-                match steps.iter().find(|i| i.tx == 0 || committed(i.tx)) {
+                let mut done = None;
+                for step in &steps {
+                    if step.tx == 0 || committed(step.tx)? {
+                        done = Some(step);
+                        break;
+                    }
+                }
+                match done {
                     Some(step) => {
                         position = step.seq;
                         moved = true;
@@ -2428,7 +2435,7 @@ mod tests {
             }
             let state = AppliedState::open_logged(dir.path(), None, &|tx| {
                 assert_eq!(tx, 900);
-                committed
+                Ok(committed)
             })
             .unwrap();
             assert_eq!(state.high_water(1), if committed { 5 } else { 4 });
@@ -2440,6 +2447,22 @@ mod tests {
                 AppliedState::open_logged(dir.path(), None, &|_| panic!("already settled")).unwrap();
             assert_eq!(state.high_water(1), if committed { 5 } else { 4 });
         }
+    }
+
+    /// How its transaction ended cannot be read: the open fails, and leaves
+    /// the question for one that can.
+    #[test]
+    fn a_position_whose_transaction_cannot_be_asked_about_is_left_open() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let state = AppliedState::open(dir.path()).unwrap();
+            state.record(1, 4).unwrap();
+            state.begin(1, 5, 900).unwrap();
+            state.flush().unwrap();
+        }
+        assert!(AppliedState::open_logged(dir.path(), None, &|_| Err(io::Error::other("unread"))).is_err());
+        let state = AppliedState::open_logged(dir.path(), None, &|tx| Ok(tx == 900)).unwrap();
+        assert_eq!(state.high_water(1), 5);
     }
 
     /// Several records share one sync. A cut part-way through leaves the
@@ -2461,7 +2484,7 @@ mod tests {
                 state.flush().unwrap();
             }
             // Outcomes are logged in order, so the durable ones are a prefix.
-            let state = AppliedState::open_logged(dir.path(), None, &|tx| tx - 900 <= durable).unwrap();
+            let state = AppliedState::open_logged(dir.path(), None, &|tx| Ok(tx - 900 <= durable)).unwrap();
             let expected = match durable {
                 // 902 committed carries the step no transaction stands behind.
                 2 => 7,
