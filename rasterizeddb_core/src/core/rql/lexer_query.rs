@@ -644,9 +644,10 @@ fn parse_select_items(
         }
 
         // `lag(n) OVER (ORDER BY id) IS NULL`: a condition around the call.
-        if let Some((test, alias)) = null_test_item(item)
-            && !crate::core::rql::window::window_calls(&test).is_empty()
-            && let Some(outcome) = crate::core::rql::window::parse_around(&test, alias, schema)
+        let null_test = null_test_item(item);
+        if let Some((test, alias)) = &null_test
+            && !crate::core::rql::window::window_calls(test).is_empty()
+            && let Some(outcome) = crate::core::rql::window::parse_around(test, alias.clone(), schema)
         {
             let spec = outcome?;
             out.push(SelectItem::Window {
@@ -662,7 +663,7 @@ fn parse_select_items(
         // in a column named `IS`. It is answered as the CASE it means, by the
         // expression evaluator, which reads a path's NULL as PostgreSQL does.
         // Over an aggregate (`sum(v) IS NULL`) the computed path reads it.
-        if let Some((test, alias)) = null_test_item(item).filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
+        if let Some((test, alias)) = null_test.filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
             // `a = 1 AND b IS NULL` can be NULL, which the CASE is not.
             let joined = if crate::core::rql::expr::joins_conditions(&test) {
                 crate::core::rql::join::comparison_value(&test, schema)?

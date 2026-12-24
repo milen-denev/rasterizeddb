@@ -27,13 +27,16 @@ pub(crate) fn rewrite(database: &Database, sql: &str) -> Option<String> {
     if !typeof_call && !casts {
         return None;
     }
+    let table = |name: &str| wire_types::table(database, name);
+    let names = !crate::pgwire::keeps_oids();
     if casts
         && ["INSERT", "UPDATE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql.trim_start(), w))
-        && let Some(sql) = into_texts(sql, &|table| text_columns(database, table))
+        && let Some(put) = into_texts(sql, &|table| text_columns(database, table))
     {
-        return Some(sql);
+        // Its `RETURNING` may have one to tell too.
+        return written(&put, &table, names).or(Some(put));
     }
-    written(sql, &|name| wire_types::table(database, name), !crate::pgwire::keeps_oids())
+    written(sql, &table, names)
 }
 
 /// The columns of the table `name`, in order, each with whether it is a text.
