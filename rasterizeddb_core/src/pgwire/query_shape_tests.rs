@@ -428,3 +428,40 @@ async fn correlated_subqueries_beside_groups_and_windows() {
     check("correlated_subqueries_beside_groups_and_windows", CORRELATED_SUBQUERIES_BESIDE_GROUPS_AND_WINDOWS_SETUP, CORRELATED_SUBQUERIES_BESIDE_GROUPS_AND_WINDOWS, CORRELATED_SUBQUERIES_BESIDE_GROUPS_AND_WINDOWS_REFUSED).await;
 }
 
+/// The answers stay where fewer outer rows and fewer rows of a `WITH` item are read: before a `RIGHT` or `FULL` join, by a parenthesised `ON`, under a column list.
+const CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_SETUP: &[&str] = &[
+    "CREATE TABLE ka (id int PRIMARY KEY, v int, d date, n numeric)",
+    "INSERT INTO ka SELECT g, g % 7, date '2026-01-01' + g % 40, g % 9 + 0.5 FROM generate_series(1, 400) g",
+    "CREATE TABLE kb (id int, a int, w int, d date)",
+    "INSERT INTO kb SELECT g, g % 200, g % 11, date '2026-01-01' + g % 30 FROM generate_series(1, 600) g",
+    "CREATE TABLE kc (id int, c int)",
+    "INSERT INTO kc VALUES (3, 1), (5, 2), (900, 3), (NULL, 4)",
+];
+const CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS: &[Answer] = &[
+    ("SELECT ka.id, (SELECT count(*) FROM kb x WHERE x.a = ka.id) AS n FROM ka RIGHT JOIN kc ON kc.id = ka.id WHERE ka.v = 5 ORDER BY 1, 2", "5|3"),
+    ("SELECT ka.id, kc.c, (SELECT count(*) FROM kb x WHERE x.a = ka.id) AS n FROM ka RIGHT JOIN kc ON kc.id = ka.id WHERE ka.id IS NULL ORDER BY 1, 2", "NULL|3|0 / NULL|4|0"),
+    ("SELECT ka.id, kc.c, (SELECT count(*) FROM kb x WHERE x.a = ka.id) AS n FROM ka RIGHT JOIN kc ON kc.id = ka.id WHERE ka.v = 5 OR ka.v IS NULL ORDER BY 1, 2", "5|2|3 / NULL|3|0 / NULL|4|0"),
+    ("SELECT ka.id, kc.c, (SELECT max(x.w) FROM kb x WHERE x.a = ka.id) AS n FROM ka FULL JOIN kc ON kc.id = ka.id WHERE ka.id IN (3, 5, 7) ORDER BY 1, 2", "3|1|7 / 5|2|9 / 7|NULL|9"),
+    ("SELECT ka.id, kc.c, (SELECT max(x.w) FROM kb x WHERE x.a = ka.id) AS n FROM ka FULL JOIN kc ON kc.id = ka.id WHERE 4 IN (4, ka.id) AND kc.c > 2 ORDER BY 1, 2", "NULL|3|NULL / NULL|4|NULL"),
+    ("SELECT ka.id, kc.c, l.n FROM ka LEFT JOIN LATERAL (SELECT count(*) AS n FROM kb x WHERE x.a = ka.id) l ON true FULL JOIN kc ON kc.c = l.n WHERE ka.id BETWEEN 1 AND 3 ORDER BY 1, 2", "1|3|3 / 2|3|3 / 3|3|3"),
+    ("SELECT ka.id, kb.w, (SELECT count(*) FROM kc WHERE kc.id = ka.v AND kc.c < kb.w) AS n FROM ka JOIN kb ON (ka.id = kb.a) WHERE ka.id = 3 ORDER BY 1, 2", "3|3|1 / 3|5|1 / 3|7|1"),
+    ("SELECT ka.id, kb.w, (SELECT count(*) FROM kc WHERE kc.id = ka.v AND kc.c < kb.w) AS n FROM ka JOIN kb ON ((ka.id = kb.a) AND (kb.w IN (1, 2, 3))) WHERE ka.id < 9 ORDER BY 1, 2", "1|1|0 / 1|3|0 / 2|2|0 / 3|3|1 / 8|1|0"),
+    ("SELECT ka.id, kb.w, (SELECT sum(kc.c) FROM kc WHERE kc.id = ka.v) AS n FROM ka JOIN kb ON (ka.id = abs(kb.a)) WHERE kb.w = 4 AND ka.id < 30 ORDER BY 1, 2", "2|4|NULL / 4|4|NULL / 11|4|NULL / 13|4|NULL / 15|4|NULL / 22|4|NULL / 24|4|1 / 26|4|2"),
+    ("WITH w (k, x) AS (SELECT id, v FROM ka) SELECT x FROM w WHERE k = 7", "0"),
+    ("WITH w (id, v) AS (SELECT v, id FROM ka) SELECT id, v FROM w WHERE id = 6 AND v < 20 ORDER BY v", "6|6 / 6|13"),
+    ("WITH w (k) AS (SELECT a, w FROM kb) SELECT k, w FROM w WHERE k = 7 ORDER BY w", "7|0 / 7|7 / 7|9"),
+    ("WITH w (k, m) AS (SELECT a, max(w) FROM kb GROUP BY a) SELECT m FROM w WHERE k = 7", "9"),
+    ("WITH w (k, x) AS (SELECT id, v FROM ka UNION ALL SELECT id, w FROM kb) SELECT k, x FROM w WHERE k = 7 ORDER BY x", "7|0 / 7|7"),
+    ("WITH w (k, r) AS (SELECT a, row_number() OVER (PARTITION BY a ORDER BY id) FROM kb) SELECT count(*), sum(k) FROM w WHERE r = 1", "200|19900"),
+    ("WITH w (d, n) AS (SELECT d, count(*) FROM kb GROUP BY d) SELECT ka.id, w.n FROM ka JOIN w ON w.d = ka.d WHERE ka.d = '2026-01-05' AND ka.id < 90 ORDER BY 1", "4|20 / 44|20 / 84|20"),
+    ("WITH w AS (SELECT d, a FROM kb) SELECT count(*) FROM w WHERE d = DATE '2026-01-05'", "20"),
+    ("WITH w AS (SELECT n, id FROM ka) SELECT id FROM w WHERE n = 3.50 AND id < 40 ORDER BY id", "3 / 12 / 21 / 30 / 39"),
+    ("SELECT s.d, x.n FROM (SELECT DISTINCT d FROM ka WHERE id < 4) s JOIN (SELECT d, count(*) AS n FROM kb GROUP BY d) x ON x.d = s.d ORDER BY 1", "2026-01-02|20 / 2026-01-03|20 / 2026-01-04|20"),
+];
+const CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_REFUSED: &[Refusal] = &[];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conditions_that_narrow_what_a_subquery_or_with_reads() {
+    check("conditions_that_narrow_what_a_subquery_or_with_reads", CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_SETUP, CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS, CONDITIONS_THAT_NARROW_WHAT_A_SUBQUERY_OR_WITH_READS_REFUSED).await;
+}
+

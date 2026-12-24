@@ -2888,7 +2888,13 @@ async fn materialize_inner(
         // `WITH r AS (SELECT …, row_number() OVER (…) AS rn FROM t) SELECT …
         // FROM r WHERE rn = 1`: only the rows the query reads are built
         // (`derived_pushdown`).
-        if !modifies && def.columns.is_none() {
+        // (With a column list, the body read under the names it gives.)
+        let named = match &def.columns {
+            _ if modifies => None,
+            None => Some((body.clone(), 0)),
+            Some(columns) => crate::core::rql::derived_pushdown::with_names(&body, columns),
+        };
+        if let Some((named, listed)) = named {
             const MARKER: &str = "__rdb_with_item";
             let marked = replace_relation_references(&rewritten, &def.name, MARKER);
             let quoted = format!("\"{}\"", def.name).to_ascii_lowercase();
@@ -2897,10 +2903,15 @@ async fn materialize_inner(
                 .any(|later| later.body.to_ascii_lowercase().contains(&def.name.to_ascii_lowercase()))
                 || rewritten.to_ascii_lowercase().contains(&quoted);
             if !elsewhere {
-                if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &body) {
+                if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &named) {
                     body = cut;
-                } else if let Some(keyed) = crate::core::rql::derived_pushdown::keyed_with(&marked, MARKER, &body, database) {
-                    body = keyed;
+                } else if let Some(keyed) = crate::core::rql::derived_pushdown::keyed_with(&marked, MARKER, &named, database) {
+                    // Its own select list again: only what follows changed.
+                    match keyed.strip_prefix(&named[..listed]) {
+                        Some(_) if listed == 0 => body = keyed,
+                        Some(rest) => body = format!("{}{rest}", &body[..body.len() - (named.len() - listed)]),
+                        None => {}
+                    }
                 }
             }
         }

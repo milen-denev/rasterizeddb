@@ -30,7 +30,7 @@
 //!   every window `PARTITION BY` it (a filter on a partition's key removes
 //!   whole partitions, and numbers the rest as before);
 //! - the column must be one whose `IN` inside the body compares as the
-//!   statement compares it outside: a `uuid`, an integer or text of a real
+//!   statement compares it outside: a `uuid`, an integer, a date or text of a real
 //!   relation, never `character(n)` (its padded comparison is not text's);
 //!   for a join's keys, both sides of one kind, and text only under one
 //!   collation on both (a case-insensitive key against a binary column
@@ -745,6 +745,41 @@ pub(crate) fn first_rows_of_with(statement: &str, marker: &str, body: &str) -> O
     first_rows_only(statement, start, end, body, &alias)
 }
 
+/// The `WITH` body `body` with its first outputs named as the item's column
+/// list `names` says (`WITH w (a, b) AS (SELECT x, y …)`), and where its
+/// select list ends in it: what follows is the body's own text. `None` where
+/// an output is not one item (`*`), or its name is read in the body.
+pub(crate) fn with_names(body: &str, names: &[String]) -> Option<(String, usize)> {
+    let list = crate::core::rql::cte::select_list_of(body)?;
+    let items = crate::core::sql_scan::split_top_level(list_without_distinct(list)?, b',');
+    // An `ORDER BY` reads an output's name first.
+    if names.len() > items.len()
+        || items.iter().any(|item| item.ends_with('*'))
+        || ["ORDER", "GROUP"].iter().any(|word| find_keyword(body, word, 0).is_some())
+    {
+        return None;
+    }
+    let start = items.first()?.as_ptr() as usize - body.as_ptr() as usize;
+    let last = items.last()?;
+    let end = last.as_ptr() as usize - body.as_ptr() as usize + last.len();
+    let mut out = body[..start].to_string();
+    for (n, item) in items.iter().enumerate() {
+        if n > 0 {
+            out.push_str(", ");
+        }
+        match names.get(n) {
+            Some(name) => {
+                let (expression, _) = crate::core::rql::join::split_expr_alias(item);
+                out.push_str(&format!("{} AS {}", expression.trim(), crate::core::rql::collation::ident(name)));
+            }
+            None => out.push_str(item),
+        }
+    }
+    let listed = out.len();
+    out.push_str(&body[end..]);
+    Some((out, listed))
+}
+
 /// The body of a `WITH` item read by its key (`WITH w AS (SELECT * FROM big)
 /// SELECT … FROM w WHERE id = 7`) for the rows of that key: the item was
 /// copied whole for one of them. `statement` and `marker` as
@@ -1316,7 +1351,7 @@ async fn values_of(
         let ty = match kind {
             Kind::Integer => DbType::I64,
             Kind::Uuid => DbType::UUID,
-            Kind::Text(_) => return None,
+            Kind::Text(_) | Kind::Date => return None,
         };
         for element in text.strip_prefix('{')?.strip_suffix('}')?.split(',').filter(|e| !e.is_empty() && *e != "NULL") {
             if !element.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
@@ -1411,6 +1446,7 @@ const AFTER_ITEM: &[&str] = &[
 pub(crate) enum Kind {
     Uuid,
     Integer,
+    Date,
     /// Text that is not `character(n)`, under its collation's strength.
     Text(crate::core::rql::collation::Strength),
 }
@@ -1421,6 +1457,7 @@ fn kind_of(field: &crate::core::row::schema::SchemaField, fields: &[crate::core:
     use crate::core::rql::type_modifier::TextTypmod;
     match field.db_type {
         DbType::UUID => Some(Kind::Uuid),
+        DbType::DATE => Some(Kind::Date),
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 => Some(Kind::Integer),
         DbType::STRING if !field.json_text && !matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_))) => {
             Some(Kind::Text(crate::core::rql::collation::of(&field.name, fields)))
@@ -1469,11 +1506,17 @@ fn of_body_column<T>(body: &str, expression: &str, database: &Arc<Database>, rea
 
 /// A join key's text as the literal it is compared as, for the exact
 /// types whose text reads back as the same value: a quoted `uuid` or text,
-/// an integer's digits. `None` for any other type, or a text that is not
+/// an integer's digits, a date. `None` for any other type, or a text that is not
 /// one of its values.
 fn key_literal(ty: &DbType, text: &str) -> Option<String> {
     match ty {
         DbType::UUID | DbType::STRING => Some(crate::core::value_codec::quote_sql(text)),
+        // (As every `DateStyle` reads it: `2026-01-31`.)
+        DbType::DATE => {
+            let b = text.as_bytes();
+            let iso = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+            iso.then(|| crate::core::value_codec::quote_sql(text))
+        }
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 => {
             let digits = text.strip_prefix('-').unwrap_or(text);
             (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| text.to_string())
@@ -1842,6 +1885,19 @@ mod tests {
             "INSERT INTO w SELECT * FROM __m WHERE rn = 1",
         ] {
             assert_eq!(first_rows_of_with(sql, m, RANKED), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_column_list_names_the_outputs() {
+        let named = |body: &str, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            with_names(body, &names).map(|(text, listed)| (text[..listed].to_string(), text[listed..].to_string()))
+        };
+        let parts = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(named("SELECT b, a AS x, c FROM t WHERE a > 1", &["a", "b"]), parts("SELECT b AS a, a AS b, c", " FROM t WHERE a > 1"));
+        for body in ["SELECT * FROM t", "SELECT a, b FROM t ORDER BY a", "SELECT a FROM t"] {
+            assert_eq!(named(body, &["a", "b"]), None, "{body}");
         }
     }
 

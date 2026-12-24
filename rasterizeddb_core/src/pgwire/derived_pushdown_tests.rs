@@ -418,4 +418,15 @@ async fn conditions_are_asked_while_the_table_is_built() {
         both(&db, &mut s, &sql).await;
         assert_eq!(take(&hook).is_some(), taken, "{sql}");
     }
+    // A `WITH` item under the names its column list gives.
+    for (alias, body, taken) in [
+        ("cq8", "SELECT d.id, d.color FROM dp_variants AS d", true),
+        ("cq9", "SELECT * FROM dp_variants", false),
+    ] {
+        let hook = format!("{alias}:with");
+        take(&hook);
+        let sql = format!("WITH w (k, c) AS ({body}) SELECT count(*), max({alias}.c::text) FROM w {alias} WHERE {alias}.k = 3");
+        both(&db, &mut s, &sql).await;
+        assert_eq!(take(&hook).is_some(), taken, "{sql}");
+    }
 }
