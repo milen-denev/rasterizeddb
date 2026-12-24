@@ -1616,8 +1616,9 @@ impl<'a> Reader<'a> {
         self.paren(lo) || (self.is(lo, "ROW") && self.paren(lo + 1))
     }
 
-    /// Refuses two written rows that do not have as many values as each other.
-    fn same_length(&self, left: (usize, usize), right: (usize, usize)) {
+    /// Refuses two written rows that do not have as many values as each other,
+    /// and two of none where an operator `compares` them.
+    fn same_length(&self, left: (usize, usize), right: (usize, usize), compares: bool) {
         let values = |(lo, hi): (usize, usize)| {
             let fields = self.split(if self.paren(lo) { lo + 1 } else { lo + 2 }, hi - 1);
             // (`ROW(t.*)` has more than are written.)
@@ -1631,7 +1632,7 @@ impl<'a> Reader<'a> {
         let (Some(left), Some(right)) = (values(left), values(right)) else { return };
         if left != right {
             refuse("42601", UNEQUAL_ROWS.to_string());
-        } else if left == 0 {
+        } else if left == 0 && compares {
             refuse("0A000", "cannot compare rows of zero length".to_string());
         }
     }
@@ -1646,7 +1647,7 @@ impl<'a> Reader<'a> {
         let right = if operator(i + 1) { i + 2 } else { i + 1 };
         let (Some(left), Some(right)) = (self.row_before(i), self.row_after(right)) else { return };
         if self.is_written(left.0) && self.is_written(right.0) {
-            self.same_length(left, right);
+            self.same_length(left, right, true);
             return;
         }
         self.as_records(left, right, named, edits);
@@ -1660,7 +1661,7 @@ impl<'a> Reader<'a> {
         }
         let (Some(left), Some(right)) = (self.row_before(i), self.row_after(at + 2)) else { return };
         if self.is_written(left.0) && self.is_written(right.0) {
-            self.same_length(left, right);
+            self.same_length(left, right, false);
         }
         self.as_records(left, right, named, edits);
     }

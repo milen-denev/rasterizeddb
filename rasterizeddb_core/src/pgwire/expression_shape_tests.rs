@@ -729,6 +729,7 @@ const ROW_USES: &[Answer] = &[
     ("SELECT v.x FROM (VALUES (ROW(1, 2)), (ROW(3, 4))) AS v(x)", "(1,2) / (3,4)"),
     ("SELECT (1, 2)::text = '(1,2)'", "t"),
     ("SELECT (ROW(1, 2)).*", "1|2"),
+    ("SELECT ROW() IS DISTINCT FROM ROW()", "f"),
     ("SELECT u.id FROM u WHERE u IS DISTINCT FROM ROW(1, 1, 5, 'p'::text) ORDER BY 1", "2 / 3 / 4"),
     ("SELECT count(*) FROM u WHERE u = ROW(1, 1, 5, 'p'::text)", "1"),
     ("SELECT id FROM u WHERE u > ROW(2, 1, 5, 'p'::text) AND id < 9 ORDER BY id", "2 / 3 / 4"),
@@ -749,6 +750,7 @@ const ROWS_REFUSED: &[Refusal] = &[
     ("SELECT id FROM u WHERE (id, 2) = (1, 2, 3)", "42601", "unequal number of entries in row expressions"),
     ("SELECT id FROM u WHERE (id, 2) IN ((1, 2, 3))", "42601", "unequal number of entries in row expressions"),
     ("SELECT (ROW(1, 2)).f3", "42703", r#"could not identify column "f3" in record data type"#),
+    ("SELECT ROW() = ROW()", "0A000", "cannot compare rows of zero length"),
 ];
 const ROW_TYPES: &[Types] = &[
     ("SELECT ROW(1, 'a'), (a, b), t, t::text FROM t", &[2249, 2249, 2249, 25]),
