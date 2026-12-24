@@ -1488,8 +1488,8 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
 }
 
 /// The type an element of the array `base` evaluates to is read back as:
-/// a typed array column's element type, or `ARRAY[…]`'s elements' shared
-/// one; `None` (text) for anything else, whose elements are text.
+/// a typed array column's element type, `ARRAY[…]`'s elements' shared
+/// one, or that of a call that keeps one; `None` (text) for anything else, whose elements are text.
 fn subscript_element(base: &Expr) -> Option<DbType> {
     use crate::core::rql::type_modifier::TextTypmod;
     match base {
@@ -1525,10 +1525,11 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
             let widest = if first == DbType::I64 { constructed_element(elements.iter()).map(DbType::from_byte) } else { None };
             crate::core::value_codec::element_read_type(&widest.unwrap_or(first))
         }
-        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), _) => typed_array_element(base)
+        // A cast, arrays joined (`a || b`, as the arrays of a table's partitions
+        // are), a choice: described by that type, and so read as it.
+        _ => typed_array_element(base)
             .map(DbType::from_byte)
             .and_then(|t| crate::core::value_codec::element_read_type(&t)),
-        _ => None,
     }
 }
 

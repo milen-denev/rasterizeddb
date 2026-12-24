@@ -709,6 +709,7 @@ const ROW_USES: &[Answer] = &[
     ("SELECT count(u) OVER () FROM u", "4 / 4 / 4 / 4"),
     ("SELECT to_json(ARRAY[ROW(1, 2), ROW(3, NULL)])", r#"[{"f1":1,"f2":2},{"f1":3,"f2":null}]"#),
     ("SELECT (array_agg(ROW(a, b) ORDER BY id))[1] FROM t", "(10,x)"),
+    ("SELECT (array_agg(a ORDER BY id))[1] + 1, (ARRAY[1, 2] || 5)[3] + 1, (coalesce(ARRAY[1.5], '{}'))[1] * 2 FROM t", "11|6|3.0"),
     ("SELECT x FROM (SELECT array_agg(ROW(a, ok) ORDER BY id) AS x FROM t) s", r#"{"(10,t)","(20,f)","(,)","(10,t)"}"#),
     ("WITH c AS MATERIALIZED (SELECT array_agg(u ORDER BY id) AS x FROM u) SELECT x, to_json(x) FROM c", r#"{"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)","(4,9,8,s)"}|[{"id":1,"tid":1,"v":5,"w":"p"},{"id":2,"tid":1,"v":6,"w":"q"},{"id":3,"tid":2,"v":7,"w":"r"},{"id":4,"tid":9,"v":8,"w":"s"}]"#),
     ("WITH c AS MATERIALIZED (SELECT id, u FROM u) SELECT u, to_json(c.u) FROM c ORDER BY id", r#"(1,1,5,p)|{"id":1,"tid":1,"v":5,"w":"p"} / (2,1,6,q)|{"id":2,"tid":1,"v":6,"w":"q"} / (3,2,7,r)|{"id":3,"tid":2,"v":7,"w":"r"} / (4,9,8,s)|{"id":4,"tid":9,"v":8,"w":"s"}"#),
