@@ -5172,7 +5172,6 @@ async fn tuples_of_insert(
 /// is, over all of its rows.
 pub(super) struct Copied {
     table: String,
-    all: Triggers,
     columns: Vec<String>,
     rows: HeldWire,
 }
@@ -5188,7 +5187,7 @@ impl Copied {
         let probe = format!("INSERT INTO {} DEFAULT VALUES", quote_ident(table));
         match firing(database, state, &probe).await {
             Some(Firing::Table { event: Event::Insert, table, triggers: Ok(all) }) if !all.is_empty() => {
-                Some(Copied { table, all, columns, rows: HeldWire::new(database) })
+                Some(Copied { table, columns, rows: HeldWire::new(database) })
             }
             _ => None,
         }
@@ -5223,7 +5222,18 @@ impl Copied {
     /// Writes the rows, in the transaction open, by a statement that begins
     /// with `head` (`INSERT INTO t (…) VALUES `): how many were written.
     pub(super) async fn write(self, database: &Arc<Database>, state: &mut SessionState, head: &str) -> io::Result<Result<u64, Failure>> {
-        let Copied { table, all, columns, rows } = self;
+        let Copied { table, columns, rows } = self;
+        // Read again: the client may have taken long to send the rows, and
+        // no lock kept a trigger from being made or dropped meanwhile.
+        let probe = format!("INSERT INTO {} DEFAULT VALUES", quote_ident(&table));
+        let all = match firing(database, state, &probe).await {
+            Some(Firing::Table { triggers: Ok(now), .. }) if !now.is_empty() => now,
+            Some(Firing::Table { triggers: Err(e), .. }) => return Ok(Err(e)),
+            _ => {
+                let message = format!("the triggers of \"{table}\" were dropped while this COPY ran: run it again");
+                return Ok(Err(("40001".into(), message)));
+            }
+        };
         // (Read for what it says of the statement, not for its values.)
         let stmt = format!("{head}({})", vec!["NULL"; columns.len()].join(", "));
         let was_internal = std::mem::replace(&mut state.view_internal, true);
