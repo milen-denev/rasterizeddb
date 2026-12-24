@@ -4588,6 +4588,17 @@ fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String
         .collect())
 }
 
+/// `error`, the latest failure of a shape, for the running session: a role
+/// that is not a superuser reads that of its own statement alone, and of
+/// another's the code beside it.
+#[cfg(feature = "query_stats")]
+fn error_shown(error: String, of: &str) -> String {
+    match crate::core::cancel::viewer() {
+        Some(v) if !v.superuser && v.user != of => String::new(),
+        _ => error,
+    }
+}
+
 /// One row per statement shape, the most expensive in total first.
 #[cfg(feature = "query_stats")]
 fn query_stats(database: &str) -> Result<Vec<Row>, String> {
@@ -4617,7 +4628,7 @@ fn query_stats(database: &str) -> Result<Vec<Row>, String> {
                 Cell::Text(agg.query),
                 Cell::Text(agg.database),
                 Cell::Text(agg.last_sqlstate),
-                Cell::Text(agg.last_error),
+                Cell::Text(error_shown(agg.last_error, &agg.last_error_of)),
             ])
         })
         .collect())
@@ -4733,12 +4744,15 @@ mod tests {
                 assert!(!may_see("shop", "other", Some("alice")), "another database's");
                 assert!(may_see("shop", "shop", None), "a statement with no role recorded, in its own database");
                 assert!(!may_see("shop", "other", None));
+                assert_eq!(error_shown("no".into(), "alice"), "no");
+                assert_eq!(error_shown("no".into(), "bob"), "", "another role's error");
             })
             .await;
         let root = Viewer { user: "root".into(), superuser: true };
         VIEWER
             .scope(root, async {
                 assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
+                assert_eq!(error_shown("no".into(), "bob"), "no");
             })
             .await;
         assert!(may_see("shop", "shop", Some("bob")));

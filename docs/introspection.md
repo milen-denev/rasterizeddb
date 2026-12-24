@@ -355,6 +355,10 @@ started_at | duration_ms | rows | rows_scanned | materialised | materialised_ms 
 queryid | calls | total_ms | mean_ms | min_ms | max_ms | stddev_ms | rows | rows_scanned | materialised | materialised_ms | errors | last_seen | statement
 ```
 
+`SHOW QUERY STATS` ends with `database`, `last_sqlstate` and `last_error`: the
+code and the message of the shape's latest failure. A role that is not a
+superuser reads the message only of a failure of its own.
+
 ### `rows_scanned` says *why* — when the statement is scan-bound
 
 `rows` is what the client received. `rows_scanned` is what the scan had to look
