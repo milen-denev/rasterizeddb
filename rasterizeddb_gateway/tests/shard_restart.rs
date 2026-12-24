@@ -626,6 +626,20 @@ async fn a_listen_is_in_force_when_it_is_answered() {
     ask(&mut a, &[], &"A".repeat(20)).await;
 }
 
+/// Waits until so many sessions have what goes with the shard's restart.
+async fn pinned_are(c: &Cluster, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let said = format!("\"pinned\":{n},");
+    loop {
+        let status = tokio::task::block_in_place(|| c.hold("GET", ""));
+        if status.contains(&said) || status.contains(&said.replace(',', "}")) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not {n}: {status}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The session is told that what it had is gone, without asking for
 /// anything, and its connection ends.
 async fn told_of_its_loss(s: &mut tokio::net::TcpStream) {
@@ -677,6 +691,9 @@ async fn a_session_is_what_it_was_or_is_told_after_a_restart() {
     ask(&mut dropped, &simple("SELECT pg_advisory_lock(8)"), "TDCZ").await;
     ask(&mut dropped, &simple("SELECT pg_advisory_unlock(8)"), "TDCZ").await;
 
+    // What a hold says of them: a report is taken in just after its answer.
+    pinned_are(&c, 3).await;
+
     tokio::task::block_in_place(|| c.restart_shard());
 
     for s in [&mut temp, &mut lock, &mut cursor] {
@@ -688,6 +705,7 @@ async fn a_session_is_what_it_was_or_is_told_after_a_restart() {
         ask(s, &both, "CZCZ").await;
     }
     assert_eq!(count(&admin).await, pooled.len(), "each row once");
+    pinned_are(&c, 0).await;
     assert_eq!(ask(&mut set, &simple("SELECT current_setting('app.org')"), "TDCZ").await, ["o'neil=7"]);
     assert_eq!(ask(&mut set, &simple("SELECT current_setting('app.unit')"), "TDCZ").await, ["kept"]);
     assert_eq!(ask(&mut set, &simple("EXECUTE q(41)"), "TDCZ").await, ["42"]);
@@ -731,6 +749,8 @@ async fn a_session_goes_on_without_its_state_when_told_to() {
     let mut c = Cluster::start_with("keep", core, &["--session-state-lost", "keep"]);
     let mut s = raw(&c).await;
     ask(&mut s, &simple("CREATE TEMP TABLE tt (a INT)"), "CZ").await;
+    let status = c.hold("GET", "");
+    assert!(status.contains("\"pinned\":null"), "nobody asks: {status}");
     tokio::task::block_in_place(|| c.restart_shard());
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(ask(&mut s, &simple("SELECT 7"), "TDCZ").await, ["7"]);
@@ -767,6 +787,7 @@ async fn a_native_session_is_what_it_was_or_ends_after_a_restart() {
     let (mut set, mut temp) = (connect(&listen).await, connect(&listen).await);
     run(&mut set, "SELECT set_config('app.org', 'org-4711', false)").await;
     run(&mut temp, "CREATE TEMP TABLE tt (a INT)").await;
+    pinned_are(&c, 1).await;
     tokio::task::block_in_place(|| c.restart_shard());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(run(&mut set, "SELECT current_setting('app.org')").await.contains("org-4711"));

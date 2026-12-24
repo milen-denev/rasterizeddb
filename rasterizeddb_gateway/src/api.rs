@@ -23,10 +23,10 @@
 //! | GET | `/v1/shards/{id}/status` | reachable, `round_trip_ms` (a Hello on an open connection), `connect_ms` (the poll's own dial: TCP, TLS, handshake), map and schema epoch |
 //! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
 //! | PUT | `/v1/shards/{id}/hold` | (setting `shard_hold`) `{"secs"?: 30, "until_restarted"?: true}`: work that would start on the shard waits, 120 s at most. `until_restarted`: until another run of the shard answers. `{"renew": true, "secs"}`: the hold in force lasts that long from now (`409` when there is none) |
-//! | GET | `/v1/shards/{id}/hold` | what the hold waits for: `{"held", "ms_left", "busy", "waiting", "until_restarted", "forwarded", "oldest": [{"database", "role", "ms"}]}` |
+//! | GET | `/v1/shards/{id}/hold` | what the hold waits for: `{"held", "ms_left", "busy", "waiting", "until_restarted", "forwarded", "pinned", "oldest": [{"database", "role", "ms"}]}`. `pinned`: the sessions that end with the shard's restart, for a temporary table, an advisory lock or a cursor there; null when not known (`session_state_lost = keep`) |
 //! | DELETE | `/v1/shards/{id}/hold` | the hold ends |
 //! | POST | `/v1/shards/{id}/end-transactions` | (setting `shard_hold`) `{"older_than_secs": N}`: ends the sessions whose transaction or statement has run that long, `57P01` |
-//! | POST | `/v1/shards/{id}/prepare-stop` | `SELECT rdb_prepare_restart()` on the shard: the slow part of its stop, done while it serves; `501` from a shard before 1.2.10 |
+//! | POST | `/v1/shards/{id}/prepare-stop` | `{"timeout_secs"?: 90}` (1 to 600): `SELECT rdb_prepare_restart()` on the shard: the slow part of its stop, done while it serves; `501` from a shard before 1.2.10, `504` when it is not done in that time (the shard goes on with it) |
 //! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune" \| "rollover"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE`, `BACKUP ROLLOVER` (a new generation; the old one deleted) |
 //!
 //! A view's rows come back as objects keyed by column, numbers and booleans
@@ -39,7 +39,7 @@
 //! | PUT | `/v1/firewall/{database}` | `{"mode": "allow" \| "deny" \| "off", "cidrs": [...]}` (at most 256 addresses or CIDRs): stored, then in force at once; open sessions it refuses are closed |
 //! | DELETE | `/v1/firewall/{database}` | the rule off |
 //! | GET | `/v1/forwards` | the port forwards open now ([`crate::forward`]): `{"forwards": [{"port", "target", "label", "tls"}]}` |
-//! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port |
+//! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port and closes its connections |
 //! | DELETE | `/v1/forwards/{port}` | the forward closed (its connections with it) and forgotten |
 //! | POST | `/v1/sql` | (setting `api_sql`) statements run as a database role that proves itself with its password, not with the bearer token: [`crate::api_sql`] |
 //! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
@@ -299,6 +299,8 @@ pub async fn serve(
                 405 => "Method Not Allowed",
                 409 => "Conflict",
                 412 => "Precondition Failed",
+                501 => "Not Implemented",
+                504 => "Gateway Timeout",
                 413 => "Payload Too Large",
                 _ => "Error",
             };
@@ -543,6 +545,10 @@ async fn hold_status(shared: &Shared, shard: u32) -> Value {
     oldest.extend(there.and_then(|t| t["oldest"].as_array()).into_iter().flatten().cloned());
     oldest.sort_by_key(|r| std::cmp::Reverse(r["ms"].as_u64()));
     oldest.truncate(10);
+    // Null when it is not known: shards are not asked what a session holds, or
+    // the other process does not say.
+    let there_too = if matches!(old, Old::None) { Some(0) } else { there.and_then(|t| t["pinned"].as_u64()) };
+    let pinned = there_too.filter(|_| shared.cfg.end_lost_sessions).map(|n| shared.drain.pinned_to(shard) as u64 + n);
     let mut status = json!({
         "shard": shard,
         "held": left.is_some(),
@@ -552,12 +558,24 @@ async fn hold_status(shared: &Shared, shard: u32) -> Value {
         "counted": shared.cfg.shard_hold,
         "until_restarted": shared.holds.ends_with_restart(shard),
         "forwarded": shared.drain.forwarded_to(shard) + count("forwarded"),
+        "pinned": pinned,
         "oldest": oldest,
     });
     if let Some(old) = old.shown(!unknown) {
         status["old_process"] = old;
     }
     status
+}
+
+/// How long `prepare-stop` waits for the shard. The shard bounds its own work
+/// (60 s unless it is set otherwise), so the default is met only by one that
+/// does not answer at all.
+fn prepare_limit(body: &Value) -> Result<std::time::Duration, String> {
+    let secs = match body.get("timeout_secs") {
+        None | Some(Value::Null) => 90,
+        Some(v) => v.as_u64().filter(|n| (1..=600).contains(n)).ok_or("timeout_secs is 1 to 600")?,
+    };
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 /// Whether `path` is the SQL endpoint's (`/v1/sql`, a trailing slash or not).
@@ -740,12 +758,20 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             Err(r) => r,
         },
         // The slow part of the shard's stop, done while it serves.
-        ("POST", ["v1", "shards", id, "prepare-stop"]) => match shard_view(ctx, id, "", "SELECT rdb_prepare_restart()").await {
-            (502, v) if v["error"].as_str().is_some_and(|e| e.contains(": 42883: ")) => {
-                (501, json!({ "error": format!("shard {id} cannot prepare its stop: it is older than 1.2.10") }))
+        ("POST", ["v1", "shards", id, "prepare-stop"]) => {
+            let limit = match prepare_limit(&body) {
+                Ok(limit) => limit,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            match tokio::time::timeout(limit, shard_view(ctx, id, "", "SELECT rdb_prepare_restart()")).await {
+                Ok((502, v)) if v["error"].as_str().is_some_and(|e| e.contains(": 42883: ")) => {
+                    (501, json!({ "error": format!("shard {id} cannot prepare its stop: it is older than 1.2.10") }))
+                }
+                Ok(r) => r,
+                // The shard goes on with it: its stop does what is left.
+                Err(_) => (504, json!({ "error": format!("shard {id} has not prepared its stop in {} s; it goes on, and its stop does what is left by then", limit.as_secs()) })),
             }
-            r => r,
-        },
+        }
         ("GET", ["v1", "shards", id, "status"]) => match shard_addr(ctx, id) {
             Ok((id, addr)) => (200, shard_status(ctx, id, &addr).await),
             Err(r) => r,
@@ -1471,9 +1497,24 @@ async fn forwards_api(ctx: &ApiContext, method: &str, rest: &[&str], body: &Valu
         ("DELETE", [port]) => {
             let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
             let _ = ctx.store.run(&format!("DELETE FROM gateway_forwards WHERE port = {port}")).await;
-            (200, json!({ "port": port, "closed": crate::forward::stop(port) }))
+            (200, json!({ "port": port, "closed": crate::forward::stop(&ctx.shared, port) }))
         }
         _ => (404, json!({ "error": "no such path" })),
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_is_prepared_within_a_time() {
+        let of = |body: Value| prepare_limit(&body).map(|d| d.as_secs());
+        assert_eq!((of(Value::Null), of(json!({})), of(json!({ "timeout_secs": null }))), (Ok(90), Ok(90), Ok(90)));
+        assert_eq!((of(json!({ "timeout_secs": 1 })), of(json!({ "timeout_secs": 600 }))), (Ok(1), Ok(600)));
+        for bad in [json!(0), json!(601), json!(-1), json!("5")] {
+            assert!(of(json!({ "timeout_secs": bad })).is_err());
+        }
     }
 }
 
@@ -1665,7 +1706,7 @@ mod forward_tests {
         // A restart: every stored forward in its stored mode.
         store.run(&format!("INSERT INTO gateway_forwards (port, target, label, updated_at, tls) VALUES ({bad}, '{redis}', '', 1, 'opportunistic')")).await.unwrap();
         for p in [old, term, pass, bad] {
-            forward::stop(p);
+            forward::stop(&kit.shared, p);
         }
         forward::restore(&store, &kit.shared).await;
         assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), Some(TlsMode::Terminate), Some(TlsMode::Passthrough), None], "a mode this gateway does not know is not opened");
@@ -1674,7 +1715,7 @@ mod forward_tests {
         // The same store under a gateway without a certificate: the
         // terminate forward is not opened, and not as pass-through either.
         for p in [old, term, pass] {
-            forward::stop(p);
+            forward::stop(&kit.shared, p);
         }
         forward::restore(&store, &bare.shared).await;
         assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), None, Some(TlsMode::Passthrough), None]);
@@ -1683,7 +1724,7 @@ mod forward_tests {
         let (s, v) = forwards_api(ctx, "DELETE", &[&pass.to_string()], &Value::Null).await;
         assert_eq!((s, v["closed"].as_bool()), (200, Some(true)));
         assert_eq!(stored(&store).await.len(), 3);
-        forward::stop(old);
+        forward::stop(&bare.shared, old);
         assert!(shard.accepted() > 0);
         drop(store);
     }

@@ -48,7 +48,7 @@ A shard that gets the stop signal refuses new requests before they take effect (
 
 ```
 PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
-GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded"}
+GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded", "pinned"}
 DELETE /v1/shards/{id}/hold                   # release
 ```
 
@@ -59,7 +59,7 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
-Since 1.2.10 step 4 is not needed: a hold placed with `{"secs": 60, "until_restarted": true}` ends when the restarted shard answers, and one that takes longer is extended with `{"secs": 60, "renew": true}`. `POST /v1/shards/{id}/prepare-stop` before step 1 does the slow part of the stop while the shard serves. When a transaction does not end, `oldest` in the status says whose it is, and `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends those as old as that, if you decide so. See [the gateway's page](gateway.md).
+Since 1.2.10 step 4 is not needed: a hold placed with `{"secs": 60, "until_restarted": true}` ends when the restarted shard answers, and one that takes longer is extended with `{"secs": 60, "renew": true}`. `POST /v1/shards/{id}/prepare-stop` before step 1 does the slow part of the stop while the shard serves. When a transaction does not end, `oldest` in the status says whose it is, and `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends those as old as that, if you decide so. `pinned` counts the sessions that the restart ends although nothing of theirs runs: they have a temporary table, an advisory lock or a `WITH HOLD` cursor on the shard. See [the gateway's page](gateway.md).
 
 Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Since 1.2.8 they also cover the gateway's forwarded ports (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports a shard is reached on): a new connection waits while the shard is held, and while it restarts for up to `shard_down_wait_secs`, where it was refused. A connection already open on such a port still ends when the shard stops, and its client reconnects; open forwarded connections are not counted in `busy`, so a long-lived consumer does not keep a hold from reaching 0. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
 

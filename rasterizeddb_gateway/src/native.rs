@@ -616,6 +616,8 @@ struct Kept {
     lost: bool,
     /// [`Inner::watch_state`] runs.
     watched: bool,
+    /// The places of `bound` in a hold's `pinned`.
+    counted: HashMap<u32, crate::drain::Counted>,
 }
 
 impl Kept {
@@ -676,6 +678,21 @@ impl Kept {
         }
         pg::messages(&msgs).filter_map(|(_, m)| pg::parse_query(m)).map(str::to_string).collect()
     }
+}
+
+/// A client's request for notices, the first of its connection.
+const NOTICES: &[u8] = b"\x01NOTICES;";
+
+/// `answer`, one to [`NOTICES`], with this gateway's promise about `57P03` in
+/// it (`pg::EXACT_REFUSALS`): what the PostgreSQL port says at login. An answer
+/// of another form is an error, and stays as it is.
+fn says_exact(mut answer: Vec<u8>) -> Vec<u8> {
+    if answer.first() == Some(&4) {
+        let mut said = Vec::new();
+        pg::parameter_status(&mut said, pg::EXACT_REFUSALS.0, pg::EXACT_REFUSALS.1);
+        drop(answer.splice(1..1, said));
+    }
+    answer
 }
 
 /// How soon a connection whose state is gone is closed.
@@ -974,6 +991,11 @@ impl Inner {
         let mut g = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         let (kept, held) = &mut *g;
         kept.take(shard, session, at, reports, |bytes| (most == 0 || bytes <= most) && held.hold(bytes));
+        if kept.bound.contains_key(&shard) {
+            kept.counted.entry(shard).or_insert_with(|| self.shared.drain.pinned_session(shard));
+        } else {
+            kept.counted.remove(&shard);
+        }
         if !kept.bound.is_empty() && !std::mem::replace(&mut kept.watched, true) {
             self.watch_state();
         }
@@ -1132,6 +1154,7 @@ impl Inner {
 
     async fn run(self: &Arc<Self>, req: Vec<u8>) -> Answer {
         let in_block = self.in_block.load(Ordering::Acquire);
+        let asks_notices = req == NOTICES;
         // A shard held for its restart (`state::Holds`): work that starts
         // outside a block waits for the release, and is counted while it
         // runs. This front end's sessions are counted on every shard.
@@ -1168,6 +1191,7 @@ impl Inner {
                 }
             }
         }
+        let answer = if asks_notices { says_exact(answer) } else { answer };
         self.unread.answer(answer).unwrap_or_else(|| Answer {
             bytes: error(&format!(
                 "53200: the gateway's memory for answers that clients of database \"{}\" have not read yet is in use; the statement ran, its answer is not kept: read the others, or fetch large values in parts",
@@ -1570,6 +1594,22 @@ mod tests {
         assert_eq!(statement_text(b"\x02binary"), None);
         assert_eq!(statement_text(b"\x01SIMPLE"), None, "no statement after the options");
         assert!(matches!(crate::session::local_of("show gateway;"), crate::session::Local::ShowGateway));
+    }
+
+    /// The promise stands before the messages of an answer to the request for
+    /// notices, and in no other answer.
+    #[test]
+    fn the_answer_to_a_request_for_notices_says_that_refusals_are_exact() {
+        let mut done = vec![4u8];
+        pg::put(&mut done, b'C', b"SET\0");
+        pg::ready(&mut done, b'I');
+        let said = says_exact(done.clone());
+        let got: Vec<(u8, Vec<u8>)> = pg::messages(&said[1..]).map(|(t, m)| (t, m.to_vec())).collect();
+        assert_eq!(got.iter().map(|(t, _)| *t).collect::<Vec<_>>(), b"SCZ");
+        assert_eq!(&said[6..25], b"rdb.refusals\0exact\0", "as the clients look for it");
+        assert_eq!(said[0], 4);
+        assert_eq!(said[25..], done[1..]);
+        assert_eq!(says_exact(error("08P01: no")), error("08P01: no"));
     }
 
     /// The same of a native session is kept as of a PostgreSQL one.

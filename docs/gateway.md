@@ -172,7 +172,7 @@ client that keeps a connection for hours notices nothing of the update.
 - **The new process answers for both.** What is changed through its API holds
   for the old one's sessions too, and is answered once it does: routes, the
   firewall, limits, link compression, holds, ended transactions, a dropped
-  database. `busy`, `waiting` and `oldest` of a hold, a route's sessions and
+  database, a closed port forward. `busy`, `waiting`, `pinned` and `oldest` of a hold, a route's sessions and
   `drained`, and a database's sessions are sums over both. A database's
   session cap counts both; statements in flight and `max_sessions` are
   counted by each process for itself. A client's cancel request reaches its
@@ -181,7 +181,7 @@ client that keeps a connection for hours notices nothing of the update.
   metrics endpoint tell of the process that answers alone.
 - **An old process that does not answer** within 5 seconds is killed when the
   change takes something away (a dropped database, a changed or removed
-  route, a firewall rule, a role or a password): its sessions must not go on
+  route, a closed port forward, a firewall rule, a role or a password): its sessions must not go on
   under the old rules. If their connection breaks otherwise, the old process
   drains at once.
 - `GET /v1/handover` shows the two: `{"pid", "version", "old_process":
@@ -234,7 +234,7 @@ change) from dropped statements into a pause:
 
   ```
   PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
-  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded"}
+  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded", "pinned"}
   DELETE /v1/shards/{id}/hold                   # release
   ```
 
@@ -267,6 +267,12 @@ change) from dropped statements into a pause:
   - `oldest` lists up to ten of the transactions and statements the hold
     waits for, `{"database", "role", "ms"}`, the oldest first; `forwarded`
     counts the forwarded connections that the restart will end.
+  - `pinned` counts the sessions that the restart will end though the hold does
+    not wait for them: they have a temporary table, a session advisory lock or
+    a `WITH HOLD` cursor on the shard (`session_state_lost`). It is null when
+    the gateway does not know: with `session_state_lost = keep`, or while the
+    process it took over from does not answer. A shard before 1.2.10 tells
+    nothing, and none of its sessions are counted.
   - `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends the
     sessions whose transaction, or single statement, has run that long. A
     statement that runs is cancelled on the shard, what is open is rolled
@@ -276,7 +282,9 @@ change) from dropped statements into a pause:
   - `POST /v1/shards/{id}/prepare-stop` runs `SELECT rdb_prepare_restart()`
     on the shard: the slow part of its stop, done before the hold while it
     still serves. It answers when that is done, `501` from a shard that
-    cannot.
+    cannot, and `504` when it is not done after `{"timeout_secs": 90}` (1 to
+    600, 90 when it is not given). The shard goes on with it then, and its
+    stop does what is left.
   - While a shard is held and nothing runs on it, the gateway tells it that
     its connections are at rest. A stop then does not wait for them (up to
     0.4 s before). Notifications (`LISTEN`) are not read from a held shard;
@@ -290,7 +298,10 @@ a connection open through one ends when the shard stops, as a direct one
 would. New connections do not fail: while the shard is held, a new
 forwarded connection waits for the hold to end before the shard is
 dialled, and with `shard_down_wait_secs` a dial the restarting shard
-refuses is tried again until it answers. Open forwarded connections are
+refuses is tried again until it answers. `DELETE /v1/forwards/{port}`, and a
+`PUT` that gives the port another target or `tls` mode, close the
+connections open through it, also those that a process before this one still
+has after a handover. Open forwarded connections are
 not counted in `busy`: a consumer or a subscriber keeps its connection for
 hours, and counting it would keep a hold from ever reaching zero.
 
@@ -694,7 +705,8 @@ A session-level `SET`, a `RESET` and `DISCARD ALL` go the same way. A
 `DISCARD ALL` whose shard session is gone succeeds without one: there is
 nothing left to discard. A COPY's rows and a `COMMIT` are never sent again.
 
-At login the gateway reports the parameter `rdb.refusals` as `exact`: its
+At login, and over the native protocol in its answer to the request for
+notices, the gateway reports the parameter `rdb.refusals` as `exact`: its
 `57P03` always means that the statement did not run. Gateways before 1.2.10
 do not report it, and could answer `57P03` to a `DISCARD ALL` sent ahead of a
 statement that was then stored.

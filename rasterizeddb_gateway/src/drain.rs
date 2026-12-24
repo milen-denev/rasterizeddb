@@ -77,6 +77,8 @@ pub struct Drain {
     kv: Arc<AtomicUsize>,
     /// Open forwarded connections, by the shard they reach.
     forwarded: Mutex<HashMap<Option<u32>, Arc<AtomicUsize>>>,
+    /// Sessions with something on a shard that goes with its restart.
+    pinned: Mutex<HashMap<u32, Arc<AtomicUsize>>>,
     /// How many of the [`GROUPS`] leave.
     leaving: tokio::sync::watch::Sender<u64>,
     /// The same, for a session to read at each statement.
@@ -104,6 +106,7 @@ impl Default for Drain {
             store_closing: AtomicBool::new(false),
             kv: Arc::default(),
             forwarded: Mutex::default(),
+            pinned: Mutex::default(),
             leaving: tokio::sync::watch::Sender::new(0),
             left: AtomicU64::new(0),
             places: AtomicU64::new(0),
@@ -294,6 +297,19 @@ impl Drain {
         lock(&self.forwarded).get(&Some(shard)).map_or(0, |n| n.load(Ordering::SeqCst))
     }
 
+    /// One session that holds something on `shard` no other session there can
+    /// be given (a temporary table, an advisory lock, a cursor): it ends when
+    /// the shard restarts.
+    pub fn pinned_session(&self, shard: u32) -> Counted {
+        let count = lock(&self.pinned).entry(shard).or_default().clone();
+        Counted::on(&count)
+    }
+
+    /// The sessions pinned to `shard` so.
+    pub fn pinned_to(&self, shard: u32) -> usize {
+        lock(&self.pinned).get(&shard).map_or(0, |n| n.load(Ordering::SeqCst))
+    }
+
     /// Every forwarded connection.
     pub fn forwarded(&self) -> usize {
         lock(&self.forwarded).values().map(|n| n.load(Ordering::SeqCst)).sum()
@@ -438,6 +454,16 @@ mod tests {
         assert_eq!(drain.close_store(Duration::from_secs(5)).await, 0);
         drain.reopen_store();
         assert!(drain.store_request().is_some());
+    }
+
+    #[test]
+    fn pinned_sessions_count_by_shard() {
+        let drain = Drain::default();
+        assert_eq!(drain.pinned_to(1), 0);
+        let (a, _b, _c) = (drain.pinned_session(1), drain.pinned_session(1), drain.pinned_session(2));
+        assert_eq!((drain.pinned_to(1), drain.pinned_to(2)), (2, 1));
+        drop(a);
+        assert_eq!((drain.pinned_to(1), drain.pinned_to(2)), (1, 1));
     }
 
     #[test]

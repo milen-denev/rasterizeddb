@@ -86,6 +86,8 @@ pub(crate) struct VSession {
 struct Bound {
     session: u64,
     connection: u64,
+    /// Its place in a hold's `pinned`.
+    _counted: crate::drain::Counted,
 }
 
 /// What a client is told whose [`Bound`] session is gone.
@@ -982,7 +984,7 @@ impl Session {
                         self.bound.remove(&shard);
                     }
                     rshard::SESSION_STATE => {
-                        self.bound.insert(shard, Bound { session, connection });
+                        self.bound.insert(shard, Bound { session, connection, _counted: self.core.shared.drain.pinned_session(shard) });
                     }
                     rshard::SESSION_SET => self.setting_reported(&value),
                     rshard::SESSION_PREPARED => self.prepared_reported(shard, &value),
@@ -990,7 +992,7 @@ impl Session {
                 }
             }
             if self.kept_back {
-                self.bound.insert(shard, Bound { session, connection });
+                self.bound.insert(shard, Bound { session, connection, _counted: self.core.shared.drain.pinned_session(shard) });
             }
         }
         self.mark_bound();

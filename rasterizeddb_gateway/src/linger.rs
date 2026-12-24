@@ -13,7 +13,7 @@
 //! them. The two keep the handover's socket for that. The new one asks, the
 //! old one answers, one at a time, each message a length and JSON:
 //!
-//! - **asked**: databases that were dropped; the routes, firewall rules,
+//! - **asked**: databases that were dropped; forwards that were closed; the routes, firewall rules,
 //!   limits, compression and map, when they changed; the shards held; clients'
 //!   cancel requests for sessions the new one does not have; transactions the
 //!   operator ends; when to leave;
@@ -143,6 +143,8 @@ struct Inner {
     waiting: Vec<Waiting>,
     /// Dropped here and not yet answered for there, in order.
     ended: Vec<String>,
+    /// Ports whose forwarded connections are to be closed, likewise.
+    forwards: Vec<u16>,
     /// Its cached login keys are to be forgotten.
     forget: bool,
     cancels: Vec<(i32, i32)>,
@@ -192,6 +194,15 @@ impl Elsewhere {
         let mut g = locked(&self.inner);
         if g.state != State::Apart {
             g.ended.push(database.to_string());
+            self.wake.notify_one();
+        }
+    }
+
+    /// The forward on `port` was closed here, its connections with it.
+    pub(crate) fn forward_closed(&self, port: u16) {
+        let mut g = locked(&self.inner);
+        if g.state != State::Apart {
+            g.forwards.push(port);
             self.wake.notify_one();
         }
     }
@@ -259,7 +270,7 @@ impl Elsewhere {
     fn owes(&self, shared: &Shared) -> bool {
         let now = config(shared);
         let g = locked(&self.inner);
-        !g.ended.is_empty() || takes_away(&g.has, &now)
+        !g.ended.is_empty() || !g.forwards.is_empty() || takes_away(&g.has, &now)
     }
 }
 
@@ -597,12 +608,13 @@ mod link {
             let mut shards: Vec<u32> = waiting.iter().filter_map(|w| w.ask.shard).collect();
             shards.sort_unstable();
             shards.dedup();
-            let (question, ended) = {
+            let (question, ended, forwards) = {
                 let mut g = locked(&elsewhere.inner);
                 let now = now.as_ref().filter(|now| turn == 0 || **now != g.has);
                 let ends: Vec<Value> = ends.into_iter().map(|(id, shard, secs)| json!([id, shard, secs])).collect();
                 let question = json!({
                     "ended": g.ended,
+                    "forwards": g.forwards,
                     "forget": std::mem::take(&mut g.forget),
                     "config": now,
                     "map": (map.epoch() != epoch).then(|| map.to_text()),
@@ -615,7 +627,7 @@ mod link {
                     "taken": taken,
                     "traffic": traffic.elapsed() >= TRAFFIC,
                 });
-                (question, g.ended.len())
+                (question, g.ended.len(), g.forwards.len())
             };
             let exchange = async {
                 // It may have said its last and closed: that is still here to
@@ -643,6 +655,7 @@ mod link {
             {
                 let mut g = locked(&elsewhere.inner);
                 g.ended.drain(..ended);
+                g.forwards.drain(..forwards);
                 if let Some(now) = now {
                     g.has = now;
                 }
@@ -748,6 +761,9 @@ mod link {
                     x.database_ended(db);
                 }
             }
+            for port in asked["forwards"].as_array().into_iter().flatten().filter_map(|p| p.as_u64().and_then(|p| u16::try_from(p).ok())) {
+                crate::forward::close_connections(port);
+            }
             if asked["forget"] == true {
                 shared.auth.clear();
             }
@@ -825,6 +841,7 @@ mod link {
                         "busy": busy,
                         "waiting": waiting,
                         "forwarded": shared.drain.forwarded_to(shard),
+                        "pinned": shared.cfg.end_lost_sessions.then(|| shared.drain.pinned_to(shard)),
                         "oldest": crate::api::running_json(shared.holds.oldest(shard, 10).iter()),
                     }),
                 );
@@ -929,6 +946,30 @@ mod link {
             until("its end", || new.drain.old_process().is_none()).await;
             assert!(confirm(&new, true).await);
             until("its places", || new.hooks.limits.of("store").session().is_ok()).await;
+        }
+
+        /// A forward closed here closes the connections the old process still
+        /// has through it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_closed_forward_closes_the_connections_there() {
+            let (old, new) = (shared(), shared());
+            let (_lingering, process) = both(&old, &new);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap().to_string();
+            // Apart from the ports of the tests in `forward`.
+            let port = 20_000 + (std::process::id() % 9_000) as u16 + 600;
+            crate::forward::start(&old, port, target, String::new(), crate::forward::TlsMode::Passthrough).await.unwrap();
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (_shard, _) = listener.accept().await.unwrap();
+            assert!(confirm(&new, false).await);
+            assert!(tokio::time::timeout(Duration::from_millis(300), client.read_u8()).await.is_err(), "open");
+            // What `forward::stop` says there; it would close them here itself.
+            new.drain.elsewhere.forward_closed(port);
+            assert!(confirm(&new, false).await);
+            assert!(!new.drain.elsewhere.owes(&new));
+            assert!(matches!(tokio::time::timeout(Duration::from_secs(10), client.read_u8()).await, Ok(Err(_))), "closed");
+            crate::forward::stop(&old, port);
+            process.signal(rustix::process::Signal::KILL);
         }
 
         /// What the old process ended is told to whoever asked for it, also
