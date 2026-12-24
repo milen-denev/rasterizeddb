@@ -687,13 +687,6 @@ pub fn check_analytics(columns: &[NewColumn], options: &Options) -> Result<(), S
     if time_column(columns).is_none() {
         return Err("an analytics table is partitioned by time: give it a TIMESTAMPTZ column that is NOT NULL".to_string());
     }
-    if options.column_only_after.trim() == "0"
-        && columns.iter().any(|c| !c.name.trim().is_empty() && (c.primary_key || c.unique))
-    {
-        return Err(
-            "column_only_after = 0 keeps no row files, so the table takes no primary key or unique column".to_string(),
-        );
-    }
     let by = options.partition_by.trim();
     if !by.is_empty() && !columns.iter().any(|c| c.name.trim() == by) {
         return Err(format!("partition_by names `{by}`, which is not a column here"));
@@ -1627,7 +1620,7 @@ mod tests {
         keyed.primary_key = true;
         let from_the_start = Options { column_only_after: "0".into(), ..Options::default() };
         assert!(check_analytics(&[ts.clone(), keyed.clone()], &options).is_ok());
-        assert!(check_analytics(&[ts.clone(), keyed], &from_the_start).is_err());
+        assert!(check_analytics(&[ts.clone(), keyed], &from_the_start).is_ok());
         let by = Options { partition_by: "nobody".into(), partitions: "4".into(), ..Options::default() };
         assert!(check_analytics(&[ts], &by).is_err());
     }
