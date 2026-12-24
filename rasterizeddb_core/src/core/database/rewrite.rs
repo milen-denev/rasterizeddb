@@ -63,8 +63,11 @@ pub(crate) fn backup_name(table: &str) -> String {
 /// Which of a table's files a change touches, and so which are held aside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileSet {
-    /// Every file: a rewrite recreates them all.
+    /// Every file but the row groups: a rewrite recreates them all.
     Whole,
+    /// Every file, a column-only table's row groups too: it is made a table
+    /// that keeps its rows in its row files.
+    All,
     /// The schema file and its sidecars: a metadata change writes nothing
     /// else.
     Schema,
@@ -82,6 +85,7 @@ impl FileSet {
     pub(super) fn suffixes(self) -> Vec<&'static str> {
         match self {
             FileSet::Whole => RENAMED_SUFFIXES.iter().copied().filter(|s| !ROW_GROUPS.contains(s)).collect(),
+            FileSet::All => RENAMED_SUFFIXES.to_vec(),
             FileSet::Schema => RENAMED_SUFFIXES
                 .iter()
                 .copied()
@@ -93,6 +97,7 @@ impl FileSet {
     pub(super) fn tag(self) -> &'static str {
         match self {
             FileSet::Whole => "whole",
+            FileSet::All => "all",
             FileSet::Schema => "schema",
         }
     }
@@ -100,6 +105,7 @@ impl FileSet {
     pub(super) fn from_tag(tag: &str) -> Option<FileSet> {
         match tag {
             "whole" => Some(FileSet::Whole),
+            "all" => Some(FileSet::All),
             "schema" => Some(FileSet::Schema),
             _ => None,
         }
@@ -704,7 +710,8 @@ pub(super) async fn restore_from_backup(
         // Taken for another kind of table, its row groups would go.
         Err(e) => return Err(e),
     };
-    let groups: &[&str] = if column_only { &[] } else { ROW_GROUPS };
+    // (Of every file there is a copy of them too.)
+    let groups: &[&str] = if column_only || set == FileSet::All { &[] } else { ROW_GROUPS };
     let changed: Vec<&str> = suffixes.iter().chain(groups).copied().collect();
     if !discard_files_in(&table_seed, pool, own, table, &changed).await {
         return Err(io::Error::other(format!(

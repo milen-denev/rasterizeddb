@@ -134,6 +134,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "insert_row_in_txn",
     "insert_conflict_in_txn",
     "insert_version",
+    "insert_version_of_group",
     "query_row",
     "count_rows_in_txn",
     "count_rows_with_visibility",
@@ -530,6 +531,8 @@ async fn a_shell_refuses_every_data_method() {
     expect("insert_row_in_txn", unit(shell.insert_row_in_txn(row(1), FROZEN_TX).await));
     expect("insert_conflict_in_txn", unit(shell.insert_conflict_in_txn(row(1), FROZEN_TX).await));
     expect("insert_version", unit(shell.insert_version(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));
+    #[cfg(feature = "columnar")]
+    expect("insert_version_of_group", unit(shell.insert_version_of_group(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));
     expect(
         "query_row",
         unit(shell.query_row("", &fields, fetch(&shell), fetch(&shell), None, None).await),

@@ -52,6 +52,7 @@ use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
 pub(crate) mod anew;
 pub(crate) mod fills;
+pub(crate) mod leave;
 pub mod rewrite;
 pub(crate) mod scan;
 pub mod stored;
@@ -1412,6 +1413,9 @@ pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
 /// changes: the caller has retired its instance, and none is open.
 pub async fn forget<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
     let manifest = manifest(io_schema).await?;
+    if manifest.marked {
+        return leave::start_anew(io_schema, &manifest).await;
+    }
     let records: Vec<u8> = manifest.live().flat_map(|g| group::drop_record(g.id, 0)).collect();
     if records.is_empty() {
         return Ok(());
@@ -1538,38 +1542,6 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
         at += n;
     }
     Ok(most)
-}
-
-/// Writes the rows of column-only `table`'s row groups into its row files,
-/// as transaction `tx`, and drops the groups as `tx`: what [`move_waiting`]
-/// does, the other way, before the table becomes one that keeps its rows
-/// in its row files. A snapshot that sees `tx` committed reads them there,
-/// any other in the groups: each row once. How many were moved.
-pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
-    if !table.schema.special.is_column_only() {
-        return Ok(0);
-    }
-    let lock = freeze_lock(&table.io_schema.get_name());
-    let _held = lock.lock().await;
-    // The groups keep their ids and their place from here until they are
-    // dropped, as in [`delete_where`].
-    let _segment = held(table).await;
-    let visibility = table.visibility_for(tx);
-    refuse_undecided(table, &visibility).await?;
-    let groups = seen(table, &visibility).await?;
-    if groups.is_empty() {
-        return Ok(0);
-    }
-    let shape = RowShape::of(&table.schema.fields);
-    let mut moved = 0u64;
-    let mut addrs = Vec::with_capacity(groups.len());
-    for (g, gone) in &groups {
-        let left = |i: usize| !gone.as_ref().is_some_and(|bits| marks::bit(bits, i));
-        moved += shape.write_rows(table, g, left, tx).await?;
-        addrs.push(g.addr);
-    }
-    drop_these(table, &visibility, tx, &addrs).await?;
-    Ok(moved)
 }
 
 /// Where each field of a row of the row files comes from in a row group.

@@ -24751,6 +24751,8 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // What gives the rows of a column-only table values runs in a block that
     // can put the table back.
     #[cfg(feature = "columnar")]
+    column_only_rewrite::leave_first(database, &mut plans);
+    #[cfg(feature = "columnar")]
     if column_only_rewrite::takes_a_block(database, plans.iter().map(|(plan, _)| plan)) {
         return column_only_rewrite::in_a_block(database, sql).await;
     }
@@ -26800,6 +26802,7 @@ async fn set_access_method(
     table_name: &str,
     mut schema: crate::core::row::schema::TableSchema,
     kind: crate::core::row::schema::SpecialTable,
+    tx: TxId,
 ) -> Vec<u8> {
     if schema.special == kind {
         return ddl_ok(0);
@@ -26825,14 +26828,11 @@ async fn set_access_method(
         if let Err(e) = database.require_special(kind) {
             return ddl_error(&format!("the database could not be marked for columnar tables: {e}"));
         }
-        // A column-only table's rows go back into its row files first, in
-        // a transaction of their own that is committed before the kind
-        // changes: a crash between the two leaves a column-only table
-        // whose rows wait in its row files.
-        if schema.special.is_column_only() {
-            if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_back(database, table_name)).await {
-                return ddl_error(&format!("the rows of \"{table_name}\" could not be written back into its row files: {e}"));
-            }
+        // A column-only table's rows go back into its row files first.
+        if schema.special.is_column_only()
+            && let Err(e) = Box::pin(column_only_rewrite::write_back(database, table_name, tx)).await
+        {
+            return ddl_error(&e);
         }
         schema.special = kind;
         let changed = database
@@ -26863,7 +26863,7 @@ async fn set_access_method(
     }
     #[cfg(not(feature = "columnar"))]
     {
-        let _ = (database, &mut schema);
+        let _ = (database, &mut schema, tx);
         ddl_error("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)")
     }
 }
@@ -27080,7 +27080,7 @@ async fn execute_alter_table_action(
             };
         }
         AlterAction::SetAccessMethod { kind } => {
-            return Box::pin(set_access_method(database, &plan.table_name, schema, kind)).await;
+            return Box::pin(set_access_method(database, &plan.table_name, schema, kind, tx)).await;
         }
         AlterAction::Recompress => {
             // Boxed: the rewrite's state would otherwise sit in this

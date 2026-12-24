@@ -15458,22 +15458,7 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(());
     }
-    // A column-only table made a row table again: its rows are written
-    // back into its row files by a transaction that commits on its own
-    // (`analytics::move_back`), which no ROLLBACK undoes.
-    #[cfg(feature = "columnar")]
-    if state.transaction.is_some() && leaves_column_only(database, stmt) {
-        fail_statement(
-            state,
-            stream,
-            "25001",
-            "ALTER TABLE … SET ACCESS METHOD of a column-only table cannot run inside a transaction block",
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // Another ALTER of one, outside a block, runs in a block of its own: the
+    // An ALTER of a column-only table outside a block runs in a block of its own: the
     // rows that wait in its row files are moved into row groups before the
     // schema changes, and a statement that then failed left the schema
     // changed and the rows, given back by its rollback, in the old layout,
@@ -19142,10 +19127,7 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         // parsed when a word could make it one.
         || (is(first, &["CREATE", "ALTER"])
             && words.clone().any(|w| is(w, &["PARTITION", "PARTITIONS", "ISOLATE", "SPLIT"]))
-            && crate::core::partition::reshape::restructure_verb(sql).is_some())
-        // A change of access method, which a block refuses for a
-        // column-only table (25001, `leaves_column_only`).
-        || (is(first, &["ALTER"]) && words.any(|w| is(w, &["ACCESS"])));
+            && crate::core::partition::reshape::restructure_verb(sql).is_some());
     !first.is_empty() && !control && !outside
 }
 
@@ -19421,25 +19403,9 @@ async fn commit_block_inner(
     publish_block(database, family, t.id, dropped).await.map_err(|e| ("08007", e))
 }
 
-/// Whether `sql` is an `ALTER TABLE … SET ACCESS METHOD` that takes a
-/// column-only table to another kind.
-#[cfg(feature = "columnar")]
-fn leaves_column_only(database: &Arc<Database>, sql: &str) -> bool {
-    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"access") {
-        return false;
-    }
-    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions(sql) else { return false };
-    actions.iter().any(|a| {
-        matches!(&a.action, crate::core::rql::lexer_alter::AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
-            && matches!(database.relation(&a.table_name), Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only())
-    })
-}
-
 /// Whether `sql` is an `ALTER TABLE` that may change the layout of a
-/// column-only table's rows, or makes a table one and then does more to it.
-/// Not one that takes the table off its columns ([`leaves_column_only`]),
-/// which commits a move of its own and is refused in a block; and not one
-/// that only renames.
+/// column-only table's rows or takes them off their columns, or makes a table
+/// one and then does more to it. Not one that only renames.
 #[cfg(feature = "columnar")]
 fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
     use crate::core::rql::lexer_alter::AlterAction;
@@ -19452,7 +19418,7 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
     let only = table.schema.special.is_column_only();
     drop(table);
     let becomes = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if kind.is_column_only()));
-    let leaves = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if !kind.is_column_only()));
+    let leaves = only && actions.iter().any(|a| a.action.leaves_column_only());
     let plain = |a: &AlterAction| {
         matches!(
             a,
@@ -19464,7 +19430,7 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
                 | AlterAction::NoOp { .. }
         )
     };
-    (only || becomes) && !leaves && !actions.iter().all(|a| plain(&a.action))
+    leaves || (only || becomes) && !actions.iter().all(|a| plain(&a.action))
 }
 
 /// Runs `stmt`, an `ALTER TABLE` of a column-only table, in a block of its

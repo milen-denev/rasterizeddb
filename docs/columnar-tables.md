@@ -16,9 +16,11 @@ There are two kinds, chosen per table:
 | Column-only | `CREATE TABLE t (…) USING column_only` | The columns alone | Rows that are written once and seldom changed: events, logs, measurements, closed orders |
 
 `ALTER TABLE t SET ACCESS METHOD columnar` (or `column_only`, or `heap`) changes an existing
-table. Changing a column-only table to `heap` or `columnar` writes every row back into row
-files, one row at a time, so it takes as long as inserting them did; it cannot run inside a
-`BEGIN … COMMIT` block (`25001`). A table with a primary key, a unique constraint or an
+table, also inside a `BEGIN … COMMIT` block. Changing a column-only table to `heap` or `columnar` writes
+every row back into row files, one row at a time, so it takes as long as inserting them did. Until the
+transaction ends the disk also holds a copy of the column groups, which a `ROLLBACK` puts back. A block that
+has changed the columns of a column-only table cannot change its access method afterwards (`0A000`): put
+`SET ACCESS METHOD` first. A table with a primary key, a unique constraint or an
 index cannot become column-only (`0A000`).
 
 Other ways to get one:

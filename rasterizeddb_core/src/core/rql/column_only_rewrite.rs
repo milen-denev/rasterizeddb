@@ -74,13 +74,50 @@ tokio::task_local! {
 /// it needs the rows of a column-only table, and no block keeps the table's
 /// files aside (a statement a peer sent, or one of an embedded server).
 pub(super) fn takes_a_block<'a>(database: &Database, plans: impl Iterator<Item = &'a AlterTable>) -> bool {
-    let mut plans = plans.filter(|plan| needs_rows(plan)).peekable();
-    let Some(first) = plans.peek() else { return false };
-    let table = first.table_name.clone();
-    rows_go_to_groups()
-        && IN_ITS_BLOCK.try_with(|_| ()).is_err()
-        && database.schema_view(&table).is_some_and(|v| v.schema().special.is_column_only())
-        && !database.block_holds_rows(database.resolve_key(&table).as_deref().unwrap_or(&table))
+    let (mut leaves, mut table) = (false, None);
+    for plan in plans.filter(|plan| needs_rows(plan) || plan.action.leaves_column_only()) {
+        leaves |= plan.action.leaves_column_only();
+        table = Some(&plan.table_name);
+    }
+    let Some(table) = table else { return false };
+    if !rows_go_to_groups()
+        || IN_ITS_BLOCK.try_with(|_| ()).is_ok()
+        || !database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only())
+    {
+        return false;
+    }
+    let name = database.resolve_key(table);
+    let name = name.as_deref().unwrap_or(table);
+    if leaves { !database.block_holds_groups(name) } else { !database.block_holds_rows(name) }
+}
+
+/// Puts a column-only table's change to a row table before the other actions
+/// of its `ALTER TABLE`: what they do is done to the row table then.
+pub(super) fn leave_first(database: &Database, plans: &mut Vec<(AlterTable, bool)>) {
+    let Some(at) = plans.iter().position(|(plan, _)| plan.action.leaves_column_only()) else { return };
+    if at > 0 && database.schema_view(&plans[at].0.table_name).is_some_and(|v| v.schema().special.is_column_only()) {
+        let first = plans.remove(at);
+        plans.insert(0, first);
+    }
+}
+
+/// Writes the rows of `table_name`'s row groups back into its row files, for
+/// the statement of `tx` that makes it a row table.
+pub(super) async fn write_back(database: &Arc<Database>, table_name: &str, tx: TxId) -> Result<(), String> {
+    let table = held_column_only(database, table_name).await?;
+    if !store::leave::any_group(&*table).await.map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if !database.block_holds_groups(table_name) {
+        return Err(format!(
+            "0A000: changing the access method of column-only table \"{table_name}\" is not supported here: nothing keeps its row groups aside"
+        ));
+    }
+    // The rows change place, not what they are: no change stream is told.
+    let work = store::leave::write_back(&*table, tx);
+    #[cfg(feature = "logical_replication")]
+    let work = crate::core::cdc::unstreamed(work);
+    work.await.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Runs `sql` in a block of its own, which commits when it succeeds.

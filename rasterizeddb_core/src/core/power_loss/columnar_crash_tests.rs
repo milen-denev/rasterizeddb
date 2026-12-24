@@ -118,6 +118,26 @@ async fn a_cut_inside_an_alter_that_gives_values_keeps_the_table_whole() {
     cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", ALTER_STEPS).await;
 }
 
+/// The table made a row table, a columnar one and a column-only one again,
+/// with rows deleted, rows that wait and a column with a noted value.
+const KIND_STEPS: &[&str] = &[
+    "INSERT INTO os (id, n, s) VALUES (100, 1, 'single'), (101, 2, NULL)",
+    "DELETE FROM os WHERE id < 3",
+    "ALTER TABLE os SET ACCESS METHOD heap",
+    "INSERT INTO os (id, n, s) VALUES (102, 3, 'in the row files')",
+    "ALTER TABLE os SET ACCESS METHOD column_only",
+    "M",
+    "ALTER TABLE os ADD COLUMN z INT NOT NULL DEFAULT 5",
+    "DELETE FROM os WHERE id = 4",
+    "ALTER TABLE os SET ACCESS METHOD columnar",
+    "INSERT INTO os (id, n, s) VALUES (103, 4, 'last')",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_a_change_of_access_method_keeps_the_table_whole() {
+    cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", KIND_STEPS).await;
+}
+
 /// Deletes and compactions over a row table, cut the same way: what a
 /// column-only table's row files go through when its rows leave them.
 const ROW_STEPS: &[&str] = &[

@@ -500,11 +500,11 @@ const LONGEST: usize = 96 << 20;
 
 /// The fewest bytes [`filler`] can make, a group with one column; any more
 /// can be made too.
-const LEAST_FILLER: usize = 118;
+pub(super) const LEAST_FILLER: usize = 118;
 
 /// Records of `len` bytes that say nothing: groups without a row, dropped for
 /// good, under ids from `next` on.
-fn filler(len: usize, next: &mut u64) -> Result<Vec<u8>, String> {
+pub(super) fn filler(len: usize, next: &mut u64) -> Result<Vec<u8>, String> {
     /// A group without a column and its drop, and what a column adds.
     const BARE: usize = 90;
     const COLUMN: usize = 28;

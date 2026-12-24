@@ -421,3 +421,95 @@ async fn a_rollup_keeps_the_columns_it_reads() {
         ok(&db, &mut s, "REFRESH MATERIALIZED VIEW ru_d").await;
     }
 }
+
+/// `SET ACCESS METHOD` away from `column_only` is a block's like any other
+/// ALTER: undone by a `ROLLBACK`, whole or to a savepoint, whatever was done
+/// to the row table in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_access_method_is_changed_in_a_block() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in LIES {
+        for kind in ["heap", "columnar"] {
+            let t = format!("{}_{kind}", named(lie));
+            let all = format!("SELECT * FROM {t} ORDER BY id");
+            ok(&db, &mut s, &format!("CREATE TABLE {t} {MADE} USING column_only")).await;
+            put(&db, &mut s, &t, &GIVEN, lie).await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN z INT DEFAULT 5")).await;
+            ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 3")).await;
+            let rows = "1|10|a|5;2|20||5;4|40|d|5";
+            let leave = format!("ALTER TABLE {t} SET ACCESS METHOD {kind}");
+
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &leave).await;
+            assert_eq!(kind_of(&db, &mut s, &t).await, kind);
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+            ok(&db, &mut s, "SAVEPOINT sp").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD PRIMARY KEY (id)")).await;
+            assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 'again', 1)")).await, "23505", "{t}");
+            ok(&db, &mut s, "ROLLBACK TO sp").await;
+            assert_eq!(kind_of(&db, &mut s, &t).await, kind);
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 'again', 1)")).await;
+            // And back to what it was, before the end of the block.
+            ok(&db, &mut s, &format!("ALTER TABLE {t} SET ACCESS METHOD column_only")).await;
+            assert_eq!(read(&db, &mut s, &format!("SELECT count(*), sum(id) FROM {t}")).await, "4|8", "{t}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(kind_of(&db, &mut s, &t).await, "column_only", "{t}");
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+            ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (6)")).await;
+            let rows = "1|10|a|5;2|20||5;4|40|d|5;6|||5";
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+
+            // The columns first, and the rows in a layout of before: refused.
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN y INT")).await;
+            assert_eq!(code_of(&db, &mut s, &leave).await, "0A000", "{t}");
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+
+            // In one statement the order is the server's.
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN y INT DEFAULT 9, SET ACCESS METHOD {kind}")).await;
+            ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 6")).await;
+            ok(&db, &mut s, "COMMIT").await;
+            assert_eq!(kind_of(&db, &mut s, &t).await, kind, "{t}");
+            assert_eq!(read(&db, &mut s, &all).await, "1|10|a|5|9;2|20||5|9;4|40|d|5|9", "{t}");
+            // Once more a column-only table, without a trace of before.
+            ok(&db, &mut s, &format!("ALTER TABLE {t} SET ACCESS METHOD column_only")).await;
+            grouped(&db, &t).await;
+            assert_eq!(read(&db, &mut s, &all).await, "1|10|a|5|9;2|20||5|9;4|40|d|5|9", "{t}");
+        }
+    }
+}
+
+/// A snapshot from before the change has the rows it had: none that was
+/// written since, and each that was deleted since.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_snapshot_keeps_its_rows_through_a_change_of_access_method() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for (n, kind) in ["heap", "columnar"].into_iter().enumerate() {
+        let t = format!("os{n}");
+        let sums = format!("SELECT count(*), sum(id), sum(v) FROM {t}");
+        ok(&db, &mut b, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+        ok(&db, &mut b, &format!("INSERT INTO {t} SELECT g, g FROM generate_series(1, 3000) g")).await;
+        grouped(&db, &t).await;
+        ok(&db, &mut b, &format!("DELETE FROM {t} WHERE id = 1")).await;
+        ok(&db, &mut b, &format!("INSERT INTO {t} VALUES (4000, 1)")).await;
+        ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        assert_eq!(read(&db, &mut a, &sums).await, "3000|4505499|4501500", "{kind}");
+        ok(&db, &mut b, &format!("DELETE FROM {t} WHERE id <= 10")).await;
+        ok(&db, &mut b, &format!("INSERT INTO {t} SELECT g, 0 FROM generate_series(5001, 5010) g")).await;
+        // (The lock `a` has on what it read is given back at its end.)
+        ok(&db, &mut a, "COMMIT").await;
+        ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        ok(&db, &mut b, &format!("DELETE FROM {t} WHERE id = 4000 OR id = 11")).await;
+        ok(&db, &mut b, &format!("INSERT INTO {t} VALUES (6000, 0)")).await;
+        ok(&db, &mut b, &format!("ALTER TABLE {t} SET ACCESS METHOD {kind}")).await;
+        assert_eq!(read(&db, &mut b, &sums).await, "3000|4557489|4501434", "{kind}");
+        assert_eq!(read(&db, &mut a, &sums).await, "3001|4555500|4501446", "{kind}");
+        ok(&db, &mut a, "COMMIT").await;
+        assert_eq!(read(&db, &mut a, &sums).await, "3000|4557489|4501434", "{kind}");
+    }
+}

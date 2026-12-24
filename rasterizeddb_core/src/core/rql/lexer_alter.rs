@@ -264,6 +264,12 @@ impl AlterAction {
         }
     }
 
+    /// Whether it makes a column-only table one that keeps its rows in its
+    /// row files.
+    pub fn leaves_column_only(&self) -> bool {
+        matches!(self, AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
+    }
+
     /// The clause as a column-only table is asked about it
     /// (`columnar::admit`). Not [`Self::ledger_label`]: such a table takes
     /// what changes its schema alone, and a ledger table does not. `fields`

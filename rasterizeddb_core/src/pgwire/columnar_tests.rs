@@ -979,10 +979,11 @@ async fn a_column_only_table_is_changed_back() {
             one(&db, &mut s, "SELECT qty + 1 FROM br WHERE id = 5").await
         );
     }
-    // A block refuses it, and the table is the column-only one it was.
+    // A block takes it back, and the table is the column-only one it was.
     ok(&db, &mut s, "ALTER TABLE br DROP COLUMN later").await;
     ok(&db, &mut s, "BEGIN").await;
-    assert!(failed(&db, &mut s, "ALTER TABLE bb SET ACCESS METHOD heap").await.contains("25001"));
+    ok(&db, &mut s, "ALTER TABLE bb SET ACCESS METHOD heap").await;
+    alike(&db, &mut s, "br", &["bb"], QUERIES).await;
     ok(&db, &mut s, "ROLLBACK").await;
     assert_eq!(one(&db, &mut s, "SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'bb'").await, "column_only");
     alike(&db, &mut s, "br", &["bb"], QUERIES).await;
