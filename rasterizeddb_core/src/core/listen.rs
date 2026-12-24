@@ -28,20 +28,81 @@ pub(crate) fn login_time() -> std::time::Duration {
 tokio::task_local! {
     /// The running connection while it has not logged in.
     static ARRIVAL: std::cell::RefCell<Option<crate::core::arrivals::Arrival>>;
+    /// The end of the running connection.
+    static CONNECTION_END: std::sync::Arc<ConnectionEnd>;
+}
+
+/// Whether a connection is ended by the server ([`end_sessions_of`]), and
+/// the task to wake for it.
+#[derive(Default)]
+struct ConnectionEnd {
+    ended: std::sync::atomic::AtomicBool,
+    task: futures::task::AtomicWaker,
+}
+
+/// The connections logged in to a database that can be dropped, by its id
+/// and a number of their own.
+static ATTACHED: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), std::sync::Arc<ConnectionEnd>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// One connection in [`ATTACHED`], out of it when dropped.
+struct Listed((u64, u64));
+
+impl Listed {
+    /// The running connection, logged in to the database `id`. `None` for a
+    /// login no connection of these ports made.
+    fn new(id: u64) -> Option<Listed> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let end = CONNECTION_END.try_with(|end| end.clone()).ok()?;
+        let key = (id, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        ATTACHED.lock().insert(key, end);
+        Some(Listed(key))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        ATTACHED.lock().remove(&self.0);
+    }
+}
+
+/// Ends the connections of these ports that are logged in to the database
+/// `id`, as `DROP DATABASE … WITH (FORCE)` ends its SQL sessions: each stops
+/// where it waits and is closed. How many there were.
+pub(crate) fn end_sessions_of(id: u64) -> usize {
+    let ends: Vec<_> = ATTACHED.lock().range((id, 0)..=(id, u64::MAX)).map(|(_, end)| end.clone()).collect();
+    for end in &ends {
+        end.ended.store(true, std::sync::atomic::Ordering::Release);
+        end.task.wake();
+    }
+    ends.len()
 }
 
 /// `connection` of `peer`, counted among its address's connections that have
 /// not logged in until it has ([`logged_in`]) or ends; `None` when the
-/// address has as many as it may.
+/// address has as many as it may. It answers `None` when it was ended by the
+/// server ([`end_sessions_of`]).
 pub(crate) fn arriving<F: std::future::Future>(
     peer: &str,
     port: &'static str,
     connection: F,
-) -> Option<impl std::future::Future<Output = F::Output> + use<F>> {
+) -> Option<impl std::future::Future<Output = Option<F::Output>> + use<F>> {
     let from = crate::core::arrivals::address_of(peer);
     let arrival = crate::core::arrivals::arrive(from, port)?;
     let connection = ARRIVAL.scope(std::cell::RefCell::new(Some(arrival)), connection);
-    Some(crate::core::arrivals::FROM.scope(from, connection))
+    let end = std::sync::Arc::new(ConnectionEnd::default());
+    let mut connection = Box::pin(CONNECTION_END.scope(end.clone(), crate::core::arrivals::FROM.scope(from, connection)));
+    Some(std::future::poll_fn(move |cx| {
+        if let std::task::Poll::Ready(out) = connection.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(out));
+        }
+        // Before the flag is read: an end between the two wakes it.
+        end.task.register(cx.waker());
+        match end.ended.load(std::sync::atomic::Ordering::Acquire) {
+            true => std::task::Poll::Ready(None),
+            false => std::task::Poll::Pending,
+        }
+    }))
 }
 
 /// The running connection has logged in, or its port asks for no login.
@@ -565,6 +626,8 @@ pub struct LoggedIn {
 /// under it, and one of its connections (`core::tenant_limits`).
 #[derive(Default)]
 pub struct Attached {
+    /// Out of the list before the database counts it as gone.
+    _listed: Option<Listed>,
     _session: Option<crate::core::database::catalog::SessionGuard>,
     _place: crate::core::tenant_limits::Place,
 }
@@ -632,7 +695,8 @@ pub async fn login(
     let process_admin = superuser
         && rclite::Arc::ptr_eq(&database, &served.default)
         && crate::core::policy_hooks::tenancy().is_process_admin(&ctx);
-    let session = Attached { _session: session, _place: opened.place };
+    let listed = session.as_ref().and_then(|_| Listed::new(database.id));
+    let session = Attached { _listed: listed, _session: session, _place: opened.place };
     Ok(LoggedIn { database, role: role_name, superuser, process_admin, session })
 }
 
@@ -746,7 +810,38 @@ mod tests {
             assert!(!waiting());
             7
         });
-        assert_eq!(connection.expect("this machine may have many").await, 7);
+        assert_eq!(connection.expect("this machine may have many").await, Some(7));
+    }
+
+    /// A forced `DROP DATABASE` ends the connections logged in to that
+    /// database, and gives back what they hold of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_databases_connections_are_ended() {
+        let served = test_served().await;
+        let catalog = served.catalog.clone().unwrap();
+        let connection = |user: &'static str, password: &'static str| {
+            let (served, main) = (served.clone(), tokio::runtime::Handle::current());
+            let connection = arriving("127.0.0.1:1", "test", async move {
+                let _in = login(&served, &main, user, password, "test", None).await.expect(user);
+                // As one that waits for its client's next command.
+                std::future::pending::<()>().await
+            });
+            tokio::spawn(connection.expect("this machine may have many"))
+        };
+        let (one, two, other) = (connection("clerk@acme", "clerkpw"), connection("clerk@acme", "clerkpw"), connection("root", "rootpw"));
+        for _ in 0..500 {
+            if catalog.sessions_of("acme") == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(catalog.sessions_of("acme"), 2);
+        catalog.drop_database_force("acme", &served.default.name).await.unwrap();
+        for ended in [one, two] {
+            assert_eq!(ended.await.unwrap(), None, "ended by the server");
+        }
+        assert!(!other.is_finished(), "another database's goes on");
+        other.abort();
     }
 
     /// The turn a login waits for is the name's it gave, found or not.
