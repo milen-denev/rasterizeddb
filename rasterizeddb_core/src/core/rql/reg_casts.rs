@@ -390,13 +390,14 @@ fn rewrite_as(
 /// Whether the value at `start..end` is what the statement puts out: a whole
 /// item of a select list, or one of the statement's own list under a name
 /// (`'t'::regclass AS c`). A named item of a subquery is read by what is
-/// around it, as the oid, and so is a branch of a set operation.
+/// around it, as the oid, and so is a branch of a set operation, and a
+/// statement of a function's body (`WHERE oid = r.c` over its record).
 fn put_out(sql: &str, start: usize, end: usize) -> bool {
     if crate::core::sql_scan::whole_select_item(sql, start, end) {
         return true;
     }
     let Some(named_end) = past_a_name(sql, end) else { return false };
-    if !crate::core::sql_scan::whole_select_item(sql, start, named_end) || !starts_its_query(sql, start) {
+    if crate::pgwire::runs_for_another() || !crate::core::sql_scan::whole_select_item(sql, start, named_end) || !starts_its_query(sql, start) {
         return false;
     }
     !["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| crate::core::rql::join::find_keyword(sql, word, named_end).is_some())
@@ -1146,7 +1147,8 @@ const HOLD_A_FUNCTION: &[&str] = &[
 
 /// Whether the `regproc` at `start..end` is compared with a number or a
 /// column, which is an oid: any but those of [`HOLD_A_FUNCTION`]. (A `regproc`
-/// made by a cast or a call is its name on both sides.)
+/// made by a cast or a call is its name on both sides, and so is a column that
+/// a subquery makes of one, `o::regproc AS f`.)
 fn compared_with_a_column(sql: &str, start: usize, end: usize) -> bool {
     compared_with(sql, start, end, &|word, rest| {
         let name = word.rsplit('.').next().unwrap_or(word).trim_matches('"');
@@ -1154,6 +1156,9 @@ fn compared_with_a_column(sql: &str, start: usize, end: usize) -> bool {
         !name.is_empty()
             && !rest.trim_start().starts_with(['(', ':'])
             && !HOLD_A_FUNCTION.iter().any(names)
+            && !["regproc", "regproc as", "regprocedure", "regprocedure as"]
+                .iter()
+                .any(|cast| crate::core::sql_scan::contains_ignore_ascii_case(sql, format!("::{cast} {name}").as_bytes()))
             && !["regproc", "regprocedure", "text", "name", "varchar", "any", "all", "some", "select", "null"].iter().any(names)
     })
 }
@@ -2324,6 +2329,8 @@ mod tests {
         assert_eq!(ok("SELECT o::regproc, o::regclass::text FROM t"), "SELECT __regproc_name(o) AS o, __regclass_name(o)::text FROM t");
         assert_eq!(ok("SELECT 1 FROM t WHERE o::regproc = 'now'::regproc"), "SELECT 1 FROM t WHERE __regproc_name(o) = 'now'");
         assert_eq!(ok("SELECT 1 FROM t WHERE o = 'now'::regproc AND 'now()'::regprocedure <> t.o"), "SELECT 1 FROM t WHERE o = 1299 AND 1299 <> t.o");
+        let named = "SELECT f FROM (SELECT o::regproc AS f FROM t) x WHERE f = 'now'::regproc";
+        assert_eq!(ok(named), "SELECT f FROM (SELECT __regproc_name(o) AS f FROM t) x WHERE f = 'now'");
         assert_eq!(ok("SELECT 1 FROM t WHERE 'now'::regproc = o::regproc"), "SELECT 1 FROM t WHERE 'now' = __regproc_name(o)");
         assert_eq!(ok("SELECT 1 FROM t WHERE o::regclass = 1259"), "SELECT 1 FROM t WHERE o = 1259");
         assert_eq!(ok("SELECT current_user::regrole"), "SELECT quote_ident(current_user) AS current_user");

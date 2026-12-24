@@ -2019,7 +2019,11 @@ async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str,
         let mut told = Box::pin(crate::core::rql::wire_types::all_lengths(database, &query, tx)).await;
         // A temporary table is made by a statement of its own, under a name of
         // the engine's, whose text is no longer the client's.
-        let of_temporary = !temporary && crate::core::sql_scan::contains_ignore_ascii_case(sql, crate::core::rql::cte::SESSION_TABLE_PREFIX.as_bytes());
+        // (Asked of the name: another statement's query may read one, inside
+        // a function that a `CREATE TABLE … AS` calls.)
+        let of_temporary = !temporary
+            && crate::core::rql::ctas::parse(sql)
+                .is_some_and(|made| made.name.trim_start_matches('"').starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
         if of_temporary && let Ok(written) = TOLD.try_with(|told| told.clone()) {
             told = told_first(written, told);
         }
@@ -2151,6 +2155,11 @@ async fn view_calls_refusal(
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
     INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
+}
+
+/// Whether what runs now is a statement run for another ([`internal_run`]).
+pub(crate) fn runs_for_another() -> bool {
+    INTERNAL_RUN.try_with(|_| ()).is_ok()
 }
 
 /// Whether `tag` ends a statement's reply (see [`ReplyHold`]).
