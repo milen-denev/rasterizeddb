@@ -410,6 +410,11 @@ async fn a_torn_record_without_a_creator_does_not_refuse_the_compaction() {
     // In two of the dead slots.
     overwrite(&t, &[(0, past), (1, over)]).await;
     assert_eq!(texts(&run(&db, "SELECT label FROM tail_torn").await), labels(0..LIVE), "a torn record is a row");
+    // Nor does a sweep take it for damage and hand out no room; its bytes are
+    // not handed out.
+    t.vacuum_now().await.expect("a sweep");
+    let free = t.data().expect("data").free_space.free_bytes();
+    assert!(free > 0, "a torn record stopped the reuse of room");
     let report = compact_keeping_tails(&t).await;
     assert_eq!((report.live_rows, report.dead_rows), (LIVE as u64, DEAD as u64), "{report:?}");
     assert_eq!(texts(&run(&db, "SELECT label FROM tail_torn").await), labels(0..LIVE));

@@ -361,6 +361,8 @@ pub struct FreeSpace {
     appends: Mutex<Appends>,
     /// Whether the log has been told that this table's rows overlap.
     overlap_told: AtomicBool,
+    /// The same of a check for overlaps that was not made to the end.
+    unchecked_told: AtomicBool,
 }
 
 /// Rows appended at the end of the rows file, from the append until a sweep
@@ -463,6 +465,7 @@ impl FreeSpace {
             layout: AtomicU64::new(0),
             appends: Mutex::new(Appends::default()),
             overlap_told: AtomicBool::new(false),
+            unchecked_told: AtomicBool::new(false),
         }
     }
 
@@ -1351,6 +1354,12 @@ pub struct LiveRecord {
     pub pointer: RowPointer,
 }
 
+/// Whether `pointer` has no creating transaction, in a table that has them.
+#[inline]
+fn without_creator(horizon: &VersionHorizon, pointer: &RowPointer) -> bool {
+    horizon.is_versioned() && pointer.xmin == NO_TX
+}
+
 /// Every live pointer, in slot order.
 ///
 /// Compaction needs the whole set before it moves anything: it assigns targets
@@ -1391,7 +1400,7 @@ pub async fn collect_live<S: StorageIO>(
             dead += 1;
         } else {
             let past = pointer.position.checked_add(pointer.length as u64).is_none_or(|end| end > rows_len);
-            let no_creator = horizon.is_versioned() && pointer.xmin == NO_TX;
+            let no_creator = without_creator(horizon, pointer);
             if past && no_creator {
                 dead += 1;
                 torn.push(slot);
@@ -1761,6 +1770,10 @@ struct ScanResult {
     held_min_xmax: TxId,
     live_bytes: u64,
     live: Vec<Extent>,
+    /// Extents of kept records without a creator ([`collect_live`]): cut short
+    /// by a power loss, so they may name another row's bytes. No sign of
+    /// damage, but no free room either.
+    unclaimed: Vec<Extent>,
     /// Extents of tombstoned rows. Always collected: they are the starting
     /// point for the capped path.
     dead: Vec<Extent>,
@@ -1972,6 +1985,7 @@ async fn scan_pointers<S: StorageIO>(
         held_min_xmax: NO_TX,
         live_bytes: 0,
         live: Vec::new(),
+        unclaimed: Vec::new(),
         dead: Vec::new(),
         live_map_dropped: false,
         clear_runs: Vec::new(),
@@ -2058,10 +2072,15 @@ async fn scan_pointers<S: StorageIO>(
             result.live_bytes += pointer.length as u64;
             if !result.live_map_dropped {
                 if let Some(extent) = extent {
-                    result.live.push(extent);
+                    if without_creator(horizon, pointer) {
+                        result.unclaimed.push(extent);
+                    } else {
+                        result.live.push(extent);
+                    }
                 }
-                if result.live.len() > max_tracked_live {
+                if result.live.len() + result.unclaimed.len() > max_tracked_live {
                     result.live = Vec::new();
+                    result.unclaimed = Vec::new();
                     result.live_map_dropped = true;
                 }
             }
@@ -2300,16 +2319,17 @@ fn push_dead(dead: &mut Vec<Extent>, extent: Extent) {
 /// result is small even where the live map was too large to hold.
 ///
 /// `None` when live rows overlap each other: nothing may be handed out then
-/// ([`FreeSpace::withhold_all`]).
+/// ([`FreeSpace::withhold_all`]). With it, whether every live row was looked
+/// at for that ([`LiveRuns`]).
 async fn live_extents_overlapping<S: StorageIO>(
     io_pointers: &S,
     dead: &[Extent],
     rows_len: u64,
     horizon: &VersionHorizon,
-) -> std::io::Result<Option<Vec<Extent>>> {
+) -> std::io::Result<(Option<Vec<Extent>>, bool)> {
     let mut conflicts = Vec::new();
     if dead.is_empty() {
-        return Ok(Some(conflicts));
+        return Ok((Some(conflicts), true));
     }
     let mut live = LiveRuns::new(MAX_TRACKED_LIVE_EXTENTS);
 
@@ -2320,7 +2340,10 @@ async fn live_extents_overlapping<S: StorageIO>(
         let Some(extent) = clamp_to_file(pointer.position, pointer.length as u64, rows_len) else {
             return;
         };
-        live.add(extent);
+        // One without a creator keeps its bytes, but is no sign of damage.
+        if !without_creator(horizon, pointer) {
+            live.add(extent);
+        }
         // `dead` is sorted and disjoint, so at most two entries can overlap:
         // the last one starting at or before this extent, and the first one
         // starting after it.
@@ -2333,7 +2356,8 @@ async fn live_extents_overlapping<S: StorageIO>(
     })
     .await?;
 
-    Ok((!live.overlap()).then_some(conflicts))
+    let whole = !live.given_up;
+    Ok(((!live.overlap()).then_some(conflicts), whole))
 }
 
 /// Finds live rows that overlap without holding one entry a row: rows that
@@ -2683,7 +2707,15 @@ pub async fn run_once<S: StorageIO>(
             scan.live_rows, config.max_tracked_live_extents
         );
         let dead = merge_overlapping(scan.dead);
-        let conflicts = live_extents_overlapping(io_pointers, &dead, rows_len, horizon).await?;
+        let (conflicts, whole) = live_extents_overlapping(io_pointers, &dead, rows_len, horizon).await?;
+        if !whole && conflicts.is_some() && !free_space.unchecked_told.swap(true, Ordering::AcqRel) {
+            log::warn!(
+                "Table {} ({}): its live rows are too many and too scattered for the sweep to check them all for \
+                 overlaps; freed room is reused without that. tools/datacheck checks every row",
+                io_rows.get_name(),
+                io_rows.get_location().unwrap_or_default()
+            );
+        }
         conflicts.map(|conflicts| {
             if !conflicts.is_empty() {
                 log::debug!(
@@ -2694,7 +2726,10 @@ pub async fn run_once<S: StorageIO>(
             subtract_ranges(dead, &conflicts)
         })
     } else {
-        dead_extents(scan.live, scan.frontier)
+        dead_extents(scan.live, scan.frontier).map(|gaps| match scan.unclaimed.as_slice() {
+            [] => gaps,
+            unclaimed => subtract_ranges(gaps, unclaimed),
+        })
     };
     // What an earlier run published goes too, and before the thresholds
     // below, which would keep it.
