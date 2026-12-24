@@ -1,7 +1,8 @@
 //! What an entry of another leader does to the transactions prepared here
-//! while this node led. No group runs: the machine is handed the entries, as
-//! a follower's is. Over three real members:
-//! `tools/certified/cluster_test.py --only leader-prepared`.
+//! while this node led, and which entries are taken for applied already. No
+//! group runs: the machine is handed the entries, as a follower's is. Over
+//! three real members: `tools/certified/cluster_test.py --only
+//! leader-prepared`.
 
 use super::*;
 use crate::core::mvcc::TxOutcome;
@@ -18,7 +19,11 @@ fn row(db: &Arc<Database>, id: i32, n: i32) -> Image {
 
 /// Node 2's transaction `origin_tx`, as this node's log has it.
 fn entry(origin_tx: u64, op: Op) -> Vec<u8> {
-    capture::encode(&Command { origin_node: 2, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None, clock: 0 })
+    entry_of(2, origin_tx, op)
+}
+
+fn entry_of(origin_node: u64, origin_tx: u64, op: Op) -> Vec<u8> {
+    capture::encode(&Command { origin_node, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None, clock: 0 })
 }
 
 async fn value(db: &Arc<Database>, id: i32) -> Option<i32> {
@@ -68,5 +73,52 @@ async fn a_transaction_prepared_here_gives_way_to_another_leaders_entry() {
     db.finish_prepared("apart", true, None, || {}).unwrap();
     for (id, n) in [(1, 20), (2, 20), (3, 20), (4, 10)] {
         assert_eq!(value(&db, id).await, Some(n), "row {id}");
+    }
+}
+
+/// An entry whose transaction did not commit here is applied however long it
+/// took to come: vacuum has let the outcome be forgotten, and a forgotten one
+/// reads as committed. One whose transaction did commit is not applied twice.
+/// Both for this node's own (a crash inside its commit, then no quorum) and
+/// for those of the member a snapshot came from, which still uses ids below
+/// the snapshot's horizon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_is_not_taken_for_applied_because_its_outcome_is_forgotten() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for origin in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        // The rows of the first are not here; the second's are.
+        let lost = db.transactions.begin();
+        db.transactions.abort(lost);
+        let here = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (2, 2)", Some(here)).await.unwrap();
+        db.commit_written_transaction(here).unwrap();
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        if origin == 2 {
+            machine.installed = Some(super::super::raft_snapshot::Installed {
+                source: 2,
+                index: 0,
+                horizons: [(DATABASE.to_string(), here + 1)].into(),
+            });
+        }
+        db.transactions.forget_all_so_far();
+        assert_eq!(db.transactions.outcome(lost), TxOutcome::Committed, "not forgotten, so nothing is shown");
+
+        let insert = |id| Op::Insert { table: "t".to_string(), row: row(&db, id, id) };
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        machine.apply(2, &entry_of(origin, here, insert(2))).unwrap();
+        for id in [1, 2] {
+            assert_eq!(value(&db, id).await, Some(id), "origin {origin}: row {id}");
+        }
+        // Again, as after a restart: nothing is written twice.
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+        assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 2, "origin {origin}");
     }
 }
