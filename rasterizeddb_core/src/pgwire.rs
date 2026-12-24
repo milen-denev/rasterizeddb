@@ -15431,7 +15431,13 @@ where
                 let was_partition = std::mem::replace(&mut state.partition_internal, true);
                 state.names_resolved = true;
                 state.through = through;
+                // A role is told of a row that breaks a check what it wrote,
+                // by the columns of the table (`told_keys::with_its_row`).
+                let around = policy_paths::held_role(state).then(|| state.body_text.replace(text.clone()));
                 let ran = Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await;
+                if let Some(around) = around {
+                    state.body_text = around;
+                }
                 state.names_resolved = false;
                 state.through = None;
                 state.partition_internal = was_partition;

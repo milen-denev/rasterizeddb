@@ -178,6 +178,15 @@ async fn a_role_is_told_what_a_body_wrote() {
         "GRANT INSERT (id, a), UPDATE (a), SELECT (id) ON own TO r9t_b",
         "CREATE ROLE r9t_n",
         "GRANT INSERT ON outr, dfr, inr TO r9t_n",
+        "CREATE TABLE bt (id int PRIMARY KEY, a int, b int CHECK (b < 10), c int DEFAULT 1)",
+        "INSERT INTO bt VALUES (9, 9, 9, 9)",
+        "CREATE VIEW bv AS SELECT id, a, b AS bb, c FROM bt",
+        "CREATE TABLE o2 (id int)",
+        "CREATE FUNCTION tv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bv (id, bb) VALUES (3, 60); RETURN new; END $$",
+        "CREATE TRIGGER t BEFORE INSERT ON o2 FOR EACH ROW EXECUTE FUNCTION tv()",
+        "GRANT INSERT, UPDATE, SELECT ON bv TO r9t_b",
+        "GRANT SELECT (id) ON bt TO r9t_b",
+        "GRANT INSERT ON o2 TO r9t_b",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -192,6 +201,10 @@ async fn a_role_is_told_what_a_body_wrote() {
         ("r9t_n", "INSERT INTO dfr VALUES (5, 1)", "23505|Key (id)=(1) already exists."),
         ("r9t_b", "INSERT INTO own (id, a) VALUES (1, 2)", "23514|Failing row contains (id, a) = (1, 2)."),
         ("r9t_b", "UPDATE own SET a = 3 WHERE id = 9", "23514|Failing row contains (id, a) = (9, 3)."),
+        // Through a view, whose columns have other names.
+        ("r9t_b", "INSERT INTO bv (id, bb) VALUES (1, 50)", "23514|Failing row contains (id, b) = (1, 50)."),
+        ("r9t_b", "UPDATE bv SET bb = 50 WHERE id = 9", "23514|Failing row contains (id, b) = (9, 50)."),
+        ("r9t_b", "INSERT INTO o2 VALUES (1)", "23514|Failing row contains (id, b) = (3, 60)."),
     ] {
         s.state.principal = role(who);
         let [code, _, detail, ..] = fields(&db, &mut s, sql).await;
