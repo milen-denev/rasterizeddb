@@ -55,6 +55,46 @@ fn is_a_value(text: &str) -> bool {
     })
 }
 
+/// Whether `text` calls an aggregate of the query it is part of, which makes
+/// one row of all: not a window's, nor a subquery's.
+fn folds(text: &str) -> bool {
+    use crate::core::sql_scan::matching_close;
+    if !super::distinct_on::may_call_an_aggregate(text) {
+        return false;
+    }
+    let (tokens, spans) = tokens_spanned(text);
+    let mut at = 0usize;
+    while at < tokens.len() {
+        let opens = tokens.get(at + 1) == Some(&Tok::Punct('('));
+        // Past the parenthesis at `open`.
+        let past = |open: usize| {
+            let close = spans.get(open).and_then(|s| matching_close(text, s.start)).unwrap_or(text.len());
+            spans.partition_point(|s| s.start <= close)
+        };
+        match &tokens[at] {
+            Tok::Punct('(') if is_word(tokens.get(at + 1), "SELECT") || is_word(tokens.get(at + 1), "WITH") => {
+                at = past(at);
+                continue;
+            }
+            Tok::Word { text: name, quoted: false } if opens && super::distinct_on::may_call_an_aggregate(&format!("{name}(")) => {
+                let mut after = past(at + 1);
+                for word in ["WITHIN", "FILTER"] {
+                    if is_word(tokens.get(after), word) {
+                        let open = (after..tokens.len()).find(|k| tokens[*k] == Tok::Punct('('));
+                        after = open.map_or(tokens.len(), past);
+                    }
+                }
+                if !is_word(tokens.get(after), "OVER") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
 /// Whether each name `expr` reads is a column of one of `relations`: one that
 /// names nothing is an error, read or not.
 fn names_columns(expr: &str, relations: &[(String, Vec<crate::core::row::schema::SchemaField>)]) -> bool {
@@ -186,6 +226,12 @@ pub(crate) fn pruned(
     let from = list.as_ptr() as usize - body.as_ptr() as usize;
     let rest = &body[from + list.len()..];
     let items = split_top_level(list, b',');
+    // One row of all of them (`SELECT count(*), 10 / v FROM t`): a column no
+    // aggregate has round it is an error there, read or not, and the NULL in
+    // its place would hide it.
+    if folds(list) || folds(rest) {
+        return None;
+    }
     let is_star = |text: &str| text.trim() == "*" || text.trim_end().ends_with(".*");
     if names.is_some() && items.iter().any(|i| is_star(i)) {
         return None;
@@ -290,6 +336,16 @@ mod tests {
         assert!(!is_unread("l", "q", &later("SELECT * FROM l"), "SELECT q FROM m"));
         assert!(!is_unread("l", "q", &later("SELECT * FROM l"), "SELECT * FROM m"));
         assert!(!is_unread("l", "q", &later("SELECT DISTINCT * FROM l"), "SELECT id FROM m"));
+    }
+
+    #[test]
+    fn an_aggregate_makes_one_row_of_all() {
+        for text in ["count(*) AS c, 10 / v", "1 + sum(v)", "count(*) FILTER (WHERE v > 0), v", "percentile_disc(0.5) WITHIN GROUP (ORDER BY v)", "sum(sum(v)) OVER ()"] {
+            assert!(folds(text), "{text}");
+        }
+        for text in ["sum(v) OVER (), 10 / v", "count(*) FILTER (WHERE v > 0) OVER w", "(SELECT count(*) FROM z), v", "'count(' , v", "count, v"] {
+            assert!(!folds(text), "{text}");
+        }
     }
 
     #[test]
