@@ -1077,6 +1077,8 @@ async fn an_infinite_constant_is_read_and_shown() {
         ("SELECT 'infinity'::date = 'infinity'::timestamp, 'infinity'::timestamptz = 'infinity'::date", "t|t"),
         ("SELECT now() < 'infinity', current_date > '-infinity'", "t|t"),
         ("SELECT greatest('infinity'::date, '2024-01-01'), 'infinity'::timestamptz AT TIME ZONE 'Europe/Sofia'", "infinity|infinity"),
+        ("SELECT '-infinity'::timestamptz AT TIME ZONE 'Europe/Sofia', 'infinity'::timestamp AT TIME ZONE 'Europe/Sofia'", "-infinity|infinity"),
+        ("SELECT '-infinity'::timestamp AT TIME ZONE '+02', 'infinity'::timestamptz AT TIME ZONE interval '2 hours'", "-infinity|infinity"),
         ("SELECT date_bin('1 day', 'infinity'::timestamp, '2024-01-01'::timestamp)", "infinity"),
         ("SELECT daterange('2024-01-01', 'infinity')", "[2024-01-01,infinity)"),
         ("SELECT daterange('2024-01-01', 'infinity') @> 'infinity'::date, daterange('2024-01-01', 'infinity', '[]') @> 'infinity'::date", "f|t"),
