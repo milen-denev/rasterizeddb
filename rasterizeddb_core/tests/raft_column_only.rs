@@ -985,6 +985,21 @@ fn rows_a_block_deleted_do_not_fail_its_schema_change() {
     }
 }
 
+/// A function is VOLATILE where nothing is said: what it does decides, not
+/// that.
+#[test]
+fn a_function_that_gives_one_value_may_be_a_default() {
+    let mut group = Group::of(2);
+    group.run("CREATE FUNCTION twice(x INT) RETURNS INT LANGUAGE SQL AS 'SELECT x * 2'");
+    group.run("CREATE TABLE f (a INT NOT NULL PRIMARY KEY)");
+    group.run("INSERT INTO f VALUES (1), (2)");
+    group.run("ALTER TABLE f ADD COLUMN b INT DEFAULT twice(4)");
+    group.run("ALTER TABLE f ALTER COLUMN b TYPE BIGINT USING twice(b)");
+    let rows = group.nodes[0].read("f");
+    assert!(rows.iter().all(|row| row[1].as_deref() == Some("16")), "{rows:?}");
+    assert_eq!(group.nodes[1].read("f"), rows);
+}
+
 /// A temporary table is the session's alone: its values are nobody else's to
 /// compute, and nothing of it is sent.
 #[test]

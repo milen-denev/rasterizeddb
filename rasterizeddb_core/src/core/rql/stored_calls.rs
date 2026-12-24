@@ -257,6 +257,15 @@ pub(crate) fn calls_volatile(database: u64, written: &str) -> bool {
         .any(|call| known.routines[&call.name].iter().any(|routine| routine.volatility == 'v'))
 }
 
+/// Whether every function of `database` that `written` calls is `IMMUTABLE`;
+/// where its functions are not known, one may not be.
+pub(crate) fn calls_immutable_alone(database: u64, written: &str) -> bool {
+    let Some(known) = known(Some(database)) else { return false };
+    functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
+        .iter()
+        .all(|call| known.routines[&call.name].iter().all(|routine| routine.volatility == 'i'))
+}
+
 /// [`current`] for a default or a check, in the session's zone. A bare
 /// `timestamptz` constant the client wrote is UTC's (another zone's was kept
 /// with its offset); one in a function's body is the session's, as the body

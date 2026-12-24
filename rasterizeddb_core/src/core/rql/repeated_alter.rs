@@ -207,16 +207,19 @@ pub(super) fn one_for_all(database: &Database, table: &str, declared: &ColumnDef
     if table_defaults::holds_a_query(&declared.expression) {
         return Ok(None);
     }
-    let texts = || std::iter::once(declared.expression.as_str()).chain(declared.written.as_deref());
+    // A function put in as its expression is judged by that: VOLATILE is what
+    // it is declared as where nothing is said. One in JavaScript is not read,
+    // and taken at its word.
+    let taken_at_its_word = declared.written.as_deref().filter(|_| declared.expression.contains(crate::core::js::CALL_FUNCTION));
     let column = &declared.column;
-    if texts().any(|text| differs_by_row(database, text)) {
+    if differs_by_row(database, &declared.expression) || taken_at_its_word.is_some_and(|text| differs_by_row(database, text)) {
         return Err(format!(
             "0A000: adding column \"{column}\" with a DEFAULT that gives each row another value is not supported while \"{table}\" has rows \
              and is replicated: every node would compute its own. Add it without the DEFAULT, fill it with an UPDATE, then ALTER COLUMN … \
              SET DEFAULT"
         ));
     }
-    if !texts().any(generated::is_volatile) {
+    if taken_at_its_word.is_none() && !generated::is_volatile(&declared.expression) {
         return Ok(None);
     }
     let literal = column_default::value_for_row(declared, &field.db_type, database.id)?;
@@ -238,7 +241,10 @@ pub(super) async fn same_everywhere(database: &Arc<Database>, table: &str, colum
     // With the functions it calls put in: a STABLE one may read the clock.
     let (mut whole, mut written) = (using.to_string(), None);
     let _ = Box::pin(crate::core::rql::stored_calls::declare(database, &mut whole, &mut written, tx)).await;
-    if draws(database, using) || draws(database, &whole) {
+    // (One in JavaScript is not read, and is taken at its word: a STABLE one
+    // may ask for the time.)
+    let unread = whole.contains(crate::core::js::CALL_FUNCTION);
+    if draws(database, &whole) || unread && !crate::core::rql::stored_calls::calls_immutable_alone(database.id, using) {
         return Err(format!(
             "0A000: ALTER COLUMN {column} TYPE … USING {using} is not supported while \"{table}\" has rows and is replicated: every node \
              would compute values of its own. Change the type without it, then fill the column with an UPDATE"
