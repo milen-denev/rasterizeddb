@@ -39,21 +39,53 @@ pub(crate) fn for_each_row(database: &Database, sql: &str, at: usize) -> bool {
         // Of several rows, the list of what is returned is asked for each.
         return returned && level.iter().take_while(|&&i| !is(i, &["RETURNING"])).any(|&i| i > verb && punct(i, ','));
     }
+    // What a set operation returns is of all its parts, not of the last.
+    if returned && level.iter().any(|&i| is(i, &SETS)) {
+        return true;
+    }
     let arm = level.iter().copied().find(|&i| i > verb && is(i, &SETS)).unwrap_or(end);
     let from = level.iter().copied().find(|&i| i > verb && i < arm && is(i, &["FROM"]) && !is(i - 1, &["DISTINCT"]));
     let Some(from) = from else { return false };
     if !returned && between(&["LIMIT", "OFFSET", "FETCH"]) {
         return false;
     }
-    // `SELECT f(1) FROM t LIMIT 1`: a list is worked out for the rows given.
+    // `SELECT f(1) FROM t LIMIT 1`: a list is worked out for the rows given,
+    // unless they are sorted by it. Not in a subquery, which may be run for
+    // each row of another.
     const MORE: [&str; 8] = ["OFFSET", "DISTINCT", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "INSERT"];
     let of_the_first = own < from
+        && level.first() == Some(&0)
+        && !sorted_by_item(&toks, &spans, sql, &level, verb, own, from)
         && !level.iter().any(|&i| is(i, &MORE))
         && level.iter().any(|&i| i > from && is(i, &["LIMIT"]) && whole_count(&toks, &spans, sql, i) == Some("1"));
     if of_the_first {
         return false;
     }
     !of_one_row(&toks, &level, from, arm) && !pinned()
+}
+
+/// Whether the `ORDER BY` of the query whose `SELECT` is at `verb` may name the
+/// item of its list the call at `own` stands in: by its place, by its name or
+/// by a word of it.
+fn sorted_by_item(
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    sql: &str,
+    level: &[usize],
+    verb: usize,
+    own: usize,
+    from: usize,
+) -> bool {
+    let Some(order) = level.iter().copied().find(|&i| i > from && is_kw(&toks[i], "ORDER")) else { return false };
+    let comma = |i: &usize| toks[*i] == Tok::Punct(',');
+    let first = level.iter().copied().filter(|&i| i > verb && i < own).filter(comma).last().unwrap_or(verb) + 1;
+    let last = level.iter().copied().filter(|&i| i > own && i < from).find(comma).unwrap_or(from);
+    let word = |i: usize| sql[spans[i].clone()].trim_matches('"');
+    (order + 2..toks.len()).take_while(|&i| !is_kw(&toks[i], "LIMIT")).any(|i| match toks[i] {
+        Tok::Punct(_) => false,
+        Tok::Other => true,
+        _ => (first..last).any(|n| word(n).eq_ignore_ascii_case(word(i))),
+    })
 }
 
 /// The number after the `LIMIT` at `at`, where it is that alone.
@@ -155,8 +187,23 @@ pub(crate) fn for_no_row(
     calls: &[std::ops::Range<usize>],
     volatile: bool,
 ) -> Option<ForNoRow> {
+    if beside_the_rows(sql, at) {
+        return None;
+    }
     let listed = if volatile { rows_of_list(database, sql, at, calls) } else { None };
     listed.or_else(|| one_row(database, sql, at, calls))
+}
+
+/// Whether the call at byte `at` is run whatever the part of the query before
+/// it gives: in a `LIMIT`, or in the `RETURNING` of a set operation.
+fn beside_the_rows(sql: &str, at: usize) -> bool {
+    let (toks, spans) = tokens_spanned(sql);
+    let Level { level, own, .. } = level_around(&toks, &spans, at);
+    let before = |words: &[&str]| level.iter().any(|&i| i < own && words.iter().any(|w| is_kw(&toks[i], w)));
+    match before(&["RETURNING"]) {
+        true => before(&SETS),
+        false => before(&["LIMIT", "OFFSET", "FETCH"]),
+    }
 }
 
 /// [`for_no_row`] of a call in the list of a `SELECT` that no other query is
@@ -213,7 +260,7 @@ fn rows_of_list(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::op
         }
         None => {
             own_words().any(|i| is(i, &["HAVING"]))
-                || super::distinct_on::calls_an_aggregate(&sql[spans[verb].start..spans[arm - 1].end])
+                || super::distinct_on::may_call_an_aggregate(&sql[spans[verb].start..spans[arm - 1].end])
         }
     };
     if everything {
@@ -256,7 +303,7 @@ fn one_row(database: &Arc<Database>, sql: &str, at: usize, calls: &[std::ops::Ra
     let start = spans[verb].start;
     let query = &sql[start..spans[end - 1].end];
     // An aggregate without a GROUP BY gives a row over none.
-    if super::distinct_on::calls_an_aggregate(query) || !one_by_key(database, query) {
+    if super::distinct_on::may_call_an_aggregate(query) || !one_by_key(database, query) {
         return None;
     }
     let one = single_relation(query)?;
