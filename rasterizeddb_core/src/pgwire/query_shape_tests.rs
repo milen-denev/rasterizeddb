@@ -544,6 +544,7 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_SETUP: &[&str] = &[
     "CREATE FUNCTION pf(n int) RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN FOR i IN 1..coalesce(n, 0) LOOP RETURN NEXT i * 10; END LOOP; RETURN; END'",
     "CREATE TABLE pc AS SELECT id, x FROM pt, pf(pt.n) x",
     "CREATE TABLE pc2 AS SELECT id, pf(n) AS y FROM pt",
+    "CREATE VIEW pv AS SELECT id, x FROM pt, pf(pt.n) x",
 ];
 const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id, x FROM pt, pf(pt.n) x ORDER BY id, x", "1|10 / 1|20 / 2|10"),
@@ -560,7 +561,8 @@ const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL: &[Answer] = &[
     ("SELECT id FROM pt WHERE id > 1 AND (SELECT max(x) FROM pf(pt.id) x) = 30", "3"),
     ("SELECT id, x FROM pc WHERE x = 5", ""),
 ];
-const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] = &[];
+const PLPGSQL_ROWS_FOR_EACH_ROW_AROUND_THE_CALL_REFUSED: &[Refusal] =
+    &[("SELECT id, x FROM pv", "0A000", "a call whose arguments read a column is not supported")];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plpgsql_rows_for_each_row_around_the_call() {
