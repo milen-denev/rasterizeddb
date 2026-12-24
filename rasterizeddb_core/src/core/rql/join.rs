@@ -6860,6 +6860,81 @@ fn computed_argument_type(
     Ok(crate::core::rql::expr::static_type(&parsed))
 }
 
+/// The nondeterministic collation the text `text` over a join's columns groups
+/// under (`collated::grouped_under`), each column named by its relation and
+/// its name there, as [`computed_argument_type`] names them.
+fn computed_argument_collation(
+    text: &str,
+    resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Option<crate::core::rql::collation::Strength> {
+    use crate::core::rql::collation;
+    if !schemas.iter().any(|s| collation::any(s)) {
+        return None;
+    }
+    let mut schema: Vec<SchemaField> = Vec::new();
+    let mut marks: Vec<SchemaField> = Vec::new();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for name in column_references(text) {
+        let Ok((rel, field)) = resolve(&name) else { continue };
+        let unique = match name.split_once('.') {
+            Some((qualifier, column)) => {
+                let unique = format!("{qualifier}__{column}");
+                renames.push((name.clone(), unique.clone()));
+                unique
+            }
+            None => field.name.clone(),
+        };
+        if schema.iter().any(|f| f.name == unique) {
+            continue;
+        }
+        let strength = schemas.get(rel).map(|s| collation::of(&field.name, s));
+        marks.extend(strength.and_then(|s| crate::core::rql::collated::mark(&unique, s)));
+        let mut synthetic = field;
+        synthetic.name = unique;
+        schema.push(synthetic);
+    }
+    if marks.is_empty() {
+        return None;
+    }
+    // Longest first, so `a.bc` is not partly rewritten by a rule for `a.b`.
+    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let mut rewritten = text.to_string();
+    for (from, to) in &renames {
+        rewritten = replace_qualified(&rewritten, from, to);
+    }
+    marks.extend(schema);
+    let parsed = crate::core::rql::expr::parse(&rewritten, &marks).ok()?;
+    crate::core::rql::collated::grouped_under(&parsed, &marks)
+}
+
+/// The least value of a group of `text`, whose key is that under `strength`.
+fn least_of_group(
+    text: &str,
+    strength: crate::core::rql::collation::Strength,
+    label: String,
+    items: &mut Vec<JoinSelectItem>,
+    expr_arguments: &mut Vec<String>,
+) -> crate::core::rql::aggregate::SelectItem {
+    crate::core::rql::aggregate::SelectItem::Aggregate {
+        distinct: false,
+        func: crate::core::rql::aggregate::AggFunc::Min,
+        arg: Some(project_computed_argument(text, items, expr_arguments)),
+        label,
+        filter: None,
+        arg_expr: None,
+        call: Some(Box::new(crate::core::rql::aggregate::AggCall { collation: Some(strength), ..Default::default() })),
+    }
+}
+
+/// The key `text` groups by: under a nondeterministic collation, its key.
+fn grouping_key_text(text: &str, strength: Option<crate::core::rql::collation::Strength>) -> std::borrow::Cow<'_, str> {
+    match strength.and_then(|s| s.function()) {
+        Some(function) => format!("{function}({text})").into(),
+        None => text.into(),
+    }
+}
+
 /// The synthetic `__agg_N` columns a computed item's expression reads, typed
 /// from its inputs as they are now.
 fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) -> Vec<SchemaField> {
@@ -7588,7 +7663,8 @@ fn build_aggregate_stage(
     // Computed grouping keys (`coalesce(n.name, '?')`, `g::date`), by their
     // text with spaces and case set aside, and the projected column holding
     // each. A select item spelled the same reads that column.
-    let mut computed_keys: Vec<(String, SchemaField)> = Vec::new();
+    // (And the collation of one whose column holds its key under it.)
+    let mut computed_keys: Vec<(String, SchemaField, Option<crate::core::rql::collation::Strength>)> = Vec::new();
     if let Some(list) = group_by_clause {
         // Split at the commas outside parentheses: `coalesce(n.name, '?')` is
         // one key, and was cut into `coalesce(n.name` and `'?')`.
@@ -7620,12 +7696,13 @@ fn build_aggregate_stage(
                     ));
                 }
                 let spelled = key_spelling(text);
-                if computed_keys.iter().any(|(k, _)| *k == spelled) {
+                if computed_keys.iter().any(|(k, ..)| *k == spelled) {
                     continue;
                 }
-                let field = project_computed_argument(text, items, expr_arguments);
+                let strength = computed_argument_collation(text, resolve, schemas);
+                let field = project_computed_argument(&grouping_key_text(text, strength), items, expr_arguments);
                 group_by.push(field.clone());
-                computed_keys.push((spelled, field));
+                computed_keys.push((spelled, field, strength));
                 continue;
             }
             let (rel, field) = resolve(name)?;
@@ -7819,8 +7896,12 @@ fn build_aggregate_stage(
         }
         if calls.is_empty() && resolve(expr).is_err() {
             let spelled = key_spelling(expr);
-            if let Some((_, field)) = computed_keys.iter().find(|(k, _)| *k == spelled) {
+            if let Some((_, field, strength)) = computed_keys.iter().find(|(k, ..)| *k == spelled) {
                 let label = alias.unwrap_or_else(|| pg_column_name(expr));
+                if let Some(strength) = strength {
+                    fold_items.push(least_of_group(expr, *strength, label, items, expr_arguments));
+                    continue;
+                }
                 fold_items.push(SelectItem::Column { field: field.clone(), label });
                 continue;
             }
@@ -7844,6 +7925,12 @@ fn build_aggregate_stage(
                 }
             }
             let label = alias.unwrap_or_else(|| pg_column_name(expr));
+            if let Some(strength) = computed_argument_collation(expr, resolve, schemas) {
+                let key = grouping_key_text(expr, Some(strength));
+                group_by.push(project_computed_argument(&key, items, expr_arguments));
+                fold_items.push(least_of_group(expr, strength, label, items, expr_arguments));
+                continue;
+            }
             let field = project_computed_argument(expr, items, expr_arguments);
             if !group_by.iter().any(|g| g.write_order == field.write_order) {
                 group_by.push(field.clone());

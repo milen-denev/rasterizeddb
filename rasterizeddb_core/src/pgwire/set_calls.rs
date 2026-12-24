@@ -71,7 +71,9 @@ async fn answers_of(database: &Arc<Database>, state: &mut SessionState, sql: &st
         Ok(arguments) => arguments,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    let columns: Vec<String> = rows.columns.iter().map(|(name, _)| name.clone()).collect();
+    // (`ordinality` is one where the rows are numbered.)
+    let columns: Vec<String> =
+        rows.columns.iter().map(|(name, _)| name.clone()).chain(["ordinality".to_string()]).collect();
     let Some((query, outermost)) =
         crate::core::rql::select_sets::arguments_query(sql, &call.call.span, &arguments, &columns, MOST_RUNS + 1)
     else {

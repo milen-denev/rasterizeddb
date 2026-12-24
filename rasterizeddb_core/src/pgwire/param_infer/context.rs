@@ -20,6 +20,7 @@ const INT8: i32 = 20;
 const FLOAT4: i32 = 700;
 const FLOAT8: i32 = 701;
 const NUMERIC: i32 = 1700;
+const OID: i32 = 26;
 const JSON: i32 = 114;
 const JSONB: i32 = 3802;
 const VARCHAR: i32 = 1043;
@@ -108,6 +109,7 @@ fn common(types: impl Iterator<Item = Option<i32>>) -> Option<i32> {
                 (Some(_), Some(_)) => have,
                 _ => match (have, t) {
                     (DATE, TIMESTAMP | TIMESTAMPTZ) | (TIMESTAMP, TIMESTAMPTZ) | (VARCHAR, TEXT) => t,
+                    (INT2 | INT4 | INT8, OID) => t,
                     _ => have,
                 },
             },
@@ -121,6 +123,8 @@ fn common(types: impl Iterator<Item = Option<i32>>) -> Option<i32> {
 fn operand_beside(op: &str, other: i32, right: bool) -> Option<(i32, Place)> {
     // `varchar` has no operators of its own.
     let other = if other == VARCHAR { TEXT } else { other };
+    // Nor has an `oid` for arithmetic.
+    let other = if other == OID && matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "#") { INT8 } else { other };
     let number = rank(other).is_some();
     let oid = match op {
         "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => return Some((other, Place::Value)),
@@ -180,6 +184,8 @@ fn result_of(op: &str, left: Option<i32>, right: Option<i32>) -> Option<i32> {
         "+" | "-" | "*" | "/" | "%" => {}
         _ => return None,
     }
+    let number = |t: Option<i32>| if t == Some(OID) { Some(INT8) } else { t };
+    let (left, right) = (number(left), number(right));
     // An operand of no known type is of the other's.
     let (l, r) = match (left, right) {
         (Some(l), Some(r)) => (l, r),

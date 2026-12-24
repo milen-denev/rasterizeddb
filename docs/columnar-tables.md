@@ -202,6 +202,7 @@ These compute a value for every row and write all row groups again, in one trans
 - `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`.
 - `ADD COLUMN` with a `DEFAULT` that gives each row another value (`nextval`, `random`,
   `gen_random_uuid`), or with a value of more than about 500 bytes.
+- `ADD COLUMN … SERIAL` and `ADD COLUMN … GENERATED … AS IDENTITY`.
 
 The memory such a statement needs is that of a row group or two, whatever the size of the table. The disk
 holds the old groups and the new ones until the transaction has ended and no older snapshot needs the old

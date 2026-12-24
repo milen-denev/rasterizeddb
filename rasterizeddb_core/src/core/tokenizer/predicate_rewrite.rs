@@ -5866,6 +5866,7 @@ fn char_lift_needed(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     contains_typed_text_spelling(text)
         || pattern_may_read_bpchar(text, schema)
         || (cast && contains_spaced_text_literal(text))
+        || (cast && contains_padded_literal(text) && schema.iter().any(|f| reads_padded_as_text(f)))
         || (padded && varying && padded_beside_varying(text, schema))
 }
 
@@ -5933,6 +5934,139 @@ fn contains_spaced_text_literal(text: &str) -> bool {
         from = at + 2;
     }
     false
+}
+
+/// Whether `field` holds text of no `character(n)`: beside a constant cast to
+/// one it is not read as that type's own columns are.
+fn reads_padded_as_text(field: &SchemaField) -> bool {
+    use crate::core::rql::type_modifier::TextTypmod;
+    !field.is_deleted
+        && field.db_type == crate::core::db_type::DbType::STRING
+        && !matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)))
+}
+
+/// Whether `text` may hold a constant cast to `character(n)`
+/// ([`without_padded_literals`]). Cheap and generous.
+fn contains_padded_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("::").map(|p| p + from) {
+        let cast = text[at + 2..].trim_start().as_bytes();
+        let named = |word: &[u8]| cast.len() >= word.len() && cast[..word.len()].eq_ignore_ascii_case(word);
+        if (named(b"char") || named(b"bpchar")) && bytes[..at].trim_ascii_end().ends_with(b"'") {
+            return true;
+        }
+        from = at + 2;
+    }
+    false
+}
+
+/// `rest`, a comparison from its operator on, with each constant cast to
+/// `character(n)` that is a whole operand, bound or list item of it
+/// (`'ab  '::bpchar`) as the text it is: cut to its length, and its blanks,
+/// which count for nothing, gone. `None` where it has none. The scan reads
+/// such a constant without its cast, blanks and all.
+fn without_padded_literals(rest: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    if !contains_padded_literal(rest) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = String::with_capacity(rest.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+                continue;
+            }
+            b'\'' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let start = i;
+        i = crate::core::sql_scan::string_literal_end(bytes, i, false).max(i + 1);
+        let word_before = |text: &str, words: &[&str]| {
+            let word = text.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            words.iter().any(|w| w.eq_ignore_ascii_case(word))
+        };
+        let before = rest[..start].trim_end();
+        let begins = before.ends_with([',', '=', '<', '>'])
+            || word_before(before, &["AND", "BETWEEN", "SYMMETRIC"])
+            || before.strip_suffix('(').is_some_and(|list| word_before(list.trim_end(), &["IN"]));
+        let Some(cast) = rest.get(i..).and_then(|r| r.trim_start().strip_prefix("::")).filter(|_| begins) else { continue };
+        let after = rest.len() - cast.trim_start().len();
+        let name = bytes[after..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+        let mut end = after + name;
+        if rest[end..].trim_start().starts_with('(')
+            && let Some(close) = crate::core::sql_scan::matching_close(rest, rest.len() - rest[end..].trim_start().len())
+        {
+            end = close + 1;
+        }
+        let next = rest[end..].trim_start();
+        let ends = next.is_empty() || next.starts_with([',', ')']) || next.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("AND "));
+        let Some(Ok(typmod @ TextTypmod::Bpchar(_))) = parse_text_typmod(&rest[after..end]).filter(|_| ends) else { continue };
+        let value = rest[start + 1..i - 1].replace("''", "'");
+        out.push_str(&rest[copied..start]);
+        out.push_str(&crate::core::value_codec::quote_sql(typmod.cast(&value)));
+        copied = end;
+        i = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&rest[copied..]);
+    Some(out)
+}
+
+/// `body`, a comparison of a bare text column with constants cast to
+/// `character(n)`, as PostgreSQL resolves it: a `character varying` column is
+/// read blank-padded too, a `text` one as it is. `None` for any other.
+fn beside_padded_literals(body: &str, at: usize, op_end: usize, keyword: bool, schema: &SmallVec<[SchemaField; 20]>) -> Option<String> {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if !contains_padded_literal(body) {
+        return None;
+    }
+    // Whether the column is read without its trailing spaces.
+    let column = |side: &str| -> Option<bool> {
+        let name = side.trim();
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | ':')) {
+            return None;
+        }
+        let column = resolve_column(name, schema)?;
+        let field = schema.iter().find(|f| f.name == column && !f.is_deleted).filter(|f| reads_padded_as_text(f))?;
+        Some(matches!(field.text_typmod(), Some(TextTypmod::Varchar(_))))
+    };
+    let read = |side: &str, trimmed: bool| if trimmed { format!("rtrim({}) ", side.trim()) } else { side.to_string() };
+    let (left, right) = (&body[..at], &body[op_end..]);
+    if keyword {
+        let rest = &body[at..];
+        if is_pattern_operator(rest) {
+            return None;
+        }
+        let trimmed = column(left)?;
+        let rest = without_padded_literals(rest)?;
+        // The items of a longer list have one type, `character varying`.
+        let list = rest.find('(').filter(|open| {
+            let head = rest[..*open].trim_end();
+            head.len() >= 2 && head.is_char_boundary(head.len() - 2) && head[head.len() - 2..].eq_ignore_ascii_case("IN")
+        });
+        let listed = list.is_some_and(|open| {
+            let close = crate::core::sql_scan::matching_close(&rest, open).unwrap_or(rest.len());
+            crate::core::sql_scan::split_top_level(&rest[open + 1..close], b',').len() > 1
+        });
+        return Some(format!("{}{rest}", read(left, trimmed && !listed)));
+    }
+    if let Some(trimmed) = column(left) {
+        let rest = without_padded_literals(&body[at..])?;
+        return Some(format!("{}{rest}", read(left, trimmed)));
+    }
+    let trimmed = column(right)?;
+    // The constant first: read as one that follows its operator.
+    let constant = without_padded_literals(&format!("= {}", left.trim()))?;
+    Some(format!("{} {} {}", &constant[2..], &body[at..op_end], read(right, trimmed)))
 }
 
 /// Whether `text` may hold a pattern match (`LIKE`, `ILIKE`, `SIMILAR TO`)
@@ -7075,6 +7209,9 @@ fn lift_comparison(
         // A condition standing alone, as a boolean `CASE` is.
         return Ok(format!("{} = true", lift_operand(body, schema, true)?));
     };
+    if let Some(plain) = beside_padded_literals(body, at, op_end, keyword, schema) {
+        return lift_comparison(&plain, schema, depth);
+    }
     if !keyword {
         // `character(n)` against a `character varying` column compares
         // blank-padded: the varying side is read without trailing spaces.

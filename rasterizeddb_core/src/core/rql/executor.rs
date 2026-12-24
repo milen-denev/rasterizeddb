@@ -11338,6 +11338,33 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         .enumerate()
         .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
         .collect();
+    // A json beside a jsonb (`set_ops::refuse_unlike_kinds`): what a branch's
+    // text leaves open its description tells.
+    {
+        let beside = crate::core::rql::set_ops::branches_beside_a_kind(&declared);
+        let mut told = std::borrow::Cow::Borrowed(&declared);
+        for branch in beside {
+            let whole = crate::core::sql_scan::without_outer_parentheses(&parts.branches[branch]);
+            // (Describing answers the subqueries in the text, and draws from a
+            // sequence they read.)
+            if holds_a_subquery(whole) && crate::core::sql_scan::contains_ignore_ascii_case(whole, b"nextval") {
+                continue;
+            }
+            let columns = described_columns(whole, database).await;
+            let own = &mut told.to_mut()[branch];
+            if own.len() < columns.len() {
+                own.resize(columns.len(), None);
+            }
+            for (held, (_, t)) in own.iter_mut().zip(columns) {
+                if held.is_none() && t != crate::core::db_type::DbType::NULL {
+                    *held = Some(t);
+                }
+            }
+        }
+        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told) {
+            return ddl_error(&e);
+        }
+    }
     // Rows told apart or sorted: by each column's type, which a stored cell
     // does not always say (`set_ops::Combined::set_types`). What the branches'
     // texts leave open (a `*`, a join) a branch's description tells.
@@ -23192,10 +23219,9 @@ pub(crate) fn check_constraints_hold(
                         reported = later.name.as_str();
                     }
                 }
-                return Err(format!(
-                    "new row for relation \"{}\" violates check constraint \"{}\"",
-                    table_name, reported
-                ));
+                let message = format!("new row for relation \"{table_name}\" violates check constraint \"{reported}\"");
+                crate::core::rql::failing_row::note(&message, table_name, &schema.fields, payloads);
+                return Err(message);
             }
             // A check that cannot be evaluated for this row fails the
             // statement: it was logged and the row stored unchecked.
@@ -24065,10 +24091,9 @@ impl UpdateRowChecks {
                             reported = later.as_str();
                         }
                     }
-                    return Err(format!(
-                        "new row for relation \"{}\" violates check constraint \"{}\"",
-                        table_name, reported
-                    ));
+                    let message = format!("new row for relation \"{table_name}\" violates check constraint \"{reported}\"");
+                    crate::core::rql::failing_row::note(&message, table_name, fields, payloads);
+                    return Err(message);
                 }
                 Err(reason) => return Err(check_evaluation_failed(name, table_name, &reason)),
             }
@@ -24492,16 +24517,10 @@ async fn column_only_rows_break_key(
     else {
         return Ok(None);
     };
-    let values: Vec<String> = fields
-        .iter()
-        .zip(&cells)
-        .map(|(f, cell)| crate::core::rql::subquery::stored_value_literal(f, cell).unwrap_or_else(|| "?".to_string()))
-        .collect();
-    Ok(Some(format!(
-        "duplicate key value: the table already holds duplicate values for ({}): first duplicate is ({})",
-        key.columns.join(", "),
-        values.join(", ")
-    )))
+    let cell = |field: &crate::core::row::schema::SchemaField| {
+        fields.iter().position(|f| f.write_order == field.write_order).and_then(|at| cells.get(at).cloned())
+    };
+    Ok(Some(crate::core::rql::failing_row::duplicated(&key.name, table_name, &schema.fields, &schema.generated, &fields, cell)))
 }
 
 async fn existing_rows_break_unique(
@@ -24547,6 +24566,16 @@ async fn existing_rows_break_unique(
                 flag_of.push(Some(flag.write_order));
             }
             None => flag_of.push(None),
+        }
+    }
+
+    // The column a case-insensitive key is of, whose value a message tells.
+    for field in &fields {
+        if let Some((base, _)) = crate::core::rql::collation::companion_of(&field.name)
+            && let Some(base) = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base))
+            && !fetch_fields.iter().any(|f| f.write_order == base.write_order)
+        {
+            fetch_fields.push(base.clone());
         }
     }
 
@@ -24649,26 +24678,19 @@ async fn existing_rows_break_unique(
             continue;
         }
         if !seen.insert(encoded) {
-            // The conflicting tuple is named, so the operator can find the
-            // rows to clean up. "Holds duplicates" alone forces a manual
-            // GROUP BY hunt over a table this statement already read.
-            let mut values: Vec<String> = Vec::new();
-            for field in fields.iter() {
-                let rendered = row
-                    .columns
-                    .iter()
-                    .find(|c| u64::from(c.schema_id) == field.write_order)
-                    .and_then(|c| crate::core::rql::subquery::stored_value_literal(field, c.data.into_slice()))
-                    .unwrap_or_else(|| "?".to_string());
-                values.push(rendered);
-            }
-            // "duplicate key value" is what maps the refusal to 23505, the
-            // code PostgreSQL gives `could not create unique index`.
-            return Ok(Some(format!(
-                "duplicate key value: the table already holds duplicate values for ({}): \
-                 first duplicate is ({})",
-                key.columns.join(", "),
-                values.join(", ")
+            // The key that is there twice is named, as PostgreSQL names it, so
+            // the operator can find the rows to clean up.
+            let cell = |field: &crate::core::row::schema::SchemaField| {
+                let column = row.columns.iter().find(|c| u64::from(c.schema_id) == field.write_order)?;
+                Some(column.data.into_slice().to_vec())
+            };
+            return Ok(Some(crate::core::rql::failing_row::duplicated(
+                &key.name,
+                table_name,
+                schema,
+                &table.schema.generated,
+                &fields,
+                cell,
             )));
         }
     }
@@ -28543,10 +28565,7 @@ async fn execute_alter_table_action(
                     match broken {
                         Err(e) => return ddl_error(&e),
                         Ok(Some(conflict)) => {
-                            return ddl_error(&crate::core::rql::expression_key::shown_in(
-                                &format!("could not add UNIQUE constraint {}: {}", key.describe(), conflict),
-                                &schema.generated,
-                            ));
+                            return ddl_error(&conflict);
                         }
                         Ok(None) => {}
                     }

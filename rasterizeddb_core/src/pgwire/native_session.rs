@@ -502,6 +502,13 @@ pub(crate) fn simple_error(sqlstate: &str, message: &str, status: u8) -> Vec<u8>
     answer
 }
 
+/// An error whose code is still to be read off its words.
+fn native_error_text(message: &str) -> Vec<u8> {
+    let mut answer = vec![3u8];
+    answer.extend_from_slice(message.as_bytes());
+    answer
+}
+
 /// What every refusal of this module ends with, so a client can read the code.
 fn native_error(sqlstate: &str, message: &str) -> Vec<u8> {
     let mut answer = Vec::with_capacity(1 + message.len() + 18);
@@ -1417,6 +1424,31 @@ impl NativeSession {
         if self.authenticated { self.superuser } else { self.trust_admin.get().copied().unwrap_or(false) }
     }
 
+    /// `answer`, an error of the native path's own, with as much of the key or
+    /// the row it is about as this connection's role is told (`told_keys`).
+    pub(crate) async fn told(&self, answer: Vec<u8>, statement: &crate::core::cancel::StatementCancel, query: &str) -> Vec<u8> {
+        use super::told_keys::{Reader, shortened_for, shown_row};
+        let row = statement.take_failing_row();
+        let Some(message) = answer.get(1..).and_then(|text| std::str::from_utf8(text).ok()) else { return answer };
+        if row.is_none() && !message.contains(": key (") {
+            return answer;
+        }
+        let reader = (!self.resolve_admin().await).then(|| Reader::role(&self.user));
+        let about = row.as_deref().filter(|row| message.contains(row.message.as_str()));
+        let worded = match (&reader, about) {
+            (_, Some(row)) if !row.columns.is_empty() => {
+                let shown = Box::pin(shown_row(&self.database, reader.as_ref(), row, Some(query))).await;
+                shown.map(|shown| format!("{message}: failing row contains {shown}"))
+            }
+            (Some(reader), about) => Box::pin(shortened_for(&self.database, reader, about, message)).await,
+            (None, _) => None,
+        };
+        match worded {
+            Some(message) => native_error_text(&message),
+            None => answer,
+        }
+    }
+
     /// Why every request of this connection is refused, if it is.
     fn refuses(&self) -> Option<(&'static str, &'static str)> {
         let mode = self.mode.load(Ordering::Acquire);
@@ -2198,6 +2230,8 @@ impl AsyncWrite for NativeSink {
 #[derive(Default, Debug)]
 pub(super) struct Said {
     pub(super) error: Option<(String, String)>,
+    /// The error's DETAIL.
+    pub(super) detail: Option<String>,
     pub(super) tag: Option<String>,
     /// Each column's type OID, when the statement described rows.
     pub(super) columns: Option<Vec<i32>>,
@@ -2252,6 +2286,7 @@ pub(super) fn read_messages(out: &[u8]) -> Option<Said> {
                     match field {
                         b'C' => code = value,
                         b'M' => message = value,
+                        b'D' => said.detail = Some(value),
                         _ => {}
                     }
                 }
@@ -2345,7 +2380,18 @@ fn translate(stmt: &str, out: &[u8], engine: Option<Vec<u8>>) -> Vec<u8> {
     };
     pass_on_notices(std::mem::take(&mut said.notice_fields));
     if let Some((code, message)) = said.error {
-        return native_error(&code, &message);
+        // The key or the row of an integrity error, as the autocommit path
+        // words it: the native protocol has one text for an error.
+        return match said.detail.filter(|_| code.starts_with("23") || code == "44000") {
+            Some(detail) => {
+                let mut detail = detail.strip_suffix('.').unwrap_or(&detail).to_string();
+                if let Some(first) = detail.get(..1).map(str::to_ascii_lowercase) {
+                    detail.replace_range(..1, &first);
+                }
+                native_error(&code, &format!("{message}: {detail}"))
+            }
+            None => native_error(&code, &message),
+        };
     }
     if let Some(engine) = engine {
         return engine;

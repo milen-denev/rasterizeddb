@@ -2870,7 +2870,13 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
             .map_or("btree", |d| d.method.name())
     };
     let mut defs: Vec<(String, String)> = Vec::new();
+    let hidden = |name: &str| crate::core::rql::collation::kept_for_primary_key(&schema, name);
     for index in indexes.list().iter() {
+        // A primary key over a text that ignores case has an index on the
+        // column and one on its companion, of one name.
+        if hidden(&index.decl.name) || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index.decl.name)) {
+            continue;
+        }
         let columns: Vec<String> = match &index.path {
             // An index over `doc->>'k'`, written as PostgreSQL
             // writes an expression index: the expression in its
@@ -2911,7 +2917,7 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
     // that cannot find its index or the table's pkey creates it
     // again or decides the key is gone.
     for (index_name, unique, columns, predicate) in shared_declarations(&schema) {
-        if defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index_name)) {
+        if hidden(&index_name) || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index_name)) {
             continue;
         }
         if !indexes.list().iter().any(|i| i.path.is_none() && i.decl.columns == columns) {

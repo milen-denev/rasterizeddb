@@ -354,12 +354,17 @@ const NO_EXTREME: &[i32] = &[
     BOOL, JSON, 3802, 2950, 1560, 1562, 829, 774, 600, 601, 602, 603, 604, 628, 718, 3904, 3906, 3908, 3910, 3912, 3926, 3614, 3615,
 ];
 
-fn shown(ty: usize) -> Option<String> {
+pub(crate) fn shown(ty: usize) -> Option<String> {
     if ty == UNKNOWN {
         return Some("unknown".to_string());
     }
     let name = catalog_model::format_type(i64::from(oid(ty & !ARRAY)), None)?;
     Some(if ty & ARRAY != 0 { format!("{name}[]") } else { name })
+}
+
+/// PostgreSQL's words for `a op b` of types that have no such operator.
+pub(crate) fn not_of_type(a: usize, op: &str, b: usize) -> Option<String> {
+    Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
 }
 
 /// PostgreSQL's words for `a op b` between a boolean and a value of another
@@ -438,12 +443,14 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
         return true;
     }
+    // `a = any(…)` with an array on the left.
+    let quantified = has("any") || has("all") || has("some");
     super::lock_set::relation_references(sql).iter().any(|r| {
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
             relation.schema().fields.iter().any(|f| {
                 let oid = f.db_type.pg_oid() as i32;
-                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid)) && has(&f.name)
+                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || (quantified && f.db_type == DbType::ARRAY)) && has(&f.name)
             })
         })
     })
@@ -760,6 +767,16 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
     }
     let columns = catalog_model::columns_with_modifiers(database, name)?;
     Some(columns.into_iter().map(|(column, oid, typmod)| (column, typed(oid, typmod))).collect())
+}
+
+/// The columns `columns` of the catalogue relation `name`, each with the type
+/// a parameter beside it is of: `oid` and its kin, which are numbers here.
+pub(crate) fn beside_a_parameter(name: &str, columns: &[(&'static str, DbType)]) -> Vec<(String, i32)> {
+    let of = |column: &str, own: &DbType| match catalogue::type_of(name, column) {
+        Some((oid @ (OID | XID | CID | XID8), _)) => oid,
+        _ => own.pg_oid() as i32,
+    };
+    columns.iter().map(|(column, own)| (column.to_string(), of(column, own))).collect()
 }
 
 // --- the binary form -------------------------------------------------------

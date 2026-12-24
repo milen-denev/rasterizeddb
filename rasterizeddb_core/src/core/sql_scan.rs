@@ -186,7 +186,7 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
         if boundary
             && brackets.last() == Some(&true)
             && let Some(ty) = catalogue_type(sql, i)
-            && bytes[i + ty.name.len()..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b')')
+            && ends_a_cast(&sql[i + ty.name.len()..])
             && after_as(&out)
         {
             // (Before the ` AS`.)
@@ -369,6 +369,18 @@ fn catalogue_type(sql: &str, at: usize) -> Option<CatalogueType> {
         rest.get(..n).is_some_and(|w| w.eq_ignore_ascii_case(ty.name.as_bytes()))
             && (ty.name.starts_with('"') || !rest.get(n).copied().is_some_and(goes_on))
     })
+}
+
+/// Whether `rest`, the text after a type's name, is the bracket that closes a
+/// `CAST(`, or that after the marks of an array of it: `oid[]`, `oid[3][]`.
+fn ends_a_cast(rest: &str) -> bool {
+    let mut rest = rest.trim_start();
+    while let Some(inner) = rest.strip_prefix('[') {
+        let inner = inner.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_ascii_whitespace());
+        let Some(after) = inner.strip_prefix(']') else { return false };
+        rest = after.trim_start();
+    }
+    rest.starts_with(')')
 }
 
 /// Whether `out`, the text before a name, ends in `AS` and a space.

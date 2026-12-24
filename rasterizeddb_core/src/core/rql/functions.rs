@@ -123,7 +123,14 @@ impl Routine {
 
     /// Whether a call may give more than one plain value: a set, or a row.
     fn may_give_rows(&self) -> bool {
-        self.kind == RoutineKind::Function && (self.returns_set || self.return_type == "record")
+        self.kind == RoutineKind::Function && (self.returns_set || self.return_type == "record" || self.may_give_a_row())
+    }
+
+    /// Whether it may return a table's row: its type is none of the engine's.
+    /// (Or it is a type of the user's, which is told where it is called.)
+    fn may_give_a_row(&self) -> bool {
+        !matches!(self.return_type.as_str(), "" | "void" | "trigger" | "record")
+            && crate::core::rql::expr::cast_target(&self.return_type).is_none()
     }
 
     /// The key a routine is stored under: its name and argument count.
@@ -272,8 +279,8 @@ fn type_text(text: &str) -> String {
 
 /// `ty`, a declared type or a list of columns with theirs ([`type_text`]),
 /// without the lengths and precisions PostgreSQL does not keep for a function:
-/// `numeric(5,1)` is `numeric`. (A `character(n)` keeps its own, which its
-/// type and its blanks are told by here.)
+/// `numeric(5,1)` is `numeric`, and a `character(n)` a `bpchar`, whose value
+/// is kept whole with its blanks.
 fn without_lengths(ty: &str) -> String {
     const MEASURED: [&str; 12] = [
         "numeric", "decimal", "dec", "varchar", "varying", "bit", "varbit", "timestamp", "timestamptz", "time", "timetz", "interval",
@@ -301,6 +308,54 @@ fn without_lengths(ty: &str) -> String {
         i += 1;
     }
     out.push_str(&ty[copied..]);
+    if out.contains("char") { characters_of_any_length(&out) } else { out }
+}
+
+/// `ty` with `character(n)`, `char`, `nchar` and `national character` as
+/// `bpchar`: `char` alone is a length too, of one.
+fn characters_of_any_length(ty: &str) -> String {
+    let bytes = ty.as_bytes();
+    let part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut out = String::with_capacity(ty.len());
+    // Where a `national` just before stands in `out`.
+    let mut national: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            out.push_str(&ty[i..end]);
+            national = None;
+            i = end;
+            continue;
+        }
+        if !part(&bytes[i]) {
+            let ch = ty[i..].chars().next().expect("in bounds");
+            out.push(ch);
+            if ch != ' ' {
+                national = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        let mut end = i + bytes[i..].iter().take_while(|b| part(b)).count();
+        let word = &ty[i..end];
+        let varying = || {
+            let next = ty[end..].trim_start();
+            next.strip_prefix("varying").is_some_and(|rest| !rest.as_bytes().first().is_some_and(part))
+        };
+        if matches!(word, "character" | "char" | "nchar" | "bpchar") && !varying() {
+            out.truncate(national.take().unwrap_or(out.len()));
+            out.push_str("bpchar");
+            let length = ty[end..].trim_start();
+            if length.starts_with('(') {
+                end = crate::core::sql_scan::matching_close(ty, ty.len() - length.len()).map_or(end, |close| close + 1);
+            }
+        } else {
+            national = (word == "national").then_some(out.len());
+            out.push_str(word);
+        }
+        i = end;
+    }
     out
 }
 
@@ -1201,6 +1256,8 @@ pub struct RunCall {
     /// The column definition list after the call, which its rows are written
     /// without.
     pub(crate) list: Option<std::ops::Range<usize>>,
+    /// `WITH ORDINALITY` follows the call, and is in `span`.
+    ordinality: bool,
 }
 
 /// The rows a call in a `FROM` list stands for.
@@ -1230,7 +1287,7 @@ pub enum RowsShape {
 
 /// The rows a call of `routine` stands for where `alias` follows it; `None`
 /// where its declaration does not tell their columns.
-fn rows_of(database: &Database, routine: &Routine, alias: Option<String>) -> Result<Option<RowsOf>, Refusal> {
+pub(super) fn rows_of(database: &Database, routine: &Routine, alias: Option<String>) -> Result<Option<RowsOf>, Refusal> {
     let unnamed = alias.is_none();
     if let Some(columns) = routine.table_columns()? {
         return Ok(Some(RowsOf { shape: RowsShape::Table, columns, unnamed }));
@@ -1353,10 +1410,14 @@ impl RunCall {
             let value = if ty == "void" { "NULL".to_string() } else { cast_as(&self.routine, &value, ty)? };
             list.push(format!("{value} AS {}", quote_ident(name)));
         }
+        if self.ordinality {
+            list.push(if read { "e.n AS ordinality" } else { "CAST(NULL AS bigint) AS ordinality" }.to_string());
+        }
         let from = match json {
             Some(json) if read => {
                 let json = kept.map_or_else(|| crate::auth::quote(json.as_deref().unwrap_or("[]")), str::to_string);
-                format!(" FROM jsonb_array_elements(CAST(({json}) AS jsonb)) AS e(value)")
+                let named = if self.ordinality { "WITH ORDINALITY AS e(value, n)" } else { "AS e(value)" };
+                format!(" FROM jsonb_array_elements(CAST(({json}) AS jsonb)) {named}")
             }
             _ => String::new(),
         };
@@ -1461,7 +1522,7 @@ pub async fn plpgsql_calls_to_run(
             }
         }
         let bare = rows.is_none() && bare_select_item(sql, &call.span);
-        out.push(RunCall { span: call.span.clone(), bare, routine, args: call.args.clone(), rows, list });
+        out.push(RunCall { span: call.span.clone(), bare, routine, args: call.args.clone(), rows, list, ordinality: false });
     }
     Ok(out)
 }
@@ -1506,6 +1567,11 @@ pub fn has_functions(database: &Database) -> bool {
 pub fn may_call_for_rows(database: &Database, sql: &str) -> bool {
     let names = &database.functions.names;
     !names.is_empty() && a_call_may_be_of(sql, &|name| names.get(name).is_some_and(|rows| *rows))
+}
+
+/// Whether a call of `name` may give rows or a row, by the names read last.
+pub(super) fn may_give_rows(database: &Database, name: &str) -> bool {
+    database.functions.names.get(name).is_some_and(|rows| *rows)
 }
 
 /// Whether a word before a `(` of `sql` is one of `names`. One walk of the
@@ -1574,7 +1640,17 @@ impl CallByRow {
 pub(crate) const MOST_CALLS_BY_ROW: usize = 16;
 
 fn shown_arguments(routine: &Routine, args: &[String]) -> Result<Vec<String>, Refusal> {
-    args.iter().zip(&routine.arg_types).map(|(arg, ty)| Ok(format!("CAST(({}) AS text)", cast_as(routine, arg, ty)?))).collect()
+    args.iter()
+        .zip(&routine.arg_types)
+        .map(|(arg, ty)| {
+            let value = cast_as(routine, arg, ty)?;
+            // With its blanks, which a cast to text takes.
+            Ok(match base_type(&routine.types, ty).as_str() {
+                "bpchar" => format!("CAST((__rdb_shown({value})) AS text)"),
+                _ => format!("CAST(({value}) AS text)"),
+            })
+        })
+        .collect()
 }
 
 /// The first call in `sql` of a PL/pgSQL function that gives rows, in a
@@ -1591,8 +1667,10 @@ pub async fn call_by_row(
     if calls.iter().all(|c| c.args.iter().all(|a| is_constant(a))) {
         return Ok(None);
     }
-    let from_items = crate::core::rql::lock_set::function_references(sql);
-    for call in calls {
+    // (What is after a `WITH ORDINALITY` is the call's alias.)
+    let plain = super::row_calls::without_ordinality(sql);
+    let from_items = crate::core::rql::lock_set::function_references(&plain);
+    for mut call in calls {
         if call.args.iter().all(|a| is_constant(a)) {
             continue;
         }
@@ -1607,7 +1685,13 @@ pub async fn call_by_row(
         if !routine.may_give_rows() {
             continue;
         }
-        let Some((rows, list)) = rows_and_list(database, &routine, sql, &call, item.aliased)? else { continue };
+        let Some((rows, list)) = rows_and_list(database, &routine, &plain, &call, item.aliased)? else { continue };
+        // (A single value is not kept with the rows of others.)
+        if rows.shape == RowsShape::Value {
+            continue;
+        }
+        let end = super::row_calls::ordinality_after(sql, call.span.end);
+        let ordinality = end.is_some();
         if let Some(role) = role {
             let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
             if !crate::core::rql::privileges::may_execute(acl.as_slice(), role, &format!("@function:{}", routine.name)) {
@@ -1623,7 +1707,8 @@ pub async fn call_by_row(
         let placed = call_scope::placed(&names, &call.span, ROWS, &[], &|n: &str| columns_of(database, &views, n))
             .map_err(|refused| refused.of(&routine.name))?;
         let shown = shown_arguments(&routine, &placed.args)?;
-        let call = RunCall { span: call.span, bare: false, routine, args: call.args, rows: Some(rows), list };
+        call.span.end = end.unwrap_or(call.span.end);
+        let call = RunCall { span: call.span, bare: false, routine, args: call.args, rows: Some(rows), list, ordinality };
         return Ok(Some(CallByRow { call, placed: shown, lateral: placed.lateral }));
     }
     Ok(None)
@@ -1656,16 +1741,15 @@ pub(crate) async fn unsteady(database: &Arc<Database>, body: &str, tx: Option<Tx
     false
 }
 
-/// `sql` with the calls of the database's functions that return a set moved
-/// from its select lists to its `FROM` lists (`select_sets`), `None` where it
-/// has none. A function that returns `record` has its columns from the
-/// definition list after a call in a `FROM` list: one without is refused.
+/// `sql` with the calls of the database's functions that give rows, or a
+/// row, where the engine reads them (`row_calls`, `select_sets`); `None`
+/// where it has none.
 pub async fn set_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
     if !has_functions(database) {
         return Ok(None);
     }
     refresh(database).await;
-    if !may_call_for_rows(database, sql) {
+    if !may_call_for_rows(database, sql) && !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"ordinality") {
         return Ok(None);
     }
     let words = crate::core::sql_scan::after_leading_comments(sql).trim_start();
@@ -1677,7 +1761,23 @@ pub async fn set_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
     {
         return Ok(None);
     }
-    let known = |n: &str| database.functions.names.get(n).is_some_and(|rows| *rows);
+    let written = Box::pin(super::row_calls::rewrite(database, sql, tx)).await?;
+    let text = written.as_deref().unwrap_or(sql);
+    let moved = match sets_moved(database, text, tx).await? {
+        Some(moved) => Some(moved),
+        // The engine's own that were left for one of the database's beside
+        // them (`select_sets::rewrite_in`).
+        None => super::select_sets::rewrite(text)?,
+    };
+    Ok(moved.or(written))
+}
+
+/// `sql` with the calls of the database's functions that return a set moved
+/// from its select lists to its `FROM` lists (`select_sets`), `None` where it
+/// has none. A function that returns `record` has its columns from the
+/// definition list after a call in a `FROM` list: one without is refused.
+async fn sets_moved(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let known = |n: &str| may_give_rows(database, n);
     let calls = outermost_or_nested_calls(sql, &known);
     let mut gives: Vec<((String, usize), super::select_sets::Gives)> = Vec::new();
     let items = if calls.is_empty() { Vec::new() } else { crate::core::rql::lock_set::function_references(sql) };
@@ -2127,7 +2227,12 @@ fn call_text_of(
     let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
-        let body = from.value.as_ref().and_then(|name| value_named(&body, name)).unwrap_or(body);
+        let body = from.value.as_ref().and_then(|name| value_named(&body, name, from.own.as_deref())).unwrap_or(body);
+        let body = from.row.as_ref().and_then(|names| super::body_names::in_place(&body, names)).unwrap_or(body);
+        let body = match &from.one {
+            Some((columns, padded)) => super::row_calls::first_row(&body, columns, from.value.is_some(), *padded).unwrap_or(body),
+            None => body,
+        };
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
             format!("({body})")
@@ -2139,7 +2244,8 @@ fn call_text_of(
         return Err(("0A000", format!("set-returning function {} must be called in a FROM list here", routine.name)));
     }
     // `SELECT <expression>` alone: the expression itself.
-    let lone_expression = {
+    let many = super::select_sets::gives_a_set(&body);
+    let lone_expression = !many && {
         let upper = body.to_ascii_uppercase();
         upper.starts_with("SELECT ")
             && ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "OFFSET"]
@@ -2155,7 +2261,10 @@ fn call_text_of(
             None => expression.to_string(),
         }
     } else {
-        body
+        // Sorted, or the rows of a set, for the first of its rows to be the value.
+        let sorted = (many || crate::core::rql::join::find_phrase(&body, &["ORDER", "BY"], 0).is_some())
+            && ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().all(|kw| crate::core::rql::join::find_keyword(&body, kw, 0).is_none());
+        if sorted { format!("{body} LIMIT 1") } else { body }
     };
     if routine.return_type == "void" {
         return Ok(format!("(({value}) IS NULL AND NULL)"));
@@ -2164,13 +2273,18 @@ fn call_text_of(
 }
 
 /// `body`, the query of a call in a `FROM` list, with its columns under the
-/// names `RETURNS TABLE (…)` gives them. Not where an argument reads a row
-/// beside the call: the query then keeps its own names, one level from it.
+/// names `RETURNS TABLE (…)` gives them. Where an argument reads a row beside
+/// the call the query stays one level from it, its items renamed where they
+/// stand.
 fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Result<String, Refusal> {
     let Some(columns) = routine.table_columns()? else { return Ok(body) };
     let selects = ["SELECT", "VALUES"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
-    if !selects || !args.iter().all(|a| is_constant(a)) {
+    if !selects {
         return Ok(body);
+    }
+    if !args.iter().all(|a| is_constant(a)) {
+        let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+        return Ok(super::body_names::in_place(&body, &names).unwrap_or(body));
     }
     let own = call_scope::output_columns(&body, &|_: &str| None);
     if own.is_some_and(|own| own.iter().eq(columns.iter().map(|(name, _)| name))) {
@@ -2186,18 +2300,21 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
 /// `body`, the query of a function that returns single values, with its column
 /// called `name`: the function's alias, or its own name. Under the query's own
 /// name, `SELECT g FROM f(1) g` was a row and not the value. `None` where it
-/// is called so already, or the query is no plain `SELECT` of one column.
-fn value_named(body: &str, name: &str) -> Option<String> {
+/// is called so already, or the query's column is not known. `own_columns`
+/// are the query's where its text alone does not tell them.
+fn value_named(body: &str, name: &str, own_columns: Option<&[String]>) -> Option<String> {
     use crate::core::rql::join::{find_keyword, pg_column_name};
     if !crate::core::sql_scan::starts_with_keyword(body, "SELECT") {
-        return None;
+        return super::body_names::one_value(body, name, own_columns);
     }
     let end = ["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
         .iter()
         .filter_map(|word| find_keyword(body, word, 0))
         .min()
         .unwrap_or(body.len());
-    let items = super::outer_columns::select_items(&body["SELECT".len()..end])?;
+    let Some(items) = super::outer_columns::select_items(&body["SELECT".len()..end]) else {
+        return super::body_names::one_value(body, name, own_columns);
+    };
     let [(own, expression)] = items.as_slice() else { return None };
     if own == name {
         return None;
@@ -2224,6 +2341,14 @@ pub(super) struct FromCall {
     name: String,
     /// The name of the one column of a function that returns single values.
     value: Option<String>,
+    /// The columns of its query, where its text does not tell them (a `*`, a
+    /// `VALUES` list, a `WITH`).
+    own: Option<Vec<String>>,
+    /// The columns of the table whose rows it returns.
+    row: Option<Vec<String>>,
+    /// Of a function that returns no set: its columns' names, and whether it
+    /// is a row of NULLs where its query has none.
+    one: Option<(Vec<String>, bool)>,
     table_columns: Option<Vec<(String, String)>>,
 }
 
@@ -2375,7 +2500,7 @@ pub(super) fn column_type_name(field: &crate::core::row::schema::SchemaField, sc
 
 /// The alias written after a `FROM` item that ends at `end`: `f(1) AS x`,
 /// `f(1) x`. "" when the next word is not one.
-fn alias_after(text: &str, end: usize) -> String {
+pub(super) fn alias_after(text: &str, end: usize) -> String {
     let rest = text[end..].trim_start();
     let rest = match rest.get(..3) {
         Some(word) if word.eq_ignore_ascii_case("AS ") || word.eq_ignore_ascii_case("AS\n") || word.eq_ignore_ascii_case("AS\t") => {
@@ -2548,6 +2673,8 @@ async fn inline_calls_of(
             }
             let from = from_items.iter().find(|(start, _)| *start == call.span.start);
             let list = if from.is_some() { definition_list(&text, call.span.end)? } else { None };
+            // (A row of a list's columns is a set to what follows.)
+            let one = from.is_some() && !routine.returns_set;
             let with_columns;
             let routine = match &list {
                 Some(_) if routine.return_type != "record" => return Err(("42601", NO_LIST_ALLOWED.to_string())),
@@ -2608,10 +2735,34 @@ async fn inline_calls_of(
                     }
                     let name = if unnamed { call.name.clone() } else { alias_after(&text, call.span.end) };
                     if !name.is_empty()
+                        && routine.language != crate::core::js::LANGUAGE
                         && let Some(rows) = rows_of(database, routine, Some(name))?
-                        && matches!(rows.shape, RowsShape::Values | RowsShape::Value)
                     {
-                        written.value = rows.columns.into_iter().next().map(|(name, _)| name);
+                        match rows.shape {
+                            RowsShape::Values | RowsShape::Value => {
+                                written.value = rows.columns.into_iter().next().map(|(name, _)| name);
+                                let body = placed.body.clone().or_else(|| body_of(routine).ok()).unwrap_or_default();
+                                if body.contains('*') || !crate::core::sql_scan::starts_with_keyword(&body, "SELECT") {
+                                    read_view_columns(database, call_scope::Text::new(&body).relations(), tx, &mut views).await;
+                                    written.own = call_scope::output_columns(&body, &|n: &str| columns_of(database, &views, n));
+                                }
+                            }
+                            RowsShape::Rows | RowsShape::Row => {
+                                written.row = Some(rows.columns.into_iter().map(|(name, _)| name).collect());
+                            }
+                            RowsShape::Table => {}
+                        }
+                    }
+                    if one && routine.language == "sql" {
+                        let columns = match (&written.value, &written.row, &list) {
+                            (Some(value), ..) => vec![value.clone()],
+                            (None, Some(row), _) => row.clone(),
+                            (None, None, Some(list)) => list.columns.iter().map(|(name, _)| name.clone()).collect(),
+                            _ => Vec::new(),
+                        };
+                        // (In an expression no row is NULL, `row_calls`.)
+                        let in_expression = *aliased && alias_after(&text, call.span.end) == super::row_calls::ROW;
+                        written.one = Some((columns, !in_expression));
                     }
                     let relation = call_text_of(routine, placed.body, &placed.args, true, alias, &written)?;
                     // A function in a FROM list sees the items before it, and
@@ -2650,7 +2801,7 @@ async fn inline_calls_of(
 }
 
 /// Whether `LATERAL` is the word before the byte `at` of `text`.
-fn after_lateral(text: &str, at: usize) -> bool {
+pub(super) fn after_lateral(text: &str, at: usize) -> bool {
     let before = text[..at].trim_end();
     let word = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |p| p + 1);
     before.is_char_boundary(word) && before[word..].eq_ignore_ascii_case("LATERAL")
@@ -2866,7 +3017,14 @@ mod tests {
             ("character varying(4)", "character varying"),
             ("timestamp(0) with time zone", "timestamp with time zone"),
             ("table(a numeric(5,1), \"b numeric(5,1)\" varchar(2), c int)", "table(a numeric, \"b numeric(5,1)\" varchar, c int)"),
-            ("char(3)", "char(3)"),
+            ("char(3)", "bpchar"),
+            ("char", "bpchar"),
+            ("character (3)[]", "bpchar[]"),
+            ("national character(2)", "bpchar"),
+            ("national character varying(2)", "national character varying"),
+            ("\"char\"", "\"char\""),
+            ("table(\"char(2)\" char(2), b char varying(3), c character)", "table(\"char(2)\" bpchar, b char varying, c bpchar)"),
+            ("chars", "chars"),
             ("vector(3)", "vector(3)"),
             ("int", "int"),
         ] {

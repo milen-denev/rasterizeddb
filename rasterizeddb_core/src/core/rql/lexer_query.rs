@@ -3001,6 +3001,8 @@ fn parse_select_query(
     let as_distinct = distinct && !has_aggregate && group_by.is_empty() && distinct_on.is_empty();
     let grouped_distinct =
         crate::core::rql::collation::group_by_keys(&mut group_by, &mut select_items, schema, as_distinct);
+    // A computed key is text under such a collation too.
+    crate::core::rql::collated::group_by_computed_keys(&mut computed_group_keys, &mut select_items, schema);
     // Sorted by a `uuid` in SQL Server's order: the groups sort by it.
     let grouped_distinct = grouped_distinct
         || (crate::core::rql::collation::any_order(schema)
@@ -3043,6 +3045,34 @@ fn parse_select_query(
             .map_err(|_| refusal),
             None => Err(refusal),
         };
+    }
+    // Nor would one of an expression under such a collation (`DISTINCT name ||
+    // 'x'`) group its spellings. The front ends' rules for these are their own.
+    if distinct
+        && distinct_on.is_empty()
+        && let Some(label) = select_items.iter().find_map(|i| match i {
+            SelectItem::RowExpr { expr, label, .. } => {
+                crate::core::rql::collated::grouped_under(expr, schema).map(|_| label.clone())
+            }
+            _ => None,
+        })
+    {
+        let grouped = distinct_as_grouping(sql, select_end, from_start, [order_pos, limit_pos, offset_pos, union_pos]).map(|query| {
+            let table_name = match query_purpose {
+                QueryPurpose::QueryRows(q) => q.table_name.clone(),
+                _ => String::new(),
+            };
+            parse_select_query(&QueryPurpose::QueryRows(crate::core::rql::lexer_s1::QueryRowsData { table_name, query }), schema)
+        });
+        match grouped {
+            Some(Ok(plan)) => return Ok(plan),
+            _ if crate::core::statement_clock::front_end() => {}
+            _ => {
+                return Err(format!(
+                    "SELECT DISTINCT of \"{label}\", which has a case-insensitive collation, is not supported yet in this query"
+                ));
+            }
+        }
     }
     let is_grouped = has_aggregate || !group_by.is_empty();
     // A key naming an output column sorts by that column's value
@@ -3200,6 +3230,7 @@ fn parse_select_query(
             });
             group_by.push(field);
         }
+        crate::core::rql::collated::group_by_computed_keys(&mut computed_group_keys, &mut select_items, schema);
         for (position, item) in select_items.iter().enumerate() {
             match item {
                 SelectItem::Column { field, label: _ } => {

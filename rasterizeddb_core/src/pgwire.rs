@@ -38,6 +38,7 @@ use crate::pg_params::{BoundParam, inline_params};
 mod param_infer;
 mod view_statements;
 mod sequence_statements;
+mod serial_columns;
 mod column_origins;
 mod type_resolver;
 mod error_position;
@@ -238,6 +239,10 @@ mod condition_round_tests;
 mod type_round_tests;
 #[cfg(test)]
 mod type_round8_tests;
+#[cfg(test)]
+mod type_round9_tests;
+#[cfg(test)]
+mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
 #[cfg(test)]
@@ -4307,6 +4312,9 @@ struct SessionState {
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// The cursors `DECLARE` made (`cursors`).
     cursors: cursors::Cursors,
+    /// The portal an `Execute` ran last, until a simple `Query` comes: a row
+    /// of `pg_cursors`.
+    running_portal: Option<String>,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4336,6 +4344,8 @@ struct SessionState {
     /// (`error_position`) counts from the start of that text.
     error_text: String,
     error_base: Option<usize>,
+    /// What the last integrity error is about (`rql::failing_row`).
+    failing_row: Option<Box<crate::core::rql::failing_row::FailingRow>>,
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
@@ -4879,6 +4889,7 @@ impl SessionState {
             definer_caller: None,
             sql_prepared: HashMap::new(),
             cursors: cursors::Cursors::default(),
+            running_portal: None,
             dump_model: None,
             branch_ddl: Vec::new(),
             login_application_name: String::new(),
@@ -4887,6 +4898,7 @@ impl SessionState {
             zone: Default::default(),
             native: false,
             error_text: String::new(),
+            failing_row: None,
             error_base: Some(0),
             listener: None,
             advisory: advisory::Held::new(),
@@ -5307,6 +5319,8 @@ struct PortalInfo {
     /// The transaction block it was bound in, where SQL's `MOVE`, `FETCH` and
     /// `CLOSE` know it by its name (`cursors`).
     block: Option<TxId>,
+    /// When it was bound, of one with a name: the unnamed one is run at once.
+    bound_at: Option<std::time::SystemTime>,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -5777,6 +5791,7 @@ where
     }
 
     let block = state.transaction.as_ref().map(|t| t.id);
+    let bound_at = (!portal.is_empty()).then(std::time::SystemTime::now);
     state.portals.insert(
         portal,
         PortalInfo {
@@ -5787,6 +5802,7 @@ where
             room: state.room.take(),
             spent: false,
             block,
+            bound_at,
         },
     );
     // BindComplete
@@ -6090,6 +6106,7 @@ where
         && let Some((code, message)) = Box::pin(undefined_when_prepared(database, state, &sql)).await
     {
         state.error_text.clear();
+        state.failing_row = None;
         state.error_text.push_str(&sql);
         return fail_statement(state, stream, code, &message).await;
     }
@@ -7261,6 +7278,10 @@ where
         })
     });
 
+    if state.running_portal.as_ref() != Some(&portal) {
+        state.running_portal = Some(portal.clone());
+    }
+
     // The engine only parses whole statements, so the bound values are folded
     // back into the SQL text as properly quoted literals.
     // A large value a plain write only stores stays out of the text
@@ -8142,6 +8163,7 @@ async fn describe_query_text(
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
     let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
+    let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
     let flat = crate::core::rql::returning_rows::renamed(&flat, &|table, column| has_column(database, table, column)).ok().flatten().unwrap_or(flat);
@@ -8224,8 +8246,16 @@ async fn describe_query_text(
         crate::core::rql::select_aliases::written,
         crate::core::rql::closer_operators::rewrite,
         crate::core::sql_scan::constant_order_terms,
-        crate::core::rql::select_sets::rewritten,
-        crate::core::sql_scan::expand_array_calls,
+    ] {
+        if let Some(text) = pass(&catalog) {
+            catalog = text;
+        }
+    }
+    if let Ok(Some(text)) = crate::core::rql::select_sets::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
+    for pass in [
+        crate::core::sql_scan::expand_array_calls as fn(&str) -> Option<String>,
         crate::core::sql_scan::vector_subscripts,
         crate::core::sql_scan::vector_outputs,
         crate::core::sql_scan::upsert_xmax,
@@ -8964,11 +8994,11 @@ async fn param_scratch_relations(
 ) -> io::Result<Result<Vec<(String, Vec<(String, i32)>)>, crate::core::cancel::CancelReason>> {
     let mut found: Vec<(String, Vec<(String, i32)>)> = Vec::new();
     // The catalogue relations it names, by their columns: `pg_type t …
-    // WHERE t.oid = $1` is a bigint, not the text a parameter with no
+    // WHERE t.oid = $1` is an oid, not the text a parameter with no
     // relation to read was taken for.
     for view in crate::core::rql::catalog_views::views_named(sql) {
         if let Some(columns) = crate::core::rql::catalog_views::columns_of(view) {
-            found.push((view.to_string(), columns.iter().map(|(n, t)| (n.to_string(), t.pg_oid() as i32)).collect()));
+            found.push((view.to_string(), crate::core::rql::wire_types::beside_a_parameter(view, columns)));
         }
     }
     // And the views it names, a written one too, whose columns no table has.
@@ -10033,12 +10063,17 @@ where
         _ => None,
     };
     let message = null_message.as_deref().unwrap_or(message);
-    // A duplicate's key, to whom it is told.
-    let short_message = match state.catalog.get(&state.database_name) {
-        Some(database) if sqlstate == "23505" => Box::pin(told_keys::shortened(&database, state, message)).await,
+    // The row or the table the engine kept for the error it reported last.
+    if let Some(row) = crate::core::cancel::current().and_then(|statement| statement.take_failing_row()) {
+        state.failing_row = Some(row);
+    }
+    // A key's values and a row's, to whom they are told.
+    let told_message = match state.catalog.get(&state.database_name) {
+        Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
+        Some(database) if matches!(sqlstate, "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
     };
-    let message = short_message.as_deref().unwrap_or(message);
+    let message = told_message.as_deref().unwrap_or(message);
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
     let missing = error_position::missing_type(&state.error_text, message, &|name| {
         state.catalog.get(&state.database_name).is_none_or(|d| {
@@ -10148,7 +10183,12 @@ where
     let message = worded.as_deref().unwrap_or(message);
     let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
     let called = !error_position::is_about_functions(&state.error_text);
-    send_error_response_at(stream, sqlstate, message, position, called).await
+    // The table of a key, which the message does not name.
+    let table = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "23505" && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
+        _ => None,
+    };
+    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref()).await
 }
 
 /// The code a failure the planning paths report as a syntax error (42601)
@@ -11044,6 +11084,7 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    state.failing_row = None;
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
     // function's name in a dump (`stored_calls::client_text`). A statement
@@ -11484,6 +11525,7 @@ where
     // An error reported outside a statement (a Parse's) has no text here to
     // point into, rather than the last statement's.
     state.error_text.clear();
+    state.failing_row = None;
     result
 }
 
@@ -11900,6 +11942,7 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
     state.statement_error = None;
     state.statement_sqlstate = None;
     state.error_text.clear();
+    state.failing_row = None;
     state.error_text.push_str(query);
     crate::idle_trim::express_statement();
     PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13383,6 +13426,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::literal_spellings::rewrite(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
+    if let Some(text) = crate::core::rql::at_local::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `"Report Id"`: a quoted name's spaces as the stand-in every reader
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
@@ -13547,7 +13593,7 @@ pub(crate) fn rewrite_statement_text<'a>(
         stmt = Cow::Owned(text);
     }
     // `SELECT id, generate_series(1, n) FROM t` (`rql::select_sets`).
-    if let Some(text) = crate::core::rql::select_sets::rewrite(&stmt)? {
+    if let Some(text) = crate::core::rql::select_sets::rewrite_in(database, &stmt)? {
         stmt = Cow::Owned(text);
     }
     // `(information_schema._pg_expandarray(a)).n` (`sql_scan::expand_array_calls`).
@@ -13741,7 +13787,7 @@ pub(crate) fn rewrite_statement_text<'a>(
         if ["rollup", "cube", "grouping"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(&stmt, w.as_bytes()))
             && INTERNAL_RUN.try_with(|_| ()).is_err()
         {
-            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &|_| None);
+            let with_blanks = crate::core::rql::char_blanks::rewrite_in(database, &stmt, &crate::core::rql::whole_rows::temporary_kept_as);
             take(&mut stmt, with_blanks);
         }
         let relational = relational_rewrites(&stmt, database)?;
@@ -14330,22 +14376,19 @@ where
             stmt = &without_dropped;
         }
     }
-    // `ALTER TABLE t ADD COLUMN c SERIAL`: its sequence, then the column
-    // defaulting to it (`lexer_alter::serial_add_column`). Both as the
-    // block's own DDL, so a ROLLBACK takes them back together.
-    if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
-        for sql in [sequence.as_str(), alter.as_str()] {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
-                let code = sqlstate_for(&message);
-                return fail_statement(state, stream, code, &message).await;
-            }
-        }
-        return send_command_complete(stream, "ALTER TABLE").await;
+    // `ALTER TABLE t ADD COLUMN c SERIAL`, or `… GENERATED … AS IDENTITY`:
+    // the rows there are numbered (`serial_columns`).
+    if let Some(added) = serial_columns::parse(stmt) {
+        return Box::pin(serial_columns::handle(database, state, stream, stmt, added)).await;
     }
     // `ADD CONSTRAINT c PRIMARY KEY USING INDEX i` (n8n, pg_dump): the
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
     if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        // Asked of the statement as written: what it is made of is the engine's.
+        if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         if database.schema_view(&table).is_some_and(|view| view.schema().special.is_column_only()) {
             let message = format!("\"{table}\" is a column-only table, which takes no key USING INDEX: name the columns of the key, ADD {} (…)", constraints[0].1);
             return fail_statement(state, stream, "0A000", &message).await;
@@ -14552,7 +14595,8 @@ where
         .filter(|w| (1..=1000).contains(w))
         .unwrap_or(0);
     // A temporary table's columns are read once its own name is in the text.
-    let temporary: Vec<String> = if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| t.name.clone()).collect() };
+    let temporary: Vec<(String, String)> =
+        if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect() };
     let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
     let _ = crate::core::rql::whole_rows::take_written();
     let rewritten = match crate::core::rql::whole_rows::with_temporary(temporary, || {
@@ -15199,6 +15243,13 @@ where
     } else {
         stmt
     };
+    // The blanks of a `character(n)` that one of those functions gives
+    // (`rql::char_blanks`).
+    let with_called_blanks = match new_text || declares || std::ptr::eq(stmt, without_bodies) {
+        true => None,
+        false => crate::core::rql::char_blanks::of_calls(database, stmt),
+    };
+    let stmt = with_called_blanks.as_deref().unwrap_or(stmt);
     // `pg_get_viewdef(view)` as the view's query (`views::viewdef_calls`).
     let with_viewdefs = match crate::core::rql::views::viewdef_calls(database, stmt, state.current_tx()).await {
         Ok(text) => text,
@@ -15317,6 +15368,7 @@ where
                         // query is here. (A temporary table has its own name.)
                         let shown = match new_text {
                             true => None,
+                            false if with_called_blanks.is_some() => crate::core::rql::char_blanks::of_calls(database, &again),
                             false => crate::core::rql::char_blanks::rewrite_in(database, &again, &|_| None),
                         };
                         expanded_views = shown.unwrap_or_else(|| again.into_owned());
@@ -17819,6 +17871,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
     const PHRASES: &[(&str, &str)] = &[
         ("duplicate value for unique", "23505"),
         ("duplicate key value", "23505"),
+        ("could not create unique index", "23505"),
         ("violates foreign key constraint", "23503"),
         ("violates restrict setting of foreign key constraint", "23001"),
         ("violates not-null constraint", "23502"),
@@ -18090,9 +18143,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // The key a constraint's message ends with (`…: key (a)=(x) already
     // exists`) is the client's too, and stands outside any quotes.
     let m = match m.find(": key (") {
-        Some(at) if m[..at].contains("violates") && m[..at].contains(" constraint ") => &m[..at],
+        Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") => &m[..at],
         _ => m.as_str(),
     };
+    // And so is a row told with it (`rql::failing_row`).
+    let m = m.split("failing row contains ").next().unwrap_or(m);
     let has = |needle: &str| m.contains(needle);
     let has_raw = |needle: &str| raw.contains(needle);
 
@@ -18733,7 +18788,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // Postgres-shaped retry loop already branches on it — which beats every
         // caller learning one more bespoke message to match on.
         "40001"
-    } else if has("duplicate value for unique") || has("duplicate key value") {
+    } else if has("duplicate value for unique") || has("duplicate key value") || has("could not create unique index") {
         "23505"
     } else if has("violates restrict setting of foreign key constraint") {
         // restrict_violation.
@@ -19023,6 +19078,7 @@ where
     if logical_replication::is_command(query) {
         return Box::pin(logical_replication::handle_command(database, state, stream, query)).await;
     }
+    state.running_portal = None;
     // The simple query protocol may carry several statements separated by ';'.
     // Splitting on the character alone cut inside string literals and comments:
     // a migration whose comment ended a sentence with a semicolon — "identifies
@@ -21281,7 +21337,13 @@ fn session_rewrite(
     database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
-    let cursors = || state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
+    let cursors = || {
+        // They are put in as they are now: no parse of the text is kept.
+        crate::core::rql::prepared::note_rewritten();
+        let mut all = state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
+        all.extend(cursors::portals_listed(state));
+        all
+    };
     session_values::rewrite(
         sql,
         &session_values::Session {
@@ -25117,7 +25179,10 @@ where
 
 /// The name in an error's `constraint "name"`, its first.
 fn quoted_constraint(message: &str) -> Option<&str> {
-    let at = message.find("constraint \"")? + "constraint \"".len();
+    let at = match message.strip_prefix("could not create unique index \"") {
+        Some(name) => message.len() - name.len(),
+        None => message.find("constraint \"")? + "constraint \"".len(),
+    };
     let end = message[at..].find('"')?;
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
@@ -25175,7 +25240,8 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
         let end = rest.find('"')?;
         Some(rest[..end].to_string())
     };
-    let (head, detail) = match message.find(": key (") {
+    // (`: key is …` where its values are not told: `told_keys`.)
+    let (head, detail) = match message.find(": key (").or_else(|| message.find(": key is ")) {
         Some(at) => {
             let key = &message[at + ": key ".len()..];
             (&message[..at], Some(format!("Key {key}.")))
@@ -25201,8 +25267,12 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
 /// A duplicate key's message as PostgreSQL sends it, and its DETAIL: `duplicate
 /// key value violates unique constraint "k"` and `Key (a)=(1) already exists.`,
 /// which the engine writes after a colon (`Table::duplicate_key`).
+/// Or of two rows that share the key of an index that is to be: `could not
+/// create unique index "k"` and `Key (a)=(1) is duplicated.`.
 fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
-    let name = message.strip_prefix("duplicate key value violates unique constraint \"")?;
+    let name = ["duplicate key value violates unique constraint \"", "could not create unique index \""]
+        .iter()
+        .find_map(|lead| message.strip_prefix(lead))?;
     let at = message.len() - name.len() + name.find("\": key (")? + 1;
     Some((&message[..at], format!("Key {}.", &message[at + ": key ".len()..])))
 }
@@ -25229,18 +25299,19 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true).await
+    send_error_response_at(stream, sqlstate, message, None, true, None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
 /// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
-/// is `error_position::told`'s.
+/// is `error_position::told`'s, `table` that of a duplicate key.
 async fn send_error_response_at<S>(
     stream: &mut S,
     sqlstate: &str,
     message: &str,
     position: Option<usize>,
     called: bool,
+    table: Option<&str>,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -25353,6 +25424,14 @@ where
     // What a NOT NULL or CHECK violation names, as fields of its own.
     if matches!(sqlstate, "23502" | "23514") {
         for (field, name) in violated(message) {
+            payload.push(field);
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+        }
+    }
+
+    if let Some(table) = table {
+        for (field, name) in [(b's', "public"), (b't', table)] {
             payload.push(field);
             payload.extend_from_slice(name.as_bytes());
             payload.push(0);

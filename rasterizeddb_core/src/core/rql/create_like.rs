@@ -15,6 +15,7 @@
 
 use crate::core::database::Database;
 use crate::core::rql::catalog_model::{format_type, table_parts};
+use crate::core::rql::collation;
 use crate::core::rql::lexer_ct::split_definitions;
 use crate::core::rql::views::quote_ident;
 
@@ -68,16 +69,26 @@ pub(crate) fn expand(
             .filter(|(table, _, _)| *table == stored)
             .map(|(_, column, ty)| (column, crate::core::rql::user_types::display_name(&ty)))
             .collect();
+        let fields = database.schema_view(&stored).map(|view| view.schema().fields.clone()).unwrap_or_default();
         for column in &columns {
             let stored_type = format_type(column.type_oid, Some(column.typmod));
             let own = named.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column.name)).map(|(_, ty)| {
                 let array = stored_type.as_deref().is_some_and(|t| t.ends_with("[]"));
                 if array { format!("{ty}[]") } else { ty.clone() }
             });
+            // A type of a client's own says how it compares.
+            let strength = match own {
+                None => collation::order_of(&column.name, &fields),
+                Some(_) => collation::Strength::Binary,
+            };
             let Some(written) = own.or(stored_type) else {
                 return Some(Err(("0A000", format!("the type of column \"{}\" of \"{name}\" cannot be copied", column.name))));
             };
             let mut definition = format!("{} {written}", quote_ident(&column.name));
+            // How it compares goes with the type, as in PostgreSQL.
+            if strength != collation::Strength::Binary {
+                definition.push_str(&format!(" COLLATE {}", strength.name()));
+            }
             if !column.identity.is_empty() && copied.identity {
                 definition.push_str(if column.identity == "a" {
                     " GENERATED ALWAYS AS IDENTITY"

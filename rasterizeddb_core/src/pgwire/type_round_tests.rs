@@ -13,7 +13,7 @@ fn joined(rows: &Rows) -> String {
     rows.iter().map(row).collect::<Vec<_>>().join(" / ")
 }
 
-fn said(answer: Result<Rows, String>) -> String {
+pub(super) fn said(answer: Result<Rows, String>) -> String {
     match answer {
         Ok(rows) => joined(&rows),
         Err(e) => {

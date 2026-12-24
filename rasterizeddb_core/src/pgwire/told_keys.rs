@@ -1,58 +1,227 @@
-//! The DETAIL of a 23505, `Key (a)=(1) already exists.`, to a role that is no
-//! superuser: PostgreSQL gives it where the role may read every column of the
-//! key and no row security holds it to some of the table's rows, and leaves
-//! it out elsewhere.
+//! What an integrity error tells of the values it is about, to a role that is
+//! no superuser. PostgreSQL gives a key (`Key (a)=(1) already exists.`) where
+//! the role may read every column of it and no row security holds it to some
+//! of the table's rows; of a row that breaks a check (`Failing row contains
+//! (1, x).`) the columns it may read and those the statement itself wrote
+//! (`ExecBuildSlotValueDescription`), and nothing under row security.
 //!
-//! The engine's message names the constraint and not its table. A name that
-//! several tables have for a constraint is taken for all of them.
+//! The engine's message names a key's constraint and not its table
+//! (`rql::failing_row` keeps that beside it). Where it is not kept, a name
+//! that several tables have for a constraint is taken for all of them.
 
 use super::*;
-use crate::core::rql::{collation, expression_key, policies, privileges, unique_key, view_marks::Who};
+use crate::core::rql::failing_row::FailingRow;
+use crate::core::rql::{collation, declared_partitions, expression_key, lock_set, policies, privileges, unique_key, view_marks::Who};
 
 /// Where the engine's words for a duplicate begin to say what repeats
 /// (`Table::duplicate_key`): after the constraint's name.
 const HOLDS: &str = "\": key (";
 
-/// `message`, a duplicate's, without the values of its key, where the
-/// session's role is not told them. `None` leaves it as it is.
+/// Who is told.
+pub(super) struct Reader<'a> {
+    role: &'a str,
+    /// Tables of its own besides those the catalogue says are: a session's
+    /// temporary ones.
+    own: Vec<&'a str>,
+    tx: Option<TxId>,
+}
+
+impl<'a> Reader<'a> {
+    fn of(state: &'a SessionState) -> Reader<'a> {
+        Reader {
+            role: &state.principal.name,
+            own: state.temp_tables.iter().map(|t| t.real.as_str()).collect(),
+            tx: state.current_tx(),
+        }
+    }
+
+    pub(super) fn role(role: &'a str) -> Reader<'a> {
+        Reader { role, own: Vec::new(), tx: None }
+    }
+}
+
+/// `message`, a duplicate's or a foreign key's, without the values of its
+/// key, where the session's role is not told them. `None` leaves it as it is.
 pub(super) async fn shortened(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<String> {
     if !policy_paths::held_role(state) {
         return None;
     }
-    let said = message.find("violates unique constraint \"").filter(|at| message[*at..].contains(HOLDS))?;
+    let about = state.failing_row.as_deref().filter(|row| head(&row.message) == head(message));
+    shortened_for(database, &Reader::of(state), about, message).await
+}
+
+/// `message` up to the key it names.
+fn head(message: &str) -> &str {
+    message.find(HOLDS).map_or(message, |at| &message[..=at])
+}
+
+/// [`shortened`], for `reader`. `about` is what the engine kept of the error.
+pub(super) async fn shortened_for(database: &Arc<Database>, reader: &Reader<'_>, about: Option<&FailingRow>, message: &str) -> Option<String> {
+    if let Some(short) = foreign_key_shortened(database, reader, message).await {
+        return short;
+    }
+    let said = ["violates unique constraint \"", "could not create unique index \""]
+        .iter()
+        .find_map(|words| message.find(words))
+        .filter(|at| message[*at..].contains(HOLDS))?;
     let name = quoted_constraint(&message[said..])?;
-    if told(database, state, name).await {
+    let mut keys = Vec::new();
+    database.each_schema(|table, schema| {
+        if about.is_none_or(|row| row.table.eq_ignore_ascii_case(table)) {
+            keys.extend(columns_of(schema, name).into_iter().map(|columns| (table.to_string(), columns)));
+        }
+    });
+    // An index that is to be is in no schema yet: its owner makes it, who
+    // may read the whole table.
+    if let Some(row) = about.filter(|_| keys.is_empty()) {
+        keys.push((row.table.clone(), vec![String::new()]));
+    }
+    if told(database, reader, keys).await {
         return None;
     }
     let end = said + message[said..].find(HOLDS)? + 1;
     Some(message[..end].to_string())
 }
 
-async fn told(database: &Arc<Database>, state: &SessionState, name: &str) -> bool {
-    let mut keys = Vec::new();
-    database.each_schema(|table, schema| {
-        keys.extend(columns_of(schema, name).into_iter().map(|columns| (table.to_string(), columns)));
+/// `None` when `message` is no foreign key's with a key in it, else what
+/// [`shortened_for`] answers: `Key is not present in table "p".` instead of
+/// `Key (a)=(1) is not present in table "p".`, as PostgreSQL does.
+async fn foreign_key_shortened(database: &Arc<Database>, reader: &Reader<'_>, message: &str) -> Option<Option<String>> {
+    let quoted = |text: &str| text.split_once('"').map(|(name, _)| name.to_string());
+    let at = message.find(": key (")?;
+    let before = &message[..at];
+    let (table, child, of_the_child) = if let Some(child) = before.split_once("insert or update on table \"").and_then(|(_, rest)| quoted(rest)) {
+        (child.clone(), child, true)
+    } else {
+        let parent = before.split_once("update or delete on table \"").and_then(|(_, rest)| quoted(rest))?;
+        (parent, before.rsplit_once(" on table \"").and_then(|(_, rest)| quoted(rest))?, false)
+    };
+    let name = quoted_constraint(before)?;
+    let found = database.schema_view(&child).and_then(|view| {
+        let key = view.schema().foreign_keys.iter().find(|k| !k.is_deleted && k.name == name)?;
+        Some((key.columns.clone(), key.parent_columns.clone(), key.parent_table.clone()))
     });
+    let (columns, parent_columns, parent) = found.unwrap_or_default();
+    let tail = if of_the_child {
+        format!("is not present in table \"{parent}\"")
+    } else {
+        format!("is still referenced from table \"{child}\"")
+    };
+    let keys = match parent.is_empty() {
+        true => Vec::new(),
+        false => vec![(table, if of_the_child { columns } else { parent_columns })],
+    };
+    if told(database, reader, keys).await {
+        return Some(None);
+    }
+    // (Of the engine's other words about a key, nothing.)
+    Some(Some(if message.ends_with(&tail) { format!("{before}: key {tail}") } else { before.to_string() }))
+}
+
+/// Whether `reader` may read all of `keys`, each a table and its columns.
+async fn told(database: &Arc<Database>, reader: &Reader<'_>, keys: Vec<(String, Vec<String>)>) -> bool {
     if keys.is_empty() {
         return false;
     }
-    let tx = state.current_tx();
-    let Ok(rows) = privileges::load_settled(database, tx).await else { return false };
-    let role = &state.principal.name;
+    let Ok(rows) = privileges::load_settled(database, reader.tx).await else { return false };
     for (table, columns) in &keys {
         // (The session's own temporary tables are its to read.)
-        if state.temp_tables.iter().any(|t| t.real == *table) || privileges::allows(&rows, role, table, "SELECT") {
+        if reader.own.contains(&table.as_str()) || privileges::allows(&rows, reader.role, table, "SELECT") {
             continue;
         }
-        let granted = privileges::granted_columns(&rows, role, table, "SELECT");
+        let granted = privileges::granted_columns(&rows, reader.role, table, "SELECT");
         // (An expression is no column a grant names.)
         if !columns.iter().all(|c| !expression_key::is_column(c) && granted.contains(c)) {
             return false;
         }
     }
-    let who = Who { role: role.clone(), superuser: false };
+    let who = Who { role: reader.role.to_string(), superuser: false };
     let tables = keys.into_iter().map(|(table, _)| table).collect();
-    policies::held_among(database, &rows, tables, &[&who], tx).await.is_ok_and(|held| held.is_empty())
+    policies::held_among(database, &rows, tables, &[&who], reader.tx).await.is_ok_and(|held| held.is_empty())
+}
+
+/// The table of the key a 23505 names, as the client knows it.
+pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<String> {
+    let about = state.failing_row.as_deref().filter(|row| !row.table.is_empty() && head(&row.message) == head(message));
+    let table = match about {
+        Some(row) => row.table.clone(),
+        None => {
+            let name = quoted_constraint(message)?;
+            let mut of = Vec::new();
+            database.each_schema(|table, schema| {
+                if !columns_of(schema, name).is_empty() {
+                    of.push(table.to_string());
+                }
+            });
+            of.pop().filter(|_| of.is_empty())?
+        }
+    };
+    let temporary = state.temp_tables.iter().find(|t| t.real == table).map(|t| t.name.clone());
+    Some(temporary.unwrap_or(table))
+}
+
+/// `message`, a broken check's, with the row it is about as its DETAIL, as
+/// much of it as the session's role is told; `None` where there is nothing to
+/// tell.
+pub(super) async fn with_its_row(database: &Arc<Database>, state: &mut SessionState, message: &str) -> Option<String> {
+    // Told once: with the statement that wrote it, whoever runs that.
+    let row = state.failing_row.take_if(|row| row.message == message)?;
+    // (Of the client's own statement alone: of one that is run for it the
+    // text is another.)
+    let statement = (!state.view_internal).then_some(state.error_text.as_str());
+    let reader = (!state.principal.may_administer()).then(|| Reader::of(state));
+    let row = Box::pin(shown_row(database, reader.as_ref(), &row, statement)).await?;
+    let detail = &error_position::ROW_FOLLOWS;
+    Some(format!("{message}{detail}{row}.)"))
+}
+
+/// The columns of `row` that `reader` is told (`None` is told them all), as
+/// PostgreSQL writes them. `statement` is the text that wrote it.
+pub(super) async fn shown_row(database: &Arc<Database>, reader: Option<&Reader<'_>>, row: &FailingRow, statement: Option<&str>) -> Option<String> {
+    let schema = database.schema_view(&row.table);
+    // A document kept in a table of its own is no value of the row, nor is
+    // an encrypted one.
+    if schema.as_ref().is_some_and(|view| view.schema().json_columns.iter().any(|c| !c.is_deleted))
+        || (crate::core::column_crypto::active(database) && crate::core::column_crypto::touches(database, &format!("SELECT * FROM \"{}\"", row.table)))
+    {
+        return None;
+    }
+    let tx = reader.and_then(|r| r.tx);
+    // A partition's row is told as the parent's, where the parent was
+    // written.
+    let by_name = statement.is_some_and(|s| lock_set::relation_references(s).iter().any(|r| r.name.eq_ignore_ascii_case(&row.table)));
+    let parent = if !by_name && database.has_table(declared_partitions::PART_TABLE) {
+        let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+        declared_partitions::partition_of(database, &row.table, tx).await.ok()?
+    } else {
+        None
+    };
+    let mut row = std::borrow::Cow::Borrowed(row);
+    if let Some(parent) = parent {
+        let order: Vec<String> = match database.schema_view(&parent) {
+            Some(view) => crate::core::rql::nullable::visible_fields(&view.schema().fields).into_iter().map(|f| f.name).collect(),
+            None => return None,
+        };
+        let row = row.to_mut();
+        row.columns.sort_by_key(|(name, _)| order.iter().position(|o| o.eq_ignore_ascii_case(name)));
+        row.table = parent;
+    }
+    let Some(reader) = reader else { return row.shown(|_| true) };
+    let rows = privileges::load_settled(database, reader.tx).await.ok()?;
+    let who = Who { role: reader.role.to_string(), superuser: false };
+    let held = policies::held_among(database, &rows, std::iter::once(row.table.clone()).collect(), &[&who], reader.tx).await;
+    if !held.is_ok_and(|held| held.is_empty()) {
+        return None;
+    }
+    if reader.own.contains(&row.table.as_str()) || privileges::allows(&rows, reader.role, &row.table, "SELECT") {
+        return row.shown(|_| true);
+    }
+    let mut may = privileges::granted_columns(&rows, reader.role, &row.table, "SELECT");
+    may.extend(row.written.iter().cloned());
+    if let Some(statement) = statement {
+        may.extend(privilege_statements::written_columns(database, statement, &row.table));
+    }
+    row.shown(|name| may.iter().any(|m| m.eq_ignore_ascii_case(name)))
 }
 
 /// The columns of each key of `schema` an error calls `name`.
