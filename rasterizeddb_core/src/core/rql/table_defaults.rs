@@ -59,7 +59,12 @@ fn opens(text: &str, words: &[&str]) -> bool {
         }
         if bytes[i] == b'(' {
             let inside = after_leading_comments(&text[i + 1..]);
-            if words.iter().any(|word| starts_with_keyword(inside, word)) {
+            // (`values` is a column's name as well, until a row follows it.)
+            let opened = words.iter().any(|word| {
+                starts_with_keyword(inside, word)
+                    && (*word != "VALUES" || after_leading_comments(&inside[word.len()..]).starts_with('('))
+            });
+            if opened {
                 return true;
             }
         }
@@ -71,24 +76,80 @@ fn opens(text: &str, words: &[&str]) -> bool {
 /// What PostgreSQL says of a query written in a `DEFAULT` itself.
 const NO_SUBQUERY: &str = "cannot use subquery in DEFAULT expression";
 
-/// The refusal of the declaration `sql` when a `DEFAULT` in it holds a query
+/// The refusal of the declaration `sql` when a `DEFAULT`, a `CHECK`, a
+/// generation expression, an index or a column's new type in it holds a query
 /// of its own. Asked before the subqueries of a statement are run and their
-/// values put in it: the value of that moment was the default of every row.
+/// values put in it: the value of that moment was the default of every row,
+/// and what every later row was checked against.
 pub(crate) fn written_query_refusal(sql: &str) -> Option<(&'static str, &'static str)> {
-    use crate::core::sql_scan::{is_identifier_byte, skip_comment, skip_quoted};
-    if !super::stored_calls::is_declaration(sql) {
+    use crate::core::sql_scan::{
+        after_leading_comments, is_identifier_byte, matching_close, skip_comment, skip_quoted, starts_with_keyword,
+    };
+    // Asked of every statement: most are read no further.
+    let sql = after_leading_comments(sql);
+    let alters = starts_with_keyword(sql, "ALTER");
+    if !alters && !starts_with_keyword(sql, "CREATE") {
+        return None;
+    }
+    let mut words = sql.split_whitespace().skip(1);
+    let second = words.next().unwrap_or_default();
+    let of_a_table = alters && second.eq_ignore_ascii_case("TABLE");
+    let third = words.next().unwrap_or_default();
+    if !alters
+        && (second.eq_ignore_ascii_case("INDEX")
+            || (second.eq_ignore_ascii_case("UNIQUE") && third.eq_ignore_ascii_case("INDEX")))
+    {
+        let (keys, predicate) = sql.split_at(super::join::find_keyword(sql, "WHERE", 0).unwrap_or(sql.len()));
+        return if holds_a_query(predicate) {
+            Some(("0A000", "cannot use subquery in index predicate"))
+        } else {
+            holds_a_query(keys).then_some(("0A000", "cannot use subquery in index expression"))
+        };
+    }
+    if !of_a_table && !super::stored_calls::is_declaration(sql) {
         return None;
     }
     let bytes = sql.as_bytes();
     let mut at = 0;
+    // The word before the one at `at`.
+    let mut before: &[u8] = b"";
     while at < bytes.len() {
         if let Some(past) = skip_comment(bytes, at).or_else(|| skip_quoted(bytes, at)) {
             at = past.max(at + 1);
             continue;
         }
         let word = bytes[at..].iter().take_while(|b| is_identifier_byte(**b)).count();
-        if !bytes[at..at + word].eq_ignore_ascii_case(b"DEFAULT") {
-            at += word.max(1);
+        if word == 0 {
+            if !bytes[at].is_ascii_whitespace() {
+                before = b"";
+            }
+            at += 1;
+            continue;
+        }
+        let this = &bytes[at..at + word];
+        let earlier = std::mem::replace(&mut before, this);
+        let in_parentheses = if this.eq_ignore_ascii_case(b"CHECK") {
+            Some("cannot use subquery in check constraint")
+        } else if this.eq_ignore_ascii_case(b"AS")
+            && (earlier.eq_ignore_ascii_case(b"ALWAYS") || earlier.eq_ignore_ascii_case(b"EXPRESSION"))
+        {
+            Some("cannot use subquery in column generation expression")
+        } else {
+            None
+        };
+        if let Some(message) = in_parentheses {
+            let rest = after_leading_comments(&sql[at + word..]);
+            if rest.starts_with('(')
+                && matching_close(rest, 0).is_some_and(|close| holds_a_query(&rest[..=close]))
+            {
+                return Some(("0A000", message));
+            }
+            at += word;
+            continue;
+        }
+        let retypes = of_a_table && this.eq_ignore_ascii_case(b"USING");
+        if !retypes && !this.eq_ignore_ascii_case(b"DEFAULT") {
+            at += word;
             continue;
         }
         // To the comma or the parenthesis that ends the column.
@@ -106,6 +167,13 @@ pub(crate) fn written_query_refusal(sql: &str) -> Option<(&'static str, &'static
                 _ => {}
             }
             end += 1;
+        }
+        if retypes {
+            if holds_a_query(&sql[at..end]) {
+                return Some(("0A000", "cannot use subquery in transform expression"));
+            }
+            at += word;
+            continue;
         }
         // (Its constraints, a `CHECK` among them, are not the default.)
         let (_, expression) = super::column_default::split_clause(&sql[at..end]);
@@ -639,11 +707,31 @@ mod tests {
             "ALTER TABLE t ALTER COLUMN v SET DEFAULT (SELECT max(v) FROM s)",
             "ALTER TABLE t ADD COLUMN \"é\" int DEFAULT 1, ADD w int DEFAULT abs((SELECT 1))",
         ] {
-            assert!(written_query_refusal(sql).is_some(), "{sql}");
+            assert_eq!(written_query_refusal(sql), Some(("0A000", NO_SUBQUERY)), "{sql}");
+        }
+        // As PostgreSQL names the place.
+        for (sql, place) in [
+            ("CREATE TABLE t (v int DEFAULT 1 CHECK (v > (SELECT 1)))", "check constraint"),
+            ("CREATE TABLE t (v int, CHECK(exists (select 1)))", "check constraint"),
+            ("ALTER TABLE t ADD CONSTRAINT c CHECK (v IN (SELECT 1))", "check constraint"),
+            ("ALTER TABLE t ADD COLUMN w int CHECK /* a */ (w > (WITH x AS (SELECT 1) TABLE x))", "check constraint"),
+            ("CREATE TABLE t (v int, w int GENERATED ALWAYS AS (v + (VALUES (1))) STORED)", "column generation expression"),
+            ("ALTER TABLE t ADD w int GENERATED ALWAYS AS ((select 1)) STORED", "column generation expression"),
+            ("ALTER TABLE t ALTER COLUMN w SET EXPRESSION AS ((SELECT 1))", "column generation expression"),
+            ("ALTER TABLE t ALTER v TYPE bigint USING v + (SELECT 1), ADD w int", "transform expression"),
+            ("CREATE INDEX ON t ((v + (SELECT 1)))", "index expression"),
+            ("CREATE UNIQUE INDEX i ON t (v) WHERE v > (SELECT 1)", "index predicate"),
+        ] {
+            let said = written_query_refusal(sql).map(|(_, message)| message);
+            assert_eq!(said, Some(format!("cannot use subquery in {place}").as_str()), "{sql}");
         }
         for sql in [
             "CREATE TABLE t (v int DEFAULT f(1), w text DEFAULT '(SELECT 1)')",
-            "CREATE TABLE t (v int DEFAULT 1 CHECK (v > (SELECT 1)))",
+            "CREATE TABLE t (v int DEFAULT 1 CHECK (v > 1), w text CHECK (w <> '(SELECT 1)'))",
+            "ALTER TABLE t ADD CHECK (values > 1)",
+            "ALTER TABLE t ALTER v TYPE bigint USING v::bigint",
+            "CREATE INDEX ON t (values)",
+            "CREATE TABLE t AS SELECT v FROM s WHERE v > (SELECT 1)",
             "CREATE TABLE t (p int DEFAULT 1 REFERENCES s ON DELETE SET DEFAULT, \"default\" int)",
             "INSERT INTO t VALUES (DEFAULT, (SELECT 1))",
         ] {

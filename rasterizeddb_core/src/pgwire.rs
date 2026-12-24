@@ -16925,16 +16925,17 @@ where
         // The literals the engine folds in are this execution's answer.
         crate::core::rql::prepared::note_rewritten();
     }
+    // Nor in a DEFAULT, a CHECK or any other expression a table keeps, which
+    // PostgreSQL refuses it in as well.
+    if let Some((code, message)) = crate::core::rql::table_defaults::written_query_refusal(stmt) {
+        return fail_statement(state, stream, code, message).await;
+    }
     let stmt = if !write
         && (crate::core::rql::subquery::find_in_subquery(stmt).is_some()
             || crate::core::rql::subquery::find_exists(stmt).is_some()
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
         && !crate::core::rql::generated::declares_generated(stmt)
     {
-        // Nor in a DEFAULT, which PostgreSQL refuses it in as well.
-        if let Some((code, message)) = crate::core::rql::table_defaults::written_query_refusal(stmt) {
-            return fail_statement(state, stream, code, message).await;
-        }
         match crate::core::rql::executor::substitute_in_subqueries(
             stmt,
             database,
