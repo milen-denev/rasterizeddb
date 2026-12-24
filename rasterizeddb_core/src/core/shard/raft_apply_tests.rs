@@ -114,7 +114,7 @@ fn image(db: &Arc<Database>, table: &str, cells: &[(&str, Vec<u8>)]) -> Image {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sequence_goes_on_after_what_other_leaders_took() {
     use crate::core::rql::sequence::{explicit, next_checked};
-    use crate::core::rql::sequence_catalog::{SEQUENCE_TABLE, SequenceDef, ensure_loaded, store};
+    use crate::core::rql::sequence_catalog::{SEQUENCE_TABLE, SequenceDef, change, ensure_loaded, store};
     let _ = crate::MAX_PERMITS_THREADS.set(4);
     let _ = crate::BATCH_SIZE.set(512);
     let dir = tempfile::tempdir().unwrap();
@@ -176,12 +176,33 @@ async fn a_sequence_goes_on_after_what_other_leaders_took() {
     assert_eq!(next_checked(db.id, "made"), Ok(500));
     assert!(explicit(db.id, "dropped").is_none());
 
+    // Started again by the leader between, and taken as far as this node's
+    // own reservation: its row reads as it did, and 6 to 32 were given twice.
+    // And one whose `ALTER` here was rolled back, and found so only now: its
+    // counter from before was put back over what was read.
+    for name in ["again", "undone"] {
+        store(&db, &def(name, 32, true, 1), None, None).await.unwrap();
+        crate::core::rql::sequence_catalog::register(&db, &def(name, 32, true, 1));
+        crate::core::rql::sequence::set_value(db.id, name, 5, true).unwrap();
+    }
+    let tx = db.transactions.begin();
+    change(&db, "undone", Some(&def("undone", 1, false, 1)), Some(tx), Some(tx), false);
+    db.abort_transaction(tx);
+    machine.apply(5, &entry(904, update(def("again", 32, true, 1), def("again", 1, false, 1)))).unwrap();
+    machine.apply(6, &entry(905, update(def("again", 1, false, 1), def("again", 32, true, 1)))).unwrap();
+    machine.apply(7, &entry(906, update(def("undone", 32, true, 1), def("undone", 128, true, 1)))).unwrap();
+    ensure_loaded(&db).await.unwrap();
+    crate::core::rql::executor::settle_restarts(&db);
+    assert_eq!((next_checked(db.id, "again"), next_checked(db.id, "undone")), (Ok(33), Ok(129)));
+    // One no entry wrote goes on without a gap.
+    assert_eq!(next_checked(db.id, "s"), Ok(130));
+
     // An entry that wrote no sequence changes nothing.
     exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
-    machine.apply(5, &entry(904, Op::Insert { table: "t".to_string(), row: self::row(&db, 1, 0) })).unwrap();
+    machine.apply(8, &entry(907, Op::Insert { table: "t".to_string(), row: self::row(&db, 1, 0) })).unwrap();
     assert!(!crate::core::rql::sequence_catalog::is_behind(&db));
     ensure_loaded(&db).await.unwrap();
-    assert_eq!(next_checked(db.id, "s"), Ok(130));
+    assert_eq!(next_checked(db.id, "s"), Ok(131));
 }
 
 /// The same for the counter behind a `SERIAL` column, which has no row: the

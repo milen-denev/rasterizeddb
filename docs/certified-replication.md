@@ -175,6 +175,16 @@ raises its counter to the ids of the rows it applies, so it goes on after them
 when it leads, deleted ones included. In certified mode each node counts its
 own class of values and needs nothing of the others'.
 
+The ids an open block has taken are known to nobody before it commits. In
+leader mode a block that took some, and whose node followed another leader
+that wrote ids meanwhile, is refused at `COMMIT` (`40001`): run it again. A
+prepared transaction is not: `COMMIT PREPARED` goes through, and may then hold
+an id that the leader between gave too.
+
+A leader that cannot record how far a sequence got, because it has lost its
+quorum, refuses the statement that took the values (`57P03`): the next leader
+gives them to someone else.
+
 In leader mode only the leader takes values: `nextval` and `setval` on a
 follower are refused (`25006`). `last_value` read there is what the row says,
 up to 32 values further than the leader's, as on a PostgreSQL standby.
@@ -402,6 +412,8 @@ Tests:
   - leader-sequence-again, sequence-altered: a leader that followed for a
     while goes on after what the one between gave out, `SERIAL` ids too; an
     altered, new, moved or dropped sequence is so on every node;
+  - leader-block, leader-cut-off: ids of a block left open while another
+    member led, and values a leader could not record, are not kept twice;
   - restart: a node restarts and catches up, and each node in turn is
     killed while writes go on;
   - planned-stop: each node in turn, the leader first, stopped with
@@ -425,3 +437,6 @@ Tests:
   are not sent to the other nodes until a row holds such a value: a leader that
   takes over before that does not know of them. `setval` to a lower value of a
   `CREATE SEQUENCE` sequence is known only to the node it ran on.
+- In certified mode an `ALTER SEQUENCE … RESTART` is not seen by a node whose
+  own reservation the restarted sequence has reached already. It goes on with
+  values of its own class from where it was, which no other node gives.

@@ -45,6 +45,10 @@ Leader mode (a shard's Raft group, only the leader serving):
                  values, and alters, makes, renames and drops sequences; it
                  follows and leads again: no value is given twice, SERIAL ids
                  included, and the sequences are what the other left.
+  leader-block   a block that took SERIAL ids before another member led does
+                 not commit them once that one has given the same.
+  leader-cut-off  a leader without its followers gives a client no value of
+                 a sequence that the next leader would give again.
   sequence-altered  a sequence altered, made, moved by setval or dropped on
                  one node is so on the others.
   leader-names   what the leader made last (a partitioned table, a view, a
@@ -548,19 +552,22 @@ def leader_sequence_again(c):
     on; back, it follows, and leads again. It went on from its own counters,
     and gave out again what the leader between had."""
     old = c.leader()
-    old.sql("CREATE SEQUENCE sq; CREATE SEQUENCE sa; CREATE SEQUENCE sr; CREATE SEQUENCE sd;"
+    old.sql("CREATE SEQUENCE sq; CREATE SEQUENCE sa; CREATE SEQUENCE sr; CREATE SEQUENCE sd; CREATE SEQUENCE st;"
             "CREATE TABLE plain (id BIGSERIAL, k INT PRIMARY KEY);"
             "CREATE TABLE hashed (id BIGSERIAL, k INT PRIMARY KEY) PARTITION BY HASH (k);"
             "CREATE TABLE ranged (id BIGSERIAL, k INT NOT NULL) PARTITION BY RANGE (k);"
             "CREATE TABLE ranged_1 PARTITION OF ranged FOR VALUES FROM (0) TO (15);"
             "CREATE TABLE ranged_2 PARTITION OF ranged FOR VALUES FROM (15) TO (1000);")
     old.sql("SELECT nextval('sq'), nextval('sa'), nextval('sr'), nextval('sd');" * 5)
+    # Restarted by the next leader, whose values then reach as far.
+    old.sql("SELECT nextval('st');" * 20)
     tables = ("plain", "hashed", "ranged")
     for t in tables:
         old.sql(f"INSERT INTO {t} (k) SELECT g FROM generate_series(1, 5) g;")
     try:
         new = another_leads(c, old)
         last = int(new.sql("SELECT nextval('sq');" * 60).split()[-1])
+        restarted = int(new.sql("ALTER SEQUENCE st RESTART;" + "SELECT nextval('st');" * 30).split()[-1])
         new.sql("ALTER SEQUENCE sa RESTART WITH 1000 INCREMENT BY 10; ALTER SEQUENCE sr RENAME TO renamed; DROP SEQUENCE sd;"
                 "CREATE SEQUENCE made START WITH 500;")
         for t in tables:
@@ -576,13 +583,9 @@ def leader_sequence_again(c):
     said = old.sql("SELECT nextval('sq');", check=False)
     assert said.startswith("ERROR") and "follower" in said, f"nextval on a follower: {said!r}"
     assert int(old.sql("SELECT last_value FROM sq;")) >= last, "a follower shows an old last_value"
-    lead = new
-    for _ in range(25):
-        if lead is old:
-            break
-        stopped, lead = lead, another_leads(c, lead)
-        os.killpg(stopped.proc.pid, signal.SIGCONT)
-    assert lead is old, "the old leader was not elected again"
+    leads_again(c, old, new)
+    got = int(old.sql("SELECT nextval('st');"))
+    assert got > restarted, f"{got} after {restarted} since the restart on the leader between"
     got = int(old.sql("SELECT nextval('sq');"))
     assert got > last, f"{got} after {last} on the leader between"
     assert old.sql("SELECT nextval('sa'); SELECT nextval('sa'); SELECT nextval('made');").split() == ["1000", "1010", "500"]
@@ -593,6 +596,69 @@ def leader_sequence_again(c):
     for t in tables:
         got = int(old.sql(f"INSERT INTO {t} (k) VALUES (100) RETURNING id;"))
         assert got > top[t], f"{t}: id {got} after {top[t]} on the leader between"
+
+
+def leads_again(c, old, lead):
+    """`old` leads once more, after `lead`."""
+    for _ in range(25):
+        if lead is old:
+            return
+        stopped, lead = lead, another_leads(c, lead)
+        os.killpg(stopped.proc.pid, signal.SIGCONT)
+    assert lead is old, "the old leader was not elected again"
+
+
+def leader_block(c):
+    """The ids of an open block are known to nobody. It stays open while its
+    node follows, and committed when that led again, beside the rows another
+    leader had given the same ids."""
+    old = c.leader()
+    old.sql("CREATE TABLE t (id BIGSERIAL, k TEXT); CREATE TABLE u (id INT PRIMARY KEY);"
+            "INSERT INTO t (k) SELECT 'first' FROM generate_series(1, 5) g;")
+    block, other = old.session(), old.session()
+    block.run("BEGIN")
+    block.run("INSERT INTO t (k) VALUES ('block')")
+    # One that took no id commits all the same.
+    other.run("BEGIN")
+    other.run("INSERT INTO u VALUES (1)")
+    try:
+        new = another_leads(c, old)
+        new.sql("INSERT INTO t (k) VALUES ('new');")
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert wait_for(lambda: old.sql("SELECT count(*) FROM t;", check=False) == "6\n", 60), "the old leader does not follow"
+    leads_again(c, old, new)
+    said = block.run("COMMIT")
+    twice = old.sql("SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1;")
+    assert twice == "", f"ids given twice: {twice!r}; COMMIT said {said!r}"
+    assert "could not serialize access" in str(said), f"COMMIT said {said!r}"
+    said = other.run("COMMIT")
+    assert old.sql("SELECT count(*) FROM u;") == "1\n", f"a block without ids was refused: {said!r}"
+    old.sql("INSERT INTO t (k) VALUES ('after');")
+
+
+def leader_cut_off(c):
+    """More values than are reserved, taken where no quorum hears of it: the
+    statement answered them, and the next leader gave them again."""
+    old = c.leader()
+    old.sql("CREATE SEQUENCE sq;")
+    given = [int(old.sql("SELECT nextval('sq');"))]
+    others = [n for n in c.nodes if n is not old]
+    for n in others:
+        os.killpg(n.proc.pid, signal.SIGSTOP)
+    said = old.sql("SELECT nextval('sq') FROM generate_series(1, 100);", check=False, timeout=120)
+    if not said.startswith("ERROR"):
+        given += [int(v) for v in said.split()]
+    os.killpg(old.proc.pid, signal.SIGSTOP)
+    for n in others:
+        os.killpg(n.proc.pid, signal.SIGCONT)
+    try:
+        new = another_leads(c, old)
+        got = int(new.sql("SELECT nextval('sq');"))
+    finally:
+        os.killpg(old.proc.pid, signal.SIGCONT)
+    assert got > max(given), f"{got} after {max(given)}, which the leader before gave a client"
+    assert said.startswith("ERROR"), f"no error: {said[:200]!r}"
 
 
 def sequence_altered(c):
@@ -1153,7 +1219,7 @@ def leader_refused(c):
     assert c.same(rows) == "1|one+later\n", c.same(rows)
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-sequence", "leader-sequence-again", "leader-block", "leader-cut-off", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
@@ -1166,6 +1232,7 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-failover", leader_failover), ("leader-sequence", leader_sequence), ("leader-sequence-again", leader_sequence_again),
+             ("leader-block", leader_block), ("leader-cut-off", leader_cut_off),
              ("leader-names", leader_names),
              ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),
