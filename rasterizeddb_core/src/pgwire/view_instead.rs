@@ -67,6 +67,8 @@ async fn fields_of_view(database: &Arc<Database>, def: &ViewDef, tx: Option<TxId
         Some(_) => views::expand(database, &query, tx, Default::default()).await.map_err(|(_, e)| e)?.unwrap_or(query),
         None => query,
     };
+    // (Its condition may read `current_user`, which no session is here to say.)
+    let query = crate::pgwire::session_values::stand_ins(&query).unwrap_or(query);
     let Some((mut columns, _)) = describe_query(database, &query).await.map_err(|e| e.to_string())? else { return Ok(None) };
     if columns.len() != def.columns.len() {
         return Ok(None);
