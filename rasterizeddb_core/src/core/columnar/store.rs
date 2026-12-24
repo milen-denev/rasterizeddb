@@ -1738,39 +1738,14 @@ impl RowShape {
     }
 }
 
-/// Brings rows of column-only `table`'s row groups into its row files, as
-/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
-/// alias the table goes by in it) is true for, of the groups `visibility`
-/// (the statement's snapshot) sees; every row for `None`. How many.
-///
-/// They are deleted from the groups and written as rows by one transaction,
-/// so a snapshot sees each row once, whoever looks. What the statement does
-/// to them after that, it does as to rows of a row table: they are the
-/// transaction's own by then. Another transaction that wants one of them
-/// waits for this one to end.
-///
-/// A condition the columnar engine does not compute is asked of each row the
-/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
-/// may answer anew each time it is asked (`random()`) is not, for the row
-/// files are asked it again: it brings every row, for a table of as many
-/// rows as the row executor is given copies of (`exec::fallback`), and is
-/// refused for a larger one.
-///
-/// A change stream is not told: no row has changed yet.
-pub async fn take_out(
-    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
-    written: Option<(&str, Option<&str>)>,
-    by_row: Option<ByRow<'_>>,
-    visibility: &Visibility,
-    tx: u64,
-) -> io::Result<u64> {
-    let mut taken = mark_out(table, written, by_row, visibility, tx).await?;
-    taken.write(&**table, tx, u64::MAX).await
-}
-
 /// Rows that are deleted from the row groups they are in ([`mark_out`]) and
 /// are still to be written as rows of the row files, by the same transaction.
 pub struct Taken {
+    /// Whether a condition that may answer anew each time it is asked
+    /// ([`answers_anew`]) has chosen these rows. The caller asks such a one of
+    /// the rows of the row files before any of these is written there, and
+    /// takes each of these as it is.
+    pub chosen: bool,
     hits: std::vec::IntoIter<super::exec::Hits>,
     shape: RowShape,
     /// Keeps the groups' bytes where they are.
@@ -1802,9 +1777,26 @@ impl Taken {
     }
 }
 
-/// The first half of [`take_out`]: the rows are found and deleted from their
-/// groups, and what is still to be written is given back. Every conflict with
-/// another transaction over a row of a group is met here.
+/// Brings rows of column-only `table`'s row groups into its row files, as
+/// `tx`: those `written` (the condition of an `UPDATE` or a `DELETE`, and the
+/// alias the table goes by in it) is true for, of the groups `visibility`
+/// (the statement's snapshot) sees; every row for `None`.
+///
+/// They are deleted from the groups and written as rows by one transaction,
+/// so a snapshot sees each row once, whoever looks. What the statement does
+/// to them after that, it does as to rows of a row table: they are the
+/// transaction's own by then. Another transaction that wants one of them
+/// waits for this one to end.
+///
+/// A condition the columnar engine does not compute is asked of each row the
+/// way the row executor asks it ([`rows_matching`], by `by_row`). One that
+/// cannot be asked so brings every row, for a table of up to
+/// [`BROUGHT_MOST`], and is refused for a larger one.
+///
+/// Here the rows are found and deleted from their groups, and what is still
+/// to be written is given back ([`Taken::write`]). Every conflict with
+/// another transaction over a row of a group is met here. A change stream is
+/// not told: no row has changed yet.
 pub async fn mark_out(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     written: Option<(&str, Option<&str>)>,
@@ -1832,12 +1824,13 @@ pub async fn mark_out(
         state.load(&**table).await?;
         refuse_moved(&**table, &mut state, visibility)?;
     }
+    let mut chosen = written.is_some_and(|(condition, _)| answers_anew(condition));
     let hits = match written {
         None => every_row(seen(&**table, visibility).await?),
         Some((condition, alias)) => match super::exec::matching_rows(table.clone(), condition, alias, visibility).await {
             Ok(hits) => hits,
             Err(e) if e.starts_with("0A000") => {
-                let asked = match by_row.filter(|_| !answers_anew(condition)) {
+                let asked = match by_row {
                     Some(by_row) => rows_matching(&**table, by_row, visibility).await?,
                     None => None,
                 };
@@ -1846,9 +1839,10 @@ pub async fn mark_out(
                     None => {
                         let all = every_row(seen(&**table, visibility).await?);
                         let rows: u64 = all.iter().map(|(_, hit, _)| hit.iter().filter(|h| **h).count() as u64).sum();
-                        if rows > super::exec::fallback::most_rows() {
+                        if rows > BROUGHT_MOST || super::exec::fallback::most_rows() == 0 {
                             return Err(io::Error::new(io::ErrorKind::Unsupported, e));
                         }
+                        chosen = false;
                         all
                     }
                 }
@@ -1871,8 +1865,12 @@ pub async fn mark_out(
         #[cfg(not(feature = "logical_replication"))]
         work.await?;
     }
-    Ok(Taken { hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
+    Ok(Taken { chosen, hits: hits.into_iter(), shape: RowShape::of(&table.schema.fields), _segment: segment })
 }
+
+/// The most rows that are all brought out for a condition nobody can ask of
+/// a row group.
+const BROUGHT_MOST: u64 = 5_000_000;
 
 /// The rows an `UPDATE` brings out of the row groups and changes at a time:
 /// what it writes lies in the row files until [`gather`] has put it into
@@ -1887,8 +1885,8 @@ pub fn taken_at_once_for_tests() -> &'static std::sync::Mutex<HashMap<String, u6
 }
 
 /// How many rows an `UPDATE` of `table` where `condition` changes at a time.
-/// All for a condition that may answer otherwise the next time: a waiting row
-/// is asked it each time.
+/// All for a condition that may answer otherwise the next time and has not
+/// chosen its rows ([`Taken::chosen`]): a waiting row is asked it each time.
 pub fn taken_at_once<S: StorageIO>(table: &Table<S>, condition: Option<&str>) -> u64 {
     if condition.is_some_and(answers_anew) {
         return u64::MAX;

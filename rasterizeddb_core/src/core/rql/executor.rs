@@ -35860,7 +35860,7 @@ const MAX_SKIPPING_ROUNDS: usize = 32;
 ///
 /// No row of such a table has a key to lock it by. Its rows are locked by
 /// writing them: each one chosen becomes a row of this transaction's own,
-/// with the values it had ([`columnar::store::take_out`]). Whoever writes or
+/// with the values it had ([`columnar::store::mark_out`]). Whoever writes or
 /// locks it next meets that write, and waits for this transaction to end, as
 /// for any other. So `FOR SHARE` keeps other lockers out here too.
 ///
@@ -35869,7 +35869,7 @@ const MAX_SKIPPING_ROUNDS: usize = 32;
 ///
 /// Boxed, its type hidden: it runs statements that may come here again.
 ///
-/// [`columnar::store::take_out`]: crate::core::columnar::store::take_out
+/// [`columnar::store::mark_out`]: crate::core::columnar::store::mark_out
 #[cfg(feature = "columnar")]
 fn lock_columns(
     sql: String,

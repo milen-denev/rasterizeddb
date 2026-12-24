@@ -39,7 +39,7 @@ use crate::core::ledger_hooks::WriteKind;
 /// refused until the groups can follow them.
 ///
 /// A column-only table (`only`) takes new rows and lets rows be changed and
-/// deleted (`store::take_out`, `store::delete_where`); the rest is refused:
+/// deleted (`store::mark_out`, `store::delete_where`); the rest is refused:
 /// no row of it is in a place an ALTER that rewrites rows, or a key's check,
 /// would find it.
 pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {

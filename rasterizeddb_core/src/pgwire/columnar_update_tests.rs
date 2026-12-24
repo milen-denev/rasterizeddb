@@ -655,6 +655,48 @@ async fn a_condition_asked_row_by_row_brings_out_its_rows_only() {
     }
 }
 
+/// A condition that may answer otherwise each time is asked once of each row,
+/// in a row group or waiting, and its rows are changed some at a time: those
+/// it does not choose are not brought out, and a rollback undoes it all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_that_answers_anew_chooses_each_row_once() {
+    use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+    use crate::core::storage_providers::traits::StorageIO;
+    let _on = SWITCH.read().await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().insert("ra".into(), 100);
+    ok(&db, &mut s, "CREATE TABLE ra (id INT, v INT) USING column_only").await;
+    for g in 0..4 {
+        ok(&db, &mut s, &format!("INSERT INTO ra SELECT i, 0 FROM generate_series({}, {}) i", g * 200 + 1, g * 200 + 200)).await;
+        move_now(&db, "ra").await;
+    }
+    ok(&db, &mut s, "INSERT INTO ra SELECT i, 0 FROM generate_series(801, 830) i").await;
+    let table = super::columnar_marks_tests::stored(&db, "ra");
+    let slots = || async { table.io_pointers().unwrap().get_len().await / ROW_POINTER_RECORD_LEN as u64 };
+    let before = slots().await;
+    assert_eq!(said(&db, &mut s, "UPDATE ra SET v = v + 1 WHERE random() < 0").await, "UPDATE 0");
+    assert_eq!(said(&db, &mut s, "DELETE FROM ra WHERE random() < 0 RETURNING id").await, "DELETE 0");
+    assert_eq!(slots().await, before, "rows it did not choose were written");
+    assert_eq!(said(&db, &mut s, "UPDATE ra SET v = v + 1 WHERE random() >= 0").await, "UPDATE 830");
+    let all = "SELECT count(*), count(DISTINCT id), min(v), max(v) FROM ra";
+    assert_eq!(said(&db, &mut s, all).await, "830,830,1,1 SELECT 1");
+    // Some of them: as many as it says.
+    let done = said(&db, &mut s, "UPDATE ra SET v = v + 1 WHERE random() < 0.5").await;
+    let n: u64 = done.strip_prefix("UPDATE ").unwrap().parse().unwrap();
+    assert!((200..630).contains(&n), "{done}");
+    assert_eq!(said(&db, &mut s, "SELECT count(*), max(v) FROM ra WHERE v <> 1").await, format!("{n},2 SELECT 1"));
+    ok(&db, &mut s, "BEGIN").await;
+    let gone = said(&db, &mut s, "DELETE FROM ra WHERE random() < 0.5 RETURNING id").await;
+    let (ids, tag) = gone.rsplit_once(" DELETE ").unwrap();
+    let ids: std::collections::HashSet<&str> = ids.split(';').collect();
+    assert_eq!(ids.len().to_string(), tag, "a row was given twice");
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM ra").await, format!("{} SELECT 1", 830 - ids.len()));
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(said(&db, &mut s, all).await, "830,830,1,2 SELECT 1");
+    crate::core::columnar::store::taken_at_once_for_tests().lock().unwrap().remove("ra");
+}
+
 /// An `UPDATE` of more rows than are changed at a time changes each once, and
 /// leaves those it wrote in row groups: a rollback, a savepoint and an older
 /// snapshot see what they should.
