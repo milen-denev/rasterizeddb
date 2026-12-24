@@ -350,8 +350,8 @@ impl LedgerHooks for LedgerGuard {
             // holds the bytes it was opened with).
             self.overlay.write().entry(ledger).or_default().extend_from_slice(record);
             let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-            let hash = chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
-            anchor::note_append(store_key, &chain, hash);
+            chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
+            anchor::note_append(store_key, &chain);
         }
         Ok(())
     }
@@ -426,8 +426,8 @@ impl LedgerHooks for LedgerGuard {
         }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
         let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-        let hash = chain.lock().append(top, &items)?;
-        anchor::note_append(store_key, &chain, hash);
+        chain.lock().append(top, &items)?;
+        anchor::note_append(store_key, &chain);
         Ok(())
     }
 

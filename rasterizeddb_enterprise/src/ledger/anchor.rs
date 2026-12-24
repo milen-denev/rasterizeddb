@@ -58,6 +58,9 @@ struct State {
     opened: Option<(u64, Hash)>,
     /// The newest anchored seq per sink.
     anchored: HashMap<String, u64>,
+    /// Held by the one that writes anchors: the worker, or a commit in sync
+    /// mode ([`anchor_now`]).
+    writing: Arc<Mutex<()>>,
     last_error: Option<String>,
 }
 
@@ -172,8 +175,14 @@ pub fn admit_writes(store_key: &str) -> Result<(), String> {
 }
 
 /// Notes a new head of `store_key`'s chain, anchoring it now in sync mode.
-pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>, hash: Hash) {
-    let seq = chain.lock().seq;
+///
+/// The head as it is now: another commit's entry may be past the caller's
+/// already, and anchoring it covers both.
+pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>) {
+    let (seq, hash) = {
+        let c = chain.lock();
+        (c.seq, c.head)
+    };
     {
         let mut s = states().lock();
         let st = s.entry(store_key.to_string()).or_default();
@@ -278,7 +287,13 @@ fn signature_holds(store_key: &str, text: &str) -> Option<bool> {
 }
 
 /// Anchors `store_key`'s pending head to every sink that does not have it.
+/// One at a time for each store: a commit in sync mode must not take a file
+/// the worker has only begun for its anchor. What is pending is read after
+/// the wait, which may have been for this very entry.
 fn anchor_now(store_key: &str) {
+    let writing = states().lock().get(store_key).filter(|s| s.pending.is_some()).map(|s| s.writing.clone());
+    let Some(writing) = writing else { return };
+    let _writing = writing.lock();
     let Some((seq, head, _)) = states().lock().get(store_key).and_then(|s| s.pending) else { return };
     let sinks = sinks_of(store_key);
     if sinks.is_empty() {
@@ -328,25 +343,55 @@ fn anchor_name(seq: u64, head: &Hash) -> String {
     format!("anchor-{seq:020}-{}", &store::hex(head)[..16])
 }
 
+/// The files of a `dir:` sink an entry's anchor may be in, in the order they
+/// are tried: after the first, one more for each that was cut short (a full
+/// disk, a power cut), since none is written over.
+fn anchor_files(dir: PathBuf, name: String) -> impl Iterator<Item = PathBuf> {
+    (1..=100).map(move |n| dir.join(if n == 1 { name.clone() } else { format!("{name}-{n}") }))
+}
+
+/// Whether `text` is the whole anchor of exactly this entry.
+fn is_anchor_of(store_key: &str, text: &str, seq: u64, head: &Hash) -> bool {
+    text.ends_with('\n')
+        && signature_holds(store_key, text) != Some(false)
+        && parse(text).is_some_and(|(n, h, _)| n == seq && h == store::hex(head))
+}
+
 fn write(sink: &str, store_key: &str, seq: u64, head: &Hash, text: &str) -> Result<(), String> {
     let name = anchor_name(seq, head);
     if let Some(path) = sink.strip_prefix("dir:") {
         use std::io::Write;
         let dir = PathBuf::from(path).join(store_dir_name(store_key));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join(&name);
-        // Never over an existing anchor. One of this name is this entry's
-        // (its seq and head are the name), written by an earlier run.
-        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(e) => return Err(e.to_string()),
-        };
-        f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
-        if let Ok(d) = std::fs::File::open(&dir) {
-            let _ = d.sync_all();
+        for file in anchor_files(dir.clone(), name) {
+            // Never over an existing file. One of this name is this entry's
+            // (its seq and head are the name), written by an earlier run,
+            // which may have stopped before it was whole or synced.
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&file);
+                        return Err(e.to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let there = std::fs::read(&file).map_err(|e| e.to_string())?;
+                    if !is_anchor_of(store_key, &String::from_utf8_lossy(&there), seq, head) {
+                        continue;
+                    }
+                    // (Windows syncs no file opened to be read.)
+                    #[cfg(unix)]
+                    std::fs::File::open(&file).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            if let Ok(d) = std::fs::File::open(&dir) {
+                let _ = d.sync_all();
+            }
+            return Ok(());
         }
-        return Ok(());
+        return Err(format!("no file of entry {seq} there is whole"));
     }
     if sink.starts_with("s3://") {
         return s3::put(sink, &format!("{}/{name}", store_dir_name(store_key)), text.as_bytes());
@@ -559,8 +604,8 @@ pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result
     }
     ACKS.get_or_init(|| Mutex::new(HashMap::new())).lock().insert(leaf, orphaned.clone());
     let item = Item { op: OP_EVENT, ledger: 0, row_ts: super::clock::now_micros(), width: 0, leaf };
-    let hash = chain.lock().append(0, &[item])?;
-    note_append(store_key, &chain, hash);
+    chain.lock().append(0, &[item])?;
+    note_append(store_key, &chain);
     log::warn!("ledger {store_key}: {text}");
     Ok(vec![text])
 }
@@ -570,12 +615,15 @@ pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result
 fn holds(sink: &str, store_key: &str, seq: u64, head: &Hash) -> Result<bool, String> {
     let name = anchor_name(seq, head);
     if let Some(path) = sink.strip_prefix("dir:") {
-        return match std::fs::read_to_string(PathBuf::from(path).join(store_dir_name(store_key)).join(name)) {
-            Ok(text) => Ok(signature_holds(store_key, &text) != Some(false)
-                && parse(&text).is_some_and(|(n, h, _)| n == seq && h == store::hex(head))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.to_string()),
-        };
+        for file in anchor_files(PathBuf::from(path).join(store_dir_name(store_key)), name) {
+            match std::fs::read(file) {
+                Ok(text) if is_anchor_of(store_key, &String::from_utf8_lossy(&text), seq, head) => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        return Ok(false);
     }
     if sink.starts_with("s3://") {
         return s3::has(sink, &format!("{}/{name}", store_dir_name(store_key)));
@@ -840,6 +888,54 @@ mod tests {
         opened();
         assert!(states().lock().get(key).unwrap().pending.is_none());
         assert_eq!(read_sink(&sink, key).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_anchor_cut_short_is_written_again_beside_it() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-cut-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = format!("dir:{}", dir.display());
+        let (key, head) = ("memory:anchor-cut-test", [3u8; 32]);
+        let text = anchor_text(key, 1, &head, 5);
+        let there = dir.join(store_dir_name(key));
+        let files = || std::fs::read_dir(&there).unwrap().count();
+        std::fs::create_dir_all(&there).unwrap();
+        // As power cuts leave them: nothing of it, and a part.
+        let mut names = anchor_files(there.clone(), anchor_name(1, &head));
+        std::fs::write(names.next().unwrap(), "").unwrap();
+        std::fs::write(names.next().unwrap(), &text[..text.len() - 1]).unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(false));
+        write(&sink, key, 1, &head, &text).unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
+        assert_eq!(files(), 3);
+        // The whole one is found from now on.
+        write(&sink, key, 1, &head, &text).unwrap();
+        assert_eq!(files(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_writes_a_stores_anchors_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-turn-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        let (key, head) = ("memory:anchor-turn-test", [4u8; 32]);
+        add_sinks(key, &[sink.clone()]);
+        let writing = {
+            let mut s = states().lock();
+            let st = s.get_mut(key).unwrap();
+            st.pending = Some((1, head, Instant::now()));
+            st.writing.clone()
+        };
+        // As the worker, in the middle of this entry.
+        let turn = writing.lock();
+        let commit = std::thread::spawn(move || anchor_now(key));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!commit.is_finished(), "a commit waits for the one that writes");
+        assert_eq!(holds(&sink, key, 1, &head), Ok(false));
+        drop(turn);
+        commit.join().unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
