@@ -4365,6 +4365,9 @@ struct SessionState {
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
+    /// The write a body's statement running now is, for a role that may be
+    /// told a part of its row only (`told_keys::body_begins`).
+    body_text: Option<String>,
     /// The channels this session listens on and its notifications' queue
     /// (`notify`), from its first `LISTEN`.
     listener: Option<notify::Listener>,
@@ -4925,6 +4928,7 @@ impl SessionState {
             error_text: String::new(),
             failing_row: None,
             key_settled: None,
+            body_text: None,
             error_base: Some(0),
             listener: None,
             advisory: advisory::Held::new(),
@@ -10106,6 +10110,10 @@ where
         _ => None,
     };
     let message = told_message.as_deref().unwrap_or(message);
+    // Settled for the role that ran it, whoever's statement it fails.
+    if state.view_internal && matches!(sqlstate, "23505" | "23503" | "23001") && (settled || state.role_rights()) {
+        state.key_settled = Some(message.to_string());
+    }
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
     let missing = error_position::missing_type(&state.error_text, message, &|name| {
         state.catalog.get(&state.database_name).is_none_or(|d| {

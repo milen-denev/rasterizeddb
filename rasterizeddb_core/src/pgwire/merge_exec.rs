@@ -635,7 +635,9 @@ pub(super) async fn run_as_caller(
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
+    let before = super::told_keys::body_begins(state, sql, client_text);
     let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+    super::told_keys::body_ends(state, before);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;

@@ -1763,24 +1763,21 @@ fn insert_targets(database: &Arc<Database>, table: &str, after: &str, of_view: O
     Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).take(width).collect())
 }
 
-/// The columns of `table` that `stmt`, one `INSERT` or `UPDATE` of it,
-/// writes; none where that cannot be told.
+/// The columns of `table` that `stmt` writes, in its one `INSERT` or `UPDATE`
+/// of it or in one of its `WITH`; none where that cannot be told.
 pub(super) fn written_columns(database: &Arc<Database>, stmt: &str, table: &str) -> Vec<String> {
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    let is = |verb: &str| crate::core::sql_scan::starts_with_keyword(stmt, verb);
     let refs = crate::core::rql::lock_set::relation_references(stmt);
-    let mut written = refs.iter().filter(|r| r.is_written());
+    let mut written = refs.iter().filter(|r| r.is_written() && r.name.eq_ignore_ascii_case(table));
     let (Some(r), None) = (written.next(), written.next()) else { return Vec::new() };
-    if !r.name.eq_ignore_ascii_case(table) {
-        return Vec::new();
-    }
     let after = stmt.get(r.span.end..).unwrap_or("");
-    let columns = if is("INSERT") {
-        insert_targets(database, table, after, None)
-    } else if is("UPDATE") {
-        set_targets(to_its_end(after))
-    } else {
-        None
+    let columns = match written_as(stmt, r.span.start) {
+        Some("INSERT") => {
+            let changed = set_on_conflict(after).unwrap_or_default();
+            insert_targets(database, table, after, None).map(|to| to.into_iter().chain(changed).collect())
+        }
+        // (A `MERGE` writes each row by a statement of its own.)
+        Some("UPDATE") if !crate::core::rql::merge::is_merge(crate::core::sql_scan::after_leading_comments(stmt)) => set_targets(to_its_end(after)),
+        _ => None,
     };
     columns.unwrap_or_default()
 }
