@@ -39,6 +39,11 @@ use crate::memory_pool::{MEMORY_POOL, MemoryBlock};
 pub(super) const GATHER: usize = 8 << 20;
 /// What one thread encodes, and one append writes, at a time.
 const BLOCK: usize = 256 << 10;
+/// And how many rows at most. A row being written takes some 1.5 KB however
+/// short it is: eight megabytes of `7` were gigabytes.
+const BLOCK_ROWS: usize = 4096;
+/// The blocks held as rows at a time, one a thread.
+const WAVE: usize = 16;
 
 type Target = Arc<Table<DbStorageProvider>>;
 
@@ -698,9 +703,16 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
     let mut last = 0;
     match copy.format {
         Format::Text => {
-            while from + BLOCK < buf.len() {
-                let Some(p) = memchr::memchr(b'\n', &buf[from + BLOCK..]) else { break };
-                last = from + BLOCK + p + 1;
+            while from < buf.len() {
+                let full = &buf[from..(from + BLOCK).min(buf.len())];
+                last = match memchr::memchr_iter(b'\n', full).nth(BLOCK_ROWS - 1) {
+                    Some(p) => from + p + 1,
+                    None if from + BLOCK < buf.len() => match memchr::memchr(b'\n', &buf[from + BLOCK..]) {
+                        Some(p) => from + BLOCK + p + 1,
+                        None => break,
+                    },
+                    None => break,
+                };
                 ends.push(last);
                 from = last;
             }
@@ -714,14 +726,17 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
                 return Vec::new();
             }
             let mut quoted = false;
+            let mut rows = 0;
             for p in memchr::memchr2_iter(copy.quote, b'\n', buf) {
                 if buf[p] == copy.quote {
                     quoted = !quoted;
                 } else if !quoted {
                     last = p + 1;
-                    if last - from >= BLOCK {
+                    rows += 1;
+                    if last - from >= BLOCK || rows == BLOCK_ROWS {
                         ends.push(last);
                         from = last;
+                        rows = 0;
                     }
                 }
             }
@@ -732,6 +747,7 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
         Format::Binary => {
             let word = |at: usize| buf.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
             let mut at = 0;
+            let mut rows = 0;
             'rows: while let Some(count) = buf.get(at..at + 2).map(|b| i16::from_be_bytes([b[0], b[1]])) {
                 if count < 0 {
                     // The trailer, and nothing after it.
@@ -747,9 +763,11 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
                     break;
                 }
                 last = at;
-                if last - from >= BLOCK {
+                rows += 1;
+                if last - from >= BLOCK || rows == BLOCK_ROWS {
                     ends.push(last);
                     from = last;
+                    rows = 0;
                 }
             }
             if last > from {
@@ -879,62 +897,54 @@ impl Lane {
                 })
             })
         };
-        let mut blocks = read(self, &spans);
-        // An analytics table's missing partitions, made for all of them at
-        // once, and their blocks read again.
-        let keys: Vec<_> = blocks
-            .iter()
-            .filter_map(|b| match b {
-                Err(Declined::Unrouted(keys)) => Some(keys.iter().cloned()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !keys.is_empty()
-            && let Some((routes, _)) = &mut self.routes
-            && routes.grow(database, state, &keys).await?
-        {
-            let again: Vec<usize> =
-                (0..blocks.len()).filter(|i| matches!(blocks[*i], Err(Declined::Unrouted(_)))).collect();
-            let spans: Vec<Range<usize>> = again.iter().map(|i| spans[*i].clone()).collect();
-            for (i, block) in again.into_iter().zip(read(self, &spans)) {
-                blocks[i] = block;
-            }
-        }
-        let Some(tx) = state.current_tx() else {
-            return Ok((spans.into_iter().map(Loaded::Statements).collect(), false));
+        let mut out = Vec::with_capacity(spans.len());
+        // Those from `at` on, by the statements.
+        let rest = |mut out: Vec<Loaded>, at: usize| {
+            out.extend(spans[at..].iter().cloned().map(Loaded::Statements));
+            Ok((out, false))
         };
-        let mut out = Vec::with_capacity(blocks.len());
-        let mut blocks = blocks.into_iter().zip(spans);
-        while let Some((block, span)) = blocks.next() {
-            let Ok(block) = block else {
+        for (first, wave) in spans.chunks(WAVE).enumerate().map(|(n, wave)| (n * WAVE, wave)) {
+            let mut blocks = read(self, wave);
+            // An analytics table's missing partitions, made for all of them
+            // at once, and their blocks read again.
+            let keys: Vec<_> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Err(Declined::Unrouted(keys)) => Some(keys.iter().cloned()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if !keys.is_empty()
+                && let Some((routes, _)) = &mut self.routes
+                && routes.grow(database, state, &keys).await?
+            {
+                let again: Vec<usize> =
+                    (0..blocks.len()).filter(|i| matches!(blocks[*i], Err(Declined::Unrouted(_)))).collect();
+                let unread: Vec<Range<usize>> = again.iter().map(|i| wave[*i].clone()).collect();
+                for (i, block) in again.into_iter().zip(read(self, &unread)) {
+                    blocks[i] = block;
+                }
+            }
+            let Some(tx) = state.current_tx() else { return rest(out, first) };
+            for (at, block) in (first..).zip(blocks) {
                 // This one by the statements; those after it wait for it, as
                 // a row it refuses ends the copy.
-                out.push(Loaded::Statements(span));
-                for (_, span) in blocks {
-                    out.push(Loaded::Statements(span));
+                let Ok(block) = block else { return rest(out, at) };
+                let ended = block.ended;
+                let count = block.count;
+                match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
+                    Ok(true) => {}
+                    Ok(false) => return rest(out, at),
+                    Err(e) => {
+                        out.push(Loaded::Failed(e));
+                        return Ok((out, false));
+                    }
                 }
-                return Ok((out, false));
-            };
-            let ended = block.ended;
-            let count = block.count;
-            let written = match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
-                Ok(written) => written,
-                Err(e) => {
-                    out.push(Loaded::Failed(e));
-                    return Ok((out, false));
+                out.push(Loaded::Rows(count, spans[at].clone()));
+                if ended {
+                    return Ok((out, true));
                 }
-            };
-            if !written {
-                out.push(Loaded::Statements(span));
-                for (_, span) in blocks {
-                    out.push(Loaded::Statements(span));
-                }
-                return Ok((out, false));
-            }
-            out.push(Loaded::Rows(count, span));
-            if ended {
-                return Ok((out, true));
             }
         }
         Ok((out, false))
@@ -1078,5 +1088,49 @@ fn off_the_reactor<R>(f: impl FnOnce() -> R) -> R {
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_bounded_in_rows_and_in_bytes() {
+        let most = |buf: &[u8], sql: &str, done: bool| {
+            let copy = crate::pgwire::copy::parse(sql).unwrap();
+            let ends = cuts(buf, &copy, done);
+            assert_eq!(ends.last(), Some(&buf.len()), "{sql}");
+            assert!(ends.windows(2).all(|w| w[0] < w[1]), "{sql}");
+            let mut from = 0;
+            let mut most = (0, 0);
+            for end in ends {
+                assert_eq!(buf[end - 1], b'\n', "{sql}");
+                let rows = memchr::memchr_iter(b'\n', &buf[from..end]).count();
+                most = (most.0.max(rows), most.1.max(end - from));
+                from = end;
+            }
+            most
+        };
+        for sql in ["COPY t FROM STDIN", "COPY t FROM STDIN (FORMAT csv)"] {
+            for rows in [1, BLOCK_ROWS - 1, BLOCK_ROWS, BLOCK_ROWS + 1, 10 * BLOCK_ROWS + 7] {
+                let short = b"7\n".repeat(rows);
+                assert_eq!(most(&short, sql, true).0, rows.min(BLOCK_ROWS), "{sql}: {rows}");
+            }
+            let mut long = vec![b'x'; 1000];
+            long.push(b'\n');
+            let (rows, bytes) = most(&long.repeat(3000), sql, true);
+            assert!(rows < BLOCK_ROWS && bytes <= BLOCK + long.len(), "{sql}: {rows} rows, {bytes} bytes");
+            // A row longer than a block is one block.
+            let mut huge = vec![b'x'; 2 * BLOCK];
+            huge.push(b'\n');
+            assert_eq!(most(&huge.repeat(3), sql, true), (1, huge.len()), "{sql}");
+        }
+        // The rows of a gather not ended yet wait for their rest.
+        let copy = crate::pgwire::copy::parse("COPY t FROM STDIN").unwrap();
+        let mut open = b"7\n".repeat(BLOCK_ROWS + 5);
+        let whole = open.len();
+        open.extend_from_slice(b"12");
+        assert_eq!(cuts(&open, &copy, false), vec![2 * BLOCK_ROWS, whole]);
     }
 }
