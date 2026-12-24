@@ -6013,12 +6013,22 @@ pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
     if !contains_padded_literal(text) {
         return None;
     }
+    // (`(v = 'ab '::char(5)) IS TRUE` tests the comparison, not the constant.)
+    let is_distinct = |rest: &str| {
+        let mut words = rest.split_whitespace().map(|w| w.to_ascii_uppercase());
+        words.next().as_deref() == Some("IS")
+            && match words.next().as_deref() {
+                Some("NOT") => words.next().as_deref() == Some("DISTINCT"),
+                word => word == Some("DISTINCT"),
+            }
+    };
     // Whether what follows the constant, past what closes around it, matches
     // it with a pattern.
     let matched = |rest: &str| {
         let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
         rest.starts_with(['~', '!']) && !rest.starts_with("!=")
-            || ["LIKE", "ILIKE", "SIMILAR", "NOT", "IS"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+            || ["LIKE", "ILIKE", "SIMILAR", "NOT"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+            || is_distinct(rest)
     };
     let distinct = |before: &str| {
         let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace()).as_bytes();
@@ -11595,6 +11605,8 @@ mod tests {
             ("v = CAST('ab ' AS char(5)) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
             ("v = 'ab '::char(5) OR v IS DISTINCT FROM 'q'", "v = 'ab'::bpchar OR v IS DISTINCT FROM 'q'"),
             ("v = cast ( 'it''s ' as character(9) )", "v = 'it''s'::bpchar"),
+            ("(v = 'ab '::char(5)) IS TRUE", "(v = 'ab'::bpchar) IS TRUE"),
+            ("(v = 'ab '::char(5)) IS NOT NULL", "(v = 'ab'::bpchar) IS NOT NULL"),
         ] {
             assert_eq!(super::padded_constants_as_bpchar(text).as_deref(), Some(there), "{text}");
         }
