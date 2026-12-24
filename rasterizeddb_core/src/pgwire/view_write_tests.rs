@@ -1489,6 +1489,23 @@ async fn the_rows_a_write_returns_go_by_other_names() {
             "GRANT ALL ON t, v, u, old, i TO wr",
         ],
         &[
+            // A row whole, by the name it is given: of a view, of one with
+            // triggers, of a temporary table. A column of that name is first.
+            ("wr", "BEGIN", "BEGIN"),
+            (
+                "wr",
+                "UPDATE v SET x = 5 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) o, n, o.x AS was, to_jsonb(o), o::text, n IS NULL AS gone",
+                "(1,10)|(1,5)|10|{\"k\": 1, \"x\": 10}|(1,10)|f; UPDATE 1",
+            ),
+            ("wr", "UPDATE v SET x = 6 WHERE k = 1 RETURNING WITH (OLD AS x, NEW AS n) x, n", "6|(1,6); UPDATE 1"),
+            ("wr", "UPDATE i SET x = 7 WHERE k = 1 RETURNING WITH (OLD AS o, NEW AS n) o, n", "(1,6)|(1,7); UPDATE 1"),
+            ("wr", "DELETE FROM v WHERE k = 2 RETURNING WITH (OLD AS o, NEW AS n) o, n", "(2,20)|NULL; DELETE 1"),
+            ("wr", "WITH q AS (UPDATE v SET x = 8 WHERE k = 1 RETURNING WITH (OLD AS o) o AS r) SELECT r FROM q", "(1,7); SELECT 1"),
+            ("wr", "CREATE TEMP TABLE tt (a INT PRIMARY KEY, b TEXT)", "CREATE TABLE"),
+            ("wr", "INSERT INTO tt VALUES (1, 'p') RETURNING WITH (OLD AS o, NEW AS n) o, n", "NULL|(1,p); INSERT 0 1"),
+            ("wr", "UPDATE tt SET b = 'q' RETURNING WITH (OLD AS o, NEW AS n) o, n, n.b AS now", "(1,p)|(1,q)|q; UPDATE 1"),
+            ("wr", "UPDATE tt SET b = 'r' RETURNING WITH (OLD AS b) b", "r; UPDATE 1"),
+            ("wr", "ROLLBACK", "ROLLBACK"),
             ("wr", "BEGIN", "BEGIN"),
             (
                 "wr",

@@ -107,6 +107,12 @@ fn qualifies(toks: &[Tok<'_>], i: usize) -> Option<String> {
     (toks.get(i + 1) == Some(&Tok::Punct('.')) && (i == 0 || toks[i - 1] != Tok::Punct('.'))).then(|| column_key(text, *quoted))
 }
 
+/// All that a statement pays which gives its rows no names.
+pub(crate) fn may_name(sql: &str) -> bool {
+    let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, word);
+    holds(b"RETURNING") && holds(b"WITH") && (holds(b"old") || holds(b"new"))
+}
+
 /// `sql` with the names a `RETURNING WITH (OLD AS o, NEW AS n)` gives the rows
 /// put back to `old` and `new`; `None` when there is none. `is_column` says
 /// whether a table has a column of a name, where that is known.
@@ -163,21 +169,28 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
         let table = target(&toks, clause.verb).map(|(_, table)| table).filter(|_| there.len() == 1).unwrap_or_default();
         for at in list.clone() {
             let Some(name) = qualifies(&toks, at) else {
-                // The row whole, an item or an argument by itself.
+                // The row whole: an item or an argument by itself, cast, or
+                // asked whether it is NULL.
+                let follows = |kw: &str| toks.get(at + 1).is_some_and(|t| is_kw(t, kw));
+                let ends = at + 1 == list.end || is(at + 1, ',');
+                let cast = is(at + 1, ':') && is(at + 2, ':');
                 if let Tok::Word { text, quoted } = &toks[at]
                     && let name = column_key(text, *quoted)
                     && let Some(row) = own(&name)
                     && (at == list.start || is(at - 1, ',') || is(at - 1, '('))
-                    && (at + 1 == list.end || is(at + 1, ',') || is(at + 1, ')') || toks.get(at + 1).is_some_and(|t| is_kw(t, "AS")))
+                    && (ends || cast || is(at + 1, ')') || follows("AS") || follows("IS"))
                     && is_column(&table, &name) == Some(false)
                     && inside.is_empty()
                 {
-                    let label = if at == list.start || is(at - 1, ',') && depth_at(&toks, at) == depth_at(&toks, list.start) {
-                        Some(quote_ident(&name)).filter(|_| !toks.get(at + 1).is_some_and(|t| is_kw(t, "AS")))
-                    } else {
-                        None
-                    };
-                    edits.push((spans[at].clone(), label.map_or_else(|| row.to_string(), |label| format!("{row} AS {label}"))));
+                    edits.push((spans[at].clone(), row.to_string()));
+                    // An item is called by the name it was given: cast to a
+                    // type of one word, too.
+                    let item = at == list.start || is(at - 1, ',') && depth_at(&toks, at) == depth_at(&toks, list.start);
+                    let last = if ends { at } else { at + 3 };
+                    if item && (ends || cast && (last + 1 == list.end || is(last + 1, ','))) {
+                        let end = spans[last].end;
+                        edits.push((end..end, format!(" AS {}", quote_ident(&name))));
+                    }
                 }
                 continue;
             };
@@ -197,7 +210,8 @@ pub(crate) fn renamed(sql: &str, is_column: &dyn Fn(&str, &str) -> Option<bool>)
     if edits.is_empty() {
         return Ok(None);
     }
-    edits.sort_by_key(|(span, _)| span.start);
+    // (A name is put after what ends where it stands.)
+    edits.sort_by_key(|(span, _)| (span.start, span.end));
     let mut text = sql.to_string();
     for (span, with) in edits.into_iter().rev() {
         text.replace_range(span, &with);
@@ -290,6 +304,10 @@ mod tests {
     #[test]
     fn the_names_given_are_put_back() {
         let of = |sql: &str| renamed(sql).unwrap();
+        assert_eq!(
+            of("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o::text, n IS NULL, (o)::text, o :: text x").as_deref(),
+            Some("DELETE FROM t RETURNING old::text AS \"o\", new IS NULL, (old)::text, old :: text x")
+        );
         assert_eq!(
             of("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS a) o, to_jsonb(o), a, 1 o").as_deref(),
             Some("DELETE FROM t RETURNING old AS \"o\", to_jsonb(old), a, 1 o")
