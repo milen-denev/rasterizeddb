@@ -54,4 +54,7 @@ async fn a_statement_trigger_does_not_need_rows_with_addresses() {
     assert!(e.starts_with("ERROR P0001"), "{e}");
     assert_eq!(answer(&c, "SELECT count(*) FROM m").await, "6 #1");
     assert_eq!(answer(&c, "SELECT count(*) FROM seen").await, "6 #1");
+    assert_eq!(answer(&c, "UPDATE m SET v = v + 1 WHERE k < 3").await, "#2");
+    assert_eq!(answer(&c, "SELECT sum(v) FROM m").await, "212 #1");
+    assert_eq!(answer(&c, "SELECT count(*) FROM seen WHERE what LIKE '% UPDATE'").await, "2 #1");
 }
