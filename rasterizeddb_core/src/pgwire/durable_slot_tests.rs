@@ -461,3 +461,38 @@ async fn a_key_written_again_is_told_after_its_delete() {
     drop(db);
     crate::core::wal::remove_for(&path);
 }
+
+/// A commit whose outcome is in the log syncs nothing for others before the
+/// slots are told: their outcomes stay where they wait. One that is not there
+/// yet, as a prepared transaction's, goes there first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telling_a_slot_logs_an_outcome_only_where_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE told (id INT)").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('cdc_told', 'test_decoding')").await;
+    for logged in [true, false] {
+        let tx = db.transactions.begin();
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("INSERT INTO told (id) VALUES (1)").unwrap();
+        let out = crate::core::rql::executor::execute_in_txn(purpose, db.clone(), tx).await;
+        assert_ne!(out.first(), Some(&3), "{}", String::from_utf8_lossy(&out));
+        let mut family = db.commit_written_transaction(tx).unwrap();
+        if logged {
+            db.transactions.flush_deferred().unwrap();
+        }
+        // One that only read, whose outcome waits for the next that writes.
+        drop(db.commit_transaction(db.transactions.begin()));
+        assert!(db.transactions.dirty_outcome_bytes() > 0, "nothing waits, so nothing is shown");
+        db.tell_slots(&mut family, logged);
+        assert_eq!(db.transactions.dirty_outcome_bytes() > 0, logged);
+        db.release_owner(crate::core::mvcc::owner::LockOwner::block(tx).unwrap());
+    }
+    assert_eq!(changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('cdc_told', NULL, NULL)").await).len(), 2);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_told')").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&path);
+}

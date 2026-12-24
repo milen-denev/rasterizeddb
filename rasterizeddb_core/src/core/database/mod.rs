@@ -2881,17 +2881,21 @@ impl Database {
     }
 
     /// Gives a committed transaction's changes to the replication slots, once
-    /// the commit is on disk.
+    /// the commit is on disk. `logged`: its outcome is in the log already, as
+    /// every commit's is that is published. That of a prepared transaction
+    /// may not be. Asked, because the outcomes of others that wait would be
+    /// logged with it, and need a sync of their own.
     #[cfg(feature = "logical_replication")]
-    pub(crate) fn tell_slots(&self, family: &mut TransactionFamily) {
+    pub(crate) fn tell_slots(&self, family: &mut TransactionFamily, logged: bool) {
         if family.streamed.is_none() {
             return;
         }
         // Under `synchronous_commit = off` the commit is not on disk yet,
         // nor is a prepared transaction's here, and a durable slot's consumer
         // would keep what a crash took back. Nothing is left to sync otherwise.
+        let staged = || if logged { Ok(()) } else { self.transactions.flush_deferred() };
         if crate::core::cdc::is_spooled(self.id)
-            && let Err(e) = self.transactions.flush_deferred().and_then(|()| self.sync_own_location())
+            && let Err(e) = staged().and_then(|()| self.sync_own_location())
         {
             error!("Could not make a transaction durable, so no replication slot is told of it, nor of any after it, before the next start: {}", e);
             if let Some((_, streamed, _)) = family.streamed.take() {
@@ -2918,7 +2922,7 @@ impl Database {
     #[must_use = "under strict replication a commit the peers missed must reach the client"]
     pub async fn publish_transaction(&self, mut family: TransactionFamily) -> Result<(), String> {
         #[cfg(feature = "logical_replication")]
-        self.tell_slots(&mut family);
+        self.tell_slots(&mut family, true);
         if let Some((root, replication, _)) = family.record.take() {
             return replication.publish_prepared(root).await;
         }
