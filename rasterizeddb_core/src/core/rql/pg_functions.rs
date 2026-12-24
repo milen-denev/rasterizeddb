@@ -247,6 +247,9 @@ pub enum PgFunc {
     RegclassName,
     /// `x::regtype` over a column: the type's name (`reg_casts`).
     RegtypeName,
+    /// `x::regproc` and `x::regprocedure` over a column: the function's.
+    RegprocName,
+    RegprocedureName,
     /// `sha224`, `sha256`, `sha384`, `sha512` of a `bytea` (or text's bytes):
     /// the digest as `bytea`.
     Sha1,
@@ -674,6 +677,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_COLUMN_IS_UPDATABLE" => (ColumnIsUpdatable, &[3]),
         "__REGCLASS_NAME" => (RegclassName, &[1]),
         "__REGTYPE_NAME" => (RegtypeName, &[1]),
+        "__REGPROC_NAME" => (RegprocName, &[1]),
+        "__REGPROCEDURE_NAME" => (RegprocedureName, &[1]),
         "ISEMPTY" => (RangeIsEmpty, &[1]),
         "LOWER_INC" => (RangeLowerInc, &[1]),
         "UPPER_INC" => (RangeUpperInc, &[1]),
@@ -821,7 +826,8 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         TrimScale => DbType::DECIMAL,
         NextVal | CurrVal | SetVal | LastVal => DbType::I64,
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
-        | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
+        | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName | RegprocName
+        | RegprocedureName => DbType::STRING,
         RelationIsPublishable | ColumnIsUpdatable | SignalBackend => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom | Host | Abbrev => DbType::STRING,
@@ -3420,6 +3426,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RegtypeName => {
             let oid = int_of(&args[0], "the type's oid")?;
             text_value(crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string()))
+        }
+        // `typinput` and its kin are the names already.
+        RegprocName | RegprocedureName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        RegprocName | RegprocedureName => {
+            let oid = int_of(&args[0], "the function's oid")?;
+            text_value(crate::core::rql::catalog_model::routine_name(oid, func == RegprocedureName)?)
         }
         NextVal | CurrVal | SetVal | LastVal => {
             use crate::core::rql::sequence;

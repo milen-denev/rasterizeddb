@@ -23521,14 +23521,35 @@ fn write_as_told(
         }
         return Ok(());
     }
-    crate::core::rql::wire_types::write_as(oid, frame, at, &relation_shown).map_err(unsent)
+    crate::core::rql::wire_types::write_as(oid, frame, at, &oid_shown).map_err(unsent)
 }
 
 fn unsent((code, message): crate::core::rql::wire_types::Unsent) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message, code))
 }
 
-/// The oid of the relation `regclass` printed as `name`, for its binary form.
+/// The oid of what the type `ty`, `regclass` or another such, printed as
+/// `name`, for its binary form.
+fn oid_shown(ty: i32, name: &str) -> Option<u32> {
+    use crate::core::rql::{catalog_model, reg_casts, routine_names};
+    let database = || DESCRIBED.try_with(|d| d.database.clone()).ok();
+    match ty {
+        // `regproc` and `regprocedure`.
+        24 | 2202 => {
+            let database = database()?;
+            routine_names::oid_shown(name, &|name| database.functions.oids_of(name))
+        }
+        4096 => u32::try_from(catalog_model::role_oid_read(&database()?, &reg_casts::split_name(name)?.pop()?)?).ok(),
+        3734 => {
+            let of = crate::core::text_search::Config::all().into_iter().find(|(_, known)| *known == name);
+            of.and_then(|(oid, _)| u32::try_from(oid).ok())
+        }
+        2205 => relation_shown(name),
+        _ => None,
+    }
+}
+
+/// The oid of the relation `regclass` printed as `name`.
 fn relation_shown(name: &str) -> Option<u32> {
     use crate::core::rql::catalog_model;
     let name = crate::core::rql::reg_casts::relation_name(name)?;

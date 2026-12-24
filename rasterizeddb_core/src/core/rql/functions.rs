@@ -155,6 +155,9 @@ pub enum RoutineStatement {
 pub struct FunctionRegistry {
     /// Whether a call of the name may give more than one plain value.
     names: dashmap::DashMap<String, bool>,
+    /// The oids the functions of a name have or had, for `regproc` in the
+    /// binary form.
+    oids: dashmap::DashMap<String, Vec<i64>>,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -168,6 +171,20 @@ impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
         let rows = routine.may_give_rows();
         self.names.entry(routine.name.clone()).and_modify(|r| *r |= rows).or_insert(rows);
+        // (As they are read again from the catalogue, without their lengths.)
+        let js = routine.language == crate::core::js::LANGUAGE;
+        let types: Vec<String> = routine.arg_types.iter().map(|ty| if js { ty.clone() } else { without_lengths(ty) }).collect();
+        let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &types);
+        let mut oids = self.oids.entry(routine.name.clone()).or_default();
+        if !oids.contains(&oid) {
+            oids.push(oid);
+        }
+    }
+
+    /// The oids of the functions called `name`, by what was read last; more
+    /// than there are where one was dropped since.
+    pub(crate) fn oids_of(&self, name: &str) -> Vec<i64> {
+        self.oids.get(name).map(|oids| oids.value().clone()).unwrap_or_default()
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
@@ -979,6 +996,14 @@ async fn refresh(database: &Arc<Database>) {
     if registry.generation.load(Ordering::Acquire) != generation {
         registry.loaded_at.store(0, Ordering::Release);
         return;
+    }
+    // Those of the names there are, without the ones dropped since.
+    let mut oids: std::collections::HashMap<&str, Vec<i64>> = Default::default();
+    for routine in &all {
+        oids.entry(&routine.name).or_default().push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+    }
+    for (name, oids) in oids {
+        registry.oids.insert(name.to_string(), oids);
     }
     super::stored_calls::install(database, all);
     if first {

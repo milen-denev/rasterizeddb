@@ -2,10 +2,10 @@
 //! types, and forms of a statement PostgreSQL answers that were refused.
 //! Every answer is PostgreSQL 18's, written as in `type_round_tests`.
 
-use super::feature_round_tests::{db, ok, q};
+use super::feature_round_tests::{db, ok};
 use super::owner_tests::session;
-use super::type_round_tests::{answers, answers_in, said};
-use super::untyped_param_tests::bound;
+use super::type_round_tests::{answers, answers_in};
+use super::wire_type_tests::binary;
 
 /// A `character(n)` with no length of its own is given whole to what makes a
 /// document, a row or an array of it.
@@ -71,4 +71,66 @@ async fn a_character_of_a_values_list_is_one() {
         ("SELECT pg_typeof(x) FROM (VALUES ('a'::text), ('b'::char(3))) v(x)", "text / text"),
     ])
     .await;
+}
+
+/// `regproc`, `regrole` and their kin: the name shown, the oid compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oid_that_shows_a_name_is_read_and_shown_as_postgresql_does() {
+    answers(&[
+        "CREATE TABLE rt (id int primary key, v text)",
+        "CREATE TABLE rx (id int, o oid)",
+        "INSERT INTO rx VALUES (1, 1299), (2, 0), (3, 77777)",
+        "CREATE FUNCTION rf(int) RETURNS int LANGUAGE sql AS 'SELECT $1'",
+    ], &[
+        ("SELECT 'now'::regproc::oid, 'abs(int)'::regprocedure::oid, 'rf'::regproc::oid = 'rf(int)'::regprocedure::oid", "1299|1397|t"),
+        ("SELECT 'abs(int)'::regprocedure, 'rf(int4)'::regprocedure, 'pg_catalog.now()'::regprocedure, 'current_user()'::regprocedure", "abs(integer)|rf(integer)|now()|\"current_user\"()"),
+        ("SELECT 'abs'::regproc", "!42725 more than one function named \"abs\""),
+        ("SELECT 'rf(text)'::regprocedure", "!42883 function \"rf(text)\" does not exist"),
+        ("SELECT 'abs(nosuch)'::regprocedure", "!42704 type \"nosuch\" does not exist"),
+        ("SELECT 'now'::regprocedure", "!22P02 expected a left parenthesis"),
+        ("SELECT 'now()'::regproc", "!42883 function \"now()\" does not exist"),
+        ("SELECT 1397::regprocedure, 99999::regprocedure, 0::regprocedure, 0::regrole, 0::regnamespace", "abs(integer)|99999|-|-|-"),
+        ("SELECT to_regproc('abs'), to_regprocedure('abs(int)'), to_regprocedure('abs(text)'), to_regproc('now'), to_regproc('now')::oid, to_regprocedure('rf(int)')::text", "NULL|abs(integer)|NULL|now|1299|rf(integer)"),
+        ("SELECT to_regrole('nosuch'), to_regnamespace('nosuch'), to_regnamespace('public'), to_regnamespace('pg_catalog')::oid", "NULL|NULL|public|11"),
+        ("SELECT 'rt'::regclass || 'x', 'int4'::regtype || 'x', 'public'::regnamespace || 'x'", "rtx|integerx|publicx"),
+        ("SELECT format('%s', 'rt'::regclass), concat('rt'::regclass, 'now'::regproc), to_json('rt'::regclass), json_build_object('a', 'rt'::regclass)", "rt|rtnow|\"rt\"|{\"a\" : \"rt\"}"),
+        ("SELECT coalesce('rt'::regclass, 'pg_class'::regclass)", "rt"),
+        ("SELECT id, o::regproc, o::regprocedure FROM rx ORDER BY id", "1|now|now() / 2|-|- / 3|77777|77777"),
+        ("SELECT id FROM rx WHERE o::regproc = 'now'::regproc", "1"),
+        ("SELECT id FROM rx WHERE o = 'now'::regproc", "1"),
+        ("SELECT oid::regproc, oid::regprocedure, oid::regproc::text FROM pg_proc WHERE proname = 'rf'", "rf|rf(integer)|rf"),
+        ("SELECT proname FROM pg_proc WHERE oid = 'rf(int)'::regprocedure", "rf"),
+        ("SELECT id, o::regclass, o::regnamespace, o::regrole FROM rx WHERE id > 1 ORDER BY id", "2|-|-|- / 3|77777|77777|77777"),
+        ("SELECT current_user::regrole::text = current_user, current_user::regrole::oid = 10", "t|t"),
+        ("SELECT rolname = current_user FROM pg_roles WHERE oid = current_user::regrole", "t"),
+        ("SELECT typinput, typoutput FROM pg_type WHERE typname IN ('int4', 'date', 'jsonb', 'int4range', 'money', '_int4') ORDER BY oid", "int4in|int4out / cash_in|cash_out / array_in|array_out / date_in|date_out / jsonb_in|jsonb_out / range_in|range_out"),
+    ])
+    .await;
+}
+
+/// They are described as themselves, and are the oid in the binary form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oid_that_shows_a_name_is_described_as_its_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION rf(int) RETURNS int LANGUAGE sql AS 'SELECT $1'").await;
+    let own = format!("{:08x}", db.functions.oids_of("rf")[0]);
+    let mut wrong = Vec::new();
+    for (sql, described, bytes) in [
+        ("SELECT 'now'::regproc, 'abs(int)'::regprocedure", "regproc 24, regprocedure 2202", "00000513 00000575".to_string()),
+        ("SELECT 'rf'::regproc", "regproc 24", own.clone()),
+        ("SELECT 'rf(int4)'::regprocedure AS f", "f 2202", own),
+        ("SELECT to_regproc('now'), to_regclass('pg_class'), to_regtype('int4')", "to_regproc 24, to_regclass 2205, to_regtype 2206", "00000513 000004eb 00000017".to_string()),
+        ("SELECT to_regnamespace('public'), 10::regrole", "to_regnamespace 4089, regrole 4096", "00000898 0000000a".to_string()),
+        ("SELECT typinput, typoutput FROM pg_type WHERE typname = 'date'", "typinput 24, typoutput 24", "0000043c 0000043d".to_string()),
+        ("SELECT 'simple'::regconfig", "regconfig 3734", "00000ea4".to_string()),
+    ] {
+        for what in [b'S', b'P'] {
+            let got = binary(&db, &mut s, sql, what).await;
+            if got != (described.to_string(), bytes.clone()) {
+                wrong.push(format!("[{}] {sql}\n  expected {described} {bytes}\n  got      {} {}", what as char, got.0, got.1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

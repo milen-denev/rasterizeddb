@@ -51,6 +51,11 @@ const ROUTINE_SIGNATURE: &str = "__pg_reg_routine_signature";
 /// `'r'::regrole`, and shown.
 const ROLE_OID: &str = "__pg_reg_role_oid";
 const ROLE_TEXT: &str = "__pg_reg_role_text";
+/// `to_regproc`, `to_regprocedure` and `to_regrole`: NULL for no such name.
+const ROUTINE_OID_OR_NULL: &str = "__pg_reg_routine_oid_or_null";
+const ROUTINE_SIGNATURE_OR_NULL: &str = "__pg_reg_routine_signature_or_null";
+const ROLE_OID_OR_NULL: &str = "__pg_reg_role_oid_or_null";
+const ROLE_TEXT_OR_NULL: &str = "__pg_reg_role_text_or_null";
 
 /// The types whose casts are read here.
 const REG_TYPES: [&str; 6] = ["regclass", "regtype", "regprocedure", "regproc", "regnamespace", "regrole"];
@@ -134,7 +139,7 @@ fn nullable_literal(expr: &str) -> Option<Option<String>> {
 }
 
 /// `a.b` and `"A"."b"` into their parts, folded as PostgreSQL folds them.
-fn split_name(text: &str) -> Option<Vec<String>> {
+pub(crate) fn split_name(text: &str) -> Option<Vec<String>> {
     let bytes = text.as_bytes();
     let mut parts = Vec::new();
     let mut i = 0;
@@ -215,7 +220,7 @@ fn pg_catalog_function(name: &str) -> bool {
 
 /// The name listed for `oid` in `text`, whose lines are an oid and a name, in
 /// the order of the oids. Read by halves: it is asked for one constant.
-fn listed(text: &'static str, oid: i64) -> Option<&'static str> {
+pub(super) fn listed(text: &'static str, oid: i64) -> Option<&'static str> {
     let mut rest = text;
     while !rest.is_empty() {
         let middle = rest.as_bytes()[..rest.len() / 2].iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
@@ -232,7 +237,7 @@ fn listed(text: &'static str, oid: i64) -> Option<&'static str> {
 
 /// The name `regproc` prints for the built-in function with the oid `oid`, as
 /// PostgreSQL 18 numbers them: `now`, and `pg_catalog.abs` for one of several.
-fn pg_catalog_function_of(oid: i64) -> Option<&'static str> {
+pub(crate) fn pg_catalog_function_of(oid: i64) -> Option<&'static str> {
     listed(include_str!("../../pgwire/pg18_function_oids.txt"), oid)
 }
 
@@ -249,7 +254,7 @@ fn given_by_initdb(oid: i64) -> bool {
 
 /// An enum's or a domain's name as `regtype` reads it, `mood`, `public.mood`
 /// or `mood[]`: the name, and whether an array of it is meant.
-fn user_type_name(text: &str) -> Option<(String, bool)> {
+pub(super) fn user_type_name(text: &str) -> Option<(String, bool)> {
     let text = text.trim();
     match text.strip_suffix("[]") {
         Some(element) => relation_name(element.trim_end()).map(|name| (name, true)),
@@ -259,7 +264,7 @@ fn user_type_name(text: &str) -> Option<(String, bool)> {
 
 /// The oid of the built-in type `text` names (`int4`, `pg_catalog.int4[]`),
 /// or the number it is; 0 for none.
-fn type_oid(text: &str) -> i64 {
+pub(super) fn type_oid(text: &str) -> i64 {
     let text = text.trim();
     let bare = match text.get(..11) {
         Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &text[11..],
@@ -290,7 +295,7 @@ fn to_regtype(text: &str, as_oid: bool, user_type: &dyn Fn(&str) -> bool, runs: 
 }
 
 /// An enum's or a domain's name as `regtype` prints it.
-fn regtype_text(name: &str, array: bool) -> String {
+pub(super) fn regtype_text(name: &str, array: bool) -> String {
     format!("{}{}", regclass_text(name), if array { "[]" } else { "" })
 }
 
@@ -368,8 +373,18 @@ fn rewrite_as(
     let numbered = quote_numeric_operands(sql);
     let rewritten = rewrite_literals(numbered.as_deref().unwrap_or(sql), relation_exists, user_type, user_function, runs)?.or(numbered);
     // What is left is a cast of something other than a literal.
-    let named = column_regtype_casts(rewritten.as_deref().unwrap_or(sql))?;
-    Ok(named.or(rewritten).or(arrays))
+    let mut named = rewritten;
+    // (`catalog_views` reads these of a statement on the catalogue.)
+    let catalogue = crate::core::rql::catalog_views::may_name_a_view(sql);
+    for cast in ["regtype", "regprocedure", "regproc", "regclass", "regnamespace", "regrole"] {
+        if lower.contains(cast)
+            && (cast.starts_with("regproc") || matches!(cast, "regtype" | "regrole") || !catalogue)
+            && let Some(text) = column_casts(named.as_deref().unwrap_or(sql), cast, catalogue && cast == "regrole")?
+        {
+            named = Some(text);
+        }
+    }
+    Ok(named.or(arrays))
 }
 
 /// The type of [`REG_TYPES`] that `text` begins with.
@@ -558,16 +573,18 @@ fn reg_arrays(sql: &str) -> Result<Option<String>, (&'static str, String)> {
     Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits)))
 }
 
-/// Why a `regtype` value cannot be an `ORDER BY` key of a grouped query or
+/// Why a `regtype` value, or one of its kin, cannot be an `ORDER BY` key of a grouped query or
 /// a set operation: PostgreSQL sorts it by the type's oid, and a key of such
 /// a query has to be in its result, which carries the name. Sorted by the
 /// name it was a wrong order with no error.
-fn regtype_order_refusal() -> (&'static str, String) {
+fn order_refusal(cast: &str) -> (&'static str, String) {
+    let of = if cast == "regtype" { "the type's oid" } else { "its oid" };
     (
         "0A000",
-        "ORDER BY a regtype value in a grouped or DISTINCT query or a set operation is not supported: it sorts by \
-         the type's oid, which the result does not carry; select the name as text (x::regtype::text) and sort by that"
-            .to_string(),
+        format!(
+            "ORDER BY a {cast} value in a grouped or DISTINCT query or a set operation is not supported: it sorts by \
+             {of}, which the result does not carry; select the name as text (x::{cast}::text) and sort by that"
+        ),
     )
 }
 
@@ -794,8 +811,9 @@ pub(crate) fn cast_column_name(operand: &str) -> String {
 /// its select list, by position (`ORDER BY 1`) or by alias (`ORDER BY n`),
 /// written as the column that item casts: the oid, which is what PostgreSQL
 /// sorts a `regtype` by. `Ok(None)` when it has none; refused in a grouped
-/// query or a set operation ([`regtype_order_refusal`]).
-fn regtype_order_keys(sql: &str) -> Result<Option<String>, (&'static str, String)> {
+/// query or a set operation ([`order_refusal`]). `cast_to` is `regtype` or
+/// another such type.
+fn order_keys(sql: &str, cast_to: &'static str) -> Result<Option<String>, (&'static str, String)> {
     use crate::core::rql::join::find_keyword;
     use crate::core::sql_scan::{split_top_level, starts_with_keyword};
     let Some(select) = find_keyword(sql, "SELECT", 0) else {
@@ -816,7 +834,7 @@ fn regtype_order_keys(sql: &str) -> Result<Option<String>, (&'static str, String
             continue;
         };
         let rest = item[cast + 2..].trim_start();
-        if !starts_with_keyword(rest, "regtype") {
+        if !starts_with_keyword(rest, cast_to) {
             continue;
         }
         let item = item.trim_start();
@@ -825,7 +843,7 @@ fn regtype_order_keys(sql: &str) -> Result<Option<String>, (&'static str, String
             continue;
         }
         let operand = item[..cast].trim_end();
-        let tail = rest["regtype".len()..].trim();
+        let tail = rest[cast_to.len()..].trim();
         let alias = if starts_with_keyword(tail, "AS") { tail[2..].trim() } else { tail };
         let alias = if alias.is_empty() { cast_column_name(operand) } else { alias.to_string() };
         items.push((at + 1, operand, alias));
@@ -853,7 +871,7 @@ fn regtype_order_keys(sql: &str) -> Result<Option<String>, (&'static str, String
             continue;
         };
         if order.grouped {
-            return Err(regtype_order_refusal());
+            return Err(order_refusal(cast_to));
         }
         let start = core.as_ptr() as usize - sql.as_ptr() as usize;
         edits.push((start..start + core.len(), order_key(operand)));
@@ -879,13 +897,13 @@ fn regtype_order_keys(sql: &str) -> Result<Option<String>, (&'static str, String
 /// it the value is the column itself. It was "cast to 'regtype' is not
 /// supported yet" outside a catalogue statement. A whole select item keeps
 /// the column's name, as PostgreSQL names a cast column.
-fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, String)> {
-    const CAST: &str = "regtype";
-    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, CAST.as_bytes()) {
-        return Ok(None);
-    }
+///
+/// `cast` is `regtype` or another such type; each is the name its function
+/// gives ([`name_call`]). `own_role_only`: no cast but the one of
+/// `current_user` and its kin to `regrole`.
+fn column_casts(sql: &str, cast: &'static str, own_role_only: bool) -> Result<Option<String>, (&'static str, String)> {
     // A key that names a regtype item by position or alias, as the column.
-    let keyed = regtype_order_keys(sql)?;
+    let keyed = if own_role_only { None } else { order_keys(sql, cast)? };
     let sql = keyed.as_deref().unwrap_or(sql);
     let order_by = order_by_clauses(sql);
     let pairs = paren_pairs(sql);
@@ -903,11 +921,11 @@ fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, Stri
             continue;
         }
         let after = sql[i + 2..].trim_start();
-        if !crate::core::sql_scan::starts_with_keyword(after, CAST) {
+        if !crate::core::sql_scan::starts_with_keyword(after, cast) {
             i += 2;
             continue;
         }
-        let cast_end = sql.len() - after.len() + CAST.len();
+        let cast_end = sql.len() - after.len() + cast.len();
         // The operand: a name, an expression in parentheses, a call, or
         // one of them under earlier casts (`operand_start`). A literal's
         // cast was read before this.
@@ -917,6 +935,17 @@ fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, Stri
             continue;
         };
         let operand = &before[start..];
+        // The session's own role, a name and no oid.
+        let own_role = cast == "regrole" && ["current_user", "current_role", "session_user", "user"].iter().any(|w| operand.eq_ignore_ascii_case(w));
+        if own_role_only && !own_role {
+            i = cast_end;
+            continue;
+        }
+        let as_oid = || match own_role {
+            true => format!("(SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {operand})"),
+            false => operand.to_string(),
+        };
+        let as_name = || if own_role { format!("quote_ident({operand})") } else { name_call(cast, operand) };
         // `::oid` after it, or a cast to an integer (an earlier pass writes
         // `oid` as one): the column is the oid. So it is when it is compared
         // with another type, which the literal pass has made an oid too
@@ -927,26 +956,40 @@ fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, Stri
         let compared = ["=", "<", ">", "!="].iter().any(|op| next.starts_with(op) || before[..start].trim_end().ends_with(op))
             || keyword(next, &["IN"])
             || (keyword(next, &["NOT"]) && keyword(next[3..].trim_start(), &["IN"]));
+        // A function's name is compared as one with a name in quotes, which
+        // the literal pass leaves beside anything but a column of oids.
+        let named = cast.starts_with("regproc") && {
+            let after = next.trim_start_matches(['=', '<', '>', '!']).trim_start();
+            let after = after.get(..2).filter(|w| w.eq_ignore_ascii_case("IN")).map_or(after, |_| after[2..].trim_start().trim_start_matches('('));
+            after.trim_start().starts_with('\'')
+                || before[..start].trim_end().trim_end_matches(['=', '<', '>', '!']).trim_end().ends_with('\'')
+        };
+        if named && next.starts_with(['<', '>']) && !next.starts_with("<>") {
+            return Err(("0A000", format!("the order of a {cast} value and a name is not supported here: cast both on to oid")));
+        }
         // An `ORDER BY` key, a query's, a window's or an aggregate's:
         // PostgreSQL sorts a regtype by its oid. As the name it sorted
         // `99999`, `boolean`, `integer`, where PostgreSQL has `boolean`
         // (16), `integer` (23), … `99999`.
         let sorted = order_by.iter().find(|clause| clause.keys.contains(&start));
         let (replacement, end) = match next.strip_prefix("::").map(str::trim_start) {
-            Some(rest) if keyword(rest, &["oid"]) => (operand.to_string(), sql.len() - rest.len() + 3),
-            Some(rest) if keyword(rest, &["bigint", "int8", "integer", "int4", "int"]) => (operand.to_string(), cast_end),
-            Some(_) => (format!("__regtype_name({operand})"), cast_end),
-            None if compared => (operand.to_string(), cast_end),
-            None if sorted.is_some_and(|clause| clause.grouped) => return Err(regtype_order_refusal()),
+            Some(rest) if keyword(rest, &["oid"]) => (as_oid(), sql.len() - rest.len() + 3),
+            Some(rest) if keyword(rest, &["bigint", "int8", "integer", "int4", "int"]) => (as_oid(), cast_end),
+            Some(_) => (as_name(), cast_end),
+            None if compared && named => (as_name(), cast_end),
+            None if compared => (as_oid(), cast_end),
+            None if own_role => (as_name(), cast_end),
+            None if sorted.is_some_and(|clause| clause.grouped) => return Err(order_refusal(cast)),
             None if sorted.is_some_and(|clause| clause.query) => (order_key(operand), cast_end),
             None if sorted.is_some() => (operand.to_string(), cast_end),
-            None => (format!("__regtype_name({operand})"), cast_end),
+            None => (as_name(), cast_end),
         };
         // Named only where the cast ends the item: under a later cast
         // (`x::regtype::text`) an alias `x` would shadow the column, which
         // an `ORDER BY 1` then reads instead of the item.
         let alias = if crate::core::sql_scan::whole_select_item(sql, start, end) {
-            format!(" AS {}", cast_column_name(operand))
+            let name = cast_column_name(operand);
+            format!(" AS {}", if name == "regtype" { cast } else { name.as_str() })
         } else {
             String::new()
         };
@@ -963,7 +1006,21 @@ fn column_regtype_casts(sql: &str) -> Result<Option<String>, (&'static str, Stri
     Ok(Some(out))
 }
 
-/// `sql` with each bare integer cast to `regtype`, `regclass` or `regproc` quoted
+/// `operand`, an oid, as the name the type `cast` prints.
+fn name_call(cast: &str, operand: &str) -> String {
+    use crate::core::rql::catalog_model::{NS_CATALOG, NS_INFORMATION_SCHEMA, NS_PUBLIC};
+    match cast {
+        "regnamespace" => format!(
+            "CASE {operand} WHEN 0 THEN '-' WHEN {NS_CATALOG} THEN 'pg_catalog' WHEN {NS_PUBLIC} THEN 'public' \
+             WHEN {NS_INFORMATION_SCHEMA} THEN 'information_schema' ELSE ({operand})::text END"
+        ),
+        "regrole" => format!("CASE {operand} WHEN 0 THEN '-' ELSE quote_ident(pg_get_userbyid({operand})) END"),
+        _ => format!("__{cast}_name({operand})"),
+    }
+}
+
+/// `sql` with each bare integer cast to `regtype`, `regclass`, `regproc` and
+/// the like quoted
 /// (`23::regtype` as `'23'::regtype`), `None` when it has none.
 fn quote_numeric_operands(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
@@ -980,7 +1037,7 @@ fn quote_numeric_operands(sql: &str) -> Option<String> {
             continue;
         }
         let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-        let names_reg = |c: &str| ["regtype", "regclass", "regprocedure", "regproc"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(c, word));
+        let names_reg = |c: &str| REG_TYPES.iter().any(|word| crate::core::sql_scan::starts_with_keyword(c, word));
         let after = sql[end..].trim_start();
         // `23::regtype`, or `CAST(23 AS regtype)`.
         let reg = after.strip_prefix("::").map(str::trim_start).is_some_and(names_reg)
@@ -1032,6 +1089,103 @@ fn compared_with_an_oid(sql: &str, start: usize, end: usize) -> bool {
     })
 }
 
+/// Whether a cast on to `oid` or an integer follows `at`, and where the
+/// value ends: past the cast on to `oid`, which is one already.
+fn cast_to_oid(sql: &str, at: usize) -> (bool, usize) {
+    let Some(ty) = sql[at..].trim_start().strip_prefix("::").map(str::trim_start) else { return (false, at) };
+    let is = |word: &str| crate::core::sql_scan::starts_with_keyword(ty, word);
+    if is("oid") {
+        return (true, sql.len() - ty.len() + 3);
+    }
+    (["int8", "bigint", "int4", "integer", "int"].into_iter().any(is), at)
+}
+
+/// The schema `name` names, or has the oid it is.
+fn schema_named(name: &str) -> Option<(&'static str, i64)> {
+    use crate::core::rql::catalog_model::{NS_CATALOG, NS_INFORMATION_SCHEMA, NS_PUBLIC};
+    let number = name.parse::<i64>().ok();
+    [("pg_catalog", NS_CATALOG), ("public", NS_PUBLIC), ("information_schema", NS_INFORMATION_SCHEMA)]
+        .into_iter()
+        .find(|(known, oid)| *known == name || number == Some(*oid))
+}
+
+/// The value of `to_regproc(text)`: NULL for a name of no function, or of
+/// several.
+fn to_regproc(text: &str, as_oid: bool, user_function: &dyn Fn(&str) -> bool, runs: bool) -> String {
+    let none = || "NULL".to_string();
+    if text.contains('(') {
+        return none();
+    }
+    let Some(name) = function_name(text) else { return none() };
+    let own = user_function(&name);
+    match (crate::core::rql::routine_names::built_in(&name), as_oid) {
+        ([(oid, _)], true) if !own => oid.to_string(),
+        ([_], false) if !own => sql_literal(&regclass_text(&name)),
+        (_, true) if own && runs => format!("{ROUTINE_OID_OR_NULL}({})", sql_literal(text)),
+        (_, true) if own => "0".to_string(),
+        (_, false) if own => sql_literal(&regclass_text(&name)),
+        // One this engine has and the list has not.
+        ([], false) if pg_catalog_function(&name) => sql_literal(&name),
+        _ => none(),
+    }
+}
+
+/// The value of `to_regprocedure(text)`.
+fn to_regprocedure(
+    text: &str,
+    as_oid: bool,
+    user_type: &dyn Fn(&str) -> bool,
+    user_function: &dyn Fn(&str) -> bool,
+    runs: bool,
+) -> Result<String, (&'static str, String)> {
+    use crate::core::rql::routine_names;
+    let read = match routine_names::signature(text, user_type) {
+        Ok(read) => read,
+        Err(_) => return Ok("NULL".to_string()),
+    };
+    Ok(match routine_names::built_in_of(&read.name, &read.arguments) {
+        Some(oid) if as_oid => oid.to_string(),
+        Some(_) => sql_literal(&read.printed()),
+        None if !user_function(&read.name) => "NULL".to_string(),
+        None if !runs && as_oid => "0".to_string(),
+        None if !runs => sql_literal(&read.printed()),
+        None => format!("{}({})", if as_oid { ROUTINE_OID_OR_NULL } else { ROUTINE_SIGNATURE_OR_NULL }, sql_literal(text)),
+    })
+}
+
+/// Whether the value at `start..end`, one cast to the type `kind`, is read
+/// as the name it prints: joined by `||`, an argument of a call that makes
+/// text or a document of it, or of a whole item's `coalesce` of such values.
+fn read_as_text(sql: &str, start: usize, end: usize, kind: &str) -> bool {
+    const SHOWS: &[&str] = &[
+        "format", "concat", "concat_ws", "to_json", "to_jsonb", "json_build_object", "jsonb_build_object", "json_build_array",
+        "jsonb_build_array", "row", "json_agg", "jsonb_agg", "quote_ident", "quote_literal",
+    ];
+    let (before, after) = (sql[..start].trim_end(), sql[end..].trim_start());
+    if before.ends_with("||") || after.starts_with("||") {
+        return true;
+    }
+    if !before.ends_with(['(', ',']) || !after.starts_with([')', ',']) {
+        return false;
+    }
+    let Some(call) = enclosing_call(sql, start) else { return false };
+    if SHOWS.iter().any(|name| call.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    if !call.eq_ignore_ascii_case("coalesce") {
+        return false;
+    }
+    let at = call.as_ptr() as usize - sql.as_ptr() as usize;
+    let open = at + sql[at..].find('(').unwrap_or(0);
+    let Some(close) = matching_close(sql, open) else { return false };
+    crate::core::sql_scan::whole_select_item(sql, at, close + 1)
+        && crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').into_iter().all(|value| {
+            let value = value.trim();
+            let cast = value.rfind("::").map(|at| value[at + 2..].trim());
+            value.eq_ignore_ascii_case("NULL") || (value.starts_with('\'') && cast.is_some_and(|ty| ty.eq_ignore_ascii_case(kind)))
+        })
+}
+
 fn rewrite_literals(
     sql: &str,
     relation_exists: &dyn Fn(&str) -> bool,
@@ -1067,18 +1221,61 @@ fn rewrite_literals(
                 let inner_at = open + 1 + (sql[open + 1..close].len() - sql[open + 1..close].trim_start().len());
                 if inner.starts_with('\'') && quoted_end(bytes, inner_at, b'\'') == inner_at + inner.len() {
                     let text = inner[1..inner.len() - 1].replace("''", "'");
-                    let value = match function_name(&text) {
-                        Some(name) if pg_catalog_function(&name) || user_function(&name) => sql_literal(&name),
-                        _ => "NULL".to_string(),
+                    let (as_oid, end) = cast_to_oid(sql, close + 1);
+                    let as_oid = as_oid || compared_with_an_oid(sql, i, close + 1);
+                    let value = if word_len == "to_regprocedure".len() {
+                        to_regprocedure(&text, as_oid, user_type, user_function, runs)?
+                    } else {
+                        to_regproc(&text, as_oid, user_function, runs)
                     };
-                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, close + 1) {
+                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
+                        true if end > close + 1 => " AS oid".to_string(),
                         true => format!(" AS {}", sql[i..i + word_len].to_ascii_lowercase()),
                         false => String::new(),
                     };
-                    edits.push((i, close + 1, value + &alias));
-                    i = close + 1;
+                    edits.push((i, end, value + &alias));
+                    i = end;
                     continue;
                 }
+            }
+        }
+        // `to_regrole('name')` and `to_regnamespace('name')`.
+        if (i == 0 || !is_identifier_byte(bytes[i - 1]))
+            && let Some(word) = ["to_regrole", "to_regnamespace"].into_iter().find(|w| {
+                bytes[i..].get(..w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w.as_bytes()))
+                    && !bytes.get(i + w.len()).is_some_and(|b| is_identifier_byte(*b))
+            })
+        {
+            let open = i + word.len() + (sql[i + word.len()..].len() - sql[i + word.len()..].trim_start().len());
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = matching_close(sql, open)
+                && let Some(text) = nullable_literal(&sql[open + 1..close])
+            {
+                let (as_oid, end) = cast_to_oid(sql, close + 1);
+                let as_oid = as_oid || compared_with_an_oid(sql, i, close + 1);
+                let value = match text {
+                    None => "NULL".to_string(),
+                    Some(text) if word == "to_regrole" => match (runs, as_oid) {
+                        (true, _) => format!("{}({})", if as_oid { ROLE_OID_OR_NULL } else { ROLE_TEXT_OR_NULL }, sql_literal(&text)),
+                        (false, true) => "0".to_string(),
+                        (false, false) => sql_literal(&text),
+                    },
+                    Some(text) => match split_name(text.trim()).as_deref() {
+                        Some([name]) => schema_named(name).map_or_else(
+                            || "NULL".to_string(),
+                            |(name, oid)| if as_oid { oid.to_string() } else { sql_literal(name) },
+                        ),
+                        _ => return Err(("42602", "invalid name syntax".to_string())),
+                    },
+                };
+                let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
+                    true if end > close + 1 => " AS oid".to_string(),
+                    true => format!(" AS {word}"),
+                    false => String::new(),
+                };
+                edits.push((i, end, value + &alias));
+                i = end;
+                continue;
             }
         }
         // `to_regtype('name')`, which asks whether there is such a type.
@@ -1203,6 +1400,7 @@ fn rewrite_literals(
         // name here, so the type it is compared with is its name too. As an
         // oid it was "operator does not exist: text = integer".
         let shown = shown || (kind == "regtype" && compared_with_pg_typeof(sql, span_start, end));
+        let shown = shown || (end == cast_end && read_as_text(sql, span_start, end, &kind));
         let replacement = if kind == "regclass" {
             let known = |name: &str| relation_exists(name) || crate::core::rql::catalog_model::catalogue_relation_oid(name).is_some();
             let name = match relation_name(&text) {
@@ -1226,17 +1424,15 @@ fn rewrite_literals(
                 crate::core::rql::catalog_model::regclass_oid(&name).to_string()
             }
         } else if kind == "regnamespace" {
-            use crate::core::rql::catalog_model::{NS_CATALOG, NS_INFORMATION_SCHEMA, NS_PUBLIC};
-            const SCHEMAS: [(&str, i64); 3] =
-                [("pg_catalog", NS_CATALOG), ("public", NS_PUBLIC), ("information_schema", NS_INFORMATION_SCHEMA)];
             let name = match split_name(text.trim()).as_deref() {
                 Some([name]) => name.clone(),
                 _ => return Err(("42602", "invalid name syntax".to_string())),
             };
             let number = text.trim().parse::<i64>().ok();
-            match SCHEMAS.iter().find(|(known, oid)| *known == name || number == Some(*oid)) {
+            match schema_named(&name) {
                 Some((known, _)) if shown => sql_literal(known),
                 Some((_, oid)) => oid.to_string(),
+                None if number == Some(0) && shown => "'-'".to_string(),
                 None if number.is_some() && shown => sql_literal(&name),
                 None if number.is_some() => name,
                 None => return Err(("3F000", format!("schema \"{name}\" does not exist"))),
@@ -1260,7 +1456,33 @@ fn rewrite_literals(
             if number.is_some_and(|n| u32::try_from(n).is_err()) {
                 return Err(("22003", format!("value \"{text}\" is out of range for type oid")));
             }
+            // With its arguments there is one function of the name.
+            if kind == "regprocedure" && !none && number.is_none() {
+                use crate::core::rql::routine_names;
+                let read = routine_names::signature(&text, user_type)?;
+                let replacement = match routine_names::built_in_of(&read.name, &read.arguments) {
+                    Some(oid) if wants_oid => oid.to_string(),
+                    Some(_) => sql_literal(&read.printed()),
+                    None if !user_function(&read.name) => return Err(routine_names::none(&text)),
+                    None if !runs && wants_oid => "0".to_string(),
+                    None if !runs => sql_literal(&read.printed()),
+                    None => format!("{}({})", if wants_oid { ROUTINE_OID } else { ROUTINE_SIGNATURE }, sql_literal(&text)),
+                };
+                let whole = crate::core::sql_scan::whole_select_item(sql, span_start, end);
+                let alias = if whole { format!(" AS {column}") } else { String::new() };
+                edits.push((span_start, end, replacement + &alias));
+                i = end;
+                continue;
+            }
+            // (An argument list belongs to `regprocedure`.)
+            if number.is_none() && text.contains('(') && !text.contains('"') {
+                return Err(crate::core::rql::routine_names::none(&text));
+            }
             let name = function_name(&text).unwrap_or_default();
+            let built_in = crate::core::rql::routine_names::built_in(&name);
+            if !none && number.is_none() && built_in.len() > 1 && !user_function(&name) {
+                return Err(crate::core::rql::routine_names::several(&text));
+            }
             if !none && number.is_none() && !pg_catalog_function(&name) && !user_function(&name) {
                 return Err(("42883", format!("function \"{}\" does not exist", text.trim())));
             }
@@ -1275,16 +1497,18 @@ fn rewrite_literals(
                     }
                     (false, false) => format!("'{number}'"),
                 }
+            } else if wants_oid
+                && let [(oid, _)] = built_in
+                && !user_function(&name)
+            {
+                oid.to_string()
             } else if wants_oid && !cast_on && !user_function(&name) {
-                // `aggfnoid = 'sum'::regproc`: no row here holds the oid of
-                // a built-in function.
+                // No row here holds the oid of such a function.
                 "NULL".to_string()
             } else if wants_oid && runs {
                 format!("{ROUTINE_OID}({})", sql_literal(&text))
             } else if wants_oid {
                 "0".to_string()
-            } else if kind == "regprocedure" {
-                sql_literal(text.trim().trim_start_matches("public.").trim_start_matches("pg_catalog."))
             } else {
                 sql_literal(&regclass_text(&name))
             }
@@ -1373,15 +1597,31 @@ pub(crate) async fn resolve(
             i = word_end;
             continue;
         };
-        let value = if call == ROUTINE_OID {
+        // `'f(int)'::regprocedure` or `'f'::regproc::oid` of the database's own.
+        let named = matches!(call, ROUTINE_OID | ROUTINE_OID_OR_NULL | ROUTINE_SIGNATURE_OR_NULL)
+            || (call == ROUTINE_SIGNATURE && text.contains('('));
+        let value = if named {
+            use crate::core::rql::routine_names;
+            let arguments = match text.contains('(') {
+                true => Some(routine_names::signature(&text, &|_| true)?.arguments),
+                false => None,
+            };
             let name = function_name(&text).unwrap_or_default();
-            let routines = Box::pin(crate::core::rql::functions::load(database, Some(&name), tx)).await.map_err(|e| ("XX000", e))?;
-            match routines.first() {
-                Some(r) => crate::core::rql::catalog_model::routine_oid(&r.name, &r.arg_types).to_string(),
-                None if pg_catalog_function(&name) => {
+            let mut routines = Box::pin(crate::core::rql::functions::load(database, Some(&name), tx)).await.map_err(|e| ("XX000", e))?;
+            if let Some(arguments) = &arguments {
+                routines.retain(|r| routine_names::printed_types(&r.arg_types) == *arguments);
+            }
+            match routines.as_slice() {
+                [r] if matches!(call, ROUTINE_SIGNATURE | ROUTINE_SIGNATURE_OR_NULL) => {
+                    sql_literal(&format!("{}({})", regclass_text(&r.name), arguments.unwrap_or_default().join(",")))
+                }
+                [r] => crate::core::rql::catalog_model::routine_oid(&r.name, &r.arg_types).to_string(),
+                _ if matches!(call, ROUTINE_OID_OR_NULL | ROUTINE_SIGNATURE_OR_NULL) => "NULL".to_string(),
+                [] if pg_catalog_function(&name) && arguments.is_none() => {
                     return Err(("0A000", format!("the oid of the built-in function \"{name}\" is not known here")));
                 }
-                None => return Err(("42883", format!("function \"{}\" does not exist", text.trim()))),
+                [] => return Err(routine_names::none(&text)),
+                _ => return Err(routine_names::several(&text)),
             }
         } else if call == ROUTINE_NAME || call == ROUTINE_SIGNATURE {
             let number = text.trim().parse::<i64>().unwrap_or_default();
@@ -1394,10 +1634,18 @@ pub(crate) async fn resolve(
             match (pg_catalog_function_of(number), own) {
                 (Some(name), _) if call == ROUTINE_NAME => sql_literal(name),
                 (_, Some(own)) if call == ROUTINE_NAME => sql_literal(&regclass_text(&own.name)),
+                (Some(_), _) if crate::core::rql::routine_names::signature_of(number).is_some() => {
+                    sql_literal(crate::core::rql::routine_names::signature_of(number).unwrap_or_default())
+                }
+                (_, Some(own)) => {
+                    let arguments = crate::core::rql::routine_names::printed_types(&own.arg_types);
+                    sql_literal(&format!("{}({})", regclass_text(&own.name), arguments.join(",")))
+                }
                 (None, None) if !named => sql_literal(&number.to_string()),
                 _ => return Err(("0A000", format!("the function with the oid {number} cannot be shown as a {}", if call == ROUTINE_NAME { "regproc" } else { "regprocedure" }))),
             }
-        } else if call == ROLE_OID || call == ROLE_TEXT {
+        } else if matches!(call, ROLE_OID | ROLE_TEXT | ROLE_OID_OR_NULL | ROLE_TEXT_OR_NULL) {
+            let as_oid = matches!(call, ROLE_OID | ROLE_OID_OR_NULL);
             let roles = Box::pin(crate::core::rql::catalog_model::role_oids(database)).await;
             let (name, number) = (split_name(text.trim()), text.trim().parse::<i64>().ok());
             let name = match (name.as_deref(), number) {
@@ -1406,10 +1654,12 @@ pub(crate) async fn resolve(
             };
             let found = roles.iter().find(|(oid, role)| if let Some(n) = number { *oid == n } else { *role == name });
             match (found, number) {
-                (Some((oid, _)), _) if call == ROLE_OID => oid.to_string(),
+                (Some((oid, _)), _) if as_oid => oid.to_string(),
                 (Some((_, role)), _) => sql_literal(&regclass_text(role)),
-                (None, Some(n)) if call == ROLE_OID => n.to_string(),
+                (None, Some(n)) if as_oid => n.to_string(),
+                (None, Some(0)) => "'-'".to_string(),
                 (None, Some(n)) => sql_literal(&n.to_string()),
+                (None, None) if matches!(call, ROLE_OID_OR_NULL | ROLE_TEXT_OR_NULL) => "NULL".to_string(),
                 (None, None) => return Err(("42704", format!("role \"{name}\" does not exist"))),
             }
         } else if call == TYPE_OID_OR_NULL || call == TYPE_TEXT_OR_NULL {
@@ -1852,7 +2102,15 @@ mod tests {
             Some("SELECT NULL IS NOT NULL")
         );
         assert_eq!(f("SELECT to_regproc('pg_catalog.now')").as_deref(), Some("SELECT 'now' AS to_regproc"));
-        assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now' AS to_regprocedure, 'my_fn' AS to_regproc"));
+        assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now()' AS to_regprocedure, 'my_fn' AS to_regproc"));
+        assert_eq!(
+            f("SELECT to_regproc('now')::oid, to_regproc('abs'), to_regprocedure('abs(int)'), to_regprocedure('abs')").as_deref(),
+            Some("SELECT 1299 AS oid, NULL AS to_regproc, 'abs(integer)' AS to_regprocedure, NULL AS to_regprocedure")
+        );
+        assert_eq!(
+            f("SELECT to_regnamespace('public'), to_regnamespace('x'), 1 WHERE oid = to_regrole('r')").as_deref(),
+            Some("SELECT 'public' AS to_regnamespace, NULL AS to_regnamespace, 1 WHERE oid = __pg_reg_role_oid_or_null('r')")
+        );
         assert_eq!(f("SELECT to_regproc('other.now')").as_deref(), Some("SELECT NULL AS to_regproc"));
     }
 
@@ -1959,6 +2217,17 @@ mod tests {
         // No function, which was refused as one called `-`.
         assert_eq!(ok("SELECT 1 WHERE oprcode <> '-'::regproc"), "SELECT 1 WHERE oprcode <> '-'");
         assert_eq!(ok("SELECT '-'::regproc::oid"), "SELECT 0 AS oid");
+        assert_eq!(ok("SELECT 'now'::regproc::oid, 'abs(int)'::regprocedure"), "SELECT 1299 AS oid, 'abs(integer)' AS regprocedure");
+        assert_eq!(run("SELECT 'abs'::regproc").unwrap_err().0, "42725");
+        assert_eq!(run("SELECT 'abs(text)'::regprocedure").unwrap_err().0, "42883");
+        assert_eq!(ok("SELECT 'items'::regclass || 'x', format('%s', 'items'::regclass)"), "SELECT 'items' || 'x', format('%s', 'items')");
+        assert_eq!(ok("SELECT coalesce('items'::regclass, NULL)"), "SELECT coalesce('items', NULL)");
+        // A column's: the function that prints it, and the oid beside another.
+        assert_eq!(ok("SELECT o::regproc, o::regclass::text FROM t"), "SELECT __regproc_name(o) AS o, __regclass_name(o)::text FROM t");
+        assert_eq!(ok("SELECT 1 FROM t WHERE o::regproc = 'now'::regproc"), "SELECT 1 FROM t WHERE __regproc_name(o) = 'now'");
+        assert_eq!(ok("SELECT 1 FROM t WHERE o::regclass = 1259"), "SELECT 1 FROM t WHERE o = 1259");
+        assert_eq!(ok("SELECT current_user::regrole"), "SELECT quote_ident(current_user) AS current_user");
+        assert_eq!(run("SELECT 1 FROM t WHERE o::regproc < 'now'::regproc").unwrap_err().0, "0A000");
     }
 
     #[test]

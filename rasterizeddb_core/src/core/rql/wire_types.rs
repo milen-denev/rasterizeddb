@@ -53,6 +53,14 @@ const XID8: i32 = 5069;
 const REGCLASS: i32 = 2205;
 const REGTYPE: i32 = 2206;
 const REGNAMESPACE: i32 = 4089;
+const REGPROC: i32 = 24;
+const REGPROCEDURE: i32 = 2202;
+const REGOPER: i32 = 2203;
+const REGOPERATOR: i32 = 2204;
+const REGROLE: i32 = 4096;
+const REGCONFIG: i32 = 3734;
+const REGDICTIONARY: i32 = 3769;
+const REGCOLLATION: i32 = 4191;
 const BPCHAR: i32 = 1042;
 const VARCHAR: i32 = 1043;
 const NUMERIC: i32 = 1700;
@@ -72,11 +80,33 @@ const ARRAYS: &[(i32, i32)] = &[
     (2210, REGCLASS),
     (2211, REGTYPE),
     (4090, REGNAMESPACE),
+    (1008, REGPROC),
+    (2207, REGPROCEDURE),
+    (2208, REGOPER),
+    (2209, REGOPERATOR),
+    (4097, REGROLE),
+    (3735, REGCONFIG),
+    (3770, REGDICTIONARY),
+    (4192, REGCOLLATION),
     (1014, BPCHAR),
     (1015, VARCHAR),
     (1231, NUMERIC),
     (199, JSON),
 ];
+
+/// Whether a value of the type `oid` is an oid that is shown as the name of
+/// what has it. The engine has the name.
+fn shows_a_name(oid: i32) -> bool {
+    matches!(
+        oid,
+        REGCLASS | REGTYPE | REGNAMESPACE | REGPROC | REGPROCEDURE | REGOPER | REGOPERATOR | REGROLE | REGCONFIG | REGDICTIONARY | REGCOLLATION
+    )
+}
+
+/// The type of the elements of the array type `array`, where they are such.
+fn names_of(array: i32) -> Option<i32> {
+    ARRAYS.iter().find(|(of, element)| *of == array && shows_a_name(*element)).map(|(_, element)| *element)
+}
 
 // --- a type as a number ---------------------------------------------------
 
@@ -279,6 +309,14 @@ pub(crate) fn named(name: &str, quoted: bool, varying: bool, modifier: &str) -> 
         "regtype" => typed(REGTYPE, -1),
         "regclass" => typed(REGCLASS, -1),
         "regnamespace" => typed(REGNAMESPACE, -1),
+        "regproc" => typed(REGPROC, -1),
+        "regprocedure" => typed(REGPROCEDURE, -1),
+        "regoper" => typed(REGOPER, -1),
+        "regoperator" => typed(REGOPERATOR, -1),
+        "regrole" => typed(REGROLE, -1),
+        "regconfig" => typed(REGCONFIG, -1),
+        "regdictionary" => typed(REGDICTIONARY, -1),
+        "regcollation" => typed(REGCOLLATION, -1),
         "text" => typed(TEXT, -1),
         "varchar" => typed(VARCHAR, length()?),
         "timestamp" | "timestamptz" | "time" | "timetz" => {
@@ -502,7 +540,12 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         | "pg_get_userbyid" | "pg_client_encoding" | "getdatabaseencoding" | "pg_encoding_to_char" => typed(NAME, -1),
         "current_schemas" => array_of(typed(NAME, -1)),
         "pg_my_temp_schema" | "pg_relation_filenode" => typed(OID, -1),
-        "pg_typeof" => typed(REGTYPE, -1),
+        "pg_typeof" | "to_regtype" => typed(REGTYPE, -1),
+        "to_regclass" => typed(REGCLASS, -1),
+        "to_regproc" => typed(REGPROC, -1),
+        "to_regprocedure" => typed(REGPROCEDURE, -1),
+        "to_regnamespace" => typed(REGNAMESPACE, -1),
+        "to_regrole" => typed(REGROLE, -1),
         _ => None,
     }
 }
@@ -524,6 +567,7 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     const KEEP: &[&[u8]] = &[
         b"coalesce", b"nullif", b"case", b"greatest", b"least", b"::", b"cast", b"array", b"unnest", b"_value", b"lag", b"lead",
         b"current_", b"_user", b"userbyid", b"encoding", b"select ", b"select(", b"pg_typeof",
+        b"to_reg",
     ];
     let mut head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
     head = head.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
@@ -652,9 +696,11 @@ pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &st
 /// when it says nothing more, or is another kind of value.
 fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
-        (25, CHAR | NAME | BPCHAR | VARCHAR | REGTYPE | REGCLASS | REGNAMESPACE) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
+        (25, CHAR | NAME | BPCHAR | VARCHAR) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
+        (25, oid) if shows_a_name(oid) => *own != DbType::U8,
         (20, XID8) | (1016, 271) => true,
-        (1009, 1002 | 1003 | 1014 | 1015 | 2210 | 2211 | 4090) | (1007 | 1016, 1028 | 1011 | 1012) => true,
+        (1009, 1002 | 1003 | 1014 | 1015) | (1007 | 1016, 1028 | 1011 | 1012) => true,
+        (1009, array) if names_of(array).is_some() => true,
         (1114, 1114) | (1184, 1184) | (1083, 1083) | (1266, 1266) => ty.1 != own.pg_typmod(),
         (1042, BPCHAR) | (1700, NUMERIC) | (1231, 1231) => ty.1 != own.pg_typmod(),
         (2249 | 2287, oid) => is_row(oid),
@@ -668,7 +714,8 @@ pub(crate) fn size(oid: i32, own: &DbType) -> i16 {
     match oid {
         CHAR => 1,
         NAME => 64,
-        OID | XID | CID | REGTYPE | REGCLASS | REGNAMESPACE => 4,
+        OID | XID | CID => 4,
+        _ if shows_a_name(oid) => 4,
         _ => own.pg_type_size(),
     }
 }
@@ -784,10 +831,10 @@ pub(crate) fn beside_a_parameter(name: &str, columns: &[(&'static str, DbType)])
 /// Whether a value described as `oid` differs, in the binary form, from what
 /// the engine writes for its own type.
 pub(crate) fn differs_in_binary(oid: i32) -> bool {
-    matches!(
-        oid,
-        CHAR | OID | XID | CID | REGTYPE | REGCLASS | REGNAMESPACE | 1002 | 1003 | 1014 | 1015 | 1028 | 1011 | 1012 | 271 | 2210 | 2211 | 4090
-    ) || is_row(oid)
+    matches!(oid, CHAR | OID | XID | CID | 1002 | 1003 | 1014 | 1015 | 1028 | 1011 | 1012 | 271)
+        || shows_a_name(oid)
+        || names_of(oid).is_some()
+        || is_row(oid)
 }
 
 /// What a value cannot be sent as the type it was described with for.
@@ -821,9 +868,9 @@ pub(crate) fn unsigned_text(oid: i32) -> bool {
 }
 
 /// Makes the cell at `at` of `frame`, its length and its value in the binary
-/// form of the engine's type, one of the type `oid`. `relation` gives the oid
-/// of a relation by the name `regclass` prints.
-pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, relation: &dyn Fn(&str) -> Option<u32>) -> Result<(), Unsent> {
+/// form of the engine's type, one of the type `oid`. `named` gives the oid of
+/// what a type, `regclass` or another such, prints as a name.
+pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, named: &dyn Fn(i32, &str) -> Option<u32>) -> Result<(), Unsent> {
     let data = at + 4;
     let Some(length) = frame.get(at..data).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes) else { return Ok(()) };
     // A NULL.
@@ -843,7 +890,7 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, relation: &dyn 
                 "information_schema" => Some(catalog_model::NS_INFORMATION_SCHEMA as u32),
                 _ => None,
             },
-            _ => relation(&text),
+            _ => named(ty, &text),
         };
         found.map(u32::to_be_bytes).ok_or_else(|| ("0A000", format!("the oid of \"{text}\" is not known here: read it as text")))
     };
@@ -854,13 +901,13 @@ pub(crate) fn write_as(oid: i32, frame: &mut Vec<u8>, at: usize, relation: &dyn 
             frame.truncate(data);
             frame.extend_from_slice(&short);
         }
-        REGTYPE | REGCLASS | REGNAMESPACE => {
+        _ if shows_a_name(oid) => {
             let short = of_name(oid, &frame[data..])?;
             frame.truncate(data);
             frame.extend_from_slice(&short);
         }
-        2210 | 2211 | 4090 if element_oid(frame, data) == Some(TEXT) => {
-            let ty = ARRAYS.iter().find(|(array, _)| *array == oid).map_or(REGTYPE, |(_, element)| *element);
+        _ if names_of(oid).is_some() && element_oid(frame, data) == Some(TEXT) => {
+            let ty = names_of(oid).unwrap_or(REGTYPE);
             let array = short_elements(&frame[data..], ty, &|text| of_name(ty, text))?;
             frame.truncate(data);
             frame.extend_from_slice(&array);
@@ -908,6 +955,10 @@ fn type_named(name: &str) -> u32 {
         "bit varying[]" => 1563,
         "regtype" => REGTYPE.into(),
         "regclass" => REGCLASS.into(),
+        "regproc" => REGPROC.into(),
+        "regprocedure" => REGPROCEDURE.into(),
+        "regrole" => REGROLE.into(),
+        "regnamespace" => REGNAMESPACE.into(),
         "xid" => XID.into(),
         "cid" => CID.into(),
         _ => name.parse::<i64>().unwrap_or_else(|_| catalog_model::type_oid_by_name(name)),
@@ -1018,6 +1069,7 @@ mod tests {
             ("SELECT x FROM t, unnest(t.os) AS x", "26"),
             ("SELECT 5::oid, 'a'::name, 'a'::\"char\", '1.5'::numeric(5,2), 'a'::varchar(3), CAST('a' AS character varying(4)), 'a'::char, '{1}'::oid[]", "26 19 18 1700:327686 1043:7 1043:8 1042:5 1028"),
             ("SELECT '5'::xid, '{5}'::cid[], xmin, 'x'::regclass, '{x}'::regclass[], b::xid8, 'x'::regnamespace FROM t", "28 1012 28 2205 2210 5069 4089"),
+            ("SELECT 'x'::regproc, 'x()'::regprocedure, 'x'::regrole, 'x'::regconfig, '{x}'::regproc[], to_regproc('x'), to_regclass('x')", "24 2202 4096 3734 1008 24 2205"),
             ("SELECT -n, n::numeric, v || 'x', o = 5, v COLLATE \"C\" FROM t", "1700 1700 - - 1043:11"),
             ("SELECT current_user, session_user, current_schemas(true), pg_get_userbyid(o) FROM t", "19 19 1003 19"),
             ("SELECT lag(o, 1, 5) OVER (), lag(v) OVER (), first_value(n) OVER (ORDER BY v) FROM t", "26 1043 1700"),
@@ -1044,12 +1096,15 @@ mod tests {
     fn a_binary_value_is_one_of_the_type_told() {
         let written = |oid: i32, value: &[u8]| {
             let mut frame = cell(value);
-            write_as(oid, &mut frame, 1, &|name| (name == "items").then_some(77)).ok().map(|()| frame)
+            write_as(oid, &mut frame, 1, &|ty, name| (name == "items").then_some(if ty == 24 { 78 } else { 77 })).ok().map(|()| frame)
         };
         // A row's version goes out as its lower half.
         assert_eq!(written(28, &((5i64 << 32) + 7).to_be_bytes()), Some(cell(&7u32.to_be_bytes())));
         assert_eq!(written(2205, b"items"), Some(cell(&77u32.to_be_bytes())));
         assert_eq!(written(2205, b"nosuch"), None);
+        assert_eq!(written(24, b"items"), Some(cell(&78u32.to_be_bytes())));
+        assert_eq!(written(24, b"-"), Some(cell(&0u32.to_be_bytes())));
+        assert_eq!(written(4096, b"nosuch"), None);
         assert_eq!(written(4089, b"public"), Some(cell(&2200u32.to_be_bytes())));
         let text = |ty: i32, value: &str| {
             let mut frame = cell(value.as_bytes());
@@ -1083,9 +1138,10 @@ mod tests {
         let (long, short) = (23i64.to_be_bytes(), 23u32.to_be_bytes());
         assert_eq!(written(1028, &array(20, &[Some(&long), None])), Some(cell(&array(26, &[Some(&short), None]))));
         assert_eq!(written(2210, &array(25, &[Some(b"items"), None])), Some(cell(&array(2205, &[Some(&77u32.to_be_bytes()), None]))));
+        assert_eq!(written(1008, &array(25, &[Some(b"items")])), Some(cell(&array(24, &[Some(&78u32.to_be_bytes())]))));
         assert_eq!(written(1003, &array(25, &[Some(b"ab")])), Some(cell(&array(19, &[Some(b"ab")]))));
         // A NULL stays one.
         let mut null = vec![0xFF; 4];
-        assert!(write_as(26, &mut null, 0, &|_| None).is_ok() && null == [0xFF; 4]);
+        assert!(write_as(26, &mut null, 0, &|_, _| None).is_ok() && null == [0xFF; 4]);
     }
 }
