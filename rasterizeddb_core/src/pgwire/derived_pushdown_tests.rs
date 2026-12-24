@@ -395,3 +395,27 @@ async fn a_window_over_a_join_inside_a_derived_table() {
     assert_eq!(at_top, want, "{top}");
 }
 
+/// What the statement says of a derived table with literals alone, or by a
+/// relation built already, is asked while the table is built.
+#[tokio::test(flavor = "multi_thread")]
+async fn conditions_are_asked_while_the_table_is_built() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s).await;
+    let body = "(SELECT d.id, d.product_id, d.color, d.ord, (SELECT count(*) FROM dp_products p WHERE p.id = d.product_id) AS n FROM dp_variants AS d)";
+    for (alias, hook, rest, taken) in [
+        ("cq1", "conditions", "WHERE cq1.id < 3", true),
+        ("cq2", "conditions", "WHERE cq2.color = 'c1' OR cq2.ord >= 12", true),
+        ("cq3", "conditions", "WHERE cq3.id < 3 AND cq3.n = 1", true),
+        ("cq4", "where", "WHERE cq4.id = ANY ('{1,2}'::int[])", true),
+        ("cq5", "keys", "JOIN dp_products q ON q.id = cq5.product_id AND q.grp > 0 WHERE q.id = 8 OR q.id = 9", false),
+        ("cq6", "conditions", "WHERE cq6.n = 1", false),
+        ("cq7", "conditions", "WHERE cq7.color IS NULL", false),
+    ] {
+        let hook = format!("{alias}:{hook}");
+        take(&hook);
+        let sql = format!("SELECT count(*) FROM {body} AS {alias} {rest}");
+        both(&db, &mut s, &sql).await;
+        assert_eq!(take(&hook).is_some(), taken, "{sql}");
+    }
+}

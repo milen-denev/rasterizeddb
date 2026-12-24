@@ -3913,15 +3913,24 @@ async fn materialize_query_inner(
     // only. Without this the inner query reached the scan with `FROM (SELECT`
     // still in it and failed as "Table not found". Each level drops what it
     // built once its own relation is filled: the rows have been copied out.
-    let nested = Box::pin(materialize_derived(query, database, tx)).await?;
-    let result = match &nested {
-        Some(inner) => {
-            build_derived(&inner.rewritten, alias, statement, database, tx).await
+    // A `WITH` in it that read the row around it (`fill_keyed_relation`), its
+    // value written in by now: built first, as any other is. A recursion was
+    // read as a table ("relation 'tb' does not exist").
+    let with = hoist_nested_with(query);
+    let query = with.as_deref().unwrap_or(query);
+    let items = Box::pin(materialize(query, database, tx)).await?;
+    let query = items.as_ref().map_or(query, |items| items.rewritten.as_str());
+    let result = match Box::pin(materialize_derived(query, database, tx)).await {
+        Ok(Some(inner)) => {
+            let built = build_derived(&inner.rewritten, alias, statement, database, tx).await;
+            drop_temps(database, &inner.temps, tx).await;
+            built
         }
-        None => build_derived(query, alias, statement, database, tx).await,
+        Ok(None) => build_derived(query, alias, statement, database, tx).await,
+        Err(e) => Err(e),
     };
-    if let Some(inner) = &nested {
-        drop_temps(database, &inner.temps, tx).await;
+    if let Some(items) = &items {
+        drop_temps(database, &items.temps, tx).await;
     }
     result
 }
