@@ -379,6 +379,12 @@ fn terminator(shared: &Shared, target: &str) -> Result<Terminator, String> {
 /// not (IPV6_V6ONLY is on there), and its IPv4 clients were refused.
 fn bind_dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
+    // The socket the gateway before this one listened on: what is queued on
+    // it is served here.
+    #[cfg(unix)]
+    if let Some(l) = rastcp::handover::take_tcp(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))) {
+        return Ok(l);
+    }
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
     // As tokio's own bind: a port in TIME_WAIT is taken again at once.
@@ -403,8 +409,31 @@ fn runtime() -> tokio::runtime::Handle {
     FRONTS.get().cloned().unwrap_or_else(tokio::runtime::Handle::current)
 }
 
+/// By port, how often its connections were closed: each connection watches
+/// from its accept on. Kept when the forward itself is gone, so that what
+/// [`close_all`] left open can still be closed.
+fn closings() -> std::sync::MutexGuard<'static, HashMap<u16, tokio::sync::watch::Sender<u64>>> {
+    static CLOSINGS: OnceLock<Mutex<HashMap<u16, tokio::sync::watch::Sender<u64>>>> = OnceLock::new();
+    CLOSINGS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Closes the connections open through the forward on `port`, in this process.
+pub(crate) fn close_connections(port: u16) {
+    if let Some(all) = closings().get(&port) {
+        all.send_modify(|n| *n += 1);
+    }
+}
+
+/// Returns when [`close_connections`] was called for the connection's port.
+async fn closed(mut rx: tokio::sync::watch::Receiver<u64>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Opens (or re-targets, or re-labels, or changes the mode of) the forward
-/// on `port`. A `terminate` forward that cannot be one here
+/// on `port`. One that gets another target or mode closes the connections it
+/// has: they reach the old one. A `terminate` forward that cannot be one here
 /// ([`can_terminate`]) is an error, and nothing is opened.
 pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: String, tls: TlsMode) -> Result<(), String> {
     // Asked again for the same target and mode (a portal retrying, a
@@ -428,7 +457,11 @@ pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: Strin
     };
     // A re-target or another mode: the old listener goes when its task is
     // next polled, not at `abort`, so the port is free a moment later.
-    stop(port);
+    let is_open = open().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&port);
+    if is_open {
+        stop(shared, port);
+    }
+    let closing = closings().entry(port).or_insert_with(|| tokio::sync::watch::Sender::new(0)).subscribe();
     let mut tries = 0;
     let listener = loop {
         match bind_dual_stack(port) {
@@ -476,11 +509,20 @@ pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: Strin
             let t = t2.clone();
             let term = term.clone();
             let shared = shared.clone();
+            let open = shared.drain.forwarded_connection(shard_of(&shared, &t));
+            // Not `subscribe`: closed since the accept is closed too.
+            let closing = closing.clone();
             tokio::spawn(async move {
+                let _open = open;
                 let relay = async {
-                    match &term {
-                        None => passthrough(&shared, port, from, client, &t, new).await,
-                        Some(term) => terminated(&shared, port, from, client, &t, term, new).await,
+                    tokio::select! {
+                        _ = closed(closing) => log::debug!("forward {port}: closed the connection from {from}: the forward is closed"),
+                        _ = async {
+                            match &term {
+                                None => passthrough(&shared, port, from, client, &t, new).await,
+                                Some(term) => terminated(&shared, port, from, client, &t, term, new).await,
+                            }
+                        } => {}
                     }
                 };
                 // From accept on, handshakes included: a rule change that
@@ -570,19 +612,21 @@ async fn refused_later(port: u16, accepted_under: String, ip: std::net::IpAddr, 
     }
 }
 
-/// Closes the forward on `port` (its open connections end with it).
-pub fn stop(port: u16) -> bool {
-    match open().lock().unwrap_or_else(|e| e.into_inner()).remove(&port) {
-        Some(o) => {
-            o.task.abort();
-            true
-        }
-        None => false,
+/// Closes the forward on `port` and the connections open through it, those of
+/// the process this one took over from too (`linger`). Whether it was open.
+pub fn stop(shared: &Shared, port: u16) -> bool {
+    let was = open().lock().unwrap_or_else(|e| e.into_inner()).remove(&port);
+    if let Some(o) = &was {
+        o.task.abort();
     }
+    close_connections(port);
+    shared.drain.elsewhere.forward_closed(port);
+    was.is_some()
 }
 
-/// Closes every forward, at a handover: the process taking over opens
-/// them again from the store. Their open connections end, as at a restart.
+/// Closes every forward's listener, at a stop and at a handover: the process
+/// taking over opens them again from the store. Their open connections stay
+/// until this process ends, or that one closes the forward.
 pub fn close_all() {
     for (_, o) in open().lock().unwrap_or_else(|e| e.into_inner()).drain() {
         o.task.abort();
@@ -709,7 +753,8 @@ mod tests {
             }
         });
         let port = 30_000 + (std::process::id() % 9_000) as u16;
-        super::start(&std::sync::Arc::new(crate::probe_shared(crate::config::Config::default())), port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
+        let shared = std::sync::Arc::new(crate::probe_shared(crate::config::Config::default()));
+        super::start(&shared, port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
         // Over the dual-stack listener a 127.0.0.1 client is ::ffff:127.0.0.1,
         // matched as IPv4.
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -729,7 +774,7 @@ mod tests {
         fw.set("fw_fwd", rule("deny", &["::ffff:127.0.0.0/104"]));
         let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.expect("closed at once");
         assert!(matches!(n, Ok(0) | Err(_)), "closed by the rule change");
-        assert!(super::stop(port));
+        assert!(super::stop(&shared, port));
     }
 }
 
@@ -1024,7 +1069,7 @@ mod terminate_tests {
         let mut c = client(port, &kit.public_ca, "renewed.db.test").await.expect("the renewed certificate");
         assert_eq!(exchange(&mut c, b"again").await, b"AGAIN");
         assert!(client(port, &kit.public_ca, PUBLIC_NAME).await.is_err(), "the old one is gone");
-        assert!(stop(port));
+        assert!(stop(&kit.shared, port));
     }
 
     #[tokio::test]
@@ -1048,7 +1093,7 @@ mod terminate_tests {
             assert!(closed_unanswered(&mut c, 5).await, "{what}: closed, nothing answered");
             assert_eq!(shard.accepted(), 1, "{what}: dialled once");
             assert!(!contains(&shard.got(), b"s3cret"), "{what}: nothing of the client's reached it");
-            assert!(stop(port));
+            assert!(stop(&kit.shared, port));
         }
     }
 
@@ -1064,7 +1109,7 @@ mod terminate_tests {
         assert!(closed_unanswered(&mut c, super::HANDSHAKE_TIMEOUT.as_secs() + 5).await, "closed at the handshake timeout");
         assert!(started.elapsed() >= super::HANDSHAKE_TIMEOUT - std::time::Duration::from_secs(1), "not before it: {:?}", started.elapsed());
         assert!(!contains(&shard.got(), b"s3cret"), "it saw a TLS hello and nothing else");
-        assert!(stop(port));
+        assert!(stop(&kit.shared, port));
     }
 
     #[tokio::test]
@@ -1092,7 +1137,7 @@ mod terminate_tests {
         assert_eq!(exchange(&mut c, b"ping").await, b"PING");
         fw.set("fw_term", rule("deny", &["::ffff:127.0.0.0/104"]));
         assert!(closed_unanswered(&mut c, 5).await, "closed by the rule change");
-        assert!(stop(port));
+        assert!(stop(&kit.shared, port));
     }
 
     #[tokio::test]
@@ -1116,7 +1161,7 @@ mod terminate_tests {
         // the shard itself, whose certificate is the cluster CA's.
         let mut c = client(port, &no_cert.cluster_ca, "127.0.0.1").await.expect("the shard's own certificate");
         assert_eq!(exchange(&mut c, b"through").await, b"THROUGH");
-        assert!(stop(port));
+        assert!(stop(&no_cert.shared, port));
 
         // A certificate but shards not verified by a CA: no either.
         let kit = Kit::new("anytrust", "127.0.0.1", true);
@@ -1206,7 +1251,57 @@ mod restart_tests {
         assert!(shared.holds.release(0));
         assert_eq!(client.await.unwrap().as_deref(), Some(&b"ping"[..]), "relayed once the hold ended");
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
-        assert!(stop(p));
+        assert!(stop(&shared, p));
+    }
+
+    /// A forward that is closed, or gets another target, closes what is open
+    /// through it; one asked for again as it is does not.
+    #[tokio::test]
+    async fn a_closed_forward_closes_its_connections() {
+        async fn over(c: &mut tokio::net::TcpStream) -> bool {
+            matches!(tokio::time::timeout(Duration::from_secs(10), c.read(&mut [0u8; 8])).await, Ok(Ok(0) | Err(_)))
+        }
+        async fn echoed(c: &mut tokio::net::TcpStream) -> bool {
+            let mut got = [0u8; 4];
+            c.write_all(b"ping").await.is_ok() && matches!(tokio::time::timeout(Duration::from_secs(10), c.read_exact(&mut got)).await, Ok(Ok(_))) && &got == b"ping"
+        }
+        let shared = shared(false, Duration::ZERO);
+        let mut targets = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            targets.push(listener.local_addr().unwrap().to_string());
+            echo(listener);
+        }
+        let (p, other) = (port(4), port(5));
+        for at in [p, other] {
+            start(&shared, at, targets[0].clone(), String::new(), TlsMode::Passthrough).await.expect("the forward opens");
+        }
+        let connect = |at: u16| async move { tokio::net::TcpStream::connect(("127.0.0.1", at)).await.unwrap() };
+        let (mut c, mut stays) = (connect(p).await, connect(other).await);
+        assert!(echoed(&mut c).await && echoed(&mut stays).await);
+
+        start(&shared, p, targets[0].clone(), "named".into(), TlsMode::Passthrough).await.unwrap();
+        assert!(echoed(&mut c).await, "nothing changed");
+        start(&shared, p, targets[1].clone(), "named".into(), TlsMode::Passthrough).await.unwrap();
+        assert!(over(&mut c).await, "it reached the old target");
+        let mut c = connect(p).await;
+        assert!(echoed(&mut c).await);
+        assert!(stop(&shared, p));
+        assert!(over(&mut c).await);
+        assert!(!stop(&shared, p));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while shared.drain.forwarded() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("counted no more");
+        // What the process taking over closes, once this one's listeners are gone.
+        super::close_connections(p);
+        assert!(echoed(&mut stays).await, "another forward's");
+        super::close_connections(other);
+        assert!(over(&mut stays).await);
+        assert!(stop(&shared, other));
     }
 
     /// With `shard_down_wait_secs`, a shard that refuses (restarting) is
@@ -1223,7 +1318,7 @@ mod restart_tests {
         let p = port(2);
         start(&without, p, target.clone(), String::new(), TlsMode::Passthrough).await.expect("the forward opens");
         assert_eq!(ping(p, 5).await, None, "no wait: closed");
-        assert!(stop(p));
+        assert!(stop(&without, p));
 
         let with = shared(false, Duration::from_secs(10));
         let p = port(3);
@@ -1233,6 +1328,6 @@ mod restart_tests {
         let accepted = echo(tokio::net::TcpListener::bind(&target).await.unwrap());
         assert_eq!(client.await.unwrap().as_deref(), Some(&b"ping"[..]), "relayed once the shard came back");
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
-        assert!(stop(p));
+        assert!(stop(&with, p));
     }
 }

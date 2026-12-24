@@ -32,7 +32,8 @@ Replication and certified replication keep a database available through a failur
 High availability on the server side needs two things from the application:
 
 - **Reconnect.** Use a connection pool that replaces a closed connection, with more than one address (or a load balancer's) where there is more than one node or gateway.
-- **Retry what is safe to retry.** A statement that failed with a connection error before it was sent, with `57P01` (the server or gateway is stopping), with `40001` (a certified or serialization conflict) or with `25006` on a node that lost its majority can be run again, on another node where there is one. A statement that failed with `08007` was sent and its outcome is unknown: check before repeating it, or make it idempotent.
+- **Retry what is safe to retry.** These certainly left nothing behind, so the work can be run again, on another node where there is one: `40001` (a certified or serialization conflict), `40P01` (a deadlock), `25006` on a node that lost its majority, a failure to connect, and `57P03` from a gateway that reports the parameter `rdb.refusals` as `exact` (1.2.10 and later). RasterizedDB's own clients say so themselves: `IsSafeToRetry` in .NET, `safeToRetry` in JavaScript, `is_safe_to_retry()` in Rust.
+- **Do not repeat blindly** a statement that failed after it was sent: with `08007`, with a lost connection, with a timeout, or with `57P01` (the server or gateway is stopping), which may also reach a client whose statement has just run. Check first, or make it idempotent. Inside a transaction whose `COMMIT` had not been sent, all of these mean that it was rolled back, and the whole transaction can be run again.
 
 A transaction that was open when its node stopped is rolled back and must be run again from its start.
 

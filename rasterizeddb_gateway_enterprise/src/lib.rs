@@ -80,6 +80,16 @@ impl Routes {
         self.table.read().unwrap().get(&(database.to_string(), role.to_string())).map(|e| e.watch.clone())
     }
 
+    /// `(database, role, sessions, in a transaction, pooled)` of each route
+    /// that has any.
+    pub fn counts(&self) -> Vec<(String, String, usize, usize, usize)> {
+        let t = self.table.read().unwrap();
+        t.iter()
+            .map(|((db, role), e)| (db.clone(), role.clone(), e.watch.sessions(), e.watch.in_transaction(), e.watch.pooled()))
+            .filter(|(_, _, sessions, _, pooled)| *sessions > 0 || *pooled > 0)
+            .collect()
+    }
+
     /// Sets (`Some`) or removes (`None`) one route. Its sessions end once
     /// idle when it changed; no other route's are touched.
     pub fn set(&self, database: &str, role: &str, pin: Option<Pin>) {

@@ -1,0 +1,81 @@
+# One server with a gateway in front, so that replacing the server's container
+# (a new version, a changed flag) is a wait for its clients and not an error:
+# they are connected to the gateway, which stays.
+#
+#   mkdir -p bin/amd64                       # arm64 on ARM
+#   cp <release archive>/rasterizeddb-gateway bin/amd64/
+#   export RASTERIZEDDB_PG_PASSWORD=...
+#   docker compose up -d --build
+#   psql "host=localhost port=5432 user=rasterized dbname=postgres sslmode=require"
+#
+# An update of the server later:
+#
+#   RASTERIZEDDB_VERSION=<new version> docker compose up -d --no-deps server
+#
+# What waits and what does not: docs/docker.md, "With a gateway in front".
+name: rasterizeddb
+
+services:
+  init:
+    build: .
+    image: rasterizeddb-gateway:local
+    entrypoint: ["rdb-gateway-init"]
+    command: []
+    volumes: ["state:/state"]
+    network_mode: none
+
+  server:
+    image: ghcr.io/milen-denev/rasterizeddb:${RASTERIZEDDB_VERSION:-latest}
+    depends_on:
+      init: { condition: service_completed_successfully }
+    environment:
+      RASTERIZEDDB_PG_PASSWORD: ${RASTERIZEDDB_PG_PASSWORD:?set it}
+    # A directory opened as a shard is one from then on: keep these flags.
+    entrypoint:
+      - bash
+      - -c
+      - >-
+        [ -f /var/lib/rasterizeddb/cluster.map ] || cp /state/cluster.map /var/lib/rasterizeddb/cluster.map;
+        exec rasterizeddb --location /var/lib/rasterizeddb/data --protocol both
+        --pg-addr 0.0.0.0 --rdb-addr 0.0.0.0
+        --role shard --shard-id 0 --cluster-map /var/lib/rasterizeddb/cluster.map
+        --cluster-id "$$(cat /state/cluster.id)" --shard-listen 0.0.0.0:7700
+        --shard-cert /state/tls/server.pem --shard-key /state/tls/server.key
+        --gateway-ca /state/tls/ca.pem "$$@"
+      - server
+    # Any other server flag, e.g. ["--max-connections", "200"].
+    command: []
+    volumes: ["state:/state:ro", "data:/var/lib/rasterizeddb"]
+    networks: [inside]
+    # A clean stop writes the index snapshots and a checkpoint, so the next
+    # start is quick. The gateway's wait counts from the stop: when stop and
+    # start take longer than 30 s together, raise shard_down_wait_secs.
+    stop_grace_period: 60s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5432"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
+  gateway:
+    build: .
+    image: rasterizeddb-gateway:local
+    depends_on:
+      init: { condition: service_completed_successfully }
+      server: { condition: service_healthy }
+    volumes: ["state:/state", "./gateway.conf:/etc/rasterizeddb/gateway.conf:ro"]
+    networks: [inside, outside]
+    ports: ["5432:6432", "61170:61170"]
+    # Above drain_secs (30).
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+networks:
+  # The server is reached through the gateway only.
+  inside: { internal: true }
+  outside: {}
+
+volumes:
+  state:
+  data:

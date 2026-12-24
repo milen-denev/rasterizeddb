@@ -141,15 +141,42 @@ restore goes into a new database on the same shard, as described in
 ## Upgrades
 
 Build a new kit, copy it, and run `install.sh` again with the same
-arguments. It replaces the binary, the script and the unit, and restarts the
-service. It keeps the config, the certificates and the data
-(`--force-config` rewrites the config). Upgrade the shards one at a time.
-A shard is down for the seconds its restart takes, and its customers cannot
-connect meanwhile. To make their new logins wait instead of fail, pause the
-shard's routes first (`PUT /v1/shards/{id}/routes/{db}/*` with `{"state":
-"paused", "drain_secs": 30}`). Logins then wait at the gateway, up to
-`route_pause_wait_secs`. Reopen the routes once the shard answers. Then
-upgrade the gateways, one at a time behind the load balancer.
+arguments. It replaces the binary, the script and the unit, and keeps the
+config, the certificates and the data (`--force-config`
+rewrites the config and keeps the one before as `<config>.prev`).
+Then the running service **hands over** to the new version where it can: it
+passes on its listening sockets, so no connection is refused
+([zero downtime](../../docs/zero-downtime.md)). Where it cannot, the service is
+restarted. That is so when the running version is too
+old (a gateway before 1.2.7, a shard before 1.2.10) and when the start script,
+the `.env` file or a shard's secrets changed. `--restart` always restarts.
+
+- **The check first.** The new gateway reads the config before anything is
+  replaced (`--check-config`, from 1.2.10 on), with `--force-config` the one
+  the script has just made. If it refuses it, the script
+  ends and the old version goes on as installed, with the config it had.
+- **A hand-over that fails** leaves the old version serving. The script puts
+  its program back in place, and with `--force-config` its config, so that a
+  crash does not start the new one, prints the log and exits 1.
+- **Sessions stay** on the gateway they are on: from 1.2.10 on both sides the old
+  process goes on for up to an hour with the sessions it has, then closes the
+  idle ones over five minutes (`handover_linger_secs`,
+  `handover_linger_spread_secs`). The host needs the memory for both. A second
+  update first ends the process that still stays from the one before. After an
+  update that closes a hole, end the old process at once:
+  `POST /v1/handover/drain`.
+- **The replaced program** stays beside the new one as `<program>.prev`.
+- **Going back:** run the older kit's `install.sh`. For a shard it asks the
+  program that is installed which version the data needs (`--data-dir-oldest`)
+  and refuses an older one, or when there is no answer. `--allow-older`
+  overrides that.
+
+Upgrade the shards one at a time, then the gateways one at a time behind the
+load balancer. A shard's restart is a pause for its clients: the kit's gateway
+config has `shard_down_wait_secs = 30`, so statements wait for the shard and
+then run. A transaction that is open on the shard is lost, unless every gateway
+holds the shard first (`PUT /v1/shards/{id}/hold`, with `shard_hold = on`; see
+[Restarting a shard under its clients](../../docs/gateway.md#restarting-a-shard-under-its-clients)).
 
 ## Adding a host
 

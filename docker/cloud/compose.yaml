@@ -115,7 +115,8 @@ services:
       # The operator's: never on a public address.
       - "127.0.0.1:${RDB_CLOUD_METRICS_PORT:-9101}:9101"
       - "127.0.0.1:${RDB_CLOUD_API_PORT:-9102}:9102"
-    stop_grace_period: 40s
+    # Above drain_secs (30) and the close of the configuration store.
+    stop_grace_period: 60s
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6432"]

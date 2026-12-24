@@ -198,7 +198,13 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
 async fn cancel(core: &Core, rest: &[u8]) {
     let word = |at: usize| rest.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let (Some(pid), Some(secret)) = (word(0), word(4)) else { return };
-    for (shard, key) in core.shared.cancels.targets((pid, secret)) {
+    let targets = core.shared.cancels.targets((pid, secret));
+    // Perhaps a session's that stayed on the process this one took over from.
+    #[cfg(feature = "config_api")]
+    if targets.is_empty() {
+        core.shared.drain.elsewhere.cancel((pid, secret));
+    }
+    for (shard, key) in targets {
         if let Ok(link) = core.link(shard) {
             let _ = link.call(core, &Request::Cancel { backend_key: key }.encode()).await;
         }
@@ -326,6 +332,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     // The database's fair share of this gateway (limits.rs): counted only
     // once the login is proven, so a client that cannot log in takes no
     // slot. The slot goes with the session, however it ends.
+    shared.count_elsewhere(&database).await;
     let slot = match shared.hooks.limits.of(&database).session() {
         Ok(slot) => slot,
         Err(()) => {
@@ -347,6 +354,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         ("is_superuser", "off"),
         ("session_authorization", role.as_str()),
         ("application_name", get("application_name").as_deref().unwrap_or("")),
+        pg::EXACT_REFUSALS,
     ] {
         pg::parameter_status(&mut out, k, v);
     }
@@ -398,11 +406,22 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         shared.cancels.remove((pid, secret));
         return Err(e);
     }
-    let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
+    let result = shared.drain.uncut(CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown)))).await;
     shared.cancels.remove((pid, secret));
     match result {
-        Ok(r) => r,
-        Err(()) => {
+        // Closed as it is, a transaction with it: the gateway ends now, and
+        // its links to the shards with it. The client is told, unless it is
+        // in the middle of an answer.
+        None => {
+            if !session.writing {
+                let mut out = Vec::new();
+                pg::error(&mut out, "FATAL", "57P01", crate::drain::STOPPED);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), pg::write_all(s, &out)).await;
+            }
+            Ok(())
+        }
+        Some(Ok(r)) => r,
+        Some(Err(())) => {
             core.counters.borrow_mut().panics += 1;
             log::error!("a session panicked; it alone was ended");
             let mut out = Vec::new();

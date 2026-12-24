@@ -81,9 +81,31 @@ few milliseconds and runs the closure again in a new transaction, up to
 [`TransactionOptions::retries`](crate::TransactionOptions::retries) times
 (default [`DEFAULT_TRANSACTION_RETRIES`](crate::DEFAULT_TRANSACTION_RETRIES),
 2; set 0 for none). **So the closure may run more than once**: do what it
-does outside the database after it returns. Only those two failures are
-retried: the server rolled the whole transaction back, and running it again
-may succeed. A COMMIT whose outcome is unknown is never retried.
+does outside the database after it returns. It is run again as well when its
+connection could not be opened, or was lost before the `COMMIT` was sent (the
+server was updated or restarted), if that happened within the transaction's
+first 10 seconds. In each of these cases the server has rolled the whole
+transaction back. A COMMIT whose outcome is unknown is never retried.
+
+## What can be run again
+
+[`Error::is_safe_to_retry`](crate::Error::is_safe_to_retry) says of a failure
+whether the work can be run again without doing it twice. Outside a
+transaction the work is the statement; inside one it is the whole
+transaction, from its start.
+
+| failure | safe |
+|---|---|
+| `40001` (serialization failure), `40P01` (deadlock) | yes |
+| [`NotSent`](crate::Error::NotSent): no connection could be opened, or it closed before the statement left | yes |
+| [`Refused`](crate::Error::Refused): `57P03` from a gateway that promises that nothing ran (1.2.10 and later), or inside a transaction before its `COMMIT` | yes |
+| [`TransactionLost`](crate::Error::TransactionLost) before the `COMMIT` was sent | yes |
+| `57P03` as [`Server`](crate::Error::Server) | no |
+| `57P01`, `08006`, `08007`, a timeout, a connection lost after a statement outside a transaction was sent | no |
+| a `COMMIT` that was sent and not answered | no |
+
+A statement that had not left the client when its connection closed is sent
+on the new connection by the client itself.
 
 A closure that swallows a statement's error and returns `Ok` does not
 commit: the server has failed the transaction, and COMMIT reports the

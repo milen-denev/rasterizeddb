@@ -1335,6 +1335,10 @@ pub struct SessionCancel {
     /// so every shard's part of one fan-out answers for one epoch's ranges.
     #[cfg(feature = "sharding")]
     pub part_owned: std::sync::Mutex<Option<std::sync::Arc<crate::core::shard::ownership::Ownership>>>,
+    /// What the session has to tell its gateway, sent with its next answer
+    /// (`pgwire::gateway_report`); `None` for one whose gateway did not ask.
+    #[cfg(feature = "sharding")]
+    reports: std::sync::Mutex<Option<Vec<(&'static str, String)>>>,
 }
 
 /// One session as `pg_stat_activity` lists it: who it is, where from, and
@@ -1401,7 +1405,34 @@ impl SessionCancel {
             fan_out_part: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
             part_owned: std::sync::Mutex::new(None),
+            #[cfg(feature = "sharding")]
+            reports: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The session's gateway asked to be told what it holds.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn ask_reports(&self) {
+        self.reports.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Vec::new);
+    }
+
+    #[cfg(feature = "sharding")]
+    pub(crate) fn reports_asked(&self) -> bool {
+        self.reports.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Leaves `more` to be sent with the session's next answer.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn report(&self, more: Vec<(&'static str, String)>) {
+        if let Some(waiting) = self.reports.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            waiting.extend(more);
+        }
+    }
+
+    /// Takes what [`Self::report`] left.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn take_reports(&self) -> Vec<(&'static str, String)> {
+        self.reports.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// The session of the connection: itself, or the one a native token's

@@ -1770,6 +1770,11 @@ impl Session {
             let split = self.copy_split.as_ref().expect("a split COPY");
             (split.opened.contains(&s), split.atomic, split.statement.clone())
         };
+        // Its COPY went with its session. Another one is in none, and takes
+        // rows without a word.
+        if opened && !self.lives_on(s) {
+            return Err(copy_gone(s));
+        }
         let id = self.ensure_vs(s).await.map_err(|(c, m)| (c, format!("shard {s}: {m}")))?;
         let epoch = self.core.map().epoch();
         if !opened {
@@ -1818,20 +1823,32 @@ impl Session {
             return self.copy_split_abort(&code, &msg).await;
         }
         let opened = split.opened.clone();
+        // One shard's COPY is gone: the others are ended too, before any of
+        // them stores its part.
+        if let Some(s) = opened.iter().copied().find(|s| !self.lives_on(*s)) {
+            let (code, msg) = copy_gone(s);
+            return self.copy_split_abort(&code, &msg).await;
+        }
         let mut done = Vec::new();
         pg::put(&mut done, b'c', &[]);
         let work: Vec<(u32, Vec<u8>)> = opened.iter().map(|s| (*s, done.clone())).collect();
         // Each shard's CopyDone at once; its reply carries its count.
         let mut handles = Vec::new();
+        let mut failure = None;
         let epoch = self.core.map().epoch();
         for (s, msgs) in &work {
-            let Ok(id) = self.ensure_vs(*s).await else { continue };
+            let id = match self.ensure_vs(*s).await {
+                Ok(id) => id,
+                Err((code, m)) => {
+                    failure.get_or_insert((code, format!("shard {s}: {m}")));
+                    continue;
+                }
+            };
             let mut req = Vec::new();
             Request::encode_pg(&mut req, id, epoch, msgs);
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut total = 0u64;
-        let mut failure = None;
         let mut applied = Vec::new();
         for (s, h) in handles {
             match h.await {
@@ -2367,7 +2384,12 @@ fn begins_a_snapshot(opening: &[u8]) -> bool {
     has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
 }
 
-fn query_message(sql: &str) -> Vec<u8> {
+/// The refusal of a COPY whose shard session is gone before its end.
+fn copy_gone(shard: u32) -> (String, String) {
+    ("08006".to_string(), format!("the connection to shard {shard} was lost during the COPY"))
+}
+
+pub(crate) fn query_message(sql: &str) -> Vec<u8> {
     let mut m = Vec::with_capacity(sql.len() + 6);
     push_query(&mut m, sql);
     m

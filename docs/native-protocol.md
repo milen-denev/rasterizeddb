@@ -58,7 +58,7 @@ An answer's first byte says what follows:
 | 0 | done; optionally a `u64` count |
 | 1 | a `u64` count of rows affected |
 | 2 | rows, back to back |
-| 3 | an error: its message, ending in ` (SQLSTATE xxxxx)` when the server knew a code |
+| 3 | an error: its message, ending in ` (SQLSTATE xxxxx)` when the server knew a code. A gateway's own errors begin with the code instead: `57P03: message` |
 | 4 | PostgreSQL backend messages (the simple-query form, below) |
 | 5 | notices, then one of 0 to 3 (only on a connection that asked for them) |
 
@@ -123,6 +123,13 @@ On `rastcp/1` a block opened here, or by a native `BEGIN`, lasts until it is end
 and simple queries on the connection all run inside it. On `rastcp/2` a block must end in the request
 that began it.
 
+A message `S` (ParameterStatus: a name and a value, each ending in a NUL) may stand anywhere in an
+answer of this form, the answers to `NOTICES`, `DATABASE` and `ROLE` included, and holds for the
+connection. A client ignores a name it does not know. One is defined: `rdb.refusals` = `exact`, from a
+gateway whose `57P03` always means that nothing of the statement ran. Without it `57P03` may also
+stand for a statement whose fate is not known, so a client runs it again only when it saw the message
+(the clients' "safe to retry": `safeToRetry`, `IsSafeToRetry`, `is_safe_to_retry()`).
+
 ### The session
 
 A `rastcp/1` connection is one session: settings, a role taken with `SET ROLE`, prepared statements,
@@ -138,6 +145,10 @@ and nothing is kept of it. `EXPLAIN` answers on both.
 
 `LISTEN` and `COPY … FROM STDIN` are refused with `0A000` on both. A session ended by
 `pg_terminate_backend` answers `57P01` to every request; the client opens a new connection.
+
+Behind a gateway a connection outlives a restart of its shard, with its settings and its `PREPARE`d
+statements. One that had a temporary table, an advisory lock or a `WITH HOLD` cursor is closed instead
+(`57P01`; `session_state_lost`, [gateway.md](gateway.md)).
 
 ### `\x01CANCELABLE:` — a native statement that can be stopped
 

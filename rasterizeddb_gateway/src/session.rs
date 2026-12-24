@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::Consistent;
 use crate::config::{Unrouted, UnroutedWrites};
 use crate::core::{CallError, Core};
+use crate::fanout::query_message;
 use crate::pg::{self, MsgReader};
 use crate::route::{self, OwnedKey};
 use crate::state::CancelTargets;
@@ -76,7 +77,22 @@ pub(crate) struct VSession {
     pub backend_key: u64,
     /// The schema the shard refuses its checked requests by.
     pub pin: Option<crate::schema::Pin>,
+    /// What the shard said the session holds, not taken yet.
+    pub told: crate::core::Told,
 }
+
+/// A shard session that holds what no other can be given: a temporary table,
+/// an advisory lock or a cursor.
+struct Bound {
+    session: u64,
+    connection: u64,
+    /// Its place in a hold's `pinned`.
+    _counted: crate::drain::Counted,
+}
+
+/// What a client is told whose [`Bound`] session is gone.
+pub(crate) const STATE_LOST: &str =
+    "the server behind this connection restarted; its temporary tables, advisory locks and open cursors are gone";
 
 /// A prepared statement as the client defined it.
 pub(crate) struct Stmt {
@@ -149,11 +165,11 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    fn cost(name: &str, msg: &[u8]) -> usize {
+    pub(crate) fn cost(name: &str, msg: &[u8]) -> usize {
         name.len() + msg.len() + KEPT_COST
     }
 
-    fn put(&mut self, name: String, msg: &[u8]) {
+    pub(crate) fn put(&mut self, name: String, msg: &[u8]) {
         self.next += 1;
         self.bytes += Self::cost(&name, msg);
         let len = name.len();
@@ -167,12 +183,35 @@ impl Settings {
         self.bytes = 0;
     }
 
+    fn has(&self, name: &str, msg: &[u8]) -> bool {
+        self.by_name.get(name).is_some_and(|(_, m)| m == msg)
+    }
+
+    pub(crate) fn remove(&mut self, name: &str) {
+        if let Some((_, old)) = self.by_name.remove(name) {
+            self.bytes = self.bytes.saturating_sub(Self::cost(name, &old));
+        }
+    }
+
+    /// Forgets those `gone` names.
+    pub(crate) fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        let names: Vec<String> = self.by_name.keys().filter(|n| gone(n)).cloned().collect();
+        for name in names {
+            self.remove(&name);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.by_name.is_empty()
     }
 
+    /// What keeping them takes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The messages, to be said to a session that opens now.
-    fn messages(&self) -> Vec<u8> {
+    pub(crate) fn messages(&self) -> Vec<u8> {
         let mut all: Vec<&(u64, Vec<u8>)> = self.by_name.values().collect();
         all.sort_by_key(|(at, _)| *at);
         all.iter().flat_map(|(_, m)| m.iter().copied()).collect()
@@ -194,6 +233,30 @@ fn setting_name(text: &str) -> String {
         "characteristics" => rest.to_ascii_lowercase(),
         name => name.to_string(),
     }
+}
+
+/// Whether a `SET` recorded as `name` is one of the setting its shard calls
+/// `setting`, which is back to its default: `SET SESSION CHARACTERISTICS` and
+/// `SET SESSION AUTHORIZATION` go under other names.
+pub(crate) fn says_setting(name: &str, setting: &str) -> bool {
+    name == setting
+        || match setting {
+            "role" => matches!(name, "authorization" | "session_authorization"),
+            "default_transaction_isolation" | "default_transaction_read_only" => name.starts_with("characteristics"),
+            _ => false,
+        }
+}
+
+/// The Query message that gives a new shard session the setting `report`
+/// names (`name=value`, [`rshard::SESSION_SET`]), and its name; `Err` with the
+/// name of one that is back to its default.
+pub(crate) fn reported_setting(report: &str) -> Option<Result<(&str, Vec<u8>), &str>> {
+    let (name, value) = report.split_once('=').map_or((report, None), |(n, v)| (n, Some(v)));
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+        return None;
+    }
+    let Some(value) = value else { return Some(Err(name)) };
+    Some(Ok((name, query_message(&format!("SET {name} = '{}'", value.replace('\'', "''"))))))
 }
 
 /// What a `DEALLOCATE` ends: a name, or every statement (`Some(None)`).
@@ -271,10 +334,14 @@ pub struct Login {
 /// reads.
 pub(crate) const LOGIN_EPOCH: &str = "rdb.login_epoch";
 
-/// `params` with the login's `epoch`. What a client put under that name is
-/// not passed on.
+/// `params` with the login's `epoch`. What a client put under that name, or
+/// under the one its gateway asks for reports with, is not passed on.
 pub(crate) fn with_epoch(params: &[(String, String)], epoch: Option<u64>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = params.iter().filter(|(n, _)| !n.eq_ignore_ascii_case(LOGIN_EPOCH)).cloned().collect();
+    let mut out: Vec<(String, String)> = params
+        .iter()
+        .filter(|(n, _)| !n.eq_ignore_ascii_case(LOGIN_EPOCH) && !n.eq_ignore_ascii_case(rshard::REPORT_STATE))
+        .cloned()
+        .collect();
     if let Some(e) = epoch {
         out.push((LOGIN_EPOCH.to_string(), format!("{e:016x}")));
     }
@@ -457,6 +524,8 @@ pub struct Session {
     pub(crate) core: Rc<Core>,
     /// Whether the client is still there.
     pub(crate) watch: ClientWatch,
+    /// An answer is partly written: nothing else can be said to the client.
+    pub(crate) writing: bool,
     pub(crate) login: Login,
     pub(crate) route_key: Option<OwnedKey>,
     pub(crate) local_key: Option<OwnedKey>,
@@ -475,6 +544,27 @@ pub struct Session {
     /// Session-level `SET`s, replayed to every virtual session that opens
     /// later.
     pub(crate) session_sets: Settings,
+    /// Each shard's SQL `PREPARE`d statements of this client, as Query
+    /// messages by name: given again to a session that replaces the one
+    /// there.
+    sql_prepared: HashMap<u32, Settings>,
+    /// The shard sessions of this client that no other can stand in for,
+    /// and the mark on the core that there are some.
+    bound: HashMap<u32, Bound>,
+    with_state: Option<crate::core::WithState>,
+    /// There was no memory to keep a setting or a prepared statement: a new
+    /// shard session would lack it.
+    kept_back: bool,
+    /// The shards this session has been on, and that one of them did not
+    /// take back what the client's session there had.
+    been_on: Vec<u32>,
+    not_rebuilt: bool,
+    /// The client was told that its session ends.
+    ended: bool,
+    /// A two-phase commit is past its first phase: every part is told what
+    /// became of it, whatever else the session lost. Up to
+    /// [`Self::end_txn`].
+    settling: bool,
     pub(crate) statements: HashMap<String, Stmt>,
     /// What `statements` take ([`Stmt::cost`]).
     statement_bytes: usize,
@@ -516,6 +606,8 @@ pub struct Session {
     /// With `shard_hold`: the count of busy sessions this one belongs to
     /// (`state::Holds`), and whether it is in it now.
     hold_busy: std::cell::RefCell<Option<crate::state::Busy>>,
+    /// ...and what a hold shows of its work, and may end.
+    work: Option<crate::state::Working>,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -694,9 +786,14 @@ impl Session {
         let unrouted = core.shared.cfg.unrouted;
         let schema = core.shared.schemas.of(&login.database);
         let kept = pg::Held::new(&core.shared.large).sharing(login.slot.limit().kept()).lasting();
+        let cfg = &core.shared.cfg;
+        let work = cfg
+            .shard_hold
+            .then(|| core.shared.holds.work(&login.database, &login.role, login.pinned.or(cfg.fixed_shard), Some(login.cancel.clone())));
         Session {
             core,
             watch: ClientWatch::default(),
+            writing: false,
             login,
             route_key: None,
             local_key: None,
@@ -718,6 +815,14 @@ impl Session {
                 refused: false,
             },
             session_sets: Settings::default(),
+            sql_prepared: HashMap::new(),
+            bound: HashMap::new(),
+            with_state: None,
+            kept_back: false,
+            been_on: Vec::new(),
+            not_rebuilt: false,
+            ended: false,
+            settling: false,
             statements: HashMap::new(),
             statement_bytes: 0,
             kept,
@@ -735,6 +840,7 @@ impl Session {
             unasked_parse: false,
             route_busy: false,
             hold_busy: std::cell::RefCell::new(None),
+            work,
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -765,6 +871,7 @@ impl Session {
     fn kept_bytes(&self) -> usize {
         self.statement_bytes
             + self.session_sets.bytes
+            + self.sql_prepared.values().map(|s| s.bytes()).sum::<usize>()
             + self.txn.pending.len()
             + self.txn.opening.len()
             + self.listener.as_ref().map_or(0, |l| l.bytes())
@@ -860,6 +967,152 @@ impl Session {
         }
     }
 
+    /// Takes what the shards said this client's sessions hold: between two
+    /// statements, so that the temporary tables the gateway makes for one of
+    /// its own reads are not taken for the client's. A value can be a
+    /// customer's own data: none is ever logged.
+    fn take_reports(&mut self) {
+        if !self.core.has_told() {
+            return;
+        }
+        let said: Vec<(u32, u64, u64, Vec<(String, String)>)> =
+            self.vs.iter().map(|(shard, vs)| (*shard, vs.id, vs.connection, vs.told.take())).filter(|(.., r)| !r.is_empty()).collect();
+        for (shard, session, connection, reports) in said {
+            for (name, value) in reports {
+                match name.as_str() {
+                    rshard::SESSION_STATE if value.is_empty() && !self.kept_back => {
+                        self.bound.remove(&shard);
+                    }
+                    rshard::SESSION_STATE => {
+                        self.bound.insert(shard, Bound { session, connection, _counted: self.core.shared.drain.pinned_session(shard) });
+                    }
+                    rshard::SESSION_SET => self.setting_reported(&value),
+                    rshard::SESSION_PREPARED => self.prepared_reported(shard, &value),
+                    _ => {}
+                }
+            }
+            if self.kept_back {
+                self.bound.insert(shard, Bound { session, connection, _counted: self.core.shared.drain.pinned_session(shard) });
+            }
+        }
+        self.mark_bound();
+    }
+
+    fn mark_bound(&mut self) {
+        match (self.bound.is_empty(), self.with_state.is_some()) {
+            (false, false) => self.with_state = Some(self.core.with_state()),
+            (true, true) => self.with_state = None,
+            _ => {}
+        }
+    }
+
+    /// The value a setting has now, whatever statement gave it that.
+    fn setting_reported(&mut self, report: &str) {
+        match reported_setting(report) {
+            Some(Ok((name, msg))) if !self.session_sets.has(name, &msg) => {
+                if self.room_to_keep(Settings::cost(name, &msg)).is_ok() {
+                    self.session_sets.put(name.to_string(), &msg);
+                } else {
+                    self.session_sets.remove(name);
+                    self.kept_back = true;
+                }
+            }
+            Some(Err(name)) => self.session_sets.forget(|n| says_setting(n, name)),
+            _ => {}
+        }
+    }
+
+    /// A statement `PREPARE`d on `shard`, or one that ended there.
+    fn prepared_reported(&mut self, shard: u32, report: &str) {
+        let Some((name, text)) = rshard::read_prepared_report(report) else { return };
+        let msg = query_message(text);
+        if !text.is_empty() && self.sql_prepared.get(&shard).is_some_and(|p| p.has(name, &msg)) {
+            return;
+        }
+        if text.is_empty() || self.room_to_keep(Settings::cost(name, &msg)).is_err() {
+            self.kept_back |= !text.is_empty();
+            if let Some(kept) = self.sql_prepared.get_mut(&shard) {
+                kept.remove(name);
+                if kept.is_empty() {
+                    self.sql_prepared.remove(&shard);
+                }
+            }
+            return;
+        }
+        self.sql_prepared.entry(shard).or_default().put(name.to_string(), &msg);
+    }
+
+    /// Whether this session's place on `shard` is still there.
+    pub(crate) fn lives_on(&self, shard: u32) -> bool {
+        self.vs.get(&shard).is_some_and(|v| self.core.connection_lives(shard, v.connection))
+    }
+
+    /// Whether something of the client's went with a shard session that no
+    /// other can be given: it has to be told, and not that a table it made
+    /// does not exist.
+    fn state_lost(&self) -> bool {
+        self.not_rebuilt
+            || self.bound.iter().any(|(shard, b)| {
+                self.vs.get(shard).is_none_or(|v| v.id != b.session) || !self.core.connection_lives(*shard, b.connection)
+            })
+    }
+
+    /// Ends the session for [`Self::state_lost`]. A client that is not
+    /// reading holds this up a few seconds at most, and a shard that is down
+    /// not at all: nothing is left there to close.
+    async fn end_state_lost<S: AsyncWrite + Unpin>(&mut self, conn: &mut S) {
+        if !self.ended {
+            self.core.counters.borrow_mut().state_lost += 1;
+            pg::error(&mut self.out, "FATAL", "57P01", STATE_LOST);
+            self.ended = true;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush(conn)).await;
+        let core = self.core.clone();
+        self.vs.retain(|shard, v| core.connection_lives(*shard, v.connection));
+    }
+
+    /// `DISCARD ALL` was done: nothing of the client's is kept, here either.
+    fn discarded(&mut self) {
+        self.session_sets.clear();
+        self.sql_prepared.clear();
+        self.bound.clear();
+        self.kept_back = false;
+        self.not_rebuilt = false;
+        self.mark_bound();
+        self.deallocate(None, None);
+    }
+
+    /// Gives the session just opened on `shard` what the client's had there:
+    /// its settings, and the statements it had `PREPARE`d on that shard.
+    async fn replay(&mut self, shard: u32) -> Result<(), (String, String)> {
+        let again = self.been_on.contains(&shard);
+        if !again {
+            self.been_on.push(shard);
+        }
+        let mut msgs = self.session_sets.messages();
+        if let Some(prepared) = self.sql_prepared.get(&shard) {
+            msgs.extend_from_slice(&prepared.messages());
+        }
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let Err(e) = self.send_discarding(shard, &msgs).await else { return Ok(()) };
+        log::warn!("a session's settings and prepared statements could not be replayed on shard {shard}: {e}");
+        if !again || self.settling || !self.core.shared.cfg.end_lost_sessions {
+            return Ok(());
+        }
+        // The client goes on nowhere without what it had: under another
+        // role or tenant setting its statements would mean something else.
+        if self.lives_on(shard) {
+            self.not_rebuilt = true;
+            return Err(("57P01".into(), STATE_LOST.into()));
+        }
+        // The shard is gone again: nothing ran, and the next statement opens
+        // another session.
+        self.drop_vs(shard);
+        Err(("08006".into(), format!("the connection to shard {shard} was lost before the statement was sent; try again")))
+    }
+
     /// A counter for answers the client has not taken.
     fn unread(&self) -> pg::Held {
         pg::Held::new(&self.core.shared.large).sharing(self.login.slot.limit().replies()).lasting()
@@ -892,7 +1145,9 @@ impl Session {
             {
                 self.stmt_error = Some(pg::error_sqlstate(m).unwrap_or("XX000").to_string());
             }
+            self.writing = true;
             pg::write_all(conn, &self.out).await?;
+            self.writing = false;
             self.out.clear();
             if self.out.capacity() > 256 << 10 {
                 self.out.shrink_to(8 << 10);
@@ -947,6 +1202,9 @@ impl Session {
         if self.core.shared.cfg.shard_hold && self.hold_busy.borrow().is_none() {
             let busy = self.core.shared.holds.enter(self.login.pinned.or(self.core.shared.cfg.fixed_shard)).await;
             *self.hold_busy.borrow_mut() = Some(busy);
+            if let Some(w) = &self.work {
+                w.start();
+            }
         }
         self.login.slot.limit().statement().await
     }
@@ -1023,6 +1281,15 @@ impl Session {
     }
 
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
+        // Not a failed statement: the session cannot go on ([`Self::ensure_vs`]).
+        if sqlstate == "57P01" && !self.ended && self.state_lost() {
+            self.core.counters.borrow_mut().state_lost += 1;
+            // (It may say more: the shards a write was applied on.)
+            let message = if message.contains(STATE_LOST) { message } else { STATE_LOST };
+            pg::error(&mut self.out, "FATAL", sqlstate, message);
+            self.ended = true;
+            return;
+        }
         // A shard forgot one of this session's virtual sessions: outside a
         // transaction every one is reopened on next use, so the error is not
         // repeated on each statement that reaches that shard.
@@ -1220,6 +1487,7 @@ impl Session {
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
         self.hold_busy.borrow_mut().take();
+        self.work = None;
         if let Some(w) = &watch {
             if self.route_busy {
                 w.transaction(false);
@@ -1282,6 +1550,7 @@ impl Session {
             if self.copy_split.is_none() && !self.decisions.is_empty() {
                 self.decisions = Vec::new();
             }
+            self.take_reports();
             // What the last statement left to keep, or no longer does.
             let kept = self.kept_bytes();
             self.count_kept(kept);
@@ -1296,7 +1565,20 @@ impl Session {
             }
             // Back to idle: no longer what a held shard waits for.
             if idle {
-                self.hold_busy.get_mut().take();
+                if self.hold_busy.get_mut().take().is_some()
+                    && let Some(w) = &self.work
+                {
+                    w.stop();
+                }
+            } else if self.work.as_ref().is_some_and(|w| w.is_ended()) {
+                // The operator ended what is open, for the shard's restart
+                // (`state::Holds::end`): it is rolled back as the session's
+                // shard sessions are closed.
+                log::info!("database {}: a transaction of role {} is ended for a restart of its shard", self.login.database, self.login.role);
+                pg::error(&mut self.out, "FATAL", "57P01", crate::state::ENDED_FOR_RESTART);
+                // It may not be reading at all.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush(conn)).await;
+                break Ok(());
             }
             let listening = self.listener.is_some();
             // What the session watches, checked here (each a load of a
@@ -1304,7 +1586,7 @@ impl Session {
             // core's `wake` below. Nothing runs on this core between these
             // checks and the wait's registration (no await between them), so
             // a change cannot slip past.
-            if idle && shutdown.has_changed().unwrap_or(false) {
+            if idle && (shutdown.has_changed().unwrap_or(false) || self.core.shared.drain.leaves(self.client.session as u64)) {
                 pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
                 let _ = self.flush(conn).await;
                 break Ok(());
@@ -1326,6 +1608,13 @@ impl Session {
                 self.core.shared.auth.forget(&self.login.database, &self.login.role);
                 pg::error(&mut self.out, "FATAL", "57P01", &crate::state::ended_message(&self.login.database));
                 let _ = self.flush(conn).await;
+                break Ok(());
+            }
+            // What it held on a shard went with the shard's restart: ended
+            // at once, also when idle, and in a transaction (which was on
+            // that shard, or can no longer rely on what it had there).
+            if self.ended || self.state_lost() {
+                self.end_state_lost(conn).await;
                 break Ok(());
             }
             // A firewall rule changed and no longer admits this client:
@@ -1669,6 +1958,10 @@ impl Session {
                 }
             };
             if let Outcome::Close = flow {
+                break Ok(());
+            }
+            if self.ended {
+                self.end_state_lost(conn).await;
                 break Ok(());
             }
             // A retry that found no loop to take it: answered, never left
@@ -2085,6 +2378,7 @@ impl Session {
         self.txn.opening.clear();
         self.txn.opening_queries = 0;
         self.txn.refused = false;
+        self.settling = false;
         self.local_key = None;
         self.untag_txn();
     }
@@ -2123,29 +2417,68 @@ impl Session {
 
     /// A session-level SET (or DISCARD ALL): run on the home shard and on
     /// every open virtual session, recorded for those that open later.
+    ///
+    /// A refusal before effect goes round again, as a routed statement's
+    /// does: a shard that restarted has none of the session it was sent on.
+    /// A `DISCARD ALL` whose shard session is gone is done: there is nothing
+    /// left to discard, and drivers send it ahead of the next client's first
+    /// statement, which it must not fail.
     async fn everywhere<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], text: &str, discard: bool) -> io::Result<Outcome> {
         let name = if discard { String::new() } else { setting_name(text) };
         if !discard && let Err((code, message)) = self.room_to_keep(Settings::cost(&name, msg)) {
             self.error_ready(code, &message);
             return Ok(Outcome::Done { error: true });
         }
-        let map = self.core.map();
-        let first = self.login.pinned.or(self.core.shared.cfg.fixed_shard).unwrap_or_else(|| self.core.shared.home(&map));
-        let outcome = self.run_on(conn, first, msg, Vec::new(), None).await?;
+        // `DISCARD ALL`; `RESET ALL` changes settings alone, and is run.
+        let all = discard && begins_with_word(text, &["discard"]);
+        let retries = self.core.shared.cfg.retries;
+        let mut attempt = 0;
+        let (first, outcome) = loop {
+            self.core.refresh_if_stale().await;
+            let map = self.core.map();
+            let first = self.login.pinned.or(self.core.shared.cfg.fixed_shard).unwrap_or_else(|| self.core.shared.home(&map));
+            let (start, sent) = (self.out.len(), self.out_total);
+            let outcome = if all && !self.lives_on(first) { None } else { Some(self.run_on(conn, first, msg, Vec::new(), None).await?) };
+            match outcome {
+                Some(Outcome::Done { error: false }) => break (first, Outcome::Done { error: false }),
+                Some(Outcome::Close) => break (first, Outcome::Close),
+                // The session went before the statement, or with it.
+                None | Some(_) if all && !self.login_over && self.out_total == sent && !self.lives_on(first) => {
+                    self.out.truncate(start);
+                    self.drop_vs(first);
+                    self.discarded();
+                    pg::command_complete(&mut self.out, "DISCARD ALL");
+                    pg::ready(&mut self.out, b'I');
+                    break (first, Outcome::Done { error: false });
+                }
+                Some(Outcome::Retry) if attempt < retries => {
+                    attempt += 1;
+                    self.core.counters.borrow_mut().retries += 1;
+                }
+                Some(Outcome::Retry) | None => {
+                    self.error_ready("57P03", "the statement was refused too many times while its shard restarts or the cluster's map changes, and changed nothing; try again");
+                    break (first, Outcome::Done { error: true });
+                }
+                Some(outcome) => break (first, outcome),
+            }
+        };
         let failed = matches!(outcome, Outcome::Done { error: true });
         if !failed && matches!(outcome, Outcome::Done { .. }) {
-            if discard {
-                self.session_sets.clear();
-                // DISCARD ALL ends the prepared statements too; RESET ALL
-                // does not.
-                if begins_with_word(text, &["discard"]) {
-                    self.deallocate(None, None);
-                }
+            if all {
+                self.discarded();
+            } else if discard {
+                // RESET ALL leaves the prepared statements, and the role.
+                self.session_sets.forget(|n| !says_setting(n, "role"));
             } else {
                 self.session_sets.put(name, msg);
             }
             let others: Vec<u32> = self.vs.keys().copied().filter(|&s| s != first).collect();
             for s in others {
+                // Gone with its connection: the next one opens with the replay.
+                if !self.lives_on(s) {
+                    self.drop_vs(s);
+                    continue;
+                }
                 if let Err(e) = self.send_discarding(s, msg).await {
                     log::warn!("a session SET did not reach shard {s}: {e}");
                     // Its virtual session no longer matches the client's:
@@ -2418,6 +2751,12 @@ impl Session {
     /// The virtual session on `shard`, opened (and the session SETs
     /// replayed) on first use.
     pub(crate) async fn ensure_vs(&mut self, shard: u32) -> Result<u64, (String, String)> {
+        // No statement runs, on any shard, once the client has to be told that
+        // it lost what it had. (The parts of a transaction that is prepared
+        // are ended first: one left prepared keeps its locks.)
+        if !self.settling && self.state_lost() {
+            return Err(("57P01".into(), STATE_LOST.into()));
+        }
         let link = self.core.link(shard).map_err(|e| ("08006".to_string(), e))?;
         if let Some(v) = self.vs.get(&shard) {
             // Opened on a connection the link has since replaced: the shard
@@ -2435,26 +2774,28 @@ impl Session {
         if self.core.shared.cfg.session_pool > 0
             && let Some(idle) = self.core.take_idle(&self.session_key(shard), link.connection.get())
         {
-            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None });
+            let told = self.core.told(idle.id);
+            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None, told });
             if let Ok(mut t) = self.login.cancel.lock() {
                 t.push((shard, idle.backend_key));
             }
             self.core.counters.borrow_mut().virtual_sessions_reused += 1;
-            if !self.session_sets.is_empty() {
-                let sets = self.session_sets.messages();
-                if let Err(e) = self.send_discarding(shard, &sets).await {
-                    log::warn!("session SETs could not be replayed on shard {shard}: {e}");
-                }
-            }
+            self.replay(shard).await?;
             return Ok(idle.id);
         }
         let id = self.core.session_id();
         let epoch = self.login.epoch.filter(|_| self.login_shard() == shard);
+        let mut params = with_epoch(&self.login.params, epoch);
+        // An older shard takes it for a setting nobody reads, and says
+        // nothing: then nothing is known of what the session holds.
+        if self.core.shared.cfg.end_lost_sessions {
+            params.push((rshard::REPORT_STATE.to_string(), "1".to_string()));
+        }
         let req = Request::OpenSession {
             session: id,
             database: self.login.database.clone(),
             role: self.login.role.clone(),
-            params: with_epoch(&self.login.params, epoch),
+            params,
             gateway: self.core.shared.cfg.gateway_name.clone(),
             pinned: self.login.pinned.is_some(),
         }
@@ -2465,17 +2806,13 @@ impl Session {
         };
         match opened {
             Ok(Response::SessionOpened { backend_key, .. }) => {
-                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None });
+                let told = self.core.told(id);
+                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None, told });
                 if let Ok(mut t) = self.login.cancel.lock() {
                     t.push((shard, backend_key));
                 }
                 self.core.counters.borrow_mut().virtual_sessions += 1;
-                if !self.session_sets.is_empty() {
-                    let sets = self.session_sets.messages();
-                    if let Err(e) = self.send_discarding(shard, &sets).await {
-                        log::warn!("session SETs could not be replayed on shard {shard}: {e}");
-                    }
-                }
+                self.replay(shard).await?;
                 Ok(id)
             }
             Ok(Response::Refused(r)) => {
@@ -3161,6 +3498,7 @@ impl Session {
                 }
             }
         }
+        self.settling = true;
         // Nothing was changed anywhere: every part has ended, and there is
         // nothing to decide.
         if failure.is_none() && prepared.is_empty() {
@@ -3766,13 +4104,41 @@ impl Session {
             // PostgreSQL ignores CopyData outside COPY, and so does this.
             return Ok(Outcome::Done { error: false });
         };
+        // Its shard session is gone, and the COPY with it. Never sent to
+        // another: that one is in no COPY and answers nothing.
+        if !self.lives_on(shard) {
+            return Ok(self.copy_lost(shard));
+        }
         // Every CopyData is sent as it comes: rastcp frames it, and the
         // shard's reply to each is empty until CopyDone or CopyFail.
+        let start = self.out.len();
         let outcome = self.run_on(conn, shard, msg, Vec::new(), None).await?;
+        let lost = match outcome {
+            Outcome::Retry => true,
+            // Without its end, or with one that says it failed, a COPY stores
+            // nothing. A CopyDone's outcome is not known.
+            Outcome::Done { error: true } => matches!(t, b'd' | b'f') && !self.vs.contains_key(&shard),
+            _ => false,
+        };
+        if lost {
+            // One error, in place of the one that knew no better.
+            self.out.truncate(start);
+            return Ok(self.copy_lost(shard));
+        }
         if t == b'd' && matches!(outcome, Outcome::Done { error: false }) {
             self.copy_shard = Some(shard);
         }
         Ok(outcome)
+    }
+
+    /// The answer to a COPY whose shard session went before its end.
+    fn copy_lost(&mut self, shard: u32) -> Outcome {
+        self.copy_shard = None;
+        self.copy_extended = false;
+        self.drop_vs(shard);
+        self.core.counters.borrow_mut().down_08006 += 1;
+        self.error_ready("08006", &format!("the connection to shard {shard} was lost during the COPY; nothing of it was stored"));
+        Outcome::Done { error: true }
     }
 }
 
@@ -4069,6 +4435,7 @@ mod tests {
         let params = [own("application_name", "a"), own("RDB.Login_Epoch", "ffffffffffffffff")];
         assert_eq!(with_epoch(&params, Some(0x2a)), [own("application_name", "a"), own(LOGIN_EPOCH, "000000000000002a")], "the client's own is not passed on");
         assert_eq!(with_epoch(&params, None), [own("application_name", "a")]);
+        assert!(with_epoch(&[own("RDB.report_state", "1")], None).is_empty(), "nor its asking for reports");
     }
 
     #[test]
@@ -4244,7 +4611,7 @@ mod tests {
         // A failed attempt ends the unnamed statement.
         s.after_extended(&parse("", 10), 0, 0, false);
         assert!(!s.statements.contains_key(""));
-        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None });
+        s.vs.insert(0, VSession { id: 1, connection: 0, parsed: HashMap::from([("a".to_string(), 1)]), backend_key: Default::default(), pin: None, told: s.core.told(1) });
         s.after_extended(&parse("", 10), 0, 1, true);
         s.deallocate(None, Some(1));
         assert!(!s.statements.contains_key("a") && s.statements.contains_key(""), "the unnamed one stays");
@@ -4257,5 +4624,180 @@ mod tests {
         assert_eq!(used(&s), 0, "all given back");
         // Its drop would close this one on its shard, which takes a runtime.
         s.vs.clear();
+    }
+
+    /// `s` on shard 0, which said `reports` of its session there.
+    fn on_shard(s: &mut Session, reports: &[(&'static str, String)]) {
+        if !s.vs.contains_key(&0) {
+            let told = s.core.told(1);
+            s.vs.insert(0, VSession { id: 1, connection: 7, parsed: HashMap::new(), backend_key: 0, pin: None, told });
+        }
+        s.core.tell(1, reports);
+        s.take_reports();
+    }
+
+    fn said(settings: &Settings) -> Vec<String> {
+        let all = settings.messages();
+        pg::messages(&all).map(|(_, m)| pg::parse_query(m).unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn a_setting_is_kept_whatever_statement_set_it() {
+        let mut s = session(Default::default());
+        let set = |v: &str| (rshard::SESSION_SET, v.to_string());
+        s.session_sets.put("app.org".into(), &query_message("SET app.org TO 'old'"));
+        s.session_sets.put("characteristics as transaction read only".into(), &query_message("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"));
+        on_shard(&mut s, &[set("app.org=o'neil=7"), set("role=ana"), set("default_transaction_read_only=on"), set("bad name=1")]);
+        assert_eq!(
+            said(&s.session_sets),
+            [
+                "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+                "SET app.org = 'o''neil=7'",
+                "SET role = 'ana'",
+                "SET default_transaction_read_only = 'on'"
+            ]
+        );
+        // Back to their defaults, under every name they were recorded by.
+        s.session_sets.put("authorization".into(), &query_message("SET SESSION AUTHORIZATION bob"));
+        on_shard(&mut s, &[set("default_transaction_read_only"), set("role")]);
+        assert_eq!(said(&s.session_sets), ["SET app.org = 'o''neil=7'"]);
+        assert!(!s.state_lost(), "all of it can be given again");
+        on_shard(&mut s, &[set("app.org")]);
+        assert_eq!(s.kept_bytes(), 0);
+        s.vs.clear();
+    }
+
+    #[test]
+    fn a_prepared_statement_is_kept_for_the_shard_it_is_on() {
+        let mut s = session(Default::default());
+        let prepared = |name: &str, text: &str| (rshard::SESSION_PREPARED, rshard::prepared_report(name, text));
+        on_shard(&mut s, &[prepared("q", "PREPARE \"q\" AS SELECT 1"), prepared("w", "PREPARE \"w\" AS SELECT 2")]);
+        assert_eq!(said(&s.sql_prepared[&0]), ["PREPARE \"q\" AS SELECT 1", "PREPARE \"w\" AS SELECT 2"]);
+        assert!(s.kept_bytes() > 0);
+        on_shard(&mut s, &[prepared("q", "")]);
+        assert_eq!(said(&s.sql_prepared[&0]), ["PREPARE \"w\" AS SELECT 2"]);
+        on_shard(&mut s, &[prepared("w", "")]);
+        assert!(s.sql_prepared.is_empty() && s.kept_bytes() == 0);
+        // One there is no room for: a session that lacks it cannot stand in.
+        let mut small = crate::config::Config::default();
+        small.session_memory = 4096;
+        let mut t = session(small);
+        on_shard(&mut t, &[prepared("big", &format!("PREPARE big AS SELECT '{}'", "x".repeat(8192)))]);
+        assert!(t.sql_prepared.is_empty() && t.bound.contains_key(&0));
+        t.discarded();
+        assert!(!t.state_lost(), "DISCARD ALL: there is nothing to lose");
+        s.vs.clear();
+        t.vs.clear();
+    }
+
+    #[test]
+    fn a_session_whose_state_is_gone_is_told_and_not_answered() {
+        let mut s = session(Default::default());
+        let state = |v: &str| (rshard::SESSION_STATE, v.to_string());
+        on_shard(&mut s, &[state("t")]);
+        assert!(s.with_state.is_some());
+        // (Shard 0 has no link here: its connection is gone.)
+        assert!(s.state_lost());
+        s.error_ready("57P01", "anything");
+        assert!(s.ended);
+        let types: Vec<u8> = pg::messages(&s.out).map(|(t, _)| t).collect();
+        assert_eq!(types, [b'E'], "no ReadyForQuery: the session is over");
+        let (_, e) = pg::messages(&s.out).next().unwrap();
+        assert_eq!((pg::error_sqlstate(e), pg::error_message(e).as_deref()), (Some("57P01"), Some(STATE_LOST)));
+        // Dropped by its client before the restart: nothing was lost.
+        let mut s2 = session(Default::default());
+        on_shard(&mut s2, &[state("tl")]);
+        on_shard(&mut s2, &[state("")]);
+        assert!(!s2.state_lost() && s2.with_state.is_none());
+        s.vs.clear();
+        s2.vs.clear();
+    }
+
+    /// What a write did on other shards is said along with the loss.
+    #[test]
+    fn a_loss_does_not_hide_what_was_applied() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_STATE, "t".to_string())]);
+        s.error_ready("57P01", &format!("shard 0: {STATE_LOST}; the write already applied on shards [1] and is not undone there"));
+        let (_, e) = pg::messages(&s.out).next().unwrap();
+        assert!(pg::error_message(e).is_some_and(|m| m.contains("applied on shards [1]")));
+        s.vs.clear();
+    }
+
+    /// The parts of a transaction that is prepared are told its outcome,
+    /// although the client's state on one shard is gone.
+    #[tokio::test]
+    async fn a_loss_does_not_keep_a_decided_commit_from_its_parts() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_STATE, "t".to_string())]);
+        s.txn.status = b'T';
+        assert_eq!(s.ensure_vs(0).await.unwrap_err().0, "57P01");
+        s.settling = true;
+        assert!(s.ensure_vs(0).await.is_err_and(|(code, _)| code != "57P01"), "asked of the shard, which is not there");
+        s.end_txn();
+        assert_eq!(s.ensure_vs(0).await.unwrap_err().0, "57P01");
+        s.vs.clear();
+    }
+
+    /// Without a shard anywhere: its session is gone, and nothing is left to
+    /// discard.
+    #[tokio::test]
+    async fn a_discard_all_of_a_session_that_is_gone_is_done() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_SET, "app.org=7".to_string()), (rshard::SESSION_STATE, "l".to_string())]);
+        let mut client = tokio::io::sink();
+        let text = "DISCARD ALL";
+        let outcome = s.everywhere(&mut client, &query_message(text), text, true).await.unwrap();
+        assert!(matches!(outcome, Outcome::Done { error: false }));
+        let types: Vec<u8> = pg::messages(&s.out).map(|(t, _)| t).collect();
+        assert_eq!(types, [b'C', b'Z']);
+        assert!(s.session_sets.is_empty() && s.vs.is_empty() && !s.state_lost());
+    }
+
+    /// A COPY split by shard is not said to be done without a shard's part.
+    #[tokio::test]
+    async fn a_split_copy_that_lost_a_shard_is_not_done() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[]);
+        s.copy_split = Some(crate::copysplit::Split {
+            copy: crate::copysplit::parse("COPY t FROM STDIN").unwrap().unwrap(),
+            statement: "COPY t FROM STDIN".into(),
+            key: 0,
+            family: rasterizeddb_router::KeyFamily::Integer,
+            rows: crate::copysplit::Rows::new(),
+            header_line: None,
+            header_pending: false,
+            buffers: Default::default(),
+            opened: vec![0],
+            atomic: false,
+            implicit: false,
+            failure: None,
+            columns: 1,
+            broadcast: false,
+        });
+        let mut end = Vec::new();
+        pg::put(&mut end, b'c', b"");
+        s.copy_data(&mut tokio::io::sink(), b'c', &end).await.unwrap();
+        let answers: Vec<(u8, Option<&str>)> = pg::messages(&s.out).map(|(t, m)| (t, pg::error_sqlstate(m).filter(|_| t == b'E'))).collect();
+        assert_eq!(answers, [(b'E', Some("08006")), (b'Z', None)]);
+        s.vs.clear();
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_shard_is_gone_is_answered_once() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[]);
+        s.copy_shard = Some(0);
+        let mut client = tokio::io::sink();
+        let mut rows = Vec::new();
+        pg::put(&mut rows, b'd', b"1\n");
+        for _ in 0..3 {
+            s.copy_data(&mut client, b'd', &rows).await.unwrap();
+        }
+        let mut end = Vec::new();
+        pg::put(&mut end, b'c', b"");
+        s.copy_data(&mut client, b'c', &end).await.unwrap();
+        let answers: Vec<(u8, Option<&str>)> = pg::messages(&s.out).map(|(t, m)| (t, pg::error_sqlstate(m).filter(|_| t == b'E'))).collect();
+        assert_eq!(answers, [(b'E', Some("08006")), (b'Z', None)]);
     }
 }

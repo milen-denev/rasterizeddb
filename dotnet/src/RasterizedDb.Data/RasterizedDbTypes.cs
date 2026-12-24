@@ -188,6 +188,33 @@ public sealed class RasterizedDbException : DbException
     /// <summary>A serialization failure (40001) or a deadlock (40P01): the transaction can be run again.</summary>
     public override bool IsTransient => _sqlState is "40001" or "40P01";
 
+    /// <summary>
+    /// Whether it is certain that nothing of the work took effect, so that running it again cannot do it
+    /// twice. Outside a transaction the work is the statement; inside one it is the whole transaction,
+    /// from its start. True for <see cref="IsTransient"/>, for a failure before the statement was sent
+    /// (no connection could be opened, or it was closed already), for a transaction whose connection was
+    /// lost before its COMMIT was sent, and for a gateway's "not now" (57P03) when that gateway says its
+    /// refusals are exact. False for every failure after a statement was sent outside a transaction,
+    /// 57P01 among them: it may have run.
+    /// </summary>
+    public bool IsSafeToRetry => !CommitOutcomeUnknown && (IsTransient || NotSent || Kind == RasterizedDbErrorKind.TransactionLost);
+
+    /// <summary>The statement never left this process, or was refused by something that says it ran nothing of it.</summary>
+    internal bool NotSent { get; set; }
+
+    /// <summary>
+    /// What the failed statement ran on: its <see cref="RasterizedDbConnection"/>, or the data source whose
+    /// shared connection it took. Null when that is not known, or when no connection was opened.
+    /// </summary>
+    internal object? On { get; set; }
+
+    /// <summary>
+    /// A code that says "not now" (the server or its shard is away, starting, stopping or full), and
+    /// nothing about what the server can do.
+    /// </summary>
+    internal bool IsAway => _sqlState is { } code
+        && (code.StartsWith("08", StringComparison.Ordinal) || code.StartsWith("53", StringComparison.Ordinal) || code.StartsWith("57", StringComparison.Ordinal));
+
     /// <summary>The server stopped the statement at its statement timeout (57014); the connection goes on.</summary>
     public bool IsStatementTimeout => _sqlState == "57014";
 
@@ -199,9 +226,11 @@ public sealed class RasterizedDbException : DbException
 
     /// <summary>
     /// A server error as the native answer carries it: the message, then <c> (SQLSTATE xxxxx)</c> when
-    /// the server knew a code.
+    /// the server knew a code. A gateway's own errors begin with theirs instead (<c>57P03: …</c>); every
+    /// code has a digit, which a word before a colon has not. <paramref name="exact"/>: the gateway said
+    /// that its 57P03 means nothing ran.
     /// </summary>
-    internal static RasterizedDbException FromServer(string message)
+    internal static RasterizedDbException FromServer(string message, bool exact = false)
     {
         string? code = null;
         if (message.Length > 16 && message[^1] == ')')
@@ -224,6 +253,27 @@ public sealed class RasterizedDbException : DbException
             }
         }
 
-        return new RasterizedDbException(RasterizedDbErrorKind.Server, message, code);
+        if (code is null && message.Length > 7 && message[5] == ':' && message[6] == ' ')
+        {
+            var digit = false;
+            var ok = true;
+            foreach (var c in message.AsSpan(0, 5))
+            {
+                digit |= char.IsAsciiDigit(c);
+                ok &= char.IsAsciiDigit(c) || char.IsAsciiLetterUpper(c);
+            }
+
+            if (ok && digit)
+            {
+                code = message[..5];
+                message = message[7..];
+            }
+        }
+
+        return Refused(message, code, exact);
     }
+
+    /// <summary>A server error whose code is known.</summary>
+    internal static RasterizedDbException Refused(string message, string? code, bool exact) =>
+        new(RasterizedDbErrorKind.Server, message, code) { NotSent = exact && code == "57P03" };
 }

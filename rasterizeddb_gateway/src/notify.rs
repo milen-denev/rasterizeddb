@@ -420,6 +420,11 @@ pub async fn poll(core: &Rc<Core>, cursors: &mut HashMap<(String, u32), u64>) {
     let shards: Vec<u32> = core.shared.map.get().shards().iter().map(|s| s.id).collect();
     for db in &dbs {
         for &s in &shards {
+            // A held shard is about to stop: nothing is asked of it, and its
+            // notes are read once it is back.
+            if core.shared.holds.until(Some(s)).is_some() {
+                continue;
+            }
             let since = match cursors.get(&(db.clone(), s)) {
                 Some(at) => *at,
                 None => first_cursor(db, s, u64::MAX),

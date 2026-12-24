@@ -17,9 +17,16 @@
 //! | POST | `/v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet |
 //! | PATCH | `/v1/shards/{id}` | `{"address"?, "standbys"?}`: where a shard is reached |
 //! | DELETE | `/v1/shards/{id}` | a shard that owns no range (and, with the enterprise gateway, holds no routed tenant) leaves the map |
+//! | GET | `/v1/handover` | this process and the one it took over from: `{"pid", "version", "old_process": null \| {"pid", "known", "version", "sessions", "leaving", "ms_left"}}` ([`crate::linger`]) |
+//! | POST | `/v1/handover/drain` | `{"spread_secs"?: 0}`: the process this one took over from ends its sessions now, idle ones over that many seconds; `409` when there is none |
 //! | GET | `/v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters: one call for a dashboard |
 //! | GET | `/v1/shards/{id}/status` | reachable, `round_trip_ms` (a Hello on an open connection), `connect_ms` (the poll's own dial: TCP, TLS, handshake), map and schema epoch |
 //! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
+//! | PUT | `/v1/shards/{id}/hold` | (setting `shard_hold`) `{"secs"?: 30, "until_restarted"?: true}`: work that would start on the shard waits, 120 s at most. `until_restarted`: until another run of the shard answers. `{"renew": true, "secs"}`: the hold in force lasts that long from now (`409` when there is none) |
+//! | GET | `/v1/shards/{id}/hold` | what the hold waits for: `{"held", "ms_left", "busy", "waiting", "until_restarted", "forwarded", "pinned", "oldest": [{"database", "role", "ms"}]}`. `pinned`: the sessions that end with the shard's restart, for a temporary table, an advisory lock or a cursor there; null when not known (`session_state_lost = keep`) |
+//! | DELETE | `/v1/shards/{id}/hold` | the hold ends |
+//! | POST | `/v1/shards/{id}/end-transactions` | (setting `shard_hold`) `{"older_than_secs": N}`: ends the sessions whose transaction or statement has run that long, `57P01` |
+//! | POST | `/v1/shards/{id}/prepare-stop` | `{"timeout_secs"?: 90}` (1 to 600): `SELECT rdb_prepare_restart()` on the shard: the slow part of its stop, done while it serves; `501` from a shard before 1.2.10, `504` when it is not done in that time (the shard goes on with it) |
 //! | POST | `/v1/shards/{id}/backup` | `{"kind": "database" \| "wal" \| "prune" \| "rollover"}`: `BACKUP DATABASE`, `BACKUP WAL` (a point-in-time barrier), `BACKUP PRUNE`, `BACKUP ROLLOVER` (a new generation; the old one deleted) |
 //!
 //! A view's rows come back as objects keyed by column, numbers and booleans
@@ -32,7 +39,7 @@
 //! | PUT | `/v1/firewall/{database}` | `{"mode": "allow" \| "deny" \| "off", "cidrs": [...]}` (at most 256 addresses or CIDRs): stored, then in force at once; open sessions it refuses are closed |
 //! | DELETE | `/v1/firewall/{database}` | the rule off |
 //! | GET | `/v1/forwards` | the port forwards open now ([`crate::forward`]): `{"forwards": [{"port", "target", "label", "tls"}]}` |
-//! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port |
+//! | PUT | `/v1/forwards/{port}` | `{"target": "[addr]:port", "label"?, "tls"?: "passthrough" \| "terminate"}`: gateway port `{port}` (20000 to 39999) carried to that shard listener (3306, 1433, 6379, 7171, 9092, 5672 or 1883 of a shard of the map); `label` is the deployment's database, whose firewall rule applies. `tls`: `passthrough` (the default: bytes as they are, the shard's certificate) or `terminate` (the gateway's public certificate to the client, the shard's verified against the cluster CA; not for 3306 and 1433, `400`; `409` when the gateway has no `tls_cert` or no `shard_trust = ca:`). Stored, then open at once; the same again changes nothing, another target or mode re-opens the port and closes its connections |
 //! | DELETE | `/v1/forwards/{port}` | the forward closed (its connections with it) and forgotten |
 //! | POST | `/v1/sql` | (setting `api_sql`) statements run as a database role that proves itself with its password, not with the bearer token: [`crate::api_sql`] |
 //! | GET | `/v1/audit?limit=N` | the latest changes: when, method, path, status, `actor` (the caller's `X-Rdb-Actor` header, when it sent one), `from` (its address), and the error of a refused one |
@@ -104,6 +111,31 @@ pub trait ApiExtension: Send + Sync {
     fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
         Box::pin(async { Vec::new() })
     }
+    /// After a handover, in the process that stays with the sessions it has
+    /// (`crate::linger`): the store is another's from here on.
+    /// [`ApiExtension::handover_export`] is then asked for more than once, and
+    /// each time gives what was counted since, as text.
+    fn handed_over(&self) {}
+    /// The routes the API keeps, `(database, role)` to where they go, for the
+    /// process that stays; `None`: it does not keep them.
+    fn routes(&self) -> Option<std::collections::BTreeMap<(String, String), String>> {
+        None
+    }
+    /// In the process that stays: these are the routes now
+    /// ([`ApiExtension::routes`]), each changed one set as an edit sets it.
+    fn follow_routes(&self, _routes: &std::collections::BTreeMap<(String, String), String>) {}
+    /// Each route with sessions here: the database, the role, the sessions,
+    /// those in a transaction, and the pooled shard sessions.
+    fn route_counts(&self) -> Vec<(String, String, usize, usize, usize)> {
+        Vec::new()
+    }
+    /// The client statistics, as the API lists them.
+    fn clients(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// In the process that stays: `database` was dropped, its sessions here
+    /// are ended.
+    fn database_ended(&self, _database: &str) {}
     /// In the process that took over: the drained one's last counts, to
     /// add to its own.
     fn handover_import(&self, _state: Vec<u8>) -> BoxFuture<'_, ()> {
@@ -177,7 +209,8 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Serves the API until the process ends.
+/// Serves the API until its task is aborted: requests accepted by then are
+/// answered all the same.
 pub async fn serve(
     shared: Arc<Shared>,
     addr: std::net::SocketAddr,
@@ -200,12 +233,31 @@ pub async fn serve(
         let Ok((mut s, peer)) = listener.accept().await else { continue };
         let ctx = ctx.clone();
         let ext = ext.clone();
+        let open = ctx.shared.drain.api_connection();
         tokio::spawn(async move {
+            let _open = open;
             // What an answer of the SQL endpoint takes, until it is written.
             let mut held = None;
-            let reply = match read_request(&mut s).await {
+            let read = read_request(&mut s).await;
+            // `Some(None)`: read when the store was being closed for the
+            // process that takes over, which is asked the next time.
+            let on_store = match &read {
+                Ok(req) if !is_sql_path(&req.path) => Some(ctx.shared.drain.store_request()),
+                _ => None,
+            };
+            let reply = match read {
+                Ok(_) if matches!(on_store, Some(None)) => {
+                    (503, json!({ "error": "the gateway is handing over to a new process; ask again" }))
+                }
                 Ok(req) => {
-                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
+                    let mut r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
+                    if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
+                        // Whatever became of it, a part of it may be done.
+                        let secret = req.path.contains("/roles/") || req.path.trim_end_matches('/').ends_with("/password");
+                        if !crate::linger::confirm(&ctx.shared, secret).await {
+                            r = (502, json!({ "error": "done here, but the process this one took over from neither answers nor ends, and may still serve sessions as before: end it, then repeat the request", "answer": r.1 }));
+                        }
+                    }
                     if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
                         // `actor @ peer: detail`, read apart again by GET /v1/audit.
@@ -229,6 +281,7 @@ pub async fn serve(
                 }
                 Err((status, msg)) => (status, json!({ "error": msg })),
             };
+            drop(on_store);
             let status = reply.0;
             let body = reply.1.to_string();
             drop(reply);
@@ -246,6 +299,8 @@ pub async fn serve(
                 405 => "Method Not Allowed",
                 409 => "Conflict",
                 412 => "Precondition Failed",
+                501 => "Not Implemented",
+                504 => "Gateway Timeout",
                 413 => "Payload Too Large",
                 _ => "Error",
             };
@@ -344,6 +399,186 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
 
+pub(crate) fn running_json<'a>(running: impl Iterator<Item = &'a crate::state::Running>) -> Value {
+    running.map(|r| json!({ "database": r.database, "role": r.role, "ms": r.ms })).collect::<Vec<_>>().into()
+}
+
+/// How long a shard may take over one of a hold's own questions.
+const HOLD_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A connection to `shard` that has said Hello, for an operator's request
+/// that is no session's.
+async fn greeted(shared: &Shared, shard: u32) -> Result<rastcp::mux::MuxClient, String> {
+    use rasterizeddb_router::rshard::{Request, Response};
+    let map = shared.map.get();
+    let addr = map.shard(shard).map(|s| s.addr.clone()).ok_or_else(|| format!("shard {shard} is not in the map"))?;
+    let client = crate::core::build_client(shared, &addr)?;
+    client.connect().await.map_err(|e| e.to_string())?;
+    let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() }.encode();
+    let bytes = client.send(&hello).await.map_err(|e| e.to_string())?;
+    crate::meter::record_unmetered(hello.len(), hello.len(), bytes.len(), bytes.len());
+    match Response::decode(&bytes)? {
+        Response::HelloOk { .. } => Ok(client),
+        Response::Refused(r) => Err(r.message),
+        other => Err(format!("answered Hello with kind {:#04x}", other.kind())),
+    }
+}
+
+/// Which run of its shard answers on `client`.
+enum Run {
+    Is(u64),
+    /// The shard does not say (before 1.2.10).
+    Unknown,
+    /// It is stopping: nothing more is sent on this connection.
+    Stopping,
+}
+
+async fn shard_run(client: &rastcp::mux::MuxClient) -> Result<Run, String> {
+    use rasterizeddb_router::rshard::{self, Request, Response};
+    let ask = Request::ShardRun.encode();
+    let bytes = client.send(&ask).await.map_err(|e| e.to_string())?;
+    crate::meter::record_unmetered(ask.len(), ask.len(), bytes.len(), bytes.len());
+    match Response::decode(&bytes)? {
+        Response::Run { run } => Ok(Run::Is(run)),
+        Response::Refused(r) if r.sqlstate == rshard::PROTOCOL => Ok(Run::Unknown),
+        Response::Refused(r) if r.sqlstate == rshard::STOPPING => Ok(Run::Stopping),
+        Response::Refused(r) => Err(r.message),
+        other => Err(format!("answered with kind {:#04x}", other.kind())),
+    }
+}
+
+/// Ends the hold `hold` of `shard` once another run of it answers than the
+/// one it was placed on. A connection that is lost says nothing: the number
+/// does. Ends with the hold.
+async fn release_when_restarted(shared: Arc<Shared>, shard: u32, hold: u64) {
+    let mut client: Option<rastcp::mux::MuxClient> = None;
+    // Told that the shard stops: this connection is its to close.
+    let mut stopping: Option<std::time::Instant> = None;
+    while shared.holds.in_force(shard, hold) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let (Some(since), Some(c)) = (stopping, &client)
+            && c.is_connected()
+            && since.elapsed() < HOLD_STEP
+        {
+            continue;
+        }
+        if stopping.take().is_some() {
+            client = None;
+        }
+        let asked = async {
+            let c = match client.take() {
+                Some(c) => c,
+                None => greeted(&shared, shard).await?,
+            };
+            let run = shard_run(&c).await?;
+            Ok::<_, String>((c, run))
+        };
+        let Ok(Ok((c, run))) = tokio::time::timeout(HOLD_STEP, asked).await else { continue };
+        client = Some(c);
+        match run {
+            Run::Is(run) if shared.holds.restarted(shard, hold, run) => {
+                log::info!("shard {shard} was restarted and answers: its hold ends");
+                return;
+            }
+            Run::Is(_) => {}
+            // Restarted as an older version: the hold ends at its time, or
+            // when it is deleted.
+            Run::Unknown => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            Run::Stopping => stopping = Some(std::time::Instant::now()),
+        }
+    }
+}
+
+/// Has the shards cancel what runs in these sessions of theirs (a client's
+/// cancel request that came to the process that took over).
+#[cfg(unix)]
+pub(crate) async fn cancel_on_shards(shared: &Shared, targets: Vec<(u32, u64)>) {
+    use rasterizeddb_router::rshard::Request;
+    for (shard, backend_key) in targets {
+        let ask = async {
+            let c = greeted(shared, shard).await?;
+            c.send(&Request::Cancel { backend_key }.encode()).await.map_err(|e| e.to_string())
+        };
+        let _ = tokio::time::timeout(HOLD_STEP, ask).await;
+    }
+}
+
+/// Has the shards stop what the sessions of `ended` run there. One that
+/// began something else meanwhile is left alone.
+pub(crate) async fn stop_statements(shared: &Shared, ended: &[(crate::state::Running, Arc<crate::state::Work>)]) {
+    use rasterizeddb_router::rshard::Request;
+    let mut clients: std::collections::HashMap<u32, Option<rastcp::mux::MuxClient>> = Default::default();
+    for (_, work) in ended {
+        for (shard, backend_key) in work.targets() {
+            let client = match clients.entry(shard) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let made = tokio::time::timeout(HOLD_STEP, greeted(shared, shard)).await;
+                    e.insert(made.ok().and_then(Result::ok))
+                }
+            };
+            let Some(c) = client else { continue };
+            if work.is_ended() {
+                let ask = Request::Cancel { backend_key }.encode();
+                if !matches!(tokio::time::timeout(HOLD_STEP, c.send(&ask)).await, Ok(Ok(_))) {
+                    // Not waited for again.
+                    *client = None;
+                }
+            }
+        }
+    }
+}
+
+/// What a hold of `shard` waits for now, in this process and in the one it
+/// took over from while that one lives. When that one does not answer it may
+/// run anything there, and counts as one more that is busy.
+async fn hold_status(shared: &Shared, shard: u32) -> Value {
+    use crate::linger::{self, Old};
+    let old = linger::ask(shared, linger::Ask { shard: Some(shard), clients: false }, linger::ANSWER).await;
+    let there = old.on_shard(shard);
+    let count = |k: &str| there.and_then(|t| t[k].as_u64()).unwrap_or(0) as usize;
+    let unknown = there.is_none() && !matches!(old, Old::None);
+    let (left, busy, waiting) = shared.holds.status(shard);
+    let mut oldest = match running_json(shared.holds.oldest(shard, 10).iter()) {
+        Value::Array(all) => all,
+        _ => Vec::new(),
+    };
+    oldest.extend(there.and_then(|t| t["oldest"].as_array()).into_iter().flatten().cloned());
+    oldest.sort_by_key(|r| std::cmp::Reverse(r["ms"].as_u64()));
+    oldest.truncate(10);
+    // Null when it is not known: shards are not asked what a session holds, or
+    // the other process does not say.
+    let there_too = if matches!(old, Old::None) { Some(0) } else { there.and_then(|t| t["pinned"].as_u64()) };
+    let pinned = there_too.filter(|_| shared.cfg.end_lost_sessions).map(|n| shared.drain.pinned_to(shard) as u64 + n);
+    let mut status = json!({
+        "shard": shard,
+        "held": left.is_some(),
+        "ms_left": left.map_or(0, |d| d.as_millis() as u64),
+        "busy": busy + count("busy") + usize::from(unknown),
+        "waiting": waiting + count("waiting"),
+        "counted": shared.cfg.shard_hold,
+        "until_restarted": shared.holds.ends_with_restart(shard),
+        "forwarded": shared.drain.forwarded_to(shard) + count("forwarded"),
+        "pinned": pinned,
+        "oldest": oldest,
+    });
+    if let Some(old) = old.shown(!unknown) {
+        status["old_process"] = old;
+    }
+    status
+}
+
+/// How long `prepare-stop` waits for the shard. The shard bounds its own work
+/// (60 s unless it is set otherwise), so the default is met only by one that
+/// does not answer at all.
+fn prepare_limit(body: &Value) -> Result<std::time::Duration, String> {
+    let secs = match body.get("timeout_secs") {
+        None | Some(Value::Null) => 90,
+        Some(v) => v.as_u64().filter(|n| (1..=600).contains(n)).ok_or("timeout_secs is 1 to 600")?,
+    };
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 /// Whether `path` is the SQL endpoint's (`/v1/sql`, a trailing slash or not).
 fn is_sql_path(path: &str) -> bool {
     path.trim_end_matches('/') == "/v1/sql"
@@ -434,6 +669,22 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             }
             edit_map(ctx, |m| m.without_shard(id), None).await
         }
+        // The process this one took over from, while it stays (linger.rs).
+        ("GET", ["v1", "handover"]) => (200, crate::linger::status(&ctx.shared).await),
+        ("POST", ["v1", "handover", "drain"]) => {
+            let spread = match body.get("spread_secs") {
+                None | Some(Value::Null) => 0,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= 86_400 => n,
+                    _ => return (400, json!({ "error": "spread_secs is 0 to 86400" })),
+                },
+            };
+            if ctx.shared.drain.old_process().is_none() {
+                return (409, json!({ "error": "there is no process that this one took over from" }));
+            }
+            ctx.shared.drain.elsewhere.leave(std::time::Duration::from_secs(spread));
+            (200, crate::linger::status(&ctx.shared).await)
+        }
         ("GET", ["v1", "overview"]) => overview(ctx).await,
         // A shard held for a planned restart (`state::Holds`).
         (m @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "hold"]) => match shard_addr(ctx, id) {
@@ -448,8 +699,30 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                         if secs == 0 || secs > crate::state::Holds::MAX.as_secs() {
                             return (400, json!({ "error": format!("secs is 1 to {}", crate::state::Holds::MAX.as_secs()) }));
                         }
-                        holds.hold(id, std::time::Duration::from_secs(secs));
+                        let time = std::time::Duration::from_secs(secs);
+                        let asked = |field: &str| body.get(field).and_then(Value::as_bool).unwrap_or(false);
+                        if asked("renew") {
+                            if !holds.renew(id, time) {
+                                return (409, json!({ "error": format!("shard {id} is not held: a hold that ended is not renewed"), "held": false }));
+                            }
+                            return (200, hold_status(&ctx.shared, id).await);
+                        }
+                        let hold = holds.hold(id, time);
                         log::info!("shard {id} is held for {secs} s: statements that would start on it wait");
+                        if asked("until_restarted") {
+                            let run = async {
+                                let c = greeted(&ctx.shared, id).await?;
+                                shard_run(&c).await
+                            };
+                            match tokio::time::timeout(HOLD_STEP, run).await {
+                                Ok(Ok(Run::Is(run))) => {
+                                    holds.until_restarted(id, hold, run);
+                                    tokio::spawn(release_when_restarted(ctx.shared.clone(), id, hold));
+                                }
+                                // The status says that it does not.
+                                _ => log::warn!("shard {id} does not say which run of it answers: its hold ends when it is deleted, or after {secs} s"),
+                            }
+                        }
                     }
                     "DELETE" => {
                         if holds.release(id) {
@@ -458,11 +731,48 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                     }
                     _ => {}
                 }
-                let (left, busy, waiting) = holds.status(id);
-                (200, json!({ "shard": id, "held": left.is_some(), "ms_left": left.map_or(0, |d| d.as_millis() as u64), "busy": busy, "waiting": waiting, "counted": ctx.shared.cfg.shard_hold }))
+                (200, hold_status(&ctx.shared, id).await)
             }
             Err(r) => r,
         },
+        // What a hold waits for, ended: only ever by the operator's word.
+        ("POST", ["v1", "shards", id, "end-transactions"]) => match shard_addr(ctx, id) {
+            Ok((id, _)) => {
+                if !ctx.shared.cfg.shard_hold {
+                    return (409, json!({ "error": "shard_hold is off in this gateway's configuration" }));
+                }
+                let Some(secs) = body.get("older_than_secs").and_then(Value::as_u64) else {
+                    return (400, json!({ "error": "older_than_secs is needed: a number of seconds" }));
+                };
+                let ended = ctx.shared.holds.end(id, std::time::Duration::from_secs(secs));
+                let (there, more) = crate::linger::end_transactions(&ctx.shared, id, secs).await;
+                log::warn!("shard {id}: {} transaction(s) open for {secs} s or longer are ended", ended.len() + there);
+                stop_statements(&ctx.shared, &ended).await;
+                let mut sessions = match running_json(ended.iter().take(10).map(|(r, _)| r)) {
+                    Value::Array(all) => all,
+                    _ => Vec::new(),
+                };
+                sessions.extend(more);
+                sessions.truncate(10);
+                (200, json!({ "shard": id, "ended": ended.len() + there, "sessions": sessions }))
+            }
+            Err(r) => r,
+        },
+        // The slow part of the shard's stop, done while it serves.
+        ("POST", ["v1", "shards", id, "prepare-stop"]) => {
+            let limit = match prepare_limit(&body) {
+                Ok(limit) => limit,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            match tokio::time::timeout(limit, shard_view(ctx, id, "", "SELECT rdb_prepare_restart()")).await {
+                Ok((502, v)) if v["error"].as_str().is_some_and(|e| e.contains(": 42883: ")) => {
+                    (501, json!({ "error": format!("shard {id} cannot prepare its stop: it is older than 1.2.10") }))
+                }
+                Ok(r) => r,
+                // The shard goes on with it: its stop does what is left.
+                Err(_) => (504, json!({ "error": format!("shard {id} has not prepared its stop in {} s; it goes on, and its stop does what is left by then", limit.as_secs()) })),
+            }
+        }
         ("GET", ["v1", "shards", id, "status"]) => match shard_addr(ctx, id) {
             Ok((id, addr)) => (200, shard_status(ctx, id, &addr).await),
             Err(r) => r,
@@ -1188,9 +1498,24 @@ async fn forwards_api(ctx: &ApiContext, method: &str, rest: &[&str], body: &Valu
         ("DELETE", [port]) => {
             let Ok(port) = port.parse::<u16>() else { return (400, json!({ "error": "the port is a number" })) };
             let _ = ctx.store.run(&format!("DELETE FROM gateway_forwards WHERE port = {port}")).await;
-            (200, json!({ "port": port, "closed": crate::forward::stop(port) }))
+            (200, json!({ "port": port, "closed": crate::forward::stop(&ctx.shared, port) }))
         }
         _ => (404, json!({ "error": "no such path" })),
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_is_prepared_within_a_time() {
+        let of = |body: Value| prepare_limit(&body).map(|d| d.as_secs());
+        assert_eq!((of(Value::Null), of(json!({})), of(json!({ "timeout_secs": null }))), (Ok(90), Ok(90), Ok(90)));
+        assert_eq!((of(json!({ "timeout_secs": 1 })), of(json!({ "timeout_secs": 600 }))), (Ok(1), Ok(600)));
+        for bad in [json!(0), json!(601), json!(-1), json!("5")] {
+            assert!(of(json!({ "timeout_secs": bad })).is_err());
+        }
     }
 }
 
@@ -1382,7 +1707,7 @@ mod forward_tests {
         // A restart: every stored forward in its stored mode.
         store.run(&format!("INSERT INTO gateway_forwards (port, target, label, updated_at, tls) VALUES ({bad}, '{redis}', '', 1, 'opportunistic')")).await.unwrap();
         for p in [old, term, pass, bad] {
-            forward::stop(p);
+            forward::stop(&kit.shared, p);
         }
         forward::restore(&store, &kit.shared).await;
         assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), Some(TlsMode::Terminate), Some(TlsMode::Passthrough), None], "a mode this gateway does not know is not opened");
@@ -1391,7 +1716,7 @@ mod forward_tests {
         // The same store under a gateway without a certificate: the
         // terminate forward is not opened, and not as pass-through either.
         for p in [old, term, pass] {
-            forward::stop(p);
+            forward::stop(&kit.shared, p);
         }
         forward::restore(&store, &bare.shared).await;
         assert_eq!([old, term, pass, bad].map(open_mode), [Some(TlsMode::Passthrough), None, Some(TlsMode::Passthrough), None]);
@@ -1400,7 +1725,7 @@ mod forward_tests {
         let (s, v) = forwards_api(ctx, "DELETE", &[&pass.to_string()], &Value::Null).await;
         assert_eq!((s, v["closed"].as_bool()), (200, Some(true)));
         assert_eq!(stored(&store).await.len(), 3);
-        forward::stop(old);
+        forward::stop(&bare.shared, old);
         assert!(shard.accepted() > 0);
         drop(store);
     }

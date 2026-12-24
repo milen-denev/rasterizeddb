@@ -70,7 +70,10 @@ the file. A dash in a key means the same as an underscore.
 | `auth_cache_secs` | `60` | How long role keys fetched from a shard are kept. They serve only a login whose shard does not answer within a second: every other login asks the shard. |
 | `admin` | off | `host:port` for `GET /metrics` (Prometheus text) and a plain-text dump of `SHOW GATEWAY`. |
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
-| `drain_secs` | `30` | How long a SIGTERM drain waits for open sessions. |
+| `drain_secs` | `30` | How long a drain (SIGTERM, or a handover) waits for what is still open: PostgreSQL and native sessions, Redis connections, API requests and, at a handover, forwarded connections. What is left then is closed, sessions with `57P01`. |
+| `handover_store_wait_secs` | `120` | At a handover, how long the new process waits for the running one to close the configuration store, from that one's last sign of life (every 5 s since 1.2.10). |
+| `handover_linger_secs` | `3600` | After a handover, how long the old process keeps the sessions it has (Unix, 1.2.10 on both sides). `0`: it drains at once. |
+| `handover_linger_spread_secs` | `300` | Over how long it closes its idle sessions after that, a few at a time. |
 | `shard_timeout_ms` | `0` (none) | A request timeout towards shards. |
 | `shard_statement_timeout_secs` | `900` | How long one statement waits for its shard's answer. Past it the gateway cancels the statement on the shard, closes that session there, frees its turn under `database_max_in_flight` and answers `57014` (inside a transaction the session ends: its outcome is unknown). A native session is closed: a query running there ends, and a write is finished within the shard's own limits (its `statement_timeout`; 60 seconds for a tenant's that has none). `0`: no limit. |
 | `server_version` | `17.0` | What clients see in `server_version`. |
@@ -80,6 +83,7 @@ the file. A dash in a key means the same as an underscore.
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
 | `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
+| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.2.10. |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -92,7 +96,8 @@ A new process binds the same port next to the old one (`SO_REUSEPORT`).
 When the old process gets SIGTERM it stops accepting connections. Each
 session that is idle then closes with `57P01`, and each session inside a
 transaction closes when its transaction ends. Whatever is still open after
-`drain_secs` is closed.
+`drain_secs` is closed with `57P01`. A second SIGTERM closes everything at
+once: the process is gone within 2 seconds.
 
 #### Handing over to a new binary (`SIGUSR2`, Unix)
 
@@ -107,30 +112,95 @@ kill -USR2 <gateway pid>                                                       #
 ```
 
 The running gateway starts the program it was started as, with its own
-arguments, and passes it the listening sockets of every `listen` address. They
-are the same kernel sockets, so a connection that arrives during the
-handover waits in the queue and is accepted by the new process: none is
-refused or reset. Once the new process serves, the old one stops accepting
-and drains as it does on SIGTERM (`drain_secs`), then exits 0.
+arguments, and passes it every TCP socket it listens on: SQL, native, admin,
+API, KV and the forwarded ports. They are the same kernel sockets, so a
+connection that arrives during the handover waits in the queue and is
+accepted by the new process: none is refused or reset. Once the new process
+serves, the old one stops accepting, lets whoever it accepted finish logging
+in, and **keeps the sessions it has** for `handover_linger_secs` (an hour;
+see below). Then, or at once with `handover_linger_secs = 0`, it drains as it
+does on SIGTERM (`drain_secs`) and exits 0.
 
 - **The configuration store** is closed by the old process and opened by
-  the new one during the handover. The configuration API takes no
-  connections for that moment; SQL sessions are not affected.
+  the new one during the handover. Connections to the configuration API
+  wait for that moment (a request read just then is answered `503`); SQL
+  sessions are not affected.
+- **What the new process is configured with is read first**: the map, the
+  certificates and the token and salt files. If one does not load, the
+  running gateway has given nothing up. `rasterizeddb_gateway --check-config
+  <the same arguments>` does only that and exits 0 or 1. It does not open
+  the store, so it can run beside the gateway; settings kept in the store
+  are not checked.
 - **The traffic ledger** (enterprise) crosses with its unflushed counts.
 - **Under systemd** the old process names the new one as the unit's main
   process. The unit needs `NotifyAccess=main`; with a service manager and
   without it the handover is refused and the old process keeps serving. The
-  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it.
-- **If the new binary does not come up**, the old process keeps serving
-  and logs why. If it fails after the store was passed, the old process
-  drains and exits with an error, and the service manager restarts it.
-- **Not passed:** the admin, API, KV and native listeners and the
-  forwarded ports are bound again by the new process once the old one let
-  them go, so those refuse connections for a moment, and forwarded
-  connections end as at a restart. A relay gateway takes no handover.
+  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it. On Linux
+  the new process is systemd's own child, so systemd sees it end and starts
+  the service again (`Restart=`).
+- **If the new process fails**, at any point before it serves, it is ended,
+  the old one opens its store and its API again if it had closed them, keeps
+  serving and logs why (`handover refused, still serving`). Only if the store
+  does not open again does it drain and exit with an error, for the service
+  manager to start the service.
+- **If the new process dies while the old one still drains**, the old one
+  closes what it has left (`57P01`) and exits with an error within 2 seconds.
+- **While an old process lives that cannot be asked** (it only drains, or
+  does not answer), the new one says so: `GET /v1/shards/{id}/hold` counts one
+  more `busy` and has `"old_process": {"pid", "known": false}`, and a route is
+  not `drained` (enterprise). Another handover waits for the old process to
+  end.
+- **Forwarded connections** are relayed by the old process for as long as it
+  lives. A relay gateway takes no handover.
+- **From and to 1.2.7 to 1.2.9** the handover passes the SQL listeners only;
+  the other listeners refuse connections for a moment.
 - `rasterizeddb_gateway --supports handover` exits 0 on a build that has
-  this. Ask the *running* binary before signalling: an older one is killed
-  by SIGUSR2. The cloud update agent does, and restarts the unit otherwise.
+  this (`handover-link`: as of 1.2.10, `check-config`). Ask the *running*
+  binary before signalling: an older one is killed by SIGUSR2. The cloud
+  update agent does, and restarts the unit otherwise.
+
+##### Sessions that stay (`handover_linger_secs`, since 1.2.10)
+
+After a handover both processes run: new connections go to the new one, and
+the old one serves the sessions it had until their clients close them. A
+client that keeps a connection for hours notices nothing of the update.
+
+- **When the time is over** the old process closes its idle sessions a few at
+  a time over `handover_linger_spread_secs` (`57P01`), so that a fleet of
+  clients does not log in at one moment. A session in a transaction ends with
+  it, and has `drain_secs` after that.
+- **The new process answers for both.** What is changed through its API holds
+  for the old one's sessions too, and is answered once it does: routes, the
+  firewall, limits, link compression, holds, ended transactions, a dropped
+  database, a closed port forward. `busy`, `waiting`, `pinned` and `oldest` of a hold, a route's sessions and
+  `drained`, and a database's sessions are sums over both. A database's
+  session cap counts both; statements in flight and `max_sessions` are
+  counted by each process for itself. A client's cancel request reaches its
+  session wherever it is. `GET /v1/clients` lists the clients of both, one
+  with sessions on both twice; `SHOW GATEWAY`, `SHOW CLIENT STATS` and the
+  metrics endpoint tell of the process that answers alone.
+- **An old process that does not answer** within 5 seconds is killed when the
+  change takes something away (a dropped database, a changed or removed
+  route, a closed port forward, a firewall rule, a role or a password): its sessions must not go on
+  under the old rules. If their connection breaks otherwise, the old process
+  drains at once.
+- `GET /v1/handover` shows the two: `{"pid", "version", "old_process":
+  {"pid", "known", "version", "sessions", "leaving", "ms_left"}}`,
+  `old_process` null when there is none. `POST /v1/handover/drain
+  {"spread_secs"?: 0}` ends the old one now, idle sessions over that many
+  seconds: use it when the update must reach everyone, as a security fix.
+- **A stop of the service** (SIGTERM) drains both processes, each within
+  `drain_secs`; the new one waits for the old one. If the new process dies,
+  the old one closes what it has left and exits, for the service manager to
+  start the service.
+- **One old process at a time**: another handover ends the one before it
+  first, which takes up to `drain_secs`.
+- **It costs memory**: a second process, 40 to 60 MB with few connections,
+  and each has limits of its own (`large_message_memory`).
+- The new process's settings count. A build without the configuration API, and
+  1.2.9 and earlier on either side, drain at once.
+- `rasterizeddb_gateway --supports handover-linger` exits 0 on a build that
+  has this.
 
 #### Restarting a shard under its clients
 
@@ -141,12 +211,30 @@ change) from dropped statements into a pause:
   waits for it. This alone covers a restart nobody announced: sessions stay
   connected and statements outside a transaction wait, then run. A
   transaction that was open on the shard is lost.
+- **`session_state_lost = end`** (the default) decides what a session is
+  afterwards. The gateway gives its next shard session what the client's had:
+  - its settings, as they were in force after its last transaction, whether
+    `SET`, `set_config` or a function made them, `SET ROLE` included;
+  - its SQL `PREPARE`d statements, on the shard they were made on.
+
+  A temporary table, a session advisory lock and a `WITH HOLD` cursor cannot
+  be given again. A session that has one is ended with `57P01`, at once also
+  when it is idle, and so is one whose settings or prepared statements the
+  shard no longer accepts, or that `session_memory` had no room for. It
+  connects again and starts anew, instead of finding that a table it made does
+  not exist or that a lock it relies on is another's. A native connection is
+  closed likewise; its protocol says nothing between two requests, so only one
+  that sends a request first reads the reason. `sessions_with_state` and
+  `sessions_state_lost` on the admin endpoint count these sessions of the
+  PostgreSQL front end. `currval` before the first `nextval` is an error
+  (`55000`), as in a new session. A shard of 1.2.9 or older tells nothing: its
+  sessions go on as with `keep`.
 - **`shard_hold = on`** and the hold, for a planned restart that breaks no
   transaction:
 
   ```
   PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
-  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting"}
+  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded", "pinned"}
   DELETE /v1/shards/{id}/hold                   # release
   ```
 
@@ -165,13 +253,55 @@ change) from dropped statements into a pause:
   `busy` counts the sessions locked to the shard (per-user shards,
   `fixed_shard`) and every session routed by statement.
 
+  Since 1.2.10:
+
+  - `{"secs": 60, "until_restarted": true}` ends the hold by itself once
+    the shard was restarted and answers: it draws a number at each start,
+    and a gateway asks for it every 50 ms. A connection that is only lost
+    ends no hold. `until_restarted` in the status says whether it is so; a
+    shard before 1.2.10 has no such number, and the hold ends at its time or
+    when it is deleted.
+  - `{"secs": 60, "renew": true}` makes the hold in force last that long
+    from now, and answers `409` when there is none. (A plain `PUT` places a
+    new one, which would stop the clients of a shard that is back.)
+  - `oldest` lists up to ten of the transactions and statements the hold
+    waits for, `{"database", "role", "ms"}`, the oldest first; `forwarded`
+    counts the forwarded connections that the restart will end.
+  - `pinned` counts the sessions that the restart will end though the hold does
+    not wait for them: they have a temporary table, a session advisory lock or
+    a `WITH HOLD` cursor on the shard (`session_state_lost`). It is null when
+    the gateway does not know: with `session_state_lost = keep`, or while the
+    process it took over from does not answer. A shard before 1.2.10 tells
+    nothing, and none of its sessions are counted.
+  - `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends the
+    sessions whose transaction, or single statement, has run that long. A
+    statement that runs is cancelled on the shard, what is open is rolled
+    back, and the client is told `57P01`; a statement that was all its
+    session ran is only cancelled (`57014`) and the session goes on. The
+    gateway never does this by itself.
+  - `POST /v1/shards/{id}/prepare-stop` runs `SELECT rdb_prepare_restart()`
+    on the shard: the slow part of its stop, done before the hold while it
+    still serves. It answers when that is done, `501` from a shard that
+    cannot, and `504` when it is not done after `{"timeout_secs": 90}` (1 to
+    600, 90 when it is not given). The shard goes on with it then, and its
+    stop does what is left.
+  - While a shard is held and nothing runs on it, the gateway tells it that
+    its connections are at rest. A stop then does not wait for them (up to
+    0.4 s before). Notifications (`LISTEN`) are not read from a held shard;
+    they are when it is back.
+  - A hold does not outlive a handover of the gateway: the new process has
+    none. Hold after it, not before.
+
 Port forwards (MySQL, SQL Server, Redis, the broker, Kafka, AMQP, MQTT:
 `/v1/forwards`) carry a client's TCP connection to the shard as it is, so
 a connection open through one ends when the shard stops, as a direct one
 would. New connections do not fail: while the shard is held, a new
 forwarded connection waits for the hold to end before the shard is
 dialled, and with `shard_down_wait_secs` a dial the restarting shard
-refuses is tried again until it answers. Open forwarded connections are
+refuses is tried again until it answers. `DELETE /v1/forwards/{port}`, and a
+`PUT` that gives the port another target or `tls` mode, close the
+connections open through it, also those that a process before this one still
+has after a handover. Open forwarded connections are
 not counted in `busy`: a consumer or a subscriber keeps its connection for
 hours, and counting it would keep a hold from ever reaching zero.
 
@@ -193,10 +323,15 @@ seen. A gateway restarted with an older map refuses to start.
 
 #### Gateways and shards of different versions
 
-For 1.2.10, update the shards first and the gateways last, one at a time:
-a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway
-passes on. A gateway
-from 1.2.10 on tells the shard which credentials a login was checked
+Update one at a time, and one kind after the other. Either order is safe:
+in none of the mixed pairs that were tried did a statement fail that works
+with 1.2.9 on both sides. What differs is when a fault of 1.2.9 goes away:
+an `Execute` sent with `Flush` and not yet `Sync` outside a transaction (a
+pipeline) is refused with `0A000` until the *shard* is 1.2.10. So with
+clients that use pipelines update the shards first. To go back, take the
+opposite order.
+
+A gateway from 1.2.10 on tells the shard which credentials a login was checked
 against, and the shard checks that they are still the role's:
 
 | Gateway | Shard | What happens |
@@ -212,7 +347,8 @@ next asked for a session, which a restart causes. It ends with `57P01`.
 
 An older gateway does not start with a key it does not know. Before you go
 back to one, take the keys that are new out of its file and out of
-`/v1/settings`.
+`/v1/settings`. For the same reason, set a new key only when every gateway
+that reads the file has been updated.
 
 ## How a statement is routed
 
@@ -549,13 +685,13 @@ application name `rdb-sql-api`.
 |---|---|
 | `0A000` | No route key, or one statement or batch would reach two shards. Also features not available through the gateway: LISTEN/NOTIFY, the function-call protocol, replication connections. |
 | `42501` | A pinned role tried to change its routing. |
-| `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. |
+| `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. Also a COPY whose shard went away before its end: nothing of it was stored. |
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
-| `57P03` | A range kept being refused while it moved, past `retries`. |
+| `57P03` | The statement was refused more than `retries` times, while a range moved or its shard restarted. It did not run: send it again. |
 | `54000` | A fan-out result passed `gather_max_bytes`, a message or batch passed `max_message_bytes` or `max_batch_bytes`, or a session would keep more than `session_memory`. With `FATAL`: more notifications waited for the session than `listener_queue_memory`. |
 | `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement, or the database's sessions keep all that `database_session_memory` allows. Nothing was done. Try again. With `FATAL`, the clients of the database have too many large answers unread (`database_reply_memory`): the statement was stopped, and a write in it may have taken effect. Over the native protocol the same is an `ERROR` for a statement that has run: a write in it took effect. |
 | `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached, or the shard has no connection left for the database or the role. The login itself is refused: a login with a route opens its session on the shard before it is answered, so an idle client counts among its database's connections there, as at the shard's own port. With the shard away or held for a restart the login goes on, and the first statement opens the session. |
-| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). |
+| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). Also: the shard restarted, and the session's temporary tables, advisory locks or cursors went with it (`session_state_lost`). |
 
 These shard refusals are retried without the client seeing them, at most
 `retries` times, and only in autocommit or on a transaction's first
@@ -564,6 +700,16 @@ statement:
 - `RDB03` (the range moved): the map is refreshed first.
 - `57P03` (fenced): the retry waits briefly first.
 - A shard that lost the virtual session: a new session is opened.
+
+A session-level `SET`, a `RESET` and `DISCARD ALL` go the same way. A
+`DISCARD ALL` whose shard session is gone succeeds without one: there is
+nothing left to discard. A COPY's rows and a `COMMIT` are never sent again.
+
+At login, and over the native protocol in its answer to the request for
+notices, the gateway reports the parameter `rdb.refusals` as `exact`: its
+`57P03` always means that the statement did not run. Gateways before 1.2.10
+do not report it, and could answer `57P03` to a `DISCARD ALL` sent ahead of a
+statement that was then stored.
 
 ## The native front end
 

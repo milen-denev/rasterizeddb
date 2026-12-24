@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rastcp::error::RastcpError;
 use rastcp::session::ConnectionSetup;
@@ -83,20 +84,73 @@ pub(crate) const NOTICES_ANSWER: u8 = 5;
 /// client opens. Whatever the answer, the connection is used: a server that
 /// refuses it (one that predates notices) simply sends none.
 #[derive(Debug)]
-pub(crate) struct NoticesSetup;
+pub(crate) struct NoticesSetup {
+    refusals: Arc<Refusals>,
+}
+
+/// Whether the other side of one client connection promises that its `57P03`
+/// means nothing ran: a gateway says so (`rdb.refusals = exact`) in its answer
+/// to the request for notices, on each connection anew, since the next one may
+/// reach an older gateway.
+///
+/// The lowest bit is what the newest connection said; the rest counts the
+/// connections that did not say it. So a request whose answer finds the value
+/// it read before it was sent, with the bit set, ran on a connection that
+/// promised it, however often the connection was replaced in between.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals(AtomicU64);
+
+impl Refusals {
+    fn note(&self, exact: bool) {
+        let _ = self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            Some(if exact { now | 1 } else { (now & !1).wrapping_add(2) })
+        });
+    }
+
+    /// To be read before a request is sent, for [`Refusals::exact_since`].
+    pub(crate) fn mark(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether every connection since `mark` was read promised it.
+    pub(crate) fn exact_since(&self, mark: u64) -> bool {
+        mark & 1 == 1 && self.mark() == mark
+    }
+}
+
+/// Whether a simple-form answer (`\x04`, then PostgreSQL backend messages)
+/// holds the ParameterStatus `rdb.refusals = exact`.
+fn says_exact(answer: &[u8]) -> bool {
+    let Some((4, mut rest)) = answer.split_first().map(|(tag, rest)| (*tag, rest)) else {
+        return false;
+    };
+    while let Some((head, tail)) = rest.split_at_checked(5) {
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let Some((body, next)) = len.checked_sub(4).and_then(|len| tail.split_at_checked(len)) else {
+            return false;
+        };
+        if head[0] == b'S' && body == b"rdb.refusals\0exact\0" {
+            return true;
+        }
+        rest = next;
+    }
+    false
+}
 
 impl ConnectionSetup for NoticesSetup {
     fn request(&self) -> Vec<u8> {
         NOTICES_REQUEST.to_vec()
     }
 
-    fn accept(&self, _answer: &[u8]) -> std::result::Result<(), RastcpError> {
+    fn accept(&self, answer: &[u8]) -> std::result::Result<(), RastcpError> {
+        self.refusals.note(says_exact(answer));
         Ok(())
     }
 }
 
-pub(crate) fn setup() -> Arc<dyn ConnectionSetup> {
-    Arc::new(NoticesSetup)
+/// `refusals` learns what each connection opened with this setup promises.
+pub(crate) fn setup(refusals: Arc<Refusals>) -> Arc<dyn ConnectionSetup> {
+    Arc::new(NoticesSetup { refusals })
 }
 
 /// Splits the notices off the front of an answer: none, and the answer
@@ -150,6 +204,31 @@ mod tests {
         }
         out.extend_from_slice(answer);
         out
+    }
+
+    #[test]
+    fn exact_refusals_are_believed_of_the_connection_that_said_so() {
+        let mut exact = vec![4u8];
+        exact.extend_from_slice(b"Z\0\0\0\x05I");
+        assert!(!says_exact(&exact));
+        exact.extend_from_slice(b"S\0\0\0\x17rdb.refusals\0exact\0");
+        assert!(says_exact(&exact));
+        assert!(!says_exact(&exact[..exact.len() - 1]), "cut short");
+        assert!(!says_exact(b"\x03no"));
+        assert!(!says_exact(b"\x04S\0\0\0\x02x"), "a length below its own size");
+        assert!(!says_exact(&[]));
+
+        let refusals = Refusals::default();
+        let unknown = refusals.mark();
+        assert!(!refusals.exact_since(unknown));
+        refusals.note(true);
+        assert!(!refusals.exact_since(unknown), "sent before the promise");
+        let promised = refusals.mark();
+        refusals.note(true);
+        assert!(refusals.exact_since(promised), "the next connection promised it too");
+        refusals.note(false);
+        refusals.note(true);
+        assert!(!refusals.exact_since(promised), "one in between did not");
     }
 
     #[test]

@@ -31,6 +31,7 @@ internal sealed class ConnectionSettings
     public readonly long IdleLifetimeMs;
     public readonly long KeepaliveMs;
     public readonly long IdleReconnectMs;
+    public readonly bool CheckConnection;
     public readonly int MaxMessageSize;
     public readonly bool Notices;
 
@@ -99,6 +100,7 @@ internal sealed class ConnectionSettings
         IdleLifetimeMs = Math.Max(1, b.ConnectionIdleLifetime) * 1000L;
         KeepaliveMs = Math.Max(0, b.Keepalive) * 1000L;
         IdleReconnectMs = Math.Max(0, b.IdleReconnect) * 1000L;
+        CheckConnection = b.CheckConnection;
         MaxMessageSize = Math.Max(1024, b.MaxMessageSize);
         Notices = b.Notices;
 

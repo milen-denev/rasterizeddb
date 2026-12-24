@@ -804,6 +804,10 @@ pub fn command_complete(out: &mut Vec<u8>, tag: &str) {
     put(out, b'C', &b);
 }
 
+/// What a client is told once a connection: `57P03` always means that the
+/// statement did not run (docs/gateway.md, Errors).
+pub const EXACT_REFUSALS: (&str, &str) = ("rdb.refusals", "exact");
+
 pub fn parameter_status(out: &mut Vec<u8>, k: &str, v: &str) {
     let mut b = Vec::with_capacity(k.len() + v.len() + 2);
     b.extend_from_slice(k.as_bytes());

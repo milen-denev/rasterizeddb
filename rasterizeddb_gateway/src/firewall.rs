@@ -425,6 +425,11 @@ pub fn load_at_start(store: Arc<rasterizeddb_client::Client>, rt: &tokio::runtim
             rt.spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    // Read meanwhile from a store opened again (a handover
+                    // that failed): this one is closed.
+                    if !global().is_unavailable() {
+                        return;
+                    }
                     match load(global(), &store).await {
                         Ok(n) => {
                             log::info!("firewall: the rules were read at last; {n} rule(s) in force");
