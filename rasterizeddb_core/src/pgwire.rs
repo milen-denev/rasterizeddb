@@ -8303,6 +8303,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::rql::set_branches::opening_branches(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::sql_scan::values_operands(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &catalog) {
         catalog = text;
     }
@@ -13807,6 +13810,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `INSERT INTO t (SELECT …)` and `CREATE TABLE t AS (SELECT …)`: the
     // query in parentheses, the same way (`sql_scan::source_query_parentheses`).
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `(a, b) = (VALUES (id, 7))`, as the SELECT it means: before the next
+    // pass, which reads one that names the row around it.
+    if let Some(text) = crate::core::sql_scan::values_operands(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `(SELECT cu.id)`: a subquery with no FROM, as its value
