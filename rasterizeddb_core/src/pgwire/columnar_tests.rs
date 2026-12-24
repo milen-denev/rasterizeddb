@@ -1146,8 +1146,8 @@ async fn the_data_platform_reads_of_a_column_only_table_answer_as_a_row_table() 
     // executor.
     let answered = crate::core::columnar::exec::ANSWERED.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert!(answered >= queries.len() as u64, "{answered} of {} answered by the columnar engine", queries.len());
-    // A row of a row comparison that is no comparison stays refused.
-    failed(&db, &mut s, "SELECT (ts, event_id) FROM se").await;
+    // A row of a row comparison that is no comparison is a value.
+    alike(&db, &mut s, "sr", &["se"], &["SELECT (ts, event_id) FROM {t} ORDER BY ts", "SELECT (event_count, message, net_src_ip) FROM {t} WHERE event_count = 3 ORDER BY ts LIMIT 5"]).await;
 }
 
 
