@@ -70,19 +70,67 @@ pub(super) async fn run(
     if crate::core::rql::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > generated::MAX_EXPRESSION_LEN {
         return Err(format!("a generation expression may be at most {} characters", generated::MAX_EXPRESSION_LEN));
     }
-    generated::parse_expression(&entry.expression, &schema.fields)
+    crate::core::rql::asked::note(&entry.written);
+    // (What asks more than its row, with values in the place of that.)
+    let stands = crate::core::rql::asked::stand_ins(database, entry.written.as_deref(), true, tx).await?;
+    if stands.is_some() && !repeated::applies_an_entry(database, tx) {
+        crate::core::rql::asked::may_be_declared(database, table)?;
+    }
+    generated::parse_expression(stands.as_deref().unwrap_or(&entry.expression), &schema.fields)
         .map_err(|e| format!("the generation expression of \"{column}\" cannot be compiled: {e}"))?;
     if *before == entry {
         return Ok(());
     }
-    Box::pin(keys_hold(database, table, schema, field, &entry.expression, tx)).await?;
-    Box::pin(rewrite_rows(database, table, tx, move |definition, versions| {
+    if let Some(what) = asks_of_it(database, schema, column) {
+        return Err(format!(
+            "0A000: ALTER COLUMN {column} SET EXPRESSION is not supported on \"{table}\" while {what} reads the column and calls a \
+             function that reads a table, or names the session: drop it, and add it back"
+        ));
+    }
+    // What it asks, for the rows there are.
+    let mut texts = Vec::new();
+    let mut _asked = Vec::new();
+    if let Some(written) = entry.written.as_deref().filter(|_| stands.is_some()) {
+        if repeated::repeats(database, table, tx) {
+            return Err(format!(
+                "0A000: ALTER COLUMN {column} SET EXPRESSION to a function that reads a table is not supported on \"{table}\" while it is \
+                 replicated: every node would ask for itself"
+            ));
+        }
+        let what = format!("generated column \"{column}\"");
+        if let Some((text, kept)) = crate::core::rql::asked::for_rows(database, table, &what, written, tx).await? {
+            texts.push((entry.column.clone(), text));
+            _asked = kept;
+        }
+    }
+    let said = texts.first().map_or(entry.expression.as_str(), |(_, text)| text.as_str());
+    Box::pin(keys_hold(database, table, schema, field, said, tx)).await?;
+    Box::pin(crate::core::rql::asked::filling(texts, rewrite_rows(database, table, tx, move |definition, versions| {
         if let Some(g) = definition.generated.iter_mut().find(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(&entry.column)) {
             *g = entry.clone();
         }
         Ok(versions)
-    }))
+    })))
     .await
+}
+
+/// The check, or the index over an expression, that reads `column` and asks
+/// more than its row (`rql::asked`): neither can be asked of the values the
+/// rewrite is about to give.
+fn asks_of_it(database: &Database, schema: &TableSchema, column: &str) -> Option<String> {
+    let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+    let reads = |text: &str| crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(column));
+    let asks = |expression: &str, written: &Option<String>| crate::core::rql::stored_calls::asks(database.id, expression, written.as_deref());
+    if let Some(c) = schema.checks.iter().find(|c| !c.is_deleted && !c.not_valid && c.either(reads) && asks(&c.expression, &c.written)) {
+        return Some(format!("check constraint \"{}\"", c.name));
+    }
+    let own = |g: &&GeneratedColumn| !g.is_deleted && !g.column.eq_ignore_ascii_case(column);
+    schema
+        .generated
+        .iter()
+        .filter(own)
+        .any(|g| g.either(reads) && asks(&g.expression, &g.written))
+        .then(|| "an index over an expression".to_string())
 }
 
 /// Asks of each foreign key that `field` of `table` is a side of whether it

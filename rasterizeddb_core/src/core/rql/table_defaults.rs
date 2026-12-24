@@ -43,6 +43,11 @@ pub(crate) fn may_ask_the_session() -> bool {
     MAY_ASK.load(Ordering::Relaxed)
 }
 
+/// Notes that a table opened here may ask the session.
+pub(super) fn may_ask_from_now_on() {
+    MAY_ASK.store(true, Ordering::Relaxed);
+}
+
 /// Whether `expression` names a value of the session, by itself or in the
 /// body of a function put in it.
 pub(crate) fn asks_the_session(expression: &str) -> bool {
@@ -298,7 +303,7 @@ fn session_type(expression: &str) -> Option<&'static str> {
 }
 
 /// Refuses what [`compute`] cannot run.
-fn answerable(database: &Database, expression: &str) -> Result<(), String> {
+pub(super) fn answerable(database: &Database, expression: &str) -> Result<(), String> {
     if opens(expression, &["WITH"]) {
         return Err(
             "0A000: a DEFAULT that calls a function whose body has a WITH clause is not supported: write the function \
@@ -332,6 +337,8 @@ pub(crate) struct Kept {
     /// The columns whose default the role was found to be allowed, and that
     /// default, with its queries where a policy holds one ([`Held::As`]).
     allowed: Vec<(String, String, Option<String>)>,
+    /// What the calls of a `CHECK` or a generated column gave (`rql::asked`).
+    pub(super) calls: super::asked::Calls,
 }
 
 impl Kept {
@@ -418,7 +425,7 @@ async fn compute(
 
 /// `item`, a select item, without the name a rewrite gave it: a function's
 /// call is answered under the function's.
-fn without_a_name(item: &str) -> &str {
+pub(super) fn without_a_name(item: &str) -> &str {
     match super::join::find_keyword(item, "AS", 0) {
         Some(at) => item[..at].trim_end(),
         None => item,
@@ -426,7 +433,7 @@ fn without_a_name(item: &str) -> &str {
 }
 
 /// `query`, that of `default`, with what it asks of the session in it.
-async fn with_session(database: &Arc<Database>, default: &ColumnDefault, query: String, tx: TxId) -> Result<String, String> {
+pub(super) async fn with_session(database: &Arc<Database>, default: &ColumnDefault, query: String, tx: TxId) -> Result<String, String> {
     if !asks_the_session(&query) {
         return Ok(query);
     }
@@ -481,7 +488,7 @@ async fn names_an_owner(database: &Arc<Database>, written: &str, tx: TxId) -> Re
 }
 
 /// `query` with the views it reads as their queries.
-async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
+pub(super) async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result<String, String> {
     use super::{functions, views};
     let tx = in_block(tx);
     let Some(expanded) = views::expand(database, &query, tx, views::ExpandOptions::default()).await.map_err(said)? else {
@@ -495,7 +502,7 @@ async fn with_views(database: &Arc<Database>, query: String, tx: TxId) -> Result
 
 /// Whether `default`, whose queries are `query`, has one value for every row
 /// a statement writes to `target` and to the tables `beside` it.
-fn same_for_every_row(database: &Database, target: &str, beside: &[String], default: &ColumnDefault, query: &str) -> bool {
+pub(super) fn same_for_every_row(database: &Database, target: &str, beside: &[String], default: &ColumnDefault, query: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     let draws = super::replicated_values::calls_volatile(query)
         || query.contains(crate::core::js::CALL_FUNCTION)
@@ -549,7 +556,7 @@ pub(crate) fn allowed<'a>(
 
 /// [`allowed`], and the queries of `default` with the policies of what they
 /// read in them; `None` where none holds the role.
-fn held_to_policies<'a>(
+pub(super) fn held_to_policies<'a>(
     database: &'a Arc<Database>,
     default: &'a ColumnDefault,
     tx: TxId,

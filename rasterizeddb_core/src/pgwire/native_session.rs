@@ -1402,6 +1402,22 @@ impl NativeSession {
                 _ => {}
             }
         }
+        // A write of a table whose checks or generated columns ask more than
+        // their row, or of one a foreign key's action reaches such a table
+        // from: of the session, and a row at a time.
+        if crate::core::rql::asked::any_declared() {
+            let head = upper_head.split_whitespace().next().unwrap_or("");
+            if matches!(head, "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH") {
+                for r in crate::core::rql::lock_set::relation_references(stmt) {
+                    if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare
+                        && (crate::core::rql::asked::of_table(database, &r.name)
+                            || super::trigger_exec::may_fire(database, stmt, &r.name).await)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         // A write that fires a trigger, of its own table or of one its foreign
         // keys' actions reach: the engine fires none.
         if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE) {

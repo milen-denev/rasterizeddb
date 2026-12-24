@@ -153,6 +153,10 @@ impl CheckConstraint {
 
         let (expression, written) = super::stored_calls::decode(field)
             .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
+        if raw[129 + 513] == 0 && written.is_some() {
+            super::table_defaults::may_ask_from_now_on();
+            super::asked::note(&written);
+        }
         Ok(CheckConstraint {
             name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,

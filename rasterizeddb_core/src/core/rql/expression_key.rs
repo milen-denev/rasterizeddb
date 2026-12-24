@@ -275,6 +275,16 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
         // client's text beside that (`stored_calls`), and is named after it.
         let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression))
             .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+        // One whose function reads a table is read with a NULL in the place of
+        // what it gives (`rql::asked`).
+        let resolved: std::borrow::Cow<'_, str> = match crate::core::rql::asked::stand_ins_now(database, expression) {
+            Ok(Some(text)) => text.into(),
+            Ok(None) => resolved,
+            Err(e) if e == crate::core::rql::asked::NOT_IMMUTABLE => {
+                return Err(format!("functions in index expression must be marked IMMUTABLE: {expression}"));
+            }
+            Err(e) => return Err(e.replace("a generated column", "a unique index")),
+        };
         let volatile = |text: &str| {
             crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
         };

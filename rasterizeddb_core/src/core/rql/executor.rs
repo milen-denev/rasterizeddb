@@ -8792,7 +8792,10 @@ impl AddedGenerated {
         let mut out = Vec::with_capacity(self.columns.len());
         for g in &self.columns {
             let Some(field) = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&g.column)) else { continue };
-            let expression = crate::core::session_zone::in_utc(|| crate::core::rql::generated::parse_expression(&g.expression, schema))
+            // (What it asks more than its row was asked before: `rql::asked`.)
+            let filled = crate::core::rql::asked::filled(&g.column);
+            let text = filled.as_deref().unwrap_or(&g.expression);
+            let expression = crate::core::session_zone::in_utc(|| crate::core::rql::generated::parse_expression(text, schema))
                 .map_err(|e| format!("could not compute the generated column \"{}\": {e}", g.column))?;
             let expression = if crate::core::rql::expr::static_type(&expression) == field.db_type {
                 expression
@@ -10481,6 +10484,13 @@ async fn retype_using(
     // column read as the transformed value.
     let transformed = format!("(({using})::{declared})");
     for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
+        if crate::core::rql::stored_calls::asks(database.id, &check.expression, check.written.as_deref()) {
+            return Err(format!(
+                "0A000: ALTER COLUMN {} TYPE {} USING: check constraint \"{}\", which reads the column, calls a function that reads a \
+                 table or names the session; drop the check, alter the column, and add the check back",
+                field.name, declared, check.name
+            ));
+        }
         let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
@@ -20355,11 +20365,15 @@ fn canonical_insert_column_list(
 /// arithmetic fold in between.
 ///
 /// `schema` is the target's, resolved once by the INSERT arm (slice B8b).
-fn supply_generated_values(
+///
+/// In two halves, this one and [`with_generated_values`]: what an expression
+/// asks of a table for these values is worked out between them (`rql::asked`).
+fn generated_inputs(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     schema: Option<&crate::core::row::schema::TableSchema>,
     database: &Arc<Database>,
-) -> Option<Result<crate::core::rql::lexer_s1::InsertRowData, String>> {
+    tx: TxId,
+) -> Option<Result<GeneratedInputs, String>> {
     let (fields, generated, defaults) = {
         let schema = schema?;
         if schema.generated.is_empty() {
@@ -20380,6 +20394,10 @@ fn supply_generated_values(
     // overruled. `DEFAULT` is the one spelling PostgreSQL allows, and it means
     // "compute it", so it is dropped rather than refused.
     let mut assignments = assignments;
+    // A node that repeats another's statement is given the values that one
+    // computed.
+    let repeated = database.replication.is_applying(tx);
+    let mut given: Vec<String> = Vec::new();
     for g in &generated {
         let Some(position) = assignments
             .iter()
@@ -20392,6 +20410,10 @@ fn supply_generated_values(
             .trim()
             .eq_ignore_ascii_case("DEFAULT")
         {
+            if repeated {
+                given.push(g.column.clone());
+                continue;
+            }
             return Some(Err(format!(
                 "cannot insert a non-DEFAULT value into column \"{}\": it is a generated column",
                 g.column
@@ -20461,8 +20483,36 @@ fn supply_generated_values(
         }
     }
 
+    Some(Ok(GeneratedInputs { fields, generated, values, supplied_defaults, given }))
+}
+
+/// What the generated columns of one row are computed from.
+struct GeneratedInputs {
+    fields: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
+    generated: Vec<crate::core::rql::generated::GeneratedColumn>,
+    /// Each column with its value.
+    values: Vec<(String, String)>,
+    /// The defaults among them that the statement leaves out.
+    supplied_defaults: Vec<(String, String)>,
+    /// The generated columns the statement has the values of.
+    given: Vec<String>,
+}
+
+/// `row_data` with the value of each generated column. `answered` are the
+/// texts of those whose expression asks more than the row.
+fn with_generated_values(
+    row_data: &crate::core::rql::lexer_s1::InsertRowData,
+    schema: Option<&crate::core::row::schema::TableSchema>,
+    database: &Arc<Database>,
+    inputs: GeneratedInputs,
+    answered: &[(String, String)],
+) -> Option<Result<crate::core::rql::lexer_s1::InsertRowData, String>> {
+    let GeneratedInputs { fields, generated, values, mut supplied_defaults, given } = inputs;
     let mut computed: Vec<(String, String)> = Vec::with_capacity(generated.len());
     for g in &generated {
+        if given.contains(&g.column) {
+            continue;
+        }
         // A collation's key companion (`__ci_x = __rdb_ci_key(x)`, its GUID
         // order's, …): the key of the column's value, made directly. Each
         // row's value was written into the expression's text and the text
@@ -20485,7 +20535,11 @@ fn supply_generated_values(
             None => {}
         }
         // Its functions as they are now (`stored_calls`).
-        let substituted = match g.current(Some(database.id)).and_then(|expression| substitute_columns(&expression, &values)) {
+        let expression = match answered.iter().find(|(column, _)| *column == g.column) {
+            Some((_, text)) => Ok(std::borrow::Cow::Borrowed(text.as_str())),
+            None => g.current(Some(database.id)),
+        };
+        let substituted = match expression.and_then(|expression| substitute_columns(&expression, &values)) {
             Ok(text) => text,
             Err(reason) => return Some(Err(reason)),
         };
@@ -20495,58 +20549,9 @@ fn supply_generated_values(
             .map(|f| f.db_type.clone())
             .unwrap_or(crate::core::db_type::DbType::STRING);
 
-        // Folded against an empty row: every column reference is gone, so what
-        // is left is a constant.
-        // At PostgreSQL's value and scale (`expr::eval_output`), so the
-        // insert below rounds a NUMERIC(p, s) column once from every digit
-        // and refuses for an unconstrained one what it cannot hold: through
-        // the engine's nine places `y NUMERIC GENERATED ALWAYS AS (x / 3)`
-        // stored 0.333333333 in silence.
-        // Under UTC: a kept value is the same whichever session writes it.
-        let folded = crate::core::session_zone::in_utc(|| {
-            crate::core::rql::generated::parse_expression(&substituted, &[]).and_then(|expr| {
-                crate::core::rql::expr::eval_output(&expr, &crate::core::row::row::Row::default(), &[])
-            })
-        });
-        let literal = match folded {
-            Ok(crate::core::rql::expr::Value::Null) => "NULL".to_string(),
-            Ok(crate::core::rql::expr::Value::Data { bytes, db_type }) => {
-                // Rendered at the *column's* type, not the arithmetic's: a sum
-                // of decimals folds to a decimal, and the column may be
-                // narrower or wider than the fold's intermediate.
-                // Under UTC as the fold is: a date became the session's
-                // midnight, the day before east of Greenwich.
-                let coerced = crate::core::session_zone::in_utc(|| {
-                    crate::core::rql::expr::coerce_to_public(
-                        crate::core::rql::expr::Value::Data {
-                            bytes: bytes.clone(),
-                            db_type: db_type.clone(),
-                        },
-                        &field_type,
-                    )
-                });
-                let (bytes, db_type) = match coerced {
-                    crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
-                    crate::core::rql::expr::Value::Null => (bytes, db_type),
-                };
-                // Written with UTC's offset, never as a bare wall clock: a
-                // `timestamptz` column reads that in the session's zone, and a
-                // `timestamp` column drops the offset.
-                let db_type = match db_type {
-                    crate::core::db_type::DbType::TIMESTAMP => crate::core::db_type::DbType::DATETIME,
-                    other => other,
-                };
-                match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
-                    Some(literal) => literal,
-                    None => "NULL".to_string(),
-                }
-            }
-            Err(reason) => {
-                return Some(Err(format!(
-                    "the generated column \"{}\" could not be computed: {}",
-                    g.column, reason
-                )));
-            }
+        let literal = match generated_literal(&g.column, &substituted, &field_type) {
+            Ok(literal) => literal,
+            Err(reason) => return Some(Err(reason)),
         };
         computed.push((g.column.clone(), literal));
     }
@@ -20565,6 +20570,9 @@ fn supply_generated_values(
     }
 
     supplied_defaults.extend(computed);
+    if supplied_defaults.is_empty() {
+        return None;
+    }
     // A column the statement wrote as `DEFAULT` and that is supplied here (a
     // generated column, or a default an expression read) is taken out of the
     // statement first. Appended beside the written `DEFAULT`, the column was
@@ -20601,6 +20609,61 @@ fn supply_generated_values(
         on_conflict_update: row_data.on_conflict_update.clone(),
         on_conflict_target: row_data.on_conflict_target.clone(),
     }))
+}
+
+/// The value of the generated `column`, whose expression is `text` with the
+/// row's values in it, as a literal of its type.
+pub(crate) fn generated_literal(column: &str, text: &str, field_type: &crate::core::db_type::DbType) -> Result<String, String> {
+    // Folded against an empty row: every column reference is gone, so what
+    // is left is a constant.
+    // At PostgreSQL's value and scale (`expr::eval_output`), so the
+    // insert below rounds a NUMERIC(p, s) column once from every digit
+    // and refuses for an unconstrained one what it cannot hold: through
+    // the engine's nine places `y NUMERIC GENERATED ALWAYS AS (x / 3)`
+    // stored 0.333333333 in silence.
+    // Under UTC: a kept value is the same whichever session writes it.
+    let folded = crate::core::session_zone::in_utc(|| {
+        crate::core::rql::generated::parse_expression(text, &[]).and_then(|expr| {
+            crate::core::rql::expr::eval_output(&expr, &crate::core::row::row::Row::default(), &[])
+        })
+    });
+    Ok(match folded {
+        Ok(crate::core::rql::expr::Value::Null) => "NULL".to_string(),
+        Ok(crate::core::rql::expr::Value::Data { bytes, db_type }) => {
+            // Rendered at the *column's* type, not the arithmetic's: a sum
+            // of decimals folds to a decimal, and the column may be
+            // narrower or wider than the fold's intermediate.
+            // Under UTC as the fold is: a date became the session's
+            // midnight, the day before east of Greenwich.
+            let coerced = crate::core::session_zone::in_utc(|| {
+                crate::core::rql::expr::coerce_to_public(
+                    crate::core::rql::expr::Value::Data {
+                        bytes: bytes.clone(),
+                        db_type: db_type.clone(),
+                    },
+                    field_type,
+                )
+            });
+            let (bytes, db_type) = match coerced {
+                crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
+                crate::core::rql::expr::Value::Null => (bytes, db_type),
+            };
+            // Written with UTC's offset, never as a bare wall clock: a
+            // `timestamptz` column reads that in the session's zone, and a
+            // `timestamp` column drops the offset.
+            let db_type = match db_type {
+                crate::core::db_type::DbType::TIMESTAMP => crate::core::db_type::DbType::DATETIME,
+                other => other,
+            };
+            match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
+                Some(literal) => literal,
+                None => "NULL".to_string(),
+            }
+        }
+        Err(reason) => {
+            return Err(format!("the generated column \"{column}\" could not be computed: {reason}"));
+        }
+    })
 }
 
 /// Fills in each `REFERENCES parent` written with no column list: the
@@ -20733,6 +20796,49 @@ fn known_functions(database: &Database, columns: &[(String, crate::core::db_type
     };
     let columns: Vec<(String, String)> = columns.iter().map(|(n, t)| (n.clone(), named(t).to_string())).collect();
     crate::pgwire::undefined_function(database, &columns, expression).map_or(Ok(()), Err)
+}
+
+/// Refuses a `CREATE TABLE` by what its columns, generation expressions and
+/// checks say. One that asks more than its row is judged with values in the
+/// place of what it asks (`rql::asked`). `in_parts`: the engine keeps the
+/// table's partitions itself.
+async fn validate_declared(
+    database: &Arc<Database>,
+    create_table: &mut crate::core::rql::lexer_ct::CreateTable,
+    in_parts: bool,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::asked;
+    validate_column_names(create_table)?;
+    let (mut generated, mut checks) = (Vec::new(), Vec::new());
+    for (at, g) in create_table.generated.iter().enumerate() {
+        if let Some(text) = asked::stand_ins(database, g.written.as_deref(), true, tx).await? {
+            generated.push((at, text));
+        }
+    }
+    for (at, c) in create_table.checks.iter().enumerate() {
+        if let Some(text) = asked::stand_ins(database, c.written.as_deref(), false, tx).await? {
+            checks.push((at, text));
+        }
+    }
+    if !(generated.is_empty() && checks.is_empty()) && !repeated::applies_an_entry(database, tx) {
+        if in_parts {
+            return Err(asked::refused_in_parts(&create_table.table_name));
+        }
+        asked::may_be_declared(database, &create_table.table_name)?;
+    }
+    let swap = |create_table: &mut crate::core::rql::lexer_ct::CreateTable, generated: &mut [(usize, String)], checks: &mut [(usize, String)]| {
+        for (at, text) in generated {
+            std::mem::swap(&mut create_table.generated[*at].expression, text);
+        }
+        for (at, text) in checks {
+            std::mem::swap(&mut create_table.checks[*at].expression, text);
+        }
+    };
+    swap(&mut *create_table, &mut generated, &mut checks);
+    let judged = validate_generated(create_table).and_then(|()| validate_checks(create_table));
+    swap(&mut *create_table, &mut generated, &mut checks);
+    judged
 }
 
 /// PostgreSQL's refusals of a `CREATE TABLE`'s generation expressions; see
@@ -21023,6 +21129,7 @@ fn default_update_statement(
 fn generated_update_statement(
     query: &QueryPurpose,
     schema: &crate::core::row::schema::TableSchema,
+    repeated: bool,
 ) -> Result<Option<QueryPurpose>, String> {
     if schema.generated.is_empty() {
         return Ok(None);
@@ -21049,6 +21156,9 @@ fn generated_update_statement(
             continue;
         }
         if !value.trim().eq_ignore_ascii_case("DEFAULT") {
+            if repeated {
+                continue;
+            }
             return Err(format!(
                 "column \"{}\" can only be updated to DEFAULT: it is a generated column",
                 name
@@ -21203,6 +21313,8 @@ fn recompute_generated_in_update(
     sql: &str,
     schema: &crate::core::row::schema::TableSchema,
     database: u64,
+    // Repeating another node's statement, which has the values it computed.
+    repeated: bool,
 ) -> Result<(), String> {
     if schema.generated.is_empty() {
         return Ok(());
@@ -21213,7 +21325,7 @@ fn recompute_generated_in_update(
     // A vector companion the embedding task stores is kept as assigned.
     let stored: Vec<String> = assignments
         .iter()
-        .filter(|(name, value)| crate::core::search::eval::is_stored_literal(name, value))
+        .filter(|(name, value)| crate::core::search::eval::is_stored_literal(name, value) || repeated && !value.trim().eq_ignore_ascii_case(name))
         .map(|(name, _)| name.clone())
         .collect();
     // A generated column's own `g = g` placeholder is not an input of anything.
@@ -21283,7 +21395,10 @@ fn recompute_generated_in_update(
         }
 
         // Its functions as they are now (`stored_calls`).
-        let current = g.current(Some(database))?;
+        let current = match crate::core::rql::asked::generated_value(&schema.name, &g.column) {
+            Some(value) => std::borrow::Cow::Owned(value),
+            None => g.current(Some(database))?,
+        };
         let zoned = elsewhere && (is_dated(field) || reads_dated(&current, schema));
         let mut substituted = substitute_columns(&current, if zoned { &zoned_inputs } else { &inputs })?;
         // The vector of a text that is assigned as it was (an upsert that
@@ -21378,6 +21493,35 @@ fn expression_columns(
         }
     }
     out
+}
+
+/// [`substitute_columns`], for `rql::asked`.
+pub(crate) fn with_values(expression: &str, values: &[(String, String)]) -> Result<String, String> {
+    substitute_columns(expression, values)
+}
+
+/// [`stored_type_name`], for `rql::asked`.
+pub(crate) fn stored_type(field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    stored_type_name(field)
+}
+
+/// The rows of `sql`, for `rql::asked`. Its type is hidden: it runs from
+/// inside the statement path.
+pub(crate) fn rows_of<'a>(
+    sql: &'a str,
+    database: &'a Arc<Database>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<crate::core::row::row::Row>, String>> + Send + 'a>> {
+    Box::pin(run_subquery(sql, database, tx))
+}
+
+/// [`rows_of`] as they are now, a pinned snapshot's block or not.
+pub(crate) fn rows_as_of_now<'a>(
+    sql: &'a str,
+    database: &'a Arc<Database>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<crate::core::row::row::Row>, String>> + Send + 'a>> {
+    Box::pin(repeated::as_of_now(database, tx, rows_of(sql, database, tx)))
 }
 
 /// Replaces each column name in an expression with the literal that row holds.
@@ -24192,9 +24336,27 @@ pub(crate) fn check_constraints_hold(
     // `Database::id`: whose functions the checks call.
     database: u64,
 ) -> Result<(), String> {
+    check_constraints_hold_by(table_name, schema, payloads, database, &[])
+}
+
+/// [`check_constraints_hold`], those of `judged` by the text beside each
+/// (`rql::asked`).
+fn check_constraints_hold_by(
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    payloads: &[crate::core::row::row::ColumnWritePayload],
+    database: u64,
+    judged: &[(String, Option<String>)],
+) -> Result<(), String> {
     if schema.checks.is_empty() {
         return Ok(());
     }
+    // One row's text is compiled for it alone.
+    let compile = |c: &crate::core::rql::check::CheckConstraint| match judged.iter().find(|(name, _)| *name == c.name) {
+        Some((_, None)) => Ok(None),
+        Some((_, Some(text))) => compile_stored_check(text, &schema.fields).map(|c| Some(std::sync::Arc::new(c))),
+        None => c.current_here(Some(database), &schema.fields).and_then(|e| compile_check_cached(&e, &schema.fields)).map(Some),
+    };
 
     let mut row = crate::core::row::row::Row::default();
     for payload in payloads {
@@ -24216,10 +24378,9 @@ pub(crate) fn check_constraints_hold(
         // skipped rather than failing every insert into the table.
         // One whose function can no longer be called refuses the row: left
         // unjudged, it would let anything in.
-        let expression =
-            constraint.current_here(Some(database), &schema.fields).map_err(|reason| check_evaluation_failed(&constraint.name, table_name, &reason))?;
-        let compiled = match compile_check_cached(&expression, &schema.fields) {
-            Ok(compiled) => compiled,
+        let compiled = match compile(constraint) {
+            Ok(Some(compiled)) => compiled,
+            Ok(None) => continue,
             Err(reason) if constraint.written.is_some() => {
                 return Err(check_evaluation_failed(&constraint.name, table_name, &reason));
             }
@@ -24249,10 +24410,9 @@ pub(crate) fn check_constraints_hold(
                 let mut reported = constraint.name.as_str();
                 for later in schema.checks[at + 1..].iter().filter(|c| !c.is_deleted) {
                     if check_reported_before(&later.name, reported)
-                        && later.current_here(Some(database), &schema.fields).and_then(|e| compile_check_cached(&e, &schema.fields)).is_ok_and(|compiled| {
-                            !matches!(compiled.as_ref(), CompiledCheck::Unenforced(_))
-                                && matches!(compiled.violated(row, &schema.fields, table_name, &later.name), Ok(true))
-                        })
+                        && matches!(compile(later), Ok(Some(compiled))
+                            if !matches!(compiled.as_ref(), CompiledCheck::Unenforced(_))
+                                && matches!(compiled.violated(row, &schema.fields, table_name, &later.name), Ok(true)))
                     {
                         reported = later.name.as_str();
                     }
@@ -25056,12 +25216,33 @@ impl UpdateRowChecks {
         };
         // A lock writes a column-only table's row again as it is
         // (`LockingRead`): nothing is assigned, and no check asked.
-        if schema.checks.is_empty() || updates.is_empty() {
+        if updates.is_empty() {
+            return out;
+        }
+        if schema.checks.is_empty() && !schema.generated.iter().any(|g| g.written.is_some()) {
+            return out;
+        }
+        if crate::core::rql::asked::found_no_row(&schema.name) {
+            out.uncallable = Some("40001: could not serialize access due to concurrent update".to_string());
             return out;
         }
 
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
-            let compiled = match constraint.current_here(None, &schema.fields).and_then(|e| compile_stored_check(&e, &schema.fields)) {
+            // One that asks more than the row was given its text for the row
+            // there is (`rql::asked`).
+            let answered = match constraint.written.is_some() {
+                true => crate::core::rql::asked::check_text(&schema.name, &constraint.name),
+                false => None,
+            };
+            if matches!(answered, Some(None)) {
+                continue;
+            }
+            let answered = answered.flatten();
+            let compiled = match &answered {
+                Some(text) => compile_stored_check(text, &schema.fields),
+                None => constraint.current_here(None, &schema.fields).and_then(|e| compile_stored_check(&e, &schema.fields)),
+            };
+            let compiled = match compiled {
                 Ok(compiled) => compiled,
                 // Its function cannot be called: every row written fails, as
                 // an INSERT's does (`check_constraints_hold`).
@@ -25078,13 +25259,13 @@ impl UpdateRowChecks {
             // asked, whatever is assigned. (Not a domain's: that is a cast's.)
             let doubted = constraint.not_valid && !constraint.name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX);
             // A check reading no assigned column held before and still does.
-            if !doubted && (columns.is_empty() || !columns.iter().any(|f| assigned(f.write_order))) {
+            if !doubted && answered.is_none() && (columns.is_empty() || !columns.iter().any(|f| assigned(f.write_order))) {
                 continue;
             }
             // A column assigned an expression of the row, `q = q + 1` or a
             // recomputed generated column, holds an empty placeholder in the
             // plan: its value exists only once the row is read.
-            let constant = columns.iter().all(|f| assigned(f.write_order)) && !columns.iter().any(|f| computed(f.write_order));
+            let constant = !columns.is_empty() && columns.iter().all(|f| assigned(f.write_order)) && !columns.iter().any(|f| computed(f.write_order));
             out.enums.extend(crate::core::rql::user_types::EnumCheck::of(&constraint.name, &constraint.expression, &schema.fields));
             out.checks.push((constraint.name.clone(), compiled, constant));
         }
@@ -27578,7 +27759,19 @@ async fn add_check_constraint(
     let mut expression = check_in_this_zone(&expression, &field_kinds(&schema.fields));
     // The calls of functions put in, and the client's text beside them.
     let mut written = None;
-    if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut expression, &mut written, tx)).await {
+    if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare_check(database, &mut expression, &mut written, tx)).await {
+        return ddl_error(&e);
+    }
+    // One that asks more than its row is judged with values in the place of
+    // what it asks (`rql::asked`).
+    let stands = match crate::core::rql::asked::stand_ins(database, written.as_deref(), false, tx).await {
+        Ok(stands) => stands,
+        Err(e) => return ddl_error(&e),
+    };
+    if stands.is_some()
+        && !repeated::applies_an_entry(database, tx)
+        && let Err(e) = crate::core::rql::asked::may_be_declared(database, table_name)
+    {
         return ddl_error(&e);
     }
     if !repeated::applies_an_entry(database, tx)
@@ -27588,7 +27781,7 @@ async fn add_check_constraint(
     }
 
     // It must compile, or it would be stored and then skipped on every write.
-    let unenforced = match compile_check(&expression, &schema.fields) {
+    let unenforced = match compile_check(stands.as_deref().unwrap_or(&expression), &schema.fields) {
         Err(reason) => {
             return ddl_error(&format!("check constraint \"{}\" cannot be compiled: {}", name, reason));
         }
@@ -27605,7 +27798,8 @@ async fn add_check_constraint(
     let of_a_domain = name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX);
     if !unenforced
         && !not_valid
-        && let Err(refusal) = Box::pin(existing_rows_keep_check(database, table_name, schema, &name, &expression, tx)).await
+        && let Err(refusal) =
+            Box::pin(rows_keep_check(database, table_name, schema, &name, &expression, written.as_deref().filter(|_| stands.is_some()), tx)).await
     {
         return ddl_error(&refusal);
     }
@@ -27646,14 +27840,19 @@ async fn validate_check(
         Ok(expression) => expression.into_owned(),
         Err(e) => return ddl_error(&e),
     };
-    match compile_check(&expression, &schema.fields) {
+    let stands = match crate::core::rql::asked::stand_ins(database, check.written.as_deref(), false, tx).await {
+        Ok(stands) => stands,
+        Err(e) => return ddl_error(&e),
+    };
+    match compile_check(stands.as_deref().unwrap_or(&expression), &schema.fields) {
         Err(reason) => {
             return ddl_error(&format!("check constraint \"{}\" cannot be compiled: {}", check.name, reason));
         }
         // Judges no row written, so none that is stored either.
         Ok(CompiledCheck::Unenforced(_)) => {}
         Ok(_) => {
-            if let Err(refusal) = existing_rows_keep_check(database, table_name, schema, &check.name, &expression, tx).await {
+            let asks = check.written.as_deref().filter(|_| stands.is_some());
+            if let Err(refusal) = Box::pin(rows_keep_check(database, table_name, schema, &check.name, &expression, asks, tx)).await {
                 return ddl_error(&refusal);
             }
         }
@@ -27670,6 +27869,31 @@ async fn validate_check(
         Ok(()) => ddl_ok(0),
         Err(failure) => reload_failed(failure, ""),
     }
+}
+
+/// [`existing_rows_keep_check`], of a check that asks more than its row
+/// (`asks`, its client's text) once that is asked for every row.
+async fn rows_keep_check(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    name: &str,
+    expression: &str,
+    asks: Option<&str>,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::asked;
+    let Some(asks) = asks else {
+        return existing_rows_keep_check(database, table_name, schema, name, expression, tx).await;
+    };
+    // The node that was given the statement has asked, of its session.
+    if repeated::applies_an_entry(database, tx) || database.replication.is_applying(tx) {
+        return Ok(());
+    }
+    let what = format!("check constraint \"{name}\"");
+    let (text, _asked) = asked::for_rows(database, table_name, &what, asks, tx).await?.unwrap_or_else(|| (expression.to_string(), Vec::new()));
+    let text = asked::in_this_session(database, &what, text, tx)?;
+    existing_rows_keep_check(database, table_name, schema, name, &text, tx).await
 }
 
 /// Tests the rows stored in `table_name` against a check, for `ADD CHECK`
@@ -28718,7 +28942,9 @@ async fn execute_alter_table_action(
             }
             // A generated column is computed from its row, as in PostgreSQL:
             // it cannot also have a DEFAULT, and its expression must compile
-            // against the table it is being added to.
+            // against the table it is being added to; one that asks more than
+            // its row, with values in the place of that (`rql::asked`).
+            let mut stands = None;
             if let Some(expression) = generated.as_deref() {
                 if default.is_some() {
                     return ddl_error(&format!(
@@ -28752,7 +28978,17 @@ async fn execute_alter_table_action(
                 {
                     return ddl_error(&e);
                 }
-                if let Err(reason) = crate::core::rql::generated::parse_expression(expression, &fields) {
+                stands = match crate::core::rql::asked::stand_ins(database, generated_written.as_deref(), true, tx).await {
+                    Ok(stands) => stands,
+                    Err(e) => return ddl_error(&e),
+                };
+                if stands.is_some()
+                    && !repeated::applies_an_entry(database, tx)
+                    && let Err(e) = crate::core::rql::asked::may_be_declared(database, &plan.table_name)
+                {
+                    return ddl_error(&e);
+                }
+                if let Err(reason) = crate::core::rql::generated::parse_expression(stands.as_deref().unwrap_or(expression), &fields) {
                     return ddl_error(&format!(
                         "the generation expression of \"{}\" cannot be compiled: {}",
                         name, reason
@@ -28999,7 +29235,31 @@ async fn execute_alter_table_action(
                     Vec::new()
                 };
 
-                if let Err(e) = Box::pin(rewrite_table_with_columns(
+                // What it asks, for the rows there are.
+                let mut texts = Vec::new();
+                let mut _asked = Vec::new();
+                if stands.is_some()
+                    && let Some(written) = generated_written.as_deref()
+                {
+                    if row_count > 0 && repeated::repeats(database, &plan.table_name, tx) {
+                        return ddl_error(&format!(
+                            "0A000: adding generated column \"{name}\", which calls a function that reads a table, is not supported on \
+                             \"{}\" while it is replicated and has rows: every node would ask for itself",
+                            plan.table_name
+                        ));
+                    }
+                    let what = format!("generated column \"{name}\"");
+                    match crate::core::rql::asked::for_rows(database, &plan.table_name, &what, written, tx).await {
+                        Ok(Some((text, kept))) => {
+                            texts.push((name.clone(), text));
+                            _asked = kept;
+                        }
+                        Ok(None) => {}
+                        Err(e) => return ddl_error(&e),
+                    }
+                }
+
+                if let Err(e) = Box::pin(crate::core::rql::asked::filling(texts, rewrite_table_with_columns(
                     &database,
                     &plan.table_name,
                     added,
@@ -29020,7 +29280,7 @@ async fn execute_alter_table_action(
                     new_generated.into_iter().collect(),
                     filled,
                     tx,
-                ))
+                )))
                 .await
                 {
                     error!("{}", e);
@@ -30036,6 +30296,30 @@ async fn execute_alter_table_action(
                     if using.is_empty() {
                         return ddl_error("syntax error at end of input: USING needs an expression");
                     }
+                    // A call over a column whose function reads a table was
+                    // left for the rows there are (`asked::of_rows`).
+                    let of_rows;
+                    let mut _asked = Vec::new();
+                    let using = if crate::core::rql::asked::is_left(using) {
+                        if repeated::repeats(database, &plan.table_name, tx) {
+                            return ddl_error(&format!(
+                                "0A000: ALTER COLUMN {name} TYPE … USING a function that reads a table is not supported on \"{}\" while it \
+                                 is replicated: every node would ask for itself. Add a column, fill it with an UPDATE, and rename it",
+                                plan.table_name
+                            ));
+                        }
+                        match crate::core::rql::asked::for_rows(database, &plan.table_name, "USING", using, tx).await {
+                            Ok(Some((text, kept))) => {
+                                _asked = kept;
+                                of_rows = text;
+                                of_rows.as_str()
+                            }
+                            Ok(None) => using,
+                            Err(e) => return ddl_error(&e),
+                        }
+                    } else {
+                        using
+                    };
                     if row_count > 0
                         && let Err(e) = Box::pin(repeated::same_everywhere(database, &plan.table_name, &name, using, tx)).await
                     {
@@ -34583,8 +34867,23 @@ async fn insert_row_resolved(
         },
         None => (row_data, query),
     };
+    let inputs = match generated_inputs(row_data, target.as_ref().map(|t| t.schema()), database, tx) {
+        Some(Ok(inputs)) => Some(inputs),
+        Some(Err(e)) => return ddl_error(&e),
+        None => None,
+    };
+    let asks = target.as_ref().is_some_and(|t| crate::core::rql::asked::may_ask(t.schema()));
+    let answered = match (&inputs, target.as_ref().map(|t| t.schema())) {
+        (Some(inputs), Some(schema)) if asks => {
+            match crate::core::rql::asked::generated_texts(database, schema, &inputs.values, &inputs.given, kept, tx).await {
+                Ok(answered) => answered,
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => Vec::new(),
+    };
     let generated_rewrite =
-        match supply_generated_values(row_data, target.as_ref().map(|t| t.schema()), &database) {
+        match inputs.and_then(|inputs| with_generated_values(row_data, target.as_ref().map(|t| t.schema()), database, inputs, &answered)) {
             Some(Ok(data)) => Some(QueryPurpose::InsertRow(data)),
             Some(Err(e)) => return ddl_error(&e),
             None => None,
@@ -34797,11 +35096,20 @@ async fn insert_row_resolved(
         // arm's locals are the ones that overflowed a worker's stack
         // once already, and a `Row` plus a loop in it was enough to do
         // so again.
-        if let Err(e) = check_constraints_hold(
+        let judged = if asks {
+            match crate::core::rql::asked::check_texts(database, &table.schema, &insert_row.columns_writing_data, kept, tx).await {
+                Ok(judged) => judged,
+                Err(e) => return ddl_error(&e),
+            }
+        } else {
+            Vec::new()
+        };
+        if let Err(e) = check_constraints_hold_by(
             table_name,
             &table.schema,
             &insert_row.columns_writing_data,
             database.id,
+            &judged,
         ) {
             error!("{}", e);
             return ddl_error(&e);
@@ -35556,9 +35864,9 @@ async fn execute_with_need_inner(
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);
             }
-            if let Err(reason) = parsed.as_ref().map_or(Ok(()), |ct| {
-                validate_column_names(ct).and_then(|()| validate_generated(ct)).and_then(|()| validate_checks(ct))
-            }) {
+            if let Some(ct) = parsed.as_mut()
+                && let Err(reason) = Box::pin(validate_declared(&database, ct, partition.is_some(), tx)).await
+            {
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);
             }
@@ -36102,6 +36410,29 @@ async fn execute_with_need_inner(
                 entry
             };
 
+            // What its checks and generated columns ask beside the row is
+            // worked out first, and the statement run with it (`rql::asked`).
+            if crate::core::rql::asked::may_ask(&table.schema)
+                && let QueryPurpose::UpdateRow(sql) = &query
+                && !crate::core::rql::asked::is_answered(&table.schema.name, sql)
+            {
+                match crate::core::rql::asked::for_update(&database, sql, &table.schema, tx).await {
+                    Ok(None) => {}
+                    Ok(Some(answers)) => {
+                        let Some(again) = recognize_query_purpose(sql) else {
+                            return ddl_error("Cannot parse UPDATE query");
+                        };
+                        // (Under the text it is read as from now on.)
+                        return Box::pin(crate::core::rql::asked::within(
+                            answers.of(&query_sql(&again)),
+                            execute_with_context_boxed(again, database.clone(), depth, tx),
+                        ))
+                        .await;
+                    }
+                    Err(e) => return ddl_error(&e),
+                }
+            }
+
             // A generated column is computed from the row, so an `UPDATE` to
             // one of its inputs recomputes it; see
             // `recompute_generated_in_update`, which adds it to the plan below.
@@ -36125,7 +36456,7 @@ async fn execute_with_need_inner(
             };
             let default_rewrite = default_update_statement(&query, &table.schema, database.id, &read_defaults);
             let query = default_rewrite.as_ref().unwrap_or(&query);
-            let generated_rewrite = match generated_update_statement(query, &table.schema) {
+            let generated_rewrite = match generated_update_statement(query, &table.schema, database.replication.is_applying(tx)) {
                 Ok(rewrite) => rewrite,
                 Err(reason) => {
                     error!("{}", reason);
@@ -36199,7 +36530,13 @@ async fn execute_with_need_inner(
             // Before anything reads the plan, so the checks, RETURNING and the
             // write all see the recomputed columns.
             if let Err(e) =
-                recompute_generated_in_update(&mut update_plan, &query_sql(&query), &table.schema, database.id)
+                recompute_generated_in_update(
+                    &mut update_plan,
+                    &query_sql(&query),
+                    &table.schema,
+                    database.id,
+                    database.replication.is_applying(tx),
+                )
             {
                 error!("{}", e);
                 return ddl_error(&e);
@@ -36427,7 +36764,8 @@ async fn execute_with_need_inner(
                             return ddl_error(&e);
                         }
                     }
-                    note_write(&database, tx, depth, &query_sql(&query), Some(&table_name));
+                    let sent = crate::core::rql::asked::noted(&table.schema.name, query_sql(&query).into());
+                    note_write(&database, tx, depth, &sent, Some(&table_name));
                     let returning = match returning_updates {
                         Some(updates) => match returning_answer(
                             &table,

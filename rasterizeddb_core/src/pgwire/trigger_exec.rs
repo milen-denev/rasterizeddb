@@ -2857,7 +2857,7 @@ pub(super) enum Firing {
 /// run again as a statement of its own, its text, which holds the role's
 /// policies by then, was held to them a second time.
 pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
-    let triggered = database.has_table(triggers::TRIGGER_TABLE);
+    let triggered = database.has_table(triggers::TRIGGER_TABLE) || crate::core::rql::asked::any_declared();
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
     if !triggered && !crate::core::rql::cte::has_with_clause(stmt) || !may_write(stmt) {
         return None;

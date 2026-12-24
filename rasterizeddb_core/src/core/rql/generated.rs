@@ -99,6 +99,7 @@ impl GeneratedColumn {
 
         let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
             .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))?;
+        super::asked::note(&written);
         Ok(GeneratedColumn {
             column: read(0, 129)?,
             expression,

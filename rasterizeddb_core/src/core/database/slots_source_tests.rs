@@ -131,7 +131,8 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
 /// lookup, locking or not, and no escape hatch, so none can drift back to
 /// reading a table of its own.
 const SCHEMA_FROM_CALLER: &[(&str, &str)] = &[
-    (EXEC, "supply_generated_values"),
+    (EXEC, "generated_inputs"),
+    (EXEC, "with_generated_values"),
     (EXEC, "supply_insert_column_list"),
 ];
 

@@ -15246,6 +15246,7 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     let using_ran;
+    let of_rows;
     let stmt = if policy_paths::works_out_values(database, stmt) {
         // The functions an `ALTER … USING` calls with constant arguments are
         // run here, once for a parent and its partitions, and as statements
@@ -15273,7 +15274,24 @@ where
         if let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await {
             return fail_statement(state, stream, code, &message).await;
         }
-        stmt
+        // An `ALTER … USING` that calls a function reading a table over a
+        // column: asked for the rows there are, by the engine.
+        if crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "ALTER") {
+            let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+            match Box::pin(crate::core::rql::asked::of_rows(database, stmt, tx)).await {
+                Ok(None) => stmt,
+                Ok(Some(marked)) => {
+                    of_rows = marked;
+                    of_rows.as_str()
+                }
+                Err(e) => {
+                    let (code, message) = trigger_exec::failure(e);
+                    return fail_statement(state, stream, &code, &message).await;
+                }
+            }
+        } else {
+            stmt
+        }
     } else {
         stmt
     };
@@ -16072,6 +16090,23 @@ where
     if !of_no_partition {
         for (part, table) in crate::core::rql::returning_rows::asked(stmt) {
             if !rls_checks.iter().any(|check| check.part == part) {
+                rls_checks.push(crate::core::rql::policies::RowChecks {
+                    part,
+                    table,
+                    held_by: Vec::new(),
+                    new: crate::core::rql::held_rows::UNHELD.to_string(),
+                    new_steps: Vec::new(),
+                    conflict: None,
+                    views: Vec::new(),
+                    shown: Vec::new(),
+                    rows: None,
+                });
+            }
+        }
+        // So is a change of rows whose checks or generated columns ask more
+        // than the row itself (`rql::asked`): each is asked for alone.
+        for (part, table) in crate::core::rql::asked::writes(database, stmt) {
+            if !rls_checks.iter().any(|check| check.part == part) && !state.triggers_suppressed.contains(&table) {
                 rls_checks.push(crate::core::rql::policies::RowChecks {
                     part,
                     table,
