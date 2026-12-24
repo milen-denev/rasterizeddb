@@ -149,12 +149,19 @@ in leader mode it happens after the last session has ended.
 
 ## 7. Sequences
 
-`nextval` on two nodes must not hand out the same value, and the sequence row
-must not be a certification hot spot. In certified mode:
-- a sequence's row is written only on the node it lives on, uncaptured;
-- each node takes values `start + (k * stride + slot) * increment`, with
-  `stride` = `--raft-seq-stride` (default 16) and `slot` = the node's
-  position among the voters.
+`nextval` on two nodes must not hand out the same value. In certified mode
+each node takes values `start + (k * stride + slot) * increment`, with
+`stride` = `--raft-seq-stride` (default 16) and `slot` = the node's position
+among the voters.
+
+The row of a `CREATE SEQUENCE` sequence says how far its values are reserved.
+It goes to every node, in leader mode too, and only ever moves on: a node
+that starts again, takes over as leader, or starts from another's snapshot
+goes on past every value handed out. When nodes write it at once, all but one
+give way (`40001`) and try again; a node that finds the row far enough by then
+has nothing to write. A sequence that every node takes values from at a high
+rate therefore costs commits through the group. `SERIAL` and identity columns
+have no such row.
 
 There are gaps, as PostgreSQL allows, and no two nodes collide.
 
@@ -347,6 +354,8 @@ Tests:
   - doomed: a held row loses to a foreign commit;
   - parent-child: no orphan;
   - serial: concurrent SERIAL inserts with no collision;
+  - sequence, leader-sequence: a value of a `CREATE SEQUENCE` sequence is not
+    given again after every node is killed, or by the next leader;
   - restart: a node restarts and catches up, and each node in turn is
     killed while writes go on;
   - planned-stop: each node in turn, the leader first, stopped with

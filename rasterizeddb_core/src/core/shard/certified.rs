@@ -107,8 +107,8 @@ pub fn owns_step(step: i64) -> bool {
 }
 
 tokio::task_local! {
-    /// Set over work whose writes are this node's alone (a sequence's
-    /// reservation): capture does not record them.
+    /// Set over work whose writes are this node's alone (the owners it gives
+    /// its relations at a start): capture does not record them.
     static UNCAPTURED: ();
 }
 
@@ -208,6 +208,29 @@ const REFUSED_BY: &str = "(replication entry";
 /// Whether `error` is a commit's refusal by the group.
 pub fn is_refusal(error: &str) -> bool {
     error.contains(REFUSED_BY)
+}
+
+/// Whether `error` says that a transaction gave way to one of another node:
+/// done again, it reads what that one wrote. Not that the group has no
+/// leader, which was waited for already.
+pub fn gave_way(error: &str) -> bool {
+    error.contains("40001") && error.contains("committed on another node")
+}
+
+/// `write`, a statement of the server's own that no client can be asked to
+/// do again, done again when it [`gave_way`].
+pub async fn until_it_holds<T, F>(mut write: impl FnMut() -> F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let mut tries = 0;
+    loop {
+        match write().await {
+            Err(e) if tries < 10 && gave_way(&e) => tries += 1,
+            done => return done,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2 * tries)).await;
+    }
 }
 
 pub fn doom_error() -> std::io::Error {
@@ -442,6 +465,34 @@ pub fn propose_commit(
                 "08007: transaction resolution unknown: the replication group lost this commit's entry ({e:?}); \
                  it was rolled back here and may still apply on every node"
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mutation: the errors returned at once fails it.
+    #[tokio::test]
+    async fn a_write_that_gave_way_to_another_node_is_done_again() {
+        let refused = format!("could not commit (40001: a concurrent transaction committed on another node {REFUSED_BY} 7) wrote the same rows)");
+        let mut answers = vec![Ok(3), Err(refused.clone()), Err(doom_error().to_string())];
+        assert_eq!(until_it_holds(|| std::future::ready(answers.pop().unwrap())).await, Ok(3));
+
+        for (error, times) in [
+            (refused.as_str(), 11),
+            // Each has waited for a leader already.
+            ("40001: the replication group has no leader to order this commit (last known: None)", 1),
+            ("08007: transaction resolution unknown", 1),
+        ] {
+            let mut n = 0;
+            let done: Result<(), String> = until_it_holds(|| {
+                n += 1;
+                std::future::ready(Err(error.to_string()))
+            })
+            .await;
+            assert_eq!((done, n), (Err(error.to_string()), times));
         }
     }
 }
