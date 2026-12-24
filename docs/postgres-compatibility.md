@@ -2128,6 +2128,8 @@ table (`FOR SHARE FOR UPDATE`) the stronger is taken. A join with a `LIMIT`
 locks every row the join gives, not only those within the limit.
 Refused (0A000) here alone: reading a view whose own query has the clause over
 a join or a derived table. Put the clause in the query that reads the view.
+Also refused here alone: the clause over a view, a derived table or a join
+beside a `WITH` query that writes. Write first, then lock.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
