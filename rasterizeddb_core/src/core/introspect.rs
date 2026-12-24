@@ -5180,7 +5180,8 @@ pub(crate) fn declared_type(
     match crate::core::rql::type_modifier::catalogue_type_of(field) {
         Some(26) => return "OID".to_string(),
         Some(18) => return "\"char\"".to_string(),
-        Some(_) => return "NAME".to_string(),
+        Some(19) => return "NAME".to_string(),
+        Some(oid) => return crate::core::rql::type_modifier::reg_name(oid).unwrap_or("oid").to_ascii_uppercase(),
         None => {}
     }
     // `literal_type`: a `timestamp` column is named as one.

@@ -210,11 +210,30 @@ are `bigint` and `text`, so:
 - `xid`, `cid` and `xid8` are described so too, and `xmin` as an `xid`: a row's
   version here has more than 32 bits, of which a client reads, and compares
   with, the lower 32;
-- `regclass`, `regtype` and `regnamespace` are described so, four bytes in the
-  binary form. `regproc`, `regprocedure` and `regrole` are described as `text`,
-  and so are their arrays. An array of a `reg` type is names where it is shown
+- `regclass`, `regtype` and their kin are described so, four bytes in the
+  binary form. An array of a `reg` type is names where it is shown
   and oids where it is compared; given to a function it is refused (0A000)
   until it is cast on to `oid[]` or `text[]`;
+- a table's column may be of `regclass`, `regtype`, `regproc`, `regprocedure`,
+  `regrole` or `regnamespace`, in every storage, and `CREATE TABLE ... AS` keeps
+  the type. It holds the oid, by which it is compared and sorted, and shows the
+  name. Limits:
+  - an oid here is made of the object's name. The columns follow a rename of a
+    table, a view, an index, a type, a function or a role; an object that is
+    dropped and made again under the same name is the same one to them;
+  - `ALTER COLUMN ... TYPE text` of such a column is refused (0A000), as is one
+    that is read as a text by a CHECK, a generated column or a `USING`;
+  - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
+    refused (0A000), as is a set operation over one whose columns are not each
+    named once;
+  - PL/pgSQL variables, a trigger's `NEW` and logical replication have the
+    number, not the name;
+  - there are no columns of `regoper`, `regoperator`, `regcollation`,
+    `regconfig` or `regdictionary`, nor of an array of any of these types;
+  - a server before 1.2.10 reads such a column as a `bigint`;
+- an array beside one of another kind, and an enum's value or array beside a
+  text, have no operator and no common type (42883, 42804, 42846). The arrays
+  kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;
 - a session's temporary tables are listed by the catalogues and by
   `information_schema` to that session alone, in the schema `pg_temp_3`;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
@@ -2280,12 +2299,23 @@ source) all run now and are no longer gaps. What is still missing:
   "Enum types" above), multirange types (`int4multirange`),
   NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
   PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
-  name, and sorts and compares by its oid as in PostgreSQL, except as an
-  `ORDER BY` key of a grouped or `DISTINCT` query or a set operation, which
-  is refused
-  (0A000) rather than sorted by the name. The same over an expression, a
+  name, and sorts and compares by its oid as in PostgreSQL, in a grouped or
+  `DISTINCT` query and in a set operation too. Under `DISTINCT ON`, and in a
+  list with a `*`, such an `ORDER BY` key is refused (0A000) rather than sorted
+  by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
-  `a::int::regtype`).
+  `a::int::regtype`), and for `regoper`, `regoperator`, `regcollation` and
+  `regdictionary`. `proargtypes::regtype[]` is the names of the types;
+  compared, it is refused (0A000).
+- **Catalogue rows**: `pg_proc` and `pg_operator` list the functions and
+  operators that PostgreSQL 18 has built in, whether or not this server can run
+  each; `pg_get_functiondef` of one is NULL, and `information_schema.routines`
+  lists a database's own functions alone. `pg_type.typinput` and the other
+  `regproc` columns show the function's name and compare as its oid
+  (`p.oid = t.typinput`, `oprcode = 'int4eq'::regproc`, `typinput::oid`). A
+  query sorted by one is sorted by the name. A statement that names `pg_proc`
+  with no condition on its `oid`, `proname` or schema fills some 3400 rows,
+  which takes about a tenth of a second.
 - **DDL**:
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.

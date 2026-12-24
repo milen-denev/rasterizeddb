@@ -263,6 +263,8 @@ mod type_round10_tests;
 #[cfg(test)]
 mod ddl_round11_tests;
 #[cfg(test)]
+mod r12_reg_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -8381,6 +8383,9 @@ async fn describe_query_text(
             catalog = text;
         }
     }
+    if let Ok(Some(text)) = crate::core::rql::reg_columns::rewrite(database, &catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::named_types::rewrite(database, &catalog) {
         catalog = text;
     }
@@ -14007,6 +14012,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     };
     let tree = crate::core::rql::reg_casts::partition_tree(&stmt, &relation_exists)?;
     take(&mut stmt, tree);
+    // A column of `regclass` or its kin as its name, and a name assigned to
+    // one as its oid (`rql::reg_columns`), in the casts read below.
+    let columns = crate::core::rql::reg_columns::rewrite(database, &stmt)?;
+    take(&mut stmt, columns);
     // What the casts say of a column's type, while they do
     // (`rql::named_types`).
     let named = crate::core::rql::named_types::rewrite(database, &stmt);
@@ -14472,6 +14481,12 @@ where
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the columns did not follow them: {e}"));
         }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        if crate::core::rql::type_modifier::has_reg_columns()
+            && let Err(e) =
+                Box::pin(crate::core::rql::reg_columns::index_renamed(database, temp_named.as_deref().unwrap_or(stmt), state.current_tx())).await
+        {
+            crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+        }
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
     }
@@ -14679,6 +14694,11 @@ where
                 if refusal.is_none() {
                     refusal = Box::pin(declared_indexes::rename(database, d, &to, state.current_tx())).await.err();
                 }
+                if refusal.is_none()
+                    && let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &as_the_tables, state.current_tx())).await
+                {
+                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                }
                 return match refusal {
                     Some((code, message)) => fail_statement(state, stream, code, &message).await,
                     None => send_command_complete(stream, "ALTER INDEX").await,
@@ -14694,7 +14714,12 @@ where
         };
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
-            Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
+            Ok(_) => {
+                if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
+                    crate::core::notice::push("WARNING", "01000", format!("the columns that hold the index did not follow it: {e}"));
+                }
+                send_command_complete(stream, "ALTER INDEX").await
+            }
             Err(message) => {
                 let code = sqlstate_for(&message);
                 fail_statement(state, stream, code, &message).await

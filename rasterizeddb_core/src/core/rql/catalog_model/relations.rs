@@ -14,7 +14,7 @@ use DbType::{ARRAY, BOOL, DATETIME, F64, I16, I32, I64, STRING};
 
 type Columns = &'static [(&'static str, DbType)];
 
-/// Relations with no rows here.
+/// Relations with no rows here, but for the first of [`rows_of`].
 #[rustfmt::skip]
 const EMPTY: &[(&str, Columns)] = &[
     (
@@ -451,6 +451,26 @@ pub(crate) fn is_relation(view: &str) -> bool {
     find(view).is_some()
 }
 
+/// The dictionary each text search configuration reads words with.
+fn dictionary_rows() -> Vec<Vec<V>> {
+    // Those of the languages whose stop words PostgreSQL ships.
+    const STOPS: &[&str] = &[
+        "danish", "dutch", "english", "finnish", "french", "german", "hungarian", "italian", "nepali", "norwegian", "portuguese", "russian",
+        "spanish", "swedish", "turkish",
+    ];
+    crate::core::text_search::dictionaries()
+        .into_iter()
+        .map(|(oid, name)| {
+            let options = name.strip_suffix("_stem").map(|language| {
+                let stops = if STOPS.contains(&language) { format!(", stopwords = '{language}'") } else { String::new() };
+                format!("language = '{language}'{stops}")
+            });
+            let template = if options.is_some() { 13226 } else { 3727 };
+            vec![V::I(oid), t(&name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(template), options.map_or(V::N, t)]
+        })
+        .collect()
+}
+
 pub(super) fn columns_of(view: &str) -> Option<Columns> {
     find(view)
 }
@@ -530,6 +550,11 @@ fn relation_rows(model: &Model, view: &str, kinds: &[&str]) -> Vec<Vec<V>> {
 }
 
 pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
+    match view {
+        "pg_operator" => return Some(built_in::operator_rows(model)),
+        "pg_ts_dict" => return Some(dictionary_rows()),
+        _ => {}
+    }
     if EMPTY.iter().any(|(name, _)| *name == view) {
         return Some(Vec::new());
     }

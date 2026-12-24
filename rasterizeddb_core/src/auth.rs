@@ -2334,7 +2334,9 @@ pub async fn execute_role_statement_in(
             .await?;
             crate::core::rql::privileges::rename_role(database, &name, &to, tx).await?;
             // The row-level security policies that name it, too.
-            crate::core::rql::policies::rename_role(database, &name, &to, tx).await
+            crate::core::rql::policies::rename_role(database, &name, &to, tx).await?;
+            // And the columns of `regrole` that hold it.
+            crate::core::rql::reg_columns::renamed(database, &format!("@role:{name}"), &format!("@role:{to}"), tx).await
         }
         RoleStatement::AlterPassword { name, password } => {
             if lookup_role_in(database, &name, tx).await.is_none() {

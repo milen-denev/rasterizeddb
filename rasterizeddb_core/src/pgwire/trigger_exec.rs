@@ -6023,7 +6023,9 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         && database.has_table(to)
         && !database.has_table(name)
     {
-        let _ = crate::core::rql::privileges::rename(database, name, to, tx).await;
+        if let Err(e) = crate::core::rql::privileges::rename(database, name, to, tx).await {
+            crate::core::notice::push("WARNING", "01000", format!("not all that names the table followed it: {e}"));
+        }
         if let Err(e) = crate::core::rql::sequence_catalog::owner_renamed(database, name, to, tx).await {
             crate::core::notice::push("WARNING", "01000", format!("the sequences of the table did not follow it: {e}"));
         }

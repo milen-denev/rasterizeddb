@@ -326,6 +326,14 @@ async fn alter_routine(
         }
         (false, true) => {}
     }
+    // A column of `regproc` or `regprocedure` holds its oid.
+    {
+        use crate::core::rql::catalog_model::routine_oid;
+        let pair = [(routine_oid(name, &routine.arg_types), routine_oid(&to, &routine.arg_types))];
+        for ty in ["regproc", "regprocedure"] {
+            crate::core::rql::reg_columns::swap(database, ty, &pair, tx).await.map_err(internal)?;
+        }
+    }
     Ok(None)
 }
 

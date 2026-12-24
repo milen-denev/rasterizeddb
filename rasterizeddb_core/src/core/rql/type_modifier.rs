@@ -594,6 +594,9 @@ impl PackedTypmod {
             TextTypmod::Precision(p) => {
                 if p & CATALOGUE_TYPE != 0 {
                     CATALOGUE_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if reg_name(p & !CATALOGUE_TYPE).is_some() {
+                        REG_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 (2, p)
             }
@@ -777,7 +780,8 @@ pub fn assign_bytes(field: &crate::core::row::schema::SchemaField, bytes: &[u8])
     if let TextTypmod::Precision(p) = typmod {
         if p & CATALOGUE_TYPE != 0 {
             return match catalogue_type_of(field) {
-                Some(26) => oid_bytes(bytes),
+                // (A `regclass` and its kin are oids.)
+                Some(oid) if oid == 26 || reg_name(oid).is_some() => oid_bytes(bytes),
                 Some(19) => Ok(name_bytes(bytes)),
                 Some(18) => Ok(char_bytes(bytes)),
                 _ => Ok(None),
@@ -887,6 +891,9 @@ const CATALOGUE_TYPE: u32 = 1 << 28;
 /// for one, as few databases have any.
 static CATALOGUE_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The same for a column of `regclass` or one of its kin.
+static REG_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The same for a column declared `character(n)`.
 static PADDED_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -900,9 +907,30 @@ pub(crate) fn has_catalogue_columns() -> bool {
     CATALOGUE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The mark of a column declared `oid`, held in a `bigint`, or `name` or
-/// `"char"`, held in a text: by it the column is described as what it was declared.
-/// `None` for any other type.
+/// Whether some table may have a column of `regclass` or one of its kin.
+pub(crate) fn has_reg_columns() -> bool {
+    REG_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The types of a named object's oid a column may have, each with its own
+/// oid. The other four name objects whose oids PostgreSQL does not keep from
+/// one release to the next.
+pub(crate) const REG_COLUMN_TYPES: [(&str, u32); 6] =
+    [("regclass", 2205), ("regtype", 2206), ("regproc", 24), ("regprocedure", 2202), ("regrole", 4096), ("regnamespace", 4089)];
+
+/// The one of [`REG_COLUMN_TYPES`] whose oid is `oid`.
+pub(crate) fn reg_name(oid: u32) -> Option<&'static str> {
+    REG_COLUMN_TYPES.iter().find(|(_, of)| *of == oid).map(|(name, _)| *name)
+}
+
+/// The type `field` was declared as, when that is one of [`REG_COLUMN_TYPES`].
+pub(crate) fn reg_type_of(field: &crate::core::row::schema::SchemaField) -> Option<&'static str> {
+    if !has_reg_columns() { None } else { catalogue_type_of(field).and_then(reg_name) }
+}
+
+/// The mark of a column declared `oid`, `regclass` or one of its kin, held in
+/// a `bigint`, or `name` or `"char"`, held in a text: by it the column is
+/// described as what it was declared. `None` for any other type.
 pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
     let text = declared.trim();
     let bare = match text.get(..11) {
@@ -913,18 +941,18 @@ pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
         t if t.eq_ignore_ascii_case("oid") => 26,
         t if t.eq_ignore_ascii_case("name") => 19,
         "\"char\"" => 18,
-        _ => return None,
+        t => REG_COLUMN_TYPES.iter().find(|(name, _)| t.eq_ignore_ascii_case(name))?.1,
     };
     Some(TextTypmod::Precision(CATALOGUE_TYPE | oid))
 }
 
-/// The oid of the type `field` was declared as, when that is `oid`, `name` or
-/// `"char"`.
+/// The oid of the type `field` was declared as, when that is `oid`, `name`,
+/// `"char"` or one of [`REG_COLUMN_TYPES`].
 pub(crate) fn catalogue_type_of(field: &crate::core::row::schema::SchemaField) -> Option<u32> {
     use crate::core::db_type::DbType;
     match field.text_typmod() {
         Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => match (&field.db_type, p & !CATALOGUE_TYPE) {
-            (DbType::I64, 26) => Some(26),
+            (DbType::I64, ty) if ty == 26 || reg_name(ty).is_some() => Some(ty),
             (DbType::STRING, ty @ (18 | 19)) => Some(ty),
             _ => None,
         },

@@ -92,6 +92,22 @@ const ARRAYS: &[(i32, i32)] = &[
     (1015, VARCHAR),
     (1231, NUMERIC),
     (199, JSON),
+    (1000, BOOL),
+    (1021, 700),
+    (1022, 701),
+    (1182, 1082),
+    (1183, 1083),
+    (1115, 1114),
+    (1185, 1184),
+    (1270, 1266),
+    (1187, 1186),
+    (2951, 2950),
+    (3807, 3802),
+    (1001, 17),
+    (1041, 869),
+    (651, 650),
+    (1040, 829),
+    (775, 774),
 ];
 
 /// Whether a value of the type `oid` is an oid that is shown as the name of
@@ -170,6 +186,75 @@ pub(crate) fn element(ty: Option<usize>) -> Option<usize> {
     ty.filter(|ty| ty & ARRAY != 0).map(|ty| bare(ty & !ARRAY))
 }
 
+// --- the columns that hold such an oid -------------------------------------
+
+/// The modifier, of no type, that marks the value of a stored `regclass` or
+/// its kin for `reg_columns`: the oid, where a cast's may be the name.
+const STORED: i32 = 1;
+
+/// The one of those types that `ty` is, no array.
+pub(crate) fn reg_of(ty: usize) -> Option<&'static str> {
+    if ty == UNKNOWN || ty & ARRAY != 0 { None } else { super::type_modifier::reg_name(oid(ty) as u32) }
+}
+
+pub(crate) fn is_stored(ty: usize) -> bool {
+    reg_of(ty).is_some() && parts(ty).is_some_and(|(_, typmod)| typmod == STORED)
+}
+
+pub(crate) fn number_of(ty: usize) -> i64 {
+    i64::from(oid(ty))
+}
+
+/// Whether `ty` is a text, of whatever length.
+pub(crate) fn of_text(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), TEXT | VARCHAR | BPCHAR | NAME | CHAR)
+}
+
+/// Whether `ty` is a number an oid may be cast to.
+pub(crate) fn is_number_of_an_oid(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && matches!(oid(ty), OID | INT4 | INT8)
+}
+
+/// `ty` without its modifier, but for the mark of a stored one.
+fn unmodified(ty: usize) -> usize {
+    if is_stored(ty) { ty } else { bare(ty) }
+}
+
+/// The type of a stored value of the column type `oid`, one of those.
+#[cfg(test)]
+pub(crate) fn stored_as(oid: i32) -> Option<usize> {
+    typed(oid, STORED)
+}
+
+/// The type of what `field` holds, a stored oid marked.
+pub(crate) fn stored_of(field: &crate::core::row::schema::SchemaField) -> Option<usize> {
+    match super::type_modifier::catalogue_type_of(field) {
+        Some(oid) if super::type_modifier::reg_name(oid).is_some() => typed(oid as i32, STORED),
+        Some(oid) => typed(oid as i32, -1),
+        None => typed(field.db_type.pg_oid() as i32, -1),
+    }
+}
+
+/// The columns of `name`, as [`table`] has them, those that are stored oids
+/// marked. (One of a domain over `regclass` too.)
+pub(crate) fn stored(database: &Database, name: &str) -> Option<Columns> {
+    let real = super::own_temporaries::real_name(name);
+    let name = real.as_deref().unwrap_or(name);
+    let mut columns = relation(database, name)?;
+    if super::type_modifier::has_reg_columns()
+        && let Some(relation) = database.relation(name)
+    {
+        for field in relation.schema().fields.iter().filter(|f| !f.is_deleted) {
+            if super::type_modifier::reg_type_of(field).is_some()
+                && let Some((_, ty)) = columns.iter_mut().find(|(column, _)| *column == field.name)
+            {
+                *ty = stored_of(field);
+            }
+        }
+    }
+    Some(columns)
+}
+
 // --- PostgreSQL's rules ----------------------------------------------------
 
 /// The one type of values of `types` (`coalesce`, `CASE`, `UNION`, `VALUES`,
@@ -186,10 +271,14 @@ fn beside(a: usize, b: usize) -> Option<usize> {
         return Some(a);
     }
     if a == UNKNOWN || b == UNKNOWN {
-        return Some(bare(if a == UNKNOWN { b } else { a }));
+        return Some(unmodified(if a == UNKNOWN { b } else { a }));
     }
     if bare(a) == bare(b) {
-        return Some(bare(a));
+        return Some(if is_stored(b) { b } else { unmodified(a) });
+    }
+    if a & b & ARRAY != 0 {
+        let whole = |ty: usize| matches!(oid(ty & !ARRAY), INT2 | INT4 | INT8 | NUMERIC);
+        return if whole(a) && whole(b) { array_of(beside(a & !ARRAY, b & !ARRAY)) } else { None };
     }
     if (a | b) & ARRAY != 0 {
         return None;
@@ -199,6 +288,11 @@ fn beside(a: usize, b: usize) -> Option<usize> {
         (TEXT | VARCHAR | BPCHAR, TEXT | VARCHAR | BPCHAR) => Some(bare(a)),
         (NAME, TEXT) | (TEXT, NAME) => typed(TEXT, -1),
         (OID, INT2 | INT4 | INT8) | (INT2 | INT4 | INT8, OID) => typed(OID, -1),
+        (x, INT2 | INT4 | INT8) if shows_a_name(x) => Some(unmodified(a)),
+        (INT2 | INT4 | INT8, y) if shows_a_name(y) => Some(unmodified(b)),
+        // (Each becomes the other: the first stays.)
+        (x, OID) if shows_a_name(x) => Some(unmodified(a)),
+        (OID, y) if shows_a_name(y) => typed(OID, -1),
         (x, y) => match (whole(x)?, whole(y)?) {
             (p, q) if p > q => Some(bare(a)),
             _ => Some(bare(b)),
@@ -396,14 +490,20 @@ pub(crate) fn shown(ty: usize) -> Option<String> {
     if ty == UNKNOWN {
         return Some("unknown".to_string());
     }
-    let name = catalog_model::format_type(i64::from(oid(ty & !ARRAY)), None)?;
+    let of = oid(ty & !ARRAY);
+    let name = enum_name(of).or_else(|| catalog_model::format_type(i64::from(of), None))?;
     Some(if ty & ARRAY != 0 { format!("{name}[]") } else { name })
 }
 
 /// The name of `ty` where the engine keeps its values as another type's, and
 /// so does not know it of them.
 pub(crate) fn own_name(ty: usize) -> Option<String> {
-    let kept_as_another = matches!(oid(ty & !ARRAY), CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR) || shows_a_name(oid(ty & !ARRAY));
+    let of = oid(ty & !ARRAY);
+    // The engine has the array of whole numbers `VALUES` or a `CASE` gives as
+    // one of the widest.
+    let kept_as_another = matches!(of, CHAR | NAME | OID | XID | CID | XID8 | BPCHAR | VARCHAR)
+        || shows_a_name(of)
+        || (ty & ARRAY != 0 && matches!(of, INT2 | INT4 | INT8 | NUMERIC));
     (ty != UNKNOWN && kept_as_another).then(|| shown(ty)).flatten()
 }
 
@@ -414,6 +514,12 @@ pub(crate) fn shown_by(ty: usize) -> Option<&'static str> {
         _ if ty == UNKNOWN || ty & ARRAY != 0 => None,
         REGCLASS => Some("__regclass_name"),
         REGTYPE => Some("__regtype_name"),
+        REGROLE => Some("__regrole_name"),
+        REGNAMESPACE => Some("__regnamespace_name"),
+        REGOPER => Some("__regoper_name"),
+        REGOPERATOR => Some("__regoperator_name"),
+        REGCOLLATION => Some("__regcollation_name"),
+        REGDICTIONARY => Some("__regdictionary_name"),
         _ => None,
     }
 }
@@ -436,12 +542,171 @@ pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Optio
             _ => "could not identify a comparison function for type json".to_string(),
         });
     }
+    if differ(a, op, b) {
+        return not_of_type(a, op, b);
+    }
     let boolean = is(a, BOOL) != is(b, BOOL) && a != UNKNOWN && b != UNKNOWN;
     if !boolean && !is(a, JSON) && !is(b, JSON) {
         return None;
     }
     Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
 }
+
+/// [`no_operator`] of a value beside the elements of an array, where one is
+/// an enum's.
+pub(crate) fn no_label_beside(a: Option<usize>, op: &str, b: Option<usize>) -> Option<String> {
+    let labels = |ty: Option<usize>| ty.is_some_and(|ty| ty != UNKNOWN && enum_name(oid(ty)).is_some());
+    if labels(a) || labels(b) { no_operator(a, op, b) } else { None }
+}
+
+/// PostgreSQL's letter for the category of the type `oid`; `None` where the
+/// engine may have another type under it.
+fn category(oid: i32) -> Option<char> {
+    match oid {
+        INT2 | INT4 | INT8 | NUMERIC | 700 | 701 | OID => Some('N'),
+        TEXT | VARCHAR | BPCHAR | NAME => Some('S'),
+        BOOL => Some('B'),
+        1082 | 1083 | 1114 | 1184 | 1266 => Some('D'),
+        1186 => Some('T'),
+        2950 | JSON | 3802 => Some('U'),
+        _ if enum_name(oid).is_some() => Some('E'),
+        _ => None,
+    }
+}
+
+/// Whether the types `a` and `b`, of no array, are one to an operator that
+/// takes two of one type. `None` where that is not certain: a `varchar[]` is
+/// a `text[]` here, an `oid[]` a `bigint[]`.
+fn one_kind(a: i32, b: i32) -> Option<bool> {
+    let (x, y) = (category(a)?, category(b)?);
+    match (a, b) {
+        (INT8, OID) | (OID, INT8) => None,
+        _ if x == 'S' && y == 'S' => None,
+        _ => Some(a == b),
+    }
+}
+
+/// Whether `a op b`, with an array or an enum on a side, is of two types
+/// PostgreSQL has no such operator for.
+fn differ(a: usize, op: &str, b: usize) -> bool {
+    if a == UNKNOWN || b == UNKNOWN {
+        return false;
+    }
+    let (x, y) = (oid(a & !ARRAY), oid(b & !ARRAY));
+    let labels = enum_name(x).is_some() || enum_name(y).is_some();
+    match (a & ARRAY != 0, b & ARRAY != 0) {
+        // One is added to the other where their elements have a common type.
+        (first, second) if op == "||" => (first || second) && !concatenates(x, y),
+        (false, false) => labels && one_kind(x, y) == Some(false),
+        (true, true) => one_kind(x, y) == Some(false),
+        _ => category(x).is_some() && category(y).is_some(),
+    }
+}
+
+/// Whether an array of the type `a` and one of `b`, or an element, may make
+/// one array.
+fn concatenates(a: i32, b: i32) -> bool {
+    a == b
+        || match (category(a), category(b)) {
+            (Some(x), Some(y)) => x == y && matches!(x, 'N' | 'S' | 'D' | 'T'),
+            _ => true,
+        }
+}
+
+/// Whether PostgreSQL makes a `to` of a `from` by itself. Both are of one
+/// category.
+fn becomes(from: i32, to: i32) -> bool {
+    const NUMBERS: &[i32] = &[INT2, INT4, INT8, NUMERIC, 700, 701];
+    const TIMES: &[i32] = &[1082, 1114, 1184];
+    let widens = |order: &[i32]| match (order.iter().position(|t| *t == from), order.iter().position(|t| *t == to)) {
+        (Some(from), Some(to)) => Some(from <= to),
+        _ => None,
+    };
+    from == to || widens(NUMBERS).or_else(|| widens(TIMES)).unwrap_or(!matches!(category(from), Some('E' | 'U' | 'B')))
+}
+
+/// What PostgreSQL refuses values of `types` for in one column or result of
+/// `what` (`UNION`, `CASE`), where one is an array or an enum. `place` names
+/// the value that does not become the common type.
+pub(crate) fn no_common(what: &str, types: &[Option<usize>], place: impl Fn(usize) -> &'static str) -> Option<user_types::Refusal> {
+    let array = |ty: usize| ty & ARRAY != 0;
+    let kind = |ty: usize| if array(ty) { Some('A') } else { category(oid(ty)) };
+    let implicit = |from: usize, to: usize| array(from) == array(to) && becomes(oid(from & !ARRAY), oid(to & !ARRAY));
+    let mut chosen = UNKNOWN;
+    for ty in types {
+        let ty = bare((*ty)?);
+        if ty == UNKNOWN || ty == chosen {
+            continue;
+        }
+        category(oid(ty & !ARRAY))?;
+        if chosen == UNKNOWN {
+            chosen = ty;
+        } else if kind(chosen) != kind(ty) {
+            let of_ours = [chosen, ty].into_iter().any(|ty| matches!(kind(ty), Some('A' | 'E')));
+            let message = format!("{what} types {} and {} cannot be matched", shown(chosen)?, shown(ty)?);
+            return of_ours.then_some(("42804", message));
+        } else if implicit(chosen, ty) && !implicit(ty, chosen) {
+            chosen = ty;
+        }
+    }
+    let left = types.iter().position(|ty| ty.is_some_and(|ty| ty != UNKNOWN && !implicit(bare(ty), chosen)))?;
+    if !matches!(kind(chosen), Some('A' | 'E')) {
+        return None;
+    }
+    let message = format!("{what}{} could not convert type {} to {}", place(left), shown(bare(types[left]?))?, shown(chosen)?);
+    Some(("42846", message))
+}
+
+/// PostgreSQL's words for a call of one of its functions of arrays whose
+/// arguments have no common type of element.
+pub(crate) fn no_such_call(name: &str, types: &[Option<usize>]) -> Option<String> {
+    let of_elements = match name {
+        "array_cat" | "array_append" | "array_prepend" | "array_remove" | "array_position" | "array_positions" => 2,
+        "array_replace" => 3,
+        _ => return None,
+    };
+    let given: Vec<i32> = types.iter().take(of_elements).filter_map(|ty| ty.filter(|ty| *ty != UNKNOWN)).map(|ty| oid(ty & !ARRAY)).collect();
+    let apart = given.iter().skip(1).any(|ty| !concatenates(given[0], *ty));
+    if !apart {
+        return None;
+    }
+    let shown = types.iter().map(|ty| shown((*ty)?)).collect::<Option<Vec<_>>>()?;
+    Some(format!("function {name}({}) does not exist", shown.join(", ")))
+}
+
+thread_local! {
+    /// The enums of the statement that is read, for their names: what the
+    /// catalogues know is of the last statement that read them.
+    static ENUMS: std::cell::RefCell<Vec<(i32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many are kept.
+const MOST_ENUMS: usize = 256;
+
+fn enum_name(oid: i32) -> Option<String> {
+    if !is_row(oid) {
+        return None;
+    }
+    ENUMS.with_borrow(|enums| enums.iter().find(|(known, _)| *known == oid).map(|(_, name)| name.clone()))
+}
+
+/// The type of the enum `name`, whose name is kept.
+fn of_enum(name: &str) -> Option<usize> {
+    let of = i32::try_from(user_types::oid_of(name)).ok()?;
+    ENUMS.with_borrow_mut(|enums| {
+        if !enums.iter().any(|(known, _)| *known == of) {
+            if enums.len() >= MOST_ENUMS {
+                enums.clear();
+            }
+            enums.push((of, user_types::display_name(name)));
+        }
+    });
+    typed(of, -1)
+}
+
+/// Before a type's name where a relation's is asked for: the reader has one
+/// way to ask.
+pub(crate) const A_TYPE: &str = "\u{1}type ";
 
 /// PostgreSQL's words for a `DISTINCT`, a `GROUP BY` or a `UNION` of a value
 /// of `ty`, when it is a `json` or an array of them.
@@ -474,6 +739,7 @@ pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Opt
         return None;
     }
     let spaced = crate::core::sql_scan::spaced_identifiers(sql);
+    ENUMS.with_borrow_mut(Vec::clear);
     enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| relation(database, real(name).as_deref().unwrap_or(name)))
 }
 
@@ -486,9 +752,11 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if casts_a_constant_to_oid(sql) || has(" as oid") || has(" as xid") || has(" as cid") {
         return true;
     }
-    if !sql.contains(['=', '<', '>'])
+    if !sql.contains(['=', '<', '>', '|', '&'])
         && !extreme
-        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in"].into_iter().any(has)
+        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in", "coalesce", "greatest", "least", "except", "values", "array"]
+            .into_iter()
+            .any(has)
     {
         return false;
     }
@@ -496,18 +764,22 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if crate::core::sql_scan::starts_with_keyword(head, "INSERT") && !has("select") && !has("conflict") {
         return false;
     }
-    if has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
+    if (sql.contains('[') && (has("array") || sql.contains("[]"))) || has("true") || has("false") || has("json") || (extreme && (has("::") || has("cast"))) || super::closer_operators::compares_a_test(sql) {
         return true;
     }
-    // `a = any(…)` with an array on the left.
-    let quantified = has("any") || has("all") || has("some");
+    // `'ok'::mood = 'ok'::text`
+    if !database.types.is_empty() && !database.types.mentioned_in(sql).is_empty() {
+        return true;
+    }
     super::lock_set::relation_references(sql).iter().any(|r| {
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
-            relation.schema().fields.iter().any(|f| {
+            let schema = relation.schema();
+            let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| has(&column));
+            schema.fields.iter().any(|f| {
                 let oid = f.db_type.pg_oid() as i32;
-                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || (quantified && f.db_type == DbType::ARRAY)) && has(&f.name)
-            })
+                !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || f.db_type == DbType::ARRAY) && (has(&f.name) || (sql.contains('*') && has("union")))
+            }) || schema.checks.iter().any(labelled)
         })
     })
 }
@@ -543,12 +815,16 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "coalesce" | "greatest" | "least" => common(types.iter().copied()),
         // Compared as text, a `varchar` is one.
         "nullif" => argument(0).filter(|ty| *ty != UNKNOWN && oid(*ty) != VARCHAR),
+        // (A range has these names for its bounds.)
+        "lower" | "upper" => argument(0).filter(|ty| *ty == UNKNOWN || (*ty & ARRAY == 0 && matches!(oid(*ty), TEXT | VARCHAR | BPCHAR))).and_then(|_| typed(TEXT, -1)),
+        // (They take the oid of what a name stands for.)
+        "max" | "min" if argument(0).is_some_and(|ty| ty != UNKNOWN && ty & ARRAY == 0 && shows_a_name(oid(ty))) => typed(OID, -1),
         // (Of a table's rows they give a record.)
         "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR | NUMERIC)).map(bare),
         "sum" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == NUMERIC).map(bare),
-        "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(bare),
-        "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(bare),
-        "lag" | "lead" => argument(0).map(bare),
+        "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(unmodified),
+        "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(unmodified),
+        "lag" | "lead" => argument(0).map(unmodified),
         "array_agg" => array_of(argument(0).map(bare)),
         "array_append" | "array_cat" | "array_remove" | "array_replace" | "trim_array" | "array_reverse" | "array_sort"
         | "array_shuffle" | "array_sample" => array(0),
@@ -564,6 +840,9 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "to_regprocedure" => typed(REGPROCEDURE, -1),
         "to_regnamespace" => typed(REGNAMESPACE, -1),
         "to_regrole" => typed(REGROLE, -1),
+        "to_regoper" => typed(REGOPER, -1),
+        "to_regoperator" => typed(REGOPERATOR, -1),
+        "to_regcollation" => typed(REGCOLLATION, -1),
         _ => None,
     }
 }
@@ -633,7 +912,8 @@ pub(crate) async fn told<N: AsRef<str>>(database: &Arc<Database>, sql: &str, tx:
 /// a constant that stands beside nothing.
 pub(crate) async fn is_text(database: &Arc<Database>, sql: &str, tx: Option<TxId>, k: usize, count: usize) -> bool {
     let ty = certain(database, sql, tx, k, count).await;
-    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR))
+    // (An enum's label is one here.)
+    ty.is_some_and(|ty| ty == UNKNOWN || matches!(oid(ty), TEXT | CHAR | NAME | BPCHAR | VARCHAR) || (ty & ARRAY == 0 && is_row(oid(ty))))
 }
 
 /// Whether that column is certainly an `integer`.
@@ -676,6 +956,9 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (VARCHAR, "TEXT" | "VARCHAR") if length > 0 => format!("VARCHAR({length})"),
         (BPCHAR, "TEXT" | "BPCHAR") if length > 0 => format!("CHAR({length})"),
         (OID, "BIGINT") => "OID".to_string(),
+        (oid, "BIGINT") if u32::try_from(oid).is_ok_and(|oid| super::type_modifier::reg_name(oid).is_some()) => {
+            super::type_modifier::reg_name(oid as u32)?.to_ascii_uppercase()
+        }
         (NAME, "TEXT") => "NAME".to_string(),
         (CHAR, "TEXT") => "\"char\"".to_string(),
         (NUMERIC, _) if length > 0 && length >> 16 <= 38 && sql_type.starts_with("NUMERIC") => {
@@ -833,14 +1116,21 @@ pub(crate) fn table(database: &Database, name: &str) -> Option<Columns> {
 /// The columns of the table or the catalogue relation `name`, which has its
 /// schema in front only when that is `information_schema`.
 fn relation(database: &Database, name: &str) -> Option<Columns> {
+    if let Some(asked) = name.strip_prefix(A_TYPE) {
+        return database.types.contains(asked).then(|| vec![(asked.to_string(), of_enum(asked))]);
+    }
     // The one is the other here (`sql_scan::keyword_spellings`).
     let name = if name == "pg_stat_all_tables" { "pg_stat_user_tables" } else { name };
     let bare_name = name.strip_prefix("information_schema.");
     if bare_name.is_some() || catalog_views::is_catalog_view(name) {
         let built = catalog_views::columns_of(bare_name.unwrap_or(name))?;
         let of = |column: &str, own: &DbType| {
-            let (oid, typmod) = catalogue::type_of(name, column).unwrap_or((own.pg_oid() as i32, -1));
-            typed(oid, typmod)
+            match catalogue::type_of(name, column) {
+                Some((oid, typmod)) => typed(oid, typmod),
+                // Of what is said where the columns are listed: a text here.
+                None if *own == DbType::ARRAY => None,
+                None => typed(own.pg_oid() as i32, -1),
+            }
         };
         return Some(built.iter().map(|(column, own)| (column.to_string(), of(column, own))).collect());
     }
@@ -848,7 +1138,18 @@ fn relation(database: &Database, name: &str) -> Option<Columns> {
         return Some(columns.into_iter().map(|(column, ty)| (column.to_string(), ty.and_then(|(oid, typmod)| typed(oid, typmod)))).collect());
     }
     let columns = catalog_model::columns_with_modifiers(database, name)?;
-    Some(columns.into_iter().map(|(column, oid, typmod)| (column, typed(oid, typmod))).collect())
+    let mut columns: Columns = columns.into_iter().map(|(column, oid, typmod)| (column, typed(oid, typmod))).collect();
+    // An enum's label is a text, and a check says whose it is.
+    if let Some(relation) = database.relation(name) {
+        for check in relation.schema().checks.iter().filter(|c| !c.is_deleted) {
+            let Some((ty, own)) = user_types::constraint_parts(&check.name, &check.expression) else { continue };
+            if let Some((_, column)) = columns.iter_mut().find(|(column, _)| column.eq_ignore_ascii_case(&own)) {
+                let array = column.is_some_and(|ty| ty & ARRAY != 0);
+                *column = of_enum(&ty).map(|ty| if array { ty | ARRAY } else { ty });
+            }
+        }
+    }
+    Some(columns)
 }
 
 /// The columns `columns` of the catalogue relation `name`, each with the type
@@ -1118,6 +1419,74 @@ mod tests {
             assert_eq!(types(sql), expected, "{sql}");
         }
         assert_eq!(types("SELECT * FROM nosuch"), "unread");
+    }
+
+    /// `t (ia int[], ba bigint[], ta text[], os oid[], ra int4range[], i int,
+    /// n text, m mood, ma mood[], w weight)`.
+    #[test]
+    fn arrays_and_enums_of_two_kinds_have_no_operator() {
+        let refused = |sql: &str| {
+            let table = |name: &str| {
+                let base = |oid: i32| typed(oid, -1);
+                let array = |ty: Option<usize>| ty.map(|ty| ty | ARRAY);
+                match name.strip_prefix(A_TYPE) {
+                    Some(ty) => return matches!(ty, "mood" | "weight").then(|| vec![(String::new(), of_enum(ty))]),
+                    None if name != "t" => return None,
+                    None => {}
+                }
+                let own = [
+                    ("ia", base(1007)),
+                    ("ba", base(1016)),
+                    ("ta", base(1009)),
+                    ("ra", base(3905)),
+                    ("i", base(23)),
+                    ("n", base(25)),
+                    ("m", of_enum("mood")),
+                    ("ma", array(of_enum("mood"))),
+                    ("w", of_enum("weight")),
+                ];
+                Some(own.into_iter().map(|(column, ty)| (column.to_string(), ty)).collect())
+            };
+            enum_order::refusal_of(sql, &table).map(|(code, message)| format!("{code} {message}"))
+        };
+        for (sql, expected) in [
+            ("SELECT ia = ta FROM t", "42883 operator does not exist: integer[] = text[]"),
+            ("SELECT 1 FROM t WHERE i = 1 AND ia <> ba", "42883 operator does not exist: integer[] <> bigint[]"),
+            ("SELECT ia IS DISTINCT FROM i FROM t", "42883 operator does not exist: integer[] = integer"),
+            ("SELECT ia && ta FROM t", "42883 operator does not exist: integer[] && text[]"),
+            ("SELECT n = 'x' OR ia || n = '{1}' FROM t", "42883 operator does not exist: integer[] || text"),
+            ("SELECT nullif(ia, ta) FROM t", "42883 operator does not exist: integer[] = text[]"),
+            ("SELECT array_cat(ia, ta) FROM t", "42883 function array_cat(integer[], text[]) does not exist"),
+            ("SELECT m = n FROM t", "42883 operator does not exist: mood = text"),
+            ("SELECT m BETWEEN 'ok' AND n FROM t", "42883 operator does not exist: mood <= text"),
+            ("SELECT m = w FROM t", "42883 operator does not exist: mood = weight"),
+            ("SELECT m = 'heavy'::weight FROM t", "42883 operator does not exist: mood = weight"),
+            ("SELECT (m, i) = (n, 1) FROM t", "42883 operator does not exist: mood = text"),
+            ("SELECT (m, i) IN (SELECT n, i FROM t) FROM t", "42883 operator does not exist: mood = text"),
+            ("SELECT n = ANY (ma) FROM t", "42883 operator does not exist: text = mood"),
+            ("SELECT ma FROM t UNION SELECT ta FROM t", "42846 UNION could not convert type text[] to mood[]"),
+            ("SELECT m FROM t EXCEPT SELECT n FROM t", "42804 EXCEPT types mood and text cannot be matched"),
+            ("SELECT CASE WHEN true THEN ma ELSE ta END FROM t", "42846 CASE/WHEN could not convert type mood[] to text[]"),
+            ("SELECT coalesce(ia, i) FROM t", "42804 COALESCE types integer[] and integer cannot be matched"),
+            ("VALUES (ARRAY[1]), (ARRAY['a'])", "42846 VALUES could not convert type text[] to integer[]"),
+        ] {
+            assert_eq!(refused(sql).as_deref(), Some(expected), "{sql}");
+        }
+        for sql in [
+            "SELECT ia = '{1}', ia = NULL, ia = $1, ia = ARRAY[1], ba = ARRAY[1]::bigint[], ia = f(ta) FROM t",
+            "SELECT ia || ba, ia || 1, 1.5 || ia, ta || 'x', ta || n, ia || NULL, ma || 'ok'::mood, m || n FROM t",
+            "SELECT ia || ba || ARRAY[2] = '{1}', ia || i + 1 FROM t",
+            "SELECT coalesce(ia, ba), array_append(ia, 5::bigint), array_position(ba, i), array_append(ta, $1) FROM t",
+            "SELECT ia FROM t UNION SELECT ba FROM t UNION ALL SELECT '{1}'",
+            "SELECT m = 'ok', m IN ('ok', 'sad'), m = ANY (ma), m::text = n, m IS NULL FROM t",
+            "SELECT CASE m WHEN 'ok' THEN ma ELSE '{}' END FROM t",
+            // What the engine keeps as an array of text.
+            "SELECT ra = ta, ra = ARRAY['[1,2)'::int4range] FROM t",
+            "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING",
+            "UPDATE t SET ia = '{1}', m = 'ok' WHERE ia = '{2}'",
+        ] {
+            assert_eq!(refused(sql), None, "{sql}");
+        }
     }
 
     fn cell(value: &[u8]) -> Vec<u8> {

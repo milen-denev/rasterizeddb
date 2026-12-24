@@ -1127,7 +1127,7 @@ pub fn note_catalogue_write(database: u64, tx: TxId) {
     cache::wrote(database, Some(tx));
 }
 
-fn run(
+pub(super) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -1362,6 +1362,13 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 /// owner and grants, and its comments).
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
     crate::core::rql::comments::rename(database, relation, to, tx).await?;
+    move_rows(database, relation, to, tx).await?;
+    // (Last: a column that cannot be written does not keep the owner and the
+    // grants from following.)
+    crate::core::rql::reg_columns::renamed(database, relation, to, tx).await
+}
+
+async fn move_rows(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation).collect();
     if rows.is_empty() {
         return Ok(());

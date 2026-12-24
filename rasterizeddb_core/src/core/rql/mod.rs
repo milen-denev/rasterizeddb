@@ -87,6 +87,8 @@ pub(crate) mod enum_order;
 pub(crate) mod outer_columns;
 pub(crate) mod table_column_lists;
 pub(crate) mod reg_casts;
+pub(crate) mod reg_columns;
+mod reg_order;
 pub(crate) mod routine_names;
 pub(crate) mod domains;
 pub(crate) mod collations;

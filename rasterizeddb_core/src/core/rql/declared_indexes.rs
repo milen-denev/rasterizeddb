@@ -419,6 +419,9 @@ pub(crate) fn after_table_ddl<'a>(
                     }
                     moved.table = now.clone();
                     replace(database, &d, &moved, tx).await?;
+                    // (A column of `regclass` holds its oid.)
+                    let oid = |table: &str| crate::core::rql::catalog_model::index_oid(table, &d.name);
+                    crate::core::rql::reg_columns::swap(database, "regclass", &[(oid(&old), oid(&now))], tx).await?;
                 }
                 TableDdl::Alter { name, rename_to: None } if is(name) && database.has_table(&d.table) && d.is_gone(database) => {
                     delete(database, &d, tx).await?;

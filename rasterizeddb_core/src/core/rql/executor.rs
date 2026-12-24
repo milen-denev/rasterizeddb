@@ -24903,6 +24903,7 @@ pub(crate) fn compile_check(
 ) -> Result<CompiledCheck, String> {
     let fields_sv: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> =
         fields.iter().cloned().collect();
+    crate::core::rql::reg_columns::read_as_a_text(expression, fields)?;
     // `pg_dump`'s canonical spellings, in the shape the rewriter reads.
     let original = expression;
     let expression = crate::core::rql::check::normalize_expression(expression);
@@ -30535,6 +30536,23 @@ async fn execute_alter_table_action(
             if first == "TYPE" {
                 if let Err(e) = repeated::members_convert(database, &schema, &field, &detail, tx) {
                     return ddl_error(&e);
+                }
+                // The rows would be given the numbers, where PostgreSQL makes
+                // a text of the name.
+                if crate::core::rql::type_modifier::has_reg_columns() {
+                    use crate::core::rql::{reg_columns, type_modifier::reg_type_of};
+                    let using = crate::core::rql::join::find_keyword(&detail, "USING", 0);
+                    if let Some(at) = using
+                        && let Err(e) = reg_columns::read_as_a_text(&detail[at + "USING".len()..], &schema.fields)
+                    {
+                        return ddl_error(&e);
+                    }
+                    let to = crate::core::rql::lexer_alter::parse_column_type(&words[1..]).map(|(ty, _)| ty);
+                    if let (None, Some(ty)) = (using, reg_type_of(&field))
+                        && to.is_ok_and(|to| to == crate::core::db_type::DbType::STRING)
+                    {
+                        return ddl_error(&format!("0A000: changing the type of a column of {ty} to text is not supported: add a text column and set it to {}::text", field.name));
+                    }
                 }
                 // `USING (expr)` transforms every stored value, so it never
                 // takes the same-type no-op below: `TYPE int USING (v * 100)`

@@ -40,7 +40,7 @@ const INT8: i32 = 20;
 fn decodable(oid: i32) -> bool {
     matches!(
         oid,
-        16 | 17 | 19 | 20 | 21 | 23 | 25 | 26 | 28 | 29 | 5069 | 114 | 700 | 701 | 1042 | 1043 | 1114 | 1184 | 1700 | 2950 | 3802
+        24 | 2202 | 2205 | 2206 | 4089 | 4096 | 16 | 17 | 19 | 20 | 21 | 23 | 25 | 26 | 28 | 29 | 5069 | 114 | 700 | 701 | 1042 | 1043 | 1114 | 1184 | 1700 | 2950 | 3802
             | 1000 | 1005 | 1007 | 1009 | 1016 | 1021 | 1022 | 1231 | 2951
             // Date and time, and the types stored in PostgreSQL's wire layout.
             | 1082 | 1083 | 1266 | 1186 | 869 | 650 | 829 | 774 | 790 | 1560 | 1562
@@ -903,8 +903,9 @@ fn column_oid(
                 && f.name.eq_ignore_ascii_case(name)
         }) {
             // An `oid` is a `bigint` here.
-            if crate::core::rql::type_modifier::catalogue_type_of(field) == Some(26) {
-                return Some(26);
+            // So is a `regclass`, and a value sent as text is a name.
+            if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field).filter(|oid| !matches!(oid, 18 | 19)) {
+                return Some(oid as i32);
             }
             let ty: DbType = super::reported_type_of(field, &schema.json_columns);
             return Some(ty.pg_oid() as i32);
