@@ -58,6 +58,8 @@ struct Session {
     own: bool,
     /// The session says it runs for such a client ([`FRONT_END_PARAMETER`]).
     asked: std::cell::Cell<bool>,
+    /// It says so of a boolean too ([`BOOLEANS_PARAMETER`]).
+    booleans: std::cell::Cell<bool>,
 }
 
 tokio::task_local! {
@@ -73,6 +75,11 @@ tokio::task_local! {
 /// decide what a role may do.
 pub(crate) const FRONT_END_PARAMETER: &str = "rdb.front_end";
 
+/// The session parameter that says a boolean is a number to the client, as it
+/// is to a MySQL one (`SUM(active)`). Told as [`FRONT_END_PARAMETER`] is, and
+/// apart from it: SQL Server refuses such a sum.
+pub(crate) const BOOLEANS_PARAMETER: &str = "rdb.lenient_booleans";
+
 /// Runs `f`, a session; `front_end` for one of the MySQL or SQL Server
 /// protocol.
 pub fn session<F: Future>(front_end: bool, f: F) -> impl Future<Output = F::Output> {
@@ -83,6 +90,19 @@ pub fn session<F: Future>(front_end: bool, f: F) -> impl Future<Output = F::Outp
 /// [`session`].
 pub(crate) fn ask_front_end(on: bool) {
     let _ = SESSION.try_with(|s| s.asked.set(on));
+}
+
+/// The session's [`BOOLEANS_PARAMETER`], as [`ask_front_end`].
+pub(crate) fn ask_lenient_booleans(on: bool) {
+    let _ = SESSION.try_with(|s| s.booleans.set(on));
+}
+
+/// Whether a boolean may be summed as a number here: the session said so, or
+/// the text was sent by the node that ran it for a front end (the clock says
+/// that, and no session does), where it passed.
+pub(crate) fn lenient_booleans() -> bool {
+    SESSION.try_with(|s| s.booleans.get()).unwrap_or(false)
+        || (!session_front_end() && current().is_some_and(|c| c.front_end))
 }
 
 /// Whether the session, whatever statement it is in, is a MySQL or SQL
@@ -206,6 +226,19 @@ mod tests {
         .await;
         ask_front_end(true);
         assert!(!front_end(), "outside a session there is nothing to tell");
+        session(false, async {
+            ask_front_end(true);
+            assert!(!lenient_booleans(), "SQL Server's client is one too");
+            ask_lenient_booleans(true);
+            assert!(lenient_booleans());
+            assert!(!for_no_client(lenient_booleans));
+            ask_lenient_booleans(false);
+            assert!(!lenient_booleans());
+        })
+        .await;
+        // A text another node ran for a front end, run again here.
+        let clock = StatementClock { front_end: true, ..Default::default() };
+        assert!(on_thread(Some(clock), lenient_booleans) && !on_thread(Some(Default::default()), lenient_booleans));
     }
 
     #[test]

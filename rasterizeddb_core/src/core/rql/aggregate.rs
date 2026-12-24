@@ -33,6 +33,12 @@ tokio::task_local! {
     pub(crate) static MYSQL_BOOLEAN_AGGREGATES: ();
 }
 
+/// Whether this session's statements may: the MySQL front end's is here, or
+/// on a node that told this one (`statement_clock::lenient_booleans`).
+pub(crate) fn booleans_are_numbers() -> bool {
+    MYSQL_BOOLEAN_AGGREGATES.try_with(|_| ()).is_ok() || crate::core::statement_clock::lenient_booleans()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFunc {
     Count,
@@ -205,9 +211,9 @@ impl AggFunc {
                 // its forms); these answered a number and a boolean. MySQL
                 // has them — its BOOLEAN is TINYINT(1), and `SUM(active)`
                 // is how it counts — so a statement its front end sends keeps
-                // them ([`MYSQL_BOOLEAN_AGGREGATES`]).
+                // them ([`booleans_are_numbers`]).
                 AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-                    if f.db_type == DbType::BOOL && MYSQL_BOOLEAN_AGGREGATES.try_with(|_| ()).is_err() =>
+                    if f.db_type == DbType::BOOL && !booleans_are_numbers() =>
                 {
                     return Err(format!("function {}(boolean) does not exist", self.name()));
                 }

@@ -4176,6 +4176,8 @@ struct SessionState {
     zone: crate::core::session_zone::SessionZone,
     /// `rdb.front_end` (`statement_clock::FRONT_END_PARAMETER`), as `zone`.
     front_end: bool,
+    /// `rdb.lenient_booleans` (`statement_clock::BOOLEANS_PARAMETER`).
+    lenient_booleans: bool,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -4787,6 +4789,7 @@ impl SessionState {
             report_due: false,
             zone: Default::default(),
             front_end: false,
+            lenient_booleans: false,
             native: false,
             error_text: String::new(),
             error_base: Some(0),
@@ -4868,16 +4871,16 @@ impl SessionState {
     /// from its settings whether it runs for a MySQL or SQL Server client.
     fn read_zone(&mut self) {
         let login = self.startup_settings.4.unwrap_or_default();
-        let was = (self.zone, self.front_end);
+        let was = (self.zone, self.front_end, self.lenient_booleans);
         self.zone = match self.settings.get("timezone") {
             Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
             None => login,
         };
-        self.front_end = self
-            .settings
-            .get(crate::core::statement_clock::FRONT_END_PARAMETER)
-            .is_some_and(|v| v.trim_matches('\'').eq_ignore_ascii_case("on"));
-        if was != (self.zone, self.front_end) {
+        let says = |key: &str| self.settings.get(key).is_some_and(|v| v.trim_matches('\'').eq_ignore_ascii_case("on"));
+        let (front_end, booleans) =
+            (says(crate::core::statement_clock::FRONT_END_PARAMETER), says(crate::core::statement_clock::BOOLEANS_PARAMETER));
+        (self.front_end, self.lenient_booleans) = (front_end, booleans);
+        if was != (self.zone, front_end, booleans) {
             // A learned parse may hold a constant as the old zone, or the
             // other kind of client, read it.
             self.text_shapes.clear();
@@ -4888,9 +4891,14 @@ impl SessionState {
         }
         crate::core::session_zone::set_session(self.zone);
         crate::core::statement_clock::ask_front_end(self.front_end);
+        crate::core::statement_clock::ask_lenient_booleans(self.lenient_booleans);
         #[cfg(feature = "sharding")]
         if let Some(session) = current_session_cancel() {
-            *session.read_by.lock().unwrap_or_else(|e| e.into_inner()) = (self.zone, crate::core::statement_clock::session_front_end());
+            *session.read_by.lock().unwrap_or_else(|e| e.into_inner()) = (
+                self.zone,
+                crate::core::statement_clock::session_front_end(),
+                crate::core::rql::aggregate::booleans_are_numbers(),
+            );
         }
     }
 
