@@ -1596,11 +1596,14 @@ struct TableKey {
     name: String,
     columns: Vec<String>,
     primary: bool,
+    /// `NULLS NOT DISTINCT`, which another key over the same columns is not.
+    nulls_equal: bool,
 }
 
 impl TableKey {
-    fn is_as(&self, primary: bool, columns: &[String]) -> bool {
+    fn is_as(&self, primary: bool, columns: &[String], nulls_equal: bool) -> bool {
         self.primary == primary
+            && self.nulls_equal == nulls_equal
             && self.columns.len() == columns.len()
             && self.columns.iter().zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
@@ -1613,23 +1616,23 @@ fn keys_of(database: &Database, table: &str) -> Vec<TableKey> {
     let schema = view.schema();
     let mut keys: Vec<TableKey> = Vec::new();
     if let Some(key) = unique_key::primary_key_of(schema) {
-        keys.push(TableKey { name: key.name, columns: key.columns, primary: true });
+        keys.push(TableKey { name: key.name, columns: key.columns, primary: true, nulls_equal: false });
     }
     let named = schema
         .unique_keys
         .iter()
         .filter(|k| !k.is_deleted && !k.is_index())
-        .map(|k| (k.name.clone(), k.columns.clone()));
+        .map(|k| (k.name.clone(), k.columns.clone(), k.nulls_equal));
     let inline = schema
         .fields
         .iter()
         .filter(|f| !f.is_deleted && f.is_unique)
-        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()]));
-    for (name, columns) in named.chain(inline) {
+        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()], false));
+    for (name, columns, nulls_equal) in named.chain(inline) {
         // (A primary key declared with its column is marked unique too.)
-        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns)));
+        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns, false)));
         if !is_primary {
-            keys.push(TableKey { name, columns, primary: false });
+            keys.push(TableKey { name, columns, primary: false, nulls_equal });
         }
     }
     keys
@@ -1675,7 +1678,7 @@ fn drops_their_own(database: &Database, stmt: &str, theirs: String, parent: &str
         let has = |n: &str| own.iter().any(|k| k.name.eq_ignore_ascii_case(n)) || checks.iter().any(|c| c.eq_ignore_ascii_case(n));
         let called = if has(&carried) {
             carried
-        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns))) {
+        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns, key.nulls_equal))) {
             k.name.clone()
         } else if key.is_none() && checks.iter().any(|c| c.eq_ignore_ascii_case(name)) {
             name.clone()
@@ -1707,7 +1710,7 @@ where
     let Ok(Some(parent)) = dp::parent_of(database, &table, state.current_tx()).await else {
         return Ok(false);
     };
-    let same = |k: &TableKey| k.is_as(key.primary, &key.columns);
+    let same = |k: &TableKey| k.is_as(key.primary, &key.columns, key.nulls_equal);
     let Some(held) = keys_of(database, &table).into_iter().find(|k| same(k)) else {
         return Ok(false);
     };
@@ -1800,7 +1803,7 @@ async fn carry_ddl(
     for partition in &parent.partitions {
         // A partition that has the key keeps its own, as in PostgreSQL.
         if let Some((_, key)) = &key
-            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns))
+            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns, key.nulls_equal))
         {
             continue;
         }

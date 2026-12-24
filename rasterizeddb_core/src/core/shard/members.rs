@@ -102,6 +102,15 @@ pub fn may_have_keys(table: &str) -> Result<(), String> {
     all_know().map_err(|why| format!("0A000: a key on column-only table \"{table}\" is not supported yet: {why}"))
 }
 
+/// Whether a key of `table` may be `NULLS NOT DISTINCT`: 1.2.9 refuses one
+/// too. Asked where the statement is given.
+pub fn may_have_equal_nulls(table: &str) -> Result<(), String> {
+    if !super::capture::active() || super::ownership::is_replica() {
+        return Ok(());
+    }
+    all_know().map_err(|why| format!("0A000: UNIQUE NULLS NOT DISTINCT on \"{table}\" is not supported yet: {why}"))
+}
+
 /// Whether this member may keep the rows of its column-only tables where it
 /// likes. Beside a member of an older release they stay in the row files,
 /// where that one looks for them.

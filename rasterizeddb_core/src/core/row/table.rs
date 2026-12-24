@@ -4258,6 +4258,29 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Ends the key `tuple` of a `NULLS NOT DISTINCT` constraint: the NULL
+    /// flags of its columns after their values, and nothing for the value of a
+    /// NULL, so that a NULL equals a NULL and neither `''` nor 0. Whoever is
+    /// handed the key tells it from a plain one by the flags.
+    fn with_null_flags<'a>(&'a self, tuple: &mut Vec<(&'a SchemaField, &'a [u8])>, row_write: &RowWrite) {
+        for at in 0..tuple.len() {
+            let (field, value) = tuple[at];
+            let Some(flag) = self.null_companion(field) else { continue };
+            let null = self.written_value_is_null(row_write, field, value);
+            if null {
+                tuple[at].1 = &[];
+            }
+            tuple.push((flag, if null { &[1] } else { &[0] }));
+        }
+    }
+
+    /// Whether the key `tuple` says that its column `field` is NULL.
+    fn null_in_key(tuple: &[(&SchemaField, &[u8])], field: &SchemaField) -> bool {
+        tuple.iter().any(|(flag, set)| {
+            crate::core::rql::nullable::is_flag_name_of(&flag.name, &field.name) && crate::core::rql::nullable::flag_is_set(set)
+        })
+    }
+
     /// The constraint a column's own UNIQUE is, as PostgreSQL names it: the
     /// table's `_pkey` when it is the primary key, its `_<column>_key`
     /// otherwise.
@@ -4314,7 +4337,8 @@ impl<S: StorageIO> Table<S> {
     fn duplicate_key(&self, name: &str, key: &[(&SchemaField, &[u8])], row_write: Option<&RowWrite>) -> String {
         let mut columns = Vec::with_capacity(key.len());
         let mut values = Vec::with_capacity(key.len());
-        for (field, value) in key {
+        for (field, value) in key.iter().filter(|(f, _)| !crate::core::rql::nullable::is_flag(&f.name)) {
+            let null = Self::null_in_key(key, field);
             // A companion holds its column's value folded: the column is
             // named, with the value written to it.
             let base = crate::core::rql::collation::companion_of(&field.name).and_then(|(base, _)| {
@@ -4335,6 +4359,7 @@ impl<S: StorageIO> Table<S> {
                 crate::core::rql::collation::ident(&field.name)
             });
             values.push(match field.literal_type() {
+                _ if null => "null".to_string(),
                 // As SQL Server and MySQL write a bit.
                 DbType::BOOL if crate::core::statement_clock::front_end() => {
                     value.first().copied().unwrap_or(0).min(1).to_string()
@@ -4505,11 +4530,14 @@ impl<S: StorageIO> Table<S> {
                 // like a repeat of the first and a nullable `UNIQUE (col)` could
                 // hold exactly one NULL — which is what stopped an import of a
                 // table PostgreSQL was perfectly happy with.
-                if self.written_value_is_null(row_write, field, value) {
+                if !key.nulls_equal && self.written_value_is_null(row_write, field, value) {
                     skip = true;
                     break;
                 }
                 tuple.push((field, value));
+            }
+            if key.nulls_equal && !skip {
+                self.with_null_flags(&mut tuple, row_write);
             }
 
             // A partial unique index constrains only the rows its predicate
@@ -4655,10 +4683,12 @@ impl<S: StorageIO> Table<S> {
         };
 
         if let (false, Some(filters), true) = (from_index, d.filters.as_ref(), by_bytes) {
-            match tuple
-                .iter()
-                .find(|(field, _)| filters.indexes(field.write_order as u32))
-            {
+            // (A NULL is told by its flag, which no filter holds.)
+            match tuple.iter().find(|(field, _)| {
+                filters.indexes(field.write_order as u32)
+                    && !crate::core::rql::nullable::is_flag(&field.name)
+                    && !Self::null_in_key(tuple, field)
+            }) {
                 Some((field, value)) => {
                     let program = SargProgram {
                         root: MaskExpr::Pred(SargPredicate {
@@ -4697,8 +4727,10 @@ impl<S: StorageIO> Table<S> {
         let schema_ids: Vec<u64> = columns_fetching_data.iter().map(|c| c.schema_id).collect();
         // A stored NULL holds the type's zeroes — empty bytes for text — so a
         // row whose companion says NULL must not match a written `''`.
+        // (The key of a `NULLS NOT DISTINCT` constraint holds the flags.)
+        let nulls_equal = tuple.iter().any(|(f, _)| crate::core::rql::nullable::is_flag(&f.name));
         let mut flag_ids: Vec<u64> = Vec::new();
-        for (field, _) in tuple.iter() {
+        for (field, _) in tuple.iter().filter(|_| !nulls_equal) {
             if let Some(flag) = self.null_companion(field) {
                 let (column_offset, schema_id) =
                     calc.calculate_schema_offset(&flag.name, &self.schema.fields);
@@ -4792,6 +4824,10 @@ impl<S: StorageIO> Table<S> {
             });
             let all_match = !stored_null
                 && tuple.iter().zip(schema_ids.iter()).all(|((field, value), id)| {
+                    // What a NULL has stored for a value is compared to none.
+                    if nulls_equal && Self::null_in_key(tuple, field) {
+                        return true;
+                    }
                     row.columns
                         .iter()
                         .find(|c| u64::from(c.schema_id) == *id)
@@ -4832,6 +4868,20 @@ impl<S: StorageIO> Table<S> {
     /// included, before this one looks.
     async fn index_probe(&self, d: &TableData<S>, columns: &[(&SchemaField, &[u8])]) -> Option<(Vec<u64>, u64)> {
         let indexes = d.indexes.as_ref()?;
+        // An index knows no flags: a NULL is under what is stored for its
+        // value, the zeroes of a fixed-width type and nothing for any other.
+        // A type wider than these has no short cut.
+        static ZEROES: [u8; 64] = [0; 64];
+        let mut keyed: SmallVec<[(&SchemaField, &[u8]); 4]> = SmallVec::new();
+        for (field, value) in columns.iter().filter(|(f, _)| !crate::core::rql::nullable::is_flag(&f.name)) {
+            let stored: &[u8] = match Self::null_in_key(columns, field) {
+                false => value,
+                true if field.db_type.is_variable_width() => &[],
+                true => ZEROES.get(..field.size as usize)?,
+            };
+            keyed.push((*field, stored));
+        }
+        let columns = &keyed[..];
         let wos: SmallVec<[u32; 4]> = columns.iter().map(|(f, _)| f.write_order as u32).collect();
         let index = indexes.exact(&wos)?;
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
@@ -5007,14 +5057,16 @@ impl<S: StorageIO> Table<S> {
             let Some(fields) = self.unique_key_fields(key) else {
                 continue;
             };
-            let values: Option<SmallVec<[(&SchemaField, &[u8]); 4]>> = fields
+            let values: Option<Vec<(&SchemaField, &[u8])>> = fields
                 .iter()
                 .map(|f| value_of(f.write_order as u32).map(|v| (*f, v)))
                 .collect();
-            let Some(values) = values else {
+            let Some(mut values) = values else {
                 continue;
             };
-            if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
+            if key.nulls_equal {
+                self.with_null_flags(&mut values, row_write);
+            } else if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
                 continue;
             }
             stripes.push(Self::constraint_hash(
@@ -5086,8 +5138,9 @@ impl<S: StorageIO> Table<S> {
         }
         for (position, key) in self.schema.unique_keys.iter().enumerate() {
             // A partial key names no single row: every soft-deleted copy
-            // shares it. Its stripe is still taken through `lock_more`.
-            if key.predicate.is_some() {
+            // shares it. Its stripe is still taken through `lock_more`. (So is
+            // that of a key whose NULLs are equal, which has them in it.)
+            if key.predicate.is_some() || key.nulls_equal {
                 continue;
             }
             let fields = self.unique_key_fields(key)?;

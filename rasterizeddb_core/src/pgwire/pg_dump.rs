@@ -1728,12 +1728,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         index.keys.len(),
                         constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str())),
                         part_of.map_or(0, |i| i.oid),
+                        index.nulls_equal,
                     ));
                 }
                 if let Some((oid, name, definition)) = partition_index(dm, rel) {
                     let keys = rel.partition_key.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(name.clone());
-                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None, 0));
+                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None, 0, false));
                 }
                 let mut order: Vec<usize> = (0..entries.len()).collect();
                 order.sort_by(|a, b| names[*a].cmp(&names[*b]));
@@ -1929,6 +1930,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
     Rows::Named(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_row(
     rel: &Rel,
     oid: i64,
@@ -1938,6 +1940,7 @@ fn index_row(
     count: usize,
     constraint: Option<(&str, &str, i64, &str)>,
     part_of: i64,
+    nulls_equal: bool,
 ) -> Vec<(&'static str, Cell)> {
     vec![
         ("tableoid", s(PG_CLASS)),
@@ -1967,7 +1970,7 @@ fn index_row(
         ("indnatts", s(count)),
         ("indstatcols", None),
         ("indstatvals", None),
-        ("indnullsnotdistinct", flag(false)),
+        ("indnullsnotdistinct", flag(nulls_equal)),
         ("conperiod", None),
     ]
 }

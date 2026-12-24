@@ -745,6 +745,11 @@ second key's violation was reported as 0 rows. `DO UPDATE` follows the same
 rule, and finds the conflicting row by its arbiter key as the column stores it
 (`1.254` into a `NUMERIC(10,2)` key is `1.25`).
 
+`UNIQUE NULLS NOT DISTINCT` works in a table definition, `ALTER TABLE` and
+`CREATE UNIQUE INDEX`, where a `NULL` equals a `NULL`; `ON CONFLICT` finds the
+row by it. A server older than 1.2.10 does not open a data directory that has
+used it, and a Raft group takes it once every member runs 1.2.10.
+
 The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
 expression is the index's when it reads as the same one, and one that is no
@@ -2134,7 +2139,7 @@ source) all run now and are no longer gaps. What is still missing:
   (0A000) rather than sorted by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
   `a::int::regtype`).
-- **DDL**: `UNIQUE NULLS NOT DISTINCT`.
+- **DDL**:
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
 - **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,

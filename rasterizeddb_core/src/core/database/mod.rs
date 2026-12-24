@@ -2243,6 +2243,10 @@ impl Database {
                     );
                     continue;
                 }
+                if let Err(e) = incompat::fence_unique_keys(std::path::Path::new(location), &table.schema) {
+                    error!("table '{table_name}' is left unopened: the directory could not be marked for its unique keys: {e}");
+                    continue;
+                }
                 if let Err(e) = incompat::fence_numeric_own_scale(std::path::Path::new(location), &table.schema.fields) {
                     error!(
                         "table '{}' is left unopened: it keeps NUMERIC values at their own scale and the \
@@ -5022,6 +5026,9 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
+        if create_table.unique_keys.iter().any(|k| k.nulls_equal) && temp_seed(&create_table.table_name).is_none() {
+            self.may_have_equal_nulls(&create_table.table_name)?;
+        }
         // A column-only table's rows are not where a document's store would
         // look for them.
         if create_table.special.is_column_only() {
@@ -5255,6 +5262,18 @@ impl Database {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
             None => Ok(()),
         }
+    }
+
+    /// Before `table` is given a key whose NULLs are equal: refused while a
+    /// member of the Raft group would not know what it is, and the directory
+    /// marked for it.
+    pub(crate) fn may_have_equal_nulls(&self, table: &str) -> io::Result<()> {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_have_equal_nulls(table)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = table;
+        self.require_on_disk(incompat::UNIQUE_NULLS_V1)
     }
 
     fn creates_durably(&self, table_name: &str) -> bool {

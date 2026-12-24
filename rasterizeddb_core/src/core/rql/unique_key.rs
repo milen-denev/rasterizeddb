@@ -19,9 +19,13 @@
 //! # What a constraint means when a column is NULL
 //!
 //! PostgreSQL's default is `NULLS DISTINCT`: two rows whose key contains a
-//! `NULL` never conflict, however many times the same combination appears. That
-//! is what is implemented here, so a nullable column under a unique constraint
-//! behaves the way an application expects.
+//! `NULL` never conflict, however many times the same combination appears, so
+//! a nullable column under a unique constraint behaves the way an application
+//! expects.
+//!
+//! Under `NULLS NOT DISTINCT` ([`UniqueKey::nulls_equal`]) a `NULL` equals a
+//! `NULL` and nothing else. The key is then its columns and the NULL flags of
+//! those that have one (`Table::key_tuple`), compared like any other.
 //!
 //! # Partial keys
 //!
@@ -98,6 +102,11 @@ const ORIGIN_CONSTRAINT: u8 = 0;
 const ORIGIN_INDEX: u8 = 1;
 /// The table's primary key ([`UniqueKey::primary`]).
 const ORIGIN_PRIMARY: u8 = 2;
+/// Beside the first two: `NULLS NOT DISTINCT` ([`UniqueKey::nulls_equal`]).
+/// A build that does not know it takes the key for a plain one, so the
+/// directory is marked before the first such record is written
+/// (`incompat::UNIQUE_NULLS_V1`).
+const ORIGIN_NULLS_EQUAL: u8 = 0x10;
 
 /// The words [`crate::core::rql::lexer_alter::unique_index_as_constraint`]
 /// writes after a key's column list to say the key is an index: `ALTER TABLE
@@ -135,6 +144,9 @@ pub struct UniqueKey {
     /// known by its name ([`primary_key_of`]). Never set with
     /// [`Self::from_index`]: a key is one or the other.
     pub primary: bool,
+    /// `NULLS NOT DISTINCT`: two rows with a NULL in the same columns, and
+    /// the same values in the others, conflict. Never of a primary key.
+    pub nulls_equal: bool,
 }
 
 /// A partial key's predicate, compiled once per loaded schema.
@@ -214,6 +226,7 @@ impl UniqueKey {
             compiled: CompiledPredicate::default(),
             from_index: false,
             primary: false,
+            nulls_equal: false,
         }
     }
 
@@ -503,6 +516,9 @@ impl UniqueKey {
         } else {
             ORIGIN_CONSTRAINT
         };
+        if self.nulls_equal {
+            out[ORIGIN_AT] |= ORIGIN_NULLS_EQUAL;
+        }
         for (i, column) in self.columns.iter().take(MAX_COLUMNS).enumerate() {
             write_name(&mut out, 129 + i * 129, column);
         }
@@ -594,8 +610,9 @@ fn decode(raw: &[u8]) -> Result<Record, String> {
         is_deleted: flag != FLAG_LIVE && flag != FLAG_PARTIAL,
         predicate: (flag == FLAG_PARTIAL).then(String::new),
         compiled: CompiledPredicate::default(),
-        from_index: raw[ORIGIN_AT] == ORIGIN_INDEX,
+        from_index: raw[ORIGIN_AT] & !ORIGIN_NULLS_EQUAL == ORIGIN_INDEX,
         primary: raw[ORIGIN_AT] == ORIGIN_PRIMARY,
+        nulls_equal: raw[ORIGIN_AT] & ORIGIN_NULLS_EQUAL != 0,
     }))
 }
 
@@ -1073,11 +1090,10 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
     let close = list_close(&rest[open..])
         .map(|i| open + i)
         .ok_or_else(|| "UNIQUE column list is not closed".to_string())?;
-    // `UNIQUE NULLS NOT DISTINCT (…)` makes two NULLs collide. The check here
-    // never compares a NULL, so it was read as a plain UNIQUE and the
-    // duplicates it exists to stop went in.
-    let keyword = if rest_upper.starts_with("UNIQUE") { "UNIQUE".len() } else { "PRIMARY KEY".len() };
-    nulls_clause(&rest[keyword..open])?;
+    // `UNIQUE NULLS NOT DISTINCT (…)`: two NULLs collide.
+    let unique = rest_upper.starts_with("UNIQUE");
+    let keyword = if unique { "UNIQUE".len() } else { "PRIMARY KEY".len() };
+    let before = nulls_clause(&rest[keyword..open]);
 
     let columns: Vec<String> = split_items(&rest[open + 1..close])
         .into_iter()
@@ -1108,7 +1124,12 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         None => (tail, false),
     };
     let where_at = crate::core::rql::join::find_keyword(tail, "WHERE", 0);
-    nulls_clause(&tail[..where_at.unwrap_or(tail.len())])?;
+    // Written after the columns by an index, before them by a constraint;
+    // a primary key takes neither.
+    let after = nulls_clause(&tail[..where_at.unwrap_or(tail.len())]);
+    if (before.is_some() && !unique) || (after.is_some() && !from_index) {
+        return Err("syntax error at or near \"NULLS\"".to_string());
+    }
     let predicate = match where_at {
         Some(0) => {
             let text = tail["WHERE".len()..].trim();
@@ -1141,6 +1162,7 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         primary: predicate.is_none() && !from_index && rest_upper.starts_with("PRIMARY KEY"),
         predicate,
         from_index,
+        nulls_equal: before.or(after) == Some(NullsAre::Equal),
         ..UniqueKey::new(name, columns)
     }))
 }
@@ -1160,18 +1182,47 @@ fn strip_as_index(text: &str) -> Option<&str> {
     Some(rest.trim_start())
 }
 
-/// Refuses `NULLS NOT DISTINCT` in the words around a key's column list.
-/// `NULLS DISTINCT` is PostgreSQL's default and what is enforced, so it
-/// passes, as does anything else there (`INCLUDE (…)`, `WITH (…)`), which
-/// changes no answer.
-fn nulls_clause(words: &str) -> Result<(), String> {
+/// Whether `raw`, a table's whole unique-key sidecar, holds a live key whose
+/// NULLs are equal: what a restored directory is fenced for
+/// (`incompat::UNIQUE_NULLS_V1`). Read from the bytes alone.
+pub fn sidecar_holds_equal_nulls(raw: &[u8]) -> bool {
+    raw.chunks_exact(UNIQUE_KEY_SIZE as usize)
+        .filter(|record| !crate::core::torn_tail::is_unwritten(record))
+        .any(|record| matches!(decode(record), Ok(Record::Key(key)) if key.nulls_equal && !key.is_deleted))
+}
+
+/// What a key says of its NULLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullsAre {
+    Distinct,
+    Equal,
+}
+
+/// `NULLS [NOT] DISTINCT` among the words around a key's column list. Anything
+/// else there (`INCLUDE (…)`, `WITH (…)`) changes no answer.
+pub(crate) fn nulls_clause(words: &str) -> Option<NullsAre> {
     let upper: Vec<String> = words.split_whitespace().map(|w| w.to_ascii_uppercase()).collect();
-    if upper.windows(3).any(|w| w[0] == "NULLS" && w[1] == "NOT" && w[2] == "DISTINCT") {
-        return Err("UNIQUE NULLS NOT DISTINCT is not supported: NULLs are always distinct here, \
-                    so two rows with a NULL in the key never conflict"
-            .to_string());
+    let says = |words: &[&str]| upper.windows(words.len()).any(|w| w.iter().map(String::as_str).eq(words.iter().copied()));
+    if says(&["NULLS", "NOT", "DISTINCT"]) {
+        Some(NullsAre::Equal)
+    } else if says(&["NULLS", "DISTINCT"]) {
+        Some(NullsAre::Distinct)
+    } else {
+        None
     }
-    Ok(())
+}
+
+/// Whether the live key called `name` is `NULLS NOT DISTINCT`.
+pub(crate) fn nulls_equal_in(schema: &crate::core::row::schema::TableSchema, name: &str) -> bool {
+    schema.unique_keys.iter().any(|k| k.nulls_equal && !k.is_deleted && k.name.eq_ignore_ascii_case(name))
+}
+
+/// Whether a NULL in `columns`, the target of an `ON CONFLICT`, meets the
+/// NULL of a row there: a live key over exactly them is `NULLS NOT DISTINCT`.
+pub(crate) fn nulls_meet(schema: &crate::core::row::schema::TableSchema, columns: &[String]) -> bool {
+    schema.unique_keys.iter().any(|k| {
+        k.nulls_equal && !k.is_deleted && crate::core::rql::conflict_arbiter::same_columns(&k.columns, columns)
+    })
 }
 
 /// The offset of the `)` closing the `(` that `text` starts with, outside
@@ -1352,7 +1403,8 @@ mod tests {
         assert!(!parsed("CONSTRAINT c UNIQUE (a, b)").from_index);
         assert!(!parsed("UNIQUE (a) WHERE note = 'AS INDEX'").from_index);
         assert!(!parsed("UNIQUE (a) WHERE note IS NULL").from_index);
-        assert!(parse_clause("CONSTRAINT ix UNIQUE (a) AS INDEX NULLS NOT DISTINCT", "t").is_err());
+        let nulls = parsed("CONSTRAINT ix UNIQUE (a) AS INDEX NULLS NOT DISTINCT WHERE b > 0");
+        assert!(nulls.from_index && nulls.nulls_equal && nulls.predicate.as_deref() == Some("b > 0"));
         assert!(!parsed("CONSTRAINT ix UNIQUE (a) AS INDEXES").from_index);
     }
 
@@ -1658,21 +1710,28 @@ mod tests {
         );
     }
 
-    /// Read as a plain UNIQUE, `NULLS NOT DISTINCT` let in the duplicates it
-    /// exists to refuse. The default, spelled out, is what is enforced.
+    /// What a key says of its NULLs is read, kept in its record beside what
+    /// made it, and taken where PostgreSQL's grammar has it alone.
     #[test]
-    fn nulls_not_distinct_is_refused_and_nulls_distinct_accepted() {
-        for clause in [
-            "UNIQUE NULLS NOT DISTINCT (a, b)",
-            "CONSTRAINT u UNIQUE NULLS NOT DISTINCT (a)",
-            "UNIQUE (a, b) NULLS NOT DISTINCT",
-            "UNIQUE (a) NULLS NOT DISTINCT WHERE b IS NULL",
+    fn nulls_not_distinct_is_read_and_kept() {
+        for (clause, equal) in [
+            ("UNIQUE NULLS NOT DISTINCT (a, b)", true),
+            ("CONSTRAINT u UNIQUE nulls not distinct (a)", true),
+            ("CONSTRAINT u UNIQUE (a) AS INDEX NULLS NOT DISTINCT", true),
+            ("CONSTRAINT u UNIQUE (a) AS INDEX NULLS NOT DISTINCT WHERE b IS NULL", true),
+            ("CONSTRAINT u UNIQUE (a) AS INDEX NULLS DISTINCT", false),
+            ("UNIQUE NULLS DISTINCT (a, b)", false),
+            ("UNIQUE (a, b)", false),
+            ("CONSTRAINT u UNIQUE (a) AS INDEX WHERE note = 'NULLS NOT DISTINCT'", false),
         ] {
-            let e = parse_clause(clause, "t").unwrap_err();
-            assert!(e.contains("not supported"), "{clause}: {e}");
+            let key = parsed(clause);
+            assert_eq!(key.nulls_equal, equal, "{clause}");
+            let kept = UniqueKey::from_vec(&key.into_vec()).unwrap();
+            assert_eq!((kept.nulls_equal, kept.from_index, kept.primary), (equal, clause.contains("INDEX"), false), "{clause}");
         }
-        for clause in ["UNIQUE NULLS DISTINCT (a, b)", "UNIQUE (a) WHERE note = 'NULLS NOT DISTINCT'"] {
-            assert!(parse_clause(clause, "t").unwrap().is_some(), "{clause}");
+        assert!(!UniqueKey::from_vec(&parsed("PRIMARY KEY (a)").into_vec()).unwrap().nulls_equal);
+        for clause in ["UNIQUE (a, b) NULLS NOT DISTINCT", "PRIMARY KEY NULLS NOT DISTINCT (a)", "UNIQUE (a) NULLS DISTINCT"] {
+            assert!(parse_clause(clause, "t").unwrap_err().contains("syntax error"), "{clause}");
         }
     }
 }
@@ -1802,13 +1861,14 @@ mod stored_name_tests {
                 compiled: Default::default(),
                 from_index: false,
                 primary: false,
+                nulls_equal: false,
             };
             let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
             assert_eq!((back.name.as_str(), back.columns.as_slice()), (name, key.columns.as_slice()), "{name}");
         }
         // Cut within 128 bytes at a character boundary, never inside one.
         let long = "名".repeat(50);
-        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false };
+        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false, nulls_equal: false };
         let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
         assert!(long.starts_with(&back.name) && back.name.len() <= 128 && back.name.len() % 3 == 0);
         for (given, name, if_exists) in [

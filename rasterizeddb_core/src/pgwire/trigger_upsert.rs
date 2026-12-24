@@ -256,16 +256,23 @@ impl DoUpdate<'_> {
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            // A NULL in a key conflicts with nothing.
+            // A NULL in a key conflicts with nothing, unless the key's NULLs
+            // are equal.
+            let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, key);
             let holds: Option<Vec<String>> = key
                 .iter()
                 .map(|column| {
                     if let Some((f, value)) = kept.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(column)) {
-                        return value.is_some().then(|| format!("{} = {}", quote_ident(&f.name), stored(f, value)));
+                        return match value {
+                            None => nulls_meet.then(|| format!("{} IS NULL", quote_ident(&f.name))),
+                            Some(_) => Some(format!("{} = {}", quote_ident(&f.name), stored(f, value))),
+                        };
                     }
                     let f = field(fields, column)?;
-                    let value = proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v).filter(|v| v.is_some())?;
-                    Some(format!("{} = {}", quote_ident(&f.name), stored(f, value)))
+                    match proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v)? {
+                        None => nulls_meet.then(|| format!("{} IS NULL", quote_ident(&f.name))),
+                        value => Some(format!("{} = {}", quote_ident(&f.name), stored(f, value))),
+                    }
                 })
                 .collect();
             let Some(mut holds) = holds else { continue };

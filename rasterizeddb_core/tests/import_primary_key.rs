@@ -56,7 +56,7 @@ fn plans() -> Vec<TablePlan> {
                 "users",
                 vec![column("id", "int4", 'N', true), column("email", "text", 'S', false)],
                 &["id"],
-                vec![UniqueKey { name: "users_email_key".to_string(), columns: vec!["email".to_string()] }],
+                vec![UniqueKey { name: "users_email_key".to_string(), columns: vec!["email".to_string()], nulls_equal: false }],
             ),
             table(
                 "pairs",

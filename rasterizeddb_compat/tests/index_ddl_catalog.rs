@@ -12,7 +12,7 @@
 //! - The dedup compared the method declared with the one built, so a primary
 //!   key recorded both in the header and as a key was built and listed twice.
 //! - `UNIQUE NULLS NOT DISTINCT` was read as a plain UNIQUE, so the rows it
-//!   exists to refuse went in.
+//!   exists to refuse went in; then it was refused.
 //! - `CREATE INDEX` answered `OK` (or `ALTER TABLE` for a unique one) and ran
 //!   inside a READ ONLY transaction; `USING gin` on a text column was XX000.
 
@@ -92,7 +92,7 @@ async fn every_declared_index_is_listed_once_by_its_own_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nulls_not_distinct_is_refused_not_ignored() {
+async fn nulls_not_distinct_is_kept_not_ignored() {
     let server = TestServer::start().await.expect("server");
     let addr = format!("127.0.0.1:{}", server.port());
     let mut c = Wire::connect(&addr, &[("user", "postgres"), ("database", "postgres")]).await;
@@ -101,18 +101,25 @@ async fn nulls_not_distinct_is_refused_not_ignored() {
         "CREATE TABLE n1 (id INT PRIMARY KEY, a INT, b INT, UNIQUE NULLS NOT DISTINCT (a, b))",
         "CREATE TABLE n1 (id INT PRIMARY KEY, b INT UNIQUE NULLS NOT DISTINCT)",
     ] {
-        let r = c.simple(sql).await;
-        assert_eq!(wire::error_code(&r).as_deref(), Some("0A000"), "{sql}: {}", wire::render(&r));
+        c.simple_ok(sql).await;
+        c.simple_ok("INSERT INTO n1 (id) VALUES (1)").await;
+        let r = c.simple("INSERT INTO n1 (id) VALUES (2)").await;
+        assert_eq!(wire::error_code(&r).as_deref(), Some("23505"), "{sql}: {}", wire::render(&r));
+        c.simple_ok("DROP TABLE n1").await;
     }
 
     c.simple_ok("CREATE TABLE n2 (id INT PRIMARY KEY, a INT, b INT)").await;
-    for sql in [
-        "CREATE UNIQUE INDEX n2_ab ON n2 (a, b) NULLS NOT DISTINCT",
-        "CREATE UNIQUE INDEX n2_ab ON n2 (a, b) NULLS NOT DISTINCT WHERE a > 0",
-        "ALTER TABLE n2 ADD CONSTRAINT n2_ab UNIQUE NULLS NOT DISTINCT (a, b)",
+    for (sql, drop) in [
+        ("CREATE UNIQUE INDEX n2_ab ON n2 (a, b) NULLS NOT DISTINCT", "DROP INDEX n2_ab"),
+        ("CREATE UNIQUE INDEX n2_ab ON n2 (a, b) NULLS NOT DISTINCT WHERE a > 0", "DROP INDEX n2_ab"),
+        ("ALTER TABLE n2 ADD CONSTRAINT n2_ab UNIQUE NULLS NOT DISTINCT (a, b)", "ALTER TABLE n2 DROP CONSTRAINT n2_ab"),
     ] {
-        let r = c.simple(sql).await;
-        assert_eq!(wire::error_code(&r).as_deref(), Some("0A000"), "{sql}: {}", wire::render(&r));
+        c.simple_ok(sql).await;
+        c.simple_ok("INSERT INTO n2 VALUES (1, 1, NULL)").await;
+        let r = c.simple("INSERT INTO n2 VALUES (2, 1, NULL)").await;
+        assert_eq!(wire::error_code(&r).as_deref(), Some("23505"), "{sql}: {}", wire::render(&r));
+        c.simple_ok("DELETE FROM n2").await;
+        c.simple_ok(drop).await;
     }
     assert_eq!(names(&mut c, "n2").await, ["n2_pkey"]);
 
@@ -236,9 +243,11 @@ async fn a_key_declared_on_an_added_column_is_enforced() {
     c.simple_ok("ALTER TABLE user_preferences ADD COLUMN id INT PRIMARY KEY").await;
     assert_eq!(names(&mut c, "user_preferences").await, ["user_preferences_pkey", "user_preferences_x_key"]);
 
-    // Refused before anything runs: no column is left behind.
+    // Of two rows both would have the NULL: no column is left behind.
+    c.simple_ok("DELETE FROM ac").await;
+    c.simple_ok("INSERT INTO ac (id) VALUES (901), (902)").await;
     let r = c.simple("ALTER TABLE ac ADD COLUMN n INT UNIQUE NULLS NOT DISTINCT").await;
-    assert_eq!(wire::error_code(&r).as_deref(), Some("0A000"), "{}", wire::render(&r));
+    assert_eq!(wire::error_code(&r).as_deref(), Some("23505"), "{}", wire::render(&r));
     let r = c.simple("SELECT n FROM ac").await;
     assert!(wire::error_code(&r).is_some(), "column n was added: {}", wire::render(&r));
 }

@@ -560,22 +560,14 @@ fn inline_constraints(action: &AlterTable, segment: &str) -> Result<Vec<AlterTab
     }
     let upper: Vec<String> = after.iter().map(|w| w.to_ascii_uppercase()).collect();
     let has = |seq: &[&str]| upper.windows(seq.len()).any(|w| w.iter().map(String::as_str).eq(seq.iter().copied()));
-    // Refused before anything runs: as a constraint after the column, the
-    // refusal would leave the column added.
-    if has(&["NULLS", "NOT", "DISTINCT"]) {
-        return Err(format!(
-            "UNIQUE NULLS NOT DISTINCT is not supported: NULLs are always distinct here, so two rows \
-             with a NULL in column {} never conflict",
-            name
-        ));
-    }
+    let nulls = if has(&["NULLS", "NOT", "DISTINCT"]) { " NULLS NOT DISTINCT" } else { "" };
 
     let mut out = Vec::new();
     // A primary key is unique already; written both ways, it is the one key.
     if has(&["PRIMARY", "KEY"]) {
         out.push(clause(format!("{}PRIMARY KEY ({})", named(name_for("PRIMARY")), quote(name))));
     } else if upper.iter().any(|w| w == "UNIQUE") {
-        out.push(clause(format!("{}UNIQUE ({})", named(name_for("UNIQUE")), quote(name))));
+        out.push(clause(format!("{}UNIQUE{nulls} ({})", named(name_for("UNIQUE")), quote(name))));
     }
     if let Some(k) = references {
         // From `REFERENCES` to the end: the target, its columns, the
@@ -1606,8 +1598,7 @@ pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
         Some(at) => Some(tail[at + "WHERE".len()..].trim()).filter(|p| !p.is_empty()),
         None => None,
     };
-    // `… (cols) NULLS NOT DISTINCT` is carried for the constraint to refuse:
-    // dropped here, the index enforced NULLs as distinct.
+    // `… (cols) NULLS NOT DISTINCT` is carried into the constraint.
     let nulls = tail[..where_at.unwrap_or(tail.len())]
         .split_whitespace()
         .map(|w| w.to_ascii_uppercase())
@@ -2499,10 +2490,9 @@ mod tests {
             ["CONSTRAINT \"e_u\" UNIQUE (\"e\")"]
         );
         assert_eq!(keys("ALTER TABLE t ADD f INT PRIMARY KEY"), ["PRIMARY KEY (\"f\")"]);
-        assert!(
-            parse_alter_table_actions("ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b TEXT UNIQUE NULLS NOT DISTINCT")
-                .unwrap_err()
-                .contains("not supported")
+        assert_eq!(
+            keys("ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b TEXT CONSTRAINT u UNIQUE NULLS NOT DISTINCT"),
+            ["CONSTRAINT \"u\" UNIQUE NULLS NOT DISTINCT (\"b\")"]
         );
         assert_eq!(
             keys("ALTER TABLE t ADD COLUMN p INT REFERENCES par (id) ON DELETE CASCADE UNIQUE CHECK (p > 0)"),
@@ -2530,8 +2520,7 @@ mod tests {
         // Written both ways, it is the one key.
         assert_eq!(keys("ALTER TABLE t ADD COLUMN k INT PRIMARY KEY UNIQUE"), ["PRIMARY KEY (\"k\")"]);
         assert!(keys("ALTER TABLE t ADD COLUMN unique_id INT").is_empty());
-        // `NULLS NOT DISTINCT` travels to the constraint, which refuses it;
-        // dropped here, the index enforced NULLs as distinct.
+        // `NULLS NOT DISTINCT` travels to the constraint.
         assert_eq!(
             unique_index_as_constraint("CREATE UNIQUE INDEX i ON t (a, b) nulls not distinct WHERE c").as_deref(),
             Some("ALTER TABLE t ADD CONSTRAINT i UNIQUE (a, b) AS INDEX NULLS NOT DISTINCT WHERE c")

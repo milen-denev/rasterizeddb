@@ -65,7 +65,8 @@ impl<S: StorageIO> Table<S> {
     }
 
     /// The table's keys that every row is checked against, each as its
-    /// columns, their names and the constraint's, as an error shows them.
+    /// columns, their names and the constraint's, as an error shows them. The
+    /// NULL flags follow the columns of one whose NULLs are equal.
     pub(crate) fn keys_checked(&self) -> Vec<(Vec<&SchemaField>, Vec<String>, String)> {
         let own = self
             .schema
@@ -77,7 +78,14 @@ impl<S: StorageIO> Table<S> {
             .schema
             .unique_keys
             .iter()
-            .filter_map(|key| Some((self.unique_key_fields(key)?.into_vec(), key.columns.clone(), self.shown_key_name(key))));
+            .filter_map(|key| {
+                let mut fields = self.unique_key_fields(key)?.into_vec();
+                if key.nulls_equal {
+                    let flags: Vec<&SchemaField> = fields.iter().filter_map(|f| self.null_companion(f)).collect();
+                    fields.extend(flags);
+                }
+                Some((fields, key.columns.clone(), self.shown_key_name(key)))
+            });
         own.chain(declared).collect()
     }
 

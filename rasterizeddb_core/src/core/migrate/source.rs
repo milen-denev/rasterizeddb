@@ -44,6 +44,8 @@ impl SourceTable {
 pub struct UniqueKey {
     pub name: String,
     pub columns: Vec<String>,
+    /// `NULLS NOT DISTINCT` (PostgreSQL 15 and later).
+    pub nulls_equal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -377,10 +379,12 @@ async fn read_constraints(
                 con.confdeltype::text AS ondelete, \
                 con.convalidated::text AS validated, \
                 con.confmatchtype::text AS matchtype, \
-                to_jsonb(con) ->> 'confdelsetcols' AS delsetcols \
+                to_jsonb(con) ->> 'confdelsetcols' AS delsetcols, \
+                to_jsonb(ix) ->> 'indnullsnotdistinct' AS nullsequal \
          FROM pg_constraint con \
          JOIN pg_class rel ON rel.oid = con.conrelid \
          JOIN pg_namespace n ON n.oid = rel.relnamespace \
+         LEFT JOIN pg_index ix ON ix.indexrelid = con.conindid \
          LEFT JOIN pg_class fr ON fr.oid = con.confrelid \
          LEFT JOIN pg_namespace fn ON fn.oid = fr.relnamespace \
          WHERE n.nspname = {} AND con.contype IN ('p', 'u', 'f') \
@@ -435,7 +439,10 @@ async fn read_constraints(
 
         match kind {
             'p' => table.primary_key = columns,
-            'u' => table.unique_keys.push(UniqueKey { name, columns }),
+            'u' => {
+                let nulls_equal = is_true(result.get(row, "nullsequal"));
+                table.unique_keys.push(UniqueKey { name, columns, nulls_equal });
+            }
             'f' => {
                 if referenced_schema != schema {
                     // The target holds one schema's worth of tables, so a key
@@ -518,7 +525,8 @@ async fn read_unique_indexes(
                 ix.relname AS name, \
                 i.indkey::text AS cols, \
                 (i.indpred IS NOT NULL)::text AS partial, \
-                (i.indexprs IS NOT NULL)::text AS expression \
+                (i.indexprs IS NOT NULL)::text AS expression, \
+                to_jsonb(i) ->> 'indnullsnotdistinct' AS nullsequal \
          FROM pg_index i \
          JOIN pg_class rel ON rel.oid = i.indrelid \
          JOIN pg_class ix ON ix.oid = i.indexrelid \
@@ -591,10 +599,12 @@ async fn read_unique_indexes(
         // The same columns may already be spoken for by the primary key or by
         // a constraint; declaring it twice would make the target refuse its own
         // schema.
-        if table.primary_key == columns || table.unique_keys.iter().any(|k| k.columns == columns) {
+        let nulls_equal = is_true(result.get(row, "nullsequal"));
+        let said = |k: &UniqueKey| k.columns == columns && (k.nulls_equal || !nulls_equal);
+        if table.primary_key == columns || table.unique_keys.iter().any(said) {
             continue;
         }
-        table.unique_keys.push(UniqueKey { name, columns });
+        table.unique_keys.push(UniqueKey { name, columns, nulls_equal });
     }
 
     Ok(())

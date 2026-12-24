@@ -63,6 +63,10 @@ pub fn fingerprint(schema: &TableSchema) -> u128 {
         b.push(k.is_deleted as u8);
         b.push(k.from_index as u8);
         b.push(k.primary as u8);
+        // (Only where it is so: a digest without one is what 1.2.9 makes.)
+        if k.nulls_equal {
+            b.push(b'N');
+        }
         match &k.predicate {
             Some(p) => {
                 b.push(1);

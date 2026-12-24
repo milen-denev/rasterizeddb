@@ -136,7 +136,7 @@ those, the server keeps a small filter in memory, about two bytes a row, made wh
   come to yet, as in PostgreSQL.
 - `INSERT … ON CONFLICT … DO UPDATE` waits for a session that is changing the row, and goes on from what
   it left, also on a table with triggers or row-level security.
-- `UNIQUE NULLS NOT DISTINCT` is refused, as on every table.
+- `UNIQUE NULLS NOT DISTINCT` works as on every table: a `NULL` equals a `NULL`.
 - Row locks go by all the values of a row, with a key as without one. See [Locking rows](#locking-rows).
 
 A server older than 1.2.10 does not open a data directory in which a column-only table has had a key.

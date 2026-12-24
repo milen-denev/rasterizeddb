@@ -181,6 +181,8 @@ mod columnar_keys_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_reference_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod unique_nulls_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_scan_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;

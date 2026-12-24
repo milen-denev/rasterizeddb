@@ -254,6 +254,8 @@ pub struct TableKeys {
     pub parents: Vec<String>,
     /// The columns of `uniques`.
     pub columns: Vec<KeyColumn>,
+    /// The labels of those among `uniques` in which a NULL equals a NULL.
+    pub nulls_equal: Vec<String>,
 }
 
 /// A column of a unique constraint: how its values are compared, and the
@@ -278,6 +280,7 @@ impl TableKeys {
         }
         let order_of = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name == name).map(|f| f.write_order);
         let mut uniques: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut nulls_equal: Vec<String> = Vec::new();
         if let Some(id) = &id {
             uniques.push((
                 id.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(","),
@@ -292,7 +295,11 @@ impl TableKeys {
         }
         for u in schema.unique_keys.iter().filter(|u| !u.is_deleted) {
             let Some(orders) = u.columns.iter().map(|c| order_of(c)).collect::<Option<Vec<_>>>() else { continue };
-            let label = u.columns.join(",");
+            // (Beside a plain one of the same columns, which skips NULLs.)
+            let label = u.columns.join(",") + if u.nulls_equal { ",nulls" } else { "" };
+            if u.nulls_equal {
+                nulls_equal.push(label.clone());
+            }
             if !uniques.iter().any(|(l, _)| *l == label) {
                 uniques.push((label, orders));
             }
@@ -310,7 +317,7 @@ impl TableKeys {
                 columns.push(KeyColumn { field: field.clone(), null });
             }
         }
-        Ok(TableKeys { uniques, parents, columns })
+        Ok(TableKeys { uniques, parents, columns, nulls_equal })
     }
 }
 
@@ -337,17 +344,29 @@ fn is_null(column: Option<&KeyColumn>, img: &Image, value: &[u8]) -> bool {
 }
 
 /// The `Excl` keys of one image: its identity and its unique values. A
-/// constraint with a NULL is skipped: NULLs never collide.
+/// constraint with a NULL is skipped, as NULLs do not collide, but for one
+/// whose NULLs are equal: which of its columns hold one is then named too.
 ///
 /// A value is named by its bytes and, where that is not the same, by what it
 /// is compared by: 1.5 and 1.50 are one key.
 fn row_keys(database: &str, table: &str, keys: &TableKeys, img: &Image, out: &mut Vec<Key>) {
     for (label, orders) in &keys.uniques {
         let mut compared: Vec<Vec<u8>> = Vec::with_capacity(orders.len());
+        let mut nulls: Vec<u8> = Vec::new();
         let mut parts: Vec<&[u8]> = vec![database.as_bytes(), table.as_bytes(), label.as_bytes()];
         let mut null = false;
+        let equal = keys.nulls_equal.contains(label);
         for wo in orders {
             let column = keys.columns.iter().find(|c| c.field.write_order == *wo);
+            if equal {
+                let is = cell(img, *wo).is_none_or(|b| is_null(column, img, b));
+                nulls.push(u8::from(is));
+                if is {
+                    parts.push(&[]);
+                    compared.push(Vec::new());
+                    continue;
+                }
+            }
             match cell(img, *wo) {
                 Some(b) if !is_null(column, img, b) => {
                     parts.push(b);
@@ -364,9 +383,15 @@ fn row_keys(database: &str, table: &str, keys: &TableKeys, img: &Image, out: &mu
         if null {
             continue;
         }
+        // (Before the values, so that these keep their places.)
+        if equal {
+            parts[2] = &nulls;
+            parts.insert(2, label.as_bytes());
+        }
+        let first = if equal { 4 } else { 3 };
         out.push(Key { kind: Kind::Excl, hash: hash(&parts) });
-        if compared.len() == orders.len() && compared.iter().zip(&parts[3..]).any(|(c, b)| c != b) {
-            parts.truncate(3);
+        if compared.len() == orders.len() && compared.iter().zip(&parts[first..]).any(|(c, b)| c != b) {
+            parts.truncate(first);
             parts.extend(compared.iter().map(Vec::as_slice));
             out.push(Key { kind: Kind::Excl, hash: hash(&parts) });
         }
@@ -654,6 +679,19 @@ mod tests {
             assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 1, 2.0)), "{special:?}: NULL is none");
             assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 0, 2.0)), "{special:?}");
             assert!(clash(row(1, b"a", 0, 0.0), row(2, b"b", 0, -0.0)), "{special:?}: -0 is 0");
+            // A NULL meets a NULL, and '' still does not, once a key says so.
+            let mut key = crate::core::rql::unique_key::UniqueKey::new("t_mail_key".to_string(), vec!["mail".to_string()]);
+            key.nulls_equal = true;
+            let mut schema = schema.clone();
+            schema.unique_keys.push(key);
+            let excl = |op: Op| -> Vec<Key> {
+                let set = write_set("d", &[op], |_| TableKeys::of(&schema)).unwrap();
+                set.into_iter().filter(|k| k.kind == Kind::Excl).collect()
+            };
+            let clash = |a: Op, b: Op| fails_after(&excl(a), &excl(b));
+            assert!(clash(row(1, b"", 1, 1.0), row(2, b"", 1, 2.0)), "{special:?}: NULL is NULL");
+            assert!(!clash(row(1, b"", 1, 1.0), row(2, b"", 0, 2.0)), "{special:?}: '' is no NULL");
+            assert!(clash(row(1, b"a", 0, 1.0), row(2, b"a", 0, 2.0)), "{special:?}");
         }
     }
 }

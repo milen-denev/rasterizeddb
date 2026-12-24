@@ -10481,33 +10481,36 @@ async fn retype_legacy_char(
         // PostgreSQL's rebuilt index refuses it. A partial one is judged over
         // every row, which can refuse what PostgreSQL would take, never the
         // other way round.
-        let mut keys: Vec<Vec<String>> = definition
+        let mut keys: Vec<(Vec<String>, bool)> = definition
             .unique_columns
             .iter()
             .filter(|c| **c == column)
-            .map(|c| vec![c.clone()])
+            .map(|c| (vec![c.clone()], false))
             .collect();
         keys.extend(
             definition
                 .unique_keys
                 .iter()
                 .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&column)))
-                .map(|k| k.columns.clone()),
+                .map(|k| (k.columns.clone(), k.nulls_equal)),
         );
-        for key in keys {
+        for (key, nulls_equal) in keys {
             let mut seen = std::collections::HashSet::new();
             for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
-                if key.iter().any(|c| is_null(&version.values, c)) {
+                if !nulls_equal && key.iter().any(|c| is_null(&version.values, c)) {
                     continue;
                 }
-                let tuple: Option<Vec<Vec<u8>>> = key
+                let tuple: Option<Vec<Option<Vec<u8>>>> = key
                     .iter()
                     .map(|c| {
+                        if is_null(&version.values, c) {
+                            return Some(None);
+                        }
                         version
                             .values
                             .iter()
                             .find(|(n, _, _)| n.eq_ignore_ascii_case(c))
-                            .map(|(_, block, _)| block.into_slice().to_vec())
+                            .map(|(_, block, _)| Some(block.into_slice().to_vec()))
                     })
                     .collect();
                 if let Some(tuple) = tuple {
@@ -14923,11 +14926,17 @@ fn upsert_key(
     values: &[(String, String)],
 ) -> Option<Vec<Vec<u8>>> {
     UPSERTED.try_with(|_| ()).ok()?;
-    upsert_key_columns(schema, table_name, spec)?
+    let columns = upsert_key_columns(schema, table_name, spec)?;
+    let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, &columns);
+    columns
         .iter()
         .map(|column| {
             let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
             let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
+            // (Tagged 2, which no value is.)
+            if nulls_meet && proposes_null(schema, &field.name, written) {
+                return Some(vec![2]);
+            }
             let part = batch_key_part(written, field, &schema.defaults, &schema.generated)?;
             // As the column's collation compares: `'A'` and `'a'` are one key
             // of a case-insensitive one.
@@ -14940,6 +14949,20 @@ fn upsert_key(
             })
         })
         .collect()
+}
+
+/// Whether a proposed row has a NULL in `column`: as `written`, or for want
+/// of a value and of a default.
+fn proposes_null(schema: &crate::core::row::schema::TableSchema, column: &str, written: Option<&str>) -> bool {
+    use crate::core::rql::lexer_ir::written_null;
+    match written.map(str::trim).filter(|w| !w.eq_ignore_ascii_case("DEFAULT")) {
+        Some(value) => written_null(value),
+        None => {
+            crate::core::rql::generated::expression_for(column, &schema.generated).is_none()
+                && crate::core::rql::column_default::declared_for(column, &schema.defaults)
+                    .is_none_or(|d| constant_default(d) && written_null(&d.expression))
+        }
+    }
 }
 
 /// Whether `row` is outside the predicate of the partial index `spec` names:
@@ -15187,8 +15210,13 @@ async fn apply_conflict_update(
         );
     }
 
+    let nulls_meet = target.as_ref().is_some_and(|t| crate::core::rql::unique_key::nulls_meet(&t.schema, &keys));
     let mut predicates: Vec<String> = Vec::with_capacity(keys.len() + 1);
     for key in &keys {
+        if nulls_meet && target.as_ref().is_some_and(|t| proposes_null(&t.schema, key, value_of(key).as_deref())) {
+            predicates.push(format!("{key} IS NULL"));
+            continue;
+        }
         let Some(literal) = value_of(key) else {
             return ddl_error(&format!(
                 "ON CONFLICT names column '{}', which this INSERT does not write",
@@ -24465,6 +24493,11 @@ async fn column_only_rows_break_key(
         let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
         fields.push(field.cloned().ok_or_else(|| format!("column '{column}' does not exist"))?);
     }
+    let columns = fields.len();
+    if key.nulls_equal {
+        let flags: Vec<_> = fields.iter().filter_map(|f| nullable::flag_field(&f.name, &schema.fields).cloned()).collect();
+        fields.extend(flags);
+    }
     #[cfg(feature = "sharding_raft")]
     crate::core::shard::members::may_have_keys(table_name)?;
     database.require_on_disk(crate::core::database::incompat::COLUMN_ONLY_KEYS_V1).map_err(|e| e.to_string())?;
@@ -24475,10 +24508,16 @@ async fn column_only_rows_break_key(
     else {
         return Ok(None);
     };
-    let values: Vec<String> = fields
+    let null = |f: &crate::core::row::schema::SchemaField| {
+        fields.iter().zip(&cells).any(|(flag, set)| nullable::is_flag_name_of(&flag.name, &f.name) && nullable::flag_is_set(set))
+    };
+    let values: Vec<String> = fields[..columns]
         .iter()
         .zip(&cells)
-        .map(|(f, cell)| crate::core::rql::subquery::stored_value_literal(f, cell).unwrap_or_else(|| "?".to_string()))
+        .map(|(f, cell)| match null(f) {
+            true => "null".to_string(),
+            false => crate::core::rql::subquery::stored_value_literal(f, cell).unwrap_or_else(|| "?".to_string()),
+        })
         .collect();
     Ok(Some(format!(
         "duplicate key value: the table already holds duplicate values for ({}): first duplicate is ({})",
@@ -24576,6 +24615,8 @@ async fn existing_rows_break_unique(
         // rather than the same run of bytes.
         let mut encoded: Vec<u8> = Vec::new();
         let mut has_null = false;
+        // Which of the columns hold a NULL, where one equals another.
+        let mut nulls: Vec<u8> = Vec::new();
         for (index, field) in fields.iter().enumerate() {
             let Some(column) = row
                 .columns
@@ -24602,6 +24643,12 @@ async fn existing_rows_break_unique(
                         None => bytes.is_empty(),
                     },
                 };
+            if key.nulls_equal {
+                nulls.push(u8::from(is_null));
+                if is_null {
+                    continue;
+                }
+            }
             if is_null {
                 has_null = true;
                 break;
@@ -24631,12 +24678,17 @@ async fn existing_rows_break_unique(
         if has_null {
             continue;
         }
+        encoded.extend_from_slice(&nulls);
         if !seen.insert(encoded) {
             // The conflicting tuple is named, so the operator can find the
             // rows to clean up. "Holds duplicates" alone forces a manual
             // GROUP BY hunt over a table this statement already read.
             let mut values: Vec<String> = Vec::new();
-            for field in fields.iter() {
+            for (index, field) in fields.iter().enumerate() {
+                if nulls.get(index) == Some(&1) {
+                    values.push("null".to_string());
+                    continue;
+                }
                 let rendered = row
                     .columns
                     .iter()
@@ -25945,34 +25997,37 @@ fn unique_keys_hold(
             .find(|(n, _, _)| n.eq_ignore_ascii_case(&flag))
             .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
     };
-    let mut keys: Vec<Vec<String>> = definition
+    let mut keys: Vec<(Vec<String>, bool)> = definition
         .unique_columns
         .iter()
         .chain(definition.primary_key.iter())
         .filter(|c| c.eq_ignore_ascii_case(column))
-        .map(|c| vec![c.clone()])
+        .map(|c| (vec![c.clone()], false))
         .collect();
     keys.extend(
         definition
             .unique_keys
             .iter()
             .filter(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
-            .map(|k| k.columns.clone()),
+            .map(|k| (k.columns.clone(), k.nulls_equal)),
     );
-    for key in keys {
+    for (key, nulls_equal) in keys {
         let mut seen = std::collections::HashSet::new();
         for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
-            if key.iter().any(|c| is_null(&version.values, c)) {
+            if !nulls_equal && key.iter().any(|c| is_null(&version.values, c)) {
                 continue;
             }
-            let tuple: Option<Vec<Vec<u8>>> = key
+            let tuple: Option<Vec<Option<Vec<u8>>>> = key
                 .iter()
                 .map(|c| {
+                    if is_null(&version.values, c) {
+                        return Some(None);
+                    }
                     version
                         .values
                         .iter()
                         .find(|(n, _, _)| n.eq_ignore_ascii_case(c))
-                        .map(|(_, block, _)| block.into_slice().to_vec())
+                        .map(|(_, block, _)| Some(block.into_slice().to_vec()))
                 })
                 .collect();
             if let Some(tuple) = tuple {
@@ -28516,6 +28571,12 @@ async fn execute_alter_table_action(
                             "constraint '{}' already exists on '{}'",
                             key.name, plan.table_name
                         ));
+                    }
+
+                    if key.nulls_equal
+                        && let Err(e) = database.may_have_equal_nulls(&plan.table_name)
+                    {
+                        return ddl_error(&e.to_string());
                     }
 
                     #[cfg(feature = "columnar")]

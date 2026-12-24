@@ -171,8 +171,14 @@ impl Filter {
 // --------------------------------------------------------------- the keys
 
 /// A key's columns, and where the value of each lies in a group.
+///
+/// The key of a `NULLS NOT DISTINCT` constraint has its columns' NULL flags
+/// after them: a NULL is then nothing for a value and a flag that is set, and
+/// equals another. Without them a key that holds a NULL is none.
 pub(crate) struct Shape {
     parts: Vec<Part>,
+    /// The flags, each with the place of its column among the parts.
+    flags: Vec<(usize, SchemaField)>,
     orders: Vec<u64>,
 }
 
@@ -188,7 +194,12 @@ struct Part {
 impl Shape {
     pub(crate) fn new(key: &[&SchemaField], fields: &[SchemaField]) -> Shape {
         let live = |name: &str| fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
-        let parts: Vec<Part> = key
+        let (flags, columns): (Vec<&SchemaField>, Vec<&SchemaField>) = key.iter().copied().partition(|f| nullable::is_flag(&f.name));
+        let flags: Vec<(usize, SchemaField)> = flags
+            .into_iter()
+            .filter_map(|f| Some((columns.iter().position(|c| nullable::is_flag_name_of(&f.name, &c.name))?, f.clone())))
+            .collect();
+        let parts: Vec<Part> = columns
             .iter()
             .map(|f| {
                 let (of, key) = match collation::companion_of(&f.name).and_then(|(base, by)| live(base).map(|b| (b, by))) {
@@ -198,12 +209,42 @@ impl Shape {
                 Part { field: (*f).clone(), of: of.clone(), class: class_for(of), key }
             })
             .collect();
-        Shape { orders: parts.iter().map(|p| p.field.write_order).collect(), parts }
+        let orders = parts.iter().map(|p| &p.field).chain(flags.iter().map(|(_, f)| f)).map(|f| f.write_order).collect();
+        Shape { orders, parts, flags }
     }
 
-    /// The key's columns.
+    /// The key's columns, and the flags after them.
     pub(crate) fn fields(&self) -> impl Iterator<Item = &SchemaField> {
-        self.parts.iter().map(|p| &p.field)
+        self.parts.iter().map(|p| &p.field).chain(self.flags.iter().map(|(_, f)| f))
+    }
+
+    /// The key of these values, a NULL `None`; `None` when it is none.
+    fn whole(&self, values: impl Iterator<Item = Option<Vec<u8>>>) -> Option<Vec<Vec<u8>>> {
+        if self.flags.is_empty() {
+            return values.collect();
+        }
+        let values: Vec<Option<Vec<u8>>> = values.collect();
+        let mut cells = Vec::with_capacity(values.len() + self.flags.len());
+        for (at, value) in values.iter().enumerate() {
+            // (One without a flag is never NULL.)
+            if value.is_none() && !self.flags.iter().any(|(of, _)| *of == at) {
+                return None;
+            }
+            cells.push(value.clone().unwrap_or_default());
+        }
+        cells.extend(self.flags.iter().map(|(of, _)| nullable::flag_bytes(values[*of].is_none()).to_vec()));
+        Some(cells)
+    }
+
+    /// The values of the key in `row`, of a row file or [`super::stored`]'s;
+    /// `flags`: the NULL flag of each of the key's columns.
+    fn cells_of(&self, row: &crate::core::row::row::Row, flags: &[Option<SchemaField>]) -> Option<Vec<Vec<u8>>> {
+        let cell = |f: &SchemaField| row.columns.iter().find(|c| c.schema_id == schema_id_of(f.write_order));
+        self.whole(self.parts.iter().zip(flags).map(|(p, flag)| {
+            let null = flag.as_ref().and_then(cell).is_some_and(|c| nullable::flag_is_set(c.data.into_slice()));
+            let c = cell(&p.field).filter(|c| !null && c.column_type != DbType::NULL)?;
+            Some(c.data.into_slice().to_vec())
+        }))
     }
 
     /// The key as two of them are compared.
@@ -214,20 +255,16 @@ impl Shape {
     /// The values of row `i`; `None` when one is NULL: such a key repeats
     /// none.
     fn cells(&self, columns: &[Option<Column>], i: usize) -> Option<Vec<Vec<u8>>> {
-        self.parts
-            .iter()
-            .zip(columns)
-            .map(|(p, column)| {
-                let mut cell = Vec::new();
-                if !cell_bytes(p.class, column.as_ref()?, i, &mut cell) {
-                    return None;
-                }
-                Some(match p.key {
-                    Some(strength) => collation::key_bytes(&cell, strength),
-                    None => cell,
-                })
+        self.whole(self.parts.iter().zip(columns).map(|(p, column)| {
+            let mut cell = Vec::new();
+            if !cell_bytes(p.class, column.as_ref()?, i, &mut cell) {
+                return None;
+            }
+            Some(match p.key {
+                Some(strength) => collation::key_bytes(&cell, strength),
+                None => cell,
             })
-            .collect()
+        }))
     }
 
     /// The columns of a group the key is made of; `None` for one the group
@@ -275,7 +312,7 @@ impl Shape {
             let Some(k) = g.fields.iter().position(|o| *o == p.of.write_order) else {
                 // (Reads NULL in every row; one it was left out of is refused
                 // where the group is read.)
-                return p.of.name.starts_with("__");
+                return p.of.name.starts_with("__") || !self.flags.is_empty();
             };
             match (wanted, g.columns[k].stats.int_range) {
                 (Some((lo, hi)), Some((low, high))) => low <= *hi && *lo <= high,
@@ -300,7 +337,7 @@ pub(crate) struct Keys {
 
 impl Keys {
     fn of(shape: Arc<Shape>, columns: Vec<Option<Column>>, rows: u32) -> Keys {
-        let mut found: Vec<(u64, u32)> = if columns.iter().any(Option::is_none) {
+        let mut found: Vec<(u64, u32)> = if shape.flags.is_empty() && columns.iter().any(Option::is_none) {
             Vec::new()
         } else {
             (0..rows).filter_map(|i| shape.cells(&columns, i as usize).map(|cells| (hash_of(&shape.key(&cells)), i))).collect()
@@ -341,11 +378,15 @@ impl Keys {
         None
     }
 
-    /// The smallest and largest number of each column that has one.
+    /// The smallest and largest number of each column that has one. None of a
+    /// column with a NULL that is looked for: no group's range tells of it.
     fn ranges(&self) -> Vec<Option<(i128, i128)>> {
         let range = |(part, column): (&Part, &Option<Column>)| {
             let column = column.as_ref().filter(|_| Shape::ranged(part))?;
             let Data::Int(numbers) = &column.data else { return None };
+            if !self.shape.flags.is_empty() && !(0..column.rows).all(|i| column.is_valid(i)) {
+                return None;
+            }
             let there = || (0..column.rows).filter(|i| column.is_valid(*i)).map(|i| numbers[i]);
             Some((there().min()?, there().max()?))
         };
@@ -487,20 +528,6 @@ pub(crate) enum Slots {
     Listed(Vec<u64>, u64),
 }
 
-/// The values of the fields `own` in `row`, `None` when one is NULL. `flags`
-/// are the columns that say so.
-fn cells_of(row: &crate::core::row::row::Row, own: &[SchemaField], flags: &[Option<SchemaField>]) -> Option<Vec<Vec<u8>>> {
-    let cell = |f: &SchemaField| row.columns.iter().find(|c| c.schema_id == schema_id_of(f.write_order));
-    own.iter()
-        .zip(flags)
-        .map(|(f, flag)| {
-            let null = flag.as_ref().and_then(cell).is_some_and(|c| nullable::flag_is_set(c.data.into_slice()));
-            let c = cell(f).filter(|c| !null && c.column_type != DbType::NULL)?;
-            Some(c.data.into_slice().to_vec())
-        })
-        .collect()
-}
-
 /// Looks for the keys among the rows in the row files, but for those `passed`
 /// says yes to (by row id).
 async fn in_row_files<S: StorageIO>(
@@ -522,7 +549,7 @@ async fn in_row_files<S: StorageIO>(
         Slots::All => (Vec::new(), 0),
         Slots::Listed(listed, from) => (listed, from),
     };
-    let own: Vec<SchemaField> = shape.fields().cloned().collect();
+    let own: Vec<SchemaField> = shape.parts.iter().map(|p| p.field.clone()).collect();
     let flags: Vec<Option<SchemaField>> = own.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
     let mut read = own.clone();
     read.extend(flags.iter().flatten().cloned());
@@ -549,7 +576,7 @@ async fn in_row_files<S: StorageIO>(
                 continue;
             }
             let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
-            let Some(cells) = cells_of(&row, &own, &flags) else { continue };
+            let Some(cells) = shape.cells_of(&row, &flags) else { continue };
             let key = shape.key(&cells);
             if let Some(at) = wanted.places(hash_of(&key), &key) {
                 seen.note(at, stand);
@@ -678,8 +705,8 @@ fn unversioned(table: &str) -> io::Error {
     io::Error::other(format!("the keys of \"{table}\" cannot be checked: the table is under no transaction manager"))
 }
 
-/// Whether `cells`, a key of `shape` without a NULL, is held in `table`
-/// against `writer`. The caller holds the key's stripe and the table's
+/// Whether `cells`, a key of `shape` without a NULL (but of one whose NULLs
+/// are equal), is held in `table` against `writer`. The caller holds the key's stripe and the table's
 /// compaction gate.
 pub(crate) async fn find<S: StorageIO>(
     table: &Table<S>,
@@ -850,21 +877,24 @@ async fn stand_of<S: StorageIO>(table: &Table<S>, manager: &TransactionManager, 
 const HASHES_AT_ONCE: usize = 32 << 20;
 
 /// A key of the columns `key` that two rows `visibility` sees have, for a
-/// constraint about to be added: its values. A NULL repeats nothing.
+/// constraint about to be added: its values. A NULL repeats nothing, unless
+/// the columns' NULL flags are in `key` too ([`Shape`]).
 pub(crate) async fn repeated_there<S: StorageIO>(
     table: &Table<S>,
     key: &[SchemaField],
     visibility: &Visibility,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
     let shape = Shape::new(&key.iter().collect::<Vec<_>>(), &table.schema.fields);
-    let flags: Vec<Option<SchemaField>> = key.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
+    // (The rows come with their flags.)
+    let read: Vec<SchemaField> = shape.parts.iter().map(|p| p.field.clone()).collect();
+    let flags: Vec<Option<SchemaField>> = read.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
     let (mut parts, mut part) = (1u64, 0u64);
     while part < parts {
         let mut hashes: Vec<u64> = Vec::new();
         let mut cut = false;
-        let mut rows = super::stored::AllRows::new(table, visibility, key, None).await?;
+        let mut rows = super::stored::AllRows::new(table, visibility, &read, None).await?;
         while let Some(some) = rows.next().await? {
-            for cells in some.iter().filter_map(|row| cells_of(row, key, &flags)) {
+            for cells in some.iter().filter_map(|row| shape.cells_of(row, &flags)) {
                 let hash = hash_of(&shape.key(&cells));
                 if hash % parts == part {
                     hashes.push(hash);
@@ -884,9 +914,9 @@ pub(crate) async fn repeated_there<S: StorageIO>(
         if !twice.is_empty() {
             // Two keys of one hash, or one key twice.
             let mut met = std::collections::HashSet::new();
-            let mut rows = super::stored::AllRows::new(table, visibility, key, None).await?;
+            let mut rows = super::stored::AllRows::new(table, visibility, &read, None).await?;
             while let Some(some) = rows.next().await? {
-                for cells in some.iter().filter_map(|row| cells_of(row, key, &flags)) {
+                for cells in some.iter().filter_map(|row| shape.cells_of(row, &flags)) {
                     let one = shape.key(&cells);
                     if twice.contains(&hash_of(&one)) && !met.insert(one) {
                         return Ok(Some(cells));
@@ -954,6 +984,32 @@ mod tests {
         assert_eq!(cells, vec![3i64.to_le_bytes().to_vec()]);
         assert_eq!(twice.ranges(), vec![Some((1, 3))]);
         assert_eq!(keys(&[None, None]).ranges(), vec![None]);
+    }
+
+    /// With the flag of its column in the key a NULL is a value beside every
+    /// other: it repeats a NULL, not the 0 a NULL's cell may hold.
+    #[test]
+    fn a_null_repeats_a_null_where_nulls_are_equal() {
+        let (a, flag) = (field("a", DbType::I64, 1), field("__null_a", DbType::BOOL, 2));
+        let shape = Arc::new(Shape::new(&[&a, &flag], &[a.clone(), flag.clone()]));
+        let keys = |numbers: &[Option<i64>]| {
+            let mut b = crate::core::columnar::chunk::ColumnBuilder::new(class_for(&a), numbers.len());
+            for n in numbers {
+                b.push(n.map(|n| n.to_le_bytes()).as_ref().map(|b| b.as_slice())).unwrap();
+            }
+            Keys::of(shape.clone(), vec![Some(b.finish())], numbers.len() as u32)
+        };
+        assert_eq!(keys(&[None, Some(0), Some(1)]).repeated(), None);
+        let twice = keys(&[None, Some(0), None]);
+        let null = vec![Vec::new(), vec![1]];
+        assert_eq!(twice.repeated().and_then(|at| twice.cells(at)), Some(null.clone()));
+        // No range leaves out a group for a NULL.
+        assert_eq!(twice.ranges(), vec![None]);
+        assert_eq!(shape.ranges_of(&null), vec![None]);
+        assert_eq!(keys(&[Some(3), Some(1)]).ranges(), vec![Some((1, 3))]);
+        // A group written before the column was added holds NULL in every row.
+        let before = Keys::of(shape.clone(), vec![None], 1);
+        assert_eq!(before.places(hash_of(&shape.key(&null)), &shape.key(&null)), vec![0]);
     }
 
     #[test]

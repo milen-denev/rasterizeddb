@@ -470,8 +470,7 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
             "ALTER COLUMN v SET EXPRESSION AS (id + 1)",
             "REPLICA IDENTITY FULL",
             "ADD UNIQUE USING INDEX no_such",
-            "ADD UNIQUE NULLS NOT DISTINCT (id)",
-            "DROP COLUMN w, ADD UNIQUE NULLS NOT DISTINCT (id)",
+            "DROP COLUMN w, ADD UNIQUE USING INDEX no_such",
         ] {
             assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, "0A000", "{t}: {what}");
             assert_eq!(read(&db, &mut s, &all).await, rows, "{t}: {what}");

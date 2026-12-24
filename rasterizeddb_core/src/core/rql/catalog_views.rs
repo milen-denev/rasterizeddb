@@ -2869,6 +2869,9 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
             .find(|d| !d.is_deleted && d.name.eq_ignore_ascii_case(name))
             .map_or("btree", |d| d.method.name())
     };
+    let nulls_of = |unique: bool, name: &str| {
+        if unique && crate::core::rql::unique_key::nulls_equal_in(schema, name) { " NULLS NOT DISTINCT" } else { "" }
+    };
     let mut defs: Vec<(String, String)> = Vec::new();
     for index in indexes.list().iter() {
         let columns: Vec<String> = match &index.path {
@@ -2892,13 +2895,14 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
         defs.push((
             index.decl.name.clone(),
             format!(
-                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
+                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}{}",
                 if index.decl.unique { "UNIQUE " } else { "" },
                 pg_ident(&index.decl.name),
                 SCHEMA,
                 pg_ident(name),
                 if index.path.is_some() { index.method().name() } else { declared_method(&index.decl.name) },
                 columns.join(", "),
+                nulls_of(index.decl.unique, &index.decl.name),
                 predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
             ),
         ));
@@ -2921,13 +2925,14 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
         defs.push((
             index_name.clone(),
             format!(
-                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
+                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}{}",
                 if unique { "UNIQUE " } else { "" },
                 pg_ident(&index_name),
                 SCHEMA,
                 pg_ident(name),
                 method,
                 columns.iter().filter_map(|wo| column_name(*wo)).collect::<Vec<_>>().join(", "),
+                nulls_of(unique, &index_name),
                 predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
             ),
         ));

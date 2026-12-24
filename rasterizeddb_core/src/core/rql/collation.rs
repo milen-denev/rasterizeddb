@@ -709,6 +709,7 @@ pub fn apply_to_create(
                 compiled: Default::default(),
                 from_index: false,
                 primary: false,
+                nulls_equal: false,
             });
         }
         for key in ct.unique_keys.iter_mut() {
@@ -729,6 +730,7 @@ pub fn apply_to_create(
                 compiled: Default::default(),
                 from_index: false,
                 primary: false,
+                nulls_equal: false,
             });
         }
     }
@@ -1326,8 +1328,16 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
     // The column, without the collation (and its UNIQUE, which goes on the
     // key).
     let mut cut: Vec<(usize, usize)> = vec![(words[collate_at].0, words[collate_at + 1].1)];
+    // (`UNIQUE NULLS [NOT] DISTINCT`: the words go with it.)
+    let mut nulls = "";
     if let Some(u) = unique_at {
         cut.push(words[u]);
+        if is(u + 1, "NULLS") && is(u + 2, "NOT") && is(u + 3, "DISTINCT") {
+            cut.push((words[u + 1].0, words[u + 3].1));
+            nulls = " NULLS NOT DISTINCT";
+        } else if is(u + 1, "NULLS") && is(u + 2, "DISTINCT") {
+            cut.push((words[u + 1].0, words[u + 2].1));
+        }
     }
     cut.sort();
     let mut plain = String::with_capacity(sql.len());
@@ -1353,7 +1363,7 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
     if unique_at.is_some() {
         let bare = crate::core::sql_scan::bare_name(&table);
         out.push(format!(
-            "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE ({})",
+            "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE{nulls} ({})",
             ident(&crate::core::rql::unique_key::implicit_key_name(&bare, &column)),
             ident(&companion)
         ));
