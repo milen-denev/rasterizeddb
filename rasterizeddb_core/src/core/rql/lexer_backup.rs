@@ -88,7 +88,7 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
     // Asked of every statement, whose words may be millions: the first one
     // says whether it can be one of these.
     let first = trimmed.split_whitespace().next().unwrap_or("");
-    if !["BACKUP", "RESTORE", "VERIFY", "SHOW", "STANDBY"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+    if !["BACKUP", "RESTORE", "VERIFY", "CLUSTER", "SHOW", "STANDBY"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
         return Ok(None);
     }
     let words = tokenize(trimmed);
