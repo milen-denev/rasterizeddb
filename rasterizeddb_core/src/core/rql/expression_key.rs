@@ -365,6 +365,9 @@ fn expression_targets(sql: &str) -> Vec<TargetList> {
     const WORD: &[u8] = b"conflict";
     let bytes = sql.as_bytes();
     let mut lists = Vec::new();
+    // What the lists' ends were looked for in. A text of many words like a
+    // clause's, each left open, is not read again for every one of them.
+    let mut read = 0usize;
     for at in memchr::memchr2_iter(b'c', b'C', bytes) {
         if !bytes.get(at..at + WORD.len()).is_some_and(|w| w.eq_ignore_ascii_case(WORD)) {
             continue;
@@ -380,7 +383,12 @@ fn expression_targets(sql: &str) -> Vec<TargetList> {
         if bytes.get(open) != Some(&b'(') {
             continue;
         }
-        let Some(close) = crate::core::rql::unique_key::list_close(&sql[open..]).map(|c| open + c) else { continue };
+        if read > sql.len().saturating_mul(16) {
+            break;
+        }
+        let close = crate::core::rql::unique_key::list_close(&sql[open..]).map(|c| open + c);
+        read += close.unwrap_or(sql.len()) - open;
+        let Some(close) = close else { continue };
         if crate::core::rql::unique_key::split_items(&sql[open + 1..close]).iter().any(|i| is_expression(i)) {
             lists.push(TargetList { word: at, open, close });
         }
@@ -459,6 +467,8 @@ mod tests {
         assert!(found("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING").is_empty());
         assert!(found("SELECT conflict (lower(a)) FROM t").is_empty());
         assert!(found("SELECT 'on conflict (").is_empty());
+        // Many left open are not each read to the end.
+        assert!(found(&"on conflict (".repeat(20_000)).is_empty());
     }
 
     #[test]
