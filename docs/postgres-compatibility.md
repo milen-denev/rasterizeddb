@@ -236,6 +236,8 @@ are `bigint` and `text`, so:
   kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;
 - a session's temporary tables are listed by the catalogues and by
   `information_schema` to that session alone, in the schema `pg_temp_3`;
+  `CREATE TABLE pg_temp.t` makes one too, and a view or a sequence there is
+  refused (0A000), as `CREATE TEMP VIEW` is;
 - a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
   results; an enum is `text`, below.
 
@@ -1876,6 +1878,12 @@ line, as in PostgreSQL: `COPY t, line 2, column a: "x"`. The line is left out
 where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
+
+In the text format a line feed behind a backslash is one of the value, and a
+`\.` that is not alone on its line is refused (22P04). In a CSV file a line of
+`\.` is a value, as in PostgreSQL 18, unless it is the last line: older versions
+of `psql` end the data with it. A file may end its lines in more than one way,
+which PostgreSQL refuses, and one whose lines end with a CR alone is not read.
 
 `CREATE TRIGGER` waits for the transactions that have written the table, and
 writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.

@@ -26719,8 +26719,9 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             // A constraint written on a column failed — a DEFAULT the rows
             // share breaks UNIQUE, has no parent, fails the CHECK. Every
             // column this statement added goes, and its constraints with it:
-            // in PostgreSQL the statement changes nothing. Other actions'
-            // failures keep what earlier actions did, as DDL here always has.
+            // in PostgreSQL the statement changes nothing. (What other
+            // actions did before one that failed is undone by the block they
+            // run in, `repeated::steps_in_a_block`.)
             if inline {
                 for (table_name, name) in added.drain(..).rev() {
                     let undo = lexer_alter::AlterTable {

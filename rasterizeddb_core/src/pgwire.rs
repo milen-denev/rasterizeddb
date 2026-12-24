@@ -269,6 +269,8 @@ mod r12_reg_tests;
 #[cfg(test)]
 mod r13_types_tests;
 #[cfg(test)]
+mod r14_undo_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;

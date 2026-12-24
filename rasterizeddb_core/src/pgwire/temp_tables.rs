@@ -87,7 +87,7 @@ pub(super) fn as_temporary(stmt: &str) -> Option<Result<String, (&'static str, S
     if kw(at, "OR") && kw(at + 1, "REPLACE") {
         at += 2;
     }
-    let other = ["VIEW", "SEQUENCE"].into_iter().find(|w| kw(at, w));
+    let other = ["VIEW", "SEQUENCE"].into_iter().find(|w| kw(at, *w));
     if !kw(at, "TABLE") && other.is_none() {
         return None;
     }
