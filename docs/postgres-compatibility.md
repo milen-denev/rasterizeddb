@@ -680,8 +680,9 @@ their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USIN
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
 group, limit its rows, be a set operation or start with a `WITH` that reads
 the outer row; one that does is run for each outer row. The left operand may
-be an aggregate of a query grouped by columns, or itself a subquery (not in a
-grouped query or a branch of a set operation, where it is refused).
+be an aggregate or a window over one relation, or read a subquery in its
+arithmetic. In a grouped query a correlated subquery may read the plain
+columns of the `GROUP BY`. A window compared with one beside a `*` is refused.
 
 ### `LIKE` and `ILIKE`
 

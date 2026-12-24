@@ -727,7 +727,7 @@ fn made_of_keys(key: &str, body: &str) -> bool {
 /// own: the same text but for its spaces and the case of its words, with no
 /// operator beside it that binds a part of it closer (`k + 1` is no operand
 /// of `k + 1 * 2`).
-fn key_at(text: &str, at: usize, key: &str) -> Option<usize> {
+pub(super) fn key_at(text: &str, at: usize, key: &str) -> Option<usize> {
     let (t, k) = (text.as_bytes(), key.trim().as_bytes());
     let part = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80;
     let (mut i, mut j) = (at, 0usize);

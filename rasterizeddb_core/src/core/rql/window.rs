@@ -1025,7 +1025,7 @@ fn around_calls(
 
 /// Byte ranges of every `<window function>(…) OVER (…)` in `expr`, outside
 /// quotes.
-fn window_calls(expr: &str) -> Vec<(usize, usize)> {
+pub(super) fn window_calls(expr: &str) -> Vec<(usize, usize)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
