@@ -49,6 +49,24 @@ pub(crate) fn arguments<'v>(values: impl Iterator<Item = Option<&'v str>>) -> St
     out
 }
 
+const CALL: &str = "__rdb_kept_rows(";
+
+/// Whether `sql` asks for rows kept here.
+pub(super) fn asks(sql: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(sql, CALL.as_bytes())
+}
+
+/// `sql` asking for none, for its columns: the function was run for the
+/// arguments there are, and a description has others.
+pub(super) fn asking_for_none(sql: &str) -> std::borrow::Cow<'_, str> {
+    let mut text = std::borrow::Cow::Borrowed(sql);
+    while let Some(at) = text.to_ascii_lowercase().find(CALL) {
+        let Some(close) = crate::core::sql_scan::matching_close(&text, at + CALL.len() - 1) else { break };
+        text.to_mut().replace_range(at..=close, "NULL");
+    }
+    text
+}
+
 /// `__rdb_kept_rows('<key>', a, …)`.
 pub(super) fn find(args: &[Value]) -> Result<Value, String> {
     let texts: Vec<Option<String>> =
@@ -83,5 +101,13 @@ mod tests {
         assert!(find(&[key.clone(), text("2"), Value::Null]).unwrap_err().starts_with("40001: "));
         drop(kept);
         assert!(find(&[key, text("1"), Value::Null]).unwrap_err().starts_with("55000: "));
+    }
+
+    #[test]
+    fn a_description_asks_for_no_rows() {
+        let sql = "SELECT a FROM f(CAST((__rdb_kept_rows('k', CAST(')' AS text), g(1))) AS jsonb)) x, h(__rdb_kept_rows('l', 2))";
+        assert!(asks(sql));
+        assert_eq!(asking_for_none(sql), "SELECT a FROM f(CAST((NULL) AS jsonb)) x, h(NULL)");
+        assert_eq!(asking_for_none("SELECT 1"), "SELECT 1");
     }
 }

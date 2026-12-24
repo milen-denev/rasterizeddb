@@ -1428,6 +1428,14 @@ async fn a_body_is_run_for_each_row_beside_it() {
             "11|10|n / 11|20|n",
         ),
         ("SELECT st.id, f.b FROM st, recp(st.id) AS f(a int, b text) ORDER BY 1,2", "1|x / 1|y / 3|z"),
+        ("SELECT DISTINCT f.* FROM st, pls(st.n) f ORDER BY 1", "10 / 20"),
+        ("SELECT f.*, st.id FROM st, plr(st.id) f WHERE f.v = 'z'", "3|3|z|3"),
+        ("SELECT s.id, f.*, g.* FROM st s, plt(s.id) f, pls(s.n) g ORDER BY 1,2,3,4", "1|1|x|10 / 1|1|x|20 / 1|2|y|10 / 1|2|y|20 / 3|3|z|10"),
+        // Run for the values the join gives, and for no other row of `b`.
+        (
+            "SELECT a.id, b.id, f.q FROM st a LEFT JOIN st b ON b.id = a.id + 1 LEFT JOIN LATERAL plt(b.id) f ON true ORDER BY 1,2,3",
+            "1|2|NULL / 2|3|z / 3|NULL|NULL",
+        ),
     ])
     .await;
 }

@@ -1977,6 +1977,7 @@ async fn star_as_columns(
         Some(columns) => columns.iter().map(|c| c.to_string()).collect(),
         None => {
             let body = null_body_over(database, item, outers).await?;
+            let body = super::kept_rows::asking_for_none(&body);
             Box::pin(crate::pgwire::describe_query(database, &body))
                 .await
                 .map_err(|e| e.to_string())?
@@ -2212,9 +2213,13 @@ pub(crate) async fn materialize(
                 // the join keeps few of its rows, and the item ran for each
                 // of its hundred thousand (15 s for one row).
                 let mut of_the_join = false;
-                if known.is_none() && !lazy && filter.is_none() {
-                    known = values_of_the_join(&current, &item, alias, columns, &mut probes, database, tx).await?;
-                    of_the_join = known.is_some();
+                // And rows kept for the arguments the join gives are kept for
+                // no other value of the outer item.
+                if (known.is_none() && filter.is_none() || super::kept_rows::asks(&item.body)) && !lazy {
+                    if let Some(values) = values_of_the_join(&current, &item, alias, columns, &mut probes, database, tx).await? {
+                        known = Some(values);
+                        of_the_join = true;
+                    }
                 }
                 let tuples = match (known, filter) {
                     (Some(tuples), filter) => {
@@ -3474,7 +3479,7 @@ async fn values_of_the_join(
         }
         // `LEFT` joins and no condition keep every row of the first item.
         let left = find_keyword(kept.list, "LEFT", 0).is_some();
-        if kept.terms.is_empty() && left {
+        if kept.terms.is_empty() && left && !super::kept_rows::asks(&item.body) {
             return Ok(None);
         }
         let mut query = format!(
