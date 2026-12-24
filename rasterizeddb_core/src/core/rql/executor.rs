@@ -15853,9 +15853,10 @@ async fn apply_conflict_update(
 
     // The row it conflicts with may be one this statement wrote.
     let proposed_key = target.as_ref().and_then(|t| upsert_key(&t.schema, table_name, spec, &inserted));
-    // One that waits to be written is, to know whether this is its second.
-    if let (Some(key), Some(held)) = (&proposed_key, held.as_deref_mut())
-        && held.keys.contains(key)
+    // One that waits to be written is, to know whether this is its second;
+    // and all are before a row whose key cannot be told from theirs.
+    if let Some(held) = held.as_deref_mut()
+        && proposed_key.is_none_or(|key| held.keys.contains(&key))
         && let Some(failed) = Box::pin(held.write(database, depth, tx)).await
     {
         return failed;
@@ -19349,8 +19350,10 @@ fn stored_text_literal(literal: &str, field: &crate::core::row::schema::SchemaFi
         return None;
     }
     let text = literal.trim();
+    // A `varchar(n)` drops the blanks past its length, of a plain literal too.
+    let long = matches!(field.text_typmod(), Some(TextTypmod::Varchar(n)) if n > 0 && text.chars().count() > n as usize + 2);
     let plain = |t: &str| {
-        !cut && t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
+        !cut && !long && t.len() >= 2 && t.starts_with('\'') && crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'') == t.len()
     };
     if plain(text) || text.eq_ignore_ascii_case("NULL") || text.eq_ignore_ascii_case("DEFAULT") {
         return None;
