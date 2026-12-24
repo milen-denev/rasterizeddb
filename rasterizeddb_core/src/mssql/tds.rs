@@ -15,7 +15,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
 pub(crate) const PT_SQL_BATCH: u8 = 0x01;
 pub(crate) const PT_RPC: u8 = 0x03;
@@ -414,6 +416,9 @@ pub(crate) struct Wire {
     pub(crate) receiving: crate::core::receive::Receiving,
     /// The client sends nothing more ([`Wire::heard`]).
     ended: bool,
+    /// How long the client may leave a write waiting; `None`, as SQL Server,
+    /// for as long as it likes.
+    pub(crate) write_limit: Option<std::time::Duration>,
 }
 
 /// The most read ahead of a request that runs ([`Wire::listening`]).
@@ -438,6 +443,7 @@ impl Wire {
             breaks: std::collections::VecDeque::new(),
             max_message: MAX_LOGIN_MESSAGE,
             receiving: Default::default(),
+            write_limit: None,
             ended: false,
         }
     }
@@ -678,6 +684,7 @@ impl Wire {
     /// write, so its own TLS record, as SQL Server sends them: SqlClient's
     /// managed network layer reads a record as a packet's worth.
     async fn write_packets(&mut self) -> io::Result<()> {
+        use crate::pgwire::proxied::write_within;
         if self.out.is_empty() {
             return Ok(());
         }
@@ -686,11 +693,11 @@ impl Wire {
             while at + 8 <= self.out.len() {
                 let len = u16::from_be_bytes([self.out[at + 2], self.out[at + 3]]) as usize;
                 let end = (at + len).min(self.out.len());
-                self.stream.write_all(&self.out[at..end]).await?;
+                write_within(&mut self.stream, &self.out[at..end], self.write_limit).await?;
                 at = end;
             }
         } else {
-            self.stream.write_all(&self.out).await?;
+            write_within(&mut self.stream, &self.out, self.write_limit).await?;
         }
         self.out.clear();
         Ok(())
@@ -716,7 +723,7 @@ impl Wire {
         if self.reply.capacity() > 1024 * 1024 {
             self.reply = Vec::with_capacity(1024);
         }
-        self.stream.flush().await
+        crate::pgwire::proxied::flush_within(&mut self.stream, self.write_limit).await
     }
 }
 

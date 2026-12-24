@@ -6,7 +6,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
 pub(crate) const MAX_PAYLOAD: usize = 0xff_ffff;
 
@@ -128,6 +130,8 @@ pub(crate) struct Packets {
     /// How many times the output was sent: a [`Mark`] from before a send
     /// cannot be rewound to.
     flushes: u64,
+    /// How long the client may leave a write waiting (`net_write_timeout`).
+    pub(crate) write_limit: Option<std::time::Duration>,
     /// The room a large packet takes while it is received.
     pub(crate) receiving: crate::core::receive::Receiving,
 }
@@ -164,6 +168,7 @@ impl Packets {
             exact: true,
             max_packet: MAX_LOGIN_PACKET,
             flushes: 0,
+            write_limit: None,
             receiving: Default::default(),
         }
     }
@@ -400,13 +405,13 @@ impl Packets {
     pub(crate) async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
             self.flushes += 1;
-            self.stream.write_all(&self.out).await?;
+            crate::pgwire::proxied::write_within(&mut self.stream, &self.out, self.write_limit).await?;
             self.out.clear();
             if self.out.capacity() > 1024 * 1024 {
                 self.out = Vec::with_capacity(1024);
             }
         }
-        self.stream.flush().await
+        crate::pgwire::proxied::flush_within(&mut self.stream, self.write_limit).await
     }
 }
 

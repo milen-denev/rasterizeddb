@@ -449,6 +449,7 @@ pub(crate) async fn serve_connection(
         questions: Default::default(),
         peer_watch: watch,
     };
+    session.limit_writes();
     let end = session.registered.end.clone();
     let serving = async {
         match session.open(&database).await {
@@ -476,12 +477,9 @@ pub(crate) async fn serve_connection(
     let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
     let later = (!made.is_empty()).then(|| session.later());
     Box::pin(end_session(bridge, made, clean, later)).await;
-    let closing = session.io.stream.shutdown();
-    if end.is_ended() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
-    } else {
-        let _ = closing.await;
-    }
+    // (A client that does not read would keep its place.)
+    let wait = if end.is_ended() || result.is_err() { 1 } else { 10 };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), session.io.stream.shutdown()).await;
     result
 }
 
@@ -955,19 +953,10 @@ impl Session {
             && self.shared.catalog.get(name).is_some()
     }
 
-    /// Whether this session may see and end every connection: a superuser,
-    /// unless strict tenant mode reserves that to the operator.
-    fn administers_sessions(&self) -> bool {
-        self.login.superuser
-            && crate::core::policy_hooks::tenancy()
-                .may_use(&self.context(), crate::core::policy_hooks::ProcessSurface::Cancel)
-                .is_ok()
-    }
-
-    /// Whether `other` is this session's account. A role of one name in two
-    /// databases is two accounts (T5): the same user in the same database.
-    fn same_account(&self, other: &Registered) -> bool {
-        other.user == self.user && other.database.lock().as_str() == self.session_database()
+    /// Whether this session may see and end the MySQL connection `other`: by
+    /// the same rights as a session of any protocol.
+    fn reaches(&self, other: &Registered) -> bool {
+        crate::pgwire::proxied::reaches(&self.context(), &other.user, other.database.lock().as_str())
     }
 
     /// The databases this session is told of, MySQL's `information_schema`
@@ -984,11 +973,10 @@ impl Session {
     /// MySQL shows them without the PROCESS privilege. A statement's text
     /// holds its values, and every customer's are in here.
     fn connections_shown(&self) -> Vec<Vec<Option<String>>> {
-        let all = self.administers_sessions();
         let mut rows: Vec<Vec<Option<String>>> = super::registry()
             .lock()
             .iter()
-            .filter(|(_, r)| all || self.same_account(r))
+            .filter(|(_, r)| self.reaches(r))
             .map(|(id, r)| {
                 let query = r.query.lock().as_deref().map(|text| process_info(&r.database.lock(), text));
                 vec![
@@ -1420,6 +1408,18 @@ impl Session {
         }
     }
 
+    /// `net_write_timeout`: how long the client may leave a write waiting
+    /// before its connection ends, as MySQL's; and no longer than a statement
+    /// may take, whatever the client has set.
+    fn limit_writes(&mut self) {
+        let asked = match self.vars.get("net_write_timeout") {
+            Some(Value::Int(s)) => std::time::Duration::from_secs((*s).max(1) as u64),
+            _ => std::time::Duration::from_secs(60),
+        };
+        let most = self.bridge.as_ref().and_then(|b| b.longest_write());
+        self.io.write_limit = Some(most.map_or(asked, |m| m.min(asked)));
+    }
+
     fn ok(&mut self, affected: u64, insert_id: u64, info: &str) {
         let status = self.status(false);
         let warnings = self.warnings.len() as u16;
@@ -1477,6 +1477,7 @@ impl Session {
         let port = self.shown_port();
         let limit = self.shared.config.limits.max_connections;
         self.vars = admin::initial_variables(tls, port, limit);
+        self.limit_writes();
         self.user_vars.clear();
         self.vars_kept = None;
         self.sql_prepared.clear();
@@ -1568,7 +1569,7 @@ impl Session {
         let Some(target) = target else {
             return self.kill_session(id, query_only);
         };
-        if !self.same_account(&target) && !self.administers_sessions() {
+        if !self.reaches(&target) {
             // A thread of a database this session is not told of is no
             // thread.
             let hidden = !crate::core::policy_hooks::tenancy()
@@ -1979,6 +1980,8 @@ impl Session {
                         }
                     }
                     if self.io.pending() > 64 * 1024 {
+                        drop(cells);
+                        self.limit_writes();
                         self.io.flush().await?;
                     }
                 }
@@ -3027,6 +3030,13 @@ impl Session {
                             check_charset(cs.split('_').next().unwrap_or(cs))?;
                         }
                         self.vars.insert(name, value);
+                    }
+                    "net_write_timeout" => {
+                        let seconds = value.text().and_then(|v| v.trim().parse::<i64>().ok());
+                        let seconds = seconds.ok_or_else(|| wrong_value(&name, &value))?;
+                        // MySQL's own range.
+                        self.vars.insert(name, Value::Int(seconds.clamp(1, 31_536_000)));
+                        self.limit_writes();
                     }
                     "time_zone" => {
                         let zone = value.text().unwrap_or_else(|| "SYSTEM".into());
@@ -6382,6 +6392,11 @@ impl Session {
     /// A statement of the body through the session, answering only with a
     /// result set: an OK is taken back, an error goes to the handlers.
     async fn inner_statement(&mut self, ctx: &mut ProcCtx, tokens: Vec<Token>) -> io::Result<Ctl> {
+        // A loop of result sets with no row in them adds up too.
+        if self.io.pending() > 64 * 1024 {
+            self.limit_writes();
+            self.io.flush().await?;
+        }
         let mark = self.io.mark();
         let text = ctx.text.clone();
         let ok = self.statement(&text, tokens, true, ctx.rows).await?;

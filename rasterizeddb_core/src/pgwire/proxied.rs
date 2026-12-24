@@ -692,6 +692,42 @@ pub(crate) struct PgBridge {
     remote: Option<Remote>,
 }
 
+/// Writes `bytes` to a front end's client. With `limit`, one that reads
+/// nothing for that long is given up (`TimedOut`): its connection ends, and
+/// what the connection holds with it. One that reads slowly is not.
+#[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+pub(crate) async fn write_within<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    limit: Option<std::time::Duration>,
+) -> io::Result<()> {
+    let Some(limit) = limit else { return stream.write_all(bytes).await };
+    let mut at = 0;
+    while at < bytes.len() {
+        match tokio::time::timeout(limit, stream.write(&bytes[at..])).await {
+            Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(Ok(n)) => at += n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(not_read()),
+        }
+    }
+    Ok(())
+}
+
+/// [`write_within`] for what the stream holds back itself (TLS).
+#[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+pub(crate) async fn flush_within<S: AsyncWrite + Unpin>(stream: &mut S, limit: Option<std::time::Duration>) -> io::Result<()> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, stream.flush()).await.map_err(|_| not_read())?,
+        None => stream.flush().await,
+    }
+}
+
+#[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+fn not_read() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the client does not read its answer")
+}
+
 /// How long the front end's own steps go on before they ask again whether
 /// they may, and let the other sessions of the thread run.
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
@@ -862,6 +898,15 @@ impl PgBridge {
     fn own_deadline(&self) -> Option<std::time::Instant> {
         let asked = self.limit_ms.or_else(|| self.told.get().and_then(|t| t.limit_ms));
         bounded_timeout(asked, self.tenant_ms()).and_then(ends_in)
+    }
+
+    /// How long a client may leave one write to it waiting: a moment past the
+    /// time a statement has, by when what it is sent has to end anyway.
+    /// `None` without such a limit.
+    #[cfg(any(feature = "mysql_wire", feature = "mssql_wire"))]
+    pub(crate) fn longest_write(&self) -> Option<std::time::Duration> {
+        let left = self.own_deadline()?.saturating_duration_since(std::time::Instant::now());
+        Some(left + 5 * ENDING)
     }
 
     /// The database's own limit as it is now, which no setting of the
@@ -1972,5 +2017,35 @@ mod tenant_limit_tests {
         assert!(!password_matches(Some(&real), "u", "wrong"));
         assert!(!password_matches(None, "u", ""));
         assert!(!password_matches(None, "u", "stand-in"));
+    }
+}
+
+#[cfg(all(test, any(feature = "mysql_wire", feature = "mssql_wire")))]
+mod write_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A client that reads nothing is given up; a slow one gets it all.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_is_given_up() {
+        let bytes: Vec<u8> = (0..40_000u32).map(|n| n as u8).collect();
+        let limit = Some(Duration::from_millis(300));
+        let (mut server, _client) = tokio::io::duplex(1024);
+        let e = write_within(&mut server, &bytes, limit).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+
+        let (mut server, mut client) = tokio::io::duplex(1024);
+        let reading = tokio::spawn(async move {
+            let (mut got, mut some) = (Vec::new(), [0u8; 1024]);
+            while got.len() < 40_000 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let n = client.read(&mut some).await.unwrap();
+                got.extend_from_slice(&some[..n]);
+            }
+            got
+        });
+        // Longer than the limit in all.
+        write_within(&mut server, &bytes, limit).await.unwrap();
+        assert!(reading.await.unwrap() == bytes);
     }
 }

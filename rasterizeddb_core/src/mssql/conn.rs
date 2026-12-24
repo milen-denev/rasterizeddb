@@ -845,12 +845,9 @@ pub(crate) async fn serve_connection(
     let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
     let later = (!made.is_empty()).then(|| session.later());
     Box::pin(end_session(bridge, made, clean, later)).await;
-    let closing = session.wire.stream.shutdown();
-    if end.is_ended() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
-    } else {
-        let _ = closing.await;
-    }
+    // (A client that does not read would keep its place.)
+    let wait = if end.is_ended() || result.is_err() { 1 } else { 10 };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), session.wire.stream.shutdown()).await;
     let _ = peer;
     result
 }
@@ -1862,6 +1859,9 @@ impl Session {
                 super::applock::release_all(self.conn_id, Some(super::applock::Owner::Transaction));
             }
             self.tell_session_state(message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0);
+            if self.wire.reply_len() > 64 * 1024 {
+                self.limit_writes();
+            }
             self.wire.send(tds::PT_REPLY).await?;
             // An attention sent while the request ran is answered after it.
             if self.wire.attention_buffered() {
@@ -2023,6 +2023,17 @@ impl Session {
         tds::session_state(self.wire.reply(), self.state_seq, recoverable, options);
         tds::done(self.wire.reply(), tds::TOKEN_DONE, 0, 0, 0);
         self.state_told = (recoverable, options);
+    }
+
+    /// Sends what is complete of the reply, to a client that reads it within
+    /// the time a statement has ([`PgBridge::longest_write`]).
+    async fn send_part(&mut self) -> io::Result<()> {
+        self.limit_writes();
+        self.wire.flush_partial(tds::PT_REPLY).await
+    }
+
+    fn limit_writes(&mut self) {
+        self.wire.write_limit = self.bridge.as_ref().and_then(|b| b.longest_write());
     }
 
     /// Ends a batch: its last DONE loses MORE, or a final one is added.
@@ -2400,7 +2411,8 @@ impl Session {
                         self.wire.commit(frame);
                     }
                     if self.wire.reply_len() > 64 * 1024 {
-                        self.wire.flush_partial(tds::PT_REPLY).await?;
+                        drop(cells);
+                        self.send_part().await?;
                         // Rows that never keep us waiting leave no other
                         // moment to hear a cancel.
                         if asks_to_stop(&mut self.wire).await {
@@ -2509,6 +2521,9 @@ impl Session {
                     break;
                 }
                 self.wire.commit(frame);
+                if self.wire.reply_len() > 64 * 1024 {
+                    self.send_part().await?;
+                }
             }
         }
         let started = columns.is_some() && !capture;
@@ -2909,7 +2924,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn sql_batch(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -2924,6 +2938,8 @@ impl Session {
         if whole {
             self.bridge().doing(text.as_bytes());
         }
+        // A part of it: a cancel that comes meanwhile stops the batch.
+        self.ensure_names().await;
         let ran = self.batch(&text, None).await;
         if whole {
             self.bridge().end_whole();
@@ -3194,6 +3210,10 @@ impl Session {
         Box::pin(async move {
             if let Err(e) = self.step().await {
                 return Ok(Err(e));
+            }
+            // What a loop says without a row (PRINT, its row counts) adds up.
+            if self.wire.reply_len() > 64 * 1024 {
+                self.send_part().await?;
             }
             // Procedures that run each other add up.
             if crate::core::stack_limit::low_for_a_statement() {
@@ -4924,7 +4944,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn rpc(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -4979,6 +4998,7 @@ impl Session {
             if whole {
                 self.bridge().doing(format!("EXEC {proc_name}").as_bytes());
             }
+            self.ensure_names().await;
             let called = self.call(&proc_name, params).await;
             if whole {
                 self.bridge().end_whole();
