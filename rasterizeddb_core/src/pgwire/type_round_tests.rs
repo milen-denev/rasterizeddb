@@ -261,6 +261,12 @@ async fn a_bare_bit_cast_keeps_one_bit() {
         ("SELECT bit '101', '101'::\"bit\", '{101}'::\"bit\"[]", "101|101|{101}"),
         ("SELECT x FROM (VALUES (B'101'), (B'01')) q(x)", "101 / 01"),
         ("SELECT l.b FROM bs, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        // The same over a query of a WITH clause, which a copy of a
+        // column-only table is, and over a `*`.
+        ("WITH q AS (SELECT id, v FROM bs) SELECT l.b FROM q, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        ("WITH q AS (SELECT * FROM bs) SELECT l.t FROM q, LATERAL (SELECT t) l WHERE id = 2", "01"),
+        ("SELECT l.b FROM (SELECT * FROM bs) q, LATERAL (SELECT id + 1) l(b) ORDER BY 1", "2 / 3 / 4"),
+        ("WITH q AS (SELECT id AS k FROM bs) SELECT k, (SELECT t FROM bs WHERE id = k) FROM q ORDER BY 1", "1|110 / 2|01 / 3|NULL"),
         ("SELECT whole(B'101')", "101"),
     ])
     .await;

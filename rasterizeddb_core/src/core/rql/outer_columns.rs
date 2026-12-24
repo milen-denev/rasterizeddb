@@ -10,8 +10,8 @@
 //! name, the subquery's own first; this does the same with the schema.
 //!
 //! Only where the answer is certain. A query level whose columns are not all
-//! known (a CTE, a function in `FROM`, `*` in a derived table, a relation
-//! that does not exist) or a set operation is left as it is written, and so
+//! known (a function in `FROM`, a relation that does not exist, `*` over one
+//! of them) or a set operation is left as it is written, and so
 //! is a name two relations of one level have (PostgreSQL's 42702), a name in
 //! a keyword's place (`EXTRACT(year FROM …)`, `NULLS first`) and anything
 //! qualified or called. A quoted name is matched by its exact spelling. What
@@ -69,6 +69,7 @@ pub(super) const KEYWORDS: &[&str] = &[
 /// `columns_of` gives a table's column names, `None` for no such table.
 pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     let head = sql.trim_start();
+    let with = starts_word(head, "WITH");
     let nests = if starts_word(head, "SELECT") {
         crate::core::rql::subquery::may_nest_select(sql)
     } else {
@@ -79,8 +80,10 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     }
     let lead = sql.len() - head.len();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut ctx = Ctx { sql, columns_of, edits: &mut edits };
-    if starts_word(head, "SELECT") {
+    let mut ctx = Ctx { sql, columns_of, edits: &mut edits, ctes: Vec::new(), within_stars: 0 };
+    if with {
+        ctx.with_statement(lead)?;
+    } else if starts_word(head, "SELECT") {
         ctx.query(lead, sql.len(), &[], false);
     } else if starts_word(head, "UPDATE") || starts_word(head, "DELETE") {
         ctx.write_statement(lead);
@@ -343,7 +346,15 @@ struct Ctx<'a, 'e> {
     sql: &'a str,
     columns_of: &'a dyn Fn(&str) -> Option<Vec<String>>,
     edits: &'e mut Vec<(usize, usize, String)>,
+    /// The `WITH` clause's queries so far, and their columns where known.
+    ctes: Vec<(String, Option<Vec<String>>)>,
+    /// How many `*` are being read within each other ([`Ctx::output_of`]).
+    within_stars: u8,
 }
+
+/// `*` within `*` read this deep and no deeper: each level reads its query
+/// once more.
+const MOST_STARS: u8 = 3;
 
 impl Ctx<'_, '_> {
     /// The SELECT at `sql[start..end]` (from its `SELECT`), whose enclosing
@@ -385,6 +396,127 @@ impl Ctx<'_, '_> {
         self.walk(start + from_end, start + own_at, &scope, outers);
         scope.own = own;
         self.walk(start + own_at, end, &scope, outers);
+    }
+
+    /// `WITH a [(…)] AS (…), … <statement>`: each query of the clause, which
+    /// reads those before it, and the statement, which reads them all. `None`
+    /// when the clause is not whole.
+    fn with_statement(&mut self, start: usize) -> Option<()> {
+        let sql = self.sql;
+        let past = |at: usize| at + (sql[at..].len() - sql[at..].trim_start().len());
+        let mut at = past(start + "WITH".len());
+        let recursive = starts_word(&sql[at..], "RECURSIVE");
+        if recursive {
+            at = past(at + "RECURSIVE".len());
+        }
+        loop {
+            let length = match sql.as_bytes().get(at)? {
+                b'"' => crate::core::sql_scan::quoted_end(sql.as_bytes(), at, b'"') - at,
+                _ => sql.as_bytes()[at..].iter().take_while(|b| is_identifier_byte(**b)).count(),
+            };
+            if length == 0 {
+                return None;
+            }
+            let name = folded(&sql[at..at + length]);
+            at = past(at + length);
+            let mut listed = Vec::new();
+            if sql[at..].starts_with('(') {
+                let close = matching_close(sql, at)?;
+                listed = split_top_level(&sql[at + 1..close], b',').iter().map(|c| folded(c)).collect();
+                at = past(close + 1);
+            }
+            for word in ["AS", "NOT", "MATERIALIZED"] {
+                if starts_word(&sql[at..], word) {
+                    at = past(at + word.len());
+                }
+            }
+            if !sql[at..].starts_with('(') {
+                return None;
+            }
+            let close = matching_close(sql, at)?;
+            if recursive {
+                self.ctes.push((name.clone(), None));
+            }
+            let body_at = past(at + 1);
+            let mut columns = None;
+            if body_at < close && starts_word(&sql[body_at..close], "SELECT") {
+                self.query(body_at, close, &[], false);
+                columns = self.output_of(body_at, close, &[]);
+            }
+            if recursive {
+                self.ctes.pop();
+            }
+            let columns = columns.filter(|c| listed.len() <= c.len()).map(|mut c| {
+                c.splice(..listed.len(), listed);
+                c
+            });
+            self.ctes.push((name, columns));
+            at = past(close + 1);
+            if !sql[at..].starts_with(',') {
+                break;
+            }
+            at = past(at + 1);
+        }
+        let rest = &sql[at..];
+        if starts_word(rest, "SELECT") {
+            self.query(at, sql.len(), &[], false);
+        } else if (starts_word(rest, "UPDATE") || starts_word(rest, "DELETE"))
+            // The target is the table, whatever the clause names so.
+            && self.ctes.iter().all(|(name, _)| (self.columns_of)(name).is_none())
+        {
+            self.write_statement(at);
+        }
+        Some(())
+    }
+
+    /// The names of the columns the SELECT at `sql[start..end]` puts out,
+    /// `*` read as the columns of its relations.
+    fn output_of(&mut self, start: usize, end: usize, outers: &[&Scope]) -> Option<Vec<String>> {
+        let sql = self.sql;
+        let body = &sql[start..end];
+        let first = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(body, k, 0)).min().unwrap_or(body.len());
+        let body = &body[..first];
+        if let Some(names) = derived_output_names(body) {
+            return Some(names);
+        }
+        let from = find_keyword(body, "FROM", 0)?;
+        let mut list = body["SELECT".len()..from].trim();
+        for word in ["DISTINCT", "ALL"] {
+            if starts_word(list, word) {
+                list = list[word.len()..].trim_start();
+            }
+        }
+        let from_end = AFTER_FROM.iter().filter_map(|kw| find_keyword(body, kw, from + 4)).min().unwrap_or(body.len());
+        let relations = &body[from + 4..from_end];
+        // (A merged column is shown once.)
+        if starts_word(list, "ON") || ["USING", "NATURAL"].iter().any(|k| find_keyword(relations, k, 0).is_some()) {
+            return None;
+        }
+        if self.within_stars >= MOST_STARS {
+            return None;
+        }
+        self.within_stars += 1;
+        let edited = self.edits.len();
+        let scope = self.from_scope(start + from + 4, start + from_end, outers);
+        // Its names were qualified when the query itself was read.
+        self.edits.truncate(edited);
+        self.within_stars -= 1;
+        if !scope.complete {
+            return None;
+        }
+        let mut names = Vec::new();
+        for item in split_top_level(list, b',') {
+            let item = item.trim();
+            if item == "*" {
+                names.extend(scope.relations.iter().flat_map(|r| r.columns.iter().cloned()));
+            } else if let Some(of) = item.strip_suffix(".*") {
+                let mut same = scope.relations.iter().filter(|r| folded(&r.qualifier) == folded(of));
+                names.extend(same.next()?.columns.iter().cloned());
+            } else {
+                names.extend(output_names(item)?);
+            }
+        }
+        Some(names)
     }
 
     /// `UPDATE t … SET … [FROM …] WHERE …`, `DELETE FROM t [USING …] WHERE
@@ -506,7 +638,7 @@ impl Ctx<'_, '_> {
             } else {
                 self.query(inner_at, inner_at + inner.len(), outers, false);
             }
-            let names = derived_output_names(inner);
+            let names = self.output_of(inner_at, inner_at + inner.len(), outers);
             (names, &text[close + 1..])
         } else {
             // A name, `schema.name`, quoted or not; a call is a function.
@@ -531,8 +663,11 @@ impl Ctx<'_, '_> {
             }
             let name = &text[..i];
             let last = name.rsplit('.').next().unwrap_or(name);
-            let columns = (self.columns_of)(&folded(last))
-                .map(|cols| cols.into_iter().map(|c| c.to_string()).collect::<Vec<_>>());
+            let cte = self.ctes.iter().rev().find(|(cte, _)| *cte == folded(name));
+            let columns = match cte {
+                Some((_, columns)) => columns.clone(),
+                None => (self.columns_of)(&folded(last)),
+            };
             return self.aliased(columns, &text[i..], last);
         };
         let alias = alias_of(after)?;
@@ -973,6 +1108,55 @@ mod tests {
         }
     }
 
+    /// A bare outer column was found over no query of a `WITH` clause and no
+    /// `*`: "unknown identifier 'id' is not defined in the schema".
+    #[test]
+    fn the_queries_of_a_with_clause_and_stars_have_columns() {
+        for (sql, there) in [
+            (
+                "WITH c AS (SELECT * FROM cu) SELECT l.b FROM c, LATERAL (SELECT id + 1) l(b)",
+                "WITH c AS (SELECT * FROM cu) SELECT l.b FROM c, LATERAL (SELECT c.id + 1) l(b)",
+            ),
+            (
+                "WITH c(k, n) AS (SELECT id, name FROM cu) SELECT 1 FROM c x WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = k)",
+                "WITH c(k, n) AS (SELECT id, name FROM cu) SELECT 1 FROM c x WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = x.k)",
+            ),
+            // Within the clause, over the query before it.
+            (
+                "WITH c AS (SELECT * FROM cu), d AS NOT MATERIALIZED (SELECT (SELECT max(total) FROM ord WHERE customer_id = id) FROM c) SELECT * FROM d",
+                "WITH c AS (SELECT * FROM cu), d AS NOT MATERIALIZED (SELECT (SELECT max(total) FROM ord WHERE customer_id = c.id) FROM c) SELECT * FROM d",
+            ),
+            // The clause's query, not the table it is named like.
+            (
+                "WITH ord AS (SELECT id AS k FROM cu) SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE k = name)",
+                "WITH ord AS (SELECT id AS k FROM cu) SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE k = cu.name)",
+            ),
+            (
+                "SELECT 1 FROM (SELECT c.*, 1 AS more FROM cu c) s WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id AND total = more)",
+                "SELECT 1 FROM (SELECT c.*, 1 AS more FROM cu c) s WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = s.id AND total = s.more)",
+            ),
+            (
+                "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ord) s WHERE s.customer_id = id)",
+                "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ord) s WHERE s.customer_id = cu.id)",
+            ),
+            (
+                "WITH c AS (SELECT id AS k FROM cu) UPDATE ord SET total = (SELECT max(k) FROM c WHERE k = customer_id)",
+                "WITH c AS (SELECT id AS k FROM cu) UPDATE ord SET total = (SELECT max(k) FROM c WHERE k = ord.customer_id)",
+            ),
+        ] {
+            assert_eq!(run(sql).as_deref(), Some(there), "{sql}");
+        }
+        for kept in [
+            // Both have it.
+            "WITH c AS (SELECT id FROM cu) SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM c WHERE id = 1)",
+            // The one recursion's columns are not known within it.
+            "WITH RECURSIVE r AS (SELECT id FROM cu WHERE EXISTS (SELECT 1 FROM r WHERE total = name)) SELECT 1",
+            "WITH c AS (SELECT * FROM cu JOIN other USING (id)) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = x)",
+        ] {
+            assert_eq!(run(kept), None, "{kept}");
+        }
+    }
+
     /// The names of a derived table in an UPDATE's FROM were qualified
     /// twice over, and the connection's task ended in a panic.
     #[test]
@@ -1013,7 +1197,8 @@ mod tests {
             // A relation whose columns are not known, inside or out.
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM nope WHERE customer_id = id)",
             "SELECT 1 FROM nope WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
-            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ord) s WHERE s.customer_id = id)",
+            "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM (SELECT * FROM nope) s WHERE s.customer_id = id)",
+            "WITH c AS (SELECT * FROM nope) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM ord WHERE customer_id = id)",
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = id)",
             // Qualified, called, typed, quoted, a keyword's place.
             "SELECT 1 FROM cu WHERE EXISTS (SELECT 1 FROM ord WHERE ord.customer_id = cu.id)",
