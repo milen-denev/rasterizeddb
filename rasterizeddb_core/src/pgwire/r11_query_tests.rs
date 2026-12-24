@@ -189,6 +189,26 @@ async fn a_collation_given_in_a_statement_is_followed() {
     assert_eq!(refused(&db, &mut s, "SELECT DISTINCT t COLLATE rdb_ci FROM gp").await, "0A000");
 }
 
+/// A condition compared with one of constants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_compared_with_a_constant_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cc (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO cc VALUES (6, 1), (7, 2), (8, 3), (9, NULL)").await;
+    for (condition, ids) in [
+        ("(id + 1 IN (7, 8)) = (1 = 2)", &["8", "9"][..]),
+        ("(id + 1 = 8) = (1 = 1)", &["7"]),
+        ("(1 = 1) = (id = 7)", &["7"]),
+        ("(id = 7) <> (1 = 1)", &["6", "8", "9"]),
+        ("(v = 2) = (2 > 1 AND 1 > 2)", &["6", "8"]),
+        ("NOT ((v = 2) = (1 = 2))", &["7"]),
+        ("(id = 7) = (1 = 2) AND v = 1", &["6"]),
+    ] {
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id FROM cc WHERE {condition} ORDER BY id")).await, ids, "{condition}");
+    }
+}
+
 /// A PL/pgSQL call is run for the row it is asked for, and for none where a
 /// key names a row that is not there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

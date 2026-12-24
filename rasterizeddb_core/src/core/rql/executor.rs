@@ -18190,9 +18190,16 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 // them is usually constant.
                 match find_comparison(term) {
                     Some((at, width)) => {
-                        let left = fold_operand(&term[..at], refused, per_row);
+                        let mut left = fold_operand(&term[..at], refused, per_row);
                         let op = &term[at..at + width];
-                        let right = fold_operand(&term[at + width..], refused, per_row);
+                        let mut right = fold_operand(&term[at + width..], refused, per_row);
+                        // `(id = 7) = (1 = 2)`: a constant condition is a
+                        // truth beside another value, which its digit is not.
+                        match (truth_in_words(&term[..at], &left), truth_in_words(&term[at + width..], &right)) {
+                            (Some(words), None) => left = words,
+                            (None, Some(words)) => right = words,
+                            _ => {}
+                        }
                         if let Some(answer) = compared_timestamp_constants(&left, op, &right) {
                             out.push_str(answer);
                             continue;
@@ -18289,6 +18296,25 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
         }
     }
     out
+}
+
+/// `folded`, the digit a constant condition in parentheses was folded to, as
+/// `true` or `false`; `None` when `operand` is no such condition.
+fn truth_in_words(operand: &str, folded: &str) -> Option<String> {
+    let digit = folded.trim().trim_end_matches(';').trim_end();
+    let word = match digit {
+        "0" => "false",
+        "1" => "true",
+        _ => return None,
+    };
+    let mut inner = operand.trim().trim_end_matches(';');
+    let mut grouped = false;
+    while let Some((_, within, _)) = parenthesised(inner) {
+        inner = within.trim();
+        grouped = true;
+    }
+    let truth = inner.eq_ignore_ascii_case("true") || inner.eq_ignore_ascii_case("false");
+    (grouped && (truth || crate::core::rql::expr::is_predicate(inner))).then(|| folded.replacen(digit, word, 1))
 }
 
 /// `T op U` over two timestamp constants, answered here in a session whose
@@ -39630,6 +39656,10 @@ mod predicate_folding_tests {
         );
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE id = 7 ;  "), "SELECT id FROM t WHERE id = 7 ;  ");
         assert_eq!(fold_where_constants("SELECT id FROM t WHERE 2 * 3 < id"), "SELECT id FROM t WHERE 6 < id");
+        // A constant condition beside another value is a truth.
+        assert_eq!(fold_where_constants("SELECT id FROM t WHERE (id = 7) = (1 = 2);"), "SELECT id FROM t WHERE (id = 7) = false;");
+        assert_eq!(fold_where_constants("SELECT id FROM t WHERE ((2 > 1)) <> (id = 7)"), "SELECT id FROM t WHERE true <> (id = 7)");
+        assert_eq!(fold_where_constants("SELECT id FROM t WHERE id = (1)"), "SELECT id FROM t WHERE id = 1");
         // Only the WHERE: the select list and LIMIT are not predicates.
         assert_eq!(
             fold_where_constants("SELECT 1 + 1 FROM t WHERE a = 1 + 1 LIMIT 2"),
