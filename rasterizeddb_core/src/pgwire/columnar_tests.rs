@@ -90,14 +90,15 @@ async fn long_texts_are_made_in_parts_and_charged() {
     assert_eq!(one(&db, &mut s, "SELECT sum(length(repeat(pad, 300000))) FROM few").await, "300000000");
     // 100 MB, of which the longest so far is kept.
     assert_eq!(one(&db, &mut s, "SELECT length(max(repeat(pad, 100000) || id::text)) FROM few").await, "100003");
+    // An answer of 300 MB is written to a file and sent from there.
+    assert_eq!(send(&db, &mut s, "SELECT id, repeat(pad, 300000) FROM few").await, Ok(1000));
+    // What sorts or groups by them holds them.
     for sql in [
-        "SELECT id, repeat(pad, 300000) FROM few",
         "SELECT id FROM few ORDER BY repeat(pad, 300000) || id::text",
         "SELECT count(*) FROM (SELECT repeat(pad, 300000) || id::text AS p FROM few GROUP BY 1) q",
     ] {
-        if let Err(err) = send(&db, &mut s, sql).await {
-            assert!(err.contains("53200"), "{sql}: {err}");
-        }
+        let err = failed(&db, &mut s, sql).await;
+        assert!(err.contains("53200"), "{sql}: {err}");
     }
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM few").await, "1000");
 }
