@@ -850,6 +850,11 @@ async fn a_check_added_not_valid_leaves_the_rows() {
         "ALTER TABLE nv ADD CONSTRAINT p CHECK (v > 0) NOT VALID",
     ], &[
         ("UPDATE nv SET id = 4 WHERE id = 2", BROKEN),
+        ("UPDATE nv SET id = id + 1", BROKEN),
+        ("UPDATE nv SET id = 6 WHERE id = 1", ""),
+        ("ALTER TABLE nv ADD CONSTRAINT never CHECK (false) NOT VALID", ""),
+        ("UPDATE nv SET id = 7 WHERE id = 6", "!23514 new row for relation \"nv\" violates check constraint \"never\""),
+        ("ALTER TABLE nv DROP CONSTRAINT never", ""),
         ("DELETE FROM nv WHERE id = 2", ""),
         ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),
         ("ALTER TABLE nv VALIDATE CONSTRAINT p", ""),

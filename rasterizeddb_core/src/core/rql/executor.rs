@@ -23843,8 +23843,11 @@ impl UpdateRowChecks {
             let columns = compiled.columns(&schema.fields);
             let assigned = |wo: u64| updates.iter().any(|u| u.write_order as u64 == wo);
             let computed = |wo: u64| expressions.iter().any(|(e, _)| *e as u64 == wo);
+            // One added NOT VALID may never have held: every row written is
+            // asked, whatever is assigned. (Not a domain's: that is a cast's.)
+            let doubted = constraint.not_valid && !constraint.name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX);
             // A check reading no assigned column held before and still does.
-            if columns.is_empty() || !columns.iter().any(|f| assigned(f.write_order)) {
+            if !doubted && (columns.is_empty() || !columns.iter().any(|f| assigned(f.write_order))) {
                 continue;
             }
             // A column assigned an expression of the row, `q = q + 1` or a
