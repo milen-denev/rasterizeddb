@@ -78,7 +78,7 @@ pub(crate) struct Item {
     pub args: Option<(usize, usize)>,
 }
 
-const NOT_ALIASES: &[&str] = &[
+pub(super) const NOT_ALIASES: &[&str] = &[
     "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "NATURAL", "USING", "WHERE", "GROUP", "HAVING",
     "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR", "LATERAL", "AS",
 ];

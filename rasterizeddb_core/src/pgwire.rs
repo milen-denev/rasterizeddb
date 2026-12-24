@@ -8615,6 +8615,13 @@ async fn describe_query_text(
             let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
                 break;
             };
+            // `x(a, b)` over a `*`, as the executor names its columns.
+            if let Ok(Some(listed)) =
+                Box::pin(crate::core::rql::cte::with_columns_listed(&rewritten, start, end, &inner, &alias, database)).await
+            {
+                rewritten = listed;
+                continue;
+            }
             let Some((columns, _)) = Box::pin(describe_query(database, &inner)).await? else {
                 break;
             };
@@ -8950,7 +8957,7 @@ fn derived_relations<'a>(
             if let Ok(Some((columns, _))) = Box::pin(describe_resolved(database, &inner, relations)).await {
                 let columns = with_collation_companions(database, &inner, columns);
                 let fields = scratch_fields(&columns);
-                add_scratch(found, &alias, &fields);
+                add_scratch(found, &crate::core::sql_scan::bare_name(&alias), &fields);
                 relations.push((name.clone(), fields));
             }
             rest = crate::core::rql::cte::with_relation_at(&rest, start, end, &name, &alias);

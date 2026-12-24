@@ -287,6 +287,73 @@ async fn a_star_beside_a_lateral_item() {
     .await;
 }
 
+/// A view, or a subquery with a quoted alias, before a comma: what follows the
+/// comma was not joined, so the view's rows came alone and counted alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_before_a_comma_is_joined_with_what_follows() {
+    let setup = format!(
+        "{SETUP}; CREATE VIEW va AS SELECT id, p FROM ua; CREATE VIEW \"my view\" AS SELECT id, p FROM ua; \
+         CREATE VIEW \"order\" AS SELECT id, p FROM ua"
+    );
+    check(
+        &setup,
+        &[
+            ("SELECT count(*) FROM va, ub", &["4"]),
+            ("SELECT count(*) FROM va, ub b WHERE b.id = 1", &["2"]),
+            ("SELECT * FROM va, ub b ORDER BY 1, 3", &["1|2|1|10", "1|2|4|40", "3|4|1|10", "3|4|4|40"]),
+            ("SELECT va.p, b.q FROM va, ub b WHERE va.id = b.id", &["2|10"]),
+            ("SELECT count(*) FROM va, ub, uc, va v2", &["8"]),
+            ("SELECT x.q FROM (SELECT b.q FROM va, ub AS b WHERE va.id = 3) x ORDER BY 1", &["10", "40"]),
+            ("SELECT \"s\".p, b.q FROM (SELECT p FROM ua) AS \"s\",ub b ORDER BY 1, 2", &["2|10", "2|40", "4|10", "4|40"]),
+            ("SELECT count(*) FROM \"my view\", ub", &["4"]),
+            ("SELECT \"my view\".p, ub.q FROM \"my view\" JOIN ub ON ub.id = \"my view\".id", &["2|10"]),
+            ("SELECT count(*) FROM \"order\", ub", &["4"]),
+            ("SELECT \"order\".p, ub.q FROM \"order\" JOIN ub ON ub.id = \"order\".id", &["2|10"]),
+        ],
+    )
+    .await;
+}
+
+/// A `*` behind an alias that names columns, however it is spaced: the list was
+/// a part of the alias, a syntax error, or left the columns their old names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_star_behind_an_alias_with_a_column_list() {
+    let setup = format!("{SETUP}; CREATE VIEW va AS SELECT id, p FROM ua");
+    check(
+        &setup,
+        &[
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x (a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) AS x(a, b)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua WHERE id > 1) AS \"x\"(a)", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) \"my x\"(\"a b\")", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua LIMIT 1) x(a)", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM generate_series(1,3)) x(a)", &["3"]),
+            ("SELECT count(*) FROM (SELECT ua.* FROM ua JOIN ub ON true) x(a)", &["4"]),
+            ("SELECT count(*) FROM (SELECT * FROM va) x(a)", &["2"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(a), ub", &["4"]),
+            // The list's names are the columns', not those inside.
+            ("SELECT * FROM (SELECT * FROM ua) x(p, id) WHERE id = 2", &["1|2"]),
+            ("SELECT * FROM (SELECT * FROM ua) x (p, id), ub WHERE x.id = 2 AND ub.id = 1", &["1|2|1|10"]),
+            ("SELECT * FROM (SELECT * FROM ua) x(p, id), ub WHERE x.id = 2 AND ub.id = 1", &["1|2|1|10"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua) x(p, id) JOIN ub ON ub.id = x.id", &["1"]),
+            ("SELECT count(*) FROM (SELECT * FROM ua LIMIT 5) x (p, id) WHERE id = 4", &["1"]),
+            ("SELECT k, p FROM (SELECT * FROM ua) AS \"x\"(k) WHERE p = 2", &["1|2"]),
+            ("SELECT sum(1) FROM (SELECT * FROM ua) x(a)", &["2"]),
+            ("SELECT n FROM (SELECT * FROM generate_series(1,3)) x(n) WHERE n > 1 ORDER BY 1", &["2", "3"]),
+        ],
+    )
+    .await;
+    let (_server, client) = connected().await;
+    client.batch_execute(SETUP).await.expect("setup");
+    for sql in ["SELECT count(*) FROM (SELECT * FROM ua) x(a, b, c)", "SELECT count(*) FROM (SELECT * FROM ua WHERE id > 9) x (a, b, c)", "SELECT * FROM (SELECT * FROM ua) x(a, b, c)"] {
+        let refused = client.simple_query(sql).await.expect_err(sql);
+        let refused = refused.as_db_error().expect("a database error");
+        assert_eq!(refused.code().code(), "42P10", "{sql}: {refused:?}");
+        assert_eq!(refused.message(), "table \"x\" has 2 columns available but 3 columns specified", "{sql}");
+    }
+}
+
 /// A comma binds looser than a join, so nothing left of it is in an ON's reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_reads_its_own_join_alone() {
