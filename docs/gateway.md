@@ -367,6 +367,10 @@ The gateway tries these in order (B1a.6):
    - A quoted value names its family: `'i:42'`, `'u:<uuid>'`, `'t:<text>'`.
    - Any other quoted string is a text key.
    - `RESET rdb.route_key` clears it, and `SHOW rdb.route_key` shows it.
+   - It lasts as long as any setting does: `ROLLBACK`, `ROLLBACK TO` a
+     savepoint before it, `RESET ALL` and `DISCARD ALL` take it back.
+   - Each of these may be sent as a prepared statement, in a batch of its
+     own. In a batch with others, it holds for the batches after that one.
    - DDL, `TRUNCATE` and `VACUUM` over a sharded table with rows run under a
      route key on the shard it names, and on that shard's rows alone: send
      them once for every shard. Without one they are refused (`0A000`, and
@@ -374,11 +378,18 @@ The gateway tries these in order (B1a.6):
    - The same holds for every other schema change (`CREATE`, `ALTER`, `DROP`,
      `COMMENT`, `GRANT` and the like), with rows or without: made on one shard
      alone, it would leave the shards with different schemas. `rdb-shard ddl`
-     sends one to every shard. Temporary tables are the session's own and are
-     made freely; a `GRANT`, `REVOKE` or role statement sent alone goes to
+     sends one to every shard. A procedure's body and the text an `EXECUTE`
+     runs count too. Temporary tables are the session's own and are made
+     freely, and what changes nothing runs (`DROP TABLE IF EXISTS` of a table
+     that is not there); a `GRANT`, `REVOKE` or role statement sent alone goes to
      every shard. Nothing changes where the map has one shard, for a role
      pinned to a shard, or for a database its shard holds whole.
-   - The gateway tells the shard that its client named it. One before 1.2.10
+   - A write to a reference table in a `DO` block, a function, a procedure, a
+     trigger or an `EXECUTE` would change one shard's copy, and is refused
+     there without a route key (`RDB02`). Sent as a statement of its own it
+     goes to every shard.
+   - The gateway tells the shard that its client named it (`SET
+     rdb.shard_named`, which it takes from no client). One before 1.2.10
      does not, so until it is updated too, a 1.2.10 shard refuses these in a
      `DO` block or a function even with a route key.
 3. **A route template** for the statement's shape:
