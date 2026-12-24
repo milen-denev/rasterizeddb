@@ -190,6 +190,120 @@ fn over_derived(sql: &str, keys_only: bool) -> Option<String> {
     Some(out)
 }
 
+/// Every `SELECT` in `sql` whose `HAVING` the fold does not read, as a filter
+/// over the derived table of its groups: one with a `CASE`, and one with no
+/// `GROUP BY` beside a list that has no aggregate.
+///
+/// ```sql
+/// SELECT g FROM t GROUP BY g HAVING CASE WHEN g > 0 AND g < 9 THEN sum(v) END > 5
+/// SELECT __w0 AS "g" FROM (SELECT g AS __w0, sum(v) AS __w1 FROM t GROUP BY g) __g
+///  WHERE CASE WHEN __w0 > 0 AND __w0 < 9 THEN __w1 END > 5
+/// ```
+pub(crate) fn having_as_filter(sql: &str) -> Option<String> {
+    use super::whole_rows::Text;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"having") {
+        return None;
+    }
+    const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+    let mut text: Option<String> = None;
+    // Innermost first; each rewritten leaves one `HAVING` less.
+    for _ in 0..32 {
+        let current = text.as_deref().unwrap_or(sql);
+        let t = Text::new(current)?;
+        let next = (0..t.t.len()).rev().filter(|&i| t.is(i, "HAVING")).find_map(|having| {
+            let beside = |i: &usize| t.t[*i].up == t.t[having].up;
+            let start = (0..having).rev().filter(beside).find(|&i| t.is(i, "SELECT"))?;
+            let after = |words: &[&str]| (having..t.t.len()).filter(beside).find(|&i| t.is_any(i, words)).map(|i| t.t[i].start);
+            // Past a set operator, the sort and the limit are the whole's.
+            let a_branch = (0..start).rev().filter(beside).any(|i| t.is_any(i, SETS));
+            let last = if a_branch { after(&["ORDER", "LIMIT", "OFFSET", "FETCH"]) } else { None };
+            let closed = (having..t.t.len()).find(|&i| t.kind(i) == Some(super::whole_rows::Kind::Close) && t.t[i].mate < start);
+            let end = [after(SETS), last, after(&["RETURNING", "ON"]), closed.map(|i| t.t[i].start)].into_iter().flatten().min();
+            let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
+            let start = t.t[start].start;
+            let query = having_over_groups(current.get(start..end)?.trim_end())?;
+            Some(format!("{}{query} {}", &current[..start], &current[end..]))
+        });
+        match next {
+            Some(next) => text = Some(next),
+            None => break,
+        }
+    }
+    text
+}
+
+/// [`having_as_filter`] of the one query `sql`.
+fn having_over_groups(sql: &str) -> Option<String> {
+    let after_select = strip_word(sql, "SELECT")?;
+    let (distinct, list_text) = match strip_word(after_select, "DISTINCT") {
+        Some(rest) if strip_word(rest, "ON").is_some() => return None,
+        Some(rest) => (true, rest),
+        None => (false, strip_word(after_select, "ALL").unwrap_or(after_select)),
+    };
+    let list_at = sql.len() - list_text.len();
+    let having_at = find_keyword(sql, "HAVING", list_at)?;
+    if ["FOR", "WINDOW", "INTO"].iter().any(|w| find_keyword(sql, w, list_at).is_some()) {
+        return None;
+    }
+    let from_at = find_keyword(&sql[..having_at], "FROM", list_at);
+    let list = sql[list_at..from_at.unwrap_or(having_at)].trim();
+    let order_at = find_phrase(sql, &["ORDER", "BY"], having_at);
+    let after_order = order_at.map_or(having_at, |at| phrase_end(sql, at, &["ORDER", "BY"]));
+    let tail_at =
+        ["LIMIT", "OFFSET", "FETCH"].iter().filter_map(|w| find_keyword(sql, w, after_order)).min().unwrap_or(sql.len());
+    let condition = sql[having_at + "HAVING".len()..order_at.unwrap_or(tail_at)].trim();
+    let order_text = order_at.map(|_| &sql[after_order..tail_at]).unwrap_or("");
+    // With no `FROM` there is one row, and so one group.
+    let body = match from_at {
+        Some(from) => sql[from..having_at].trim(),
+        None => "FROM (SELECT 1 AS __rdb_none) AS __rdb_rows",
+    };
+    let grouped = find_phrase(body, &["GROUP", "BY"], 0);
+    if !(has_word(condition, "CASE") || grouped.is_none() && (from_at.is_none() || !folds(list)))
+        || grouped.is_some_and(|at| names_grouping_sets(&body[at..]))
+        || [list, order_text, condition].iter().any(|text| over_at_top(text))
+    {
+        return None;
+    }
+    let items = read_items(list)?;
+    let body = match grouped {
+        Some(_) => with_resolved_keys(body, &items)?,
+        None => body.to_string(),
+    };
+    let keys = grouping_keys(&body);
+    let mut refs: Vec<String> = Vec::new();
+    let mut outer = Vec::with_capacity(items.len());
+    for item in &items {
+        outer.push(format!("{} AS {}", parts_over_groups(&item.expr, &keys, &mut refs)?, super::views::quote_ident(&item.name)));
+    }
+    let condition = parts_over_groups(condition, &keys, &mut refs)?;
+    let mut terms = Vec::new();
+    for raw in split_definitions(order_text).iter().filter(|raw| !raw.trim().is_empty()) {
+        let (expr, modifiers) = sort_term(raw)?;
+        terms.push(match resolve_sort(expr, &items)? {
+            Sort::Item(at) | Sort::Repeated(at) => format!("{}{modifiers}", at + 1),
+            Sort::Expr(_) if distinct => return None,
+            Sort::Expr(expr) => format!("{}{modifiers}", parts_over_groups(&expr, &keys, &mut refs)?),
+        });
+    }
+    // One group, whatever is read of it: an aggregate makes it so.
+    if refs.is_empty() || grouped.is_none() && !refs.iter().any(|r| folds(r)) {
+        refs.push("count(*)".to_string());
+    }
+    let inner: Vec<String> = refs.iter().enumerate().map(|(i, r)| format!("{r} AS __w{i}")).collect();
+    let head = if distinct { "SELECT DISTINCT" } else { "SELECT" };
+    let mut out = format!("{head} {} FROM (SELECT {} {body}) __g WHERE {condition}", outer.join(", "), inner.join(", "));
+    if !terms.is_empty() {
+        out.push_str(&format!(" ORDER BY {}", terms.join(", ")));
+    }
+    let tail = sql[tail_at..].trim();
+    if !tail.is_empty() {
+        out.push(' ');
+        out.push_str(tail);
+    }
+    Some(out)
+}
+
 struct Item {
     expr: String,
     alias: Option<String>,
@@ -383,6 +497,16 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
     if !over_at_top(expr) && !reads_a_key(expr, keys) {
         return Some(format!("__w{}", slot(refs, expr.trim().to_string())));
     }
+    over_parts(expr, keys, refs, false)
+}
+
+/// [`over_groups`], with nothing but the aggregates, the keys and the columns
+/// computed below: what a `CASE` tests first is not computed ahead of it.
+fn parts_over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<String> {
+    over_parts(expr, keys, refs, true)
+}
+
+fn over_parts(expr: &str, keys: &[String], refs: &mut Vec<String>, apart: bool) -> Option<String> {
     let text = window_terms(expr, refs)?;
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -451,7 +575,7 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
         if !quoted {
             if let Some(call) = Call::at(&text, i, first_end) {
                 let whole = &text[i..call.end];
-                if call.over || over_at_top(whole) || (!of_the_group(word) && reads_a_key(whole, keys)) {
+                if call.over || over_at_top(whole) || (!of_the_group(word) && (apart || reads_a_key(whole, keys))) {
                     // The window itself, or a function of one or of a key:
                     // its parts. (`extract(year FROM …)`: a field first.)
                     i = call.open;
@@ -502,6 +626,10 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
                 Some(e) => e,
                 None => name_end(bytes, end + 1),
             };
+        }
+        // A function by its schema's name.
+        if apart && text[end..].trim_start().starts_with('(') {
+            return None;
         }
         out.push_str(&text[copied..i]);
         out.push_str(&format!("__w{}", slot(refs, text[i..end].to_string())));
@@ -599,7 +727,7 @@ fn made_of_keys(key: &str, body: &str) -> bool {
 /// own: the same text but for its spaces and the case of its words, with no
 /// operator beside it that binds a part of it closer (`k + 1` is no operand
 /// of `k + 1 * 2`).
-fn key_at(text: &str, at: usize, key: &str) -> Option<usize> {
+pub(super) fn key_at(text: &str, at: usize, key: &str) -> Option<usize> {
     let (t, k) = (text.as_bytes(), key.trim().as_bytes());
     let part = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80;
     let (mut i, mut j) = (at, 0usize);

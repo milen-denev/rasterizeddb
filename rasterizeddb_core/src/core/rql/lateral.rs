@@ -2003,6 +2003,83 @@ async fn star_as_columns(
     Ok(Some(out))
 }
 
+/// [`materialize`] for a write too: a `RETURNING` with a `*` reads its columns
+/// by name, or it would show the keys an item is joined on, and a `DELETE …
+/// USING` is read as the `FROM` list it has.
+pub(crate) async fn materialize_any(
+    sql: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    let head = sql.trim_start();
+    let deletes = crate::core::sql_scan::starts_with_keyword(head, "DELETE");
+    if !(deletes || crate::core::sql_scan::starts_with_keyword(head, "UPDATE")) || find_keyword(sql, "LATERAL", 0).is_none() {
+        return materialize(sql, database, temps, tx).await;
+    }
+    let named = Box::pin(returning_by_name(sql, database)).await?;
+    let sql = named.as_deref().unwrap_or(sql);
+    if !deletes {
+        return Box::pin(materialize(sql, database, temps, tx)).await;
+    }
+    let Some(read) = using_as_from(sql) else { return Err("LATERAL outside a FROM list is not supported yet".to_string()) };
+    match Box::pin(materialize(&read, database, temps, tx)).await? {
+        Some(done) => match from_as_using(&done) {
+            Some(done) => Ok(Some(done)),
+            None => Err("a LATERAL item in this DELETE is not supported yet".to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// `DELETE FROM t USING a, b …` as `DELETE t FROM a, b …`, whose list the
+/// readers here find where an `UPDATE`'s is ([`from_as_using`] is the way
+/// back).
+fn using_as_from(sql: &str) -> Option<String> {
+    let from = find_keyword(sql, "FROM", 0)?;
+    let using = find_keyword(sql, "USING", from)?;
+    Some(format!("DELETE {} FROM{}", sql[from + "FROM".len()..using].trim(), &sql[using + "USING".len()..]))
+}
+
+fn from_as_using(sql: &str) -> Option<String> {
+    let from = find_keyword(sql, "FROM", 0)?;
+    Some(format!("DELETE FROM {} USING{}", sql["DELETE".len()..from].trim(), &sql[from + "FROM".len()..]))
+}
+
+/// The write `sql` with each `*` of its `RETURNING` that shows a `LATERAL`
+/// item as columns by name; `None` where it has none.
+async fn returning_by_name(sql: &str, database: &Arc<Database>) -> Result<Option<String>, String> {
+    let Some((body, list)) = crate::core::rql::lexer_ir::returning_split(sql) else { return Ok(None) };
+    if !list.contains('*') {
+        return Ok(None);
+    }
+    // The list as that of a query over what the write reads.
+    let Some(mut query) = crate::core::rql::executor::joined_returning_select(sql) else { return Ok(None) };
+    let Some(from) = find_keyword(&query, "FROM", 0) else { return Ok(None) };
+    if let Some((named, _)) = named_stars(&query, from, query.len()) {
+        query = named;
+    }
+    let mut at = 0;
+    while let Some(lateral) = find_keyword(&query, "LATERAL", at) {
+        let item = qualify_outer_columns(&query, &parse_item(&query, lateral)?, database).await?;
+        let every = every_outer_reference(&query, &item)?;
+        at = lateral + "LATERAL".len();
+        if every.is_empty() || !selects_star(&query, &item) {
+            continue;
+        }
+        let named = star_as_columns(&query, &item, &every, database).await?;
+        let moved = named.as_ref().map_or(0, |named| named.len() - query.len());
+        let shown = Item { start: item.start + moved, ..item };
+        query = named.unwrap_or(query);
+        if selects_star(&query, &shown) {
+            return Err(format!("RETURNING * over the LATERAL item {} is not supported yet; name the columns", shown.alias));
+        }
+        at += moved;
+    }
+    let Some(from) = find_keyword(&query, "FROM", 0) else { return Ok(None) };
+    Ok(Some(format!("{} RETURNING {}", body.trim_end(), query["SELECT".len()..from].trim())))
+}
+
 /// Whether the statement's select list shows every column with `*`: over a
 /// materialised item it would show the keys too.
 fn selects_star(sql: &str, item: &Item) -> bool {
@@ -3367,9 +3444,9 @@ fn same_name(a: &str, b: &str) -> bool {
 /// refuse is not in the result, so the `LATERAL` item need not run for its
 /// values. `None` when there is none, or when it is not safe to say:
 ///
-/// - the outer item must be the first `FROM` item, and no `RIGHT` or `FULL`
-///   join may pad it with NULLs, where a conjunct over it reads a row the
-///   relation does not hold;
+/// - the outer item must be the first `FROM` item, and where a `RIGHT` or
+///   `FULL` join may pad it with NULLs, a conjunct must refuse that row too
+///   ([`refuses_nulls`]);
 /// - a conjunct may hold only `alias.column`s, literals, operators, casts
 ///   and `AND OR NOT IS NULL IN BETWEEN LIKE ILIKE TRUE FALSE DISTINCT FROM`:
 ///   no call (a volatile one would answer differently twice), no subquery,
@@ -3385,9 +3462,7 @@ fn outer_only_filter(sql: &str, item: &Item, alias: &str, bare: &[String]) -> Op
         return None;
     }
     let from = find_keyword(sql, "FROM", 0)?;
-    if ["RIGHT", "FULL"].iter().any(|w| find_keyword(&sql[from..], w, 0).is_some()) {
-        return None;
-    }
+    let padded = ["RIGHT", "FULL"].iter().any(|w| find_keyword(&sql[from..], w, 0).is_some());
     let at = find_keyword(sql, "WHERE", item.end)?;
     let body = at + "WHERE".len();
     let mut end = sql.len();
@@ -3403,6 +3478,7 @@ fn outer_only_filter(sql: &str, item: &Item, alias: &str, bare: &[String]) -> Op
         .into_iter()
         .map(|t| qualify_bare(&unquote_lone(&t), alias, bare))
         .filter(|t| !t.is_empty() && (reads_only(t, alias) || exists_reads_only(t, alias)))
+        .filter(|t| !padded || refuses_nulls(t))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
 }
@@ -3547,7 +3623,8 @@ fn kept_rows_before<'a>(sql: &'a str, item: &Item, database: &Arc<Database>) -> 
     let from = find_keyword(&sql[..item.start], "FROM", 0)?;
     let list = sql[from + "FROM".len()..item.start].trim();
     if list.is_empty()
-        || list.contains(['(', '$', ';'])
+        || list.contains(['$', ';'])
+        || list.contains('(') && !only_conditions_in_parentheses(list)
         || !plain_quotes(list)
         || ["LATERAL", "RIGHT", "FULL", "NATURAL", "USING"].iter().any(|w| find_keyword(list, w, 0).is_some())
     {
@@ -3581,10 +3658,56 @@ fn kept_rows_before<'a>(sql: &'a str, item: &Item, database: &Arc<Database>) -> 
     };
     // A `RIGHT` or `FULL` join after the item may give a row that these left
     // out as NULLs, for which `o.id IS NULL` holds.
+    let mut terms = terms;
     if !terms.is_empty() && ["RIGHT", "FULL"].iter().any(|w| find_keyword(sql, w, item.end).is_some()) {
-        return None;
+        terms.retain(|t| refuses_nulls(t));
     }
     Some(KeptRows { list, items, terms })
+}
+
+/// Whether every parenthesis of the `FROM` list `list` stands in the `ON` of
+/// a join of plain tables, around a part of its condition or the arguments of
+/// a function that always answers the same.
+fn only_conditions_in_parentheses(list: &str) -> bool {
+    use super::whole_rows::{Kind, Text};
+    let Some(t) = Text::new(list) else { return false };
+    let commas = |nested: bool| (0..t.t.len()).any(|i| t.kind(i) == Some(Kind::Comma) && (t.t[i].up < t.t.len()) == nested);
+    // (`items_before` does not tell the two apart.)
+    if commas(true) && commas(false) {
+        return false;
+    }
+    (0..t.t.len()).filter(|&i| t.kind(i) == Some(Kind::Open)).all(|i| {
+        let within = t.t[i].up < t.t.len();
+        let before = i.wrapping_sub(1);
+        t.paren(i)
+            && !t.is_any(i + 1, &["SELECT", "WITH", "VALUES", "TABLE"])
+            && (t.is_any(before, &["ON", "AND", "OR", "NOT", "IN"])
+                || within && (t.paren(before) || t.kind(before) == Some(Kind::Comma))
+                || t.kind(before) == Some(Kind::Other) && matches!(t.text(before), "=" | "<" | ">" | "+" | "-" | "/")
+                || t.kind(before) == Some(Kind::Word) && t.kind(before.wrapping_sub(1)) != Some(Kind::Dot) && is_immutable_function(t.text(before)))
+    })
+}
+
+/// Whether `term`, which reads only columns, literals and operators, is not
+/// true of a row of NULLs: every operator gives NULL for one, but for the
+/// words that are asked about it, `||` over arrays, and rows and lists, which
+/// other values may decide.
+fn refuses_nulls(term: &str) -> bool {
+    use super::whole_rows::{Kind, Text};
+    const TESTS: &[&str] = &["IS", "OR", "NOT", "DISTINCT", "ISNULL", "NOTNULL", "CASE", "SELECT", "EXISTS"];
+    let Some(t) = Text::new(term) else { return false };
+    let column = |i: usize| t.kind(i) == Some(Kind::Dot) && !matches!(t.kind(i - 1), Some(Kind::Other));
+    (1..t.t.len()).any(column)
+        && (0..t.t.len()).all(|i| {
+            !t.is_any(i, TESTS)
+                && !(t.kind(i) == Some(Kind::Other) && t.text(i).starts_with('|'))
+                && !(t.kind(i) == Some(Kind::Comma) && !t.t.get(t.t[i].up).is_some_and(|_| t.is(t.t[i].up.wrapping_sub(1), "IN")))
+                && (t.kind(i) != Some(Kind::Open)
+                    || i == 0
+                    || t.kind(i - 1) != Some(Kind::Word)
+                    || t.is_any(i - 1, &["AND", "BETWEEN", "LIKE", "ILIKE"])
+                    || t.is(i - 1, "IN") && !(i..t.t[i].mate).any(column))
+        })
 }
 
 /// Whether every quoted name in `list` is letters, digits and underscores.
@@ -4230,6 +4353,34 @@ mod tests {
         assert_eq!(names("lower(name), DATE '2026-01-01', 'lit', \"q\""), ["name"]);
         assert_eq!(names("VALUES (a), (b IS NULL)"), ["a", "b"]);
         assert_eq!(names("1e5, 2"), Vec::<String>::new());
+    }
+
+    /// Breaks when a condition a padded row passes narrows the outer rows.
+    #[test]
+    fn a_condition_that_a_row_of_nulls_passes_is_told() {
+        for term in ["a.x = 1", "(a.x = 1 AND a.y > 2)", "a.x IN (1, 2)", "a.x BETWEEN 1 AND 2", "a.d::date >= '2026-01-01'", "1.5 < a.x"] {
+            assert!(refuses_nulls(term), "{term}");
+        }
+        for term in ["a.x IS NULL", "a.x = 1 OR a.y = 2", "NOT a.x", "4 IN (4, a.x)", "(1, a.x) < (2, 5)", "a.l || '{1}' = '{1}'", "coalesce(a.x, 1) = 1", "1.5 < 2", "TRUE"] {
+            assert!(!refuses_nulls(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn parentheses_of_a_join_condition_are_told_from_others() {
+        for list in ["a JOIN b ON (a.x = b.x)", "a JOIN b ON ((a.x = b.x) AND (b.y IN (1, 2)))", "a JOIN b ON a.x = lower(b.x)", "a, b JOIN c ON (b.x = c.x)"] {
+            assert!(only_conditions_in_parentheses(list), "{list}");
+        }
+        for list in [
+            "a JOIN (SELECT 1 AS x) b ON (a.x = b.x)",
+            "(a JOIN b ON (a.x = b.x))",
+            "a, f(1) b",
+            "a x(k)",
+            "a JOIN b ON (a.x = nextval('s'))",
+            "a, b JOIN c ON (b.x IN (1, 2))",
+        ] {
+            assert!(!only_conditions_in_parentheses(list), "{list}");
+        }
     }
 
     #[test]

@@ -1019,8 +1019,9 @@ fn three_part_name(bytes: &[u8]) -> bool {
 /// relation, as the one row of one column it is there: `(SELECT
 /// string_to_array('a,b', ',') AS s) s`. The set-returning ones are
 /// `table_functions`', a `CREATE FUNCTION`'s own its body's, and the
-/// session's values `session_values`'; none of those is touched. A call with
-/// a column in its arguments is left as well: it reads another relation.
+/// session's values `session_values`'; none of those is touched. One whose
+/// arguments read a column of an item before it (`FROM t, lower(t.a) x`) is
+/// the `LATERAL` subquery it means; an unqualified column is left as it is.
 fn scalar_functions_as_relations(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
     // A name right after FROM or JOIN and right before a parenthesis.
@@ -1032,32 +1033,68 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
             && before.len() >= 4
             && [&b"FROM"[..], b"JOIN"].iter().any(|w| before[before.len() - 4..].eq_ignore_ascii_case(w))
     };
-    if !memchr::memchr_iter(b'(', bytes).any(called) {
+    // Or right after a comma, past the first FROM.
+    let listed = |from: usize| {
+        let after_comma = |open: usize| {
+            let head = sql[..open].trim_end();
+            let name_at = head.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+            name_at < head.len() && head[..name_at].trim_end().ends_with(',')
+        };
+        memchr::memchr_iter(b'(', &bytes[from..]).any(|at| after_comma(from + at))
+    };
+    if !memchr::memchr_iter(b'(', bytes).any(called)
+        && !memchr::memchr2_iter(b'f', b'F', bytes)
+            .find(|&at| bytes.get(at..at + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"FROM")))
+            .is_some_and(listed)
+    {
         return None;
     }
-    const NOT_HERE: &[&str] =
-        &["now", "version", "nextval", "currval", "setval", "lastval", "pg_sleep", "pg_sleep_for", "pg_sleep_until"];
+    const NOT_HERE: &[&str] = &["now", "version", "pg_sleep", "pg_sleep_for", "pg_sleep_until"];
+    // Drawn from once, as the one row is.
+    const OF_A_SEQUENCE: &[&str] = &["nextval", "currval", "setval", "lastval"];
     let mut edits = Vec::new();
     for f in crate::core::rql::lock_set::function_references(sql) {
         let call = &sql[f.span.clone()];
         let lower = f.name.to_ascii_lowercase();
         if !call.get(..f.name.len()).is_some_and(|w| w.eq_ignore_ascii_case(&f.name))
-            || NOT_HERE.contains(&lower.as_str())
+            || (NOT_HERE.contains(&lower.as_str()) && !(lower == "now" && f.aliased))
             || lower.starts_with("__")
             || crate::core::rql::table_functions::next_item(&format!("SELECT 1 FROM {call}")).is_some()
-            || !crate::core::rql::expr::is_function(&lower)
-            || crate::core::rql::expr::parse(call, &[]).is_err()
         {
             continue;
         }
+        let constant = |text: &str| crate::core::rql::expr::parse(text, &[]).is_ok();
+        let mut lateral = "";
+        if OF_A_SEQUENCE.contains(&lower.as_str()) {
+            let arguments = call[f.name.len()..].trim().trim_start_matches('(').trim_end_matches(')').trim();
+            if !arguments.is_empty() && !split_top_level(arguments, b',').into_iter().all(constant) {
+                continue;
+            }
+        } else if !crate::core::rql::expr::is_function(&lower) {
+            continue;
+        } else if !constant(call) {
+            let before = sql[..f.span.start].trim_end();
+            let after_another = before.ends_with(',') || before.len() >= 4 && before.as_bytes()[before.len() - 4..].eq_ignore_ascii_case(b"JOIN");
+            if !after_another || !reads_a_qualified_column(call) {
+                continue;
+            }
+            lateral = "LATERAL ";
+        }
         let tail = &sql[f.span.end..];
-        let after = tail.trim_start();
-        if starts_with_keyword(after, "WITH") {
+        let mut after = tail.trim_start();
+        let mut aliased = f.aliased;
+        let ordinality = starts_with_keyword(after, "WITH") && starts_with_keyword(after[4..].trim_start(), "ORDINALITY");
+        if ordinality {
+            after = after[4..].trim_start()["ORDINALITY".len()..].trim_start();
+            aliased = crate::core::rql::lock_set::function_references(&format!("SELECT 1 FROM f() {after}")).first().is_some_and(|f| f.aliased);
+        } else if starts_with_keyword(after, "WITH") {
             continue;
         }
         let quoted = |name: &str| if name.starts_with('"') { name.to_string() } else { name.to_ascii_lowercase() };
-        if !f.aliased {
-            edits.push((f.span.start, f.span.end, format!("(SELECT {call} AS {lower}) {lower}")));
+        let mut numbered = if ordinality { ", 1::bigint AS ordinality".to_string() } else { String::new() };
+        if !aliased {
+            let (end, space) = if ordinality { (sql.len() - after.len(), " ") } else { (f.span.end, "") };
+            edits.push((f.span.start, end, format!("{lateral}(SELECT {call} AS {lower}{numbered}) {lower}{space}")));
             continue;
         }
         // `[AS] alias [(column)]`.
@@ -1075,7 +1112,14 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         let alias_end = sql.len() - named.len() + len;
         let (column, end) = if list.starts_with('(') {
             let Some(close) = matching_close(list, 0) else { continue };
-            let column = list[1..close].trim();
+            let mut column = list[1..close].trim();
+            if ordinality && let Some((value, number)) = column.split_once(',') {
+                if number.contains([',', '"']) {
+                    continue;
+                }
+                numbered = format!(", 1::bigint AS {}", number.trim());
+                column = value.trim();
+            }
             if column.is_empty() || column.contains([',', ' ']) {
                 continue;
             }
@@ -1083,9 +1127,27 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
         } else {
             (alias.clone(), alias_end)
         };
-        edits.push((f.span.start, end, format!("(SELECT {call} AS {column}) {alias}")));
+        edits.push((f.span.start, end, format!("{lateral}(SELECT {call} AS {column}{numbered}) {alias}")));
     }
     if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// Whether `text` has a name with a qualifier before it, `t.a`.
+fn reads_a_qualified_column(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' && let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let name = |b: Option<&u8>| b.is_some_and(|&b| b == b'"' || is_identifier_byte(b) && !b.is_ascii_digit());
+        if bytes[i] == b'.' && i > 0 && (bytes[i - 1] == b'"' || is_identifier_byte(bytes[i - 1])) && name(bytes.get(i + 1)) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `SELECT row_to_json(t) FROM (SELECT a, b FROM …) t`: the row of a derived
@@ -5100,7 +5162,7 @@ fn next_like_quantified(sql: &str, from: usize, most: usize) -> Option<(usize, u
 /// array), `Some(Some(list))` with `None` for a `NULL` element, `None` when
 /// the argument is not a constant array this can read.
 #[allow(clippy::option_option)]
-fn quantified_patterns(arg: &str) -> Option<Option<Vec<Option<String>>>> {
+pub(crate) fn quantified_patterns(arg: &str) -> Option<Option<Vec<Option<String>>>> {
     let mut a = arg.trim();
     if a.eq_ignore_ascii_case("NULL") {
         return Some(None);
@@ -7343,7 +7405,7 @@ pub(crate) fn having_without_group(sql: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{}SELECT {} FROM (SELECT ({}) AS __keep FROM {}) AS __having WHERE __keep{}{}",
+        "{}SELECT {} FROM (SELECT ({}) AS __keep, count(*) AS __rows FROM {}) AS __having WHERE __keep{}{}",
         &trimmed[..select_at],
         list,
         condition,
@@ -9792,6 +9854,12 @@ mod tool_spelling_tests {
         assert_eq!(seen("SELECT s FROM string_to_array('a,b', ',') s"), "SELECT s FROM (SELECT string_to_array('a,b', ',') AS s) s");
         assert_eq!(seen("SELECT * FROM upper('a') AS u(x)"), "SELECT * FROM (SELECT upper('a') AS x) u");
         assert_eq!(seen("SELECT * FROM lower('A')"), "SELECT * FROM (SELECT lower('A') AS lower) lower");
+        assert_eq!(seen("SELECT x FROM t, nextval('s') x WHERE a"), "SELECT x FROM t, (SELECT nextval('s') AS x) x WHERE a");
+        assert_eq!(seen("SELECT x FROM t, upper(t.a) AS x"), "SELECT x FROM t, LATERAL (SELECT upper(t.a) AS x) x");
+        assert_eq!(
+            seen("SELECT * FROM nextval('s') WITH ORDINALITY AS s(v, n)"),
+            "SELECT * FROM (SELECT nextval('s') AS v, 1::bigint AS n) s"
+        );
         assert_eq!(seen("SELECT CAST(format('%I.%I', 'public', 'customers') AS regclass)"), "SELECT 'public.customers'::regclass");
         assert_eq!(seen("SELECT CAST('\"' || n || '\"' AS regclass) FROM t"), "SELECT ('\"' || n || '\"')::regclass FROM t");
         assert_eq!(seen("SELECT CAST('r' || 'f' AS regclass)"), "SELECT 'rf'::regclass");

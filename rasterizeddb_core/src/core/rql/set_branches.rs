@@ -190,6 +190,29 @@ pub(crate) fn values_as_selects(sql: &str) -> Option<String> {
     Some(format!("{}{}{}", &sql[..start], spliced(query, &spans, &texts), &sql[end..]))
 }
 
+/// The first branch of a set operation in parentheses, where it has a pair of
+/// its own (`FROM ((SELECT … LIMIT 1) UNION ALL …) x`, `IN ((SELECT …) EXCEPT
+/// …)`), as the derived table it means. The readers of a query in parentheses
+/// know one by the `SELECT` or `WITH` after the first.
+pub(crate) fn opening_branches(sql: &str) -> Option<String> {
+    if !may_be_one(sql) || !sql.contains('(') {
+        return None;
+    }
+    let text = super::whole_rows::Text::new(sql)?;
+    let mut edits = Vec::new();
+    for i in 0..text.t.len() {
+        if !(text.paren(i) && text.paren(i + 1)) {
+            continue;
+        }
+        let close = text.t[i + 1].mate;
+        if close + 1 < text.t[i].mate && text.is_any(close + 1, &OPERATORS) {
+            edits.push((text.t[i + 1].start, text.t[i + 1].end, "SELECT * FROM (".to_string()));
+            edits.push((text.t[close].start, text.t[close].end, ") AS __rdb_first".to_string()));
+        }
+    }
+    (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
+}
+
 fn values_as_select(branch: &str, number: usize) -> Option<String> {
     if !starts_with_keyword(branch, "VALUES") {
         return None;
@@ -293,6 +316,30 @@ pub(crate) async fn materialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_branch_in_parentheses_is_a_derived_table() {
+        for (from, to) in [
+            (
+                "SELECT 1 FROM ((SELECT id FROM a LIMIT 1) UNION ALL (SELECT 2)) x",
+                "SELECT 1 FROM (SELECT * FROM (SELECT id FROM a LIMIT 1) AS __rdb_first UNION ALL (SELECT 2)) x",
+            ),
+            (
+                "SELECT 1 WHERE 1 IN (((SELECT 1) UNION SELECT 9) EXCEPT SELECT 2)",
+                "SELECT 1 WHERE 1 IN (SELECT * FROM (SELECT * FROM (SELECT 1) AS __rdb_first UNION SELECT 9) AS __rdb_first EXCEPT SELECT 2)",
+            ),
+        ] {
+            assert_eq!(opening_branches(from).as_deref(), Some(to), "{from}");
+        }
+        for sql in [
+            "(SELECT 1 LIMIT 1) UNION SELECT 2",
+            "SELECT ((SELECT 1)) UNION SELECT 2",
+            "SELECT 1 FROM (SELECT 1 UNION (SELECT 2)) x",
+            "SELECT ((1) + 2), '((SELECT 1) UNION SELECT 2)' UNION SELECT 1, ''",
+        ] {
+            assert_eq!(opening_branches(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn a_set_operators_word_is_seen() {

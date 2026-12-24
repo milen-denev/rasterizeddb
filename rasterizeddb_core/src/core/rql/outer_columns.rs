@@ -218,7 +218,7 @@ fn folded(name: &str) -> String {
 /// Whether the name at `start` follows an operand with no operator
 /// between them, which only an alias written without `AS` does
 /// (`max(total) id`, `x::int id`).
-fn is_bare_alias(sql: &str, start: usize) -> bool {
+pub(super) fn is_bare_alias(sql: &str, start: usize) -> bool {
     const OPERAND_ENDS: &[&str] = &[
         "BIGINT", "BOOLEAN", "BYTEA", "CHAR", "CHARACTER", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
         "CURRENT_USER", "DATE", "DECIMAL", "END", "FALSE", "FLOAT", "INT", "INTEGER", "INTERVAL", "JSON", "JSONB",
@@ -355,7 +355,15 @@ impl Ctx<'_, '_> {
         crate::core::stack_limit::must();
         let sql = self.sql;
         let body = &sql[start..end];
-        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(body, k, 0).is_some()) {
+        // Each branch of a set operation is a level of its own. (An `ORDER BY`
+        // after the last one reads the output's names.)
+        if is_a_set_operation(body) {
+            for (a, b) in crate::core::rql::executor::set_op_branch_spans(body) {
+                let branch = &body[a..b];
+                if starts_word(branch, "SELECT") {
+                    self.query(start + a, start + b, outers, lateral);
+                }
+            }
             return;
         }
         let select_list_at = start + body.len() - body.trim_start().len() + "SELECT".len();
@@ -544,10 +552,33 @@ impl Ctx<'_, '_> {
     /// just qualified) by an alias: the column's value is put in its place
     /// before the body runs, and `l.v` was then no column of `l`.
     fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope]) {
-        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(inner, k, 0).is_some()) {
+        crate::core::stack_limit::must();
+        // The first branch of a set operation names its columns.
+        if is_a_set_operation(inner) {
+            if let Some(&(a, b)) = crate::core::rql::executor::set_op_branch_spans(inner).first()
+                && starts_word(&inner[a..b], "SELECT")
+                && inner[a..b].starts_with(['S', 's'])
+            {
+                self.name_outer_items(&inner[a..b], inner_at + a, levels);
+            }
             return;
         }
-        let list_at = "SELECT".len();
+        let mut list_at = "SELECT".len();
+        // (`SELECT DISTINCT v` names it too.)
+        for word in ["DISTINCT", "ALL"] {
+            let rest = &inner[list_at..];
+            if starts_word(rest, word) {
+                list_at += rest.len() - rest.trim_start().len() + word.len();
+                let rest = &inner[list_at..];
+                if starts_word(rest, "ON")
+                    && let Some(open) = rest.find('(')
+                    && let Some(close) = matching_close(rest, open)
+                {
+                    list_at += close + 1;
+                }
+                break;
+            }
+        }
         let list_end = std::iter::once("FROM")
             .chain(AFTER_FROM.iter().copied())
             .filter_map(|kw| find_keyword(inner, kw, list_at))
@@ -814,6 +845,10 @@ impl Ctx<'_, '_> {
     }
 }
 
+fn is_a_set_operation(query: &str) -> bool {
+    ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(query, k, 0).is_some())
+}
+
 /// Whether `text` qualifies a name by one of `relations`.
 fn names_one_of(text: &str, relations: &[Relation]) -> bool {
     relations.iter().any(|r| crate::core::sql_scan::contains_ignore_ascii_case(text, format!("{}.", r.qualifier).as_bytes()))
@@ -834,8 +869,11 @@ fn alias_of(text: &str) -> Option<String> {
 
 /// A derived table's column names, from its select list.
 fn derived_output_names(inner: &str) -> Option<Vec<String>> {
-    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(inner, k, 0).is_some()) {
-        return None;
+    crate::core::stack_limit::must();
+    // The first branch of a set operation names its columns.
+    if is_a_set_operation(inner) {
+        let &(a, b) = crate::core::rql::executor::set_op_branch_spans(inner).first()?;
+        return if starts_word(&inner[a..b], "SELECT") { derived_output_names(&inner[a..b]) } else { None };
     }
     let list_at = inner.len() - inner.trim_start().len() + "SELECT".len();
     let list_end = find_keyword(inner, "FROM", 0).unwrap_or(inner.len());

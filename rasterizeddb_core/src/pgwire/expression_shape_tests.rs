@@ -9,9 +9,9 @@ use super::param_type_tests::described;
 use super::*;
 
 /// The statement, and its rows: cells joined by `|`, rows by ` / `.
-type Answer = (&'static str, &'static str);
+pub(super) type Answer = (&'static str, &'static str);
 /// The statement, its SQLSTATE and a part of its message.
-type Refusal = (&'static str, &'static str, &'static str);
+pub(super) type Refusal = (&'static str, &'static str, &'static str);
 /// The statement, and its columns' types by their numbers.
 type Types = (&'static str, &'static [i32]);
 
@@ -31,7 +31,7 @@ async fn fill(db: &Arc<Database>, s: &mut Session, table: &str, parts: &[&str]) 
     ok(db, s, "INSERT INTO one VALUES (1, 'one'), (2, 'two'), (3, 'three')").await;
 }
 
-async fn answers(db: &Arc<Database>, s: &mut Session, cases: &[Answer]) {
+pub(super) async fn answers(db: &Arc<Database>, s: &mut Session, cases: &[Answer]) {
     for (sql, want) in cases {
         let rows = pg_rows(db, s, sql).await;
         let got: Vec<String> = rows
@@ -42,7 +42,7 @@ async fn answers(db: &Arc<Database>, s: &mut Session, cases: &[Answer]) {
     }
 }
 
-async fn refusals(db: &Arc<Database>, s: &mut Session, cases: &[Refusal]) {
+pub(super) async fn refusals(db: &Arc<Database>, s: &mut Session, cases: &[Refusal]) {
     for (sql, code, message) in cases {
         let error = send(db, s, sql).await.expect_err(sql);
         assert!(error.contains(message), "{sql}: {error}");

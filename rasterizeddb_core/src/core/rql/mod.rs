@@ -1,6 +1,8 @@
 /// Step 1
 pub mod lexer_s1;
 pub(crate) mod no_from;
+pub(crate) mod from_less_values;
+pub(crate) mod pattern_arrays;
 pub(crate) mod count_over_derived;
 pub(crate) mod session_calls;
 
@@ -90,6 +92,7 @@ pub mod more_syntax;
 pub mod named_arguments;
 pub mod pg_functions;
 pub mod table_functions;
+pub(crate) mod long_series;
 pub(crate) mod window_join;
 pub mod expr;
 /// PostgreSQL's `numeric` arithmetic with display scales.

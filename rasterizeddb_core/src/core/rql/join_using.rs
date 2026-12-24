@@ -234,7 +234,124 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
 
 /// `sql` with each bare word in `merged` replaced by its expression, outside
 /// quotes, never a qualified name's part, a call's name or an alias after AS.
-fn replace_bare(sql: &str, merged: &[(String, String)]) -> String {
+/// In a subquery a name is its own relations' column where they have one.
+/// `None` where that is not known.
+fn replace_bare(sql: &str, merged: &[(String, String)], columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    use super::whole_rows::{Kind, Text};
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut last = 0usize;
+    let mut out = String::with_capacity(sql.len() + 16);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let head = if bytes[i] == b'(' { sql[i + 1..].trim_start() } else { "" };
+        if !["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w)) {
+            i += 1;
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(sql, i) else { break };
+        let inner = &sql[i + 1..close];
+        out.push_str(&replace_level(&sql[last..i + 1], merged));
+        if replace_level(inner, merged) == inner {
+            out.push_str(inner);
+        } else {
+            if crate::core::sql_scan::starts_with_keyword(head, "WITH") {
+                return None;
+            }
+            // Each branch of a set operation has relations of its own.
+            let t = Text::new(inner)?;
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            let mut lo = 0usize;
+            while lo < t.t.len() {
+                let hi = t.find(lo, t.t.len(), &["UNION", "INTERSECT", "EXCEPT"]).unwrap_or(t.t.len());
+                let own = match t.find(lo, hi, &["FROM"]) {
+                    Some(from) => {
+                        let end = t.find(from, hi, CLAUSE_ENDS).unwrap_or(hi);
+                        own_columns(&t, from + 1, end, columns_of)?
+                    }
+                    None => Vec::new(),
+                };
+                let left: Vec<(String, String)> = merged.iter().filter(|(name, _)| !own.contains(name)).cloned().collect();
+                let text = t.span(lo, hi);
+                if hi > lo && t.kind(lo) != Some(Kind::Close) {
+                    let start = t.t[lo].start;
+                    edits.push((start, start + text.len(), replace_bare(text, &left, columns_of)?));
+                }
+                lo = hi + 1;
+            }
+            out.push_str(&super::whole_rows::with_edits(inner, edits));
+        }
+        last = close;
+        i = close + 1;
+    }
+    out.push_str(&replace_level(&sql[last..], merged));
+    Some(out)
+}
+
+/// The names of the columns the relations of the `FROM` list `lo..hi` have;
+/// `None` where one's are not known.
+fn own_columns(
+    t: &super::whole_rows::Text<'_>,
+    lo: usize,
+    hi: usize,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut opens = true;
+    let mut i = lo;
+    while i < hi {
+        if t.kind(i) == Some(super::whole_rows::Kind::Comma) || t.is(i, "JOIN") {
+            opens = true;
+            i += 1;
+            continue;
+        }
+        if !opens || t.is_any(i, &["LATERAL", "ONLY"]) {
+            i = t.next(i);
+            continue;
+        }
+        opens = false;
+        // The relation, what it is called and the columns it is given.
+        let (columns, mut past, call) = if t.paren(i) {
+            let inner = t.span(i + 1, t.t[i].mate);
+            if !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+                return None;
+            }
+            (Some(known_derived_columns(inner, columns_of)?), t.next(i), false)
+        } else {
+            let mut last = i;
+            while t.text(last + 1) == "." && last + 2 < hi {
+                last += 2;
+            }
+            match t.paren(last + 1) {
+                // A function's column goes by its name.
+                true => (t.name(last).map(|n| vec![n]), t.next(last + 1), true),
+                false => (columns_of(&t.name(last)?), last + 1, false),
+            }
+        };
+        out.extend(columns?);
+        if t.is(past, "AS") {
+            past += 1;
+        }
+        if past < hi && !t.is_any(past, super::lateral::NOT_ALIASES) && let Some(alias) = t.name(past) {
+            if call {
+                out.push(alias);
+            }
+            past += 1;
+            if past < hi && t.paren(past) {
+                out.extend((past + 1..t.t[past].mate).filter_map(|k| t.name(k)));
+                past = t.next(past);
+            }
+        }
+        i = past.max(i + 1);
+    }
+    Some(out)
+}
+
+/// [`replace_bare`] in every part of `sql` alike.
+fn replace_level(sql: &str, merged: &[(String, String)]) -> String {
     let bytes = sql.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut out = String::with_capacity(sql.len() + 16);
@@ -435,7 +552,7 @@ fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<Stri
     // Nothing reads a merged column bare, and no bare `*` would list both.
     let outside = format!("{} {}", &sql[..from_start], &sql[from_end..]);
     let sentinel: Vec<(String, String)> = columns.iter().map(|c| (c.clone(), "\u{1}".to_string())).collect();
-    if replace_bare(&outside, &sentinel).contains('\u{1}') {
+    if replace_level(&outside, &sentinel).contains('\u{1}') {
         return None;
     }
     // (Up to the word `FROM`: with it, no `*` was the last of its item, and
@@ -826,7 +943,7 @@ fn rewrite_top(
         let sentinel: Vec<(String, String)> =
             read.iter().flat_map(|r| &r.merged).map(|(name, _)| (name.clone(), "\u{1}".to_string())).collect();
         let outside = format!("{} {}", &trimmed[..from], &after[end..]);
-        if replace_bare(&outside, &sentinel).contains('\u{1}') {
+        if replace_level(&outside, &sentinel).contains('\u{1}') {
             return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
         }
     }
@@ -858,6 +975,7 @@ fn rewrite_top(
             }
     };
     let list = &trimmed[list_start..from];
+    let mut untold = false;
     let items: Vec<String> = crate::core::sql_scan::split_top_level(list, b',')
         .into_iter()
         .map(|item| {
@@ -881,10 +999,19 @@ fn rewrite_top(
                 let (_, e) = merged.iter().find(|(n, _)| *n == name).expect("found");
                 return format!("{e} AS {}", quote(&name));
             }
-            replace_bare(item, &merged)
+            replace_bare(item, &merged, columns_of).unwrap_or_else(|| {
+                untold = true;
+                String::new()
+            })
         })
         .collect();
-    let tail = replace_bare(&after[end..], &merged);
+    let tail = replace_bare(&after[end..], &merged, columns_of);
+    // A subquery over relations that are not known yet: left for the pass
+    // that knows them.
+    if untold {
+        return None;
+    }
+    let tail = tail?;
     Some(Ok(format!(
         "{} {} FROM {} {}",
         trimmed[..list_start].trim_end(),
@@ -934,6 +1061,19 @@ mod tests {
         assert!(full.contains("FULL JOIN sb sb ON sa.id = sb.id"), "{full}");
         let right = rw("SELECT id FROM sa RIGHT JOIN sb USING (id)");
         assert!(right.starts_with("SELECT sb.id AS id"), "{right}");
+    }
+
+    /// Breaks when a subquery's own `id` is read as the merged one.
+    #[test]
+    fn a_subquery_reads_its_own_column_of_a_merged_name() {
+        assert_eq!(
+            rw("SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM sc WHERE sc.z = id) AND k IN (SELECT id FROM sa a UNION SELECT id FROM sc)"),
+            "SELECT v FROM sa sa JOIN sb sb ON sa.id = sb.id \
+             WHERE EXISTS (SELECT 1 FROM sc WHERE sc.z = sa.id) AND k IN (SELECT id FROM sa a UNION SELECT sa.id FROM sc)"
+        );
+        // Of a relation nobody knows: left for a later pass.
+        assert!(rewrite_statement("SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE w.z = id)", &cols).is_none());
+        assert!(rewrite_statement("SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE w.z = 1)", &cols).is_some());
     }
 
     #[test]

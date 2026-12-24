@@ -234,6 +234,8 @@ mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
 #[cfg(test)]
+mod query_shape_tests;
+#[cfg(test)]
 mod statement_forms_tests;
 #[cfg(test)]
 mod right_answers_tests;
@@ -8128,9 +8130,18 @@ async fn describe_query_text(
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::set_branches::opening_branches(&catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
     // `doc #>> ARRAY[…]`, as `rewrite_statement_text` reads it: with a
     // placeholder's stand-in in it (`describe_for_wire`), a constant path.
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::rql::pattern_arrays::rewrite(&catalog) {
         catalog = text;
     }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&catalog) {
@@ -8165,6 +8176,7 @@ async fn describe_query_text(
     }
     for pass in [
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
+        crate::core::rql::grouped_select::having_as_filter,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
         crate::core::rql::named_arguments::rewrite,
@@ -13362,14 +13374,28 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `FROM ((SELECT … LIMIT 1) UNION …) x` (`rql::set_branches::opening_branches`).
+    if let Some(text) = crate::core::rql::set_branches::opening_branches(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `INSERT INTO t (SELECT …)` and `CREATE TABLE t AS (SELECT …)`: the
     // query in parentheses, the same way (`sql_scan::source_query_parentheses`).
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `(SELECT cu.id)`: a subquery with no FROM, as its value
+    // (`rql::from_less_values`).
+    if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over
     // the filtered table as one group (`sql_scan::having_without_group`).
     if let Some(text) = crate::core::sql_scan::having_without_group(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // Any other HAVING the fold does not read, over the groups
+    // (`grouped_select::having_as_filter`).
+    if let Some(text) = crate::core::rql::grouped_select::having_as_filter(&stmt) {
         stmt = Cow::Owned(text);
     }
     // A scalar subquery in a join's ON, as a lateral join before it
@@ -13453,6 +13479,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x ~ ANY ('{…}')`, `x ~~ 'a%'`, `x = ANY ((ARRAY[…])::text[])`
+    // (`rql::pattern_arrays`).
+    if let Some(text) = crate::core::rql::pattern_arrays::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `x ILIKE ANY ('{…}')` as an OR of one match per pattern

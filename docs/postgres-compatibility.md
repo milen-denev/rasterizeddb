@@ -423,7 +423,9 @@ nothing at all, and point lookups improve ~18x.
 - **Aggregates** — `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with `GROUP BY`,
   `HAVING`, and ordering or paging over the grouped output, over a single table
   or over a join. `SUM` and `AVG` over an exact type stay exact rather than
-  falling back to floating point, so a money column keeps its cents.
+  falling back to floating point, so a money column keeps its cents. A
+  `HAVING` with no `GROUP BY` tests the whole table as one group, and one may
+  be any condition, a `CASE` too.
 
   `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `count(DISTINCT …)` treat values
   that `=` calls equal as one: the intervals `1 day` and `24 hours`, the arrays
@@ -660,18 +662,37 @@ columns are not all known, or two relations of one level with the column) the
 name is left as written and the statement fails as before, never with
 another relation's column.
 
+A subquery with no `FROM` that reads the row around it, `(SELECT cu.id)`, `x IN
+(SELECT id)` or `(SELECT cu.v WHERE cu.id > 1)`, is read as the value it
+selects, in every place a statement takes a value.
+
 `(a, b) [NOT] IN (SELECT x, y …)` with an uncorrelated subquery runs the
 subquery once and compares the row with each of its rows three-valued: a NULL
 on either side makes that comparison unknown, so `NOT IN` keeps only the rows
 that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
+A match over an array whose elements are written out (`s ~ ANY ('{^a,z$}')`,
+`s !~~ ALL ('{a%}')`, `s LIKE ANY (ARRAY[lower(x) || '%'])`) is one match an
+element, by any of the match operators or words, and an array may stand in
+parentheses of its own (`x = ANY ((ARRAY[1, 2])::int[])`). A match over an array
+column or a subquery's rows (`s LIKE ANY (patterns)`) is refused.
+
+`generate_series` has no most rows. With a `LIMIT` alone it is made as far as
+that reads, and `count`, `sum`, `avg`, `min` and `max` over it are computed
+500,000 rows at a time; in any other statement its rows are held in memory, and
+one the server has no room for fails with `53200`.
+
+A `LATERAL` subquery may be a set operation, name the outer columns without
+their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USING`.
+
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
 group, limit its rows, be a set operation or start with a `WITH` that reads
 the outer row; one that does is run for each outer row. The left operand may
-be an aggregate of a query grouped by columns, or itself a subquery (not in a
-grouped query or a branch of a set operation, where it is refused).
+be an aggregate or a window over one relation, or read a subquery in its
+arithmetic. In a grouped query a correlated subquery may read the plain
+columns of the `GROUP BY`. A window compared with one beside a `*` is refused.
 
 ### `LIKE` and `ILIKE`
 
@@ -1752,8 +1773,9 @@ the native protocol, and the MySQL and SQL Server front ends.
     role that may write a table but not read it needs SELECT on those
     columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
     every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
-    `MERGE` needs SELECT on the whole target. Over the MySQL and SQL Server
-    protocols, what a write reads is not asked for.
+    `MERGE` needs SELECT on the whole target and on the columns of its source
+    that it names. Over the MySQL and SQL Server protocols, what a write reads
+    is not asked for.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it
@@ -2131,12 +2153,11 @@ source) all run now and are no longer gaps. What is still missing:
   Where its arguments read the items before it, it is run once for each
   different set of them, at most 100000, and its body may not write and may
   not call `random()`, `nextval()` or the like (0A000); such a call is
-  refused in a view, in a `CREATE TABLE … AS` and in a query that reads a
-  table of the query around it.
-  Refused (0A000) in one select list: more than two calls where one is of a
-  `CREATE FUNCTION` function, or two where an argument reads a column; and
+  refused in a view.
+  Refused (0A000) in one select list: several calls where one is of a
+  `CREATE FUNCTION` function and an argument reads a column; and
   in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
-  ON` or `FOR UPDATE`, or an expression over both a column and the set.
+  ON` or `FOR UPDATE`.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
@@ -2252,7 +2273,10 @@ Refused by name rather than run in part:
   join's condition, a lateral item and a subquery too. The calls are refused
   (0A000), and nobody is signalled, where the engine may read further than
   PostgreSQL: in a subquery with a `FROM` of its own under a `CASE`, in a
-  `WHERE` or beside one, in a `WHERE` over a join or a partitioned table beside
+  `WHERE` or beside one (one that reads the row of the one relation around it
+  is sent for the rows that ask for it, under the first `THEN` of a `CASE` and
+  beside a `WHERE` whose conditions name their columns by the relation), in a
+  `WHERE` over a join or a partitioned table beside
   a `LIMIT` without `ORDER BY`, in a lateral item beside a join, outside the
   aggregates of a grouped `SELECT`, and with a timeout where it is not known
   beforehand which rows they are made for. In a `WHERE` they reach only rows the other

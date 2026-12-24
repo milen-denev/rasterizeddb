@@ -639,8 +639,9 @@ fn substitute(
                     variable.filter(|at| *at > 0 || word != returned_rows::FOUND || trigger_records::is_value(text, i, j));
                 if let Some((_, ty, value)) = variable.map(|at| &vars[at]) {
                     if bytes.get(j) != Some(&b'.') {
-                        // The name of a table or an alias, as `FROM t r`.
-                        if ty == RECORD {
+                        // The name of a table or an alias, as `FROM t r`,
+                        // or of a column that is written.
+                        if ty == RECORD || trigger_records::names_a_column(text, i, j) {
                             out.push_str(&text[i..j]);
                             i = j;
                             continue;

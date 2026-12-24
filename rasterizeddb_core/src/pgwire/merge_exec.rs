@@ -1229,6 +1229,80 @@ fn changed_since() -> Failure {
     ("40001".into(), "could not serialize access due to concurrent update".into())
 }
 
+/// The columns of its source `merge` reads: all of them, but where the role
+/// may not read the whole of a table, those the statement names, as
+/// PostgreSQL asks for. The rights to each are asked where it is read.
+async fn source_columns(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    merge: &Merge,
+    with: &With,
+    fields: &[SchemaField],
+) -> io::Result<Result<String, Failure>> {
+    let all = || Ok(Ok("*".to_string()));
+    if !policy_paths::held_role(state) || merge.source.contains('(') {
+        return all();
+    }
+    let Some(name) = merge.source.split_whitespace().next() else { return all() };
+    // One of the `WITH`, or something it reads: its rows are had already.
+    let bare = crate::core::sql_scan::last_name_segment(name).trim_matches('"');
+    if crate::core::sql_scan::contains_ignore_ascii_case(&with.source, bare.as_bytes()) {
+        return all();
+    }
+    let may = format!("SELECT has_table_privilege({}, 'SELECT')", literal(&Some(name.to_string()), None));
+    match query(database, state, &may).await? {
+        Ok(rows) if rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("f") => {}
+        _ => return all(),
+    }
+    let Ok(Some((columns, _))) = Box::pin(describe_query(database, &format!("SELECT * FROM {name}"))).await else {
+        return all();
+    };
+    let names: Vec<String> = columns.into_iter().map(|(name, _)| name).collect();
+    // Every expression with a row of marks for the source's: a mark that is
+    // written is a column that is named. Clauses no row comes to count too.
+    let marks: Vec<Option<String>> = (0..names.len()).map(|at| Some(format!("\u{1}{at}\u{1}"))).collect();
+    let scope = Scope {
+        database,
+        merge,
+        source_names: &names,
+        source_types: &[],
+        source: Some(&marks),
+        fields,
+        target: None,
+        target_null: true,
+        action: "UPDATE",
+        keep_source: false,
+        returning: false,
+        versions: Some((None, None)),
+    };
+    let mut written = String::new();
+    let mut texts: Vec<&str> = vec![&merge.on];
+    for clause in &merge.clauses {
+        texts.extend(clause.condition.as_deref());
+        match &clause.action {
+            Action::Update(set) => texts.extend(set.iter().map(|(_, value)| value.as_str())),
+            Action::Insert { values: Some(values), .. } => texts.extend(values.iter().map(String::as_str)),
+            Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => {}
+        }
+    }
+    for text in texts {
+        match substitute(text, &scope) {
+            Ok(text) => written.push_str(&text),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if let Some(list) = &merge.returning {
+        match projected(&outputs(list, merge, &names, fields, false), &scope) {
+            Ok(text) => written.push_str(&text),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let named: Vec<String> =
+        names.iter().enumerate().filter(|(at, _)| written.contains(&format!("\u{1}{at}\u{1}"))).map(|(_, name)| quote_ident(name)).collect();
+    // (None named: any right to a column will do.)
+    Ok(Ok(if named.is_empty() { "1".to_string() } else { named.join(", ") }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn merge_rows(
     database: &Arc<Database>,
@@ -1271,7 +1345,11 @@ async fn merge_rows(
     let target_held = may_update.is_some() || may_delete.is_some();
 
     // Phase 1: the source, and what each source row matches.
-    let source = match query(database, state, &with_before(&with.source, &format!("SELECT * FROM {}", merge.source))).await? {
+    let read = match Box::pin(source_columns(database, state, merge, with, &fields)).await? {
+        Ok(read) => read,
+        Err(e) => return Ok(Err(e)),
+    };
+    let source = match query(database, state, &with_before(&with.source, &format!("SELECT {read} FROM {}", merge.source))).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };

@@ -18,12 +18,14 @@
 //! inside an expression is refused (0A000).
 
 use crate::core::db_type::DbType;
+use crate::core::large_memory::Growth;
 use crate::core::rql::expr::{ArithOp, Value};
 use crate::core::rql::pg_numeric::PgNum;
+use crate::core::rql::wide_numeric::AnyNum;
 
-/// The most rows one item may compute. A statement temporary is held in
-/// memory, so a series past this is refused rather than allowed to exhaust it.
-pub const MAX_ROWS: usize = 1_000_000;
+/// The most messages of a topic one item may read.
+#[cfg(feature = "broker")]
+const MAX_MESSAGES: usize = 1_000_000;
 /// What one row of one short value takes while the rows are made.
 const ROW_BYTES: u64 = 96;
 
@@ -133,9 +135,12 @@ const JSONB_FUNCTIONS: &[(&str, JsonbFn)] = &[
 /// literals (`NULL` for a NULL).
 #[derive(Debug, Clone)]
 pub struct Computed {
-    pub columns: Vec<(String, DbType, String)>,
+    pub columns: Vec<Column>,
     pub rows: Vec<Vec<String>>,
 }
+
+/// A computed relation's column: its name, its type and that as SQL.
+pub(crate) type Column = (String, DbType, String);
 
 const CLAUSE_ENDS: &[&str] = &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "FOR", "WINDOW", "RETURNING", "ON"];
 
@@ -444,10 +449,28 @@ pub(crate) fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) ->
     }
 }
 
+/// Memory for `rows` short rows, while they are made.
+fn room_for(rows: usize) -> Result<Growth, String> {
+    let mut room = Growth::default();
+    room.reach(rows as u64 * ROW_BYTES)?;
+    Ok(room)
+}
+
 /// The item's rows, computed from its constant arguments.
 pub fn compute(item: &Item) -> Result<Computed, String> {
     let computed = match &item.kind {
-        Kind::GenerateSeries(args) => generate_series(args, &item.alias)?,
+        Kind::GenerateSeries(args) => {
+            let (column, mut series) = generate_series(args, &item.alias)?;
+            let mut rows = Vec::new();
+            let mut room = Growth::default();
+            let mut bytes = 0u64;
+            while let Some(value) = series.next_value()? {
+                bytes += ROW_BYTES + value.len() as u64;
+                room.reach(bytes)?;
+                rows.push(vec![value]);
+            }
+            Computed { columns: vec![column], rows }
+        }
         Kind::Unnest(args) => unnest(args)?,
         Kind::Values(rows) => values(rows)?,
         Kind::Jsonb(f, args) => jsonb_rows(*f, args, &item.columns)?,
@@ -459,9 +482,78 @@ pub fn compute(item: &Item) -> Result<Computed, String> {
     finished(item, computed)
 }
 
+/// An item's columns, and its rows as they are asked for: a series' are made
+/// then, so one of any length takes no memory of its own.
+pub(crate) struct Filling {
+    pub(crate) columns: Vec<Column>,
+    rows: Rows,
+    /// The rows given, which an ordinality counts.
+    given: u64,
+    ordinality: bool,
+    /// The most rows to give in all.
+    most: u64,
+}
+
+enum Rows {
+    Made(std::vec::IntoIter<Vec<String>>),
+    Series(Series),
+}
+
+impl Filling {
+    /// The next rows, `n` at most; none when there are no more.
+    pub(crate) fn next_rows(&mut self, n: usize) -> Result<Vec<Vec<String>>, String> {
+        let mut out = Vec::new();
+        while out.len() < n && self.given < self.most {
+            let row = match &mut self.rows {
+                Rows::Made(rows) => rows.next(),
+                Rows::Series(series) => series.next_value()?.map(|value| match self.ordinality {
+                    true => vec![value, (self.given + 1).to_string()],
+                    false => vec![value],
+                }),
+            };
+            let Some(row) = row else { break };
+            self.given += 1;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Gives `n` rows at most.
+    pub(crate) fn stop_after(&mut self, n: u64) {
+        self.most = n;
+    }
+
+    /// Whether this is a series of more than `n` rows.
+    pub(crate) fn is_longer_than(&self, n: u64) -> Result<bool, String> {
+        match &self.rows {
+            Rows::Series(series) if self.most > n => series.is_longer_than(n),
+            _ => Ok(false),
+        }
+    }
+}
+
+/// [`compute_in`], with a series' rows not made yet.
+pub(crate) async fn filling(item: &Item, database: &crate::core::database::Database) -> Result<Filling, String> {
+    let filling = |columns, rows| Filling { columns, rows, given: 0, ordinality: item.ordinality, most: u64::MAX };
+    if let Kind::GenerateSeries(args) = &item.kind {
+        let (column, series) = generate_series(args, &item.alias)?;
+        let named = finished(item, Computed { columns: vec![column], rows: Vec::new() })?;
+        return Ok(filling(named.columns, Rows::Series(series)));
+    }
+    let computed = compute_in(item, database).await?;
+    Ok(filling(computed.columns, Rows::Made(computed.rows.into_iter())))
+}
+
+/// The item's columns as they are declared, a series' without making a row.
+pub(crate) fn declared(item: &Item) -> Result<Vec<Column>, String> {
+    let Kind::GenerateSeries(args) = &item.kind else { return Ok(compute(item)?.columns) };
+    let (column, _) = generate_series(args, &item.alias)?;
+    Ok(finished(item, Computed { columns: vec![column], rows: Vec::new() })?.columns)
+}
+
 /// [`compute`], for an item that reads the database too: a broker topic's
 /// messages.
-pub async fn compute_in(item: &Item, database: &crate::core::database::Database) -> Result<Computed, String> {
+async fn compute_in(item: &Item, database: &crate::core::database::Database) -> Result<Computed, String> {
     let Kind::Topic { args, binary } = &item.kind else { return compute(item) };
     let mut computed = topic_columns(*binary);
     #[cfg(feature = "broker")]
@@ -471,7 +563,7 @@ pub async fn compute_in(item: &Item, database: &crate::core::database::Database)
         if !crate::core::cancel::current().is_some_and(|s| s.holds(|t: &ReadableTopic| t.0 == read.topic)) {
             return Err(unvouched.to_string());
         }
-        computed.rows = crate::core::broker::sql::read_for_select(&database.broker, &read, MAX_ROWS).await?;
+        computed.rows = crate::core::broker::sql::read_for_select(&database.broker, &read, MAX_MESSAGES).await?;
     }
     #[cfg(not(feature = "broker"))]
     {
@@ -563,12 +655,26 @@ fn finished(item: &Item, mut computed: Computed) -> Result<Computed, String> {
     Ok(computed)
 }
 
-fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
+fn generate_series(args: &[String], alias: &str) -> Result<(Column, Series), String> {
     if !(2..=3).contains(&args.len()) {
         return Err(format!("function generate_series({} arguments) does not exist", args.len()));
     }
     let mut values: Vec<Value> =
         args.iter().map(|a| evaluated(a, "generate_series", true).map(|(value, _)| value)).collect::<Result<_, _>>()?;
+    // A string constant beside an instant is one of its kind, or the step.
+    for i in 0..values.len() {
+        let text = args[i].trim();
+        if values[i].db_type() != Some(&DbType::STRING) || crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'\'') != text.len() || !text.starts_with('\'') {
+            continue;
+        }
+        let kind = match values[usize::from(i == 0)].db_type() {
+            Some(DbType::TIMESTAMP) if i < 2 => "timestamp",
+            Some(DbType::DATETIME | DbType::DATE) if i < 2 => "timestamptz",
+            Some(DbType::TIMESTAMP | DbType::DATETIME | DbType::DATE) => "interval",
+            _ => continue,
+        };
+        values[i] = evaluated(&format!("{text}::{kind}"), "generate_series", true)?.0;
+    }
     // What the column is declared as: `timestamp` for one, `timestamptz` for
     // an instant or a date, which PostgreSQL widens to one.
     let without_zone = values[0].db_type() == Some(&DbType::TIMESTAMP);
@@ -580,12 +686,11 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         }
     }
     if values.iter().any(Value::is_null) {
-        return Ok(Computed { columns: vec![(alias.to_string(), DbType::I32, "INTEGER".into())], rows: Vec::new() });
+        return Ok(((alias.to_string(), DbType::I32, "INTEGER".into()), Series::None));
     }
     let ty = |v: &Value| v.db_type().cloned().unwrap_or(DbType::NULL);
     let integer = |t: &DbType| matches!(t, DbType::I16 | DbType::I32 | DbType::I64);
     let (start_t, stop_t) = (ty(&values[0]), ty(&values[1]));
-    let too_many = || format!("generate_series producing more than {MAX_ROWS} rows is not supported");
     // Integers.
     if integer(&start_t) && integer(&stop_t) && values.get(2).is_none_or(|s| integer(&ty(s))) {
         let int = |v: &Value| crate::core::rql::expr::as_i64(v).ok_or_else(|| "an integer could not be read".to_string());
@@ -599,27 +704,12 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         }
         let wide = [&start_t, &stop_t].into_iter().chain(values.get(2).map(|_| &start_t)).any(|t| *t == DbType::I64)
             || values.iter().any(|v| ty(v) == DbType::I64);
-        let mut rows = Vec::new();
-        let mut room = crate::core::large_memory::Growth::default();
-        let mut v = start;
-        while (step > 0 && v <= stop) || (step < 0 && v >= stop) {
-            if rows.len() == MAX_ROWS {
-                return Err(too_many());
-            }
-            room.reach(rows.len() as u64 * ROW_BYTES)?;
-            rows.push(vec![v.to_string()]);
-            match v.checked_add(step) {
-                Some(next) => v = next,
-                None => break,
-            }
-        }
         let (t, s) = if wide { (DbType::I64, "BIGINT") } else { (DbType::I32, "INTEGER") };
-        return Ok(Computed { columns: vec![(alias.to_string(), t, s.into())], rows });
+        return Ok(((alias.to_string(), t, s.into()), Series::Integers { next: Some(start), stop, step }));
     }
     // NUMERIC (an integer mixed in counts as one).
     let numeric = |t: &DbType| *t == DbType::DECIMAL || integer(t);
     if values.iter().all(|v| numeric(&ty(v))) {
-        use crate::core::rql::wide_numeric::AnyNum;
         let num = |v: &Value| -> Result<AnyNum, String> {
             match v {
                 Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_any(bytes),
@@ -638,31 +728,13 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         }
         let scale = start.scale().max(stop.scale()).max(step.scale());
         let up = !step.is_negative();
-        let mut rows = Vec::new();
-        let mut room = crate::core::large_memory::Growth::default();
-        let mut bytes = 0u64;
-        let mut v = start;
-        let mut wide = false;
-        loop {
-            let ord = v.cmp_value(&stop);
-            if (up && ord == std::cmp::Ordering::Greater) || (!up && ord == std::cmp::Ordering::Less) {
-                break;
-            }
-            if rows.len() == MAX_ROWS {
-                return Err(too_many());
-            }
-            let shown = v.round_to(scale);
-            wide |= matches!(shown, AnyNum::W(_));
-            let text = shown.to_text();
-            bytes += ROW_BYTES + text.len() as u64;
-            room.reach(bytes)?;
-            rows.push(vec![text]);
-            v = v.add(&step)?;
-        }
+        // Every row stands between the two, so none is wider than both.
+        let wide = [&start, &stop].iter().any(|n| matches!(n.round_to(scale), AnyNum::W(_)));
+        let series = Series::Numerics { next: start, stop, step, scale, up };
         if wide || scale > 38 {
-            return Ok(Computed { columns: vec![(alias.to_string(), DbType::DECIMAL, "NUMERIC".into())], rows });
+            return Ok(((alias.to_string(), DbType::DECIMAL, "NUMERIC".into()), series));
         }
-        return Ok(Computed { columns: vec![(alias.to_string(), DbType::DECIMAL, format!("NUMERIC(38,{scale})"))], rows });
+        return Ok(((alias.to_string(), DbType::DECIMAL, format!("NUMERIC(38,{scale})")), series));
     }
     // Timestamps (a date is its midnight) by an interval.
     let instant = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE);
@@ -691,43 +763,93 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
                 other => Ok(other.clone()),
             }
         };
-        let (mut v, stop) = (midnight(&values[0])?, midnight(&values[1])?);
-        let mut rows = Vec::new();
-        let mut room = crate::core::large_memory::Growth::default();
-        loop {
-            let ord = crate::core::rql::expr::compare(&v, &stop).ok_or("timestamps could not be compared")?;
-            if (forward && ord == std::cmp::Ordering::Greater) || (!forward && ord == std::cmp::Ordering::Less) {
-                break;
-            }
-            if rows.len() == MAX_ROWS {
-                return Err(too_many());
-            }
-            let Value::Data { bytes, .. } = &v else { break };
-            let us = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
-            let text = if without_zone {
-                crate::core::value_codec::format_timestamp_us(us)
-            } else {
-                crate::core::value_codec::show_timestamptz_us(us)
-            };
-            room.reach(rows.len() as u64 * ROW_BYTES)?;
-            rows.push(vec![format!("'{text}'")]);
-            v = if without_zone || zone.is_utc() {
-                crate::core::rql::expr::arith(&v, ArithOp::Add, step)?
-            } else {
-                let us = crate::core::rql::zoned::add_interval(us, iv, zone)?;
-                Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME }
-            };
-        }
+        let (start, stop) = (midnight(&values[0])?, midnight(&values[1])?);
         let (t, s) = match without_zone {
             true => (DbType::TIMESTAMP, "TIMESTAMP"),
             false => (DbType::DATETIME, "TIMESTAMPTZ"),
         };
-        return Ok(Computed { columns: vec![(alias.to_string(), t, s.into())], rows });
+        let series = Series::Times { next: start, stop, step: step.clone(), by: iv, forward, without_zone };
+        return Ok(((alias.to_string(), t, s.into()), series));
     }
     Err(format!(
         "function generate_series({}) does not exist",
         values.iter().map(|v| crate::core::value_codec::pg_input_type_name(&ty(v))).collect::<Vec<_>>().join(", ")
     ))
+}
+
+/// The values a `generate_series` still has to give.
+#[derive(Clone)]
+enum Series {
+    None,
+    Integers { next: Option<i64>, stop: i64, step: i64 },
+    Numerics { next: AnyNum, stop: AnyNum, step: AnyNum, scale: u32, up: bool },
+    /// `by` is `step`, read.
+    Times { next: Value, stop: Value, step: Value, by: crate::core::pg_types::Interval, forward: bool, without_zone: bool },
+}
+
+impl Series {
+    /// The next value as a literal, `None` past the last.
+    fn next_value(&mut self) -> Result<Option<String>, String> {
+        use std::cmp::Ordering::{Greater, Less};
+        match self {
+            Series::None => Ok(None),
+            Series::Integers { next, stop, step } => {
+                let Some(v) = *next else { return Ok(None) };
+                if (*step > 0 && v > *stop) || (*step < 0 && v < *stop) {
+                    return Ok(None);
+                }
+                *next = v.checked_add(*step);
+                Ok(Some(v.to_string()))
+            }
+            Series::Numerics { next, stop, step, scale, up } => {
+                let past = if *up { Greater } else { Less };
+                if next.cmp_value(stop) == past {
+                    return Ok(None);
+                }
+                let text = next.round_to(*scale).to_text();
+                *next = next.add(step)?;
+                Ok(Some(text))
+            }
+            Series::Times { next, stop, step, by, forward, without_zone } => {
+                let order = crate::core::rql::expr::compare(next, stop).ok_or("timestamps could not be compared")?;
+                let past = if *forward { Greater } else { Less };
+                if order == past {
+                    return Ok(None);
+                }
+                let Value::Data { bytes, .. } = &*next else { return Ok(None) };
+                let us = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
+                let text = if *without_zone {
+                    crate::core::value_codec::format_timestamp_us(us)
+                } else {
+                    crate::core::value_codec::show_timestamptz_us(us)
+                };
+                let zone = crate::core::session_zone::current();
+                *next = if *without_zone || zone.is_utc() {
+                    crate::core::rql::expr::arith(next, ArithOp::Add, step)?
+                } else {
+                    let us = crate::core::rql::zoned::add_interval(us, *by, zone)?;
+                    Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME }
+                };
+                Ok(Some(format!("'{text}'")))
+            }
+        }
+    }
+
+    /// Whether more than `n` values are left.
+    fn is_longer_than(&self, n: u64) -> Result<bool, String> {
+        if let Series::Integers { next, stop, step } = self {
+            let Some(next) = next else { return Ok(false) };
+            let span = if *step > 0 { *stop as i128 - *next as i128 } else { *next as i128 - *stop as i128 };
+            return Ok(span >= 0 && span / (*step as i128).abs() + 1 > n as i128);
+        }
+        let mut ahead = self.clone();
+        for _ in 0..n {
+            if ahead.next_value()?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(ahead.next_value()?.is_some())
+    }
 }
 
 /// An array argument's elements as literals, and the element SQL type.
@@ -948,9 +1070,7 @@ fn unnest(args: &[String]) -> Result<Computed, String> {
     }
     let arrays: Vec<(Vec<Option<String>>, DbType, String)> = args.iter().map(|a| array_argument(a)).collect::<Result<_, _>>()?;
     let len = arrays.iter().map(|a| a.0.len()).max().unwrap_or(0);
-    if len > MAX_ROWS {
-        return Err(format!("unnest producing more than {MAX_ROWS} rows is not supported"));
-    }
+    let _room = room_for(len)?;
     let columns = arrays.iter().map(|(_, t, s)| ("unnest".to_string(), t.clone(), s.clone())).collect();
     let rows = (0..len)
         .map(|i| arrays.iter().map(|a| a.0.get(i).cloned().flatten().unwrap_or_else(|| "NULL".into())).collect())
@@ -975,9 +1095,7 @@ fn found(f: Finder, args: &[String]) -> Result<Computed, String> {
             more::jsonb_path_query(&args)?.into_iter().map(|bytes| Value::Data { bytes, db_type: DbType::JSONB }).collect()
         }
     };
-    if values.len() > MAX_ROWS {
-        return Err(format!("{name} producing more than {MAX_ROWS} rows is not supported"));
-    }
+    let _room = room_for(values.len())?;
     let quoted = |v: &Value| crate::core::value_codec::quote_sql(&crate::core::rql::pg_functions::text_of(v));
     Ok(Computed { columns: vec![(name.to_string(), ty, sql.to_string())], rows: values.iter().map(|v| vec![quoted(v)]).collect() })
 }
@@ -1022,9 +1140,7 @@ fn json_table(args: &[String]) -> Result<Computed, String> {
         Err(e) if strict => return Err(e),
         Err(_) => Vec::new(),
     };
-    if items.len() > MAX_ROWS {
-        return Err(format!("json_table producing more than {MAX_ROWS} rows is not supported"));
-    }
+    let _room = room_for(items.len())?;
     let mut rows = Vec::with_capacity(items.len());
     for (n, item) in items.into_iter().enumerate() {
         let item = Value::Data { bytes: item, db_type: DbType::JSONB };
@@ -1165,9 +1281,6 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
             }
         }
     }
-    if rows.len() > MAX_ROWS {
-        return Err(format!("{name} producing more than {MAX_ROWS} rows is not supported"));
-    }
     Ok(Computed { columns, rows })
 }
 
@@ -1250,9 +1363,6 @@ fn json_rows(f: JsonbFn, name: &str, value: &Value, columns: Vec<(String, DbType
             Err("an array") => return Err("cannot deconstruct an array as an object".to_string()),
             Err(_) => return Err("cannot deconstruct a scalar".to_string()),
         },
-    }
-    if rows.len() > MAX_ROWS {
-        return Err(format!("{name} producing more than {MAX_ROWS} rows is not supported"));
     }
     Ok(Computed { columns, rows })
 }
@@ -1523,7 +1633,7 @@ fn values_of_front_end(rows: &[Vec<String>], width: usize) -> Result<Computed, S
 /// The item's columns, for a describe: computed as the rows would be (the
 /// arguments are constants, so this has no side effect).
 pub fn columns_of(item: &Item) -> Result<Vec<(String, DbType)>, String> {
-    Ok(compute(item)?.columns.into_iter().map(|(n, t, _)| (n, t)).collect())
+    Ok(declared(item)?.into_iter().map(|(n, t, _)| (n, t)).collect())
 }
 
 /// `SELECT generate_series(…) [AS name]` or `SELECT unnest(…) [AS name]`,
