@@ -6,6 +6,8 @@
 //! what the last returned. A row for which one returns NULL is left out: it is
 //! not counted and gives nothing to a `RETURNING`. Nothing else is written;
 //! what the triggers' functions write is held to the rights of who runs them.
+//! The statement comes here before the policies are put in it, so what it reads
+//! is read as the session's own query is.
 
 use super::*;
 use crate::core::row::schema::SchemaField;
@@ -455,12 +457,12 @@ async fn write_rows(
         return Ok(Err(e));
     }
     if write.verb == Verb::Insert {
-        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, None)).await? {
+        proposed = match Box::pin(tuples_of_insert(database, state, &insert, &fields, &with, None, true)).await? {
             Ok(tuples) => tuples,
             Err(e) => return Ok(Err(e)),
         };
     } else {
-        let read = match read_fresh(database, state, &search).await? {
+        let read = match read_fresh_as_caller(database, state, &search).await? {
             Ok(read) => read,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -533,7 +535,7 @@ async fn write_rows(
             Err(e) => return Ok(Err(e)),
         };
         let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
-        let rows = match Box::pin(query_resolved_in(database, state, &text, result_formats)).await? {
+        let rows = match Box::pin(query_resolved_as_caller(database, state, &text, result_formats)).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -559,7 +561,7 @@ async fn write_rows(
         };
         if !omit_description {
             let text = format!("{with}SELECT {projected}{} WHERE FALSE", beside_row(&beside, &[]));
-            if let Ok(rows) = Box::pin(query_resolved_in(database, state, &text, result_formats)).await?
+            if let Ok(rows) = Box::pin(query_resolved_as_caller(database, state, &text, result_formats)).await?
                 && let Some(description) = rows.description
             {
                 out.extend_from_slice(&description);

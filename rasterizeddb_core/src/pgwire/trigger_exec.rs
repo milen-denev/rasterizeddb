@@ -3969,6 +3969,19 @@ async fn read_fresh(database: &Arc<Database>, state: &mut SessionState, sql: &st
     }
 }
 
+/// [`read_fresh`] for a query the client's text is in still, whose tables no
+/// policy was put on yet: held to the session's role.
+async fn read_fresh_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    use crate::core::rql::statement_snapshot as snapshot;
+    if snapshot::is_read_only(sql) {
+        snapshot::scope(Box::pin(query_resolved_as_caller(database, state, sql, &[]))).await
+    } else if snapshot::in_scope() {
+        snapshot::write_scope(Box::pin(query_resolved_as_caller(database, state, sql, &[]))).await
+    } else {
+        query_resolved_as_caller(database, state, sql, &[]).await
+    }
+}
+
 /// What the `BEFORE` row triggers `before` make of one row: its NEW, or
 /// `None` when one of them skips it.
 #[allow(clippy::too_many_arguments)]
@@ -4946,7 +4959,7 @@ async fn insert_rows(
         Ok(split) => split,
         Err(e) => return Ok(Err(("42601".into(), e))),
     };
-    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under).await? {
+    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under, false).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(e)),
     };
@@ -4982,7 +4995,8 @@ async fn insert_rows(
     Ok(Ok(rows))
 }
 
-/// [`insert_rows`] as the statement wrote them.
+/// [`insert_rows`] as the statement wrote them. `as_caller`: the text is the
+/// client's still ([`read_fresh_as_caller`]).
 async fn tuples_of_insert(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -4990,6 +5004,7 @@ async fn tuples_of_insert(
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
     read_under: Option<crate::core::mvcc::Visibility>,
+    as_caller: bool,
 ) -> io::Result<Result<Tuples, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -5067,7 +5082,12 @@ async fn tuples_of_insert(
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
-            let read = Box::pin(query_resolved(database, state, select));
+            let read = Box::pin(async {
+                match as_caller {
+                    true => query_resolved_as_caller(database, state, select, &[]).await,
+                    false => query_resolved(database, state, select).await,
+                }
+            });
             let rows = match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
@@ -5088,7 +5108,12 @@ async fn tuples_of_insert(
         trigger_whole::with_before(with, source)
     };
     let before = charged();
-    let read = Box::pin(wire_resolved(database, state, &query_text, &[]));
+    let read = Box::pin(async {
+        match as_caller {
+            true => wire_resolved_as_caller(database, state, &query_text, &[]).await,
+            false => wire_resolved(database, state, &query_text, &[]).await,
+        }
+    });
     let wire = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
         Ok(wire) => wire,
         Err(e) => return Ok(Err(failure(e))),

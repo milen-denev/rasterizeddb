@@ -754,6 +754,49 @@ async fn instead_of_triggers_are_a_views_alone() {
     .await;
 }
 
+/// What such a write reads beside the view has the policies of who writes, or
+/// of the owner of the view that reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_write_by_triggers_reads_is_held_to_policies() {
+    check(
+        &[
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT)",
+            "INSERT INTO t VALUES (1, 10), (2, 20)",
+            "CREATE TABLE s (id INT PRIMARY KEY, n INT)",
+            "INSERT INTO s VALUES (1, 100), (2, 200), (3, 300)",
+            "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY p ON s USING (id <> 2)",
+            "GRANT SELECT ON s TO wr",
+            "CREATE VIEW v AS SELECT id, a FROM t",
+            "CREATE FUNCTION itf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN RETURN old; END IF; RETURN new; END $$",
+            "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE OR DELETE ON v FOR EACH ROW EXECUTE FUNCTION itf()",
+            "GRANT ALL ON v TO wr",
+            "CREATE VIEW sv WITH (security_invoker = true) AS SELECT id, n FROM s",
+            "CREATE VIEW so AS SELECT id, n FROM s",
+            "GRANT SELECT ON sv, so TO wr",
+        ],
+        &[
+            ("wr", "INSERT INTO v SELECT id, n FROM s RETURNING *", "1|100; 3|300; INSERT 0 2"),
+            ("wr", "INSERT INTO v SELECT id, n FROM sv RETURNING *", "1|100; 3|300; INSERT 0 2"),
+            ("wr", "INSERT INTO v SELECT id, n FROM so RETURNING *", "1|100; 2|200; 3|300; INSERT 0 3"),
+            ("wr", "WITH w AS (SELECT id, n FROM s) INSERT INTO v SELECT * FROM w RETURNING *", "1|100; 3|300; INSERT 0 2"),
+            ("wr", "INSERT INTO v VALUES ((SELECT count(*) FROM s), 0) RETURNING id, (SELECT sum(n) FROM s)", "2|400; INSERT 0 1"),
+            ("wr", "UPDATE v SET a = (SELECT max(n) FROM s WHERE s.id <= 2) RETURNING *", "1|100; 2|100; UPDATE 2"),
+            ("wr", "UPDATE v SET a = s.n FROM s WHERE s.id = v.id RETURNING v.id, v.a, s.n", "1|100|100; UPDATE 1"),
+            ("wr", "DELETE FROM v USING s WHERE s.id = v.id RETURNING v.id", "1; DELETE 1"),
+            ("wr", "DELETE FROM v WHERE id IN (SELECT id FROM s) RETURNING id", "1; DELETE 1"),
+            // The rows of the view are found with no right to read it.
+            ("", "REVOKE SELECT ON v FROM wr", "REVOKE"),
+            ("wr", "DELETE FROM v", "DELETE 2"),
+            ("wr", "UPDATE v SET a = 1", "UPDATE 2"),
+            ("wr", "UPDATE v SET a = 1 RETURNING id", "42501 permission denied for view v"),
+            ("wr", "SELECT id FROM t", "42501 permission denied for table t"),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_asks_the_right_on_itself_with_triggers_too() {
     check(
