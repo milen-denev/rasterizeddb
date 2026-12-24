@@ -141,6 +141,40 @@ async fn a_view_runs_a_function_for_each_of_its_rows() {
     answered(&db, &mut s, &[(whole, "42501 permission denied for table p2t")]).await;
 }
 
+/// What is revoked from a table's owner it has no more, until it is granted
+/// again; what the owner granted stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_gives_up_a_privilege() {
+    let (db, mut s) = with_roles().await;
+    let setup = ["CREATE TABLE o1 (id INT PRIMARY KEY, n INT)", "INSERT INTO o1 VALUES (1, 1)", "ALTER TABLE o1 OWNER TO ro"];
+    all(&db, &mut s, &setup).await;
+    act_as(&mut s, Some("ro"));
+    all(&db, &mut s, &["GRANT SELECT ON o1 TO ra", "REVOKE SELECT ON o1 FROM ro"]).await;
+    let denied = "42501 permission denied for table o1";
+    answered(
+        &db,
+        &mut s,
+        &[
+            ("SELECT * FROM o1", denied),
+            ("INSERT INTO o1 VALUES (2, 2)", "INSERT 0 1"),
+            ("SELECT has_table_privilege('ro', 'o1', 'select'), has_table_privilege('ro', 'o1', 'insert')", "f|t; SELECT 1"),
+            ("SELECT relacl FROM pg_class WHERE relname = 'o1'", "{ro=awdDxtm/ro,ra=r/ro}; SELECT 1"),
+            ("GRANT SELECT ON o1 TO ro", "GRANT"),
+            ("SELECT * FROM o1 ORDER BY id", "1|1; 2|2; SELECT 2"),
+            ("REVOKE ALL ON o1 FROM ro", "REVOKE"),
+            ("SELECT * FROM o1", denied),
+            ("TRUNCATE o1", denied),
+            ("ALTER TABLE o1 ADD COLUMN z INT", "ALTER TABLE"),
+        ],
+    )
+    .await;
+    act_as(&mut s, None);
+    // The next owner has what it was granted, and no more.
+    ok(&db, &mut s, "ALTER TABLE o1 OWNER TO ra").await;
+    act_as(&mut s, Some("ra"));
+    answered(&db, &mut s, &[("SELECT id FROM o1 ORDER BY id", "1; 2; SELECT 2"), ("DELETE FROM o1", denied)]).await;
+}
+
 async fn a_partitioned_table(db: &Arc<Database>, s: &mut Session) {
     all(
         db,
@@ -250,10 +284,9 @@ async fn a_part_does_not_read_what_another_wrote() {
                 "WITH w AS (DELETE FROM pt WHERE id = 6 RETURNING id) DELETE FROM cnt USING w WHERE cnt.id IN (SELECT id + 20 FROM pt) RETURNING cnt.id",
                 "21; 25; 31; DELETE 3",
             ),
-            // (PostgreSQL runs it: here the part would count the new row.)
             (
                 "WITH w AS (INSERT INTO \"Mix\" VALUES (7) RETURNING id) INSERT INTO pt SELECT 15, count(*), 'ra' FROM \"MixV\" RETURNING *",
-                "0A000…",
+                "15|0|ra; INSERT 0 1",
             ),
             ("SELECT * FROM cnt ORDER BY id", "1|2; 2|0; SELECT 2"),
         ],
@@ -477,6 +510,7 @@ async fn a_field_of_a_row() {
                  WHEN NOT MATCHED THEN INSERT VALUES (i, b) RETURNING la AS r, s) SELECT (r).n, (s).b, (r).id FROM w ORDER BY 3",
                 "5|5|1; 9|9|9; SELECT 2",
             ),
+            ("SELECT (s).b, (s).i FROM (SELECT s FROM (VALUES (1, 'x'), (2.5, NULL)) s(i, b)) q ORDER BY 2", "x|1; NULL|2.5; SELECT 2"),
         ],
     )
     .await;

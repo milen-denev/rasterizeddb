@@ -4,7 +4,7 @@
 
 use rclite::Arc;
 
-use super::feature_round_tests::{db, ok, q};
+use super::feature_round_tests::{db, db_for, ok, q};
 use super::owner_tests::{Session, session};
 use crate::core::database::Database;
 
@@ -23,7 +23,8 @@ async fn answer(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
 /// Runs each statement in turn: `!` before one that has to run, and beside
 /// any other PostgreSQL's rows. Says every one that differs.
 async fn agree(cases: &[(&str, &[&str])]) {
-    let db = db().await;
+    let written: Vec<&str> = cases.iter().map(|(sql, _)| *sql).collect();
+    let db = db_for(&written.join(";")).await;
     let mut s = session(&db);
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
@@ -245,6 +246,7 @@ async fn a_function_is_not_run_for_no_row() {
         ("select fw(21), a from ft where a = 7 group by a", &[]),
         ("select count(*), fw(22) from ft where id = 9", &["0,22"]),
         ("!insert into ft select 7, fw(23) from ft where a = 9 returning fw(24)", &[]),
+        ("insert into ft select 7, 1 from ft where a = 9 returning fw(24)", &[]),
         ("select fw(25) from ft where id = 1 union all select 3 order by 1", &["3", "25"]),
         ("(select fw(26) from ft where a = 9) union all (select fw(27) from ft where id = 2)", &["27"]),
         ("select string_agg(v::text, ' ' order by id) from fl", &["8 13 15 18 22 25 27"]),

@@ -15,6 +15,32 @@ pub(super) async fn db() -> Arc<Database> {
     crate::replication::test_support::in_memory_database().await
 }
 
+/// A database of a test, with the directory it is in, if any: that is removed
+/// after it.
+pub(super) struct Placed {
+    db: Arc<Database>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl std::ops::Deref for Placed {
+    type Target = Arc<Database>;
+    fn deref(&self) -> &Arc<Database> {
+        &self.db
+    }
+}
+
+/// [`db`], on disk where `sql` asks for hash partitions, which a database in
+/// memory refuses.
+pub(super) async fn db_for(sql: &str) -> Placed {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"PARTITION BY HASH") {
+        return Placed { db: db().await, _dir: None };
+    }
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "placed").await);
+    Placed { db, _dir: Some(dir) }
+}
+
 async fn frame(client: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
     let kind = client.read_u8().await.unwrap();
     let len = client.read_i32().await.unwrap() as usize;

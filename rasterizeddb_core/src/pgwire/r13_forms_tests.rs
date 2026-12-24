@@ -4,7 +4,7 @@
 
 use rclite::Arc;
 
-use super::feature_round_tests::{db, ok, q};
+use super::feature_round_tests::{Placed, db_for, ok, q};
 use super::owner_tests::{Session, session};
 #[cfg(not(feature = "enable_long_row"))]
 use super::policy_paths_tests::act_as;
@@ -25,8 +25,8 @@ const SETUP: &[&str] = &[
 ];
 
 /// The tables the tests read, `rt` and `ru` with `storage` after their columns.
-async fn with_tables(storage: &str) -> (Arc<Database>, Session) {
-    let db = db().await;
+async fn with_tables(storage: &str) -> (Placed, Session) {
+    let db = db_for(storage).await;
     let mut s = session(&db);
     for sql in SETUP {
         match sql.starts_with("CREATE TABLE r") {
@@ -120,7 +120,7 @@ async fn a_lock_after_the_parentheses_is_taken() {
 #[cfg(not(feature = "enable_long_row"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_row_is_one_the_update_policies_show() {
-    let db = db().await;
+    let db = db_for("").await;
     let mut s = session(&db);
     for sql in [
         "CREATE ROLE ra LOGIN PASSWORD 'pw'",

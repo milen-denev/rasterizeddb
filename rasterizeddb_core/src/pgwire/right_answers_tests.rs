@@ -1079,17 +1079,23 @@ async fn a_view_that_locks_its_rows_locks_them_in_the_table() {
         (MGR, "CREATE VIEW hlk AS SELECT id FROM f WHERE id < 3 FOR UPDATE", ""),
         (BOSS, "GRANT SELECT ON lk TO rd", ""),
         (MGR, "GRANT SELECT ON hlk TO rd", ""),
-        // One over a join says what to do instead.
         (BOSS, "CREATE VIEW lkj AS SELECT f.id, n FROM f JOIN lines l ON l.f = f.id FOR UPDATE", ""),
-        (BOSS, "SELECT * FROM lkj", "0A000"),
+        (BOSS, "GRANT SELECT ON lkj TO rd", ""),
+        (BOSS, "SELECT * FROM lkj ORDER BY id, n", "1|10;1|20;2|30;3|40"),
+        // PostgreSQL answers it: not run here where a policy is held for it.
+        (RD, "SELECT * FROM lkj", "0A000"),
         (BOSS, "CREATE VIEW lks AS SELECT id, (SELECT max(n) FROM lines) AS n FROM f WHERE id = 1 FOR UPDATE", ""),
         (BOSS, "SELECT * FROM lks", "1|40"),
     ])
     .await;
     // What each locks: all it gives, and no row that it hides.
-    for (view, locked, free) in [("lk", &[1, 2][..], &[3][..]), ("hlk", &[1][..], &[2, 3][..])] {
-        asked_as(&db, &mut s, &[(RD, "BEGIN", "")]).await;
-        act_as(&mut s, RD);
+    for (view, reader, locked, free) in [
+        ("lk", RD, &[1, 2][..], &[3][..]),
+        ("hlk", RD, &[1][..], &[2, 3][..]),
+        ("lkj", BOSS, &[1, 2, 3][..], &[0; 0][..]),
+    ] {
+        asked_as(&db, &mut s, &[(reader, "BEGIN", "")]).await;
+        act_as(&mut s, reader);
         ok(&db, &mut s, &format!("SELECT id FROM {view}")).await;
         act_as(&mut other, None);
         for (ids, answer) in [(locked, "55P03"), (free, "")] {

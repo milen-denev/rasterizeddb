@@ -1,7 +1,7 @@
 //! What a declaration may hold and what its columns, keys and partitions are
 //! made of. Every answer is PostgreSQL 18's, written as in `type_round_tests`.
 
-use super::feature_round_tests::{db, q};
+use super::feature_round_tests::{db, db_for, q};
 use super::owner_tests::session;
 use super::type_round_tests::said;
 
@@ -9,8 +9,9 @@ use super::type_round_tests::said;
 /// `storages`; all that differ are reported, not the first alone.
 async fn in_order(storages: &[&str], steps: &[(&str, &str)]) {
     let mut wrong = Vec::new();
+    let written: Vec<&str> = steps.iter().map(|(sql, _)| *sql).collect();
     for using in storages {
-        let db = db().await;
+        let db = db_for(&written.join(";")).await;
         let mut s = session(&db);
         for (sql, expected) in steps {
             let sql = sql.replace("{u}", using);
