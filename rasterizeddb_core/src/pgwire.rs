@@ -13516,8 +13516,9 @@ async fn returned_rows(database: &Arc<Database>, temps: &[temp_tables::TempTable
         return None;
     }
     let named = crate::core::rql::lock_set::relation_references(sql);
+    let merged = crate::core::rql::lock_set::merge_targets(sql);
     let mut views: Vec<(String, Vec<String>)> = Vec::new();
-    for name in named.into_iter().map(|r| r.name) {
+    for name in named.into_iter().map(|r| r.name).chain(merged) {
         if temps.iter().all(|t| t.name != name)
             && database.schema_view(&name).is_none()
             && let Ok(Some(view)) = Box::pin(crate::core::rql::views::lookup(database, &name, tx)).await
