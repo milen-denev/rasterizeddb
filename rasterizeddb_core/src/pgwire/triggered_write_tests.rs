@@ -419,9 +419,14 @@ async fn a_partial_key_names_no_row() {
     ok(&db, &mut s, "INSERT INTO src VALUES ('a')").await;
     ok(&db, &mut s, "GRANT SELECT ON src TO u").await;
     act_as(&mut s, Some("u"));
-    // No key names the rows a join would write.
-    let e = send(&db, &mut s, "DELETE FROM d USING src WHERE src.slug = d.slug").await.expect_err("no key");
-    assert!(e.contains("0A000"), "{e}");
+    // A joined write names its rows by their place, not by the key.
+    for join in ["DELETE FROM d USING src WHERE src.slug = d.slug", "DELETE FROM d AS x USING src WHERE src.slug = x.slug"] {
+        ok(&db, &mut s, join).await;
+        act_as(&mut s, None);
+        assert_eq!(cells(&db, &mut s, "SELECT slug, org, gone FROM d ORDER BY org").await, ["b|1|f", "a|2|t"], "{join}");
+        ok(&db, &mut s, "INSERT INTO d VALUES ('a', 1, false)").await;
+        act_as(&mut s, Some("u"));
+    }
     ok(&db, &mut s, "UPDATE d SET gone = true WHERE slug = 'b'").await;
     ok(&db, &mut s, "DELETE FROM d AS x WHERE x.slug = 'a'").await;
     act_as(&mut s, None);
