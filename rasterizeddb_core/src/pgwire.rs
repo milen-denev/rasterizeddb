@@ -89,6 +89,8 @@ mod roles_tests;
 mod set_config_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod advisory_lock_tests;
+#[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
+mod prepared_tx_tests;
 #[cfg(test)]
 mod schema_view_tests;
 #[cfg(test)]
@@ -4545,6 +4547,14 @@ impl BlockOwner {
     fn release_held(&self) {
         if let Some(release) = &self.release {
             release.release_held();
+        }
+    }
+
+    /// The transaction was prepared: its locks stay with it to its outcome.
+    #[cfg(feature = "sharding_2pc")]
+    fn leave_prepared(mut self) {
+        if let Some(release) = self.release.take() {
+            release.leave_prepared();
         }
     }
 }
@@ -19059,6 +19069,55 @@ where
     Ok(Some(true))
 }
 
+/// The checks a block's COMMIT makes before it commits
+/// (`commit_block_inner`), for one being prepared.
+#[cfg(feature = "sharding_2pc")]
+async fn check_before_prepare(database: &Arc<Database>, tx: crate::core::mvcc::TxId) -> Result<(), (&'static str, String)> {
+    use crate::core::rql::deferred_constraints;
+    if database.certified_doomed(tx) {
+        return Err((
+            "40001",
+            "could not serialize access: a transaction committed on another node wrote the same rows; retry".to_string(),
+        ));
+    }
+    let deferred = deferred_constraints::take_pending(database, tx);
+    if let Err(message) = deferred_constraints::validate_all(database, tx, &deferred).await {
+        let code = match sqlstate_for(&message) {
+            "XX000" => "23503",
+            code => code,
+        };
+        return Err((code, message));
+    }
+    deferred_constraints::end_block(database, tx);
+    if !database.transactions.ssi.precommit(tx) {
+        return Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string()));
+    }
+    Ok(())
+}
+
+/// Block `t` cannot be prepared: it is rolled back, and this is the answer.
+#[cfg(feature = "sharding_2pc")]
+async fn refuse_prepare<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    t: SessionTransaction,
+    code: &str,
+    message: &str,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    state.undo_block_settings(&t);
+    database.block_ddl_abort(t.id).await;
+    // Its outcome on disk too: it may be recorded prepared there.
+    t.abort_unless_aborted(database);
+    t.owner.release();
+    advisory::prepared::release(database, t.id);
+    state.advisory.end_block();
+    refuse_message(&mut state.error_in_batch, stream, code, message).await
+}
+
 /// `PREPARE TRANSACTION 'gid'`, `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED
 /// 'gid'` (`core::database::prepared`); `None` for any other statement.
 #[cfg(feature = "sharding_2pc")]
@@ -19115,8 +19174,19 @@ where
             fail_statement(state, stream, "25P01", "PREPARE TRANSACTION can only be used in transaction blocks").await?;
             return Ok(Some(true));
         };
-        if !database.block_drops_pending(tx.id).is_empty() {
-            fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has dropped tables").await?;
+        // Schema changes are undone by the block they were made in, or not at
+        // all: prepared, a ROLLBACK PREPARED could not take them back, and
+        // they would be there for everyone before the outcome
+        // (`Database::block_ddl_unprepared`).
+        let changed = if tx.failed { Vec::new() } else { database.block_ddl_unprepared(tx.id) };
+        if !changed.is_empty() {
+            let named: Vec<String> = changed.iter().map(|t| format!("\"{t}\"")).collect();
+            let message = format!(
+                "cannot PREPARE a transaction that has changed the schema (of {}): a ROLLBACK PREPARED could not undo it; \
+                 run the schema change in a transaction of its own",
+                named.join(", ")
+            );
+            fail_statement(state, stream, "0A000", &message).await?;
             return Ok(Some(true));
         }
         if state.cursors.holds_of(tx.id) {
@@ -19133,6 +19203,12 @@ where
             t.owner.release();
             state.advisory.end_block();
             send_command_complete(stream, "ROLLBACK").await?;
+            return Ok(Some(true));
+        }
+        // What a COMMIT checks before it commits is checked now: a prepared
+        // transaction must be able to commit whenever its outcome comes.
+        if let Err((code, message)) = Box::pin(check_before_prepare(database, t.id)).await {
+            refuse_prepare(database, state, stream, t, code, &message).await?;
             return Ok(Some(true));
         }
         // A part that only read: committed as a read-only block is, with no
@@ -19161,12 +19237,7 @@ where
                 .map_err(|e| ("58030", format!("the transaction's advisory locks could not be kept for its outcome: {e}")))
         };
         if let Err((code, message)) = kept {
-            state.undo_block_settings(&t);
-            database.block_ddl_abort(t.id).await;
-            database.abort_transaction(t.id);
-            t.owner.release();
-            state.advisory.end_block();
-            refuse_message(&mut state.error_in_batch, stream, code, &message).await?;
+            refuse_prepare(database, state, stream, t, code, &message).await?;
             return Ok(Some(true));
         }
         // The block's notifications wait for its outcome: sent by COMMIT
@@ -19185,18 +19256,19 @@ where
         let clock = match database.prepare_transaction(t.id, &gid, keep) {
             Ok(clock) => clock,
             Err(e) => {
-                state.undo_block_settings(&t);
-                database.block_ddl_abort(t.id).await;
-                database.abort_transaction(t.id);
-                t.owner.release();
-                advisory::prepared::release(database, t.id);
                 let (code, msg) = fail(e);
-                refuse_message(&mut state.error_in_batch, stream, &code, &msg).await?;
+                refuse_prepare(database, state, stream, t, &code, &msg).await?;
                 return Ok(Some(true));
             }
         };
+        // Only temporary tables' steps are left (`block_ddl_unprepared`),
+        // which no outcome changes: they end here, their drops included.
+        Box::pin(run_deferred_drops(database, t.id)).await;
         database.block_ddl_commit(t.id).await;
-        t.owner.release();
+        // Its locks stay to the outcome (`Database::finish_prepared`): with
+        // them gone, a parent could be deleted under a prepared child, a row
+        // it locked changed, and a constraint added that never saw its rows.
+        t.owner.leave_prepared();
         let tag = if with_clock { format!("PREPARE TRANSACTION {clock}") } else { "PREPARE TRANSACTION".to_string() };
         send_command_complete(stream, &tag).await?;
         return Ok(Some(true));

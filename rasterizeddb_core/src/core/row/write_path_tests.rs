@@ -749,6 +749,43 @@ async fn retirement_stops_a_sweep_within_one_chunk() {
     assert_eq!(free_space.free_bytes(), free_before, "a retired sweep published space");
 }
 
+/// A compaction that held no table lock waits for its gate while a schema
+/// change retires the instance and opens another over the files: once it has
+/// the gate it moves and cuts nothing.
+#[tokio::test]
+async fn a_compaction_of_a_retired_instance_does_nothing() {
+    use crate::core::row::table::compact_test_hooks::GATE_PROBE;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_table(dir.path(), "wp_retire_compact").await;
+    for i in 0..64u64 {
+        insert(&t, i, i as i32, "label-long-enough-to-matter").await;
+    }
+    t.wait_filters_ready().await.unwrap();
+    t.delete_rows("cat < 32", full_fetch(&t.schema.fields), None).await.unwrap();
+    let files = || ["", "_pointers"].map(|s| std::fs::read(dir.path().join(format!("wp_retire_compact{s}.db"))).unwrap());
+
+    let probe = std::sync::Arc::new(AtomicU8::new(0));
+    GATE_PROBE.with(|p| *p.borrow_mut() = Some(probe.clone()));
+    let reading = t.compaction_gate.read().await;
+    let retired = async {
+        while probe.load(Ordering::Acquire) != 1 {
+            tokio::task::yield_now().await;
+        }
+        // Its vacuum has stopped then: nothing else writes the files.
+        t.retire().await;
+        let before = files();
+        drop(reading);
+        before
+    };
+    let both = async { tokio::join!(t.compact(), retired) };
+    let (report, before) = tokio::time::timeout(std::time::Duration::from_secs(30), both).await.expect("it hung");
+    GATE_PROBE.with(|p| *p.borrow_mut() = None);
+    let report = report.unwrap();
+    assert_eq!((report.live_rows, report.rows_moved, report.slots_moved, report.rows_bytes_freed), (0, 0, 0, 0));
+    assert!(files() == before, "a retired instance's files were compacted");
+}
+
 use crate::core::vacuum::VacuumConfig;
 
 /// Inserts, deletes and reclamation running at the same time must never leave a

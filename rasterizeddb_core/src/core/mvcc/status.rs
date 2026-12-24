@@ -641,12 +641,37 @@ impl StatusLog {
         self.record_bits(tx, bits);
     }
 
-    /// Records `tx` prepared (`0b11`): read as in progress by everyone, and
-    /// kept running across a restart until its coordinator decides it
-    /// (sharding-plan.md B5). The caller flushes.
+    /// Records a transaction prepared: `live` (itself and every savepoint
+    /// still in it) `0b11`, read as in progress by everyone and kept running
+    /// across a restart until its coordinator decides it (sharding-plan.md
+    /// B5), and its savepoints in `rolled_back` aborted. Under one
+    /// hold of the lock, so that a flush, another session's too, writes all
+    /// of them or none: with only some on disk, a crash would end the others
+    /// and the transaction could commit without their rows. The caller
+    /// flushes.
     #[cfg(feature = "sharding_2pc")]
-    pub fn record_prepared(&self, tx: TxId) {
-        self.record_bits(tx, BITS_RESERVED);
+    pub fn record_prepared_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        self.record_family(live, BITS_RESERVED, rolled_back);
+    }
+
+    /// Records a transaction with savepoints committed: `live` (itself and
+    /// every savepoint still in it) committed, its savepoints in
+    /// `rolled_back` aborted. Under one hold of the lock, for the reason
+    /// [`Self::record_prepared_family`] gives: a flush by another session in
+    /// between would put the commit on disk without its savepoints', and a
+    /// crash then would leave the transaction without the rows they wrote.
+    pub fn record_committed_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        self.record_family(live, BITS_COMMITTED, rolled_back);
+    }
+
+    fn record_family(&self, live: &[TxId], bits: u8, rolled_back: &[TxId]) {
+        let mut inner = self.inner.lock();
+        for tx in live {
+            self.record_locked(&mut inner, *tx, bits);
+        }
+        for tx in rolled_back {
+            self.record_locked(&mut inner, *tx, BITS_ABORTED);
+        }
     }
 
     /// The transactions found prepared at open.
@@ -656,13 +681,16 @@ impl StatusLog {
     }
 
     fn record_bits(&self, tx: TxId, bits: u8) {
+        self.record_locked(&mut self.inner.lock(), tx, bits);
+    }
 
+    #[inline]
+    fn record_locked(&self, inner: &mut Inner, tx: TxId, bits: u8) {
         // The lock still serializes writers: four transactions share a byte, so
         // the read-modify-write below is only atomic because nobody else is in
         // it. Readers need no lock — see [`Bitmap`]. It also serializes writers
         // against a settle, which swaps the generation under the same lock, so
         // the generation loaded here is the one this write lands in.
-        let mut inner = self.inner.lock();
         let view = self.view.load();
         // Every settled id is below every running transaction — a settle never
         // moves past `oldest_active` — so its outcome is final and nothing
@@ -694,10 +722,10 @@ impl StatusLog {
         let next = (byte & !(0b11 << shift)) | (bits << shift);
         view.bits.store(index, next);
         if next != byte {
-            Self::note_uncopied(&mut inner, index, index + 1);
+            Self::note_uncopied(inner, index, index + 1);
             // At once: the commit was copied, and nothing else is to follow.
             if revokes_a_commit((byte >> shift) & 0b11, bits) {
-                Self::record_copies(&mut inner, &view);
+                Self::record_copies(inner, &view);
             }
         }
 

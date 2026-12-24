@@ -683,7 +683,7 @@ application name `rdb-sql-api`.
 
 | SQLSTATE | When |
 |---|---|
-| `0A000` | No route key, or one statement or batch would reach two shards. Also features not available through the gateway: LISTEN/NOTIFY, the function-call protocol, replication connections. |
+| `0A000` | No route key, or one statement or batch would reach two shards. Also features not available through the gateway: LISTEN/NOTIFY, the function-call protocol, replication connections. With `two_phase = on`, also the `COMMIT` of a block that wrote on several shards and changed the schema: every shard rolls back. |
 | `42501` | A pinned role tried to change its routing. |
 | `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. Also a COPY whose shard went away before its end: nothing of it was stored. |
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |

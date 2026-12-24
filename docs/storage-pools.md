@@ -427,6 +427,30 @@ objects are named under it. The named database then places and moves its own
 tables onto the store (`STORAGE PLACE|MOVE TABLE`), declared partitions
 included: each is an ordinary table, read through its parent wherever it is.
 
+### A table that is not open
+
+A table whose location is missing or not confirmed, whose store is not
+configured or whose schema cannot be read is left out when the server starts,
+and the log says why. It stays in the catalogue, and opens with the first start
+that finds its files. Until then the server keeps the outcomes of old
+transactions for it (`forgetting_held_by` in `SHOW DATABASE STATS`).
+
+`DROP TABLE` refuses such a table (55000), with `IF EXISTS` too: it is not gone,
+and nobody can look at what it holds. When it is lost for good, give it up with
+
+```sql
+DROP TABLE orders FORCE;
+```
+
+This takes it out of the catalogue with its grants, policies and triggers, and
+deletes the files that can be reached. Files on a disk that is away stay there;
+they belong to no table when the disk is back, and `CREATE TABLE` of the name
+refuses to take them over until they are moved aside. Foreign keys of other
+tables need `CASCADE FORCE`. The statement names one table, does not run in a
+transaction block, and refuses a table whose files say that it is a ledger table
+or a vault; one whose files cannot be reached is not told apart. Nodes that
+replicate from this one drop the table as well.
+
 ### Locations the operator has confirmed
 
 On a server that several customers share, a database's pool file does not by
@@ -461,6 +485,10 @@ marks it. `STORAGE DROP LOCATION` takes out one that is not yours; with tables
 recorded there it asks for `STORAGE DROP LOCATION '<path>' FORCE`, which lets
 those tables go from this database and deletes no file. Confirming a location
 gives the database the files in it, so look whose they are first.
+
+The tables are dropped from the catalogue, on this node only, and what was
+granted on their names stays: `DROP TABLE <name> FORCE` for each, before the
+location is taken out, removes that too.
 
 Confirm locations before the next backup, branch or promotion: a database with
 waiting tables cannot be branched, and a backup lists them as not contained.

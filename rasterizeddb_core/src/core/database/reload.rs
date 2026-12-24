@@ -221,6 +221,7 @@ impl Database {
                         // the table is absent rather than stale, and a query
                         // says it does not exist instead of reading it with
                         // no columns.
+                        self.left_unopened(table_name);
                         self.take_table(table_name);
                         return Err(ReloadFailure::Reopen(e));
                     }
@@ -374,6 +375,7 @@ impl Database {
                     table_name,
                     e
                 );
+                self.left_unopened(table_name);
                 self.take_table(table_name);
             }
         }

@@ -166,6 +166,22 @@ fn snapshot_of(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
         .min()
 }
 
+/// [`snapshot_of`] without forgetting it: what a prepared transaction keeps
+/// for a commit after a restart.
+pub fn noted(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
+    members
+        .iter()
+        .flat_map(|(tx, _)| [FIRST.get(&(database.id, *tx)).map(|s| *s), database.transactions.cert_point(*tx)])
+        .flatten()
+        .min()
+}
+
+/// Notes `snapshot`, which an earlier run or attempt read ([`noted`]), as
+/// `tx`'s.
+pub fn note_again(db: u64, tx: TxId, snapshot: u64) {
+    FIRST.insert((db, tx), snapshot);
+}
+
 /// Forgets what was noted for an aborted transaction. Not its doom: that
 /// is consumed by the commit check that refuses it ([`take_doom`]); cleared
 /// by the doom's own abort, it left a window in which the session's COMMIT
@@ -183,6 +199,15 @@ pub fn take_doom(db: u64, tx: TxId) -> bool {
 /// Whether `tx` was doomed by a foreign entry.
 pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
+}
+
+/// In the error of [`propose_commit`] when the group refused the entry: the
+/// transaction can never commit, nor can an earlier entry of the same writes.
+const REFUSED_BY: &str = "(replication entry";
+
+/// Whether `error` is a commit's refusal by the group.
+pub fn is_refusal(error: &str) -> bool {
+    error.contains(REFUSED_BY)
 }
 
 pub fn doom_error() -> std::io::Error {
@@ -387,7 +412,7 @@ pub fn propose_commit(
             FAILED.fetch_add(1, Ordering::Relaxed);
             Err(std::io::Error::other(format!(
                 "40001: could not serialize access: a concurrent transaction committed on another node \
-                 (replication entry {with}) wrote the same rows; retry"
+                 {REFUSED_BY} {with}) wrote the same rows; retry"
             )))
         }
         (Ok(index), None) => {

@@ -52,6 +52,20 @@ macro_rules! gated {
     }};
 }
 
+/// What became of the bytes of a write in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum InPlace {
+    /// In the log, not in the file before the transaction commits.
+    Held,
+    /// In the file.
+    Written,
+    /// Failed, the file as it was.
+    Refused,
+    /// Failed, and the file may hold any part of them, now or after a restart.
+    InDoubt,
+}
+
 pub enum FastPathResult {
     Done,              // fully satisfied
     EofPartial(usize), // partial bytes copied (usize) then EOF
@@ -2406,11 +2420,11 @@ impl LocalStorageProvider {
         // from.
         let end = position + buffer.len() as u64;
         if !extend && end > self.file_len.load(Ordering::Acquire) {
-            return self.write_held(txn, position, buffer).await;
+            return self.write_held(txn, position, buffer).await.0;
         }
         #[cfg(test)]
         if held_stamps::in_force(&self.location) {
-            return self.write_held(txn, position, buffer).await;
+            return self.write_held(txn, position, buffer).await.0;
         }
         let _registered = gated!(self, Site::WriteInPlace, |e| {
             GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
@@ -2441,7 +2455,7 @@ impl LocalStorageProvider {
             // No log: the ordinary path, which keeps the old bytes to put back.
             None => {
                 drop(_registered);
-                return self.write_held(txn, position, buffer).await;
+                return self.write_held(txn, position, buffer).await.0;
             }
         }
         // Applied now, as one step to readers. The record is in the log but
@@ -2467,19 +2481,20 @@ impl LocalStorageProvider {
         txn
     }
 
-    /// `StorageIO::write_data_txn`: logged, and applied at the commit.
-    async fn write_held(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
-
+    /// `StorageIO::write_data_txn`: logged, and applied at the commit. Also
+    /// what became of the bytes, which the trait tells only at the commit: too
+    /// late for a copy of the file (`storage::mirror`).
+    pub(crate) async fn write_held(&self, txn: u64, position: u64, buffer: &[u8]) -> (u64, InPlace) {
         // A gate failure (release only) skips the write and fails `txn`'s
         // commit.
         let _registered = gated!(self, Site::WriteInPlace, |e| {
             GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
-            return txn;
+            return (txn, InPlace::Refused);
         });
         #[cfg(test)]
         if failed_appends::injected_inplace_failure(&self.location) {
             failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected in-place write failure"));
-            return txn;
+            return (txn, InPlace::Refused);
         }
         // Recorded now, applied to `file_len` at commit — see `inplace_end`.
         // Raising the length here instead would publish a length whose bytes
@@ -2506,7 +2521,7 @@ impl LocalStorageProvider {
             Some(outcome)
         });
         match logged {
-            Some(Ok(_)) => return txn,
+            Some(Ok(_)) => return (txn, InPlace::Held),
             Some(Err(e)) => {
                 // A log exists and would not take the record. Writing the bytes
                 // directly — what this used to do — overwrites them with no
@@ -2515,7 +2530,7 @@ impl LocalStorageProvider {
                 // with the file untouched.
                 error!("WAL in-place log for {} failed: {}", self.file_str, e);
                 failed_appends::record(&self.location, &self.file_str, txn, e);
-                return txn;
+                return (txn, InPlace::Refused);
             }
             None => {}
         }
@@ -2532,7 +2547,15 @@ impl LocalStorageProvider {
                     .write(position + buffer.len() as u64, || Self::overwrite_with_undo(&file, position, buffer))
             })
         };
+        let end = position + buffer.len() as u64;
         if let Err((e, restored)) = written {
+            // Put back, unless that failed too, or some of the bytes may be
+            // past the end, where there were none to put back.
+            let landed = if restored.is_ok() && end <= self.file_len.load(Ordering::Acquire) {
+                InPlace::Refused
+            } else {
+                InPlace::InDoubt
+            };
             if let Err(restore) = restored {
                 // Neither the new bytes nor the old ones: nothing here can be
                 // trusted to be durable again.
@@ -2545,17 +2568,86 @@ impl LocalStorageProvider {
             // `txn`, which is 0 when there is no log.
             error!("in-place write to {} failed: {}", self.file_str, e);
             failed_appends::record(&self.location, &self.file_str, txn, e);
-            return txn;
+            return (txn, landed);
         }
         // Past the end: no commit publishes the length without a log, and the
         // next append would be refused for it. The map first, as above.
-        let end = position + buffer.len() as u64;
         if end > self.file_len.load(Ordering::Acquire) {
             self.update_memory_map();
             self.file_len.fetch_max(end, Ordering::AcqRel);
         }
         self.flush_self(self.commit.issue());
-        0
+        // A flush that fails may lose the bytes, whatever a read says now.
+        let landed = if self.commit.poison_error().is_some() { InPlace::InDoubt } else { InPlace::Written };
+        (0, landed)
+    }
+
+    /// `StorageIO::write_data`, and what became of the bytes.
+    pub(crate) async fn write_at_once(&self, position: u64, buffer: &[u8]) -> InPlace {
+        let (token, landed) = self.write_held(self.begin_txn(), position, buffer).await;
+        let (landed, outcome) = match landed {
+            InPlace::Held => match self.refuse_commit(token, true).await {
+                Ok(()) => match self.commit_attempted(token).await {
+                    Ok(()) => (InPlace::Written, Ok(())),
+                    // It may have committed, or been applied in part.
+                    Err(e) => (InPlace::InDoubt, Err(e)),
+                },
+                // Never attempted: see `commit_durable_with`.
+                Err(e) => {
+                    StorageIO::abort_txn(self, token).await;
+                    (InPlace::Refused, Err(e))
+                }
+            },
+            InPlace::Written => match self.commit_durable_with(token, true).await {
+                Ok(()) => (InPlace::Written, Ok(())),
+                // In the file, but a poisoned log's replay may undo it.
+                Err(e) => (InPlace::InDoubt, Err(e)),
+            },
+            // Its failure is recorded, and taken here.
+            failed => (failed, self.commit_durable_with(token, true).await),
+        };
+        if let Err(e) = outcome {
+            error!("in-place write to {} is not durable: {}", self.file_str, e);
+        }
+        landed
+    }
+
+    /// `StorageIO::write_data_seek`, and what became of the bytes.
+    pub(crate) async fn write_seek(&self, seek: SeekFrom, buffer: &[u8]) -> InPlace {
+        let _registered = gated!(self, Site::WriteSeek, |e| {
+            GatedIo::record_failure(&self.location, &self.table_name, Failure::Untokened, e);
+            return InPlace::Refused;
+        });
+        #[cfg(test)]
+        if failed_appends::injected_inplace_failure(&self.location) {
+            let _ = self.commit.poison(format!("write to {} at {:?} failed: injected", self.file_str, seek));
+            return InPlace::InDoubt;
+        }
+        let writing = self.write_file.write();
+        self.mapped.note_use();
+        let written = self.files.main.get().and_then(|file| {
+            let mut file: &std::fs::File = &file;
+            let end = match seek {
+                SeekFrom::Start(at) => at + buffer.len() as u64,
+                _ => u64::MAX,
+            };
+            self.inplace.write(end, || file.seek(seek).and_then(|_| file.write_all(buffer)))?;
+            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
+            file.sync_all()
+        });
+        if let Err(e) = written {
+            // Used to `unwrap()`. The trait gives this no way to return the
+            // error and there is no old copy to restore, so the file is
+            // poisoned: every later `commit_durable` on it fails rather than
+            // reporting success over bytes that may be half-written.
+            drop(writing);
+            let _ = self.commit.poison(format!(
+                "write to {} at {:?} failed: {}",
+                self.file_str, seek, e
+            ));
+            return InPlace::InDoubt;
+        }
+        InPlace::Written
     }
 
     /// `StorageIO::append_data_txn`, and whether the bytes are in the file: a
@@ -2661,13 +2753,9 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn write_data(&self, position: u64, buffer: &[u8]) {
-        let txn = self.begin_txn();
-        let token = self.write_data_txn(txn, position, buffer).await;
-        // `write_data` has no way to report this; callers that need to know use
-        // the transactional form and commit it themselves.
-        if let Err(e) = self.commit_durable(token).await {
-            error!("in-place write to {} is not durable: {}", self.file_str, e);
-        }
+        // No way to report a failure, which is logged; callers that need to
+        // know use the transactional form and commit it themselves.
+        let _ = self.write_at_once(position, buffer).await;
     }
 
     fn begin_txn(&self) -> u64 {
@@ -2690,7 +2778,7 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn write_data_txn(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
-        self.write_held(txn, position, buffer).await
+        self.write_held(txn, position, buffer).await.0
     }
 
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
@@ -3110,33 +3198,7 @@ impl StorageIO for LocalStorageProvider {
     }
 
     async fn write_data_seek(&self, seek: SeekFrom, buffer: &[u8]) {
-        let _registered = gated!(self, Site::WriteSeek, |e| {
-            GatedIo::record_failure(&self.location, &self.table_name, Failure::Untokened, e);
-            return;
-        });
-        let writing = self.write_file.write();
-        self.mapped.note_use();
-        let written = self.files.main.get().and_then(|file| {
-            let mut file: &std::fs::File = &file;
-            let end = match seek {
-                SeekFrom::Start(at) => at + buffer.len() as u64,
-                _ => u64::MAX,
-            };
-            self.inplace.write(end, || file.seek(seek).and_then(|_| file.write_all(buffer)))?;
-            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
-            file.sync_all()
-        });
-        if let Err(e) = written {
-            // Used to `unwrap()`. The trait gives this no way to return the
-            // error and there is no old copy to restore, so the file is
-            // poisoned: every later `commit_durable` on it fails rather than
-            // reporting success over bytes that may be half-written.
-            drop(writing);
-            let _ = self.commit.poison(format!(
-                "write to {} at {:?} failed: {}",
-                self.file_str, seek, e
-            ));
-        }
+        let _ = self.write_seek(seek, buffer).await;
     }
 
     async fn create_temp(&self) -> Self {

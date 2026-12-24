@@ -2765,6 +2765,41 @@ async fn cluster_restore(args: &Args, options: &Options) -> std::result::Result<
     Ok(())
 }
 
+/// Ends the prepared transactions of `shard`, each as decided (`true`:
+/// commit), through `run`, and answers what could not be ended. One that
+/// cannot does not keep the others waiting, which hold their locks until
+/// they are ended.
+async fn end_prepared<E: std::fmt::Display>(
+    shard: ShardId,
+    decided: &[(String, bool)],
+    mut run: impl AsyncFnMut(String) -> std::result::Result<(), E>,
+) -> Vec<String> {
+    let mut left = Vec::new();
+    for (gid, commit) in decided {
+        let quoted = gid.replace('\'', "''");
+        let sql = if *commit { format!("COMMIT PREPARED '{quoted}'") } else { format!("ROLLBACK PREPARED '{quoted}'") };
+        let said = match run(sql).await {
+            Ok(()) => {
+                println!("shard {shard}: {gid} {}", if *commit { "committed" } else { "rolled back" });
+                continue;
+            }
+            Err(e) => e.to_string(),
+        };
+        // What the shard says of one it can never commit
+        // (`Database::finish_prepared`).
+        left.push(if *commit && said.contains("ROLLBACK PREPARED ends it") {
+            format!(
+                "shard {shard}: {gid} was decided commit, and this shard cannot commit its part: {said}. The other shards' parts \
+                 are committed and this one is lost: write its rows again if they are needed, and end it on this shard \
+                 with ROLLBACK PREPARED '{quoted}'"
+            )
+        } else {
+            format!("shard {shard}: {gid} was decided {}, and is still prepared: {said}", if *commit { "commit" } else { "abort" })
+        });
+    }
+    left
+}
+
 async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), String> {
     let map = read_map(args.one("map")?)?;
     let home: ShardId = match args.opt("home") {
@@ -2774,10 +2809,24 @@ async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), Stri
     let grace: u64 = args.opt("grace").unwrap_or("300").parse().map_err(|_| "--grace takes seconds".to_string())?;
     let anchor = connect(&map, home, options).await?;
     let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut left: Vec<String> = Vec::new();
     for info in map.shards() {
-        let c = connect(&map, info.id, options).await?;
-        let prepared: Vec<(String, i64)> =
-            c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("shard {}: {e}", info.id))?;
+        // A shard that does not answer keeps no other from being resolved.
+        let c = match connect(&map, info.id, options).await {
+            Ok(c) => c,
+            Err(e) => {
+                left.push(e);
+                continue;
+            }
+        };
+        let prepared: Vec<(String, i64)> = match c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                left.push(format!("shard {}: {e}", info.id));
+                continue;
+            }
+        };
+        let mut ends = Vec::new();
         for (gid, _) in prepared {
             if !gid.starts_with("rdb2pc:") {
                 println!("shard {}: {gid} is not a gateway's; left alone", info.id);
@@ -2810,10 +2859,34 @@ async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), Stri
                     again.first().is_some_and(|(d,)| d == "commit")
                 }
             };
-            let sql = if commit { format!("COMMIT PREPARED '{quoted}'") } else { format!("ROLLBACK PREPARED '{quoted}'") };
-            c.run(&sql).await.map_err(|e| format!("shard {}: {gid}: {e}", info.id))?;
-            println!("shard {}: {gid} {}", info.id, if commit { "committed" } else { "rolled back" });
+            ends.push((gid, commit));
         }
+        left.extend(end_prepared(info.id, &ends, async |sql: String| c.run(&sql).await.map(drop)).await);
     }
-    Ok(())
+    if left.is_empty() { Ok(()) } else { Err(format!("not everything was resolved:\n  {}", left.join("\n  "))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::end_prepared;
+
+    #[tokio::test]
+    async fn one_that_cannot_be_ended_does_not_keep_the_others_waiting() {
+        let decided = [("rdb2pc:g:1:1", true), ("rdb2pc:g:1:2", true), ("rdb2pc:g:1:3", false), ("rdb2pc:g:1:4", true)]
+            .map(|(gid, commit)| (gid.to_string(), commit));
+        let mut sent = Vec::new();
+        let left = end_prepared(7, &decided, async |sql: String| {
+            sent.push(sql.clone());
+            match sql.as_str() {
+                "COMMIT PREPARED 'rdb2pc:g:1:1'" => Err("server: it was rolled back and cannot be committed; ROLLBACK PREPARED ends it"),
+                "COMMIT PREPARED 'rdb2pc:g:1:2'" => Err("server: whether the Raft group has committed it is not known"),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        assert_eq!(sent[2..], ["ROLLBACK PREPARED 'rdb2pc:g:1:3'", "COMMIT PREPARED 'rdb2pc:g:1:4'"]);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left[0].contains("is lost") && left[0].ends_with("ROLLBACK PREPARED 'rdb2pc:g:1:1'"), "{}", left[0]);
+        assert!(left[1].contains("still prepared") && !left[1].contains("lost"), "{}", left[1]);
+    }
 }

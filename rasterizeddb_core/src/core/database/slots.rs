@@ -515,7 +515,7 @@ impl Database {
     /// and as written for a stored one, which finds a table 1.2.9 or older
     /// made ([`Database::keeps_name`]). `None` for a name with none.
     #[cold]
-    fn other_spelling(&self, name: &str) -> Option<String> {
+    pub(super) fn other_spelling(&self, name: &str) -> Option<String> {
         if self.is_exact_key(name) {
             return None;
         }

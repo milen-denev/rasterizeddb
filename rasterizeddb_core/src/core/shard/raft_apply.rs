@@ -432,7 +432,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
                 }
-                other => format!("40001: the write's replication outcome is unknown ({other:?}); it was rolled back here"),
+                other => format!("40001: {OUTCOME_UNKNOWN} ({other:?}); it was rolled back here"),
             }));
         }
     };
@@ -466,6 +466,9 @@ pub fn settled_through(index: Index) -> bool {
 pub fn catalog() -> Option<&'static Arc<DatabaseCatalog>> {
     RAFT.get().map(|(_, _, c)| c)
 }
+
+/// In the error of [`propose_commit`] when the entry may still commit.
+pub const OUTCOME_UNKNOWN: &str = "the write's replication outcome is unknown";
 
 /// The leader registers its committing transaction before proposing.
 pub fn register_origin(node: u64, database: &str, tx: u64) {
@@ -810,6 +813,19 @@ impl ShardMachine {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
             return Ok(());
         }
+        // The entry of a transaction prepared here, whose COMMIT PREPARED
+        // proposed it and is not waiting any more: its rows are written from
+        // the entry, and it holds them.
+        #[cfg(feature = "sharding_2pc")]
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
+            db.prepared_went_through(c.origin_tx);
+        }
+        // A schema change the group has made takes its tables from any
+        // transaction prepared here.
+        #[cfg(feature = "sharding_2pc")]
+        if c.ops.iter().any(|op| matches!(op, Op::Ddl { sql } if !crate::core::introspect::is_shard_statement(sql))) {
+            db.prepared_yield_tables();
+        }
         if let Some(keys) = &foreign_keys {
             // This node's own passed entries before this one commit first:
             // this entry may build on their rows.
@@ -839,9 +855,11 @@ impl ShardMachine {
         // conflict with a local transaction (one dooming did not find, or
         // one that wrote since) dooms again and retries, rather than halting
         // the replica.
-        // Leader mode: the only local writer an entry can meet is this
-        // node's own transaction whose proposal came back unknown, being
-        // rolled back as the entry applies: worth waiting out, briefly.
+        // Leader mode: the local writers an entry can meet are this node's
+        // own transaction whose proposal came back unknown, being rolled
+        // back as the entry applies: worth waiting out, briefly; and one
+        // prepared here before another node led, which nothing may ever
+        // end: it gives way (`Database::prepared_gives_way`).
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
@@ -853,7 +871,9 @@ impl ShardMachine {
             // ever.
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
-            let result = super::ownership::as_replica(async {
+            // With whom its writes conflicted: not every message names it (a
+            // key being written, a row locked only).
+            let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(async {
                 for op in &c.ops {
                     match op {
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
@@ -907,7 +927,7 @@ impl ShardMachine {
                     db.sync_own_location().map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
-            })
+            }))
             .await;
             APPLYING.remove(&(db.id, tx));
             let Err(e) = result else { break (tx, owner) };
@@ -930,11 +950,15 @@ impl ShardMachine {
             if attempt % 100 == 1 {
                 log::debug!("certified: entry {index} met a local writer ({e}); dooming it and retrying (attempt {attempt})");
             }
-            if foreign_keys.is_some()
-                && let Some(blocker) = blocking_transaction(&e)
-                && blocker != tx
+            if let Some(blocker) = blocking_transaction(&e).or(met.blocker)
+                && db.transactions.top_level(blocker) != tx
             {
-                super::certified::doom_transaction(&db, blocker);
+                if foreign_keys.is_some() {
+                    super::certified::doom_transaction(&db, blocker);
+                } else {
+                    #[cfg(feature = "sharding_2pc")]
+                    db.prepared_gives_way(blocker);
+                }
             }
             if let Some(keys) = &foreign_keys {
                 let tables: Vec<&str> = c
@@ -1046,3 +1070,7 @@ mod marked_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "sharding_2pc"))]
+#[path = "raft_apply_tests.rs"]
+mod tests;

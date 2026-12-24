@@ -1125,6 +1125,17 @@ pub fn expand_multi_drop(sql: &str) -> Option<Vec<String>> {
 
 /// The relation a `DROP TABLE` names, or `None` when the statement is malformed.
 pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
+    drop_table_parts(sql).map(|(name, if_exists, _)| (name, if_exists))
+}
+
+/// Whether a `DROP TABLE` of one table ends in `FORCE`: the table goes though
+/// it is not open (`Database::drop_unopened`).
+pub(crate) fn drop_is_forced(sql: &str) -> bool {
+    drop_table_parts(sql).is_ok_and(|(_, _, forced)| forced)
+}
+
+/// [`parse_drop_table`], and whether the statement ends in `FORCE`.
+fn drop_table_parts(sql: &str) -> Result<(String, bool, bool), String> {
     let sql = sql.trim().trim_end_matches(';');
     let upper = sql.to_ascii_uppercase();
     if !upper.starts_with("DROP TABLE") {
@@ -1157,7 +1168,8 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
     }
 
     // The name runs to the first space outside quotes: `"my table"` and
-    // `"s"."t"` whole. After it only `CASCADE` or `RESTRICT` may stand.
+    // `"s"."t"` whole. After it only `CASCADE` or `RESTRICT` may stand, and
+    // `FORCE` last.
     // Anything else was ignored, and `DROP TABLE t junk` dropped `t` where
     // PostgreSQL answers a syntax error (protocheck's wire fuzzer).
     let bytes = rest.as_bytes();
@@ -1192,7 +1204,9 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         }
     }
     let tail = rest[end..].trim();
-    if !(tail.is_empty() || tail.eq_ignore_ascii_case("CASCADE") || tail.eq_ignore_ascii_case("RESTRICT")) {
+    let mut words: Vec<&str> = tail.split_whitespace().collect();
+    let forced = words.pop_if(|last| last.eq_ignore_ascii_case("FORCE")).is_some();
+    if !(words.is_empty() || matches!(words[..], [w] if w.eq_ignore_ascii_case("CASCADE") || w.eq_ignore_ascii_case("RESTRICT"))) {
         return Err(syntax_error_near(tail));
     }
     // An unquoted name cannot start with a digit: `1_pg` is a number and a
@@ -1202,7 +1216,7 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         return Err(syntax_error_near(last));
     }
 
-    Ok((bare_name(name), if_exists))
+    Ok((bare_name(name), if_exists, forced))
 }
 
 /// PostgreSQL's wording for a statement that goes wrong at `text`.
@@ -2191,6 +2205,17 @@ mod tests {
         // Trailing words were ignored and the table dropped.
         assert!(parse_drop_table("DROP TABLE t junk").is_err());
         assert!(parse_drop_table("DROP TABLE IF EXISTS t1  at").is_err());
+        for (sql, forced) in [
+            ("DROP TABLE t FORCE", Some(true)),
+            ("drop table if exists t cascade force;", Some(true)),
+            ("DROP TABLE t CASCADE", Some(false)),
+            ("DROP TABLE force", Some(false)),
+            ("DROP TABLE t FORCE CASCADE", None),
+            ("DROP TABLE t FORCE FORCE", None),
+        ] {
+            assert_eq!(parse_drop_table(sql).is_ok(), forced.is_some(), "{sql}");
+            assert_eq!(drop_is_forced(sql), forced == Some(true), "{sql}");
+        }
         assert!(parse_drop_table("DROP TABLE IF EXISTS 1_pg").is_err());
         assert!(parse_drop_table("DROP TABLE IF t").is_err());
         // A control byte or symbol inside an unquoted name: the lock set

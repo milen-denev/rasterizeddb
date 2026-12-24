@@ -10,7 +10,9 @@ mod opening_tests;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
-pub(crate) use prepared::{prepared_gate, prepared_in};
+mod prepared_held;
+#[cfg(feature = "sharding_2pc")]
+pub(crate) use prepared::{prepared_gate, prepared_in, prepared_line};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -81,6 +83,9 @@ pub mod relation;
 pub mod slots;
 pub mod table_for;
 mod kept_names;
+mod unopened;
+#[cfg(test)]
+mod unopened_tests;
 pub mod reload;
 pub(crate) mod rewrite;
 pub(crate) mod block_ddl;
@@ -1678,6 +1683,9 @@ pub struct Database {
     /// serviced by (docs/partitioning.md §7.3): inert until a partition
     /// opens, then one task, whatever the partition count.
     partition_maintenance: StdArc<crate::core::partition::maintenance::Scheduler>,
+    /// The tables of the catalogue left closed, each of which holds back the
+    /// forgetting of transactions' outcomes (`unopened`).
+    unopened: parking_lot::Mutex<unopened::Unopened>,
     pub db_io_pointers: Arc<DbStorageProvider>,
     pub db_io_rows: Arc<DbStorageProvider>,
     pub db_io_schema: Arc<DbStorageProvider>,
@@ -2099,6 +2107,12 @@ impl Database {
             status.copy_to(&backups);
         }
         let transactions = StdArc::new(TransactionManager::new(status));
+        // Prepared transactions whole again, with their savepoints, before
+        // anything asks how an id ended.
+        #[cfg(feature = "sharding_2pc")]
+        if !in_memory {
+            prepared::settle_at_open(location, &transactions);
+        }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
         // opens, the copies of a block that did not commit put back, and the
         // tables it created named, to drop once the database is open.
@@ -2169,6 +2183,10 @@ impl Database {
         // Left closed with files in a directory: no copy of them was looked at.
         #[cfg(feature = "storage_pools")]
         let mut unopened: Vec<String> = Vec::new();
+        // Every table left closed below, whatever for: what its files hold is
+        // not known, and must not be forgotten past.
+        let mut not_open = unopened::Unopened::default();
+        let partition_maintenance = crate::core::partition::maintenance::Scheduler::new();
         for (table_name, clusters) in tables_names {
             // First, ahead of the reap, the backend check, `seed_in` and
             // `Table::new`: each of those would create `<name>*` files, and a
@@ -2223,6 +2241,7 @@ impl Database {
             // Opening it anyway would answer that query with no rows, which is
             // the same shape as an empty table and reads as data loss.
             if !backend_is_openable(&storage, &kv_stores, &table_name) {
+                not_open.hold(&table_name, &transactions, &partition_maintenance);
                 #[cfg(feature = "storage_pools")]
                 if storage.is_waiting(&table_name) {
                     unopened.push(table_name);
@@ -2278,6 +2297,7 @@ impl Database {
                     "table '{}' is left unopened: its schema could not be read",
                     table_name
                 );
+                not_open.hold(&table_name, &transactions, &partition_maintenance);
                 continue;
             }
             // A ledger table or vault this process cannot guard stays closed:
@@ -2286,6 +2306,7 @@ impl Database {
             // past every stamp the chain holds before a new row is stamped.
             if let Err(e) = crate::core::ledger_hooks::check_open(&table.schema) {
                 error!("table '{}' is left unopened: {}", table_name, e);
+                not_open.hold(&table_name, &transactions, &partition_maintenance);
                 continue;
             }
             if table.schema.special.is_special() && !in_memory {
@@ -2320,6 +2341,7 @@ impl Database {
                         incompat::COMPOSITE_FOREIGN_KEY_V1,
                         e
                     );
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
                     continue;
                 }
                 if let Err(e) = incompat::fence_numeric_own_scale(std::path::Path::new(location), &table.schema.fields) {
@@ -2330,6 +2352,7 @@ impl Database {
                         incompat::NUMERIC_OWN_SCALE_V1,
                         e
                     );
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
                     continue;
                 }
                 // A column that compresses, the same way (`core::compression`).
@@ -2341,6 +2364,7 @@ impl Database {
                         incompat::COMPRESSED_VALUES_V1,
                         e
                     );
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
                     continue;
                 }
             }
@@ -2412,7 +2436,8 @@ impl Database {
             name_claims: DashMap::with_hasher(ahash::RandomState::new()),
             kept_names: tokio::sync::OnceCell::new(),
             partition_ddl: tokio::sync::Mutex::new(()),
-            partition_maintenance: crate::core::partition::maintenance::Scheduler::new(),
+            partition_maintenance,
+            unopened: parking_lot::Mutex::new(not_open),
             db_io_pointers: io_pointers,
             db_io_rows: io_rows,
             db_io_schema: io_schema,
@@ -2461,6 +2486,9 @@ impl Database {
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // Nobody else has asked for a lock yet.
+        #[cfg(feature = "sharding_2pc")]
+        database.retake_prepared_locks();
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);
@@ -3440,6 +3468,7 @@ impl Database {
         // nothing and report a clean drop over a table still on disk.
         pool_forget(&self.storage, table_name);
         self.forget_seed(table_name);
+        self.settle_unopened(table_name).await;
 
         // A shadow table is storage the engine created to back a JSON column,
         // owned by the parent's column rather than by the user. Nothing will
@@ -3452,9 +3481,13 @@ impl Database {
                     continue;
                 }
                 // A shadow can itself hold JSON columns, so this walks the chain.
-                if let Err(e) =
-                    Box::pin(self.drop_table_to_depth(&json.shadow_table, depth + 1, false)).await
-                {
+                let shadow = json.shadow_table.as_str();
+                let dropped = match self.has_table(shadow) {
+                    true => Box::pin(self.drop_table_to_depth(shadow, depth + 1, false)).await,
+                    // Nothing else would let go of what it holds.
+                    false => Box::pin(self.drop_unopened(shadow, false)).await,
+                };
+                if let Err(e) = dropped {
                     // The parent is already gone; failing here would report a
                     // drop that did happen as one that did not.
                     error!(
@@ -3484,6 +3517,9 @@ impl Database {
     /// was not retired, goes back as it was.
     async fn put_back_after_failed_drop(&self, table_name: &str, table: Arc<Table<DbStorageProvider>>) {
         if table.is_retired() && !table_for::lock_exempt(table_name) {
+            // The one instance goes before the next registers, or the name
+            // is noted as left unopened: nothing is forgotten in between.
+            let _forget_pause = self.transactions.forget_pause();
             drop(table);
             self.reopen_fresh(table_name).await;
         } else {
@@ -3873,6 +3909,8 @@ impl Database {
                 old_name, new_name, e
             );
             drop(table.take());
+            // Its row and its files are still there.
+            self.left_unopened(old_name);
             self.take_table(old_name);
             self.open_renamed_table(new_name).await;
             return Ok(());
@@ -3913,6 +3951,8 @@ impl Database {
                 );
                 self.hold_intent(old_name, new_name);
                 drop(table.take());
+                // A restart may find the old row again, and open its files.
+                self.left_unopened(old_name);
                 self.take_table(old_name);
                 self.open_renamed_table(new_name).await;
                 return Err(e);
@@ -4500,6 +4540,7 @@ impl Database {
                 self.swap_instance(table_name, Arc::new(restored));
             } else {
                 // Absent, not the retired instance.
+                self.left_unopened(table_name);
                 self.take_table(table_name);
                 // Both copies unreadable, or the placement would not go back.
                 // Nothing to publish, and saying so is the only honest answer —
@@ -4817,6 +4858,7 @@ impl Database {
         // an empty plain table, and create `<name>*` files for it.
         if let Err(e) = self.refuse_partitioned(new_name, "reopening a renamed table") {
             error!("renamed table '{}' is left unopened: {}", new_name, e);
+            self.left_unopened(new_name);
             return;
         }
         let seed = seed_in(
@@ -4833,11 +4875,13 @@ impl Database {
                 "renamed table '{}' is left unopened: its schema could not be read",
                 new_name
             );
+            self.left_unopened(new_name);
             return;
         }
         table.scope_cache_to_database(self.id);
         table.enable_versioning(self.transactions.clone());
         self.install_table(new_name.to_string(), Arc::new(table));
+        self.settle_unopened(new_name).await;
     }
     /// Writes the catalogue row that makes a table enumerable on the next open.
     ///

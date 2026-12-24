@@ -331,7 +331,7 @@ Tests:
   - planned-stop: each node in turn, the leader first, stopped with
     `SIGTERM` and started again under load; clients of the others see no
     error;
-  - leader mode: leader-replicates, leader-failover;
+  - leader mode: leader-replicates, leader-failover, leader-prepared;
   - witness-failover: primary + standby + witness, failover in about 2 s
     and handback in about 3.5 s, `/readyz` on the serving leader only;
   - leader-snapshot and certified-snapshot: a follower down while the log

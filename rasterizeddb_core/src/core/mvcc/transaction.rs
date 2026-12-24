@@ -1716,6 +1716,98 @@ impl TransactionManager {
             .any(|id| inner.wrote.contains(id))
     }
 
+    /// Prepares `tx` (PostgreSQL's `PREPARE TRANSACTION`): its outcome
+    /// recorded `0b11` and made durable, the transaction left running and
+    /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
+    /// run or after a restart (sharding-plan.md B5).
+    ///
+    /// Answers the savepoints still in it, which are recorded prepared with
+    /// it (and the ones rolled back, aborted). Their rows carry their own
+    /// ids, and what ties those to `tx` is only in memory: the caller writes
+    /// them down with the transaction, and the next open hands them back
+    /// ([`Self::adopt_prepared`]). Not only a block with a `SAVEPOINT` has
+    /// them: an `UPDATE` or `DELETE` of several rows runs in one of its own.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn prepare(&self, tx: TxId) -> std::io::Result<Vec<TxId>> {
+        let (live, rolled_back): (Vec<TxId>, Vec<TxId>) = {
+            let inner = self.inner.read();
+            if !inner.running.contains(&tx) {
+                return Err(std::io::Error::other(format!("transaction {tx} is not running")));
+            }
+            Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
+        };
+        self.status.record_prepared_family(&live, &rolled_back);
+        // Not `flush`: another session's commit may have staged these records
+        // since and left their sync for later, and `flush` would then return
+        // at once. A power loss would find the line without the outcomes.
+        self.status.flush_all()?;
+        Ok(live.into_iter().filter(|id| *id != tx).collect())
+    }
+
+    /// Settles the transactions found prepared at open, before anything
+    /// reads a row: `families`, each a transaction and its savepoints as
+    /// [`Self::prepare`] answered them, are every one that was written down
+    /// under a global id. Answers how each stands, in their order:
+    /// `InProgress` for one that is still to be decided.
+    ///
+    /// - One still to be decided is one transaction again: its savepoints
+    ///   resolve through it.
+    /// - One whose outcome reached the disk for some of its ids alone (a
+    ///   crash between a commit's record and its savepoints') gets it for
+    ///   all of them. A commit wins over an abort, since an abort is never
+    ///   followed by a commit.
+    /// - A prepared id in none of them was being prepared when the server
+    ///   stopped: its client was not answered, and nothing can name it to
+    ///   end it. Aborted.
+    ///
+    /// Not to be called when the global ids could not be read: every prepared
+    /// id then stays as it is, running.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn adopt_prepared(&self, families: &[(TxId, Vec<TxId>)]) -> std::io::Result<Vec<TxOutcome>> {
+        let mut inner = self.inner_write();
+        let mut nameless: BTreeSet<TxId> = self.status.prepared_at_open().iter().copied().collect();
+        let mut stands = Vec::with_capacity(families.len());
+        for (root, savepoints) in families {
+            let ids = || std::iter::once(root).chain(savepoints);
+            for id in ids() {
+                nameless.remove(id);
+            }
+            let ended: Vec<TxOutcome> = ids().map(|id| self.status.outcome(*id)).filter(|o| *o != TxOutcome::InProgress).collect();
+            let outcome = if ended.contains(&TxOutcome::Committed) {
+                TxOutcome::Committed
+            } else if !ended.is_empty() {
+                TxOutcome::Aborted
+            } else {
+                TxOutcome::InProgress
+            };
+            stands.push(outcome);
+            if outcome == TxOutcome::InProgress {
+                for id in savepoints {
+                    inner.parent.insert(*id, *root);
+                }
+                if !savepoints.is_empty() {
+                    inner.children.insert(*root, savepoints.clone());
+                }
+                continue;
+            }
+            for id in ids() {
+                if self.status.outcome(*id) == TxOutcome::InProgress {
+                    self.status.record(*id, outcome);
+                }
+                Self::forget_retired(&mut inner, *id);
+            }
+        }
+        for id in nameless {
+            log::warn!("transaction {id} was being prepared when the server stopped, and has no name to end it by: rolled back");
+            self.status.record(id, TxOutcome::Aborted);
+            Self::forget_retired(&mut inner, id);
+        }
+        self.publish_savepoints(&inner);
+        drop(inner);
+        self.status.flush_all()?;
+        Ok(stands)
+    }
+
     /// Ends `tx` successfully.
     ///
     /// The durable record is written **before** the transaction leaves the
@@ -1723,19 +1815,6 @@ impl TransactionManager {
     /// excludes `tx` from `running` — and so consults the status log — in the
     /// window before the log says it committed, and would read its rows as
     /// aborted.
-    /// Prepares `tx` (PostgreSQL's `PREPARE TRANSACTION`): its outcome
-    /// recorded `0b11` and made durable, the transaction left running and
-    /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
-    /// run or after a restart (sharding-plan.md B5).
-    #[cfg(feature = "sharding_2pc")]
-    pub fn prepare(&self, tx: TxId) -> std::io::Result<()> {
-        if !self.inner.read().running.contains(&tx) {
-            return Err(std::io::Error::other(format!("transaction {tx} is not running")));
-        }
-        self.status.record_prepared(tx);
-        self.status.flush()
-    }
-
     pub fn commit(&self, tx: TxId) {
         // An aborted transaction never becomes committed: its versions were
         // given up (and others may have written over them), and recording a
@@ -1747,13 +1826,30 @@ impl TransactionManager {
             self.signal_ended();
             return;
         }
-        self.status.record(tx, TxOutcome::Committed);
+        self.record_commit(tx);
         self.committed.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
         self.retire_family(tx);
         self.signal_ended();
         self.maybe_settle();
+    }
+
+    /// Records `tx` committed, and with it, as one record, the outcomes of
+    /// its savepoints: their rows carry their own ids, and what ties those to
+    /// `tx` is only in memory.
+    fn record_commit(&self, tx: TxId) {
+        let family: Option<(Vec<TxId>, Vec<TxId>)> = {
+            let inner = self.inner.read();
+            // The usual transaction opened none.
+            inner.children.get(&tx).is_some_and(|kids| !kids.is_empty()).then(|| {
+                Self::collect_family(&inner, tx).into_iter().partition(|id| !inner.rolled_back.contains(id))
+            })
+        };
+        match family {
+            Some((live, rolled_back)) => self.status.record_committed_family(&live, &rolled_back),
+            None => self.status.record(tx, TxOutcome::Committed),
+        }
     }
 
     /// Ends `tx` without effect. Its versions stay on disk until vacuumed, but
@@ -3037,6 +3133,34 @@ mod savepoint_durability {
         m.abort(tx);
         m.commit(tx);
         assert_eq!(m.outcome(tx), TxOutcome::Aborted);
+    }
+
+    /// Another session's flush may come right after a commit is recorded, and
+    /// the server may stop right after that flush: the savepoints' outcomes
+    /// are on disk with the commit, or their rows would be missing from it.
+    #[test]
+    fn a_flush_never_writes_a_commit_without_its_savepoints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status");
+        let copy = dir.path().join("copy");
+        let m = std::sync::Arc::new(TransactionManager::new(StatusLog::open(&path).expect("open")));
+        let outer = m.begin();
+        let kept = m.begin_savepoint(outer);
+        let nested = m.begin_savepoint(kept);
+        let undone = m.begin_savepoint(outer);
+        m.rollback_savepoint(undone);
+        let (at, to, flusher) = (path.clone(), copy.clone(), std::sync::Arc::downgrade(&m));
+        super::commit_test_hooks::after_record(&m, outer, move || {
+            flusher.upgrade().expect("the manager").flush().expect("flush");
+            std::fs::copy(&at, &to).expect("copy");
+        });
+        m.commit(outer);
+
+        let after = StatusLog::open(&copy).expect("reopen");
+        assert_eq!(after.outcome(outer), TxOutcome::Committed);
+        assert_eq!(after.outcome(kept), TxOutcome::Committed);
+        assert_eq!(after.outcome(nested), TxOutcome::Committed);
+        assert_ne!(after.outcome(undone), TxOutcome::Committed);
     }
 
     #[test]
