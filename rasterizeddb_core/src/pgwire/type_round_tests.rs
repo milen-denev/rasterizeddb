@@ -102,6 +102,9 @@ async fn an_array_of_an_enum_goes_by_the_labels_order() {
         ("SELECT greatest('{sad}'::mood[], '{happy}'::mood[])", "{happy}"),
         ("SELECT id FROM ta WHERE a > ARRAY[e::text]::mood[] ORDER BY id", "1 / 2"),
         ("SELECT id FROM ta WHERE 'sad' < ANY (ARRAY[e::text]::mood[]) ORDER BY id", "1 / 3 / 5"),
+        // The array's cast is its elements', and gives a bare constant its type.
+        ("SELECT 'sad' < ANY ('{happy}'::mood[]), 'sad' < ANY (ARRAY['happy']::mood[]), '10' < ANY ('{9}'::int[])", "t|t|f"),
+        ("SELECT id FROM ta WHERE 1 = ANY (ARRAY[id * 0.6]::int[]) ORDER BY id", "1 / 2"),
         ("SELECT id FROM ta WHERE 'sad' < ALL (ARRAY[a, a]) AND id < 4", "3"),
         ("SELECT a, count(*) FROM ta GROUP BY a ORDER BY a", "{sad}|1 / {sad,happy}|1 / {ok}|1 / {happy,sad}|1 / NULL|1"),
         ("SELECT DISTINCT a FROM ta ORDER BY a", "{sad} / {sad,happy} / {ok} / {happy,sad} / NULL"),
