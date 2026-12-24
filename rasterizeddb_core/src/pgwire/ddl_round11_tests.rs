@@ -206,3 +206,63 @@ async fn numeric_double_time_and_bytea_place_rows() {
     ])
     .await;
 }
+
+/// A table is attached by its columns' names, and must hold its rows to the
+/// parent's NOT NULL and CHECKs; the parent's keys are made in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_may_have_its_columns_in_another_order() {
+    in_order(&[""], &[
+        ("create table p (a int, b text, c numeric) partition by range (a)", ""),
+        ("create table q1 (b text, a int)", ""),
+        ("create table q2 (b text, a int, c numeric, d int)", ""),
+        ("create table q3 (b text, a bigint, c numeric)", ""),
+        ("create table q4 (c numeric, b text, a int)", ""),
+        ("create table q5 (a int, b text, c numeric(5,2))", ""),
+        ("alter table p attach partition q1 for values from (0) to (10)", "!42804 child table is missing column \"c\""),
+        ("alter table p attach partition q2 for values from (0) to (10)", "!42804 table \"q2\" contains column \"d\" not found in parent \"p\""),
+        ("alter table p attach partition q3 for values from (0) to (10)", "!42804 child table \"q3\" has different type for column \"a\""),
+        ("alter table p attach partition q5 for values from (0) to (10)", "!42804 child table \"q5\" has different type for column \"c\""),
+        ("insert into q4 values (1.5, 'x', 1)", ""),
+        ("alter table p attach partition q4 for values from (0) to (10)", ""),
+        ("create table q6 partition of p for values from (10) to (20)", ""),
+        ("select * from p", "1|x|1.5"),
+        ("insert into p values (2, 'y', 2.5) returning *", "2|y|2.5"),
+        ("insert into p values (3, 'z', 3.5), (13, 'w', 13.5) returning *", "3|z|3.5 / 13|w|13.5"),
+        ("insert into p values (4)", ""),
+        ("insert into p select 5, 'v', 5.5 returning p.*", "5|v|5.5"),
+        ("insert into p select g, 'n' || g, g from generate_series(8, 11) g", ""),
+        ("update p set c = c + 1 where a = 2 returning *", "2|y|3.5"),
+        ("update p set c = c + 1 where a = 13 returning *, a + 1", "13|w|14.5|14"),
+        ("update p set a = 12 where a = 4 returning a, p.*", "12|12|NULL|NULL"),
+        ("delete from p where a = 3 returning *", "3|z|3.5"),
+        ("delete from p where a in (13, 5) returning *", "5|v|5.5 / 13|w|14.5"),
+        ("select * from p where a = 2", "2|y|3.5"),
+        ("select p from p where a = 2", "(2,y,3.5)"),
+        ("select * from p order by a", "1|x|1.5 / 2|y|3.5 / 8|n8|8 / 9|n9|9 / 10|n10|10 / 11|n11|11 / 12|NULL|NULL"),
+        ("select * from q4 order by a", "1.5|x|1 / 3.5|y|2 / 8|n8|8 / 9|n9|9"),
+        ("select count(*), sum(c) from p where a < 10", "4|22.0"),
+        ("alter table p add e int default 7", ""),
+        ("select * from p where a = 1", "1|x|1.5|7"),
+        ("insert into p values (6, 's', 6, 6) returning *", "6|s|6|6"),
+        ("select * from q4 where a = 6", "6|s|6|6"),
+        ("update p set c = o.x from (values (6, 60)) o(k, x) where p.a = o.k returning p.*", "6|s|60|6"),
+        ("delete from p using (values (6)) o(k) where p.a = o.k returning p.*, o.k", "6|s|60|6|6"),
+        ("create table pbp (a int primary key, b int check (b > 0)) partition by range (a)", ""),
+        ("create table pb1 (b int, a int)", ""),
+        ("insert into pb1 values (1,1),(2,1)", ""),
+        ("alter table pbp attach partition pb1 for values from (0) to (10)", "!42804 column \"a\" in child table \"pb1\" must be marked NOT NULL"),
+        ("alter table pb1 alter a set not null", ""),
+        ("alter table pbp attach partition pb1 for values from (0) to (10)", "!42804 child table is missing constraint \"pbp_b_check\""),
+        ("alter table pb1 add constraint pbp_b_check check (b > 0)", ""),
+        ("delete from pb1 where b = 2", ""),
+        ("alter table pbp attach partition pb1 for values from (0) to (10)", ""),
+        ("insert into pbp values (1, 3)", "!23505 duplicate key value violates unique constraint \"pb1_pkey\""),
+        ("insert into pbp values (2, 3) on conflict (a) do update set b = 9", ""),
+        ("insert into pbp values (2, 3) on conflict (a) do update set b = 9 returning *", "2|9"),
+        ("insert into pbp values (3, 0)", "!23514 new row for relation \"pb1\" violates check constraint \"pbp_b_check\""),
+        ("alter table pbp detach partition pb1", ""),
+        ("alter table pbp attach partition pb1 for values from (0) to (10)", ""),
+        ("select * from pbp order by a", "1|1 / 2|9"),
+    ])
+    .await;
+}

@@ -89,6 +89,15 @@ Above the engine, as views are (`rql::declared_partitions`,
   `UPDATE` or `DELETE` over several partitions reads each of them as of its
   own turn, unless the statement also reads the table itself, in a subquery
   for example. Then the whole statement reads the table as it was before it.
+- `ATTACH PARTITION` matches the columns by name: the table must have the
+  parent's columns with the same types, in any order, and no other (`42804`).
+  An analytics table asks for the same order too. The table must have the
+  parent's `NOT NULL`s and `CHECK`s (`42804`; a `CHECK` is found by what it
+  says, not by its name). The parent's primary key and unique keys are made in
+  the table when it does not have them, and duplicate rows refuse the statement
+  (`23505`). `RETURNING *` of an `UPDATE … FROM` or `DELETE … USING` is refused
+  (`0A000`) when a partition it writes has another column order; name the
+  columns.
 - `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
   while its rows are checked against the bound. Making or attaching a
   partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`
