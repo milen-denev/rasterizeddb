@@ -331,7 +331,7 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
         .next()
         .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()) && w.contains('/'));
     let day_before = |date: &[&str]| {
-        matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/']) && whole_date(date))
+        matches!(date, [day] if to_a_zone && text.starts_with(*day) && day.contains(['-', '/', '.']) && whole_date(date))
     };
     // `2024-183 1000 Europe/Sofia`: a year and its day, not twenty past eight
     // with an offset.
@@ -341,7 +341,7 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
         let mut rest = word;
         if let Some(at) = word.find('t')
             && word[..at].len() >= 6
-            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/".contains(&b))
+            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/.".contains(&b))
             && word[at + 1..].starts_with(|c: char| c.is_ascii_digit())
         {
             parts.date.push(&word[..at]);

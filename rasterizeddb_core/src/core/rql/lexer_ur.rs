@@ -267,6 +267,9 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => {
+            if crate::core::value_codec::number_for_a_date(db_type, value_str) {
+                return None;
+            }
             // Doubled quotes are collapsed here, exactly as they are for
             // `STRING` below and in the `INSERT` path: a quote inside the
             // literal is written doubled, and `encode_literal` only strips the

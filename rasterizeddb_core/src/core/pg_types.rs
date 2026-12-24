@@ -746,7 +746,8 @@ pub fn parse_date(text: &str) -> Option<i32> {
 /// A date in the other spellings PostgreSQL's `date_in` reads, under the
 /// `MDY` order every session here has: `Jan 2 2024`, `2 January 2024`,
 /// `January 2, 2024`, `2024-Jan-02`, `20240102`, `240102`, `1/2/2024`,
-/// `2024/1/2` and `2024-002` (the day of the year). A year between marks has
+/// `2024/1/2`, `2024.1.2` and `2024-002`, `2024/002`, `2024.002` (the day of
+/// the year, whose 366th is the next year's first in a year of 365). A year between marks has
 /// four digits: how a short one is filled up is not a guess to make here. A
 /// time after it is dropped,
 /// as [`parse_iso_date`] drops one.
@@ -808,7 +809,13 @@ pub(crate) fn parse_written_date(text: &str) -> Option<i32> {
             (y, number(&rest[..2], 2)?, number(&rest[2..], 2)?)
         }
         [one] => {
-            let parts: Vec<&str> = one.split(['-', '/']).collect();
+            // One mark throughout where it is a dot. The MySQL and SQL Server
+            // protocols read a dot by rules of their own.
+            let dotted = one.contains('.');
+            if dotted && (one.contains(['-', '/']) || crate::core::statement_clock::front_end()) {
+                return None;
+            }
+            let parts: Vec<&str> = one.split(['-', '/', '.']).collect();
             match parts.as_slice() {
                 [a, b, c] => match named(a, b, c) {
                     Some(found) => found,
@@ -818,10 +825,12 @@ pub(crate) fn parse_written_date(text: &str) -> Option<i32> {
                     },
                 },
                 // The day of the year.
-                [a, b] if b.len() == 3 && one.contains('-') => {
+                [a, b] if b.len() == 3 => {
                     let (y, nth) = (year(a)?, number(b, 3)?);
                     let first = days_from_civil(y, 1, 1);
-                    if nth < 1 || first + nth > days_from_civil(y + 1, 1, 1) {
+                    // PostgreSQL counts to 366 in every year.
+                    let past = first + nth > days_from_civil(y + 1, 1, 1);
+                    if !(1..=366).contains(&nth) || (past && crate::core::statement_clock::front_end()) {
                         return None;
                     }
                     return i32::try_from(first + nth - 1 - PG_EPOCH_DAYS as i64).ok();
@@ -890,12 +899,33 @@ pub fn format_date(bytes: &[u8]) -> Option<String> {
     Some(crate::core::value_codec::format_day(days as i64 + PG_EPOCH_DAYS as i64))
 }
 
+/// The time of day in a text of several words, when it is the word after a
+/// date and nothing but an era follows it. Any other such text is taken apart
+/// by `date_input::read_clock`: `Mon 10:00` is no time.
+fn clock_after_day(text: &str) -> Option<&str> {
+    let mut words = text.split(' ');
+    let (day, clock) = (words.next()?, words.next()?);
+    // What the MySQL and SQL Server protocols take is theirs to say.
+    if crate::core::statement_clock::front_end() {
+        return Some(clock);
+    }
+    let ends = match (words.next(), words.next()) {
+        (None, _) => true,
+        (Some(era), None) => era.eq_ignore_ascii_case("BC") || era.eq_ignore_ascii_case("AD"),
+        _ => false,
+    };
+    let is_day = day.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
+        && (parse_iso_date(day).is_some() || parse_written_date(day).is_some());
+    (ends && is_day).then_some(clock)
+}
+
 /// Parses `HH:MM[:SS[.ffffff]]` into microseconds since midnight.
 pub fn parse_time(text: &str) -> Option<i64> {
     let text = text.trim();
     // Tolerate a full timestamp, taking its time of day.
     let clock = if text.contains(' ') {
-        text.split(' ').nth(1)?
+        // An empty one is no time as it stands, so the words are read below.
+        clock_after_day(text).unwrap_or("")
     } else if text.len() > 10 && text.as_bytes().get(10) == Some(&b'T') {
         &text[11..]
     } else {
@@ -983,7 +1013,7 @@ fn session_offset_at(text: &str, micros: i64) -> Option<i32> {
 pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     let clock = if text.contains(' ') {
-        text.split(' ').nth(1)?
+        clock_after_day(text).unwrap_or("")
     } else {
         text
     };
@@ -991,7 +1021,11 @@ pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
     let (micros, zone) = match parse_clock(body) {
         Some((_, true)) => return None,
         // A zone may be a word of its own (`2024-07-01 10:00 Europe/Sofia`).
-        Some((micros, false)) if zone.is_some() || text.split_ascii_whitespace().count() < 3 => (micros, zone),
+        Some((micros, false))
+            if zone.is_some() || !crate::core::statement_clock::front_end() || text.split_ascii_whitespace().count() < 3 =>
+        {
+            (micros, zone)
+        }
         _ => {
             let (micros, east) = crate::core::date_input::read_clock(text)?;
             (micros, east.and_then(|east| i32::try_from(east).ok()))
