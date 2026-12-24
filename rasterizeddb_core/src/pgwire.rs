@@ -15441,6 +15441,11 @@ where
         && crate::core::rql::functions::has_functions(database)
         && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "CREATE")
         && matches!(crate::core::rql::views::table_ddl(stmt), Some(crate::core::rql::views::TableDdl::Create { .. }));
+    let over_temporaries = match makes_table && !resolved {
+        true => Box::pin(temp_tables::with_bodies_over(database, state, stmt)).await,
+        false => None,
+    };
+    let stmt = over_temporaries.as_deref().unwrap_or(stmt);
     let put_in = match sequence_role {
         Some(role) if makes_table => put_in_view_calls(database, state, stmt, Some(role), &view_marks).await,
         Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,

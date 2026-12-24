@@ -495,3 +495,29 @@ async fn a_field_of_a_row_a_with_item_returns() {
     let sql = "WITH w AS (DELETE FROM yw RETURNING yw AS r) SELECT (r).zz FROM w";
     assert_eq!(told(&db, &mut s, sql, "CM").await, "42703|column \"zz\" not found in data type yw");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_over_a_function_that_reads_a_temporary_table() {
+    let (db, mut s) = with_roles().await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE yhid (x INT)",
+            "INSERT INTO yhid VALUES (1), (2)",
+            "CREATE FUNCTION yhf() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM yhid $$",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    // (No right on the permanent one.)
+    assert_eq!(told(&db, &mut s, "CREATE TEMP TABLE yr0 AS SELECT yhf() AS n", "C").await, "42501");
+    all(
+        &db,
+        &mut s,
+        &["CREATE TEMP TABLE yhid (x INT)", "INSERT INTO yhid VALUES (5)", "CREATE TEMP TABLE yr1 AS SELECT yhf() AS n"],
+    )
+    .await;
+    let rows = super::feature_round_tests::q(&db, &mut s, "SELECT n FROM yr1").await.unwrap();
+    assert_eq!(rows, [[Some("1".to_string())]]);
+}

@@ -173,6 +173,8 @@ where
     let sql = create.template.replacen("{}", &crate::core::rql::views::quote_ident(&real), 1);
     // A `… AS` reads its query's relations: with the role's privileges, asked
     // here since the statement path asks no internal DDL for them.
+    let over_bodies = with_bodies_over(database, state, &sql).await;
+    let sql = over_bodies.unwrap_or(sql);
     if super::policy_paths::held_role(state)
         && let Some(ctas) = crate::core::rql::ctas::parse(&sql)
     {
@@ -264,6 +266,30 @@ pub(super) fn of_a_called_body(temps: &[TempTable]) -> std::borrow::Cow<'_, [Tem
         true => temps.iter().filter(|t| t.on_commit != OnCommit::Transition).cloned().collect::<Vec<_>>().into(),
         false => temps.into(),
     }
+}
+
+/// `sql`, a `CREATE TABLE … AS`, with the bodies of the functions its query
+/// calls put in, where one of them reads a temporary table: the role is asked
+/// for what they read then, and not for the permanent table of the name.
+/// `None` where none does, or the role may not read all of it.
+pub(super) async fn with_bodies_over(database: &Arc<Database>, state: &SessionState, sql: &str) -> Option<String> {
+    use crate::core::rql::functions;
+    if state.temp_tables.is_empty()
+        || !super::policy_paths::held_role(state)
+        || !functions::has_functions(database)
+        || state.temp_tables.iter().any(|t| t.on_commit == OnCommit::Transition)
+    {
+        return None;
+    }
+    let query = crate::core::rql::ctas::parse(sql)?.query;
+    let at = sql.rfind(&query)?;
+    let role = Some(state.principal.name.as_str());
+    let inlined = Box::pin(functions::inline_calls(database, &query, state.current_tx(), role, true)).await.ok()??;
+    let text = rewrite(&state.temp_tables, &inlined)?;
+    if Box::pin(super::privilege_statements::check(database, state, &text)).await.is_some() {
+        return None;
+    }
+    Some(format!("{}{text}{}", &sql[..at], &sql[at + query.len()..]))
 }
 
 /// `sql` with each reference to one of the session's temporary tables
