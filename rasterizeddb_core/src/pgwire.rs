@@ -10322,6 +10322,15 @@ where
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),
     };
+    // A number as a condition, which each reader words its own way (42804).
+    let numbered = match sqlstate {
+        "42601" | "42703" | "0A000" | "XX000" => crate::core::rql::boolean_constants::number_as_condition(&state.error_text, message),
+        _ => None,
+    };
+    let (sqlstate, message) = match &numbered {
+        Some(worded) => ("42804", worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message
@@ -13902,6 +13911,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::one_locking_clause(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT * FROM unnest(a, b)`, both headed `unnest`.
+    if let Some(text) = crate::core::rql::table_functions::unnest_heads(&stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // `(SELECT … FROM LATERAL (…) x)` (`sql_scan::first_laterals`).
     if let Some(text) = crate::core::sql_scan::first_laterals(&stmt) {
         stmt = Cow::Owned(text);
@@ -14608,6 +14621,11 @@ where
         if let Some((code, message)) = crate::core::rql::wire_types::refusal(database, stmt, &real) {
             return fail_statement(state, stream, code, &message).await;
         }
+        if let Some(message) = crate::core::rql::assignment::number_for_boolean(database, stmt, &real)
+            && !converts_on_assignment(state)
+        {
+            return fail_statement(state, stream, "42804", &message).await;
+        }
     }
     // The operator's deny-list and the features off for this database
     // (licensed hook; nothing is checked by default), before anything else
@@ -15107,12 +15125,20 @@ where
     }
     let stmt = spared.as_deref().unwrap_or(stmt);
     // `(SELECT max(t.id) FROM u)` over `t` (`rql::outer_aggregates`).
-    if !resolved
-        && !state.view_internal
-        && let Some(message) = crate::core::rql::outer_aggregates::refused_in(database, stmt)
-    {
-        return fail_statement(state, stream, "0A000", &message).await;
+    let of_groups = if resolved || state.view_internal {
+        None
+    } else {
+        let temps = &state.temp_tables;
+        let real = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.clone());
+        match crate::core::rql::outer_aggregates::rewrite_in(database, stmt, &real) {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    };
+    if of_groups.is_some() {
+        crate::core::rql::prepared::note_rewritten();
     }
+    let stmt = of_groups.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")

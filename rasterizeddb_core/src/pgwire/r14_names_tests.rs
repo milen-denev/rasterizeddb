@@ -178,3 +178,150 @@ async fn a_clause_over_a_tables_rows_is_taken() {
     )
     .await;
 }
+
+/// A condition is a boolean: a number is refused by the clause it stands in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_is_no_condition() {
+    let (db, mut s) = with_tables("").await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT id FROM rt WHERE (3)", "42804", "argument of WHERE must be type boolean, not type integer"),
+            ("SELECT id FROM rt WHERE 1", "42804", "argument of WHERE must be type boolean, not type integer"),
+            ("SELECT id FROM rt WHERE (VALUES (3))", "42804", "argument of WHERE must be type boolean, not type integer"),
+            ("SELECT id FROM rt WHERE v = 10 AND 1", "42804", "argument of AND must be type boolean, not type integer"),
+            ("SELECT id FROM rt WHERE NOT 1", "42804", "argument of NOT must be type boolean, not type integer"),
+            ("SELECT count(*) FROM rt HAVING 1", "42804", "argument of HAVING must be type boolean, not type integer"),
+        ],
+    )
+    .await;
+}
+
+/// `VALUES` wherever a query may stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_stand_as_a_query() {
+    let (db, mut s) = with_tables("").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT id FROM rt ORDER BY id LIMIT (VALUES (2))", &["1", "2"]),
+            ("SELECT id FROM rt ORDER BY id OFFSET (VALUES (3))", &["4", "5"]),
+            ("SELECT coalesce((VALUES (1)), 2)", &["1"]),
+            ("SELECT id FROM rt WHERE EXISTS (VALUES (1)) ORDER BY id LIMIT 1", &["1"]),
+            ("SELECT id FROM rt WHERE id IN (VALUES (1), (4)) ORDER BY id", &["1", "4"]),
+        ],
+    )
+    .await;
+}
+
+/// The columns of `unnest(a, b)` are both `unnest`, so the name alone is of
+/// neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_arrays_unnested_without_names() {
+    let (db, mut s) = with_tables("").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x'])", &["1,x", "2,NULL"]),
+            ("SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x']) WITH ORDINALITY", &["1,x,1", "2,NULL,2"]),
+            ("SELECT count(*) FROM unnest(ARRAY[1, 2], ARRAY['x'])", &["2"]),
+        ],
+    )
+    .await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT unnest FROM unnest(ARRAY[1, 2], ARRAY[3])", "42702", "column reference \"unnest\" is ambiguous"),
+            ("SELECT * FROM unnest(ARRAY[1, 2], ARRAY[3]) ORDER BY unnest", "42702", "ORDER BY \"unnest\" is ambiguous"),
+            ("CREATE TABLE un AS SELECT * FROM unnest(ARRAY[1], ARRAY[2])", "42701", "column \"unnest\" specified more than once"),
+        ],
+    )
+    .await;
+}
+
+/// A value is refused by its type where a column does not take it, in every
+/// statement that writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_of_another_type_is_not_assigned() {
+    for storage in storages() {
+        let (db, mut s) = with_tables(storage).await;
+        ok(&db, &mut s, &format!("CREATE TABLE av (id INT PRIMARY KEY, v INT, b BOOLEAN, ia INT[], ta TEXT[]){storage}")).await;
+        ok(&db, &mut s, "INSERT INTO av VALUES (1, 1, true, '{1}', '{1}')").await;
+        let array = "column \"ia\" is of type integer[] but expression is of type text[]";
+        let truth = "column \"v\" is of type integer but expression is of type boolean";
+        let number = "column \"b\" is of type boolean but expression is of type integer";
+        all_refused(
+            &db,
+            &mut s,
+            &[
+                ("UPDATE av SET ia = ta", "42804", array),
+                ("UPDATE av SET ia = ARRAY['1']::text[]", "42804", array),
+                ("INSERT INTO av (id, ia) SELECT 9, ta FROM av", "42804", array),
+                ("INSERT INTO av (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = true", "42804", truth),
+                ("INSERT INTO av AS x (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.b", "42804", truth),
+                ("INSERT INTO av (id, b) VALUES (1, true) ON CONFLICT (id) DO UPDATE SET b = 1", "42804", number),
+                ("INSERT INTO av (id, b) VALUES (2, true), (3, 0)", "42804", number),
+                ("INSERT INTO av VALUES (2, 1, (1))", "42804", number),
+                ("INSERT INTO av (id, b) SELECT 9, 1", "42804", number),
+                ("UPDATE av SET b = 0 WHERE id = 1", "42804", number),
+                ("MERGE INTO av USING rt ON av.id = rt.id WHEN MATCHED THEN UPDATE SET b = 1", "42804", number),
+            ],
+        )
+        .await;
+        ok(&db, &mut s, "UPDATE av SET ta = ia, b = '0' WHERE id = 1").await;
+        assert_eq!(cells(&db, &mut s, "SELECT b, ta FROM av").await, ["f,{1}"], "{storage}");
+    }
+}
+
+/// An aggregate in a subquery that reads the outer query's columns alone is
+/// computed over the outer query's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_of_the_outer_query() {
+    for storage in storages() {
+        let (db, mut s) = with_tables(storage).await;
+        ok(&db, &mut s, "CREATE TABLE one (k INT, total INT)").await;
+        ok(&db, &mut s, "INSERT INTO one VALUES (1, 100)").await;
+        all_answer(
+            &db,
+            &mut s,
+            &[
+                ("SELECT (SELECT max(rt.id) FROM one) FROM rt", &["5"]),
+                ("SELECT (SELECT max(v) FROM one) FROM rt", &["50"]),
+                ("SELECT (SELECT count(rt.*) FROM one) FROM rt", &["5"]),
+                ("SELECT (SELECT max(rt.id) FROM one WHERE false) FROM rt", &["NULL"]),
+                ("SELECT g, (SELECT max(rt.id) FROM one WHERE one.k = rt.g) FROM rt GROUP BY g ORDER BY g", &["1,2", "2,NULL", "3,NULL"]),
+                (
+                    "SELECT g, count(*), (SELECT max(rt.id) + one.total FROM one) FROM rt GROUP BY g \
+                     HAVING (SELECT max(rt.id) FROM one) > 2 ORDER BY (SELECT min(rt.v) FROM one) DESC",
+                    &["3,1,105", "2,2,104"],
+                ),
+                ("SELECT g + 1, (SELECT max(rt.id) FROM one) FROM rt GROUP BY g + 1 ORDER BY 1", &["2,2", "3,4", "4,5"]),
+                ("SELECT DISTINCT (SELECT max(rt.id) FROM one) AS m FROM rt GROUP BY g ORDER BY m DESC LIMIT 1", &["5"]),
+                ("SELECT (SELECT max(rt.id + x.k) FROM one) FROM rt JOIN one x ON true", &["6"]),
+                ("SELECT (SELECT max(rt.id) FROM one) FROM rt UNION ALL SELECT 5", &["5", "5"]),
+                ("SELECT (SELECT (SELECT max(z.k) FROM one) FROM one z)", &["1"]),
+                ("SELECT (SELECT max(rt.id) FROM one), sum(count(*)) OVER () FROM rt GROUP BY g ORDER BY 1", &["2,5", "4,5", "5,5"]),
+            ],
+        )
+        .await;
+        ok(&db, &mut s, "CREATE VIEW tops AS SELECT g, (SELECT max(rt.id) FROM one) AS top FROM rt GROUP BY g").await;
+        assert_eq!(cells(&db, &mut s, "SELECT g, top FROM tops ORDER BY g").await, ["1,2", "2,4", "3,5"], "{storage}");
+    }
+    let (db, mut s) = with_tables("").await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT (SELECT max(rt.id) FROM ru), rt.v FROM rt", "42803", "column \"rt.v\" must appear in the GROUP BY clause or be used in an aggregate function"),
+            ("SELECT (SELECT max(rt.id) FROM ru WHERE rt.v = 1) FROM rt", "42803", "subquery uses ungrouped column \"rt.v\" from outer query"),
+            ("SELECT id FROM rt WHERE id = (SELECT max(rt.id) FROM ru)", "42803", "aggregate functions are not allowed in WHERE"),
+            ("UPDATE rt SET v = (SELECT max(rt.id) FROM ru)", "42803", "aggregate functions are not allowed in UPDATE"),
+            ("SELECT (SELECT max(rt.id) FROM ru) FROM rt", "21000", "more than one row returned by a subquery used as an expression"),
+        ],
+    )
+    .await;
+}

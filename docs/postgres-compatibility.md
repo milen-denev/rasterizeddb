@@ -423,7 +423,10 @@ nothing at all, and point lookups improve ~18x.
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
   `NOT` before a boolean column; boolean literals. `ILIKE` matches
-  case-insensitively over ASCII.
+  case-insensitively over ASCII. A number is no condition (`WHERE 1`, 42804),
+  and a `0` or `1` written in a statement is no value for a boolean column
+  (42804): write `true`, `false`, `'0'` or `'1'`. A bound boolean is one. An
+  `INSERT`, `UPDATE` or `MERGE` after a `WITH` still takes the number.
 - **Ordering and paging** — `ORDER BY` with `ASC`/`DESC`, including a sort key
   that is not selected; `LIMIT`; `OFFSET`.
 - **Joins** — `INNER JOIN` and `LEFT JOIN`, any number of relations, with
@@ -719,9 +722,10 @@ their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USIN
 It may be the first item of a subquery's `FROM`.
 
 An aggregate in a subquery that reads outer columns alone (`(SELECT max(t.id)
-FROM u)`) is one of the outer query in PostgreSQL. It is refused here
-(`0A000`): compute it in the outer query. An aggregate that reads a column of
-its own query, or none, is answered.
+FROM u)`) is one of the outer query, and is computed over its rows. It is
+refused (`0A000`) where that query is itself a correlated subquery, or has
+`GROUPING SETS`. A view that holds one keeps it as a query over a derived
+table, and `pg_get_viewdef` shows it so.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
