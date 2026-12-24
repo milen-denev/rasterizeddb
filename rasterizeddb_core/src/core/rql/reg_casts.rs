@@ -387,6 +387,64 @@ fn rewrite_as(
     Ok(named.or(arrays))
 }
 
+/// Whether the value at `start..end` is what the statement puts out: a whole
+/// item of a select list, or one of the statement's own list under a name
+/// (`'t'::regclass AS c`). A named item of a subquery is read by what is
+/// around it, as the oid, and so is a branch of a set operation.
+fn put_out(sql: &str, start: usize, end: usize) -> bool {
+    if crate::core::sql_scan::whole_select_item(sql, start, end) {
+        return true;
+    }
+    let Some(named_end) = past_a_name(sql, end) else { return false };
+    if !crate::core::sql_scan::whole_select_item(sql, start, named_end) || !starts_its_query(sql, start) {
+        return false;
+    }
+    !["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| crate::core::rql::join::find_keyword(sql, word, named_end).is_some())
+}
+
+/// Where the ` AS name` that follows `at` ends.
+fn past_a_name(sql: &str, at: usize) -> Option<usize> {
+    let rest = sql[at..].trim_start();
+    let name = strip_leading_word(rest, "AS")?;
+    let bytes = name.as_bytes();
+    let length = match bytes.first()? {
+        b'"' => quoted_end(bytes, 0, b'"'),
+        _ => bytes.iter().take_while(|b| is_identifier_byte(**b)).count(),
+    };
+    (length > 0).then(|| sql.len() - name.len() + length)
+}
+
+fn strip_leading_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    crate::core::sql_scan::starts_with_keyword(text, word).then(|| text[word.len()..].trim_start())
+}
+
+/// Whether `at` is in the select list of the statement itself, a query: not
+/// in parentheses, and before any set operation.
+fn starts_its_query(sql: &str, at: usize) -> bool {
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if !["SELECT", "WITH"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(head, word)) {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    let (mut i, mut depth, mut lists) = (0usize, 0usize, 0usize);
+    while i < at {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b's' | b'S' if depth == 0 && (i == 0 || !is_identifier_byte(bytes[i - 1])) => {
+                lists += usize::from(bytes[i..].get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT")));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0 && lists == 1
+}
+
 /// The type of [`REG_TYPES`] that `text` begins with.
 fn reg_type(text: &str) -> Option<&'static str> {
     REG_TYPES.into_iter().find(|ty| crate::core::sql_scan::starts_with_keyword(text, ty))
@@ -534,7 +592,11 @@ fn reg_arrays(sql: &str) -> Result<Option<String>, (&'static str, String)> {
                     (left, right) = (l.trim_end(), r.trim_start());
                 }
                 _ => {
-                    shown = crate::core::sql_scan::whole_select_item(sql, left.len(), sql.len() - right.len());
+                    let (at, to) = (left.len(), sql.len() - right.len());
+                    // (`item_names` has given it its name. Under one in a
+                    // subquery it is shown too: no reader wants its oids.)
+                    let named = || past_a_name(sql, to).is_some_and(|to| crate::core::sql_scan::whole_select_item(sql, at, to));
+                    shown = put_out(sql, at, to) || (ty.is_some() && named());
                     break;
                 }
             }
@@ -1014,7 +1076,11 @@ fn name_call(cast: &str, operand: &str) -> String {
             "CASE {operand} WHEN 0 THEN '-' WHEN {NS_CATALOG} THEN 'pg_catalog' WHEN {NS_PUBLIC} THEN 'public' \
              WHEN {NS_INFORMATION_SCHEMA} THEN 'information_schema' ELSE ({operand})::text END"
         ),
-        "regrole" => format!("CASE {operand} WHEN 0 THEN '-' ELSE quote_ident(pg_get_userbyid({operand})) END"),
+        // (`pg_get_userbyid` has words of its own for an oid of no role.)
+        "regrole" => format!(
+            "CASE WHEN {operand} = 0 THEN '-' WHEN pg_get_userbyid({operand}) = 'unknown (OID=' || {operand} || ')' THEN ({operand})::text \
+             ELSE quote_ident(pg_get_userbyid({operand})) END"
+        ),
         _ => format!("__{cast}_name({operand})"),
     }
 }
@@ -1064,10 +1130,37 @@ fn quote_numeric_operands(sql: &str) -> Option<String> {
 /// oids (`c.oid = …`, `indrelid = …`, `attrelid IN (…, …)`): what PostgreSQL
 /// reads as an oid there, however it prints.
 fn compared_with_an_oid(sql: &str, start: usize, end: usize) -> bool {
-    let holds_oids = |word: &str| {
+    compared_with(sql, start, end, &|word, _| {
         let word = word.trim_end_matches('"').to_ascii_lowercase();
         ["oid", "relid", "classid", "objid"].iter().any(|w| word.ends_with(w))
-    };
+    })
+}
+
+/// The columns of the catalogue that hold a function's name here, where
+/// PostgreSQL's are of the type `regproc`.
+const HOLD_A_FUNCTION: &[&str] = &[
+    "typinput", "typoutput", "typreceive", "typsend", "typmodin", "typmodout", "typanalyze", "typsubscript", "amhandler", "aggfnoid",
+    "aggtransfn", "aggfinalfn", "aggcombinefn", "aggserialfn", "aggdeserialfn", "aggmtransfn", "aggminvtransfn", "aggmfinalfn", "oprcode",
+    "oprrest", "oprjoin", "amproc", "prosupport", "rngcanonical", "rngsubdiff",
+];
+
+/// Whether the `regproc` at `start..end` is compared with a number or a
+/// column, which is an oid: any but those of [`HOLD_A_FUNCTION`]. (A `regproc`
+/// made by a cast or a call is its name on both sides.)
+fn compared_with_a_column(sql: &str, start: usize, end: usize) -> bool {
+    compared_with(sql, start, end, &|word, rest| {
+        let name = word.rsplit('.').next().unwrap_or(word).trim_matches('"');
+        let names = |known: &&str| name.eq_ignore_ascii_case(known);
+        !name.is_empty()
+            && !rest.trim_start().starts_with(['(', ':'])
+            && !HOLD_A_FUNCTION.iter().any(names)
+            && !["regproc", "regprocedure", "text", "name", "varchar", "any", "all", "some", "select", "null"].iter().any(names)
+    })
+}
+
+/// Whether `is` holds for the word the value at `start..end` is compared with,
+/// given what follows that word where it stands on the right.
+fn compared_with(sql: &str, start: usize, end: usize, is: &dyn Fn(&str, &str) -> bool) -> bool {
     let last_word = |text: &str| {
         let text = text.trim_end();
         let from = text.bytes().rposition(|b| !(is_identifier_byte(b) || b == b'"')).map_or(0, |p| p + 1);
@@ -1075,17 +1168,18 @@ fn compared_with_an_oid(sql: &str, start: usize, end: usize) -> bool {
     };
     let before = sql[..start].trim_end();
     if let Some(left) = before.strip_suffix("<>").or_else(|| before.strip_suffix("!=")).or_else(|| before.strip_suffix('=')) {
-        return holds_oids(&last_word(left));
+        return is(&last_word(left), "");
     }
-    if let Some(right) = sql[end..].trim_start().strip_prefix('=') {
+    let after = sql[end..].trim_start();
+    if let Some(right) = ["=", "<>", "!="].iter().find_map(|op| after.strip_prefix(op)) {
         let right = right.trim_start();
         let to = right.bytes().take_while(|b| is_identifier_byte(*b) || matches!(b, b'.' | b'"')).count();
-        return holds_oids(&right[..to]);
+        return is(&right[..to], &right[to..]);
     }
     // An item of an `IN` list, past the items before it.
     let list = before.trim_end_matches(|c: char| c != '(' && c != ')');
     list.strip_suffix('(').and_then(|head| strip_word(head, "IN")).is_some_and(|head| {
-        holds_oids(&last_word(strip_word(head, "NOT").unwrap_or(head)))
+        is(&last_word(strip_word(head, "NOT").unwrap_or(head)), "")
     })
 }
 
@@ -1394,7 +1488,7 @@ fn rewrite_literals(
                     _ => (false, cast_end, kind.clone()),
                 }
             }
-            None => (crate::core::sql_scan::whole_select_item(sql, span_start, cast_end), cast_end, kind.clone()),
+            None => (put_out(sql, span_start, cast_end), cast_end, kind.clone()),
         };
         // `pg_typeof(x) = 'date'::regtype`: `pg_typeof` answers the type's
         // name here, so the type it is compared with is its name too. As an
@@ -1449,7 +1543,7 @@ fn rewrite_literals(
             let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| {
                 ["oid", "int8", "bigint", "int4", "integer", "int"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
             });
-            let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end);
+            let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end) || compared_with_a_column(sql, span_start, end);
             // No function, which is oid 0 and prints as `-`.
             let none = matches!(text.trim(), "-" | "0");
             let number = text.trim().parse::<i64>().ok().filter(|n| !none && *n >= 0);
@@ -2077,6 +2171,10 @@ mod tests {
         assert_eq!(r("SELECT '{23}'::bigint[]::regtype[]").as_deref(), Some("SELECT ARRAY['integer'] AS regtype"));
         assert_eq!(r("SELECT ARRAY['items'::regclass, 'items'::regclass, 'items'::regclass], 1").as_deref(), Some("SELECT ARRAY['items', 'items', 'items'], 1"));
         assert_eq!(r("SELECT CAST('{}' AS regclass[])").as_deref(), Some("SELECT ARRAY[]::text[] AS regclass"));
+        // Under a name, as `item_names` writes one; a subquery's is an oid.
+        assert_eq!(r("SELECT '{items}'::regclass[] AS \"regclass\", 'items'::regclass AS c").as_deref(), Some("SELECT ARRAY['items'] AS \"regclass\", 'items' AS c"));
+        let read = format!("SELECT 1 FROM (SELECT {items} AS c) s WHERE c = {items}");
+        assert_eq!(r("SELECT 1 FROM (SELECT 'items'::regclass AS c) s WHERE c = 'items'::regclass").as_deref(), Some(read.as_str()));
         assert_eq!(r("SELECT ARRAY['items'::regclass]::oid[]"), Some(format!("SELECT ARRAY[{items}]")));
         assert_eq!(r("SELECT ARRAY['items'::regclass]::text[]").as_deref(), Some("SELECT ARRAY['items']::text[]"));
         let compared = format!("SELECT 1 FROM c WHERE oid = ANY (ARRAY[{items}])");
@@ -2225,6 +2323,8 @@ mod tests {
         // A column's: the function that prints it, and the oid beside another.
         assert_eq!(ok("SELECT o::regproc, o::regclass::text FROM t"), "SELECT __regproc_name(o) AS o, __regclass_name(o)::text FROM t");
         assert_eq!(ok("SELECT 1 FROM t WHERE o::regproc = 'now'::regproc"), "SELECT 1 FROM t WHERE __regproc_name(o) = 'now'");
+        assert_eq!(ok("SELECT 1 FROM t WHERE o = 'now'::regproc AND 'now()'::regprocedure <> t.o"), "SELECT 1 FROM t WHERE o = 1299 AND 1299 <> t.o");
+        assert_eq!(ok("SELECT 1 FROM t WHERE 'now'::regproc = o::regproc"), "SELECT 1 FROM t WHERE 'now' = __regproc_name(o)");
         assert_eq!(ok("SELECT 1 FROM t WHERE o::regclass = 1259"), "SELECT 1 FROM t WHERE o = 1259");
         assert_eq!(ok("SELECT current_user::regrole"), "SELECT quote_ident(current_user) AS current_user");
         assert_eq!(run("SELECT 1 FROM t WHERE o::regproc < 'now'::regproc").unwrap_err().0, "0A000");

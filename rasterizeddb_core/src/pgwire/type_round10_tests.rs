@@ -97,6 +97,8 @@ async fn a_character_of_a_values_list_is_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oid_that_shows_a_name_is_read_and_shown_as_postgresql_does() {
     answers(&[
+        // The session's own user, a role as on a server that asks for one.
+        "CREATE ROLE rasterized SUPERUSER LOGIN",
         "CREATE TABLE rt (id int primary key, v text)",
         "CREATE TABLE rx (id int, o oid)",
         "INSERT INTO rx VALUES (1, 1299), (2, 0), (3, 77777)",

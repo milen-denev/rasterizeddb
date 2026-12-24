@@ -7312,7 +7312,9 @@ where
     // A client that prepares an unnamed statement again for each run (asyncpg
     // without its cache) has been told its columns, by a `Describe` of the one
     // before: an `oid` went out in the eight bytes the engine keeps it in.
-    if told.is_none() && result_formats.contains(&1) && returns_named_types(query) {
+    // As text, a value cast to one of the types without a sign may not fit it,
+    // or be told below zero.
+    if told.is_none() && (result_formats.contains(&1) || casts_to_unsigned(query)) && returns_named_types(query) {
         match Box::pin(told_unasked(database, state, &stmt_name, &sql)).await? {
             Ok(found) => told = found,
             Err(reason) => return fail_stopped(state, stream, reason).await,
@@ -7477,6 +7479,14 @@ fn returns_named_types(sql: &str) -> bool {
     let head = crate::core::sql_scan::after_leading_comments(sql).trim_start().trim_start_matches('(');
     ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(head, w))
         || contains_ignore_ascii_case(sql, b"returning")
+}
+
+/// Whether `sql` casts a value to `oid`, `xid` or `cid`, as far as its text
+/// says.
+fn casts_to_unsigned(sql: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    (sql.contains("::") || contains_ignore_ascii_case(sql, b"cast"))
+        && [&b"oid"[..], b"xid", b"cid"].iter().any(|ty| contains_ignore_ascii_case(sql, ty))
 }
 
 /// What a `Describe` of `stmt_name` would tell now, for an `Execute` of one
@@ -10056,6 +10066,24 @@ async fn without_unread_items(database: &Arc<Database>, stmt: &str) -> Option<St
     let recursive = if kept.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
     let clauses: Vec<String> = kept.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
     Some(format!("WITH {recursive}{} {rest}", clauses.join(", ")))
+}
+
+/// Fails the statement for the row its sender stopped at: a damaged stored
+/// value, one its type does not hold, or a cursor that keeps no more, after
+/// the rows sent before it, as PostgreSQL fails one mid-result. Any other
+/// error is the connection's own.
+async fn fail_unsent_row<S>(state: &mut SessionState, stream: &mut S, e: io::Error) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if let Some(bad) = CellDecodeError::of(&e) {
+        let message = bad.to_string();
+        return fail_statement(state, stream, bad.sqlstate(), &message).await;
+    }
+    match cursors::refused(&e) {
+        Some((code, message)) => fail_statement(state, stream, code, &message).await,
+        None => Err(e),
+    }
 }
 
 /// Reports a statement failure and poisons an open transaction block.
@@ -17001,7 +17029,7 @@ where
                         state.native_result = Some(native_retag(answer, Some(&described), Some(&scales)));
                         return send_command_complete(stream, &tag).await;
                     }
-                    return send_query_result(
+                    let sent = send_query_result(
                         stream,
                         Some(&columns),
                         Some(&scales),
@@ -17011,6 +17039,10 @@ where
                         omit_description,
                     )
                     .await;
+                    return match sent {
+                        Ok(()) => Ok(()),
+                        Err(e) => fail_unsent_row(state, stream, e).await,
+                    };
                 }
                 Some(Err(e)) => {
                     let code = match sqlstate_for(&e) {
@@ -18018,18 +18050,7 @@ where
             )
             .await
             {
-                // A damaged stored value fails the statement, after the rows
-                // sent before it, as PostgreSQL fails one mid-result.
-                match CellDecodeError::of(&e) {
-                    Some(bad) => {
-                        let message = bad.to_string();
-                        fail_statement(state, stream, bad.sqlstate(), &message).await?;
-                    }
-                    None => match cursors::refused(&e) {
-                        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
-                        None => return Err(e),
-                    },
-                }
+                fail_unsent_row(state, stream, e).await?;
             }
         }
         3 => {
