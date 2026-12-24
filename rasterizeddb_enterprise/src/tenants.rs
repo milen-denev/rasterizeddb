@@ -579,17 +579,17 @@ impl Directory {
         )])
     }
 
-    /// `DROP TENANT [IF EXISTS] name [[WITH] (FORCE)]`. FORCE ends the
-    /// database's sessions first, as `DROP DATABASE`'s does.
+    /// `DROP TENANT [IF EXISTS] name [[WITH] (FORCE)]`. The customer's open
+    /// sessions are ended first (57P01), on every port, as `DROP DATABASE …
+    /// WITH (FORCE)` ends them: a customer that is gone has none. FORCE says
+    /// the same, and is what earlier versions needed for it.
     fn drop(&self, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let if_exists = up.get(2) == Some(&"IF") && up.get(3) == Some(&"EXISTS");
         let at = if if_exists { 4 } else { 2 };
         let name = ident(words.get(at).ok_or("DROP TENANT names no tenant")?)?;
-        let force = match up.get(at + 1..).unwrap_or_default().concat().as_str() {
-            "" => "",
-            "(FORCE)" | "WITH(FORCE)" => " WITH (FORCE)",
-            _ => return Err("the statement is `DROP TENANT [IF EXISTS] name [WITH (FORCE)]`".to_string()),
-        };
+        if !matches!(up.get(at + 1..).unwrap_or_default().concat().as_str(), "" | "(FORCE)" | "WITH(FORCE)") {
+            return Err("the statement is `DROP TENANT [IF EXISTS] name [WITH (FORCE)]`".to_string());
+        }
         let mut tenants = self.tenants.write().unwrap();
         let Some(record) = tenants.remove(&name) else {
             return if if_exists {
@@ -609,7 +609,7 @@ impl Directory {
         // IF EXISTS: a record whose database is gone already (one left by
         // a failure before the directory took such records back) is
         // dropped too, never put back by a DROP DATABASE that found nothing.
-        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\"{force}")])
+        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")])
     }
 
     /// `RESTORE TENANT src AS dst [AT '2026-11-28T10:00:00Z' | AT LSN n | AT SNAPSHOT '…']`:
@@ -1152,7 +1152,7 @@ mod tests {
         assert_eq!(tenants(&d), vec!["c", "c_r"]);
         // A DROP DATABASE that failed puts the record back, limits and all.
         let sql = "DROP TENANT c";
-        assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec!["DROP DATABASE IF EXISTS \"c\"".to_string()], "a record with no database goes too");
+        assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec!["DROP DATABASE IF EXISTS \"c\" WITH (FORCE)".to_string()], "a record with no database goes too");
         d.finished(sql, Some(0));
         d.rewrite(sql).unwrap().unwrap();
         assert_eq!(tenants(&d), vec!["c_r"]);
@@ -1176,7 +1176,7 @@ mod tests {
         for (sql, runs) in [
             ("DROP TENANT acme WITH (FORCE)", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
             ("drop tenant if exists acme with ( force );", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
-            ("DROP TENANT acme", "DROP DATABASE IF EXISTS \"acme\""),
+            ("DROP TENANT acme", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
         ] {
             d.rewrite("CREATE TENANT acme OWNER boss PASSWORD 'p'").unwrap().unwrap();
             assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec![runs.to_string()], "{sql}");
