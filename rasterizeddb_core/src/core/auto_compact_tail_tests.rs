@@ -14,7 +14,8 @@
 use super::*;
 use crate::core::mvcc::transaction::{NO_TX, TxId};
 use crate::core::row::row_pointer::{ROW_POINTER_RECORD_LEN, RowPointer};
-use crate::core::row::table::compact_test_hooks::UNREADABLE_ROW;
+use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel};
+use crate::core::row::table::compact_test_hooks::{BEFORE_ROW_MOVE, UNREADABLE_ROW};
 use crate::core::storage_providers::traits::StorageIO;
 use crate::core::vacuum::CompactReport;
 
@@ -308,6 +309,137 @@ async fn a_row_that_cannot_be_read_aborts_the_compaction() {
     assert_eq!(report.live_rows, LIVE as u64);
     assert!(report.truncation_skipped.is_none(), "{report:?}");
     assert_eq!(texts(&run(&db, "SELECT label FROM tail_read").await), labels(0..LIVE));
+    drop(t);
+    close(db, dir.path());
+}
+
+/// Runs a compaction of `t` that is asked to stop before its `at`th row
+/// move, or before it begins, and returns its error.
+async fn stopped_at(t: &DbTable, at: Option<u64>) -> String {
+    let cancel = std::sync::Arc::new(StatementCancel::new(None));
+    match at {
+        None => cancel.flag(CancelReason::UserRequest),
+        Some(at) => {
+            let cancel = cancel.clone();
+            BEFORE_ROW_MOVE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |made| {
+                    if made == at {
+                        cancel.flag(CancelReason::UserRequest);
+                    }
+                }))
+            });
+        }
+    }
+    // The permit was taken: `compact` itself asks before it.
+    let permit = crate::core::vacuum::CompactionPermit::wait().await.expect("the permit");
+    let outcome = STATEMENT_CANCEL.scope(cancel, t.compact_permitted(&permit)).await;
+    BEFORE_ROW_MOVE.with(|h| h.borrow_mut().take());
+    outcome.expect_err("a compaction asked to stop went on").to_string()
+}
+
+/// Asked to stop, a compaction ends where the table is valid: before it
+/// moved anything, or with the rows moved so far committed. The filter and
+/// the indexes answer right after it, rebuilt, or unused where the server is
+/// stopping; so does a reopened table, and the next compaction finishes.
+///
+/// Mutation: no question in the row moves (it goes on to the end).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_asked_to_stop_leaves_the_table_whole() {
+    const ROWS: usize = 300;
+    for server_stops in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = open(dir.path()).await;
+        run(&db, "CREATE TABLE tail_stop (id INT PRIMARY KEY, label TEXT)").await;
+        // Room at the front, so that every row has bytes to move.
+        insert(&db, "tail_stop", 10_000..10_060).await;
+        insert(&db, "tail_stop", 0..ROWS).await;
+        run(&db, "DELETE FROM tail_stop WHERE id >= 10000").await;
+        let t = db.table_for_tests("tail_stop").expect("the table").clone();
+        t.wait_filters_ready().await.expect("the filter");
+
+        let before = contents(&t).await;
+        let e = stopped_at(&t, None).await;
+        assert!(e.contains("canceling statement due to user request"), "{e}");
+        assert!(contents(&t).await == before, "a compaction stopped before its moves changed a file");
+
+        let e = if server_stops {
+            ENDS.scope(std::sync::Arc::new(|| true), stopped_at(&t, Some(100))).await
+        } else {
+            stopped_at(&t, Some(100)).await
+        };
+        assert!(e.contains("canceling statement due to user request"), "{e}");
+        assert!(contents(&t).await != before, "it stopped before the rows it had moved");
+        let check = async |db: &Db, when: &str| {
+            assert_eq!(texts(&run(db, "SELECT label FROM tail_stop").await), labels(0..ROWS), "{when}");
+            for id in [0, 99, 150, ROWS - 1] {
+                let one = run(db, &format!("SELECT label FROM tail_stop WHERE id = {id}")).await;
+                assert_eq!(texts(&one), vec![label(id)], "{when}, row {id}");
+            }
+        };
+        check(&db, "stopped").await;
+        drop(t);
+        close(db, dir.path());
+
+        let db = open(dir.path()).await;
+        check(&db, "reopened").await;
+        let t = db.table_for_tests("tail_stop").expect("the table").clone();
+        assert_eq!(compact_keeping_tails(&t).await.live_rows, ROWS as u64);
+        check(&db, "compacted").await;
+        drop(t);
+        close(db, dir.path());
+    }
+}
+
+/// A pointer record torn before its creator was written, naming bytes past
+/// the file or another row's, is dead: it no longer refuses every
+/// compaction. (One whose creator committed still does:
+/// `a_row_outside_the_file_or_over_another_refuses_the_compaction`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torn_record_without_a_creator_does_not_refuse_the_compaction() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = open(dir.path()).await;
+    let t = fill(&db, "tail_torn").await;
+    let rows_len = t.data().expect("data").io_rows.get_len().await;
+    let all = records(&t).await;
+    let mut past = all[DEAD].clone();
+    past.xmin = NO_TX;
+    past.xmax = NO_TX;
+    past.position = rows_len + 10;
+    let mut over = past.clone();
+    over.position = all[DEAD + 3].position + 1;
+    // In two of the dead slots.
+    overwrite(&t, &[(0, past), (1, over)]).await;
+    assert_eq!(texts(&run(&db, "SELECT label FROM tail_torn").await), labels(0..LIVE), "a torn record is a row");
+    let report = compact_keeping_tails(&t).await;
+    assert_eq!((report.live_rows, report.dead_rows), (LIVE as u64, DEAD as u64), "{report:?}");
+    assert_eq!(texts(&run(&db, "SELECT label FROM tail_torn").await), labels(0..LIVE));
+    drop(t);
+    close(db, dir.path());
+}
+
+/// While two rows name the same bytes, no freed room of the table is handed
+/// out, neither what a sweep finds nor what an earlier one had published:
+/// the bytes one of them lost may lie in it. Mended, it is again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_rows_stop_the_reuse_of_room() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = open(dir.path()).await;
+    let t = fill(&db, "tail_over").await;
+    run(&db, "DELETE FROM tail_over WHERE id < 10").await;
+    let room = async |when: &str| {
+        t.vacuum_now().await.unwrap_or_else(|e| panic!("{when}: {e}"));
+        t.data().expect("data").free_space.free_bytes()
+    };
+    let free = room("whole").await;
+    assert!(free > 0, "the sweep found no room to begin with");
+    let last = DEAD + LIVE - 1;
+    let all = records(&t).await;
+    let mut displaced = all[last].clone();
+    displaced.position = all[last - 1].position + 1;
+    overwrite(&t, &[(last, displaced)]).await;
+    assert_eq!(room("overlapping").await, 0, "room was handed out in a table whose rows overlap");
+    overwrite(&t, &[(last, all[last].clone())]).await;
+    assert_eq!(room("mended").await, free);
     drop(t);
     close(db, dir.path());
 }
