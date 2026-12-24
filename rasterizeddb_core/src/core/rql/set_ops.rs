@@ -1076,18 +1076,71 @@ pub(crate) fn branches_beside_a_kind(declared: &[Vec<Option<DbType>>]) -> Vec<us
     (0..declared.len()).filter(|&b| judged.iter().any(|&at| declared[b].get(at).is_none_or(Option::is_none))).collect()
 }
 
+/// Which columns of `branch` are a `text[]` for certain: a table's column
+/// declared so, and an item cast to it. [`DbType::ARRAY`] alone also stands
+/// for an array whose elements nobody has told.
+fn text_arrays(branch: &str, database: &Arc<Database>) -> Vec<bool> {
+    let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+    let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+    if crate::core::rql::join::union_operands(branch).is_some() {
+        return Vec::new();
+    }
+    // (A relation made for the statement holds what its rows told.)
+    let made = ["__cte_", "__cat_", "__rdb_"].iter().any(|name| crate::core::sql_scan::contains_ignore_ascii_case(branch, name.as_bytes()));
+    let mut of: Vec<bool> = if made {
+        Vec::new()
+    } else {
+        crate::core::rql::cte::declared_item_fields_among(branch, database, &[])
+            .iter()
+            .map(|f| f.as_ref().is_some_and(|f| f.declared_type() == DbType::ARRAY))
+            .collect()
+    };
+    for (at, item) in crate::core::rql::lexer_ct::split_definitions(list).iter().enumerate() {
+        let item = item.trim();
+        if item == "*" || item.ends_with(".*") {
+            break;
+        }
+        let value = crate::core::rql::lexer_query::split_alias(item).0.trim().trim_end_matches(')').to_ascii_lowercase();
+        let cast = value.strip_suffix("[]").map(str::trim_end).and_then(|v| v.strip_suffix("text")).map(str::trim_end);
+        if cast.is_some_and(|v| v.ends_with("::") || v.ends_with(" as")) {
+            if of.len() <= at {
+                of.resize(at + 1, false);
+            }
+            of[at] = true;
+        }
+    }
+    of
+}
+
 /// Refuses a `json` beside a `jsonb`, and arrays whose elements are of two
 /// families: PostgreSQL's 42846, `UNION could not convert type jsonb to
 /// json`. Their cells are one kind of bytes to [`Combined::same_families`],
 /// and a `jsonb` came out as its stored bytes under `json`.
-pub(crate) fn refuse_unlike_kinds(parts: &UnionParts, declared: &[Vec<Option<DbType>>]) -> Result<(), String> {
+pub(crate) fn refuse_unlike_kinds(
+    parts: &UnionParts,
+    declared: &[Vec<Option<DbType>>],
+    database: &Arc<Database>,
+) -> Result<(), String> {
     // (A `NULL::json` declares nothing.)
     let written = |b: &String| crate::core::sql_scan::contains_ignore_ascii_case(b, b"json") || b.contains("[]");
     if !declared.iter().flatten().flatten().any(holds_unlike_kinds) && !parts.branches.iter().any(written) {
         return Ok(());
     }
     let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
-    let sides: Vec<Vec<Side>> = parts.branches.iter().zip(declared).map(|(b, t)| branch_sides(b, t)).collect();
+    let mut sides: Vec<Vec<Side>> = parts.branches.iter().zip(declared).map(|(b, t)| branch_sides(b, t)).collect();
+    let array = |side: &Side| matches!(side, Side::Of(DbType::ARRAYOF(_)));
+    if sides.iter().flatten().any(array) {
+        for (own, branch) in sides.iter_mut().zip(&parts.branches) {
+            if !own.iter().any(|side| matches!(side, Side::Of(DbType::ARRAY))) {
+                continue;
+            }
+            for (side, of_text) in own.iter_mut().zip(text_arrays(branch, database)) {
+                if of_text && matches!(side, Side::Of(DbType::ARRAY)) {
+                    *side = Side::Of(DbType::ARRAYOF(DbType::STRING.to_byte()));
+                }
+            }
+        }
+    }
     // What each is read as here: a json, a jsonb, or an array of a family.
     let kind = |t: &DbType| match t {
         DbType::JSONTEXT => Some((0, 0)),

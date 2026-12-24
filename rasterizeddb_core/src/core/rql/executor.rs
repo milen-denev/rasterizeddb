@@ -11575,7 +11575,7 @@ async fn execute_union_inner(
                 }
             }
         }
-        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told) {
+        if let Err(e) = crate::core::rql::set_ops::refuse_unlike_kinds(&parts, &told, database) {
             return ddl_error(&e);
         }
     }
