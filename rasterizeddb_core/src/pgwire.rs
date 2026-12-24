@@ -8135,6 +8135,9 @@ async fn describe_query_text(
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::pattern_arrays::rewrite(&catalog) {
+        catalog = text;
+    }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&catalog) {
         catalog = text;
     }
@@ -13377,6 +13380,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `doc #>> ARRAY['a', '0']` as the path literal `doc #>> '{a,0}'`
     // (`sql_scan::json_path_arrays`), with bound values already in it.
     if let Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x ~ ANY ('{…}')`, `x ~~ 'a%'`, `x = ANY ((ARRAY[…])::text[])`
+    // (`rql::pattern_arrays`).
+    if let Some(text) = crate::core::rql::pattern_arrays::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `x ILIKE ANY ('{…}')` as an OR of one match per pattern

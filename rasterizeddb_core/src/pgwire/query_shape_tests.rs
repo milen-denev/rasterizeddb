@@ -123,3 +123,55 @@ async fn conditions_go_into_a_derived_table() {
     check("conditions_go_into_a_derived_table", CONDITIONS_GO_INTO_A_DERIVED_TABLE_SETUP, CONDITIONS_GO_INTO_A_DERIVED_TABLE, CONDITIONS_GO_INTO_A_DERIVED_TABLE_REFUSED).await;
 }
 
+/// A match over an array, by its operator or its word, and an array in parentheses of its own.
+const MATCHES_OVER_ARRAYS_SETUP: &[&str] = &[
+    "CREATE TABLE q3 (id int primary key, a int, s text, ls text[], ci int[])",
+    "INSERT INTO q3 VALUES (1, 1, 'abc', '{a%,z%}', '{1,2}'), (2, 5, 'xyz', '{b%}', '{7}'), (3, NULL, 'A-c', NULL, '{}'), (4, 9, NULL, '{%}', NULL)",
+];
+const MATCHES_OVER_ARRAYS: &[Answer] = &[
+    ("SELECT id FROM q3 WHERE s ~ ANY ('{^a,z$}') ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE s ~ ANY ('{^a,z$}'::text[]) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE s ~* ANY ('{^a}') ORDER BY 1", "1 / 3"),
+    ("SELECT id FROM q3 WHERE s !~ ALL ('{^a,z$}') ORDER BY 1", "3"),
+    ("SELECT id FROM q3 WHERE s !~* ALL (ARRAY['^a','z$']) ORDER BY 1", ""),
+    ("SELECT id FROM q3 WHERE s ~~ ANY ('{a%,%z}') ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE s !~~ ALL ('{a%,%z}') ORDER BY 1", "3"),
+    ("SELECT id FROM q3 WHERE s ~~* ANY ('{a%,%z}') ORDER BY 1", "1 / 2 / 3"),
+    ("SELECT id FROM q3 WHERE s !~~* ALL ('{a%}') ORDER BY 1", "2"),
+    ("SELECT id FROM q3 WHERE s !~~ ANY ('{a%,%z}') ORDER BY 1", "1 / 2 / 3"),
+    ("SELECT id FROM q3 WHERE s LIKE ANY (ARRAY['a' || '%', 'q%']) ORDER BY 1", "1"),
+    ("SELECT id FROM q3 WHERE s LIKE ANY (ARRAY[lower('X') || '%', NULL]) ORDER BY 1", "2"),
+    ("SELECT id FROM q3 WHERE s NOT LIKE ALL (ARRAY['a' || '%', 'x%']) ORDER BY 1", "3"),
+    ("SELECT id FROM q3 WHERE s ILIKE ANY (ARRAY[left(s, 1) || '%']) ORDER BY 1", "1 / 2 / 3"),
+    ("SELECT id FROM q3 WHERE a = ANY ((ARRAY[1, 9])::int[]) ORDER BY 1", "1 / 4"),
+    ("SELECT id FROM q3 WHERE a = ANY ((ARRAY['1', '5'])::int[]) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE a = ANY (((ARRAY[1, 5])::bigint[])) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE a <> ALL ((ARRAY[1, 9])::int[]) ORDER BY 1", "2"),
+    ("SELECT id FROM q3 WHERE a = ANY ((ARRAY[a, 9])) ORDER BY 1", "1 / 2 / 4"),
+    ("SELECT id FROM q3 WHERE a > ANY ((ARRAY[1, 6])::int[]) ORDER BY 1", "2 / 4"),
+    ("SELECT id FROM q3 WHERE (s)::text = ANY ((ARRAY['abc'::character varying, 'xyz'::character varying])::text[]) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE a = ANY (('{1,5}')::int[]) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM q3 WHERE a = ANY ((ci)) ORDER BY 1", "1"),
+    ("SELECT id, s ~ ANY ('{^a}') AS m, s !~~ ALL ('{a%}') AS n FROM q3 ORDER BY 1", "1|t|f / 2|f|t / 3|f|t / 4|NULL|NULL"),
+    ("SELECT id FROM q3 WHERE s ~ ANY ('{}') ORDER BY 1", ""),
+    ("SELECT id FROM q3 WHERE s !~ ALL ('{}') ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM q3 WHERE s ~ ALL (ARRAY['c', NULL]) ORDER BY 1", ""),
+    ("SELECT 'ab' ~ ANY ('{b}'), 'ab' LIKE ANY (ARRAY['a' || '%']), 1 = ANY ((ARRAY[1])::int[])", "t|t|t"),
+    ("SELECT count(*) FILTER (WHERE s ~ ANY ('{^a}')) FROM q3", "1"),
+    ("SELECT CASE WHEN s ~ ANY ('{^a}') THEN 1 ELSE 0 END FROM q3 ORDER BY id", "1 / 0 / 0 / 0"),
+    ("SELECT x.id, y.id FROM q3 x JOIN q3 y ON x.s ~ ANY (ARRAY['^' || y.s]) ORDER BY 1", "1|1 / 2|2 / 3|3"),
+    ("SELECT id FROM q3 WHERE NOT s ~ ANY ('{^a}') ORDER BY 1", "2 / 3"),
+    ("SELECT id FROM q3 WHERE s LIKE ANY ('{\"a%\",\"x,%\"}') ORDER BY 1", "1"),
+    ("UPDATE q3 SET a = 0 WHERE s ~ ANY ('{^a}') RETURNING id", "1"),
+    ("DELETE FROM q3 WHERE s !~~ ALL ('{a%}') RETURNING id", "2 / 3"),
+    ("SELECT id FROM q3 WHERE (s)::text ~~ 'x%'::text", ""),
+];
+const MATCHES_OVER_ARRAYS_REFUSED: &[Refusal] = &[
+    ("SELECT id FROM q3 WHERE s ~ ANY (ARRAY['(', 'a'])", "2201B", "invalid regular expression: parentheses () not balanced"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matches_over_arrays() {
+    check("matches_over_arrays", MATCHES_OVER_ARRAYS_SETUP, MATCHES_OVER_ARRAYS, MATCHES_OVER_ARRAYS_REFUSED).await;
+}
+

@@ -4788,7 +4788,7 @@ fn next_like_quantified(sql: &str, from: usize, most: usize) -> Option<(usize, u
 /// array), `Some(Some(list))` with `None` for a `NULL` element, `None` when
 /// the argument is not a constant array this can read.
 #[allow(clippy::option_option)]
-fn quantified_patterns(arg: &str) -> Option<Option<Vec<Option<String>>>> {
+pub(crate) fn quantified_patterns(arg: &str) -> Option<Option<Vec<Option<String>>>> {
     let mut a = arg.trim();
     if a.eq_ignore_ascii_case("NULL") {
         return Some(None);

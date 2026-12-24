@@ -660,6 +660,12 @@ on either side makes that comparison unknown, so `NOT IN` keeps only the rows
 that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
+A match over an array whose elements are written out (`s ~ ANY ('{^a,z$}')`,
+`s !~~ ALL ('{a%}')`, `s LIKE ANY (ARRAY[lower(x) || '%'])`) is one match an
+element, by any of the match operators or words, and an array may stand in
+parentheses of its own (`x = ANY ((ARRAY[1, 2])::int[])`). A match over an array
+column or a subquery's rows (`s LIKE ANY (patterns)`) is refused.
+
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
 one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
 group, limit its rows, be a set operation or start with a `WITH` that reads

@@ -475,7 +475,7 @@ statement honestly and uselessly: the column that exists to say *why* says "it
 did no work" for what may be the most expensive shape on the server. A correct
 number that means nothing is harder to distrust than a wrong one.
 
-Conditions of the outer query over plain columns of it (comparisons with
+Conditions of the outer query over plain columns of a derived table (comparisons with
 literals, `IN`, `BETWEEN`, `LIKE`, `= ANY` of an array, and the values another
 item of the query gives them) are asked while it is built, except past a `LIMIT`,
 `DISTINCT ON`, a window or a grouping by something else.

@@ -2,6 +2,7 @@
 pub mod lexer_s1;
 pub(crate) mod no_from;
 pub(crate) mod from_less_values;
+pub(crate) mod pattern_arrays;
 pub(crate) mod count_over_derived;
 pub(crate) mod session_calls;
 
