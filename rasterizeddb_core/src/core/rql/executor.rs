@@ -8041,12 +8041,14 @@ async fn rewrite_table_with_columns(
 
 /// Every version of `old` a snapshot can still see, its values by column
 /// name and its own stamps (`rewrite_rows`, R5): one table, or one partition
-/// of a partitioned table (phase 6 P8).
+/// of a partitioned table (phase 6 P8). `may_return` as
+/// [`repeated::gone_may_return`] tells it.
 async fn read_rewrite_versions(
     old: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
     fetch: &crate::core::row::row::RowFetch,
     name_of: &std::collections::HashMap<u64, String>,
     read_db: &Arc<Database>,
+    may_return: bool,
 ) -> Result<RewrittenVersions, String> {
     let horizon = old.version_horizon();
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
@@ -8072,7 +8074,8 @@ async fn read_rewrite_versions(
         } else {
             pointer.xmax
         };
-        if xmax != crate::core::mvcc::transaction::NO_TX
+        if may_return
+            && xmax != crate::core::mvcc::transaction::NO_TX
             && read_db.transactions.outcome(xmax) == crate::core::mvcc::TxOutcome::InProgress
         {
             versions.undecided(xmax);
@@ -8292,18 +8295,21 @@ where
 /// [`rewrite_payload`] of `version`. One that was deleted is kept for the
 /// snapshots that may still read it, and the statement is not of it: a
 /// default that has to be worked out is not (a sequence would move, by as
-/// many as this node still has), nor may it fail the statement.
+/// many as this node still has), nor may it fail the statement. `may_return`
+/// as [`repeated::gone_may_return`] tells it.
 fn rewritten_payload(
     table_name: &str,
     schema: &[crate::core::row::schema::SchemaField],
     defaults: &[crate::core::rql::column_default::ColumnDefault],
     version: &RewrittenVersion,
     database: &Database,
+    may_return: bool,
 ) -> Result<crate::core::row::row::RowWrite, String> {
     let database_id = database.id;
     // (Its own transaction's, not ended, may come back as a row.)
     if version.xmax == crate::core::mvcc::transaction::NO_TX
-        || database.transactions.outcome(version.xmax) != crate::core::mvcc::TxOutcome::Committed
+        || may_return
+            && database.transactions.outcome(version.xmax) != crate::core::mvcc::TxOutcome::Committed
     {
         return rewrite_payload(table_name, schema, defaults, &version.values, database_id);
     }
@@ -8391,6 +8397,7 @@ where
     let family = database.transactions.top_level(reader);
     let database_id = database.id;
     let read_db = database.clone();
+    let may_return = repeated::gone_may_return(database, table_name, reader);
 
     // A partitioned table (phase 6 P8): every partition's versions, into a
     // new uid committed by the catalogue (`Database::rewrite_partitioned`),
@@ -8410,7 +8417,7 @@ where
                         schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
                     let mut versions = RewrittenVersions::default();
                     for part in &parts {
-                        versions.append(read_rewrite_versions(part, &fetch, &name_of, &read_db).await?)?;
+                        versions.append(read_rewrite_versions(part, &fetch, &name_of, &read_db, may_return).await?)?;
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
@@ -8431,7 +8438,7 @@ where
                         let mut family_versions = 0u64;
                         for (n, version) in plan.versions.into_iter().enumerate() {
                             fill_goes_on(n)?;
-                            let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database)?;
+                            let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database, may_return)?;
                             plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                             if let Some(judged) = &mut judged {
                                 judged.row(&row, version.xmax, database_id)?;
@@ -8475,7 +8482,7 @@ where
                 let name_of: std::collections::HashMap<u64, String> =
                     schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
 
-                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db).await?;
+                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db, may_return).await?;
 
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
@@ -8509,7 +8516,7 @@ where
                     let mut family_versions = 0u64;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
-                        let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database)?;
+                        let mut row = rewritten_payload(&table_name, &schema, &plan.defaults, &version, &database, may_return)?;
                         plan.added.fill(&computed, &table_name, &schema, &mut row, version.xmax)?;
                         if let Some(judged) = &mut judged {
                             judged.row(&row, version.xmax, database_id)?;
@@ -21096,7 +21103,7 @@ async fn convert_rows(
                 let fetch = crate::core::rql::join::fetch_for(&ordered, schema);
                 let name_of: std::collections::HashMap<u64, String> =
                     schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
-                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db).await?;
+                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db, true).await?;
                 let (definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let defaults = definition.defaults.clone();
                 Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults }))
@@ -26975,7 +26982,7 @@ async fn store_json_inline(
         let fetch = crate::core::rql::join::fetch_for(&read, &schema.fields);
         let name_of: std::collections::HashMap<u64, String> =
             schema.fields.iter().map(|f| (f.write_order, f.name.clone())).collect();
-        for version in read_rewrite_versions(&table, &fetch, &name_of, database).await? {
+        for version in read_rewrite_versions(&table, &fetch, &name_of, database, true).await? {
             for (at, column) in apart.iter().enumerate() {
                 if let Some(reference) = json_reference_in(&version.values, &column.column) {
                     references.insert((at, reference));

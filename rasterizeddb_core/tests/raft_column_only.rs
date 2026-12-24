@@ -954,6 +954,37 @@ fn a_block_with_a_snapshot_changes_the_rows_it_does_not_see() {
     }
 }
 
+/// The rows a block has deleted are none for its ALTER TABLE, on any member,
+/// and are there again after a ROLLBACK.
+#[test]
+fn rows_a_block_deleted_do_not_fail_its_schema_change() {
+    let mut group = Group::of(2);
+    group.run("CREATE TABLE most (n INT)");
+    group.run("INSERT INTO most VALUES (7)");
+    group.run("CREATE FUNCTION over_most(x INT) RETURNS INT LANGUAGE SQL STABLE AS 'SELECT max(n) + x FROM most'");
+    for (n, part) in ["", " PARTITION BY HASH (a) PARTITIONS 4"].into_iter().enumerate() {
+        let table = format!("o{n}");
+        group.run(&format!("CREATE TABLE {table} (a INT NOT NULL PRIMARY KEY, s TEXT){part}"));
+        group.run(&format!("INSERT INTO {table} VALUES (1, '1'), (2, 'x')"));
+        for (delete, alter) in [
+            ("WHERE s = 'x'", "ALTER COLUMN s TYPE INT USING s::int"),
+            ("", "ADD COLUMN c INT NOT NULL DEFAULT over_most(2)"),
+        ] {
+            let block = format!("BEGIN; DELETE FROM {table} {delete}; ALTER TABLE {table} {alter}");
+            let before = group.nodes[0].read(&table);
+            group.run(&format!("{block}; ROLLBACK"));
+            assert_eq!(group.nodes[0].read(&table), before, "{table}: {alter}, rolled back");
+            group.run(&format!("{block}; COMMIT"));
+            let rows = group.nodes[0].read(&table);
+            assert_eq!(rows.len(), usize::from(!delete.is_empty()), "{table}: {alter}");
+            assert_eq!(group.nodes[1].read(&table), rows, "{table}: {alter}");
+        }
+        group.run(&format!("INSERT INTO {table} (a, s) VALUES (5, 6)"));
+        let rows = group.nodes[1].read(&table);
+        assert_eq!(rows, vec![vec![Some("5".to_string()), Some("6".to_string()), Some("9".to_string())]], "{table}");
+    }
+}
+
 /// A temporary table is the session's alone: its values are nobody else's to
 /// compute, and nothing of it is sent.
 #[test]

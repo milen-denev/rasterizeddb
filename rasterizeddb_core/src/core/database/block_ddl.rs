@@ -688,6 +688,18 @@ impl Database {
         })
     }
 
+    /// [`Self::block_holds_rows`], also of a partitioned table: the files its
+    /// rows are in stay as they are to the block's end, and a rewrite makes
+    /// new ones (`Database::rewrite_partitioned`).
+    pub(crate) fn block_keeps_rows(&self, table: &str) -> bool {
+        let name = self.resolve_key(table);
+        let name = name.as_deref().unwrap_or(table);
+        if self.is_partitioned(name) {
+            return self.block_holding(name, &self.schema_files_stem(name)).is_some();
+        }
+        self.block_holds_rows(name)
+    }
+
     /// Whether a block holds a copy of column-only `table`'s row groups as
     /// well ([`FileSet::All`]), as they were when it last was one.
     #[cfg(feature = "columnar")]

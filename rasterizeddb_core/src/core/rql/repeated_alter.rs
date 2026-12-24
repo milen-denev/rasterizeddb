@@ -59,6 +59,14 @@ pub(super) fn as_every_member(database: &Database, table: &str, tx: TxId) -> boo
     false
 }
 
+/// Whether a row that `tx` has deleted may be one again once a rewrite of
+/// `table` has left it out. Not where the files it was in come back with it:
+/// a block keeps them aside. Nor in an entry of a log, whose transaction the
+/// leader has committed.
+pub(super) fn gone_may_return(database: &Database, table: &str, tx: TxId) -> bool {
+    !applies_an_entry(database, tx) && !database.block_keeps_rows(table)
+}
+
 /// Whether the columns of `fields` would be numbered otherwise in a table
 /// made anew: one was dropped, or a number was left out. A column added in
 /// place comes after the largest number there is, one added by a rewrite
