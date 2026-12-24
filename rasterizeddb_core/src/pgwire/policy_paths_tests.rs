@@ -1137,3 +1137,56 @@ async fn a_default_under_a_policy_of_a_setting_is_refused() {
     ];
     super::view_write_tests::check(&made, &cases).await;
 }
+
+/// What `docs`' policy reads through `teams` is the session's own to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_held_for_a_views_owner_reads_an_invokers_view_as_the_reader() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE mem (who TEXT, team TEXT)",
+            "INSERT INTO mem VALUES ('own', 'a'), ('ot', 'b'), ('wr', 'c'), ('wr', 'a')",
+            "ALTER TABLE mem ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY mine ON mem USING (who = current_user)",
+            "CREATE VIEW teams WITH (security_invoker = true) AS SELECT team FROM mem",
+            "CREATE TABLE docs (id INT PRIMARY KEY, team TEXT, v INT)",
+            "INSERT INTO docs VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 0)",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY of_team ON docs USING (team IN (SELECT team FROM teams))",
+            "GRANT CREATE ON SCHEMA public TO own",
+            "GRANT SELECT ON mem, teams TO own, ot, wr",
+            "GRANT ALL ON docs TO own, wr",
+        ],
+        &[
+            ("own", "CREATE VIEW dv AS SELECT id, team, v FROM docs", "CREATE VIEW"),
+            ("own", "GRANT ALL ON dv TO ot, wr", "GRANT"),
+            ("own", "SELECT id FROM dv ORDER BY id", "1; SELECT 1"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; SELECT 1"),
+            ("wr", "SELECT id FROM dv ORDER BY id", "1; 3; SELECT 2"),
+            ("", "SELECT id FROM dv ORDER BY id", "1; 2; 3; SELECT 3"),
+            ("wr", "SELECT id FROM docs ORDER BY id", "1; 3; SELECT 2"),
+            ("ot", "SELECT id FROM docs", "42501 permission denied for table docs"),
+            ("ot", "SELECT id, 10 / v FROM dv ORDER BY id", "2|0; SELECT 1"),
+            ("ot", "UPDATE dv SET v = v + 1 RETURNING id", "2; UPDATE 1"),
+            ("wr", "UPDATE dv SET team = 'b' WHERE id = 3", "42501 new row violates row-level security policy for table \"docs\""),
+            ("wr", "DELETE FROM dv WHERE id = 3 RETURNING id", "3; DELETE 1"),
+            ("ot", "INSERT INTO dv VALUES (7, 'b', 1) RETURNING id", "7; INSERT 0 1"),
+            ("ot", "INSERT INTO dv VALUES (8, 'a', 1)", "42501 new row violates row-level security policy for table \"docs\""),
+            ("", "REVOKE SELECT ON mem FROM ot", "REVOKE"),
+            ("ot", "SELECT id FROM dv", "42501 permission denied for table mem"),
+            ("wr", "SELECT id FROM dv ORDER BY id", "1; SELECT 1"),
+            ("", "GRANT SELECT ON mem TO ot", "GRANT"),
+            ("", "REVOKE SELECT ON teams FROM ot", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; 7; SELECT 2"),
+            ("", "REVOKE SELECT ON mem FROM own", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; 7; SELECT 2"),
+            ("own", "SELECT id FROM dv", "42501 permission denied for table mem"),
+            ("", "REVOKE SELECT ON teams FROM own", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "42501 permission denied for view teams"),
+        ],
+    )
+    .await;
+}
+

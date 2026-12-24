@@ -1329,7 +1329,7 @@ async fn resolved(
     // Asked with the views still named, and the functions of another role.
     let names = format!("SELECT 1 WHERE {}", condition(&text)?);
     if !crate::core::rql::lock_set::relation_references(&names).is_empty()
-        && let Some(refusal) = privilege_statements::check_role(database, &who.role, tx, &names).await
+        && let Some(refusal) = privilege_statements::check_role_read_by(database, &who.role, caller, tx, &names).await
     {
         return Err(refusal);
     }
@@ -1340,7 +1340,7 @@ async fn resolved(
         text = inlined;
         changed = true;
     }
-    let options = views::ExpandOptions { marks: Some(marks), user: reader.user(), refuse_invokers: !same, ..Default::default() };
+    let options = views::ExpandOptions { marks: Some(marks), user: reader.user(), invokers: (!same).then_some(&reader.who), ..Default::default() };
     if let Some(expanded) = views::expand(database, &text, tx, options).await? {
         // A function a view's query calls is its reader's to be allowed, and
         // what it reads is read as that role.

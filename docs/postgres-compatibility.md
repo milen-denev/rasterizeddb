@@ -1853,8 +1853,8 @@ the native protocol, and the MySQL and SQL Server front ends.
   - The tables a policy names are read as who it is held for, a view's owner
     among them. A function it calls runs as the reader, and a `SECURITY
     DEFINER` one as its owner, in a view and in a `FROM` list too, where
-    `current_user` is that owner. A policy held for a view's owner that reads
-    a view made `WITH (security_invoker = true)` is refused (0A000).
+    `current_user` is that owner. A view made `WITH (security_invoker =
+    true)` that a policy reads is read as the session's role there too.
   - A view's owner needs its privileges on what the view reads when a
     superuser reads it as well (42501). An owner that has no role, as on a
     `trust` server before its first `CREATE ROLE`, is not asked.

@@ -1483,9 +1483,9 @@ pub struct ExpandOptions<'a> {
     /// The statement's role, where the text is the statement's own
     /// ([`Reads::bare_for`]).
     pub bare_for: Option<&'a crate::core::rql::view_marks::Who>,
-    /// Refuse a view that is read as its reader: the text around it is read
-    /// as somebody else.
-    pub refuse_invokers: bool,
+    /// Who a view that is read as its reader is read as, where the text
+    /// around it is read as somebody else.
+    pub invokers: Option<&'a crate::core::rql::view_marks::Who>,
 }
 
 /// Whose policies hold what a query reads ([`with_marks`]).
@@ -1515,9 +1515,10 @@ fn marked<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>> {
     use crate::core::rql::{policies, privileges, view_marks};
     Box::pin(async move {
-        if view.invoker && options.refuse_invokers {
-            let message = format!("a row-level security policy held for a view's owner cannot read view \"{}\", which is read as its reader", view.name);
-            return Err(refusal("0A000", message));
+        let by = format!("view {}", view.name);
+        if let Some(reader) = options.invokers.filter(|_| view.invoker) {
+            let reads = Reads { owner: reader, user: options.user, bare_for: None, by: &by };
+            return with_marks(database, query, &reads, marks, tx).await;
         }
         if view.invoker || !database.has_table(privileges::ACL_TABLE) {
             return Ok(query);
@@ -1530,7 +1531,6 @@ fn marked<'a>(
         let Some(owner) = privileges::owner_of(&rows, &view.name) else { return Ok(query) };
         let superuser = crate::auth::is_superuser(database, owner, tx).await;
         let owner = view_marks::Who { role: owner.to_string(), superuser };
-        let by = format!("view {}", view.name);
         let reads = Reads { owner: &owner, user: options.user, bare_for: options.bare_for, by: &by };
         with_marks(database, query, &reads, marks, tx).await
     })

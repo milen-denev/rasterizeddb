@@ -862,7 +862,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights() };
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights(), reader: None };
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
@@ -876,6 +876,9 @@ struct Asks<'a> {
     /// The text is the engine's own: what a write of it reads is not the
     /// role's to be asked.
     engines: bool,
+    /// Who reads what its views `WITH (security_invoker = true)` read, where
+    /// that is not the role asked; in it `None` for a superuser.
+    reader: Option<Option<&'a str>>,
 }
 
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
@@ -1031,7 +1034,20 @@ pub(crate) async fn check_role(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false }).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: None }).await
+}
+
+/// [`check_role`] of `stmt`, which `me` reads inside the statement of
+/// `reader`, `None` for a superuser.
+pub(crate) async fn check_role_read_by(
+    database: &Arc<Database>,
+    me: &str,
+    reader: Option<&str>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    let none = std::collections::HashSet::new();
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false, reader: Some(reader) }).await
 }
 
 /// [`check_role`], as `asks` says.
@@ -1042,7 +1058,7 @@ async fn check_reading(
     stmt: &str,
     asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
-    let Asks { asked, own, engines } = *asks;
+    let Asks { asked, own, engines, reader } = *asks;
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1213,7 +1229,7 @@ async fn check_reading(
         // the write of what is under it: `view_writes`.)
         if let Some(view) = view
             && (privilege == "SELECT" || view.kind != crate::core::rql::views::ViewKind::View)
-            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, Some(me), &view, privilege, 0)).await
+            && let Some(refusal) = Box::pin(view_owner_refusal(database, &rows, tx, reader.unwrap_or(Some(me)), &view, privilege, 0)).await
         {
             return Some(refusal);
         }
