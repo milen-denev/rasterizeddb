@@ -540,7 +540,9 @@ async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
     ok(&db, &mut s, "INSERT INTO rw_o SELECT g, g * 3 FROM generate_series(1, 500) g").await;
     ok(&db, &mut s, "INSERT INTO rw_o VALUES (900, NULL), (901, 9000)").await;
     for stored in READ_FROM {
-        ok(&db, &mut s, &format!("CREATE TABLE rw_big (id int PRIMARY KEY, v int){stored}")).await;
+        // A column-only table takes no key.
+        let key = if stored.contains("only") { "" } else { " PRIMARY KEY" };
+        ok(&db, &mut s, &format!("CREATE TABLE rw_big (id int{key}, v int){stored}")).await;
         ok(&db, &mut s, "INSERT INTO rw_big SELECT g, g * 2 FROM generate_series(1, 3000) g").await;
         for (sql, answer) in [
             ("SELECT v, (SELECT z.v FROM rw_big z WHERE z.id = b.id) FROM rw_big b WHERE id = 7", "14|14"),
@@ -582,7 +584,9 @@ async fn a_subquery_runs_for_the_rows_the_statement_keeps() {
         take("rwx:with");
         let sql = "WITH w AS (SELECT * FROM rw_big) SELECT rwx.v FROM w rwx WHERE rwx.id = 7";
         assert_eq!(said(&db, &mut s, sql).await, "14", "{stored}");
-        assert_eq!(take("rwx:with"), Some(1), "{stored}");
+        // (The columnar engine makes no copy: it reads the table itself, the
+        // condition with it.)
+        assert_eq!(take("rwx:with"), stored.is_empty().then_some(1), "{stored}");
         // Its rows are counted by a function that answers otherwise a call.
         let sql = "WITH w AS (SELECT id, nextval('rw_seq') AS n FROM rw_big) SELECT count(*) FROM w rwx WHERE rwx.id = 7";
         ok(&db, &mut s, "CREATE SEQUENCE rw_seq").await;
