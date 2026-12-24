@@ -1879,7 +1879,7 @@ fn view_owner_refusal<'a>(
         // One `WITH (security_invoker = true)` is read with its reader's
         // rights, also through a view that is not, as in PostgreSQL.
         let owner = if view.invoker { reader } else { owner };
-        let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
+        let superuser = crate::auth::is_superuser(database, owner, tx).await;
         // (A view under a superuser's may be one of those.)
         if superuser && (view.invoker || !crate::core::rql::views::may_name_a_view(database, &view.definition).await) {
             return None;
@@ -1988,7 +1988,7 @@ pub(crate) async fn definer_refusal_of(
         let Some(owner) = privileges::owner_of(&rows, &key) else {
             return Some(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
         };
-        if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
+        if crate::auth::is_superuser(database, owner, tx).await {
             continue;
         }
         let routines = match functions::load(database, Some(&name), tx).await {

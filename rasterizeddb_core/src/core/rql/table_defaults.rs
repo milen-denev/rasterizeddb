@@ -334,7 +334,7 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
         for name in definers {
             // (One with no owner was refused above.)
             let Some(owner) = super::privileges::owner_of(&rows, &format!("@function:{name}")) else { continue };
-            if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
+            if crate::auth::is_superuser(database, owner, tx).await {
                 continue;
             }
             for routine in functions::load(database, Some(&name), tx).await.map_err(|e| format!("XX000: {e}"))? {

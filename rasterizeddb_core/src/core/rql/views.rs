@@ -1409,7 +1409,7 @@ fn marked<'a>(
         if governed.is_empty() {
             return Ok(query);
         }
-        let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|role| role.is_superuser);
+        let superuser = crate::auth::is_superuser(database, owner, tx).await;
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         {
             let (toks, spans) = tokens_spanned(&query);

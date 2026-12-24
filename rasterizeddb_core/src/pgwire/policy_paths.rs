@@ -165,7 +165,7 @@ pub(super) async fn owner_is_held(database: &Arc<Database>, relation: &str, read
         return Ok(false);
     }
     let Some(owner) = privileges::owner_of(&rows, relation) else { return Ok(false) };
-    if crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser) {
+    if crate::auth::is_superuser(database, owner, None).await {
         return Ok(false);
     }
     role_is_held(database, owner, read, None).await
@@ -415,7 +415,7 @@ async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: 
         return begin_definer(state);
     }
     let tx = state.current_tx();
-    let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
+    let superuser = crate::auth::is_superuser(database, owner, tx).await;
     let as_owner = Principal { name: owner.to_string(), superuser, authenticated: state.principal.authenticated };
     let before = begin_definer(state);
     state.principal = as_owner;
