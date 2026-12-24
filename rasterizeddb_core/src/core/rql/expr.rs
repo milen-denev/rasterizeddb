@@ -13188,7 +13188,9 @@ mod float_literal_fold_tests {
             "'a' || i || 'b'",
             "'a' || i - 1 - 2 || 'b + c - d' || (1 + 2)",
             "'x' || CASE WHEN i > 1 THEN 'p' || 'q' || 'r' END || 'y'",
-            "DATE '2024-01-31' - 1 - 2",
+            // `DATE '…'` is this before `parse` reads it
+            // (`sql_scan::typed_literals_as_casts`).
+            "'2024-01-31'::date - 1 - 2",
             long_sum.as_str(),
             long_text.as_str(),
         ] {
