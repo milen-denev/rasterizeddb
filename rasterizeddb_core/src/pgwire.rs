@@ -294,6 +294,8 @@ mod r14_stream_tests;
 mod r13_forms_tests;
 #[cfg(test)]
 mod r14_names_tests;
+#[cfg(test)]
+mod r15_joinfile_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]

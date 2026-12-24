@@ -9713,6 +9713,27 @@ mod tests {
     }
 
     /// users(id, name, domain_id) joined to domain(id, name).
+    /// A relation whose rows each make their own rows of the result may be
+    /// joined in parts; one an outer join fills with NULLs is asked whole.
+    #[test]
+    fn a_relation_is_read_in_parts_where_its_rows_stand_alone() {
+        use crate::core::rql::join_parts::may_be_read_in_parts;
+        for (kind, first, second) in [
+            (JoinKind::Inner, true, true),
+            (JoinKind::Cross, true, true),
+            (JoinKind::Left, true, false),
+            (JoinKind::Right, false, true),
+            (JoinKind::Full, false, false),
+        ] {
+            let plan = two_relation_plan(kind);
+            assert_eq!((may_be_read_in_parts(&plan, 0), may_be_read_in_parts(&plan, 1)), (first, second), "{kind:?}");
+        }
+        assert!(has_own_share("id > 1"));
+        assert!(has_own_share(&format!("{}id = 0 AND id > 1", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(&format!("{}id = 0", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(""));
+    }
+
     fn two_relation_plan(kind: JoinKind) -> JoinPlan {
         let u_id = field("id", DbType::STRING, 0);
         let u_name = field("name", DbType::STRING, 1);
