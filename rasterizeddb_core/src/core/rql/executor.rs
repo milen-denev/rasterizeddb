@@ -6898,8 +6898,11 @@ async fn check_foreign_keys_for_update(
             let volatile = assignments
                 .iter()
                 .any(|(column, text)| fk.has_column(column) && crate::core::rql::generated::is_volatile(text));
+            // (Nor are a column-only table's rows read here: each tuple it
+            // writes is looked for, as `by_column` below.)
             if !rewritten.is_empty()
                 && !volatile
+                && !target.schema().special.is_column_only()
                 && let Some(visibility) = visibility
             {
                 if matched.is_none() {
@@ -6988,10 +6991,16 @@ async fn check_foreign_keys_for_update(
         let Some(visibility) = visibility else {
             return Ok(KeysAfterWrite { needs_the_rows: true, ..KeysAfterWrite::default() });
         };
-        if matched.is_none() {
+        let mut changed: Vec<(String, String)> = Vec::new();
+        if target.schema().special.is_column_only() {
+            for (column, value) in &constants {
+                if gives_another_key(database, target, plan, column, value, visibility, tx).await? {
+                    changed.push((column.clone(), value.clone()));
+                }
+            }
+        } else if matched.is_none() {
             matched = Some(rows_to_change(target, plan, visibility, tx).await?);
         }
-        let mut changed: Vec<(String, String)> = Vec::new();
         for (column, value) in &constants {
             for row in matched.iter().flatten() {
                 let (was, is) = key_before_and_after(plan, schema, row, column)?;
@@ -7087,6 +7096,48 @@ async fn rows_to_change(
     let schema = &target.schema().fields;
     let full = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(schema);
     relation_rows_as_of(target, &plan.where_clause, &schema.to_vec(), plan.query_row_fetch.clone(), full, visibility, tx).await
+}
+
+/// Whether the `UPDATE` `plan` of the column-only table `target` gives any
+/// row another `column` than it has by the constant `value`: asked of the
+/// table as a query, its rows being none a scan finds. Boxed, its type
+/// hidden: it runs a statement inside one.
+fn gives_another_key<'a>(
+    database: &'a Arc<Database>,
+    target: &'a crate::core::database::Relation,
+    plan: &'a crate::core::rql::lexer_ur::UpdateRow,
+    column: &'a str,
+    value: &'a str,
+    visibility: &'a crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+    use crate::core::rql::views::quote_ident;
+    let table = target.schema().name.clone();
+    Box::pin(async move {
+        let (condition, alias) = match &plan.written {
+            Some((text, alias)) => (text.as_str(), alias.as_deref()),
+            None => (plan.where_clause.as_str(), None),
+        };
+        // One that answers anew each time is not asked twice.
+        if crate::core::rql::generated::is_volatile(condition) || crate::core::rql::replicated_values::calls_volatile(condition) {
+            return Err(format!(
+                "0A000: a foreign key's column cannot be given a value no parent row has where a volatile condition says \
+                 which rows of column-only table \"{table}\" get it: this is not supported"
+            ));
+        }
+        let condition = if condition.trim().is_empty() { String::new() } else { format!("({condition}) AND ") };
+        let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
+        let sql = format!(
+            "SELECT 1 FROM {}{alias} WHERE {condition}{} IS DISTINCT FROM {value} LIMIT 1",
+            quote_ident(&table),
+            quote_ident(column)
+        );
+        let rows = run_subquery_for(&sql, database, tx, SubqueryNeed::Existence);
+        crate::core::rql::statement_snapshot::under(Some(visibility.clone()), rows)
+            .await
+            .map(|rows| !rows.is_empty())
+            .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))
+    })
 }
 
 /// The value of `column` in `row` and the one the `UPDATE` `plan` gives it,
