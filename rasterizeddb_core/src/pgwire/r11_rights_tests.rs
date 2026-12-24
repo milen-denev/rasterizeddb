@@ -73,6 +73,7 @@ async fn an_sql_functions_body_reads_the_session_of_its_caller() {
         &[
             "CREATE TABLE cu (id INT, who TEXT)",
             "INSERT INTO cu VALUES (1, 'ra'), (2, 'rb')",
+            "CREATE TABLE nu (id INT)",
             "GRANT SELECT ON cu TO ra",
             "CREATE FUNCTION me() RETURNS TEXT LANGUAGE sql STABLE AS $$ SELECT current_user $$",
             "CREATE FUNCTION is_me(x TEXT) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x = current_user $$",
@@ -86,6 +87,12 @@ async fn an_sql_functions_body_reads_the_session_of_its_caller() {
     assert_eq!(column(&db, &mut s, "SELECT me() = 'ra'").await, ["t"]);
     assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE is_me(who)").await, ["1"]);
     assert_eq!(column(&db, &mut s, "SELECT id FROM cu WHERE may('cu') ORDER BY id").await, ["1", "2"]);
+    assert_eq!(column(&db, &mut s, "SELECT may('nu')").await, ["f"]);
+    // A table's name out of a column.
+    for asked in ["may(relname)", "has_table_privilege(relname, 'SELECT')", "has_table_privilege(oid, 'SELECT')"] {
+        let sql = format!("SELECT relname FROM pg_class WHERE relname IN ('cu', 'nu') AND {asked} ORDER BY relname");
+        assert_eq!(column(&db, &mut s, &sql).await, ["cu"], "{asked}");
+    }
     // One that runs as its owner has the owner for current_user.
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM cu WHERE owner_is(who)").await, ["0"]);
 }
