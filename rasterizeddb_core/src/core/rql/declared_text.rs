@@ -8,8 +8,11 @@
 //! once both stand there as a query nothing tells them apart. A subquery was
 //! run where the statement was read, and its value of that moment kept.
 
+use rclite::Arc;
+
 use crate::core::database::Database;
-use crate::core::rql::functions::Refusal;
+use crate::core::mvcc::transaction::TxId;
+use crate::core::rql::functions::{self, Refusal};
 use crate::core::sql_scan::{
     after_leading_comments, is_identifier_byte, matching_close, skip_comment, skip_quoted, starts_with_keyword,
 };
@@ -56,6 +59,40 @@ pub(crate) fn refusal(database: &Database, sql: &str) -> Option<Refusal> {
         return None;
     }
     refusal_among(sql, &|name: &str| database.functions.may_hold(name))
+}
+
+/// Whether `sql` makes an index: asked of every statement, before
+/// [`changing_function`] is.
+pub(crate) fn is_index(sql: &str) -> bool {
+    let sql = after_leading_comments(sql).trim_start();
+    starts_with_keyword(sql, "CREATE")
+        && matches!(expressions(sql).first(), Some((Place::IndexKey, _)))
+}
+
+/// The refusal of the client's index `sql` whose keys or predicate call a
+/// function of its own that is not `IMMUTABLE` and asks the clock, the
+/// session or chance: the answer of the moment was kept for every row after.
+pub(crate) async fn changing_function(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<Refusal> {
+    for (place, text) in expressions(after_leading_comments(sql).trim_start()) {
+        let mut called = functions::called_routines(database, text);
+        let mut at = 0;
+        while at < called.len() {
+            // (One that cannot be read fails the statement where it is put in.)
+            let routines = Box::pin(functions::load(database, Some(&called[at]), tx)).await.unwrap_or_default();
+            for routine in routines.iter().filter(|r| r.volatility != 'i') {
+                if super::generated::is_volatile(&routine.body) {
+                    return Some(("42P17", format!("functions in {} must be marked IMMUTABLE", place.noun())));
+                }
+                for name in functions::called_routines(database, &routine.body) {
+                    if !called.contains(&name) {
+                        called.push(name);
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+    None
 }
 
 fn refusal_among(sql: &str, own: Own<'_>) -> Option<Refusal> {

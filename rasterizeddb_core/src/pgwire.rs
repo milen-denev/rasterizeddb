@@ -11251,6 +11251,13 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
+    if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
+        && crate::core::rql::declared_text::is_index(stmt)
+        && let Some((code, message)) =
+            Box::pin(crate::core::rql::declared_text::changing_function(database, stmt, state.current_tx())).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A client's own collations, by the engine's names (`rql::collations`).
     let with_collations = match !state.system_catalog && crate::core::rql::collations::may_use_one(database, stmt) {
         false => None,

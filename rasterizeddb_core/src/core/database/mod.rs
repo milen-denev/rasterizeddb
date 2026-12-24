@@ -8497,6 +8497,12 @@ async fn process_native_request_plain(
     if let Some((code, message)) = crate::core::rql::declared_text::refusal(&context.database, &query) {
         return error_response(&format!("{message} (SQLSTATE {code})"));
     }
+    if crate::core::rql::declared_text::is_index(&query)
+        && let Some((code, message)) =
+            Box::pin(crate::core::rql::declared_text::changing_function(&context.database, &query, None)).await
+    {
+        return error_response(&format!("{message} (SQLSTATE {code})"));
+    }
 
     // A statement naming one of the engine's catalogues (`rdb_roles`,
     // `__rdb_*`): pgwire's path refuses it, or reads `rdb_roles` through its

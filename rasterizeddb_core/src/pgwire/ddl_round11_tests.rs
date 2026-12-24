@@ -374,3 +374,83 @@ async fn types_of_the_catalogues_through_a_query() {
     ])
     .await;
 }
+
+/// What a declaration may not hold is refused inside a block of PL/pgSQL too,
+/// and a function that asks the clock or the session is no part of an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declaration_in_a_body_and_functions_of_the_moment() {
+    in_order(&[""], &[
+        ("create table dd(id int, u int, d timestamptz, r text)", ""),
+        ("insert into dd values (1,5), (2,6)", ""),
+        ("do $$ begin alter table dd alter u type bigint using u + (select max(id) from dd); end $$", "!0A000 cannot use subquery in transform expression"),
+        ("do $$ begin create unique index dd1 on dd(u) where u > (select min(id) from dd); end $$", "!0A000 cannot use subquery in index predicate"),
+        ("do $$ begin execute 'create unique index dd2 on dd(u) where u > (select min(id) from dd)'; end $$", "!0A000 cannot use subquery in index predicate"),
+        ("create function nowd() returns timestamptz language sql as 'select now()'", ""),
+        ("create function who() returns text language sql as 'select current_user::text'", ""),
+        ("create function twice(int) returns int language sql immutable as 'select $1 * 2'", ""),
+        ("create unique index dd3 on dd(u) where d < nowd()", "!42P17 functions in index predicate must be marked IMMUTABLE"),
+        ("create unique index dd3 on dd(u) where r like who()", "!42P17 functions in index predicate must be marked IMMUTABLE"),
+        ("create index dd3 on dd(u) where r = who()", "!42P17 functions in index predicate must be marked IMMUTABLE"),
+        ("create index dd3 on dd((r || who()))", "!42P17 functions in index expression must be marked IMMUTABLE"),
+        ("create unique index dd3 on dd(u) where twice(id) > 2", ""),
+        ("select u from dd order by id", "5 / 6"),
+        ("select count(*) from pg_indexes where tablename = 'dd'", "1"),
+    ])
+    .await;
+}
+
+/// A partition has the parent's generated columns and no others; its own
+/// expression counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_table_has_the_generated_columns() {
+    in_order(&[""], &[
+        ("create table gp(a int, b int generated always as (a * 2) stored) partition by range(a)", ""),
+        ("create table gc(a int, b int)", ""),
+        ("alter table gp attach partition gc for values from (0) to (10)", "!42804 column \"b\" in child table must be a generated column"),
+        ("create table gd(b int generated always as (a * 3) stored, a int)", ""),
+        ("alter table gp attach partition gd for values from (0) to (10)", ""),
+        ("insert into gp(a) values (1) returning *", "1|3"),
+        ("create table gq(a int, b int) partition by range(a)", ""),
+        ("create table ge(a int, b int generated always as (a * 3) stored)", ""),
+        ("alter table gq attach partition ge for values from (0) to (10)", "!42804 column \"b\" in child table must not be a generated column"),
+    ])
+    .await;
+}
+
+/// `RETURNING WITH (OLD AS o)` over a partition with its columns in another
+/// order. A whole row of it is refused here, where PostgreSQL answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_returned_from_another_order() {
+    in_order(&[""], &[
+        ("create table wp(a int, b text, c int) partition by range(a)", ""),
+        ("create table wp2(c int, a int, b text)", ""),
+        ("alter table wp attach partition wp2 for values from (0) to (10)", ""),
+        ("insert into wp values (1, 'x', 2), (2, 'y', 3)", ""),
+        ("update wp set c = 5 where a = 1 returning with (old as o, new as n) o.*, n.c", "1|x|2|5"),
+        ("update wp set c = 6 where a = 1 returning with (old as o) *", "1|x|6"),
+        ("update wp as p set c = 7 where a = 1 returning a as p, c", "1|7"),
+        ("select row_to_json(wp) from wp where a = 1", "{\"a\":1,\"b\":\"x\",\"c\":7}"),
+    ])
+    .await;
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "create table wp(a int, b text, c int) partition by range(a)",
+        "create table wp2(c int, a int, b text)",
+        "alter table wp attach partition wp2 for values from (0) to (10)",
+        "insert into wp values (1, 'x', 2)",
+    ] {
+        assert_eq!(said(q(&db, &mut s, sql).await), "", "{sql}");
+    }
+    for sql in [
+        "update wp set c = 3 returning row_to_json(wp)",
+        "update wp p set c = 3 returning a, p::text",
+        "update wp set b = wp::text",
+        "update wp set c = 3 returning with (old as o) to_json(o)",
+        "delete from wp returning (wp).c",
+        "insert into wp values (2, 'y', 3) returning to_json(wp)",
+    ] {
+        assert!(said(q(&db, &mut s, sql).await).starts_with("!0A000 a whole row"), "{sql}");
+    }
+    assert_eq!(said(q(&db, &mut s, "select * from wp").await), "1|x|2");
+}

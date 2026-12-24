@@ -232,7 +232,12 @@ fn predicate_as_written(
     // An older table's `character(n)` is compared with its blanks, and some
     // patterns are not matched as PostgreSQL does: a CHECK of either is kept
     // unenforced, which a key may not be.
-    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"bpchar") || super::table_defaults::holds_a_query(text) {
+    // Nor one that asks the clock or the session: it says another thing of
+    // the same row later.
+    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"bpchar")
+        || super::table_defaults::holds_a_query(text)
+        || super::generated::is_volatile(text)
+    {
         return None;
     }
     let normal = check::normalize_expression(text);
