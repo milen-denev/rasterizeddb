@@ -190,7 +190,10 @@ pub(super) async fn in_a_block(database: &Arc<Database>, sql: &str, tx: TxId) ->
     if applies_an_entry(database, tx) {
         let root = database.transactions.top_level(tx);
         return match Box::pin(database.block_ddl_prepare(root, sql)).await {
-            Ok(_) => None,
+            Ok(true) => None,
+            Ok(false) => Some(ddl_error(&format!(
+                "0A000: this ALTER TABLE of a column-only table is not supported here: nothing keeps its files aside: {sql}"
+            ))),
             Err(e) => Some(ddl_error(&e)),
         };
     }
