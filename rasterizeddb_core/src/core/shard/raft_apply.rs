@@ -72,15 +72,10 @@ pub fn serving() -> Result<(), String> {
         if s.witness {
             return Err(witness_refusal(s.leader));
         }
-        return match s.halted {
-            Some(why) => Err(format!("57P03: this replica halted: {why}")),
-            None => Ok(()),
-        };
+        return not_halted(group);
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -91,6 +86,10 @@ pub fn serving() -> Result<(), String> {
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         )),
     }
+}
+
+fn not_halted(group: &super::raft_group::Group) -> Result<(), String> {
+    group.reads().halted().map_or(Ok(()), |why| Err(format!("57P03: this shard replica halted: {why}")))
 }
 
 fn witness_refusal(leader: Option<u64>) -> String {
@@ -146,9 +145,7 @@ pub fn admits_session() -> Result<(), String> {
         return serving();
     }
     let s = group.status();
-    if let Some(why) = s.halted {
-        return Err(format!("57P03: this shard replica halted: {why}"));
-    }
+    not_halted(group)?;
     if s.witness {
         return Err(witness_refusal(s.leader));
     }
@@ -299,10 +296,10 @@ pub fn read_confirmed() -> bool {
     let Some((group, _, _)) = RAFT.get() else {
         return true;
     };
-    if super::certified::enabled() {
-        return true;
-    }
     let view = group.reads();
+    if super::certified::enabled() {
+        return view.halted().is_none();
+    }
     match read_mode() {
         ReadMode::Leader => view.serves(),
         ReadMode::Lease if view.leased() && view.settled() => {
@@ -360,6 +357,11 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
     };
+    // A halted replica's data may lack what the group has accepted: a session
+    // opened before that gets nothing of it, either.
+    if let Err(why) = not_halted(group) {
+        return if harmless(stmt) { Ok(()) } else { Err(why) };
+    }
     // Certified multi-primary: every member takes reads and writes.
     if super::certified::enabled() {
         return Ok(());
@@ -399,6 +401,20 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     confirm_read(group).await
 }
 
+/// Whether a halted replica still runs `stmt`: what ends a block or touches
+/// no table. The COMMIT of one that wrote fails by itself. `COMMIT PREPARED`
+/// and `ROLLBACK PREPARED` are not among them: how such a transaction ends
+/// may be decided by the log.
+fn harmless(stmt: &str) -> bool {
+    let mut words = stmt.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty());
+    let head = words.next().unwrap_or("").to_ascii_uppercase();
+    matches!(
+        head.as_str(),
+        "" | "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET" | "SHOW" | "DISCARD"
+            | "DEALLOCATE" | "CLOSE" | "UNLISTEN"
+    ) && !words.next().is_some_and(|w| w.eq_ignore_ascii_case("PREPARED"))
+}
+
 /// Proposes `database`'s committing transaction `tx` (sharding-plan.md B3,
 /// "propose instead of commit"): its family's captured ops as one entry,
 /// waited for until it is applied here; then the applied index is written
@@ -406,7 +422,8 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// nothing done when the family captured nothing (a read, temp tables, an
 /// apply). An `Err` means the caller aborts: the write is not visible
 /// anywhere unless a later leader commits the entry, in which case every
-/// replica writes its images then.
+/// replica writes its images then, and the client is told `08007`: run
+/// again, the write could be there twice.
 pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -> std::io::Result<Option<Index>> {
     let Some((group, node, catalog)) = RAFT.get() else {
         return Ok(None);
@@ -432,7 +449,13 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
                 super::raft_group::GroupError::NotLeader { leader } => {
                     format!("57P03: this shard replica is not its group's leader (leader: {leader:?}); retry on the leader")
                 }
-                other => format!("40001: {OUTCOME_UNKNOWN} ({other:?}); it was rolled back here"),
+                super::raft_group::GroupError::Refused(why) => {
+                    format!("57P03: this shard replica halted: {why}; nothing was committed")
+                }
+                other => format!(
+                    "08007: transaction resolution unknown: {OUTCOME_UNKNOWN} ({other:?}); it was rolled back here, and may still \
+                     be applied on every member: look for it before you run it again"
+                ),
             }));
         }
     };
@@ -461,13 +484,51 @@ pub fn own_settled(index: Index) {
 /// only a restart writes them, from the log.
 static FAILED: std::sync::Mutex<std::collections::BTreeSet<Index>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// This node's own entry between the group's acceptance and the local commit.
-/// Dropped before [`OwnCommit::landed`], the commit failed.
+/// How long a commit the group has accepted waits for this node's log to take
+/// it, on a full disk above all, before this replica halts.
+#[cfg(not(test))]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// This node's own entry between the group's acceptance and its commit in this
+/// node's log. Every other member applies it, so the commit must follow; where
+/// it cannot, this replica halts before the transaction's locks go
+/// ([`halt`]). Led on, it served and committed on data without the entry, and
+/// a restart then wrote the entry over its own later commits.
 pub struct OwnCommit(Index);
 
 impl OwnCommit {
     pub fn of(index: Index) -> Self {
         OwnCommit(index)
+    }
+
+    /// Its transaction committed here in memory: `write` puts that into the
+    /// log. A write that failed and left the log whole is tried again for
+    /// [`LOG_WAIT`], since the disk may get room; `lost` says that the log
+    /// takes nothing more.
+    pub fn log(self, write: impl Fn() -> std::io::Result<()>, lost: impl Fn() -> bool) -> std::io::Result<()> {
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            let Err(e) = write() else {
+                self.landed();
+                return Ok(());
+            };
+            if lost() || waited >= LOG_WAIT {
+                return Err(self.failed(e));
+            }
+            if waited.is_zero() {
+                log::error!(
+                    "raft: the group has accepted entry {}, a write of this node, and the log here does not take it: {e}. Make room \
+                     on the disk; in {} s this replica halts",
+                    self.0,
+                    LOG_WAIT.as_secs()
+                );
+            }
+            const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+            run_block(tokio::time::sleep(PAUSE));
+            waited += PAUSE;
+        }
     }
 
     /// Its transaction committed here.
@@ -477,17 +538,73 @@ impl OwnCommit {
         FAILED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
         std::mem::forget(self);
     }
+
+    /// Its transaction cannot commit here, for `why`: halts this replica, and
+    /// answers what its client is told.
+    pub fn failed(self, why: std::io::Error) -> std::io::Error {
+        let index = self.0;
+        self.give_up(&why.to_string());
+        std::mem::forget(self);
+        std::io::Error::new(
+            why.kind(),
+            format!(
+                "08007: transaction resolution unknown: the Raft group has accepted this write (entry {index}), and this node could \
+                 not commit it: {why}. Every member applies it, this one when it is restarted: do not run it again"
+            ),
+        )
+    }
+
+    fn give_up(&self, why: &str) {
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+        halt(format!(
+            "the group has accepted entry {}, a write of this node, and its commit here failed ({why}); see that the disk works and \
+             has room, then restart this node, which applies the entry",
+            self.0
+        ));
+    }
 }
 
 impl Drop for OwnCommit {
     fn drop(&mut self) {
-        log::error!(
-            "raft: the group has entry {}, a write of this node, and its commit here failed; \
-             this node lacks the write until it is restarted",
-            self.0
-        );
-        FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0);
+        self.give_up("it was left half way");
     }
+}
+
+/// Halts this replica until a restart ([`super::raft_group::Group::halt`]):
+/// its data may lack what the group has accepted. Another member leads then;
+/// a shard of one member serves nothing until it is restarted.
+pub fn halt(why: String) {
+    log::error!("raft: this replica halts: {why}");
+    if let Some((group, _, _)) = RAFT.get() {
+        group.halt(why);
+    }
+}
+
+/// Before `tx` of `db` is undone: undone after its commit (the log could not
+/// be synced), it is a write the group has and this node's data does not.
+pub fn before_abort(db: &Database, tx: TxId) {
+    if RAFT.get().is_some() && matches!(db.transactions.recorded_outcome(tx), Ok(crate::core::mvcc::TxOutcome::Committed)) {
+        halt(format!(
+            "transaction {tx} of {} was committed by the group and could not be made durable here; see that the disk works and has \
+             room, then restart this node, which applies it from the group's log",
+            db.name
+        ));
+    }
+}
+
+/// `e`, a failed sync of a database's log, as a client of a Raft group is told
+/// of it.
+pub fn sync_failed(e: std::io::Error) -> std::io::Error {
+    if RAFT.get().is_none() {
+        return e;
+    }
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "{e}. This node is in a Raft group: a write the group has accepted is applied on every member, here after a restart, so \
+             look for it before you run it again"
+        ),
+    )
 }
 
 /// The first own entry at or below `index` whose commit failed here.
@@ -836,7 +953,8 @@ impl ShardMachine {
         // horizon are the snapshot source's, and their outcomes are the
         // copy's: one of the source's own entries is in the copy exactly
         // when its transaction committed there; this node's own from before
-        // the install are not decided by those outcomes at all.
+        // the install, whose ids are all below the horizon, are not decided by
+        // those outcomes at all.
         let horizon = self.installed.as_ref().and_then(|i| i.horizons.get(&c.database).copied());
         // As recorded on disk: the entry may come long after vacuum let the
         // outcome be forgotten (no quorum, a long backlog, the source still at
@@ -852,9 +970,8 @@ impl ShardMachine {
             return Ok(());
         }
         if let Some(i) = &self.installed
-            && i.source == c.origin_node
             && i.source != self.node
-            && horizon.is_some_and(|h| c.origin_tx < h)
+            && i.copy_decides(c.origin_node, &c.database, c.origin_tx)
             && committed()?
         {
             log::debug!("raft apply: entry {index} is node {}'s transaction {}, in the snapshot installed here", i.source, c.origin_tx);
@@ -1079,7 +1196,7 @@ impl StateMachine for ShardMachine {
     fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
         // Fetched whole already: recorded for the start that follows,
         // where it replaces the data (`raft_snapshot::finish_install`).
-        super::raft_snapshot::record_install(&self.root, meta.index, data)
+        super::raft_snapshot::record_install(&self.root, meta.index, data, &super::raft_snapshot::issued(&self.catalog))
     }
 
     fn resume(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {

@@ -104,6 +104,7 @@ async fn an_entry_is_not_taken_for_applied_because_its_outcome_is_forgotten() {
                 source: 2,
                 index: 0,
                 horizons: [(DATABASE.to_string(), here + 1)].into(),
+                ..Default::default()
             });
         }
         db.transactions.forget_all_so_far();
@@ -194,4 +195,66 @@ async fn an_entry_after_this_nodes_failed_commit_is_refused() {
     machine.apply(first, &mine).unwrap();
     machine.apply(second, &entry(901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) })).unwrap();
     assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(1), Some(2)));
+}
+
+/// An entry of the source of the snapshot installed here, from before that
+/// node installed one itself: the copy has another node's outcome under its
+/// id, and the entry is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sources_older_entry_is_not_decided_by_its_copy() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let third = db.transactions.begin();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 1)", Some(third)).await.unwrap();
+    db.commit_written_transaction(third).unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+    let at = |id| [(DATABASE.to_string(), id)].into();
+    machine.installed =
+        Some(super::super::raft_snapshot::Installed { source: 2, index: 0, horizons: at(third + 2), floors: at(third + 1) });
+    machine.apply(1, &entry_of(2, third, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) })).unwrap();
+    assert_eq!(value(&db, 2).await, Some(2));
+}
+
+/// A commit the group has accepted waits for a log that takes nothing for a
+/// while; it is given up when the log is lost or the wait is over, and the
+/// client is not told of a plain failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_commit_waits_for_room_in_the_log() {
+    let full = || Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    // Past every index another test uses.
+    let (waits, lost, never) = (3_000_000, 3_000_001, 3_000_002);
+    let tries = std::cell::Cell::new(0);
+    let write = || {
+        tries.set(tries.get() + 1);
+        if tries.get() < 3 { full() } else { Ok(()) }
+    };
+    OwnCommit::of(waits).log(write, || false).unwrap();
+    assert_eq!((tries.get(), own_failed(waits).filter(|i| *i == waits)), (3, None));
+
+    let started = std::time::Instant::now();
+    for (index, log_is_lost) in [(lost, true), (never, false)] {
+        let e = OwnCommit::of(index).log(full, || log_is_lost).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        let said = format!("could not commit: the rows written could not be made durable ({e})");
+        assert_eq!(crate::pgwire::sqlstate_for(&said), "08007", "{said}");
+        assert!(said.contains("do not run it again") && FAILED.lock().unwrap().contains(&index), "{said}");
+        assert_eq!(started.elapsed() >= LOG_WAIT, index == never);
+        // The list is the process's.
+        OwnCommit::of(index).landed();
+    }
+}
+
+#[test]
+fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
+    for sql in ["COMMIT", "rollback;", "END", "SHOW shard_map", "SET x = 1", "ROLLBACK TO SAVEPOINT s", ""] {
+        assert!(harmless(sql), "{sql}");
+    }
+    for sql in ["SELECT 1", "/* c */ SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a", "UPDATE t SET a = 1", "COMMIT PREPARED 'g'", "rollback  prepared 'g'"] {
+        assert!(!harmless(sql), "{sql}");
+    }
 }

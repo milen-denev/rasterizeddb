@@ -43,6 +43,9 @@ Leader mode (a shard's Raft group, only the leader serving):
   leader-prepared  transactions prepared on a leader that is then replaced:
                  one whose rows the next leader writes gives way and does not
                  halt the old leader; one apart commits when it leads again.
+  leader-refused  a commit the leader refuses (strict statement replication
+                 with no peer up) reaches no member, and its later commits
+                 stay after a restart.
   witness-failover  primary + standby + witness: the preferred primary
                  leads and alone is ready (/readyz), the witness takes no
                  session; the primary dies, the standby takes over; the
@@ -964,8 +967,37 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "leader-prepared", "witness-failover", "leader-snapshot"}
+def leader_refused(c):
+    """Strict statement replication, with no peer up, refuses the leader's
+    commits. The group took their entries before: the followers had rows the
+    leader answered an error for, and its restart wrote them over what it
+    had committed since."""
+    lead = c.nodes[0]
+    lead.stop()
+    lead.args += ["--replication", "--node-id", "1", "--replication-cluster", "x", "--replication-token", "t",
+                  "--replication-port", str(free_port()), "--replication-mode", "sync", "--peer", f"p@127.0.0.1:{free_port()}"]
+    lead.start()
+    assert wait_for(lambda: c.leader() is lead, 60), "the preferred leader does not lead"
+    lead.sql("CREATE TABLE rf (id INT PRIMARY KEY, v TEXT);")
+    lead.sql("INSERT INTO rf VALUES (1, 'one');")
+    lead.sql("REPLICATION SET strict = on;")
+    for write in ("INSERT INTO rf VALUES (2, 'two');", "UPDATE rf SET v = 'refused' WHERE id = 1;"):
+        got = lead.sql(write, check=False)
+        assert got.startswith("ERROR"), f"strict replication with no peer took {write} {got!r}"
+    lead.sql("REPLICATION SET strict = off;")
+    rows = "SELECT id, v FROM rf ORDER BY id;"
+    assert lead.sql(rows) == "1|one\n", lead.sql(rows)
+    assert c.same(rows) == "1|one\n"
+    lead.sql("UPDATE rf SET v = v || '+later' WHERE id = 1;")
+    lead.stop()
+    lead.start()
+    assert wait_for(lambda: c.leader() is lead, 60), "the preferred leader does not lead again"
+    assert c.same(rows) == "1|one+later\n", c.same(rows)
+
+
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "leader-prepared", "leader-refused", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
+    "leader-refused": {"preferred": 1},
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
     "certified-snapshot": {"extra": ("--raft-log-keep", "50")},
@@ -976,7 +1008,7 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-failover", leader_failover), ("leader-names", leader_names),
-             ("leader-prepared", leader_prepared),
+             ("leader-prepared", leader_prepared), ("leader-refused", leader_refused),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
 

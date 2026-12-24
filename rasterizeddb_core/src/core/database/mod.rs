@@ -444,6 +444,18 @@ pub struct TransactionFamily {
     )>,
 }
 
+/// A commit's place in the change streams (`Database::prepare_streams`).
+#[cfg(feature = "logical_replication")]
+type Streamed = Option<crate::core::cdc::Prepared>;
+#[cfg(not(feature = "logical_replication"))]
+type Streamed = ();
+
+/// This node's entry in a Raft group's log, for a commit under way.
+#[cfg(feature = "sharding_raft")]
+type OwnEntry = crate::core::shard::raft_apply::OwnCommit;
+#[cfg(not(feature = "sharding_raft"))]
+type OwnEntry = ();
+
 impl TransactionFamily {
     /// Every id, whether or not its writes survived.
     pub fn ids(&self) -> Vec<crate::core::mvcc::TxId> {
@@ -2615,7 +2627,10 @@ impl Database {
     /// is durable and the copy is bookkeeping the log already covers (see
     /// [`Database::copy_staged_outcomes`]).
     pub fn sync_own_location(&self) -> std::io::Result<()> {
-        self.sync_own_log()?;
+        let synced = self.sync_own_log();
+        #[cfg(feature = "sharding_raft")]
+        let synced = synced.map_err(crate::core::shard::raft_apply::sync_failed);
+        synced?;
         self.copy_staged_outcomes();
         Ok(())
     }
@@ -2739,13 +2754,62 @@ impl Database {
         self.transactions.check_ids_reserved(tx)?;
         self.sync_other_locations()?;
         let mut family = self.family_of(tx);
+        #[allow(unused_variables)]
+        let (streamed, own_entry) = match self.before_commit(tx, &mut family, began_here) {
+            Ok(ready) => ready,
+            Err(e) => {
+                // Dropped with it, the family's record would go to the peers
+                // as a commit's.
+                if family.record.take().is_some() {
+                    self.replication.on_abort_family(&family.ids());
+                }
+                return Err(e);
+            }
+        };
+        let committed = self.commit_family(tx, family);
+        #[cfg(feature = "logical_replication")]
+        if let Some(streamed) = streamed {
+            streamed.release();
+        }
+        // Its outcome into the log here, not by the caller, who would undo it
+        // if that failed.
+        #[cfg(feature = "sharding_raft")]
+        if let Some(own_entry) = own_entry {
+            own_entry.log(
+                || self.transactions.flush_deferred(),
+                || self.transactions.status_wal().is_some_and(|wal| wal.is_poisoned()),
+            )?;
+        }
+        Ok(committed)
+    }
+
+    /// Everything of a commit that may refuse it, and then what the other
+    /// members of a Raft group say: its place in the change streams, and this
+    /// node's entry if the group has accepted one.
+    fn before_commit(
+        &self,
+        tx: crate::core::mvcc::TxId,
+        family: &mut TransactionFamily,
+        began_here: bool,
+    ) -> std::io::Result<(Streamed, Option<OwnEntry>)> {
         // A ledger table's chain entry, ahead of the commit and of the
         // replication record: on failure nothing has been committed.
         self.ledger_prepare(tx)?;
+        // What replication and the change streams keep of it, which may fail
+        // (a full disk, too few peers): before the group has it, and nothing
+        // is committed anywhere. After, the group had a write this node had
+        // rolled back. One prepared in two phases may be proposed again after
+        // an answer that was lost, and they give up what they gathered: only
+        // once the group has it, and a failure then halts this replica.
+        #[cfg(feature = "sharding_raft")]
+        let after = crate::core::shard::capture::active() && self.is_prepared(tx);
+        #[cfg(not(feature = "sharding_raft"))]
+        let after = false;
+        let before = if after { None } else { Some(self.prepare_streams(tx, family, began_here)?) };
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
-        // After the ledger's rows, which travel in the entry, and with
-        // nothing after it that may fail: every replica applies what a
+        // After the ledger's rows, which travel in the entry, and every
+        // step that may fail: every replica applies what a
         // quorum committed, so this commit must follow. Proposed before the
         // ledger step, a failure there rolled back here what the followers
         // had written, and the ledger's rows never reached them.
@@ -2768,38 +2832,68 @@ impl Database {
         // after it may fail: every other node applies a passed entry.
         #[cfg(feature = "sharding_raft")]
         let certified = self.certify_commit(tx)?;
-        // Left by an error or a panic before the commit below, the entry is
-        // one this node's data does not have.
+        // Left by an error or a panic before the commit, the entry is one this
+        // node's data does not have.
         #[cfg(feature = "sharding_raft")]
-        let own_entry = proposed.or(certified).map(crate::core::shard::raft_apply::OwnCommit::of);
-        // The replication record, ahead of the commit: on failure nothing
-        // has been committed, and the caller aborts.
-        self.prepare_replication(tx, &mut family, began_here)?;
+        let own_entry = proposed.or(certified).map(OwnEntry::of);
+        #[cfg(not(feature = "sharding_raft"))]
+        let own_entry = None;
+        if let Some(streamed) = before {
+            return Ok((streamed, own_entry));
+        }
+        match self.prepare_streams(tx, family, began_here) {
+            Ok(streamed) => Ok((streamed, own_entry)),
+            Err(e) => {
+                #[cfg(feature = "sharding_raft")]
+                if let Some(own_entry) = own_entry {
+                    return Err(own_entry.failed(e));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What statement replication and the change streams keep of `tx`, ahead
+    /// of its commit: on failure the caller aborts it.
+    fn prepare_streams(
+        &self,
+        tx: crate::core::mvcc::TxId,
+        family: &mut TransactionFamily,
+        began_here: bool,
+    ) -> std::io::Result<Streamed> {
+        self.prepare_replication(tx, family, began_here)?;
         // The change stream's place in the commit order, taken before the
         // commit is visible (a later writer of the same rows prepares after
         // it) and released once it is.
         #[cfg(feature = "logical_replication")]
-        let streamed = if crate::core::cdc::active() {
+        if crate::core::cdc::active() {
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
                 .transactions
                 .family_of(tx)
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
                 .collect();
-            crate::core::cdc::prepare_for(self, tx, &members)?
-        } else {
-            None
-        };
-        let committed = self.commit_family(tx, family);
+            return crate::core::cdc::prepare_for(self, tx, &members);
+        }
+        Ok(Streamed::default())
+    }
+
+    /// Whether `tx` is prepared in two phases here, asked only where
+    /// something is kept of a commit (`Database::prepare_streams`). A file
+    /// that cannot be read says yes.
+    #[cfg(feature = "sharding_raft")]
+    fn is_prepared(&self, tx: crate::core::mvcc::TxId) -> bool {
         #[cfg(feature = "logical_replication")]
-        if let Some(streamed) = streamed {
-            streamed.release();
+        let kept = self.replication.is_active() || crate::core::cdc::active();
+        #[cfg(not(feature = "logical_replication"))]
+        let kept = self.replication.is_active();
+        #[cfg(feature = "sharding_2pc")]
+        return kept && self.location.is_some() && self.prepared().map_or(true, |all| all.values().any(|t| *t == tx));
+        #[cfg(not(feature = "sharding_2pc"))]
+        {
+            let _ = (kept, tx);
+            false
         }
-        #[cfg(feature = "sharding_raft")]
-        if let Some(own_entry) = own_entry {
-            own_entry.landed();
-        }
-        Ok(committed)
     }
 
     /// Certified replication: whether `tx`'s transaction was doomed by a
@@ -3071,6 +3165,8 @@ impl Database {
 
     /// Ends `tx` without effect and discards what replication buffered for it.
     pub fn abort_transaction(&self, tx: crate::core::mvcc::TxId) {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::raft_apply::before_abort(self, tx);
         #[cfg(feature = "sharding_raft")]
         crate::core::shard::capture::discard(self.id, tx);
         // Read before the abort: nothing prunes the parent map today, but

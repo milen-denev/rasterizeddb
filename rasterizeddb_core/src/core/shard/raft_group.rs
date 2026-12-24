@@ -141,20 +141,29 @@ pub struct ReadView {
     /// reads: one may have shown an entry this node's own commit has not
     /// finished yet, and a read here must then wait for it.
     follower_reads: AtomicBool,
+    /// Why this replica halted. Set before the group's loop takes its next
+    /// turn ([`Group::halt`]).
+    halted: std::sync::OnceLock<String>,
 }
 
 impl ReadView {
+    /// Why this replica halted, if it did: it takes no proposal and serves
+    /// no read until it is restarted.
+    pub fn halted(&self) -> Option<&str> {
+        self.halted.get().map(String::as_str)
+    }
+
     /// Whether this node holds its lease now. The clock is read before the
     /// lease: a reader held up in between finds a lease that was good when
     /// it was read, which is all a read needs (it began before that).
     pub fn leased(&self) -> bool {
         let now = clock_ms();
         std::sync::atomic::fence(Ordering::SeqCst);
-        now < self.until.load(Ordering::SeqCst)
+        now < self.until.load(Ordering::SeqCst) && self.halted().is_none()
     }
 
     pub fn serves(&self) -> bool {
-        self.serves.load(Ordering::SeqCst)
+        self.serves.load(Ordering::SeqCst) && self.halted().is_none()
     }
 
     /// Whether this node leads and has applied what earlier leaders
@@ -185,7 +194,10 @@ pub enum GroupError {
     /// Replaced by another leader's entry, or lost on step-down: it may or
     /// may not apply; the caller treats the outcome as unknown.
     Lost,
+    /// This replica halted while the caller waited: unknown, as `Lost`.
     Halted(String),
+    /// This replica had halted already: nothing was appended.
+    Refused(String),
     Other(String),
 }
 
@@ -364,6 +376,9 @@ impl Group {
             fetching: None,
             compacting: false,
         };
+        if let Some(why) = &runner.halted {
+            let _ = view.halted.set(why.clone());
+        }
         log::info!(
             "raft group {id}: starting with voters {:?}{}{}",
             runner.node.config().voters,
@@ -379,10 +394,23 @@ impl Group {
         let _ = self.events.send(Event::Message(m)).await;
     }
 
+    /// Halts this replica: from this call on it takes no proposal and serves
+    /// no read, and the group's loop gives up its part in the group at its
+    /// next turn, a tick away at most, so that another member leads. Until a
+    /// restart.
+    pub fn halt(&self, why: String) {
+        let _ = self.reads.halted.set(why);
+    }
+
+    fn admits(&self) -> Result<(), GroupError> {
+        self.reads.halted().map_or(Ok(()), |why| Err(GroupError::Refused(why.to_string())))
+    }
+
     /// Proposes `command`; resolves once it is applied here.
     pub async fn propose(&self, command: Vec<u8>) -> Result<Index, GroupError> {
+        self.admits()?;
         let (tx, rx) = oneshot::channel();
-        self.events.send(Event::Propose(command, tx)).await.map_err(|_| GroupError::Halted("the group stopped".into()))?;
+        self.events.send(Event::Propose(command, tx)).await.map_err(|_| GroupError::Refused("the group stopped".into()))?;
         rx.await.map_err(|_| GroupError::Lost)?
     }
 
@@ -391,8 +419,9 @@ impl Group {
     /// entry is applied here, like [`Self::propose`]. `Lost` means the
     /// outcome is unknown: the entry may still commit and apply.
     pub async fn propose_any(&self, command: Vec<u8>) -> Result<Index, GroupError> {
+        self.admits()?;
         let (tx, rx) = oneshot::channel();
-        self.events.send(Event::ProposeAny(command, tx)).await.map_err(|_| GroupError::Halted("the group stopped".into()))?;
+        self.events.send(Event::ProposeAny(command, tx)).await.map_err(|_| GroupError::Refused("the group stopped".into()))?;
         rx.await.map_err(|_| GroupError::Lost)?
     }
 
@@ -567,6 +596,7 @@ impl Runner {
         });
         drop(tx);
         while let Some(event) = rx.recv().await {
+            self.halt_if_asked();
             if let Some(why) = &self.halted {
                 self.refuse(event, why.clone());
                 continue;
@@ -578,32 +608,55 @@ impl Runner {
             // commits from many sessions ran one after another.
             for _ in 0..BATCH_EVENTS {
                 let Ok(more) = rx.try_recv() else { break };
+                self.halt_if_asked();
                 if let Some(why) = &self.halted {
                     self.refuse(more, why.clone());
                     continue;
                 }
                 self.on_event(more);
             }
-            if let Err(e) = self.drive().await {
-                log::error!("raft group {} halted: {e}", self.node.id());
-                self.halted = Some(e.clone());
-                // Before the answers: who gets one must not find this node
-                // still leading (`Database::finish_prepared`).
-                self.publish_view();
-                for (_, w) in std::mem::take(&mut self.waiting) {
-                    let _ = w.answer.send(Err(GroupError::Halted(e.clone())));
-                }
-                for (_, (_, w)) in std::mem::take(&mut self.reads) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
+            if self.halted.is_none()
+                && let Err(e) = self.drive().await
+            {
+                self.halt(e);
             }
             self.publish_view();
             self.publish_status();
         }
     }
 
+    fn halt_if_asked(&mut self) {
+        if self.halted.is_none()
+            && let Some(why) = self.view.halted().map(str::to_string)
+        {
+            self.halt(why);
+        }
+    }
+
+    /// Stops this replica's part in the group until a restart, and answers
+    /// everyone who waits.
+    fn halt(&mut self, why: String) {
+        log::error!("raft group {} halted: {why}", self.node.id());
+        self.halted = Some(why.clone());
+        let _ = self.view.halted.set(why.clone());
+        // Before the answers: who gets one must not find this node still
+        // leading (`Database::finish_prepared`).
+        self.publish_view();
+        self.publish_status();
+        for (_, w) in std::mem::take(&mut self.waiting) {
+            let _ = w.answer.send(Err(GroupError::Halted(why.clone())));
+        }
+        // No tick gives these up any more.
+        for (_, (_, w)) in std::mem::take(&mut self.forwarded) {
+            let _ = w.send(Err(GroupError::Halted(why.clone())));
+        }
+        for (_, (_, w)) in std::mem::take(&mut self.reads) {
+            let _ = w.send(Err(GroupError::Halted(why.clone())));
+        }
+    }
+
     fn refuse(&self, event: Event, why: String) {
-        let e = GroupError::Halted(why);
+        let e = GroupError::Refused(why);
         match event {
             Event::Propose(_, w) | Event::ProposeAny(_, w) | Event::Read(w) | Event::ChangeConfig(_, w) => {
                 let _ = w.send(Err(e));
@@ -624,17 +677,7 @@ impl Runner {
         }
         match event {
             Event::Applied(index, term) => self.applied(index, term),
-            Event::ApplyFailed(e) => {
-                log::error!("raft group {} halted: {e}", self.node.id());
-                self.halted = Some(e.clone());
-                self.publish_view();
-                for (_, w) in std::mem::take(&mut self.waiting) {
-                    let _ = w.answer.send(Err(GroupError::Halted(e.clone())));
-                }
-                for (_, (_, w)) in std::mem::take(&mut self.reads) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
-            }
+            Event::ApplyFailed(e) => self.halt(e),
             Event::Tick => {
                 self.node.tick();
                 self.ticks += 1;
@@ -722,8 +765,7 @@ impl Runner {
                 if let Some((index, point)) = point
                     && let Err(e) = self.compact(index, point)
                 {
-                    log::error!("raft group {} halted: compacting its log: {e}", self.node.id());
-                    self.halted = Some(e);
+                    self.halt(format!("compacting its log: {e}"));
                 }
             }
             Event::Message(m) if self.options.refused.contains(&m.from()) && !self.node.config().contains(m.from()) => {}
@@ -1128,7 +1170,7 @@ impl Runner {
         s.matched = self.node.followers_matched().into_iter().collect();
         s.halted = self.halted.clone();
         s.witness = self.node.is_witness();
-        s.serves = self.node.serves();
+        s.serves = self.halted.is_none() && self.node.serves();
         s.lease_ms = self.view.until.load(Ordering::SeqCst).checked_sub(clock_ms()).filter(|ms| *ms > 0);
     }
 }
@@ -1360,6 +1402,37 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A leader whose data misses an entry halts: at once it takes nothing
+    /// more, whoever waits is answered, and another member leads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leader_told_to_halt_takes_nothing_more_and_is_replaced() {
+        let three = three();
+        let first = three.leader().await;
+        let g = &three.groups[first];
+        within("a proposal", 10, g.propose(b"one".to_vec())).await.unwrap();
+        // One that waits: its entries reach nobody.
+        three.mute[first].store(true, Ordering::SeqCst);
+        let last = g.status().last_index;
+        let waits = tokio::spawn({
+            let g = g.clone();
+            async move { g.propose(b"waits".to_vec()).await }
+        });
+        while g.status().last_index == last {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        g.halt("its commit failed".into());
+        assert!(!g.reads().serves() && !g.reads().leased());
+        assert_eq!(g.propose(b"two".to_vec()).await, Err(GroupError::Refused("its commit failed".into())));
+        assert_eq!(g.propose_any(b"two".to_vec()).await, Err(GroupError::Refused("its commit failed".into())));
+        assert_eq!(within("the one that waits", 5, waits).await.unwrap(), Err(GroupError::Halted("its commit failed".into())));
+        assert_eq!(g.status().halted.as_deref(), Some("its commit failed"));
+        assert!(!g.status().serves);
+        three.cut[first].store(true, Ordering::SeqCst);
+        let next = three.leader().await;
+        assert_ne!(next, first);
+        within("the next leader's", 10, three.groups[next].propose(b"three".to_vec())).await.unwrap();
     }
 
     #[test]

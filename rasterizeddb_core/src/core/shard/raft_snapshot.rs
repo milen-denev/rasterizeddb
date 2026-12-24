@@ -12,7 +12,9 @@
 //! - an entry of the leader's own commit is in the copy when its
 //!   transaction committed there, which the copied transaction status says,
 //!   for every transaction id below the first id the replica issues after
-//!   the install (its *horizon*, [`Installed`]).
+//!   the install (its *horizon*, [`Installed`]). That id is also past every
+//!   one this node had issued before the install: its entries of that time may
+//!   still be in the log, and an id used twice would answer for both.
 //!
 //! **How it travels.** The Raft `Snapshot` message carries a descriptor
 //! ([`SnapData::Transfer`]): the snapshot's id, the leader's root, the
@@ -60,6 +62,9 @@ pub const INSTALLED: &str = "installed";
 const FRESH: &str = "installed.fresh";
 const RETIRED_DIR: &str = "retired";
 const COMPLETE: &str = ".complete";
+/// In a snapshot, beside the databases: which snapshot, and where the leader's
+/// own transaction ids begin in each database ([`Installed::floors`]).
+const FLOORS: &str = "rdb_raft_floors";
 
 /// One file of a snapshot, relative to the root (`/`-separated).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +96,15 @@ impl W {
         self.u64(b.len() as u64);
         self.0.extend_from_slice(b);
     }
+    fn marks(&mut self, marks: &HashMap<String, u64>) {
+        let mut all: Vec<_> = marks.iter().collect();
+        all.sort();
+        self.u64(all.len() as u64);
+        for (name, at) in all {
+            self.bytes(name.as_bytes());
+            self.u64(*at);
+        }
+    }
 }
 
 struct R<'a>(&'a [u8], usize);
@@ -113,6 +127,14 @@ impl R<'_> {
             return Err("a raft snapshot descriptor field is implausibly long".into());
         }
         Ok(self.take(n as usize)?.to_vec())
+    }
+    /// `None` at the end: an older build wrote none.
+    fn marks(&mut self) -> Result<Option<HashMap<String, u64>>, String> {
+        if self.1 == self.0.len() {
+            return Ok(None);
+        }
+        let n = self.u64()?;
+        (0..n).map(|_| Ok((self.string()?, self.u64()?))).collect::<Result<_, String>>().map(Some)
     }
     fn string(&mut self) -> Result<String, String> {
         String::from_utf8(self.bytes()?).map_err(|_| "a raft snapshot descriptor holds a name that is not UTF-8".to_string())
@@ -316,6 +338,14 @@ pub async fn build(
             .await
             .map_err(|e| format!("copying database {name} for a raft snapshot: {e}"))?;
     }
+    // An older build's replica left the file among its data, and it came along
+    // with the copy: written over, or the next one reads it.
+    let own = Installed::load(&root)?.unwrap_or_default().horizons;
+    let own = own.into_iter().map(|(name, at)| (if name == catalog.default_name() { String::new() } else { name }, at)).collect();
+    let mut w = W(Vec::new());
+    w.bytes(id.as_bytes());
+    w.marks(&own);
+    std::fs::write(out.join(FLOORS), &w.0).map_err(io_err(&out))?;
     let (out2, id2) = (out.clone(), id.clone());
     let files = tokio::task::spawn_blocking(move || -> Result<Vec<FileEntry>, String> {
         let mut files = Vec::new();
@@ -493,7 +523,9 @@ pub async fn fetch(root: &Path, from: NodeId, data: &[u8], ask: ChunkFetcher) ->
 
 /// The install record: written (synced) by the machine's `restore`,
 /// before Raft persists the snapshot, and acted on at the next start.
-pub fn record_install(root: &Path, index: Index, data: &[u8]) -> Result<(), String> {
+/// `issued`: per database, by directory relative to the root (empty: the
+/// root), an id past every one this node has issued.
+pub fn record_install(root: &Path, index: Index, data: &[u8], issued: &HashMap<String, u64>) -> Result<(), String> {
     let Some(SnapData::Transfer { id, source, .. }) = SnapData::decode(data)? else {
         return Err("a raft snapshot with no data to install".into());
     };
@@ -504,7 +536,14 @@ pub fn record_install(root: &Path, index: Index, data: &[u8]) -> Result<(), Stri
     w.bytes(id.as_bytes());
     w.u64(source);
     w.u64(index);
+    w.marks(issued);
     write_durably(&raft_dir(root), INSTALL, &w.0)
+}
+
+/// What [`record_install`] is told of this node's ids.
+pub fn issued(catalog: &crate::core::database::catalog::DatabaseCatalog) -> HashMap<String, u64> {
+    let relative = |name: &str| if name == catalog.default_name() { String::new() } else { name.to_string() };
+    catalog.all().iter().map(|db| (relative(&db.name), db.transactions.next_id())).collect()
 }
 
 /// What the last install left: whose copy it was, as of which index, and
@@ -514,21 +553,30 @@ pub fn record_install(root: &Path, index: Index, data: &[u8]) -> Result<(), Stri
 pub struct Installed {
     pub source: NodeId,
     pub index: Index,
+    /// From an install to the first start after it, the default database is
+    /// under the empty name.
     pub horizons: HashMap<String, u64>,
+    /// The same of the source: its own ids begin here, where it had installed
+    /// a snapshot itself. The ids below are in its copy with the outcomes of
+    /// the node that one came from.
+    pub floors: HashMap<String, u64>,
 }
 
 impl Installed {
+    /// Whether the outcome recorded here for transaction `tx` of `node` says
+    /// if its entry is in the data this node installed.
+    pub fn copy_decides(&self, node: NodeId, database: &str, tx: u64) -> bool {
+        self.source == node
+            && self.horizons.get(database).is_some_and(|h| tx < *h)
+            && self.floors.get(database).is_none_or(|floor| tx >= *floor)
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut w = W(Vec::new());
         w.u64(self.source);
         w.u64(self.index);
-        let mut h: Vec<_> = self.horizons.iter().collect();
-        h.sort();
-        w.u64(h.len() as u64);
-        for (db, at) in h {
-            w.bytes(db.as_bytes());
-            w.u64(*at);
-        }
+        w.marks(&self.horizons);
+        w.marks(&self.floors);
         w.0
     }
 
@@ -536,13 +584,8 @@ impl Installed {
         let mut r = R(b, 0);
         let source = r.u64()?;
         let index = r.u64()?;
-        let n = r.u64()?;
-        let mut horizons = HashMap::new();
-        for _ in 0..n {
-            let db = r.string()?;
-            horizons.insert(db, r.u64()?);
-        }
-        Ok(Installed { source, index, horizons })
+        let horizons = r.marks()?.ok_or("a truncated record of the installed raft snapshot")?;
+        Ok(Installed { source, index, horizons, floors: r.marks()?.unwrap_or_default() })
     }
 
     /// Reads the record under `root`, if an install ever happened.
@@ -577,6 +620,7 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
     let id = r.string()?;
     let source = r.u64()?;
     let index = r.u64()?;
+    let issued = r.marks()?.unwrap_or_default();
     let staged = incoming(root, &id);
     let retired = rdir.join(RETIRED_DIR);
     if !rdir.join(SWAPPED).is_file() {
@@ -599,10 +643,11 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
         sync_dir(root)?;
         write_durably(&rdir, SWAPPED, b"")?;
     }
+    let floors = read_floors(&staged.join(FLOORS), &id)?;
     // Phase 2: the copy in. Redone: what was moved is gone from `staged`.
     if staged.is_dir() {
         for e in std::fs::read_dir(&staged).map_err(io_err(&staged))?.flatten() {
-            if e.file_name() == COMPLETE || kept(&e.file_name()) {
+            if e.file_name() == COMPLETE || e.file_name() == FLOORS || kept(&e.file_name()) {
                 continue;
             }
             let to = root.join(e.file_name());
@@ -610,8 +655,10 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
         }
         sync_dir(root)?;
     }
-    // The record of what came in, horizons to follow (`record_horizons`).
-    let installed = Installed { source, index, horizons: HashMap::new() };
+    // The record of what came in. The horizons are settled here, before a
+    // database opens: read after, a crash in between had the next start take
+    // a higher one, and ids this node had used itself went as the source's.
+    let installed = Installed { source, index, horizons: first_ids(root, &retired, &issued)?, floors };
     write_durably(&rdir, FRESH, b"")?;
     write_durably(&rdir, INSTALLED, &installed.encode())?;
     std::fs::remove_file(rdir.join(INSTALL)).map_err(io_err(&rdir.join(INSTALL)))?;
@@ -621,6 +668,59 @@ pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(rdir.join(INCOMING_DIR));
     log::info!("raft snapshot {id} from node {source} installed (index {index})");
     Ok(true)
+}
+
+/// The leader's [`FLOORS`]; none from an older build's, or left by another
+/// snapshot.
+fn read_floors(path: &Path, id: &str) -> Result<HashMap<String, u64>, String> {
+    let b = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut r = R(&b, 0);
+    if r.string()? != id {
+        return Ok(HashMap::new());
+    }
+    Ok(r.marks()?.unwrap_or_default())
+}
+
+/// For each database of the copy now in `root`, by its directory: the first
+/// transaction id this node issues in it, past every id of the copy and every
+/// one this node had issued in the database it replaces (`issued`, or its own
+/// mark under `retired`). Made to hold by the database's reservation mark,
+/// which its open begins at. Run again, it gives the same.
+fn first_ids(root: &Path, retired: &Path, issued: &HashMap<String, u64>) -> Result<HashMap<String, u64>, String> {
+    use crate::core::database::copy_check::STATUS_FILE;
+    use crate::core::mvcc::status::{IdReservation, StatusLog, read_reservation};
+    let mut dirs = vec![String::new()];
+    for e in std::fs::read_dir(root).map_err(io_err(root))?.flatten() {
+        if let Some(name) = e.file_name().to_str().filter(|n| *n != "raft")
+            && e.path().is_dir()
+        {
+            dirs.push(name.to_string());
+        }
+    }
+    let mut first = HashMap::new();
+    for dir in dirs {
+        let path = root.join(&dir).join(STATUS_FILE);
+        if !path.is_file() {
+            // Without the default database's, `record_horizons` settles all.
+            if dir.is_empty() {
+                return Ok(HashMap::new());
+            }
+            continue;
+        }
+        let status = StatusLog::open(&path).map_err(io_err(&path))?;
+        let reservation = IdReservation::open_for(&status);
+        let old = issued.get(&dir).copied().max(read_reservation(&retired.join(&dir).join(STATUS_FILE)));
+        let at = reservation.reserved().max(status.highest_recorded() + 1).max(old.unwrap_or(0));
+        if at > reservation.reserved() {
+            reservation.write_mark(at, None).map_err(io_err(&path))?;
+        }
+        first.insert(dir, at);
+    }
+    Ok(first)
 }
 
 /// What an install leaves of this node's own root: the Raft directory, and
@@ -771,21 +871,27 @@ fn remove_any(p: &Path) -> Result<(), String> {
     if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(io_err(p))
 }
 
-/// After [`finish_install`], with the catalogue open: each database's
-/// first transaction id from now on, durably, before any is issued.
+/// After [`finish_install`], with the catalogue open: gives the default
+/// database's horizon its name. An install finished by an older build left
+/// none: then where this run's ids began.
 pub fn record_horizons(root: &Path, catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
     let Some(mut installed) = Installed::load(root)? else {
         return Ok(());
     };
-    if !installed.horizons.is_empty() {
+    if !installed.horizons.is_empty() && !installed.horizons.contains_key("") {
         return Ok(());
+    }
+    for marks in [&mut installed.horizons, &mut installed.floors] {
+        if let Some(at) = marks.remove("") {
+            marks.insert(catalog.default_name().to_string(), at);
+        }
     }
     for name in catalog.names() {
         if let Some(db) = catalog.get(&name) {
             // Where this run's ids began, not where they are now: the
             // catalogue's own opening may have used some, and the source's
             // later transactions share those numbers.
-            installed.horizons.insert(name, db.transactions.opened_at());
+            installed.horizons.entry(name).or_insert_with(|| db.transactions.opened_at());
         }
     }
     write_durably(&raft_dir(root), INSTALLED, &installed.encode())
@@ -947,7 +1053,7 @@ mod tests {
         fetch(root, 1, &data, ask.clone()).await.unwrap();
         // Again: nothing to do.
         fetch(root, 1, &data, ask).await.unwrap();
-        record_install(root, 42, &data).unwrap();
+        record_install(root, 42, &data, &HashMap::new()).unwrap();
         // A crash after phase 1: the marker is there, the copy not yet in.
         {
             let rdir = root.join("raft");
@@ -966,6 +1072,105 @@ mod tests {
         let installed = Installed::load(root).unwrap().unwrap();
         assert_eq!((installed.source, installed.index), (1, 42));
         BUILT.lock().unwrap().remove("t-install");
+    }
+
+    fn status(dir: &Path) -> crate::core::mvcc::status::StatusLog {
+        crate::core::mvcc::status::StatusLog::open(dir.join(crate::core::database::copy_check::STATUS_FILE)).unwrap()
+    }
+
+    /// The copy of node 2 with `used` ids in the default database, staged as
+    /// snapshot `id` for the next start of `root`; its last id.
+    fn staged_copy(root: &Path, id: &str, used: u64, floors: Option<(&str, u64)>, issued: &HashMap<String, u64>) -> u64 {
+        let staged = incoming(root, id);
+        std::fs::create_dir_all(&staged).unwrap();
+        let ids = crate::core::mvcc::TransactionManager::new(status(&staged));
+        let last = (0..used).map(|_| ids.begin()).inspect(|tx| ids.commit(*tx)).last().unwrap();
+        ids.flush().unwrap();
+        if let Some((of, at)) = floors {
+            let mut w = W(Vec::new());
+            w.bytes(of.as_bytes());
+            w.marks(&[(String::new(), at)].into());
+            std::fs::write(staged.join(FLOORS), &w.0).unwrap();
+        }
+        std::fs::write(staged.join(COMPLETE), b"").unwrap();
+        let data = SnapData::Transfer { id: id.into(), source: 2, source_root: "/2".into(), point: vec![], files: vec![] };
+        record_install(root, 42, &data.encode(), issued).unwrap();
+        last
+    }
+
+    /// The ids of an installed copy begin past the copy's and past every one
+    /// this node had issued before, and that is settled before a database
+    /// opens: a start cut short after it does not move it.
+    #[test]
+    fn an_install_settles_where_this_nodes_ids_begin() {
+        use crate::core::mvcc::{TransactionManager, TxOutcome};
+        for told in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            // This node's own data had used far more ids than the copy.
+            let old = {
+                let ids = TransactionManager::new(status(root));
+                let last = (0..200_000).map(|_| ids.begin()).last().unwrap();
+                ids.flush().unwrap();
+                last
+            };
+            // By the running node, or by the mark in its old data where an
+            // older build recorded the install.
+            let issued = if told { [(String::new(), old + 1)].into() } else { HashMap::new() };
+            let theirs = staged_copy(root, "s", 10, None, &issued);
+            assert!(finish_install(root, false).unwrap());
+            let horizon = Installed::load(root).unwrap().unwrap().horizons[""];
+            assert!(horizon > old && horizon > theirs, "told {told}: {horizon}, {old}");
+            // The first start uses some, and ends before it wrote anything.
+            let first = {
+                let ids = TransactionManager::new(status(root));
+                assert_eq!(ids.opened_at(), horizon, "told {told}");
+                assert_eq!(ids.outcome(theirs), TxOutcome::Committed);
+                let tx = ids.begin();
+                ids.commit(tx);
+                ids.flush().unwrap();
+                tx
+            };
+            assert!(TransactionManager::new(status(root)).opened_at() > first);
+            let installed = Installed::load(root).unwrap().unwrap();
+            assert_eq!(installed.horizons[""], horizon);
+            assert!(!installed.copy_decides(2, "", first), "told {told}: this node's own id goes as the source's");
+            assert!(installed.copy_decides(2, "", theirs) && !installed.copy_decides(3, "", theirs));
+        }
+    }
+
+    /// The source's ids from before it installed a snapshot itself are in its
+    /// copy with another node's outcomes: they decide nothing. Only what this
+    /// very snapshot says of it counts.
+    #[test]
+    fn a_copy_does_not_decide_what_its_source_had_before_an_install() {
+        for (of, below) in [("s", false), ("another", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            staged_copy(root, "s", 20, Some((of, 15)), &HashMap::new());
+            assert!(finish_install(root, false).unwrap());
+            assert!(!root.join(FLOORS).exists());
+            let installed = Installed::load(root).unwrap().unwrap();
+            assert_eq!((installed.copy_decides(2, "", 14), installed.copy_decides(2, "", 15)), (below, true), "{of}");
+        }
+    }
+
+    /// The records older builds wrote are read, and they read ours: what was
+    /// added comes last.
+    #[test]
+    fn older_install_records_are_read() {
+        let old = {
+            let mut w = W(Vec::new());
+            w.u64(2);
+            w.u64(9);
+            w.marks(&[("shop".to_string(), 5)].into());
+            w.0
+        };
+        let read = Installed::decode(&old).unwrap();
+        assert_eq!((read.source, read.index, read.horizons["shop"], read.floors.len()), (2, 9, 5, 0));
+        let new = Installed { floors: [("shop".to_string(), 3)].into(), ..read };
+        assert!(new.encode().starts_with(&old));
+        assert_eq!(Installed::decode(&new.encode()).unwrap(), new);
     }
 
     /// A clone that recorded its split leaves the source's group whole at

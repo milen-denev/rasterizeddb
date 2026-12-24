@@ -966,6 +966,9 @@ attack finds stale reads when the bound is broken.
   index, loudly (`shard_replica_halted`). It never skips or continues. The
   group serves while it has a quorum; the replica is replaced as a learner
   (§10.1).
+- **A leader that cannot finish its own commit halts as well**, once the group
+  has accepted the entry (docs/certified-replication.md §7c): it would lead
+  without rows its followers have. A restart applies the entry.
 - **Followers keep warm indexes for what they write.** The hooks run on every
   partition the follower writes, and partitions written in the last
   `shard_follower_warm_secs` are exempt from idle close. Without
