@@ -249,15 +249,46 @@ fn row_assignment(columns: &str, row: &str) -> Result<Vec<(String, String)>, Ref
     };
     let called = row.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("ROW")) && row[3..].trim_start().starts_with('(');
     let row = if called { row[3..].trim_start() } else { row };
-    let refused = || ("0A000", "MERGE UPDATE SET (a, b) = … takes a row of values here, not a query".to_string());
+    let refused = || ("0A000", "MERGE UPDATE SET (a, b) = … takes a row of values or a plain SELECT here".to_string());
     let (Some(columns), Some(values)) = (list(columns), list(row)) else { return Err(refused()) };
-    if values.iter().any(|v| ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(v, w))) {
+    let query = |words: &[&str]| values.first().is_some_and(|v| words.iter().any(|w| crate::core::sql_scan::starts_with_keyword(v, w)));
+    if !called && query(&["SELECT"]) {
+        return query_assignment(&columns, row);
+    }
+    if !called && query(&["WITH", "VALUES", "TABLE"]) {
         return Err(refused());
     }
     if columns.len() != values.len() {
         return Err(("42601", "number of columns does not match number of values".to_string()));
     }
     Ok(columns.iter().map(|c| ident(crate::core::sql_scan::last_name_segment(c))).zip(values).collect())
+}
+
+/// `(a, b) = (SELECT x, y FROM …)`: each column with a query of its own value,
+/// as an `UPDATE`'s are written (`sql_scan::row_assignments`).
+fn query_assignment(columns: &[String], query: &str) -> Result<Vec<(String, String)>, Refusal> {
+    use crate::core::rql::{generated::moves_a_sequence, replicated_values::calls_volatile};
+    // Each query has to give the same row, which one that answers anew does
+    // not, and one item of it is not a query of every other kind.
+    let whole = ["UNION", "INTERSECT", "EXCEPT", "DISTINCT"].iter().any(|w| find_keyword(&query[1..query.len() - 1], w, 0).is_some());
+    if whole || calls_volatile(query) || moves_a_sequence(query) {
+        let message = "MERGE UPDATE SET (a, b) = (SELECT …) takes no volatile function, DISTINCT or set operation here";
+        return Err(("0A000", message.to_string()));
+    }
+    let names: Vec<String> = (1..=columns.len()).map(|n| format!("c{n}")).collect();
+    let text = crate::core::sql_scan::row_assignments(&format!("UPDATE t SET ({}) = {query}", names.join(", "))).map_err(|e| ("42601", e))?;
+    let unread = || ("0A000", "a query of MERGE UPDATE SET (a, b) = (SELECT …) cannot be read here".to_string());
+    let list = text.as_deref().and_then(|text| text.strip_prefix("UPDATE t SET ")).ok_or_else(unread)?;
+    let values = crate::core::sql_scan::split_top_level(list, b',');
+    if values.len() != columns.len() {
+        return Err(unread());
+    }
+    let mut out = Vec::with_capacity(columns.len());
+    for (column, item) in columns.iter().zip(values) {
+        let (_, value) = item.split_once('=').ok_or_else(unread)?;
+        out.push((ident(crate::core::sql_scan::last_name_segment(column)), value.trim().to_string()));
+    }
+    Ok(out)
 }
 
 fn clause(text: &str) -> Result<WhenClause, Refusal> {
@@ -384,7 +415,19 @@ mod tests {
         let m = parse_merge("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = ROW(s.a, f(1, 2)), c = 3").unwrap().unwrap();
         let set = [("a", "s.a"), ("b", "f(1, 2)"), ("c", "3")].map(|(c, v)| (c.to_string(), v.to_string()));
         assert_eq!(m.clauses[0].action, Action::Update(set.to_vec()));
-        assert!(parse_merge("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = (SELECT 1, 2)").unwrap().is_err());
+        let set = |query: &str| parse_merge(&format!("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, \"B c\") = ({query}), d = 1")).unwrap();
+        let read = [("a", "(SELECT x FROM u WHERE u.id = s.id)"), ("B c", "(SELECT f(y, 1) FROM u WHERE u.id = s.id)"), ("d", "1")];
+        let read = read.map(|(c, v)| (c.to_string(), v.to_string()));
+        assert_eq!(set("SELECT x, f(y, 1) FROM u WHERE u.id = s.id").unwrap().clauses[0].action, Action::Update(read.to_vec()));
+        for (query, code) in [
+            ("SELECT x FROM u", "42601"),
+            ("SELECT random(), 1", "0A000"),
+            ("SELECT 1, 2 UNION SELECT 1, 2", "0A000"),
+            ("SELECT DISTINCT 1, 2", "0A000"),
+            ("VALUES (1, 2)", "0A000"),
+        ] {
+            assert_eq!(set(query).unwrap_err().0, code, "{query}");
+        }
         // One after a WITH, and one in it.
         let merge = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE";
         let with = split_with_merge(&format!("WITH s AS (SELECT 1 AS id) {merge};")).unwrap();

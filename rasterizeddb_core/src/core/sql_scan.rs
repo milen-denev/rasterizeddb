@@ -1506,7 +1506,13 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
         let inner = rhs[1..rhs.len() - 1].trim();
         let is_query = inner.len() > 6 && inner.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") && !is_identifier_byte(inner.as_bytes()[6]);
         if is_query {
-            let from = find_keyword(inner, "FROM", 0).unwrap_or(inner.len());
+            // (What follows the list without a FROM too: `SELECT 1, 2 WHERE
+            // false` gave the first column its 1.)
+            let after = || {
+                let words = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"];
+                words.iter().filter_map(|k| find_keyword(inner, k, 0)).min()
+            };
+            let from = find_keyword(inner, "FROM", 0).or_else(after).unwrap_or(inner.len());
             let items = split_top_level(&inner[6..from], b',');
             if items.len() != columns.len() {
                 return Err("number of columns does not match number of values".to_string());
@@ -8598,6 +8604,10 @@ mod row_assignment_tests {
         assert_eq!(
             row_assignments("UPDATE d SET (a, b) = (SELECT p, q FROM e WHERE e.id = d.id) RETURNING a").unwrap().as_deref(),
             Some("UPDATE d SET a = (SELECT p FROM e WHERE e.id = d.id), b = (SELECT q FROM e WHERE e.id = d.id) RETURNING a")
+        );
+        assert_eq!(
+            row_assignments("UPDATE d SET (a, b) = (SELECT 1, 2 WHERE d.id = 3 LIMIT 1)").unwrap().as_deref(),
+            Some("UPDATE d SET a = (SELECT 1 WHERE d.id = 3 LIMIT 1), b = (SELECT 2 WHERE d.id = 3 LIMIT 1) ")
         );
         assert_eq!(
             row_assignments("UPDATE d SET (a, b) = (1)").unwrap_err(),

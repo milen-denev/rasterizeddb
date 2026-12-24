@@ -467,6 +467,18 @@ async fn a_merge_beside_a_with_query_of_its_targets_name_and_one_that_fills_a_ta
     ] {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
+    // A row of a query: NULLs when it gives none, and one row at most.
+    for (sql, answer) in [
+        ("MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT s.id + 10, s.n FROM sw s WHERE s.id = a1.id) RETURNING a1.*", "11|2;12|1"),
+        ("MERGE INTO a1 USING sw ON a1.id = sw.id + 10 AND sw.id = 2 WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT 5, 2 WHERE sw.n > 1) RETURNING a1.*", "NULL|NULL"),
+        ("MERGE INTO a1 USING sw ON a1.id = 11 AND sw.id = 1 WHEN MATCHED THEN UPDATE SET (v, id) = (SELECT max(s.n), sw.id FROM sw s) RETURNING a1.*", "1|2"),
+        ("MERGE INTO a1 USING sw ON a1.v IS NULL AND sw.id = 2 WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT 2, 20) RETURNING a1.*", "2|20"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let two = "MERGE INTO a1 USING sw ON a1.id = sw.id WHEN MATCHED THEN UPDATE SET (id, v) = (SELECT s.id, s.n FROM sw s)";
+    assert!(said(&db, &mut s, two).await.starts_with("21000 "));
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM a1 ORDER BY id").await, "1|2;2|20");
     let sql = "MERGE INTO a1 t USING sw s ON s.id = t.id AND t.id = 1 WHEN MATCHED THEN UPDATE SET v = 1 \
                RETURNING (t.v), ((s.n)), (t.v)::text, t.v AS \"cast\", (t.v) + 1";
     let (_, columns) = described(&db, &mut s, sql).await.unwrap();
