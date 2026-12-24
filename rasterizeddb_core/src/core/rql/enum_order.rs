@@ -1557,6 +1557,10 @@ impl<'a> Pass<'a> {
                 && matches!(sign.as_str(), "-" | "+")
                 && !matches!(before.last(), Some(Item::Prim(_)))
             {
+                // `-1::oid` is `-(1::oid)`, and an `oid` has no sign.
+                if self.checks && prim.ty.is_some_and(wire_types::is_oid) {
+                    return Err(Stop::Refused(("42883", format!("operator does not exist: {sign} oid"))));
+                }
                 prim.ty = wire_types::signed(prim.ty);
                 out.pop();
             }
@@ -2219,10 +2223,6 @@ impl<'a> Pass<'a> {
             let Some(first) = prim(left) else { continue };
             // An operand of another operator is not compared itself.
             let bound = |at: usize| matches!(items.get(at), Some(Item::Op(_) | Item::Prim(_)));
-            if (left > 0 && bound(left - 1)) || bound(k + 2) {
-                continue;
-            }
-            for second in right {
             // Nor one of a word that binds closer: `x IN (1) = true`,
             // `b = x BETWEEN 1 AND 3`.
             let any_word = |at: usize, of: &[&str]| matches!(items.get(at), Some(Item::Word(word)) if of.contains(&word.as_str()));
@@ -2235,6 +2235,10 @@ impl<'a> Pass<'a> {
             if (left > 0 && any_word(left - 1, BEFORE)) || ends_a_range || any_word(k + 2, AFTER) {
                 continue;
             }
+            if (left > 0 && bound(left - 1)) || bound(k + 2) {
+                continue;
+            }
+            for second in right {
                 refused(wire_types::no_operator(first.ty, op, second.ty))?;
             }
         }

@@ -665,6 +665,10 @@ async fn an_oid_has_32_bits_and_no_sign() {
     answers(&[], &[
         ("SELECT (-1)::oid, '-1'::oid, (-1)::oid = 4294967295", "4294967295|4294967295|t"),
         ("SELECT 4294967295::oid, '5'::oid, 5::oid", "4294967295|5|5"),
+        ("SELECT abs (-1)::oid", "1"),
+        ("SELECT -1::oid", "!42883 operator does not exist: - oid"),
+        ("SELECT + 1::oid", "!42883 operator does not exist: + oid"),
+        ("SELECT -(1::oid)::bigint", "-1"),
         ("SELECT 99999999999::oid", "!22003 OID out of range"),
         ("SELECT '99999999999'::oid", "!22003 value \"99999999999\" is out of range for type oid"),
         ("SELECT 'a'::oid", "!22P02 invalid input syntax for type oid: \"a\""),

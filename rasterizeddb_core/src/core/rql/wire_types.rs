@@ -412,7 +412,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
 }
 
 /// Whether a constant is cast to `oid` in `sql`, one of more digits than
-/// each number fits or of others than digits.
+/// each number fits, of others than digits or behind a sign.
 fn casts_a_constant_to_oid(sql: &str) -> bool {
     let mut rest = sql;
     while let Some(at) = rest.find("::") {
@@ -424,7 +424,7 @@ fn casts_a_constant_to_oid(sql: &str) -> bool {
         }
         let constant = before.strip_suffix('\'').unwrap_or(before);
         let digits = constant.bytes().rev().take_while(u8::is_ascii_digit).count();
-        if digits > 9 || (constant.len() < before.len() && (digits == 0 || !constant[..constant.len() - digits].ends_with('\''))) {
+        if digits > 9 || constant[..constant.len() - digits].trim_end().ends_with(['-', '+']) || (constant.len() < before.len() && (digits == 0 || !constant[..constant.len() - digits].ends_with('\''))) {
             return true;
         }
     }

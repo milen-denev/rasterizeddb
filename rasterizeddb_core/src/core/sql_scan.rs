@@ -317,6 +317,15 @@ fn without_sign(out: &mut String) {
     if before.ends_with(|c: char| c == '\'' || c == '"' || c.is_alphanumeric() || c == '_') {
         return;
     }
+    // A name with a space after it calls a function too: `abs (-1)::oid`.
+    const BEFORE: [&str; 19] = [
+        "select", "distinct", "all", "and", "or", "not", "in", "between", "when", "then", "else", "case", "by", "where", "on", "having",
+        "from", "returning", "limit",
+    ];
+    let word = before.trim_end().rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '"')).next().unwrap_or_default();
+    if open == '(' && !word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit()) && !BEFORE.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return;
+    }
     if let Ok(below) = inner[digits - 1..].parse::<i32>() {
         let at = before.len();
         out.truncate(at);

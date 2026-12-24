@@ -202,7 +202,8 @@ are `bigint` and `text`, so:
   22003); one declared before 1.2.10 stays `bigint` or `text` until `ALTER
   COLUMN ... TYPE oid`. A `name` is not cut at 63 bytes, and a column cannot be
   declared `"char"`;
-- a constant that is no `oid` is refused (22003, 22P02), but a computed value
+- a constant that is no `oid` is refused (22003, 22P02), as is a sign before
+  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), but a computed value
   past 32 bits is not in the text form (in the binary form it is, XX001);
 - `x::regclass` and the other `reg` types but `regtype` are described as
   `text`, and `xmin` is a `bigint`: a row's version here has more than 32 bits;
