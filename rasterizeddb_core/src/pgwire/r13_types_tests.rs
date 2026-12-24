@@ -256,6 +256,81 @@ async fn a_default_keeps_a_column_from_a_type_it_is_not_of() {
     .await;
 }
 
+/// The rows no other partition takes, a new partition over rows the default one has, a key of two types and a partition attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_of_every_key_type_has_a_default() {
+    in_order(&[""], &[
+        ("create table qn (k numeric, v int) partition by range (k)", ""),
+        ("create table qn1 partition of qn for values from (1) to (2.50)", ""),
+        ("create table qnd partition of qn default", ""),
+        ("insert into qn values (1.0, 1), (2.49, 2), (2.5, 3), (null, 4), ('nan', 5), (-7, 6)", ""),
+        ("select tableoid::regclass, v from qn order by v", "qn1|1 / qn1|2 / qnd|3 / qnd|4 / qnd|5 / qnd|6"),
+        ("select v from qn where k = 2.500", "3"),
+        ("select v from qn where k > 2 order by v", "2 / 3 / 5"),
+        ("select v from qn where k is null", "4"),
+        ("create table qn2 partition of qn for values from (2.5) to (3)", "!23514 updated partition constraint for default partition \"qnd\" would be violated by some row"),
+        ("delete from qn where v = 3", ""),
+        ("create table qn2 partition of qn for values from (2.5) to (3)", ""),
+        ("update qn set k = 2.75 where v = 6", ""),
+        ("select tableoid::regclass, v from qn where v = 6", "qn2|6"),
+        ("create table qd (k double precision, v int) partition by list (k)", ""),
+        ("create table qd1 partition of qd for values in (0.5, 1e10, null)", ""),
+        ("create table qdd partition of qd default", ""),
+        ("insert into qd values (0.5, 1), (10000000000, 2), (null, 3), (0.25, 4)", ""),
+        ("select tableoid::regclass, v from qd order by v", "qd1|1 / qd1|2 / qd1|3 / qdd|4"),
+        ("select v from qd where k in (0.5, 0.25) order by v", "1 / 4"),
+        ("select v from qd where k <> 0.5 order by v", "2 / 4"),
+        ("create table qt (k time, v int) partition by range (k)", ""),
+        ("create table qt1 partition of qt for values from ('08:00') to ('16:30:00.5')", ""),
+        ("create table qtd partition of qt default", ""),
+        ("insert into qt values ('08:00', 1), ('16:30:00.499999', 2), ('16:30:00.5', 3), ('24:00', 4)", ""),
+        ("select tableoid::regclass, v from qt order by v", "qt1|1 / qt1|2 / qtd|3 / qtd|4"),
+        ("create table qb (k bytea, v int) partition by list (k)", ""),
+        ("create table qb1 partition of qb for values in ('\\x00ff', 'abc')", ""),
+        ("create table qbd partition of qb default", ""),
+        ("insert into qb values ('\\x00FF', 1), ('\\x616263', 2), ('', 3)", ""),
+        ("select tableoid::regclass, v from qb order by v", "qb1|1 / qb1|2 / qbd|3"),
+        ("select v from qb where k = 'abc'", "2"),
+        ("create table qm (a numeric(5,1), b time, v int) partition by range (a, b)", ""),
+        ("create table qm1 partition of qm for values from (1, '10:00') to (2, '10:00')", ""),
+        ("create table qmd partition of qm default", ""),
+        ("insert into qm values (1, '09:59', 1), (1.0, '10:00', 2), (1.96, '09:00', 3), (2, '10:00', 4)", ""),
+        ("select tableoid::regclass, v from qm order by v", "qmd|1 / qm1|2 / qm1|3 / qmd|4"),
+        ("select v from qm where a = 1 and b >= '10:00'", "2"),
+        ("create table qx (k numeric, v int)", ""),
+        ("insert into qx values (3.5, 9)", ""),
+        ("alter table qn attach partition qx for values from (3) to (3.5)", "!23514 partition constraint of relation \"qx\" is violated by some row"),
+        ("alter table qn attach partition qx for values from (3) to (3.6)", ""),
+        ("select tableoid::regclass, v from qn where k = 3.50", "qx|9"),
+        ("alter table qn detach partition qx", ""),
+        ("select count(*) from qn", "5"),
+        ("create table qe partition of qn for values from (5) to (5.0)", "!42P17 empty range bound specified for partition \"qe\""),
+        ("create table qe partition of qn for values from ('x') to (6)", "!22P02 invalid input syntax for type numeric: \"x\""),
+        ("create table qe partition of qd for values in ('x')", "!22P02 invalid input syntax for type double precision: \"x\""),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numeric_and_time_keys_in_every_storage() {
+    in_order(&storages(), &[
+        ("create table wn (k numeric(8,2), v int) partition by range (k)", ""),
+        ("create table wn1 partition of wn for values from (0) to (10.005){u}", ""),
+        ("create table wnd partition of wn default{u}", ""),
+        ("insert into wn values (0, 1), (10.004, 2), (10.005, 3), (null, 4)", ""),
+        ("select tableoid::regclass, k, v from wn order by v", "wn1|0.00|1 / wn1|10.00|2 / wnd|10.01|3 / wnd|NULL|4"),
+        ("select v from wn where k = 10 order by v", "2"),
+        ("select sum(k), count(*) from wn where k >= 10", "20.01|2"),
+        ("create table wt (k double precision, v int) partition by list (k)", ""),
+        ("create table wt1 partition of wt for values in (0, 1.5){u}", ""),
+        ("insert into wt values (1.5, 1), ('-0', 2)", ""),
+        ("insert into wt values (2, 3)", "!23514 no partition of relation \"wt\" found for row (partition key \"k\" is '2')"),
+        ("select v from wt where k = 0", "2"),
+        ("select tableoid::regclass, count(*) from wt group by 1", "wt1|2"),
+    ])
+    .await;
+}
+
 /// As PostgreSQL's planner reads a constant pattern: that of a condition fails the statement whichever rows there are, that of an operand once a row is read, one a constant leaves out never.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_constant_that_is_no_pattern_fails_the_statement() {
