@@ -202,3 +202,92 @@ async fn a_native_statement_is_held_to_what_was_committed() {
     ok(&db, &mut admin, "ALTER TABLE t ENABLE ROW LEVEL SECURITY").await;
     assert_eq!(native.still_in_force(asked, seen).await, Ok(false));
 }
+
+/// What a policy reads is locked too, before the policies of that are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_policy_reads_is_held_to_what_was_committed() {
+    let (db, mut admin) = database().await;
+    for (n, (asked, before, after)) in [
+        ("SELECT id FROM {t}", Ok(2), Ok(0)),
+        ("UPDATE {t} SET v = 0", Ok(0), Ok(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (t, sec) = (format!("t{n}"), format!("sec{n}"));
+        made(&db, &mut admin, &t).await;
+        for sql in [
+            format!("CREATE TABLE {sec} (id INT PRIMARY KEY)"),
+            format!("INSERT INTO {sec} VALUES (1), (2)"),
+            format!("GRANT SELECT ON {sec} TO ra"),
+            format!("CREATE POLICY p ON {t} USING (EXISTS (SELECT 1 FROM {sec} WHERE {sec}.id = {t}.id))"),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+        ] {
+            ok(&db, &mut admin, &sql).await;
+        }
+        let asked = asked.replace("{t}", &t);
+        if before == Ok(2) {
+            let mut role = session(&db);
+            act_as(&mut role, Some("ra"));
+            assert_eq!(send(&db, &mut role, &asked).await, before);
+        }
+        let change = [format!("ALTER TABLE {sec} ENABLE ROW LEVEL SECURITY")];
+        assert_eq!(while_changing(&db, &mut admin, &change, &asked).await, after, "{asked}");
+        assert_eq!(column(&db, &mut admin, &format!("SELECT sum(v) FROM {t}")).await, ["6"], "{asked}");
+    }
+}
+
+/// A write of several partitions is asked again once it has them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_waited_for_a_partition_is_asked_again() {
+    let (db, mut admin) = database().await;
+    for sql in [
+        "CREATE TABLE p (id INT, k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 2, 2)",
+        "GRANT SELECT, UPDATE ON p TO ra",
+    ] {
+        ok(&db, &mut admin, sql).await;
+    }
+    let change = ["LOCK TABLE p1".to_string(), "REVOKE ALL ON p FROM ra".to_string()];
+    let said = while_changing(&db, &mut admin, &change, "UPDATE p SET v = 0").await;
+    assert!(said.as_ref().is_err_and(|e| e.contains("42501")), "{said:?}");
+    assert_eq!(column(&db, &mut admin, "SELECT sum(v) FROM p").await, ["3"]);
+}
+
+/// A statement that changes who may do what finds the table or the view as it
+/// is once it has been waited for: another's, gone, or read by a new view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_waited_is_asked_again() {
+    let (db, mut admin) = database().await;
+    ok(&db, &mut admin, "CREATE ROLE rb").await;
+    ok(&db, &mut admin, "GRANT CREATE ON SCHEMA public TO ra").await;
+    let policy = "CREATE POLICY z ON {t} USING (true)";
+    let cases: [(&[&str], &str, &str); 7] = [
+        (&["LOCK TABLE {t}", "ALTER TABLE {t} OWNER TO rb"], policy, "42501"),
+        (&["DROP VIEW {t}_w", "DROP TABLE {t}"], policy, "42P01"),
+        (&["ALTER VIEW {t}_w SET (security_barrier = true)", "ALTER VIEW {t}_w OWNER TO rb"], "DROP VIEW {t}_w", "42501"),
+        (
+            &["ALTER VIEW {t}_w SET (security_barrier = true)", "ALTER VIEW {t}_w OWNER TO rb"],
+            "CREATE OR REPLACE VIEW {t}_w AS SELECT * FROM {t}",
+            "42501",
+        ),
+        (&["DROP VIEW {t}_w"], "DROP VIEW {t}_w", "42P01"),
+        (&["CREATE VIEW {t}_x AS SELECT * FROM {t}_w"], "DROP VIEW {t}_w", "2BP01"),
+        (&["DROP VIEW {t}_w"], "CREATE VIEW {t}_x AS SELECT * FROM {t}_w", "42P01"),
+    ];
+    for (n, (change, asked, code)) in cases.into_iter().enumerate() {
+        let t = format!("t{n}");
+        made(&db, &mut admin, &t).await;
+        for sql in [format!("ALTER TABLE {t} OWNER TO ra"), format!("ALTER VIEW {t}_w OWNER TO ra")] {
+            ok(&db, &mut admin, &sql).await;
+        }
+        let change: Vec<String> = change.iter().map(|sql| sql.replace("{t}", &t)).collect();
+        let asked = asked.replace("{t}", &t);
+        let said = while_changing(&db, &mut admin, &change, &asked).await;
+        assert!(said.as_ref().is_err_and(|e| e.contains(code)), "{asked} beside {change:?}: {said:?}");
+        let kept = format!("SELECT count(*) FROM pg_policies WHERE tablename = '{t}'");
+        assert_eq!(column(&db, &mut admin, &kept).await, ["0"], "{asked} beside {change:?}");
+    }
+}

@@ -334,8 +334,8 @@ async fn rename_view_column<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Err(e) = rights_in_force::change_view(database, state, name).await {
-        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, code, &message).await;
     }
     let tx = state.current_tx();
     let view = match views::lookup(database, name, tx).await {
@@ -429,8 +429,8 @@ async fn alter_settings<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Err(e) = rights_in_force::change_view(database, state, name).await {
-        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, code, &message).await;
     }
     let tx = state.current_tx();
     let mut view = match views::lookup(database, name, tx).await {
@@ -534,8 +534,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     // One that is replaced: whoever reads it is done first.
-    if or_replace && let Err(e) = rights_in_force::change_view(database, state, &name).await {
-        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    if or_replace && let Err((code, message)) = rights_in_force::change_view(database, state, &name).await {
+        return fail_statement(state, stream, code, &message).await;
     }
     let tx = state.current_tx();
     let existing = match views::lookup(database, &name, tx).await {
@@ -580,6 +580,9 @@ where
             &format!("infinite recursion detected: the query of view \"{name}\" reads the view itself"),
         )
         .await;
+    }
+    if let Err(e) = Box::pin(rights_in_force::hold_query(database, state, &query)).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     for dep in &deps {
         if !relation_exists(database, dep, tx).await {
@@ -863,7 +866,7 @@ where
 {
     let tx = state.current_tx();
     for view in order {
-        if let Err(e) = rights_in_force::change_view(database, state, &view.name).await {
+        if let Err(e) = rights_in_force::lock_view(database, state, &view.name).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
         }
@@ -910,6 +913,13 @@ async fn drop_views<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Locked before what reads them is looked for: a view made meanwhile is
+    // found, or dropped with them.
+    for name in &names {
+        if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     let tx = state.current_tx();
     let order = match drop_order(database, &names, Some(kind), if_exists, cascade, tx).await {
         Ok(order) => order,
@@ -1016,8 +1026,8 @@ async fn rename_view<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Err(e) = rights_in_force::change_view(database, state, from).await {
-        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    if let Err((code, message)) = rights_in_force::change_view(database, state, from).await {
+        return fail_statement(state, stream, code, &message).await;
     }
     let tx = state.current_tx();
     let view = match views::lookup(database, from, tx).await {

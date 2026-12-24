@@ -76,6 +76,13 @@ async fn lock_all(database: &Database, wanted: &[(String, TableMode)]) -> Result
     }
 }
 
+/// Locks `tables`, which the policies a statement is held to read.
+pub(super) async fn hold_reads(database: &Database, tables: &std::collections::HashSet<String>) -> Result<(), String> {
+    let wanted: Vec<(String, TableMode)> =
+        tables.iter().filter(|name| database.has_table(name)).map(|name| (name.clone(), TableMode::AccessShare)).collect();
+    Box::pin(lock_all(database, &wanted)).await
+}
+
 /// [`still_learned`] for a statement of a role on the native protocol's own
 /// path, which names tables only. The locks are its owner scope's.
 pub(super) async fn still_native(database: &Database, stmt: &str, seen: u64) -> Result<bool, String> {
@@ -102,21 +109,51 @@ pub(super) async fn change(database: &Arc<Database>, state: &mut SessionState, n
 
 /// [`change`] for the view `name`, where there is one. One that keeps its rows
 /// is a table, whose own DDL locks it.
-pub(super) async fn change_view(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
+pub(super) async fn lock_view(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
     if !database.views.contains(name) || database.has_table(name) {
         return Ok(());
     }
     change(database, state, std::slice::from_ref(&name.to_string())).await
 }
 
-/// The table `name` and its partitions, in the order a statement on it locks
-/// them.
-pub(super) async fn with_partitions(database: &Arc<Database>, name: &str) -> Result<Vec<String>, String> {
-    let mut all = vec![name.to_string()];
-    if database.declared_partitions.contains(name) {
-        all.extend(crate::core::rql::declared_partitions::partition_names(database, name, None).await?);
+/// [`lock_view`] for a statement that names the view, which is its owner's to
+/// change: asked again where that may have changed while it was waited for.
+pub(super) async fn change_view(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), Refusal> {
+    let asked_at = privileges::settled_generation(database);
+    lock_view(database, state, name).await.map_err(|e| (sqlstate_for(&e), e))?;
+    if privileges::settled_generation(database) == asked_at {
+        return Ok(());
     }
-    Ok(all)
+    match privilege_statements::require_view_owner(database, state, std::slice::from_ref(&name.to_string())).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// [`change`] for the table `name` and its partitions, those it has once it
+/// is locked.
+pub(super) async fn change_table(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
+    change(database, state, std::slice::from_ref(&name.to_string())).await?;
+    if !database.declared_partitions.contains(name) {
+        return Ok(());
+    }
+    let partitions = crate::core::rql::declared_partitions::partition_names(database, name, None).await?;
+    change(database, state, &partitions).await
+}
+
+/// Locks what `query`, that of a view about to be made, reads, to the end of
+/// the transaction: a `DROP` of it waits, and then finds the view.
+pub(super) async fn hold_query(database: &Arc<Database>, state: &mut SessionState, query: &str) -> Result<(), String> {
+    let wanted: Vec<(String, TableMode)> = lock_set::relation_references(query)
+        .into_iter()
+        .filter(|r| database.views.contains(&r.name) || database.has_table(&r.name))
+        .map(|r| (r.name, TableMode::AccessShare))
+        .collect();
+    lock_all(database, &wanted).await?;
+    if state.transaction.is_some() {
+        state.kept_ddl_locks = true;
+    }
+    Ok(())
 }
 
 /// The refusal of `asked`, a statement whose rights were asked at generation

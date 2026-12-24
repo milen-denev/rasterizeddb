@@ -6577,22 +6577,38 @@ async fn held_to_policies(
     // A superuser's statement comes here for the views it reads, which their
     // owners' policies hold.
     let actor = policies::Actor { role: &role, superuser: !policy_paths::held_role(state) };
-    let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
-        Ok(Some(mut context)) => {
-            context.locks_read = state.locks_read;
-            context
+    let snapshots_before = crate::core::rql::statement_snapshot::mark();
+    let mut applied = loop {
+        let asked_at = crate::core::rql::privileges::settled_generation(database);
+        let context = match policies::written_context(database, stmt, &actor, writers, state.current_tx()).await {
+            Ok(Some(mut context)) => {
+                context.locks_read = state.locks_read;
+                context
+            }
+            Ok(None) => return Ok(Ok(policies::Applied::default())),
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+        let applied = {
+            let session: &SessionState = state;
+            let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
+            policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
+        };
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        };
+        if applied.reads.is_empty() {
+            break applied;
         }
-        Ok(None) => return Ok(Ok(policies::Applied::default())),
-        Err((code, message)) => return Ok(Err((code.to_string(), message))),
-    };
-    let applied = {
-        let session: &SessionState = state;
-        let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
-        policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
-    };
-    let mut applied = match applied {
-        Ok(applied) => applied,
-        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+        // The statement names none of the tables its policies read, so none
+        // is locked yet: theirs may have changed while they are waited for.
+        if let Err(e) = rights_in_force::hold_reads(database, &applied.reads).await {
+            return Ok(Err((sqlstate_for(&e).to_string(), e)));
+        }
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+        if crate::core::rql::privileges::settled_generation(database) == asked_at {
+            break applied;
+        }
     };
     let Some(mut text) = applied.text.take() else { return Ok(Ok(applied)) };
     if applied.bare {
@@ -15613,6 +15629,12 @@ where
                 partition_text.as_str()
             }
             Ok(Rewrite::Many { mut statements, verb, counted }) => {
+                // (Its partitions may have been waited for.)
+                if let Some(asked) = asked
+                    && let Some((code, message)) = rights_in_force::refused_since(database, state, asked, &mut rights_at).await
+                {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 statements.through = through;
                 statements.moved = moved;
                 return Box::pin(declared_partition_statements::run_many(
