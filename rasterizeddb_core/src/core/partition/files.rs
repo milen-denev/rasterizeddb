@@ -1084,10 +1084,9 @@ impl MapLogFile {
     /// `SWEPT`s are one call (`PinBoard::sweep_all`), a `CREATE`'s three
     /// records one, a compaction's opening records one.
     ///
-    /// Without a log (a directory with `wal_enabled = false`) an in-place
-    /// write lands at once and does not move the provider's length, so the
-    /// records are appended directly, flushed, as before: there is no log
-    /// for a record to be written ahead of.
+    /// Without a log (a directory with `wal_enabled = false`) there is
+    /// nothing for a record to be written ahead of, so the records are
+    /// appended directly, flushed.
     ///
     /// A failure leaves the file as it was, and nothing is aborted here:
     /// `commit_durable` ends a transaction it refuses before attempting the
