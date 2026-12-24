@@ -2051,7 +2051,7 @@ impl Wal {
         let warn_ms = SLOW_SYNC_WARN_MS.load(Ordering::Relaxed);
         let started = (warn_ms != 0).then(std::time::Instant::now);
         #[cfg(test)]
-        let synced = match test_hooks::FAIL_LOG_SYNC.with(|f| f.take()) {
+        let synced = match test_hooks::take_log_sync_failure(&self.path) {
             Some(errno) => Err(io::Error::from_raw_os_error(errno)),
             None => handle.sync_data(),
         };
@@ -3916,10 +3916,14 @@ pub(crate) mod test_hooks {
         pub static FORCED_FILE_IDS: std::cell::RefCell<std::collections::HashMap<String, u64>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
 
-        /// Makes the next log `fdatasync` on this thread fail with this OS
-        /// error, as a writeback error (`EIO`) or a delayed allocation that
-        /// finds the disk full (`ENOSPC`) does.
-        pub static FAIL_LOG_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        /// Makes the next `fdatasync` on this thread of the log in this
+        /// directory fail with this OS error, as a writeback error (`EIO`) or
+        /// a delayed allocation that finds the disk full (`ENOSPC`) does. Of
+        /// that log alone: a vacuum's barrier syncs every log of the process
+        /// (`vacuum::outcome_barrier`), and would have poisoned another
+        /// test's, for good.
+        pub static FAIL_LOG_SYNC: std::cell::RefCell<Option<(std::path::PathBuf, i32)>> =
+            const { std::cell::RefCell::new(None) };
 
         /// Makes the named step of the next keep-tail checkpoint or
         /// truncation on this thread fail: `rename_dir_sync`, `rename_open`,
@@ -3954,6 +3958,21 @@ pub(crate) mod test_hooks {
         /// install the handle, so a sync opens one only after a test clears
         /// `sync_handle`; this fails that lazy open.
         pub static FAIL_SYNC_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// See [`FAIL_LOG_SYNC`].
+    pub fn fail_log_sync(dir: &std::path::Path, errno: i32) {
+        FAIL_LOG_SYNC.with(|f| *f.borrow_mut() = Some((dir.to_path_buf(), errno)));
+    }
+
+    /// Takes a failure that has not fired back; whether there was one.
+    pub fn disarm_log_sync() -> bool {
+        FAIL_LOG_SYNC.with(|f| f.borrow_mut().take().is_some())
+    }
+
+    /// The error the sync of the log at `path` is to fail with.
+    pub(super) fn take_log_sync_failure(path: &std::path::Path) -> Option<i32> {
+        FAIL_LOG_SYNC.with(|f| f.borrow_mut().take_if(|(dir, _)| path.parent() == Some(dir.as_path())).map(|(_, errno)| errno))
     }
 
     /// Directories whose log `open_and_recover` refuses, as it refuses one it
@@ -7078,9 +7097,9 @@ mod tests {
         for errno in [libc::EIO, libc::ENOSPC] {
             let dir = temp_dir();
             let (wal, wal_path, _data, id) = log_with_data(&dir);
-            test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(errno)));
+            test_hooks::fail_log_sync(dir.path(), errno);
             let failed = wal.log_and_commit(id, 8, b"LOST");
-            test_hooks::FAIL_LOG_SYNC.with(|f| f.set(None));
+            assert!(!test_hooks::disarm_log_sync(), "errno {errno}: the injected failure never fired");
             assert!(failed.is_err(), "errno {errno}: the injected failure was swallowed");
             assert!(
                 wal.poison_reason().is_some_and(|r| r.contains("fdatasync")),
