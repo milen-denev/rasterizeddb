@@ -375,6 +375,11 @@ All of these are off unless set.
 - **A write that the log does not take is an error.** With the log's disk full, or for a row over 256 MiB, a row was written to its file and acknowledged without a log record, and a restart could remove it. A row over 256 MiB is now logged like any other. The largest row is 4 GiB less one byte, and one value in it at most 256 MiB, as before; the log needs as much free space as the row.
 - **A database opens again after a crash that follows `VACUUM FULL`.** A checkpoint running at the same time, or a restart that finished the `VACUUM FULL` from the log, could leave a note of the table's old length, and after a second crash the database refused to open (`its durable floor is …`).
 - **`VACUUM FULL` while a table's indexes are still being built after a start** no longer ends the server (`SIGBUS`). The same held for the index check that follows some starts.
+- **Temporary tables that a killed server left behind are dropped at its next start on replicated and sharded servers too** (MySQL and SQL Server front ends). Only those this server made itself: its data directory keeps a list of its runs (`front_end_runs`), so tables left by 1.2.9 stay and are yours to drop. A node started with `--frontend-upstream` drops them when their user next logs in (`front_end_tables`). A SQL Server `##table` left on such a server stays.
+- **A row inserted while `VACUUM` is switched on for its table is safe from the first run.** An insert that had begun before the switch was not known to it, and its room could be given to another row.
+- **A server that stops during an automatic compaction no longer logs a panic** ("A Tokio 1.x context was found, but it is being shutdown"). No data was affected.
+- **A `CREATE SEQUENCE`, `CREATE TYPE`, `CREATE FUNCTION`, `GRANT` or partition statement of a MySQL or SQL Server client is known as such on the replicated servers.** What it writes to the catalogue was sent without saying so.
+- **A message broker that does not start closes its files.** One that failed at a later subscription kept the log files of the earlier ones open.
 
 ### Updating a replicated shard
 

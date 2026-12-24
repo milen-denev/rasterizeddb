@@ -158,7 +158,9 @@ settable), as in MySQL.
 
 The temporary tables of a connection go with it, however it ends, in every
 database it made them in. One that another session holds at that moment is
-dropped once it can be.
+dropped once it can be. What a killed server leaves is dropped at its next
+start; on a front-end node (`--frontend-upstream`), when that user next logs
+in. On a server with replication or shards, a `##table` left this way stays.
 
 A result's columns name the table and column they are of, with the key flags,
 which a grid that edits rows needs. `EXPLAIN` leaves the key columns NULL: the

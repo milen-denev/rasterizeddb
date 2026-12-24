@@ -421,20 +421,28 @@ pub(crate) fn temp_table_prefix(protocol: &str, connection: u64) -> String {
 
 /// What the names of this run's tables of `protocol` begin with.
 fn boot_prefix(protocol: &str) -> String {
+    format!("{TEMP_PREFIX}{protocol}_{}_", this_run())
+}
+
+/// This run of the process, as the names of its tables say it.
+pub(crate) fn this_run() -> String {
     static BOOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let boot = *BOOT.get_or_init(|| fastrand::u32(..));
-    format!("{TEMP_PREFIX}{protocol}_{boot:08x}_")
+    format!("{:08x}", BOOT.get_or_init(|| fastrand::u32(..)))
+}
+
+/// The run that made `table`, a temporary table of either protocol. A SQL
+/// Server `##table`'s name says none (`__rdb_tmp_tds_global_…`).
+pub(crate) fn run_of(table: &str) -> Option<&str> {
+    let (_, rest) = table.strip_prefix(TEMP_PREFIX)?.split_once('_')?;
+    let run = rest.split('_').next()?;
+    (run.len() == 8 && run.bytes().all(|b| b.is_ascii_hexdigit())).then_some(run)
 }
 
 /// Whether `table` holds a temporary table of `protocol` that another run of
 /// this process made. A SQL Server `##table`'s name says no run
 /// (`__rdb_tmp_tds_global_…`): not one of these.
 pub(crate) fn of_another_run(protocol: &str, table: &str) -> bool {
-    let Some(rest) = table.strip_prefix(TEMP_PREFIX).and_then(|r| r.strip_prefix(protocol)?.strip_prefix('_')) else {
-        return false;
-    };
-    let run = rest.split('_').next().unwrap_or_default();
-    run.len() == 8 && run.bytes().all(|b| b.is_ascii_hexdigit()) && !table.starts_with(&boot_prefix(protocol))
+    table.starts_with(&format!("{TEMP_PREFIX}{protocol}_")) && run_of(table).is_some_and(|run| run != this_run())
 }
 
 /// A number for each connection of this process.
