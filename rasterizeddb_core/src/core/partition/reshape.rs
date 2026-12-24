@@ -113,8 +113,8 @@ fn other(e: impl std::fmt::Display) -> io::Error {
 /// `VersionHorizon::for_visibility`). Copying one read a stranger's bytes as
 /// its row: a point outside every target, or a misread header. A record
 /// that is not reclaimable and names bytes past the rows file refuses the
-/// reshape: silently dropping it, as a compaction does, would be a lost row
-/// here.
+/// reshape, as it does a compaction: silently dropping it would be a lost
+/// row.
 async fn read_chunk(
     source: &PartTable,
     from: u64,

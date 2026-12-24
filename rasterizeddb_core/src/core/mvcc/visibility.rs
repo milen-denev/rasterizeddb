@@ -95,10 +95,10 @@ impl Visibility {
         // | unversioned table | `deleted`, no bound consulted | **this line** |
         // | aborted insert | `outcome(xmin) == Aborted` | the abort itself |
         // | stamped | `outcome(xmax) == Committed && xmax < oldest_active` | `reclamation_lemma` |
-        // | pre-versioning row | `xmax == NO_TX && deleted` | **this line** |
+        // | tombstone | `deleted`, whatever the stamps say | **this line** |
         //
-        // So it is not a legacy special case: it covers **every path where no
-        // `xmax` is involved** except the aborted-insert one, which needs no
+        // So it is not a legacy special case: it covers **every path decided
+        // without an `xmax`** except the aborted-insert one, which needs no
         // bound: a version whose creator aborted was visible to no snapshot
         // that ever existed, so there is nothing to outlive.
         // Do not remove it on the grounds that compaction is handled elsewhere —
