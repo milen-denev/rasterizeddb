@@ -1442,6 +1442,7 @@ async fn a_function_of_the_database_gives_its_set_in_the_select_list() {
         ("SELECT id, sqr(id) FROM st ORDER BY 1,2", "1|(1,1,x) / 1|(2,1,y) / 3|(3,3,z)"),
         ("SELECT f.a, f.v FROM sqr(1) AS f(a)", "1|x / 2|y"),
         ("SELECT f.a FROM (SELECT * FROM su) AS f(a) ORDER BY 1", "1 / 2 / 3"),
+        ("SELECT ROW(f.a, f.v) FROM su AS f(a) ORDER BY f.a", "(1,x) / (2,y) / (3,z)"),
         ("SELECT f.c FROM st, sqr(st.id) AS f(a, b, c) ORDER BY 1", "x / y / z"),
         ("SELECT pls(3)", "10 / 20 / 30"),
         ("SELECT id, pls(n) FROM st ORDER BY 1,2", "1|10 / 1|20 / 3|10"),

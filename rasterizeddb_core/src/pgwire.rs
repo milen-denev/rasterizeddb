@@ -16246,6 +16246,13 @@ where
         None if asked => Some(String::new()),
         _ => None,
     };
+    // `FROM t AS f(a)`, `FROM (SELECT * FROM t) AS f(a)`: the list is written
+    // out while `t` is still the table, whose columns are known. Of the copy,
+    // a WITH item, they are not.
+    #[cfg(feature = "columnar")]
+    let listed = refused.as_ref().and_then(|_| crate::core::rql::table_column_lists::rewrite_in(database, stmt));
+    #[cfg(feature = "columnar")]
+    let stmt = listed.as_deref().unwrap_or(stmt);
     #[cfg(feature = "columnar")]
     let stmt = match refused {
         Some(e) => {
