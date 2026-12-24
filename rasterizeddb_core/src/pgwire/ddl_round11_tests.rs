@@ -454,3 +454,29 @@ async fn rows_returned_from_another_order() {
     }
     assert_eq!(said(q(&db, &mut s, "select * from wp").await), "1|x|2");
 }
+
+/// `COALESCE`, `GREATEST` and `CASE` of a `character varying` are one, and
+/// compare with a `character(n)` without the blanks at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_varchar_of_branches_beside_a_character() {
+    in_order(&[""], &[
+        ("create table vc(id int, v varchar, x text, c char(5))", ""),
+        ("insert into vc values (1,'ab','ab','ab'),(2,'ab ','ab ','ab'),(3,null,null,'q')", ""),
+        ("select id, coalesce(v,'q') = c, greatest(v,'a') = c, case when true then v end = c, coalesce(x,'q') = c, coalesce(v,x) = c from vc order by id", "1|t|t|t|t|t / 2|t|t|t|f|t / 3|t|f|NULL|t|NULL"),
+        ("select id from vc where coalesce(v,'q') = 'ab '::char(5) order by id", "1 / 2"),
+        ("select id from vc where c = coalesce(v,'q') order by id", "1 / 2 / 3"),
+    ])
+    .await;
+}
+
+/// A `regclass` out of a subquery is grouped by as any value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_oid_is_grouped_by() {
+    in_order(&[""], &[
+        ("create table rt(id int)", ""),
+        ("insert into rt values (1), (2)", ""),
+        ("select c, count(*) from (select 'rt'::regclass as c from rt) q group by c", "rt|2"),
+        ("select c, id from (select 'rt'::regclass as c, id from rt) q where c = 'rt'::regclass order by id", "rt|1 / rt|2"),
+    ])
+    .await;
+}

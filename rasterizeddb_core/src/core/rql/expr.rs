@@ -331,11 +331,23 @@ fn integer_argument(bytes: &[u8], db_type: &DbType) -> Option<i64> {
 /// joined row, compares two columns this way.
 fn blank_pad_varying(expr: &mut Expr) {
     use crate::core::rql::type_modifier::TextTypmod;
-    if let Expr::Column(f) = expr {
-        if f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))) {
-            let column = std::mem::replace(expr, Expr::Null);
-            *expr = Expr::Call(TextFunc::Rtrim, vec![column]);
+    // A `COALESCE`, `GREATEST`, `LEAST` or `CASE` is of its first typed
+    // branch's type, a `CASE` of its `ELSE`'s before the others'.
+    fn varies(expr: &Expr) -> bool {
+        crate::core::stack_limit::must();
+        let typed = |b: &&Expr| !matches!(b, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+        match expr {
+            Expr::Column(f) => f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))),
+            Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => args.iter().find(typed).is_some_and(varies),
+            Expr::Case { whens, otherwise } => {
+                otherwise.as_deref().into_iter().chain(whens.iter().map(|(_, e)| e)).find(typed).is_some_and(varies)
+            }
+            _ => false,
         }
+    }
+    if varies(expr) {
+        let value = std::mem::replace(expr, Expr::Null);
+        *expr = Expr::Call(TextFunc::Rtrim, vec![value]);
     }
 }
 
@@ -11571,7 +11583,8 @@ pub fn check_branch_types<'a>(
             }
         }
         if array.is_none()
-            && let Some(t @ DbType::ARRAYOF(code)) = certain_array(e)
+            && let Some(t) = certain_array(e)
+            && let DbType::ARRAYOF(code) = t
         {
             array = Some((t, code));
         }
