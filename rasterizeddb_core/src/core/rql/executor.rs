@@ -22577,6 +22577,10 @@ async fn seed_sequences(
     // another node's insert takes no value.)
     if !applied_here(database, tx) {
         crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+        // That was all there was to do.
+        if !has_unseeded_sequence(database, table_name, target.schema(), tx) {
+            return Ok(());
+        }
     }
     let names: Vec<String> = crate::core::rql::sequence::named_by(&target.schema().defaults).collect();
     raise_sequences(database, &names, Some((table_name, target)), tx).await.map(drop)
@@ -22679,6 +22683,7 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     const ALL: &str = "";
     let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
     settle_restarts(database);
+    crate::core::rql::sequence_catalog::note_drawn(database, name, tx);
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
         || sequence::restarted_by(database.id, name, database.transactions.top_level(tx))
@@ -22914,14 +22919,19 @@ fn has_unseeded_sequence(
         return false;
     }
     settle_restarts(database);
-    schema.fields.iter().filter(|f| !f.is_deleted).any(|field| {
+    schema.fields.iter().filter(|f| !f.is_deleted).fold(false, |unseeded, field| {
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
             .and_then(crate::core::rql::sequence::parse_nextval)
             .is_some_and(|name| {
+                // Of every one: the insert takes a value of each next.
+                crate::core::rql::sequence_catalog::note_drawn(database, &name, tx);
                 (!crate::core::rql::sequence::is_floored(database.id, &name, table_name)
                     && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
-                    || crate::core::rql::sequence_catalog::is_behind(database)
+                    // (The apply of another node's insert reads no rows of
+                    // sequences, and would find itself behind at each.)
+                    || (crate::core::rql::sequence_catalog::is_behind(database) && !applied_here(database, tx))
             })
+            || unseeded
     })
 }
 
@@ -31393,7 +31403,7 @@ async fn insert_row_resolved(
         });
 
         // Another node's row says how far that one counted.
-        if database.replication.is_applying(tx) {
+        if !table.schema.defaults.is_empty() && database.replication.is_applying(tx) {
             crate::core::rql::sequence_catalog::row_arrived(database.id, &table.schema, &insert_row);
         }
         // A partitioned table routes the final row, defaults and

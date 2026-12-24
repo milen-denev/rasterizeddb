@@ -410,6 +410,8 @@ impl Database {
             return None;
         }
         let members = self.members_of(tx);
+        // Its commit is not to fail for the ids it took.
+        crate::core::rql::sequence_catalog::drew_before_others(self.id, tx);
         let command = capture::Command {
             origin_node: 0,
             origin_tx: tx,

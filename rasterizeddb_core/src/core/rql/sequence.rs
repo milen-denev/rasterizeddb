@@ -390,10 +390,65 @@ struct Restarted {
     tx: u64,
     /// The transaction itself.
     block: u64,
-    /// The counter before it, which a rollback puts back.
+    /// The counter before it, which a rollback puts back. (That of a sequence
+    /// with a row of its own is in [`UNDO`].)
     before: i64,
-    /// The same of a sequence with a row of its own ([`restart_explicit`]).
-    explicit: Option<std::sync::Arc<ExplicitSequence>>,
+}
+
+/// What a transaction made of an explicit sequence's counter
+/// ([`change_explicit`]).
+struct Changed {
+    /// It, or its savepoint, whose end decides.
+    tx: u64,
+    /// The transaction itself.
+    block: u64,
+    /// The counter before it, which a rollback puts back; `None`: none.
+    before: Option<std::sync::Arc<ExplicitSequence>>,
+    /// The sequence was dropped, or took another name.
+    gone: bool,
+}
+
+/// The changes of explicit sequences by transactions not found ended, by
+/// [`key`], in their order, until [`settle_restarts`] finds them so.
+static UNDO: std::sync::LazyLock<DashMap<String, Vec<Changed>>> = std::sync::LazyLock::new(DashMap::new);
+
+/// Whether [`RESTARTED`] or [`UNDO`] ever held anything: one load for a
+/// server that restarts, alters and drops no sequence.
+static ANY_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many times an entry of [`UNDO`] was made or settled: what
+/// `sequence_catalog::ensure_loaded` read is of the counters as they were at
+/// one such number.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(Ordering::SeqCst)
+}
+
+/// The transaction whose end is still to say which counter `database`'s
+/// sequence `name` has.
+pub(crate) fn changed_by(database: u64, name: &str) -> Option<u64> {
+    if !ANY_CHANGED.load(Ordering::Acquire) {
+        return None;
+    }
+    UNDO.get(&key(database, name)).and_then(|changes| changes.last().map(|c| c.block))
+}
+
+/// Gives `database`'s explicit sequence `name` the counter `sequence` (`None`:
+/// it is dropped or renamed) for transaction `tx`, `block`'s own or one of its
+/// savepoints. A rollback puts back the counter there was, as the row it goes
+/// with is put back: `ALTER SEQUENCE … RESTART` and `DROP SEQUENCE`, rolled
+/// back, had the sequence begin again.
+pub fn change_explicit(database: u64, name: &str, tx: u64, block: u64, sequence: Option<ExplicitSequence>) {
+    ANY_CHANGED.store(true, Ordering::Release);
+    let changed = Changed { tx, block, before: explicit(database, name), gone: sequence.is_none() };
+    // Before the counter: who sees the new one finds that it may go back.
+    UNDO.entry(key(database, name)).or_default().push(changed);
+    match sequence {
+        Some(sequence) => register_explicit(database, name, sequence),
+        None => forget_explicit(database, name),
+    }
+    CHANGES.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Sequences a `TRUNCATE … RESTART IDENTITY` restarted, by [`key`], and the
@@ -420,7 +475,8 @@ pub fn restart(database: u64, name: &str, tx: u64, block: u64) {
     forget_floors(database, name);
     // A second restart of the same block: a rollback undoes both.
     let before = RESTARTED.get(&at).map_or(before, |earlier| earlier.before.max(before));
-    RESTARTED.insert(at, Restarted { tx, block, before, explicit: None });
+    ANY_CHANGED.store(true, Ordering::Release);
+    RESTARTED.insert(at, Restarted { tx, block, before });
 }
 
 /// [`restart`] of a sequence with a row of its own (a serial column added
@@ -431,10 +487,12 @@ pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
     let Some(was) = explicit(database, name) else {
         return;
     };
-    register_explicit(
+    change_explicit(
         database,
         name,
-        ExplicitSequence {
+        tx,
+        block,
+        Some(ExplicitSequence {
             data_type: was.data_type.clone(),
             increment: was.increment,
             min: was.min,
@@ -447,13 +505,10 @@ pub fn restart_explicit(database: u64, name: &str, tx: u64, block: u64) {
             reserved: AtomicI64::new(was.start.saturating_sub(was.increment)),
             log_cnt: AtomicI64::new(0),
             made_by: Some(MadeBy { tx: block, created: was.made_by.is_some_and(|m| m.created && m.tx == block), at: (was.start, false) }),
-        },
+        }),
     );
     forget_floors(database, name);
-    let at = key(database, name);
-    // A second restart of the same block: a rollback undoes both.
-    let before = RESTARTED.get(&at).and_then(|earlier| earlier.explicit.clone()).unwrap_or(was);
-    RESTARTED.insert(at, Restarted { tx, block, before: 0, explicit: Some(before) });
+    RESTARTED.insert(key(database, name), Restarted { tx, block, before: 0 });
 }
 
 /// Whether the transaction `block`, or a savepoint of it, restarted
@@ -468,13 +523,39 @@ pub fn restarted_by(database: u64, name: &str, block: u64) -> bool {
 
 /// Ends the restarts of `database` whose transaction has `ended`
 /// (`Some(committed)`), so their sequences take floor marks again (see
-/// [`restart`]); one that rolled back has its counter put back. Free when
-/// nothing was restarted.
+/// [`restart`]); one that rolled back has its counter put back. So have the
+/// changes of explicit sequences ([`change_explicit`]). Free when there were
+/// none.
 pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
-    if RESTARTED.is_empty() {
+    if !ANY_CHANGED.load(Ordering::Acquire) {
         return;
     }
     let prefix = key(database, "");
+    UNDO.retain(|k, changes| {
+        if !k.starts_with(&prefix) {
+            return true;
+        }
+        // Undone from the first that rolled back on: those after it were made
+        // inside it.
+        let undone = changes.iter().position(|c| ended(c.tx) == Some(false));
+        if let Some(first) = undone {
+            match changes[first].before.take() {
+                Some(before) => drop(EXPLICIT.insert(k.clone(), before)),
+                None => drop(EXPLICIT.remove(k)),
+            }
+            changes.truncate(first);
+        }
+        let open = changes.iter().any(|c| ended(c.tx).is_none());
+        // Dropped for good. A statement that read the rows before the drop
+        // was committed may have put it back.
+        if !open && changes.last().is_some_and(|c| c.gone) {
+            EXPLICIT.remove(k);
+        }
+        if undone.is_some() || !open {
+            CHANGES.fetch_add(1, Ordering::SeqCst);
+        }
+        open
+    });
     RESTARTED.retain(|k, restarted| {
         if !k.starts_with(&prefix) {
             return true;
@@ -482,12 +563,8 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
         let Some(committed) = ended(restarted.tx) else {
             return true;
         };
-        if !committed {
-            if let Some(before) = &restarted.explicit {
-                EXPLICIT.insert(k.clone(), before.clone());
-            } else if let Some(counter) = SEQUENCES.get(k) {
-                counter.fetch_max(restarted.before, Ordering::SeqCst);
-            }
+        if !committed && let Some(counter) = SEQUENCES.get(k) {
+            counter.fetch_max(restarted.before, Ordering::SeqCst);
         }
         false
     });
@@ -510,6 +587,7 @@ pub fn forget(database: u64, names: &[String]) {
         // Found rolled back later, a restart of the old table would put its
         // count into a new one of the name.
         RESTARTED.remove(&key(database, name));
+        UNDO.remove(&key(database, name));
         forget_floors(database, name);
     }
 }
@@ -524,6 +602,7 @@ pub fn forget_database(database: u64) {
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
     PLACED.retain(|name, _| !name.starts_with(&prefix));
     RESTARTED.retain(|name, _| !name.starts_with(&prefix));
+    UNDO.retain(|name, _| !name.starts_with(&prefix));
 }
 
 /// The sequences a table owns, which go when it does.
@@ -1100,6 +1179,8 @@ pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Resu
     }
     if is_called {
         session::record(name, value);
+    } else {
+        session::drew(name, value);
     }
     Ok(value)
 }
@@ -1116,6 +1197,19 @@ pub mod session {
     pub struct SessionSequences {
         pub by_name: HashMap<String, i64>,
         pub last: Option<i64>,
+        /// The last value taken or set of each sequence since the statement
+        /// that ran into `sequence_catalog::flush` last: what is not to reach
+        /// a client before the sequence's row covers it.
+        pub drawn: HashMap<String, i64>,
+    }
+
+    impl SessionSequences {
+        fn drew(&mut self, name: &str, value: i64) {
+            match self.drawn.get_mut(name) {
+                Some(last) => *last = value,
+                None => drop(self.drawn.insert(name.to_string(), value)),
+            }
+        }
     }
 
     /// The calls, by function and sequence, that a statement's role may not
@@ -1225,6 +1319,16 @@ pub mod session {
             if let Ok(mut values) = s.values.lock() {
                 values.by_name.insert(name.to_string(), value);
                 values.last = Some(value);
+                values.drew(name, value);
+            }
+        });
+    }
+
+    /// Notes a value that `currval` does not tell of (`setval(…, false)`).
+    pub(super) fn drew(name: &str, value: i64) {
+        let _ = SCOPE.try_with(|s| {
+            if let Ok(mut values) = s.values.lock() {
+                values.drew(name, value);
             }
         });
     }
@@ -1610,6 +1714,67 @@ mod tests {
         settle_restarts(DB, |tx| (tx == 22).then_some(true));
         assert_eq!(next_checked(DB, name), Ok(1000));
         forget_explicit(DB, name);
+    }
+
+    /// `ALTER`, `DROP`, `CREATE` and a rename, each put back by a rollback of
+    /// what it was made in, and for good once that commits.
+    ///
+    /// Mutations: `settle_restarts` that leaves `UNDO`, that undoes the last
+    /// change alone, or that keeps a dropped one.
+    #[test]
+    fn a_rolled_back_change_puts_the_counter_back() {
+        let made = |last: i64| ExplicitSequence {
+            data_type: "bigint".into(),
+            increment: 1,
+            min: 1,
+            max: i64::MAX,
+            start: 1,
+            cache: 1,
+            cycle: false,
+            last: AtomicI64::new(last),
+            called: true.into(),
+            reserved: AtomicI64::new(last + 32),
+            log_cnt: AtomicI64::new(0),
+            made_by: None,
+        };
+        let (name, to) = ("changed_seq", "changed_to_seq");
+        let is = |want: Option<i64>, name: &str| assert_eq!(explicit(DB, name).map(|s| s.last.load(Ordering::SeqCst)), want, "{name}");
+        register_explicit(DB, name, made(5));
+        // Altered in the block and in a savepoint, dropped in another.
+        change_explicit(DB, name, 31, 31, Some(made(100)));
+        change_explicit(DB, name, 32, 31, Some(made(200)));
+        change_explicit(DB, name, 33, 31, None);
+        assert_eq!(changed_by(DB, name), Some(31));
+        settle_restarts(DB, |tx| (tx == 33).then_some(false));
+        is(Some(200), name);
+        settle_restarts(DB, |tx| (tx == 32).then_some(false));
+        is(Some(100), name);
+        settle_restarts(DB, |tx| (tx == 31).then_some(false));
+        is(Some(5), name);
+        assert_eq!(changed_by(DB, name), None);
+
+        // Renamed, and not.
+        for committed in [false, true] {
+            change_explicit(DB, name, 34, 34, None);
+            change_explicit(DB, to, 34, 34, Some(made(5)));
+            settle_restarts(DB, |tx| (tx == 34).then_some(committed));
+            is((!committed).then_some(5), name);
+            is(committed.then_some(5), to);
+        }
+
+        // Dropped, and read back from its row before the drop is committed.
+        change_explicit(DB, to, 35, 35, None);
+        register_explicit(DB, to, made(5));
+        settle_restarts(DB, |_| None);
+        is(Some(5), to);
+        settle_restarts(DB, |tx| (tx == 35).then_some(true));
+        is(None, to);
+        // One made again in its place stays.
+        change_explicit(DB, to, 36, 36, None);
+        change_explicit(DB, to, 36, 36, Some(made(1)));
+        settle_restarts(DB, |tx| (tx == 36).then_some(true));
+        is(Some(1), to);
+        forget_explicit(DB, to);
     }
 
     /// A restart follows its counter through a rename, and goes with it at a

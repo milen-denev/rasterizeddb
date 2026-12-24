@@ -13628,7 +13628,17 @@ where
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
     let open = [state.statement_tx, state.transaction.as_ref().map(|t| t.id)];
-    crate::core::rql::sequence_catalog::flush(database, open).await;
+    if let Err(e) = crate::core::rql::sequence_catalog::flush(database, open, Some(&*state.sequence_values)).await
+        && ran.is_ok()
+        && !state.statement_failed
+    {
+        // In the place of its completion, where that is held back: outside a
+        // block, and not for a statement run for another.
+        if INTERNAL_RUN.try_with(|_| ()).is_err() {
+            let _ = crate::core::cancel::STATEMENT_CANCEL.try_with(|c| c.held_reply().map(|hold| *hold.lock() = Default::default()));
+        }
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+    }
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }

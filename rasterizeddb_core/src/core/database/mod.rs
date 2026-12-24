@@ -9078,8 +9078,11 @@ async fn run_native_query_in(
         }
         None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
     };
-    crate::core::rql::sequence_catalog::flush(&database, [None, None]).await;
-    response
+    let values = session.map(|session| session.sequence_scope().values);
+    match crate::core::rql::sequence_catalog::flush(&database, [None, None], values.as_deref()).await {
+        Err(e) if response.first() != Some(&3) => error_response(&e),
+        _ => response,
+    }
 }
 
 /// An autocommit statement on a connection: from a parse learned for its

@@ -583,14 +583,20 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
 /// The in-memory counter for `def`, as its row says: resumed at its
 /// reservation, so nothing handed out before a restart is handed out again.
 pub fn register(database: &Database, def: &SequenceDef) {
-    register_made(database, def, None, false);
+    sequence::register_explicit(database.id, &def.name, counter_of(def, None, false));
 }
 
-/// [`register`], for a `CREATE` (`created`) or `ALTER SEQUENCE` in the open
-/// transaction `block`: its row is written ahead once that has ended
-/// ([`flush`]).
-pub fn register_made(database: &Database, def: &SequenceDef, block: Option<TxId>, created: bool) {
-    sequence::register_explicit(database.id, &def.name, counter_of(def, block, created));
+/// A `CREATE` (`created`), `ALTER` or `DROP SEQUENCE` (`None`) of the sequence
+/// `name` by `tx`, `block`'s own or one of its savepoints: the counter goes
+/// back with it ([`sequence::change_explicit`]). `None` for a statement whose
+/// row is committed already.
+pub fn change(database: &Database, name: &str, def: Option<&SequenceDef>, tx: Option<TxId>, block: Option<TxId>, created: bool) {
+    let counter = def.map(|def| counter_of(def, block, created));
+    match (tx, counter) {
+        (Some(tx), counter) => sequence::change_explicit(database.id, name, tx, block.unwrap_or(tx), counter),
+        (None, Some(counter)) => sequence::register_explicit(database.id, name, counter),
+        (None, None) => sequence::forget_explicit(database.id, name),
+    }
 }
 
 fn counter_of(def: &SequenceDef, block: Option<TxId>, created: bool) -> ExplicitSequence {
@@ -619,26 +625,67 @@ fn reach(row: &SequenceDef) -> i64 {
 /// many changes from elsewhere had come before it was read ([`ARRIVED`]).
 static LOADED: std::sync::LazyLock<dashmap::DashMap<u64, u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
-/// How many transactions of other nodes that wrote [`SEQUENCE_TABLE`] have
+/// What transactions of other nodes that wrote [`SEQUENCE_TABLE`] have
 /// committed here, by database id.
-static ARRIVED: std::sync::LazyLock<dashmap::DashMap<u64, u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+static ARRIVED: std::sync::LazyLock<dashmap::DashMap<u64, Arrived>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+#[derive(Default)]
+struct Arrived {
+    /// How many there were.
+    count: u64,
+    /// The last of them that may have written any row.
+    any: u64,
+    /// The last that wrote a sequence's own, by its name, of those not read
+    /// since.
+    names: std::collections::HashMap<String, u64>,
+}
+
+/// What was read while a transaction here had changed a sequence and not
+/// ended, by database id: that one is to be read again after it, and nothing
+/// before then.
+static READ_BUT: std::sync::LazyLock<dashmap::DashMap<u64, ReadBut>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+struct ReadBut {
+    /// As in [`LOADED`].
+    at: u64,
+    /// [`sequence::changes`] when it was read.
+    changes: u64,
+    /// The transactions.
+    open: Vec<TxId>,
+}
 
 /// Whether there was ever one: all that a server on its own looks at.
 static ANY_ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A transaction of another node that wrote [`SEQUENCE_TABLE`] has committed
 /// here: the counters are read again before the next value is taken. After
-/// the commit, or the rows read would be those before it.
-pub(crate) fn arrived(database: &Database) {
-    *ARRIVED.entry(database.id).or_insert(0) += 1;
+/// the commit, or the rows read would be those before it. `names`: the
+/// sequences whose rows it wrote; `None` when it may have been any.
+pub(crate) fn arrived(database: &Database, names: Option<Vec<String>>) {
+    {
+        let mut arrived = ARRIVED.entry(database.id).or_default();
+        arrived.count += 1;
+        let count = arrived.count;
+        match names {
+            None => arrived.any = count,
+            Some(names) => arrived.names.extend(names.into_iter().map(|name| (name, count))),
+        }
+    }
     ANY_ARRIVED.store(true, Ordering::Release);
+}
+
+/// Whether another node has written the row of the sequence `name` since the
+/// rows were read here ([`LOADED`]).
+fn written_elsewhere(database: u64, name: &str) -> bool {
+    let read = LOADED.get(&database).map_or(0, |at| *at);
+    ARRIVED.get(&database).is_some_and(|a| a.any > read || a.names.get(name).is_some_and(|at| *at > read))
 }
 
 fn arrivals(database: u64) -> u64 {
     if !ANY_ARRIVED.load(Ordering::Acquire) {
         return 0;
     }
-    ARRIVED.get(&database).map_or(0, |n| *n)
+    ARRIVED.get(&database).map_or(0, |a| a.count)
 }
 
 /// [`arrived`], for an entry of a Raft group that wrote `ops`. A schema change
@@ -647,21 +694,75 @@ fn arrivals(database: u64) -> u64 {
 pub(crate) fn entry_applied(database: &Database, ops: &[crate::core::shard::capture::Op]) {
     use crate::core::shard::capture::Op;
     let elsewhere = |table: &str| !table.eq_ignore_ascii_case(SEQUENCE_TABLE);
-    let may_have = ops.iter().any(|op| match op {
-        Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } if elsewhere(table) => false,
-        Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => false,
-        _ => true,
-    });
-    if may_have {
-        arrived(database);
+    let view = std::cell::OnceCell::new();
+    // The name in a row of it.
+    let name_in = |row: &crate::core::shard::capture::Image| {
+        let column = view.get_or_init(|| {
+            let view = database.schema_view(SEQUENCE_TABLE)?;
+            view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case("name")).map(|f| f.write_order)
+        });
+        let (_, _, bytes) = row.iter().find(|(order, _, _)| Some(u64::from(*order)) == *column)?;
+        Some(crate::core::sql_scan::stored_identifier(std::str::from_utf8(bytes).ok()?).into_owned())
+    };
+    let mut written = Vec::new();
+    let mut names = Some(Vec::new());
+    for op in ops {
+        match op {
+            Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } if elsewhere(table) => continue,
+            Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => continue,
+            Op::Insert { row, .. } | Op::Delete { old: row, .. } => written.push(name_in(row)),
+            Op::Update { old, new, .. } => written.extend([name_in(old), name_in(new)]),
+            _ => written.push(None),
+        }
     }
+    if written.is_empty() {
+        return;
+    }
+    for name in written {
+        match name {
+            Some(name) => names.iter_mut().for_each(|names| names.push(name.clone())),
+            None => names = None,
+        }
+    }
+    arrived(database, names);
 }
 
 /// [`arrived`], for a replicated transaction that ran `statements`.
 pub(crate) fn statements_applied(database: &Database, statements: &[String]) {
-    if statements.iter().any(|s| writes_the_rows(crate::core::session_zone::unmarked(s).0)) {
-        arrived(database);
+    let mut names = Some(Vec::new());
+    let mut wrote = false;
+    for statement in statements.iter().map(|s| crate::core::session_zone::unmarked(s).0).filter(|s| writes_the_rows(s)) {
+        wrote = true;
+        if statement.trim_start().get(..8).is_some_and(|verb| verb.eq_ignore_ascii_case("TRUNCATE")) {
+            names = None;
+        }
+        if let Some(names) = names.as_mut() {
+            names.extend(strings_in(statement));
+        }
     }
+    if wrote {
+        arrived(database, names);
+    }
+}
+
+/// The strings in `statement`, a write of [`SEQUENCE_TABLE`]: the names of the
+/// sequences it is of are among them.
+fn strings_in(statement: &str) -> Vec<String> {
+    let bytes = statement.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\'' {
+            i += 1;
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(bytes, i, b'\'').max(i + 1);
+        if end >= i + 2 && bytes[end - 1] == b'\'' {
+            out.push(crate::core::sql_scan::stored_identifier(&statement[i + 1..end - 1].replace("''", "'")).into_owned());
+        }
+        i = end;
+    }
+    out
 }
 
 /// Whether `statement` may write [`SEQUENCE_TABLE`], as `TRUNCATE … RESTART
@@ -678,23 +779,38 @@ fn writes_the_rows(statement: &str) -> bool {
 /// Whether sequences of `database` changed on another node since they were
 /// read here. One load on a server of its own.
 pub(crate) fn is_behind(database: &Database) -> bool {
+    arrivals(database.id) != 0 && database.has_table(SEQUENCE_TABLE) && !is_read(database)
+}
+
+/// Whether the rows were read since the last change from elsewhere, as far as
+/// they can be ([`READ_BUT`]).
+fn is_read(database: &Database) -> bool {
     let arrived = arrivals(database.id);
-    arrived != 0 && database.has_table(SEQUENCE_TABLE) && LOADED.get(&database.id).is_none_or(|at| *at < arrived)
+    if LOADED.get(&database.id).is_some_and(|at| *at >= arrived) {
+        return true;
+    }
+    arrived != 0
+        && READ_BUT.get(&database.id).is_some_and(|read| {
+            read.at >= arrived && read.changes == sequence::changes() && read.open.iter().all(|tx| database.transactions.is_running(*tx))
+        })
 }
 
 /// Reads every committed sequence into memory before a statement may take a
 /// value from one: once per process, and again after another node changed one.
+/// One statement reads, and those that come meanwhile wait for what it finds.
 ///
 /// Not for the apply of another node's changes: it hands out no value, and
 /// would read the rows without its own.
 pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
-    if !database.has_table(SEQUENCE_TABLE)
-        || LOADED.get(&database.id).is_some_and(|at| *at >= arrivals(database.id))
-    {
+    if !database.has_table(SEQUENCE_TABLE) || is_read(database) {
         return Ok(());
     }
     // Boxed: rare, and part of every statement's future otherwise.
-    Box::pin(read_rows(database)).await
+    Box::pin(async {
+        let _turn = sequence::Reading::of(database.id, SEQUENCE_TABLE).await?;
+        if is_read(database) { Ok(()) } else { read_rows(database).await }
+    })
+    .await
 }
 
 async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
@@ -704,23 +820,29 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
         // they are read is read again, and a reservation written meanwhile
         // only makes a row further than it was.
         let at = arrivals(database.id);
+        // A counter that a rollback puts back is of before what is read here:
+        // put back after it, it was the one of this node's last lead.
+        crate::core::rql::executor::settle_restarts(database);
+        let changes = sequence::changes();
+        // One a block here has made, altered or dropped and not committed is
+        // that block's until it ends.
+        let mut open = Vec::new();
         let kept: Vec<_> = sequence::explicit_all(database.id)
             .into_iter()
             .map(|(name, s)| {
                 let reserved = s.reserved.load(Ordering::SeqCst);
-                let open = s.made_by.is_some_and(|made| database.transactions.is_running(made.tx));
-                (name, s, reserved, open)
+                let made = s.made_by.map(|made| made.tx).filter(|tx| database.transactions.is_running(*tx));
+                let by = sequence::changed_by(database.id, &name).or(made);
+                open.extend(by);
+                (name, s, reserved, by.is_some())
             })
             .collect();
         let rows = load(database, None, None).await?;
         let mut whole = true;
-        // One a block here has made or altered and not committed is that
-        // block's until it ends.
-        let open = at != 0 && kept.iter().any(|(_, _, _, open)| *open);
         for (name, s, reserved, _) in kept.iter().filter(|(_, _, _, open)| at != 0 && !open) {
             whole &= match rows.iter().find(|row| row.name == *name) {
                 None => sequence::put_explicit(database.id, name, Some(s), None),
-                Some(row) => match told(s, *reserved, row, behind_by()) {
+                Some(row) => match told(s, *reserved, row, behind_by(), written_elsewhere(database.id, name)) {
                     Told::Nothing => true,
                     Told::Further(to) => {
                         s.raise(to, reach(row));
@@ -731,15 +853,29 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
             };
         }
         for row in rows.iter().filter(|row| !kept.iter().any(|(name, ..)| row.name == *name)) {
+            // (Dropped by a block that is open: its row is still there.)
+            if let Some(by) = sequence::changed_by(database.id, &row.name) {
+                open.push(by);
+                continue;
+            }
             whole &= sequence::put_explicit(database.id, &row.name, None, Some(counter_of(row, None, false)));
         }
-        if at == 0 || (whole && !open) {
-            let mut loaded = LOADED.entry(database.id).or_insert(at);
-            *loaded = (*loaded).max(at);
+        // (One dropped, or its drop committed, while the rows were read.)
+        whole &= changes == sequence::changes();
+        if at == 0 || (whole && open.is_empty()) {
+            {
+                let mut loaded = LOADED.entry(database.id).or_insert(at);
+                *loaded = (*loaded).max(at);
+            }
+            READ_BUT.remove(&database.id);
+            if let Some(mut arrived) = ARRIVED.get_mut(&database.id) {
+                arrived.names.retain(|_, written| *written > at);
+            }
             return Ok(());
         }
         if whole {
-            break;
+            READ_BUT.insert(database.id, ReadBut { at, changes, open });
+            return Ok(());
         }
     }
     Ok(())
@@ -788,7 +924,13 @@ enum Told {
 /// See [`Told`]. `reserved`: how far the row was known to reach before it was
 /// read. A row only ever goes further by itself; one that is behind that was
 /// started again, and is not held to what was handed out before.
-fn told(s: &ExplicitSequence, reserved: i64, row: &SequenceDef, behind_by: i64) -> Told {
+///
+/// `elsewhere`: another node wrote the row since it was read. It may have
+/// started the sequence again and counted just as far as the row was known to
+/// reach, which is common, since rows are written ahead by steps: where
+/// that node's values are not of a class of their own (`behind_by` 0), this
+/// one goes on after the row.
+fn told(s: &ExplicitSequence, reserved: i64, row: &SequenceDef, behind_by: i64, elsewhere: bool) -> Told {
     let same = (s.increment, s.min, s.max, s.start, s.cache, s.cycle) == (row.increment, row.min, row.max, row.start, row.cache, row.cycle)
         && s.data_type == row.data_type;
     let further = |a: i64, b: i64| if row.increment > 0 { a > b } else { a < b };
@@ -796,7 +938,11 @@ fn told(s: &ExplicitSequence, reserved: i64, row: &SequenceDef, behind_by: i64) 
     let at = reach(row);
     // (Restarted at just the value after the reservation, it reaches as far.)
     if same && at == reserved && (row.is_called || !further(row.last_value, last)) {
-        return Told::Nothing;
+        return match elsewhere && behind_by == 0 && row.is_called {
+            false => Told::Nothing,
+            true if called => Told::Further(at),
+            true => Told::Another,
+        };
     }
     if !same || !row.is_called || !called || !further(at, reserved) {
         return Told::Another;
@@ -847,25 +993,110 @@ pub(crate) fn row_arrived(database: u64, schema: &crate::core::row::schema::Tabl
             .and_then(sequence::count_of);
         if let Some(value) = value.filter(|v| *v > 0) {
             sequence::seed(database, &name, value);
+            #[cfg(feature = "sharding_raft")]
+            IDS_ARRIVED.fetch_add(1, Ordering::SeqCst);
         }
     }
+}
+
+/// A block takes an id from the counter behind a `SERIAL` or identity column
+/// on a Raft leader: by database and transaction, how many ids of other
+/// leaders had come before it ([`IDS_ARRIVED`]). Entries are taken out by the
+/// commit, those of others now and then ([`note_drawn`]).
+#[cfg(feature = "sharding_raft")]
+static DREW: std::sync::LazyLock<dashmap::DashMap<(u64, TxId), u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// How many rows of other leaders have held an id of such a counter.
+#[cfg(feature = "sharding_raft")]
+static IDS_ARRIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `tx` is about to take values of the counter `name`, before it does. Only
+/// for one without a row of its own, whose values nobody hears of before they
+/// are committed in one ([`drew_before_others`]).
+pub(crate) fn note_drawn(database: &Database, name: &str, tx: TxId) {
+    #[cfg(feature = "sharding_raft")]
+    {
+        if !crate::core::shard::capture::active()
+            || crate::core::shard::certified::enabled()
+            || tx == crate::core::mvcc::transaction::FROZEN_TX
+            || sequence::explicit(database.id, name).is_some()
+        {
+            return;
+        }
+        if DREW.len() >= 4096 {
+            DREW.retain(|(db, tx), _| *db != database.id || database.transactions.is_running(*tx));
+        }
+        let block = database.transactions.top_level(tx);
+        DREW.entry((database.id, block)).or_insert_with(|| IDS_ARRIVED.load(Ordering::SeqCst));
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    let _ = (database, name, tx);
+}
+
+/// Whether the committing block `tx` took ids before another leader's came:
+/// that one did not know of them, and may have given the same. Forgets it.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn drew_before_others(database: u64, tx: TxId) -> bool {
+    DREW.remove(&(database, tx)).is_some_and(|(_, before)| before != IDS_ARRIVED.load(Ordering::SeqCst))
 }
 
 /// Writes ahead every sequence of `database` whose values have reached past
 /// its reservation: its row's `last_value` set [`sequence::RESERVE_AHEAD`]
 /// steps on, on a statement of its own (a value is not transactional).
 /// `own`: the transactions the asking session has open.
-pub async fn flush(database: &Arc<Database>, own: [Option<TxId>; 2]) {
+///
+/// `Err` when the statement that ended took values (`session`'s) that its
+/// Raft group did not come to know of: the next leader would give them again,
+/// so its client is not to have them.
+pub async fn flush(
+    database: &Arc<Database>,
+    own: [Option<TxId>; 2],
+    session: Option<&std::sync::Mutex<sequence::session::SessionSequences>>,
+) -> Result<(), String> {
     if !database.has_table(SEQUENCE_TABLE) || needing_reserve(database, own).is_empty() {
-        return;
+        return Ok(());
     }
     // A follower takes no value, and its rows are the leader's to write.
     #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::raft_apply::hands_out_values().is_err() {
-        return;
+    let writes = crate::core::shard::raft_apply::hands_out_values().is_ok();
+    #[cfg(not(feature = "sharding_raft"))]
+    let writes = true;
+    if writes {
+        // Boxed: rare, and part of every statement's future otherwise.
+        Box::pin(write_ahead(database, own)).await;
     }
-    // Boxed: rare, and part of every statement's future otherwise.
-    Box::pin(write_ahead(database, own)).await
+    let drawn = session.map(|s| std::mem::take(&mut s.lock().unwrap_or_else(|e| e.into_inner()).drawn));
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::group().is_some()
+        && !crate::core::shard::certified::enabled()
+        && let Some(name) = drawn.as_ref().and_then(|drawn| uncovered(database, own, drawn))
+    {
+        return Err(format!(
+            "57P03: a value of the sequence \"{name}\" could not be recorded with this shard's Raft group, and the next leader may \
+             give it again: take another one"
+        ));
+    }
+    drop(drawn);
+    Ok(())
+}
+
+/// A sequence of which `drawn` holds a value its row does not cover, though
+/// it could be written ([`needing_reserve`]).
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+fn uncovered(database: &Database, own: [Option<TxId>; 2], drawn: &std::collections::HashMap<String, i64>) -> Option<String> {
+    let past = |name: &str, value: i64| {
+        sequence::explicit(database.id, name).is_some_and(|s| {
+            !covers(&s, value) && !s.held_back(own, |tx| database.transactions.is_running(tx))
+        })
+    };
+    drawn.iter().find(|(name, value)| past(name, **value)).map(|(name, _)| name.clone())
+}
+
+/// Whether the row of `s` says of `value`.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+fn covers(s: &ExplicitSequence, value: i64) -> bool {
+    let reserved = s.reserved.load(Ordering::SeqCst);
+    if s.increment > 0 { value <= reserved } else { value >= reserved }
 }
 
 /// [`sequence::explicit_needing_reserve`], without those whose row cannot be
@@ -1460,7 +1691,7 @@ mod tests {
     #[test]
     fn a_row_another_node_wrote_is_followed() {
         let s = || counter(1, 5, true, 34);
-        let alone = |r: &SequenceDef| told(&s(), 34, r, 0);
+        let alone = |r: &SequenceDef| told(&s(), 34, r, 0, false);
         // This node's own reservation.
         assert_eq!(alone(&row(1, 34, true)), Told::Nothing);
         // Further: the values between may have been handed out.
@@ -1473,19 +1704,22 @@ mod tests {
         assert_eq!(alone(&row(2, 34, true)), Told::Another);
         assert_eq!(alone(&SequenceDef { cycle: true, ..row(1, 34, true) }), Told::Another);
         // A value taken of a new one whose row is not written ahead yet.
-        assert_eq!(told(&counter(1, 3, true, 0), 0, &row(1, 1, false), 0), Told::Nothing);
-        assert_eq!(told(&counter(1, 1, false, 0), 0, &row(1, 33, true), 0), Told::Another);
+        assert_eq!(told(&counter(1, 3, true, 0), 0, &row(1, 1, false), 0, true), Told::Nothing);
+        assert_eq!(told(&counter(1, 1, false, 0), 0, &row(1, 33, true), 0, true), Told::Another);
+        // Written elsewhere and just as far: started again there, perhaps.
+        assert_eq!(told(&s(), 34, &row(1, 34, true), 0, true), Told::Further(34));
+        assert_eq!(told(&s(), 34, &row(1, 34, true), sequence::RESERVE_AHEAD, true), Told::Nothing);
         // Downwards.
         let down = counter(-2, -10, true, -74);
-        assert_eq!(told(&down, -74, &row(-2, -200, true), 0), Told::Further(-200));
-        assert_eq!(told(&down, -74, &row(-2, -20, true), 0), Told::Another);
+        assert_eq!(told(&down, -74, &row(-2, -200, true), 0, true), Told::Further(-200));
+        assert_eq!(told(&down, -74, &row(-2, -20, true), 0, true), Told::Another);
     }
 
     /// In a certified group a node goes on from where the other one is, not
     /// from the end of what that one reserved.
     #[test]
     fn a_certified_node_stays_behind_anothers_reservation() {
-        let behind = |s: &ExplicitSequence, r: &SequenceDef| told(s, s.reserved.load(Ordering::SeqCst), r, sequence::RESERVE_AHEAD);
+        let behind = |s: &ExplicitSequence, r: &SequenceDef| told(s, s.reserved.load(Ordering::SeqCst), r, sequence::RESERVE_AHEAD, true);
         assert_eq!(behind(&counter(1, 5, true, 34), &row(1, 60, true)), Told::Further(28));
         assert_eq!(behind(&counter(10, 51, true, 371), &row(10, 1321, true)), Told::Further(1001));
         // Cut off at the bound: still a value the sequence counts through.
@@ -1546,6 +1780,17 @@ mod tests {
         ] {
             assert_eq!(writes_the_rows(sql), writes, "{sql}");
         }
+        assert_eq!(
+            strings_in("UPDATE __rdb_sequences SET last_value = 5, is_called = TRUE WHERE name IN ('it''s', 's') AND last_value < 5"),
+            ["it's", "s"]
+        );
+        assert!(strings_in("UPDATE __rdb_sequences SET last_value = 5 WHERE name = 'cut").len() <= 1);
+    }
+
+    #[test]
+    fn a_row_covers_the_values_up_to_its_own() {
+        assert!(covers(&counter(1, 34, true, 34), 34) && !covers(&counter(1, 35, true, 34), 35));
+        assert!(covers(&counter(-1, -34, true, -34), -34) && !covers(&counter(-1, -35, true, -34), -35));
     }
 
     /// Mutations: `held_back` without `created` (another session's flush

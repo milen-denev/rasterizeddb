@@ -103,9 +103,9 @@ where
         t.queried = true;
     }
     if let Err(e) = sequence_catalog::ensure_loaded(database).await {
-        return fail_statement(state, stream, "XX000", &e).await;
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
-    // A restart that rolled back puts its counter back before this reads it.
+    // A change that rolled back puts its counter back before this reads it.
     crate::core::rql::executor::settle_restarts(database);
     let tx = state.current_tx();
     let block = state.statement_tx.or(state.transaction.as_ref().map(|t| t.id));
@@ -130,7 +130,7 @@ where
             if let Err(e) = sequence_catalog::store(database, &def, None, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
-            sequence_catalog::register_made(database, &def, block, true);
+            sequence_catalog::change(database, &def.name, Some(&def), tx, block, true);
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
@@ -177,8 +177,10 @@ where
             {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
-            sequence::forget_explicit(database.id, &name);
-            sequence_catalog::register_made(database, &def, block, false);
+            if def.name != name {
+                sequence_catalog::change(database, &name, None, tx, block, false);
+            }
+            sequence_catalog::change(database, &def.name, Some(&def), tx, block, false);
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {
@@ -235,7 +237,7 @@ where
                 if let Err(e) = sequence_catalog::remove(database, name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
-                sequence::forget_explicit(database.id, name);
+                sequence_catalog::change(database, name, None, tx, block, false);
                 let filter = format!("relation = {}", crate::auth::quote(name));
                 if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
@@ -257,7 +259,10 @@ pub(super) async fn prepare_statement(
     role: Option<&str>,
 ) -> Result<Option<String>, (&'static str, String)> {
     if database.has_table(sequence_catalog::SEQUENCE_TABLE) {
-        sequence_catalog::ensure_loaded(database).await.map_err(|e| ("XX000", e))?;
+        sequence_catalog::ensure_loaded(database).await.map_err(|e| (sqlstate_for(&e), e))?;
+        // One whose `ALTER` or `DROP` was rolled back is as it was, for a
+        // read of it too.
+        crate::core::rql::executor::settle_restarts(database);
     }
     // A sequence read as a relation (`SELECT last_value FROM s`), as its row.
     match sequence_catalog::relations_as_rows(database, stmt)? {

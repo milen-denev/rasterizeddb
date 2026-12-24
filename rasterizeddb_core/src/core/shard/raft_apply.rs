@@ -495,9 +495,16 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
             return Err(super::certified::doom_error());
         }
     }
+    let repeats = crate::core::rql::sequence_catalog::drew_before_others(database.id, root);
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
         return Ok(None);
+    }
+    if repeats {
+        return Err(std::io::Error::other(
+            "40001: could not serialize access: the block took values of a serial column before another member led the shard, \
+             which may have given the same; retry",
+        ));
     }
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
