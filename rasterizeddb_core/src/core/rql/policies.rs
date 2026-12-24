@@ -2094,7 +2094,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare })
+    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads, bare, steps: Vec::new() })
 }
 
 /// All of a `(SELECT * FROM t AS mark)`.
