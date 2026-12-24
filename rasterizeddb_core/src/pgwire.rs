@@ -27438,7 +27438,7 @@ mod foreign_key_field_tests {
             ),
             ("42P01", r#"relation "p_0x20_p" does not exist"#, r#"relation "p p" does not exist"#),
         ] {
-            assert_eq!(names_as_written(message, code), told, "{code}");
+            assert_eq!(super::names_as_written(message, code), told, "{code}");
         }
     }
 
