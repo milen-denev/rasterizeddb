@@ -6409,29 +6409,16 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
         let once = if name.contains("_0x") { once_stored(name).into_owned() } else { return None };
         (once != name && kept(&once)).then(|| format!("\"{}\"", once.replace('"', "\"\"")))
     };
-    let mut heads = after_leading_comments(sql)
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty());
-    let first = heads.next().unwrap_or("").to_ascii_uppercase();
+    // Of the statement `i` is in: a body's are read one after the other.
+    let mut of = StatementHead::of(sql);
     const OF_RELATIONS: &[&str] = &[
         "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE", "CREATE", "ALTER", "DROP", "TRUNCATE",
         "COPY", "LOCK", "COMMENT", "EXPLAIN", "ANALYZE", "VACUUM", "REINDEX", "CLUSTER", "REFRESH", "GRANT", "REVOKE",
         "DECLARE", "PREPARE", "EXECUTE", "CALL", "SUMMARIZE", "REPLACE",
     ];
-    if statement && !OF_RELATIONS.contains(&first.as_str()) {
+    if statement && (!OF_RELATIONS.contains(&of.first.as_str()) || of.names_no_relation) {
         return None;
     }
-    let second = heads.next().unwrap_or("").to_ascii_uppercase();
-    const NOT_OF_RELATIONS: &[&str] = &[
-        "ROLE", "USER", "GROUP", "DATABASE", "EXTENSION", "SUBSCRIPTION", "LANGUAGE", "SERVER", "COLLATION", "TABLESPACE",
-        "SYSTEM", "BRANCH", "TOPIC", "EXCHANGE", "QUEUE", "TEXT",
-    ];
-    let shapes = matches!(first.as_str(), "CREATE" | "ALTER" | "DROP");
-    if shapes && NOT_OF_RELATIONS.contains(&second.as_str()) {
-        return None;
-    }
-    let grants = matches!(first.as_str(), "GRANT" | "REVOKE") || (first == "ALTER" && second == "DEFAULT");
-    let on_policy = shapes && second == "POLICY";
     let is_any = |word: &str, of: &[&str]| of.iter().any(|w| word.eq_ignore_ascii_case(w));
     // What the engine keeps in no table. Nearly all of these are names a
     // table, a column or a type may have too (`FROM server "s-1"`), so what
@@ -6443,13 +6430,14 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
     // Whether the name at `i` is left as written. `words` are the three bare
     // words before it, `clause` that it stands in no parentheses and in no
     // query, `was` the answer for the name before it.
-    let left_as_written = |i: usize, words: (&str, &str, &str), clause: bool, was: bool| -> bool {
+    let left_as_written = |of: &StatementHead, i: usize, words: (&str, &str, &str), clause: bool, was: bool| -> bool {
         // `"a"."b"`, and in a list of names `"a", "b"`. A bare name's part
         // before a dot was passed over, so what stands before it counts.
+        let StatementHead { first, shapes, grants, .. } = of;
         let mut back = bytes[..i].iter().rev().filter(|b| !b.is_ascii_whitespace());
         let continues = match back.next() {
             Some(b'.') => back.next() == Some(&b'"'),
-            Some(b',') => first == "DROP" || grants,
+            Some(b',') => first == "DROP" || *grants,
             _ => false,
         };
         if continues {
@@ -6462,7 +6450,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                 || (is_any(last, &["ROLE"]) && is_any(before, &["SET", "LOCAL", "SESSION"]))
                 // `LANGUAGE x`, `TABLESPACE x`; not `ADD COLUMN server "t-1"`.
                 || (clause
-                    && (shapes || matches!(first.as_str(), "COMMENT" | "REINDEX"))
+                    && (*shapes || matches!(first.as_str(), "COMMENT" | "REINDEX"))
                     && !is_any(before, &["ADD", "COLUMN", "ATTRIBUTE"])));
         object
             || is_any(last, &["COLLATE", "AUTHORIZATION"])
@@ -6471,7 +6459,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             // and `CURRENT OF` name one.
             || (statement
                 && clause
-                && (is_any(last, &["DECLARE", "PREPARE"]) && last.eq_ignore_ascii_case(&first)
+                && (is_any(last, &["DECLARE", "PREPARE"]) && last.eq_ignore_ascii_case(first)
                     || is_any(last, &["EXECUTE"]) && matches!(first.as_str(), "EXECUTE" | "EXPLAIN" | "CREATE")))
             || (statement && is_any(last, &["OF"]) && is_any(before, &["CURRENT"]))
             || (!statement && is_any(last, &["LISTEN", "UNLISTEN", "NOTIFY"]) && ["", "BEGIN", "THEN", "ELSE", "LOOP"].iter().any(|w| before.eq_ignore_ascii_case(w)))
@@ -6480,7 +6468,8 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             || (is_any(last, &["BY"]) && is_any(before, &["OWNED"]) && first == "DROP")
     };
     // `GRANT "r" TO "s"`: with no ON, every name is a role's.
-    let of_a_role = |i: usize, seen_on: bool| grants && !seen_on && first != "ALTER" && grants_a_role(&sql[i..]);
+    let of_a_role =
+        |of: &StatementHead, i: usize, seen_on: bool| of.grants && !seen_on && of.first != "ALTER" && grants_a_role(&sql[i..]);
     let mut out: Option<String> = None;
     let mut copied = 0usize;
     // The last three bare words, less those that only stand before a name.
@@ -6491,17 +6480,21 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
     // Whether the name read last was left as written: its next part, and in
     // a list of names the next one, are of its kind.
     let mut as_written = false;
-    // Every name from here on is a role's (`GRANT … TO "a", CURRENT_USER`).
-    let mut roles = false;
+    // Every name from here on is a role's (`GRANT … TO "a", CURRENT_USER`),
+    // or of a statement about no relation.
+    let mut roles = of.names_no_relation;
     let mut seen_on = false;
+    // Whether a statement of the body may begin with the next word.
+    let mut begins = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'"' {
             let end = quoted_end(bytes, i, b'"').min(bytes.len());
             let closed = end >= i + 2 && bytes[end - 1] == b'"';
-            as_written = left_as_written(i, words, depth == 0 && !queried, as_written);
-            if closed && !as_written && !roles && !of_a_role(i, seen_on) {
+            as_written = left_as_written(&of, i, words, depth == 0 && !queried, as_written);
+            begins = false;
+            if closed && !as_written && !roles && !of_a_role(&of, i, seen_on) {
                 let name = sql[i + 1..end - 1].replace("\"\"", "\"");
                 let stored = stored_identifier(&name);
                 if let std::borrow::Cow::Owned(stored) = &stored
@@ -6532,9 +6525,17 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
         if is_identifier_byte(b) && !b.is_ascii_digit() {
             let mut end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
             let dollar = bytes.get(end) == Some(&b'$') && bytes.get(end + 1).is_some_and(|b| is_identifier_byte(*b));
+            if std::mem::take(&mut begins)
+                && !dollar
+                && is_any(&sql[i..end], &["GRANT", "REVOKE", "CREATE", "ALTER", "DROP", "COMMENT", "REINDEX"])
+            {
+                of = StatementHead::of(&sql[i..]);
+                roles = of.names_no_relation;
+                (seen_on, queried) = (false, false);
+            }
             // In a list of names any one says what the next is.
-            if dollar || first == "DROP" || grants {
-                as_written = left_as_written(i, words, depth == 0 && !queried, as_written);
+            if dollar || of.first == "DROP" || of.grants {
+                as_written = left_as_written(&of, i, words, depth == 0 && !queried, as_written);
             }
             if dollar {
                 let whole = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b) || **b == b'$').count();
@@ -6547,7 +6548,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                 if !parameter && !name.ends_with('$') && !name.contains("$$") {
                     let folded = name.to_lowercase();
                     // A cursor, a role, a prepared statement: as in quotes.
-                    if !as_written && !roles && !of_a_role(i, seen_on) && !kept(&folded) {
+                    if !as_written && !roles && !of_a_role(&of, i, seen_on) && !kept(&folded) {
                         let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
                         text.push_str(&sql[copied..i]);
                         text.push_str(&name.replace('$', "_0x24_"));
@@ -6570,16 +6571,17 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                 seen_on = true;
             }
             let to = word.eq_ignore_ascii_case("TO");
-            if grants && seen_on && (to || word.eq_ignore_ascii_case("FROM"))
-                || on_policy && to && !words.2.eq_ignore_ascii_case("RENAME")
+            if of.grants && seen_on && (to || word.eq_ignore_ascii_case("FROM"))
+                || of.on_policy && to && !words.2.eq_ignore_ascii_case("RENAME")
             {
                 roles = true;
-            } else if roles && on_policy && (word.eq_ignore_ascii_case("USING") || word.eq_ignore_ascii_case("WITH")) {
+            } else if roles && of.on_policy && (word.eq_ignore_ascii_case("USING") || word.eq_ignore_ascii_case("WITH")) {
                 roles = false;
             }
             if depth == 0 && is_any(word, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]) {
                 queried = true;
             }
+            begins = !statement && is_any(word, &["BEGIN", "THEN", "ELSE", "LOOP"]);
             let passed_over = is_any(word, &["IF", "NOT", "EXISTS", "ONLY", "CONCURRENTLY"]);
             if !passed_over && bytes.get(end) != Some(&b'.') {
                 words = (words.1, words.2, word);
@@ -6592,8 +6594,13 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             match b {
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
+                b';' if !statement => {
+                    of = StatementHead::default();
+                    (roles, seen_on, as_written) = (false, false, false);
+                }
                 _ => {}
             }
+            begins = b == b';' && !statement;
         }
         // A number whole: `1e5` holds no name.
         i += bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count().max(1);
@@ -6606,12 +6613,49 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
     Some(text)
 }
 
+/// What a statement begins with, for whose names [`stored_identifiers_of`]
+/// tells the relations' from the rest.
+#[derive(Default)]
+struct StatementHead {
+    first: String,
+    /// `CREATE`, `ALTER` or `DROP`.
+    shapes: bool,
+    grants: bool,
+    on_policy: bool,
+    /// `CREATE ROLE …` and the like.
+    names_no_relation: bool,
+}
+
+impl StatementHead {
+    fn of(sql: &str) -> Self {
+        let mut heads = after_leading_comments(sql)
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_uppercase);
+        let first = heads.next().unwrap_or_default();
+        let second = heads.next().unwrap_or_default();
+        const NOT_OF_RELATIONS: &[&str] = &[
+            "ROLE", "USER", "GROUP", "DATABASE", "EXTENSION", "SUBSCRIPTION", "LANGUAGE", "SERVER", "COLLATION", "TABLESPACE",
+            "SYSTEM", "BRANCH", "TOPIC", "EXCHANGE", "QUEUE", "TEXT",
+        ];
+        let shapes = matches!(first.as_str(), "CREATE" | "ALTER" | "DROP");
+        Self {
+            shapes,
+            grants: matches!(first.as_str(), "GRANT" | "REVOKE") || (first == "ALTER" && second == "DEFAULT"),
+            on_policy: shapes && second == "POLICY",
+            names_no_relation: shapes && NOT_OF_RELATIONS.contains(&second.as_str()),
+            first,
+        }
+    }
+}
+
 /// Whether the rest of a `GRANT` or `REVOKE` names no object: it grants a
 /// role, not a privilege.
 fn grants_a_role(rest: &str) -> bool {
     let bytes = rest.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    // To the statement's end: a body goes on after it.
+    while i < bytes.len() && bytes[i] != b';' {
         if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
             i = end.max(i + 1);
             continue;
@@ -9405,7 +9449,23 @@ mod spaced_identifier_tests {
             let all = body.replace('$', "_0x24_").replace('-', "_0x2d_");
             assert_eq!(stored_identifiers_of(body, false, &|_| false).as_deref(), Some(all.as_str()), "{body}");
         }
-        for body in [r#"BEGIN SET LOCAL ROLE "r-1"; NOTIFY "n-1"; END"#, "BEGIN DROP ROLE r$1; END"] {
+        // A statement of a body is read as it is outside one, and the next
+        // by its own words.
+        for (body, as_stored) in [
+            (r#"BEGIN GRANT SELECT ON "t-1" TO "r-1", "r-2"; SELECT "a-b" FROM t; END"#, r#"BEGIN GRANT SELECT ON "t_0x2d_1" TO "r-1", "r-2"; SELECT "a_0x2d_b" FROM t; END"#),
+            (r#"BEGIN IF x THEN REVOKE ALL ON t$1 FROM "r-1"; ELSE GRANT "r-1" TO r$2; END IF; DELETE FROM "t-1" USING u ON a TO "b-1"; END"#, r#"BEGIN IF x THEN REVOKE ALL ON t_0x24_1 FROM "r-1"; ELSE GRANT "r-1" TO r$2; END IF; DELETE FROM "t_0x2d_1" USING u ON a TO "b_0x2d_1"; END"#),
+            (r#"GRANT "r-1" TO "r-2"; SELECT 1 FROM t AS u JOIN "t-1" ON true"#, r#"GRANT "r-1" TO "r-2"; SELECT 1 FROM t AS u JOIN "t_0x2d_1" ON true"#),
+            (r#"BEGIN ALTER TABLE "t-1" OWNER TO "r-1"; DROP ROLE "r-2", "r-3"; DROP TABLE "t-2", "t-3"; END"#, r#"BEGIN ALTER TABLE "t_0x2d_1" OWNER TO "r-1"; DROP ROLE "r-2", "r-3"; DROP TABLE "t_0x2d_2", "t_0x2d_3"; END"#),
+            (r#"BEGIN CREATE POLICY p ON "t-1" TO "r-1" USING ("a-b" = 1); END"#, r#"BEGIN CREATE POLICY p ON "t_0x2d_1" TO "r-1" USING ("a_0x2d_b" = 1); END"#),
+        ] {
+            assert_eq!(stored_identifiers_of(body, false, &|_| false).as_deref(), Some(as_stored), "{body}");
+        }
+        for body in [
+            r#"BEGIN SET LOCAL ROLE "r-1"; NOTIFY "n-1"; END"#,
+            "BEGIN DROP ROLE r$1; END",
+            r#"BEGIN GRANT SELECT ON t TO "r-1"; GRANT "r-1" TO "r-2"; CREATE ROLE "r-3" IN ROLE "r-1"; END"#,
+            r#"BEGIN ALTER DEFAULT PRIVILEGES FOR ROLE r, "r-1" GRANT SELECT ON TABLES TO "r-2"; END"#,
+        ] {
             assert_eq!(stored_identifiers_of(body, false, &|_| false), None, "{body}");
         }
         // A name the database holds as it was written.
