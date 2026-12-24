@@ -300,7 +300,26 @@ fn write_mark(path: &Path, partial: &str, audit: &'static str, value: u64) -> io
 
 /// Refuses absurd record lengths before allocating for them, so a corrupt header
 /// cannot make recovery try to reserve gigabytes.
+///
+/// A write longer than this is logged as several records of its transaction
+/// ([`record_payloads`]), so it bounds a record and not a row.
 const MAX_RECORD_PAYLOAD: usize = 256 * 1024 * 1024;
+
+/// The payloads a write of `bytes` at `offset` is logged as, each with its
+/// place: itself, unless it is longer than one record may be. All are records
+/// of one transaction, so a replay applies all of them or none.
+#[inline]
+fn record_payloads(offset: u64, bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    #[cfg(test)]
+    let max = test_hooks::RECORD_PAYLOAD.with(|n| n.get()).unwrap_or(MAX_RECORD_PAYLOAD);
+    #[cfg(not(test))]
+    let max = MAX_RECORD_PAYLOAD;
+    // An empty write is a record too, which `chunks` would leave out.
+    let (first, rest) = bytes.split_at(bytes.len().min(max));
+    let after = offset + first.len() as u64;
+    std::iter::once((offset, first))
+        .chain(rest.chunks(max).enumerate().map(move |(i, part)| (after + (i * max) as u64, part)))
+}
 
 /// One process-wide order for writers coming to be and for fences being taken:
 /// see [`Incarnation`].
@@ -1578,6 +1597,10 @@ impl Wal {
 
     /// [`Wal::log`] for a file's writer born at `born`: refused, and nothing
     /// logged, when the file was deleted since (see [`Wal::forget_files`]).
+    ///
+    /// A write longer than a record is several ([`record_payloads`]). An error
+    /// may come after some of them: `txn` must not commit then, and without
+    /// its marker they replay as nothing.
     pub fn log_from(
         &self,
         txn: u64,
@@ -1586,8 +1609,11 @@ impl Wal {
         bytes: &[u8],
         born: Incarnation,
     ) -> io::Result<u64> {
-        self.log_at(txn, file_id, offset, bytes, None, born)
-            .map(|(seq, _)| seq)
+        let mut last = 0;
+        for (at, part) in record_payloads(offset, bytes) {
+            last = self.log_at(txn, file_id, at, part, None, born)?.0;
+        }
+        Ok(last)
     }
 
     /// As [`Wal::log`], but also reports the payload's offset within the log.
@@ -1728,8 +1754,14 @@ impl Wal {
             )));
         };
 
-        let (seq, _) = self.log_at(txn, file_id, offset, bytes, Some(path), born)?;
-        Ok(seq)
+        let mut path = Some(path);
+        let mut last = 0;
+        let mut parts = record_payloads(offset, bytes).peekable();
+        while let Some((at, part)) = parts.next() {
+            let path = if parts.peek().is_some() { path.clone() } else { path.take() };
+            last = self.log_at(txn, file_id, at, part, path, born)?.0;
+        }
+        Ok(last)
     }
 
     /// Commits `txn`: makes its records durable, then applies the overwrites it
@@ -4052,6 +4084,10 @@ pub(crate) mod test_hooks {
 
         /// Fails the next extension of the log with zeros, on this thread.
         pub static FAIL_PREALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+        /// The longest payload one record takes on this thread, for a write
+        /// logged as several without 256 MiB of it.
+        pub static RECORD_PAYLOAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 
         /// Makes the next WAL write on this thread put only this many bytes
         /// in the file and then fail, as a full disk or EIO would.

@@ -662,6 +662,10 @@ impl StorageIO for MirrorStorageProvider {
         self.primary.begin_txn()
     }
 
+    fn refused_in_txn(&self, txn: u64) -> Option<io::Error> {
+        self.primary.refused_in_txn(txn)
+    }
+
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         let _copying = self.copying().await;
         let (offset, token, landed) = self.primary.append_in_txn(txn, buffer).await;

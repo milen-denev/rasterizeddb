@@ -88,6 +88,10 @@ impl StorageIO for MockStorageProvider {
         self.inner.begin_txn()
     }
 
+    fn refused_in_txn(&self, txn: u64) -> Option<std::io::Error> {
+        self.inner.refused_in_txn(txn)
+    }
+
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         self.inner.append_data_txn(txn, buffer).await
     }

@@ -358,6 +358,17 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    fn refused_in_txn(&self, txn: u64) -> Option<std::io::Error> {
+        match self {
+            Self::File(p) => p.refused_in_txn(txn),
+            Self::Memory(p) => p.refused_in_txn(txn),
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.refused_in_txn(txn),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.refused_in_txn(txn),
+        }
+    }
+
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         match self {
             Self::File(p) => p.append_data_txn(txn, buffer).await,

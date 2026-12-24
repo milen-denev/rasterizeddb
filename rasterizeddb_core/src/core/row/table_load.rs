@@ -316,6 +316,18 @@ impl RowPointer {
             }
             table_length.fetch_max(position.saturating_add(appended.len() as u64), std::sync::atomic::Ordering::AcqRel);
         }
+        // As in `RowPointer::write_encoded_row`: no pointer names bytes the
+        // log would not take.
+        if let Some(e) = rows_io.refused_in_txn(txn) {
+            drop(appending);
+            if let Some(f) = free_space {
+                for (_, start) in &lent {
+                    f.release_failed_loan(*start);
+                }
+            }
+            rows_io.abort_txn(txn).await;
+            return Err(e.into());
+        }
         let nothing = RowWrite { columns_writing_data: SmallVec::new() };
         let mut pointers = Vec::with_capacity(lengths.len() * ROW_POINTER_RECORD_LEN);
         let mut entries = Vec::with_capacity(crcs.len());

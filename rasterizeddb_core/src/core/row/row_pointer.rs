@@ -3470,6 +3470,19 @@ impl RowPointer {
         };
         row_pointer.position = io_position;
 
+        // The log would not take the row's bytes: no pointer names them. The
+        // statement fails here, and its commit would.
+        if let Some(e) = rows_io.refused_in_txn(txn) {
+            drop(appending);
+            if let (Some(free_space), Some(position)) = (free_space, reclaimed) {
+                free_space.release_failed_loan(position);
+            }
+            if owns_txn {
+                rows_io.abort_txn(txn).await;
+            }
+            return Err(super::error::RowError::Io(e));
+        }
+
         // Keep the table's length as a high-water mark of the rows file. It is
         // only bookkeeping now that positions come from the append.
         table_length.fetch_max(
