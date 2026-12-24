@@ -802,8 +802,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let queries = several_in_a_view(text);
+    // (Not a `CREATE TABLE … AS`.)
+    let head = crate::core::sql_scan::after_leading_comments(text).trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let runs = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w));
     // One that reads the row beside it is not run without that.
-    if queries.is_empty() || queries.iter().any(|q| crate::core::rql::subquery::is_correlated(&text[q.clone()])) {
+    if !runs || queries.is_empty() || queries.iter().any(|q| crate::core::rql::subquery::is_correlated(&text[q.clone()])) {
         return fail_statement(state, stream, "0A000", SEVERAL_IN_A_VIEW).await;
     }
     // What a view reads is not asked of its reader, and its names are tables'

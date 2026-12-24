@@ -2122,9 +2122,9 @@ SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
 A view whose own query has the clause over a join or a derived table locks all
 the rows of its query, also when the statement that reads it has a `LIMIT`. The
 view's owner needs UPDATE on those tables. Refused (0A000) here alone: reading
-such a view inside a subquery that reads the statement around it, or where
-row-level security holds what is read. Put the clause in the query that reads
-the view there.
+such a view in a `CREATE TABLE … AS` or inside a subquery that reads the
+statement around it, or where row-level security holds what is read. Put the
+clause in the query that reads the view there.
 
 A table without a key has nothing to name one row by, so it is locked whole:
 in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
