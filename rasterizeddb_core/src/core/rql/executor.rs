@@ -221,15 +221,21 @@ fn led_by_a_key(by: &str, schema: &crate::core::row::schema::TableSchema) -> boo
 /// A join statement: read a page of its first relation at a time when its
 /// page allows ([`driving_relation`]), whole otherwise.
 ///
-/// `own`: its rows are the client's, and not another statement's to use.
-async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -> Vec<u8> {
+/// `own`: where its rows go, which are the client's and not another
+/// statement's to use.
+async fn execute_join(
+    sql: &str,
+    database: Arc<Database>,
+    tx: TxId,
+    own: Option<std::sync::Arc<crate::core::row::row_stream::RowStream>>,
+) -> Vec<u8> {
     if join_pages_switch().load(std::sync::atomic::Ordering::Relaxed) {
         // The first relation's rows asked for, as a multiple of the rows the
         // statement needs.
         let mut factor = 4u64;
         loop {
             let mut page = None;
-            let answer = Box::pin(execute_join_with(sql, database.clone(), tx, own, Some(factor), &mut page)).await;
+            let answer = Box::pin(execute_join_with(sql, database.clone(), tx, own.as_ref(), Some(factor), &mut page)).await;
             // Not a statement to page (the answer is then the whole join's),
             // or one that failed: either way this is its answer.
             let Some(page) = page else { return answer };
@@ -257,7 +263,50 @@ async fn execute_join(sql: &str, database: Arc<Database>, tx: TxId, own: bool) -
         }
     }
     let mut page = None;
-    Box::pin(execute_join_with(sql, database, tx, own, None, &mut page)).await
+    Box::pin(execute_join_with(sql, database, tx, own.as_ref(), None, &mut page)).await
+}
+
+/// The answer of a join that folds nothing: its rows, but for those handed
+/// to `to` a chunk at a time as they are made (`row::row_stream`). `own`: a
+/// row that fails ends them where who reads them in parts is to have those
+/// before it (`row::late_error`).
+async fn joined_rows(
+    plan: &crate::core::rql::join::JoinPlan,
+    combined: &crate::core::rql::join::Joined<'_>,
+    own: bool,
+    mut to: Option<&std::sync::Arc<crate::core::row::row_stream::RowStream>>,
+) -> Result<Vec<u8>, String> {
+    use crate::core::row::row_stream::{CHUNK, Offered};
+    let mut result = vec![2u8];
+    let mut sent = false;
+    let mut pieces = crate::core::rql::join::Pieces::of(plan, combined)?;
+    loop {
+        let before = result.len();
+        let size = if to.is_some() { before.saturating_add(CHUNK) } else { usize::MAX };
+        let more = match pieces.fill(combined, &mut result, size) {
+            Ok(more) => more,
+            Err(e) if own && (sent || result.len() > 1) && crate::core::row::late_error::keep(&e) => return Ok(result),
+            Err(e) => return Err(e),
+        };
+        if let Some(stream) = to
+            && stream.gathered((result.len() - before) as u64)
+            && result.len() > 1
+        {
+            match stream.offer(result.split_off(1)).await {
+                Offered::Sent => sent = true,
+                // It comes before all after it.
+                Offered::Kept(rows) => {
+                    result.extend_from_slice(&rows);
+                    to = None;
+                }
+                // (Nobody reads the answer.)
+                Offered::Gone => return Ok(result),
+            }
+        }
+        if !more {
+            return Ok(result);
+        }
+    }
 }
 
 /// [`execute_join`]'s one attempt. With `factor`, and a statement
@@ -269,7 +318,7 @@ async fn execute_join_with(
     sql: &str,
     database: Arc<Database>,
     tx: TxId,
-    own: bool,
+    own: Option<&std::sync::Arc<crate::core::row::row_stream::RowStream>>,
     factor: Option<u64>,
     page: &mut Option<JoinPage>,
 ) -> Vec<u8> {
@@ -656,13 +705,11 @@ async fn execute_join_with(
                 }
                 }
             }
+            // (Those of a page are given once it is known to be full.)
             None => {
-                let mut result = vec![2u8];
-                match crate::core::rql::join::project_serialized(&plan, &combined, &mut result) {
-                    Ok(()) => result,
-                    // Read in parts: the rows before the one that fails are
-                    // given first (`row::late_error`).
-                    Err(e) if own && result.len() > 1 && crate::core::row::late_error::keep(&e) => result,
+                let to = own.filter(|_| driving.is_none());
+                match Box::pin(joined_rows(&plan, &combined, own.is_some(), to)).await {
+                    Ok(result) => result,
                     Err(e) => {
                         error!("Join projection failed: {}", e);
                         error(&e)
@@ -37046,7 +37093,7 @@ async fn execute_with_need_inner(
                         |of| matches!(of, crate::core::row::row_stream::Statement::Text(text) if *text == query_rows.query),
                     );
                 }
-                let own = crate::core::row::row_stream::take_claimed().is_some();
+                let own = crate::core::row::row_stream::take_claimed();
                 return Box::pin(execute_join(&query_rows.query, database, tx, own)).await;
             }
 
