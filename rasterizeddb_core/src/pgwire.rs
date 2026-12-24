@@ -6574,6 +6574,7 @@ fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, St
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
     if !(database.has_table(crate::core::rql::policies::POLICY_TABLE)
         || database.has_table(crate::core::rql::comments::COMMENT_TABLE)
+        || database.has_table(crate::core::rql::privileges::ACL_TABLE)
         || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
@@ -18067,6 +18068,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("array subscript out of range")
         || has("source array too small")
         || has("array slice subscript must provide both boundaries")
+        || m.starts_with("slice dimension (")
         || has("upper bound cannot be less than lower bound")
     {
         return "2202E";
@@ -18089,11 +18091,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has(" exceeds the maximum allowed (") {
         return "54000";
     }
-    if has("cannot accumulate null arrays") {
+    if has("cannot accumulate null arrays") || has("foreach expression must not be null") {
         return "22004";
     }
     if has("argument must be empty or one-dimensional array") {
         return "22000";
+    }
+    if has("foreach expression must yield an array") {
+        return "42804";
     }
     // A RANGE offset over a type with no distance (PostgreSQL's 42883).
     if has("range with offset preceding/following is not supported for column type") {

@@ -8,7 +8,7 @@
 //! `INSERT INTO t (id, a[1], a[2]) VALUES (…)` is the same over no value:
 //! the column is listed once, given the array its elements make.
 
-use super::whole_rows::{Kind, Text, is_temporary, with_edits};
+use super::whole_rows::{Column, Kind, Reader, Text, identifier, is_temporary, with_edits};
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::rql::type_modifier::TextTypmod;
@@ -88,12 +88,59 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
         out = rewrite(sql, &target_of, &checks)?;
     }
     if inserts {
-        let columns = |query: &str| crate::core::rql::assignment::known_types(database, query);
+        let known = |query: &str| crate::core::rql::assignment::known_types(database, query);
+        let columns = |query: &str| {
+            known(query).or_else(|| {
+                let listed = stars_listed(query, &|table| columns_of_table(database, table))?;
+                known(&listed).or_else(|| {
+                    let text = Text::new(&listed)?;
+                    width(&text, 0, text.t.len()).map(|n| vec![None; n])
+                })
+            })
+        };
         if let Some(text) = rewrite_inserts(out.as_deref().unwrap_or(sql), &target_of, &checks, &columns)? {
             out = Some(text);
         }
     }
     Ok(out)
+}
+
+/// What a `*` over the stored table `table` stands for.
+fn columns_of_table(database: &Database, table: &str) -> Option<Vec<Column>> {
+    if is_temporary(table) || database.views.contains(table) {
+        return None;
+    }
+    let view = database.schema_view(table)?;
+    let shown = |f: &&crate::core::row::schema::SchemaField| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name);
+    let mut fields: Vec<_> = view.schema().fields.iter().filter(shown).collect();
+    fields.sort_by_key(|f| f.write_order);
+    Some(fields.into_iter().map(|f| Column::new(&f.name, false)).collect())
+}
+
+/// `query` with the columns each `*` of its own list stands for written out;
+/// `None` when it has none, or one whose columns are not known.
+fn stars_listed(query: &str, columns_of: &dyn Fn(&str) -> Option<Vec<Column>>) -> Option<String> {
+    let reader = Reader::new(Text::new(query)?, columns_of);
+    let outermost = reader.t.first()?.up;
+    let mut edits = Vec::new();
+    for i in 1..reader.t.len() {
+        if reader.kind(i) != Some(Kind::Star) || reader.t[i].up != outermost {
+            continue;
+        }
+        let of = reader.kind(i - 1) == Some(Kind::Dot);
+        // (Not a product.)
+        if !of && reader.kind(i - 1) != Some(Kind::Comma) && !reader.is_any(i - 1, &["SELECT", "ALL", "DISTINCT"]) {
+            continue;
+        }
+        let columns = reader.behind_star(i)?;
+        if columns.is_empty() || columns.iter().any(|(of, _, _)| of.is_empty()) {
+            return None;
+        }
+        let listed: Vec<String> = columns.iter().map(|(of, _, name)| format!("{}.{}", identifier(of), identifier(name))).collect();
+        let first = if of { i.checked_sub(2)? } else { i };
+        edits.push((reader.t[first].start, reader.t[i].end, listed.join(", ")));
+    }
+    (!edits.is_empty()).then(|| with_edits(query, edits))
 }
 
 /// What refuses a value of the wrong type before a row is read.
@@ -555,7 +602,8 @@ fn rewrite_inserts(
         }
         // `INSERT … SELECT`: over the query, its columns named by their places.
         let query = text.span(from, end);
-        match width(&text, from, end) {
+        let types = columns_of(query);
+        match width(&text, from, end).or_else(|| types.as_ref().map(Vec::len)) {
             Some(n) if n < items.len() => return Err(syntax(too_few)),
             Some(n) if n > items.len() => return Err(syntax(too_many)),
             Some(_) => {}
@@ -565,7 +613,7 @@ fn rewrite_inserts(
             }
         }
         let names: Vec<String> = (1..=items.len()).map(|n| format!("__given{n}")).collect();
-        let types = columns_of(query).filter(|t| t.len() == items.len());
+        let types = types.filter(|t| t.len() == items.len());
         let given = |n: usize| Given { value: names[n].as_str(), constant: false, query: false };
         let typed = |n: usize| types.as_ref().and_then(|t| t[n]);
         let over = format!("SELECT {} FROM ({query}) AS __given({})", row_of(&text, &table, &listed, checks, &given, &typed)?, names.join(", "));
@@ -647,6 +695,19 @@ mod tests {
             "SELECT a[1] FROM t",
         ] {
             assert!(!super::lists_an_element(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_star_is_the_columns_it_stands_for() {
+        use super::Column;
+        let columns = |table: &str| (table == "u").then(|| vec![Column::new("n", false), Column::new("Big", false)]);
+        let listed = |sql: &str| super::stars_listed(sql, &columns);
+        assert_eq!(listed("SELECT * FROM u").unwrap(), "SELECT u.n, u.\"Big\" FROM u");
+        assert_eq!(listed("SELECT x.*, 2 * 3 FROM u x WHERE n > 1").unwrap(), "SELECT x.n, x.\"Big\", 2 * 3 FROM u x WHERE n > 1");
+        assert_eq!(listed("SELECT * FROM (VALUES (1, 2)) v (a, b)").unwrap(), "SELECT v.a, v.b FROM (VALUES (1, 2)) v (a, b)");
+        for other in ["SELECT n * 2 FROM u", "SELECT * FROM w", "SELECT count(*) FROM u", "VALUES (1)"] {
+            assert_eq!(listed(other), None, "{other}");
         }
     }
 

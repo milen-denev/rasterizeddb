@@ -537,3 +537,103 @@ async fn an_infinite_interval_is_computed_with() {
     ])
     .await;
 }
+
+const DISTINCT_PAIRS: &[&str] = &[
+    "CREATE TABLE sd (id int, s text, d text, b bytea){u}",
+    "INSERT INTO sd VALUES (1, 'b', '-', '\\x01'), (2, 'a', '+', '\\x02'), (3, 'b', '-', '\\x01'), (4, 'c', NULL, '\\x03'), (5, NULL, 'x', NULL)",
+];
+
+/// `string_agg(DISTINCT …)` over pairs of a value and its own delimiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn string_agg_distinct_takes_a_computed_delimiter() {
+    answers(DISTINCT_PAIRS, &[
+        ("SELECT string_agg(DISTINCT s, d ORDER BY s DESC, d) FROM sd", "c-b+a"),
+        ("SELECT string_agg(DISTINCT s, d ORDER BY d, s) FROM sd WHERE id < 4", "a-b"),
+        ("SELECT string_agg(DISTINCT s, d || '.' ORDER BY s, d || '.') FROM sd", "a-.bc"),
+        ("SELECT string_agg(DISTINCT s, d) FROM sd WHERE id < 4", "a-b"),
+        ("SELECT string_agg(DISTINCT b, decode('ff', 'hex') ORDER BY b) FROM sd", "\\x01ff02ff03"),
+        ("SELECT string_agg(DISTINCT b, d::bytea ORDER BY b, d::bytea) FROM sd", "\\x012b0203"),
+        ("SELECT string_agg(DISTINCT b, '\\x00'::bytea) FROM sd WHERE id < 4", "\\x010002"),
+        ("SELECT string_agg(DISTINCT s, d ORDER BY id) FROM sd", "!42P10 in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"),
+        ("SELECT string_agg(DISTINCT s, d ORDER BY s, d) FROM sd WHERE id > 9", "NULL"),
+    ])
+    .await;
+}
+
+const VIEW_COLUMNS: &[&str] = &[
+    "CREATE TABLE vb (id int, s text, d text){u}",
+    "INSERT INTO vb VALUES (1, 'a', 'x'), (2, 'b', 'y')",
+    "CREATE VIEW vsb AS SELECT * FROM vb",
+    "CREATE VIEW vtb AS SELECT id AS x, s FROM vsb WHERE id > 1",
+    "CREATE VIEW vub AS SELECT * FROM vsb",
+];
+
+/// A view shows its column under the new name, and views over it what they showed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_of_a_view_is_renamed() {
+    once_in(&storages(), VIEW_COLUMNS, &[
+        ("ALTER VIEW vsb RENAME COLUMN id TO nid", ""),
+        ("SELECT nid, s, d FROM vsb ORDER BY nid", "1|a|x / 2|b|y"),
+        ("SELECT id FROM vsb", "!42703 column \"id\" does not exist"),
+        ("SELECT x, s FROM vtb", "2|b"),
+        ("SELECT id, s FROM vub ORDER BY id", "1|a / 2|b"),
+        ("SELECT column_name FROM information_schema.columns WHERE table_name = 'vsb' ORDER BY ordinal_position", "nid / s / d"),
+        ("ALTER VIEW vsb RENAME s TO \"S x\"", ""),
+        ("ALTER TABLE vsb RENAME COLUMN d TO e", ""),
+        ("SELECT \"S x\", e FROM vsb WHERE nid = 2", "b|y"),
+        ("SELECT s FROM vtb", "b"),
+        ("ALTER VIEW vsb RENAME COLUMN nosuch TO y", "!42703 column \"nosuch\" does not exist"),
+        ("ALTER VIEW vsb RENAME COLUMN nid TO e", "!42701 column \"e\" of relation \"vsb\" already exists"),
+        ("ALTER VIEW nosuch RENAME COLUMN a TO b", "!42P01 relation \"nosuch\" does not exist"),
+        ("ALTER VIEW IF EXISTS nosuch RENAME COLUMN a TO b", ""),
+        ("SELECT id, s, d FROM vb WHERE id = 1", "1|a|x"),
+        ("CREATE ROLE r8t_b", ""),
+        ("GRANT SELECT (s) ON vb TO r8t_b", ""),
+        ("GRANT SELECT (e) ON vsb TO r8t_b", ""),
+        ("ALTER TABLE vb RENAME COLUMN s TO s2", ""),
+        ("ALTER VIEW vsb RENAME COLUMN e TO f", ""),
+        ("SELECT has_column_privilege('r8t_b', 'vb', 's2', 'SELECT'), has_column_privilege('r8t_b', 'vsb', 'f', 'SELECT'), has_column_privilege('r8t_b', 'vb', 'id', 'SELECT')", "t|t|f"),
+        ("SELECT \"S x\", f FROM vsb WHERE nid = 1", "a|x"),
+    ])
+    .await;
+}
+
+const STARS_GIVEN: &[&str] = &[
+    "CREATE TABLE es (id int, a int[]){u}",
+    "INSERT INTO es VALUES (1, '{1,2}'), (2, '{3,4}')",
+    "CREATE TABLE ep (x int, y int){u}",
+    "INSERT INTO ep VALUES (11, 12)",
+];
+
+/// Elements of an array given by the columns a `*` stands for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn elements_are_inserted_from_a_star() {
+    once_in(&storages(), STARS_GIVEN, &[
+        ("INSERT INTO es (id, a[1], a[2]) SELECT * FROM (VALUES (3, 7, 8)) v", ""),
+        ("INSERT INTO es (id, a[1], a[2]) SELECT 4, * FROM ep", ""),
+        ("INSERT INTO es (id, a[1]) SELECT p.* FROM ep p WHERE x > 1", ""),
+        ("INSERT INTO es (id, a[1]) SELECT 6, * FROM ep", "!42601 INSERT has more expressions than target columns"),
+        ("INSERT INTO es (id, a[1], a[2], a[3]) SELECT 7, * FROM ep", "!42601 INSERT has more target columns than expressions"),
+        ("SELECT id, a FROM es ORDER BY id", "1|{1,2} / 2|{3,4} / 3|{7,8} / 4|{11,12} / 11|{12}"),
+    ])
+    .await;
+}
+
+const LABEL_ARRAYS: &[&str] = &[
+    "CREATE TYPE lvl AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE TABLE ea (id int, m lvl[]){u}",
+    "INSERT INTO ea VALUES (1, '{sad,happy}'), (2, '{ok}'), (3, '{happy}'), (4, NULL)",
+];
+
+/// Arrays of an enum compare by its labels, whichever bound comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enum_arrays_are_between_two_in_either_order() {
+    answers(LABEL_ARRAYS, &[
+        ("SELECT id FROM ea WHERE m BETWEEN SYMMETRIC '{happy}' AND '{ok}' ORDER BY id", "2 / 3"),
+        ("SELECT id FROM ea WHERE m BETWEEN SYMMETRIC '{ok}'::lvl[] AND ARRAY['sad'::lvl] ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ea WHERE m NOT BETWEEN SYMMETRIC '{happy}' AND '{ok}' ORDER BY id", "1"),
+        ("SELECT id, m BETWEEN SYMMETRIC '{happy}' AND '{sad}' FROM ea ORDER BY id", "1|t / 2|t / 3|t / 4|NULL"),
+        ("SELECT id FROM ea WHERE m BETWEEN '{happy}' AND '{ok}'", ""),
+    ])
+    .await;
+}

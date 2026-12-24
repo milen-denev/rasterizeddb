@@ -997,22 +997,23 @@ fn for_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refu
     Ok(PlStmt::ForQuery { targets, query, dynamic, body })
 }
 
-/// `FOREACH target [SLICE 0] IN ARRAY expr LOOP … END LOOP`: each element
+/// How the query of a `FOREACH … SLICE n` loop starts ([`foreach_loop`]).
+pub(crate) const SLICES: &str = "SELECT unnest(__rdb_array_slices(";
+
+/// `FOREACH target [SLICE n] IN ARRAY expr LOOP … END LOOP`: each element
 /// of the array in storage order, as the query loop over `unnest(expr)`
 /// gives them (one target; several for a composite element are not taken).
-/// A slice of a multidimensional array is not supported yet.
+/// With `SLICE n`, each part of the array over its last `n` dimensions, as
+/// the text of an array.
 fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
     let header = &item["FOREACH".len()..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
     let mut target = header[..in_at].trim();
+    let mut slice = 0;
     if let Some(slice_at) = keyword_at(target, "SLICE") {
         let n = target[slice_at + 5..].trim();
-        match n.parse::<u32>() {
-            Ok(0) => {}
-            Ok(_) => return Err(("0A000", "PL/pgSQL FOREACH … SLICE is not supported yet".to_string())),
-            Err(_) => return Err(("42601", format!("SLICE needs an integer constant: {item}"))),
-        }
+        slice = n.parse::<i32>().ok().filter(|n| *n >= 0).ok_or_else(|| ("42601", format!("SLICE needs an integer constant: {item}")))?;
         target = target[..slice_at].trim();
     }
     let targets: Vec<String> =
@@ -1028,7 +1029,11 @@ fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, 
     // loop's, and what follows it the array expression.
     let array = source[5..].trim();
     let body = loop_body(item[loop_at + 4..].trim(), items, at)?;
-    Ok(PlStmt::ForQuery { targets, query: format!("SELECT unnest({array})"), dynamic: false, body })
+    let query = match slice {
+        0 => format!("SELECT unnest({array})"),
+        n => format!("{SLICES}{array}, {n}))"),
+    };
+    Ok(PlStmt::ForQuery { targets, query, dynamic: false, body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and
@@ -1605,12 +1610,18 @@ mod tests {
         assert_eq!(otherwise, &vec![PlStmt::Assign { target: "new.at".into(), expr: "NULL".into() }]);
         assert_eq!(block.body[2], PlStmt::Return(Some("NEW".into())));
         // What is still refused, by name.
-        for body in [
-            "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
-            "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
-        ] {
-            assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
-        }
+        let outer = "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END";
+        assert_eq!(parse_plpgsql(outer).unwrap_err().0, "0A000");
+        // `SLICE` is a loop over the parts of the array.
+        let block = parse_plpgsql("BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END").unwrap();
+        assert_eq!(block.body, vec![PlStmt::ForQuery {
+            targets: vec!["x".into()],
+            query: format!("{SLICES}a, 1))"),
+            dynamic: false,
+            body: vec![PlStmt::Null],
+        }]);
+        let refused = parse_plpgsql("BEGIN FOREACH x SLICE n IN ARRAY a LOOP NULL; END LOOP; END");
+        assert_eq!(refused.unwrap_err().0, "42601");
         assert_eq!(parse_plpgsql("BEGIN LOOP NULL; END").unwrap_err().0, "42601");
         // A type taken from the catalogue, kept for when the body runs.
         let block = parse_plpgsql("DECLARE x T.\"C d\"%Type := 1; r CONSTANT T%ROWTYPE; BEGIN NULL; END").unwrap();

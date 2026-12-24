@@ -762,6 +762,8 @@ lost when that object is renamed.
 **Columns that a view reads.** This holds for views, materialized views and
 continuous views:
 
+- `ALTER VIEW v RENAME COLUMN a TO b`, also written `ALTER TABLE v …`, renames
+  a column of the view itself. A materialized view's is refused (0A000).
 - `RENAME COLUMN` rewrites the views that read the column. Each view keeps the
   names of its own columns. A view written as `SELECT *` is stored with its
   columns written out from then on.
@@ -2061,9 +2063,9 @@ source) all run now and are no longer gaps. What is still missing:
 - **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,
   `INSERT INTO t (id, a[1], a[2]) …`, slices of arrays of any number of
   dimensions and arrays that do not start at 1 (`'[2:4]={1,2,3}'`) are
-  supported. An `INSERT` of elements from a query needs the query's columns
-  written out: from a `SELECT *` it is refused (0A000). `FOREACH … SLICE n`
-  is not supported.
+  supported. An `INSERT` of elements from a `SELECT *` over a view or a
+  temporary table is refused (0A000): write the columns out. `FOREACH …
+  SLICE n` gives the parts of an array over its last `n` dimensions.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

@@ -416,7 +416,9 @@ pub struct ArgExpression {
 }
 
 /// The delimiter that says each value `string_agg` collects has its own with
-/// it ([`with_delimiter`]).
+/// it ([`with_delimiter`]). Of a DISTINCT the order of the pairs follows,
+/// three letters a key: `v` for the value or `d` for the delimiter, `a` or `z`
+/// for its direction, `f` or `l` for where a NULL goes.
 pub(crate) const OWN_DELIMITERS: &str = "__rdb\u{1}own";
 
 /// Where the delimiter of a value is NULL. It sorts behind every text, as a
@@ -430,20 +432,40 @@ pub(crate) fn with_delimiter(value: &str, delimiter: Option<&str>) -> String {
     format!("{value}\0{}", delimiter.unwrap_or(NO_DELIMITER))
 }
 
-/// The same of a `bytea`, which may hold any byte: the value's length first.
-pub(crate) fn bytes_with_delimiter(value: &[u8], delimiter: &[u8]) -> Vec<u8> {
-    [&(value.len() as u64).to_be_bytes()[..], value, delimiter].concat()
+/// The same of a `bytea`, which may hold any byte: the value's length first,
+/// its top bit for a delimiter that is NULL.
+pub(crate) fn bytes_with_delimiter(value: &[u8], delimiter: Option<&[u8]>) -> Vec<u8> {
+    let len = value.len() as u64 | if delimiter.is_none() { 1 << 63 } else { 0 };
+    [&len.to_be_bytes()[..], value, delimiter.unwrap_or_default()].concat()
 }
 
 /// The value and the delimiter of [`with_delimiter`].
-fn own_delimiter(held: &[u8], bytes: bool) -> Option<(&[u8], &[u8])> {
+fn own_delimiter(held: &[u8], bytes: bool) -> Option<(&[u8], Option<&[u8]>)> {
     if bytes {
-        let len = usize::try_from(u64::from_be_bytes(held.get(..8)?.try_into().ok()?)).ok()?;
-        return held[8..].split_at_checked(len);
+        let len = u64::from_be_bytes(held.get(..8)?.try_into().ok()?);
+        let (value, delimiter) = held[8..].split_at_checked(usize::try_from(len & !(1 << 63)).ok()?)?;
+        return Some((value, (len >> 63 == 0).then_some(delimiter)));
     }
     let at = held.iter().position(|b| *b == 0)?;
     let delimiter = &held[at + 1..];
-    Some((&held[..at], if delimiter == NO_DELIMITER.as_bytes() { b"" } else { delimiter }))
+    Some((&held[..at], (delimiter != NO_DELIMITER.as_bytes()).then_some(delimiter)))
+}
+
+/// Two such pairs in the order [`OWN_DELIMITERS`] is followed by.
+fn pairs_in_order(keys: &str, x: &(&[u8], Option<&[u8]>), y: &(&[u8], Option<&[u8]>)) -> std::cmp::Ordering {
+    for key in keys.as_bytes().chunks_exact(3) {
+        let (a, b) = if key[0] == b'v' { (Some(x.0), Some(y.0)) } else { (x.1, y.1) };
+        let found = match (a, b) {
+            (Some(a), Some(b)) if key[1] == b'z' => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            (None, None) => std::cmp::Ordering::Equal,
+            (none, _) => if none.is_none() == (key[2] == b'f') { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+        };
+        if found.is_ne() {
+            return found;
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// What an aggregate call holds besides its argument and FILTER: a second
@@ -583,6 +605,14 @@ pub(crate) fn build_call(
             {
                 Some(crate::core::value_codec::unquote_sql(text).into_owned())
             } else {
+                if distinct && let Some(order) = order {
+                    let listed = [same_expression_text(argument), same_expression_text(second.unwrap_or(text))];
+                    if !crate::core::rql::order_by::parse(order)?.iter().all(|t| listed.contains(&same_expression_text(&t.token))) {
+                        return Err(
+                            "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list".to_string(),
+                        );
+                    }
+                }
                 return Err(format!(
                     "string_agg with the delimiter {text}, not a constant, is not supported yet"
                 ));
@@ -2924,13 +2954,16 @@ impl Acc {
                 }
                 let sep = delimiter.as_deref().unwrap_or("");
                 let bytes = matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::BYTEA));
-                if sep == OWN_DELIMITERS
-                    && let Some(pairs) = present.iter().map(|v| own_delimiter(v, bytes)).collect::<Option<Vec<_>>>()
+                if let Some(keys) = sep.strip_prefix(OWN_DELIMITERS)
+                    && let Some(mut pairs) = present.iter().map(|v| own_delimiter(v, bytes)).collect::<Option<Vec<_>>>()
                 {
+                    if !keys.is_empty() {
+                        pairs.sort_by(|a, b| pairs_in_order(keys, a, b));
+                    }
                     let mut out = Vec::new();
                     for (i, (value, own)) in pairs.into_iter().enumerate() {
                         if i > 0 {
-                            out.extend_from_slice(own);
+                            out.extend_from_slice(own.unwrap_or_default());
                         }
                         out.extend_from_slice(value);
                     }
@@ -9218,7 +9251,7 @@ mod uuidv7_tests {
 /// ORDER BY key with its argument: outer parentheses that enclose the whole
 /// of it dropped, whitespace outside quotes dropped, the rest outside quotes
 /// lowercased.
-fn same_expression_text(text: &str) -> String {
+pub(crate) fn same_expression_text(text: &str) -> String {
     let mut t = text.trim();
     while t.starts_with('(') && t.ends_with(')') && closes_at_end(t) {
         t = t[1..t.len() - 1].trim();

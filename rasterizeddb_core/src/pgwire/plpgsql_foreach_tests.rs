@@ -43,9 +43,47 @@ async fn foreach_walks_an_array_in_order() {
     )
     .await;
     assert_eq!(texts(pg_rows(&db, &mut s, "SELECT n FROM log WHERE v = 'sum'").await), ["8"]);
-    // A slice of a multidimensional array is refused by name.
-    let e = send(&db, &mut s, "DO $$ DECLARE a int[]; BEGIN FOREACH a SLICE 1 IN ARRAY ARRAY[[1,2],[3,4]] LOOP NULL; END LOOP; END $$")
-        .await
-        .expect_err("slice");
-    assert!(e.contains("SLICE"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreach_slice_walks_the_parts_of_an_array() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (ty, name, slice, array) in [
+        ("int[]", "ints", 1, "y"),
+        ("int[]", "deep", 1, "'{{{1,2},{3,4}},{{5,6},{7,NULL}}}'::int[]"),
+        ("int[]", "placed", 1, "'[2:3][4:5]={{1,2},{3,4}}'::int[]"),
+        ("text[]", "texts", 2, "'{{{a,\"b, c\"}},{{c,d}}}'::text[]"),
+        ("int[]", "whole", 1, "ARRAY[1, 2]"),
+    ] {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "CREATE FUNCTION {name}(y int[]) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x {ty}; o text := ''; BEGIN \
+                 FOREACH x SLICE {slice} IN ARRAY {array} LOOP o := o || x::text || ';'; END LOOP; RETURN o || FOUND::text; END $$"
+            ),
+        )
+        .await;
+    }
+    for (name, expected) in [
+        ("ints", "{1,2};{3,4};true"),
+        ("deep", "{1,2};{3,4};{5,6};{7,NULL};true"),
+        ("placed", "[4:5]={1,2};[4:5]={3,4};true"),
+        ("texts", "{{a,\"b, c\"}};{{c,d}};true"),
+        ("whole", "{1,2};true"),
+    ] {
+        let sql = format!("SELECT {name}('{{{{1,2}},{{3,4}}}}')");
+        assert_eq!(texts(pg_rows(&db, &mut s, &sql).await), [expected], "{name}");
+    }
+    for (ty, slice, array, message) in [
+        ("int[]", 2, "ARRAY[1, 2]", "slice dimension (2) is out of the valid range 0..1"),
+        ("int[]", 1, "'{}'::int[]", "slice dimension (1) is out of the valid range 0..0"),
+        ("int[]", 1, "NULL::int[]", "FOREACH expression must not be null"),
+        ("text", 1, "ARRAY[1, 2]", "FOREACH ... SLICE loop variable must be of an array type"),
+    ] {
+        let sql = format!("DO $$ DECLARE x {ty}; BEGIN FOREACH x SLICE {slice} IN ARRAY {array} LOOP NULL; END LOOP; END $$");
+        let e = send(&db, &mut s, &sql).await.expect_err(message);
+        assert!(e.contains(message), "{e}");
+    }
 }

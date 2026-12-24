@@ -1044,28 +1044,38 @@ fn own_delimiters(inside: &str) -> Option<String> {
     if constant {
         return None;
     }
-    // Sorted as the pairs are: by the value and then by its delimiter. The
-    // other orders of a DISTINCT are left for the reader to refuse.
-    let order = if distinct && !order.is_empty() {
-        let same = |term: &str, of: &str| {
-            let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-            words(term) == words(of) || words(term) == format!("{} asc", words(of))
-        };
-        let keys = order.trim_start().get(5..)?.trim_start().get(2..)?;
-        let sorted = match split_top_level(keys, b',')[..] {
-            [first] => same(first, value),
-            [first, second] => same(first, value) && same(second, delimiter),
-            _ => false,
-        };
-        if !sorted {
-            return None;
+    // The pairs of a DISTINCT are sorted by the keys written, each the value
+    // or its delimiter, and then by what they do not say. Any other key is
+    // left for the reader to refuse.
+    let mut keys = String::new();
+    let order = if distinct {
+        use crate::core::rql::aggregate::same_expression_text;
+        if !order.is_empty() {
+            let written = order.trim_start().get(5..)?.trim_start().get(2..)?;
+            for term in crate::core::rql::order_by::parse(written).ok()? {
+                let key = same_expression_text(&term.token);
+                keys.push(if key == same_expression_text(value) {
+                    'v'
+                } else if key == same_expression_text(delimiter) {
+                    'd'
+                } else {
+                    return None;
+                });
+                keys.push(if term.descending { 'z' } else { 'a' });
+                keys.push(if term.nulls_first.unwrap_or(term.descending) { 'f' } else { 'l' });
+            }
+        }
+        for (key, rest) in [('v', "val"), ('d', "dal")] {
+            if !keys.as_bytes().chunks(3).any(|k| k[0] == key as u8) {
+                keys.push_str(rest);
+            }
         }
         ""
     } else {
         order
     };
     Some(format!(
-        "{}__rdb_with_delimiter({value}, {delimiter}, {distinct}), '{}'{order}",
+        "{}__rdb_with_delimiter({value}, {delimiter}), '{}{keys}'{order}",
         if distinct { "DISTINCT " } else { "" },
         crate::core::rql::aggregate::OWN_DELIMITERS
     ))
@@ -1657,15 +1667,19 @@ mod tests {
         );
         assert_eq!(
             r("SELECT string_agg(s, d || ' ' ORDER BY id) FILTER (WHERE id > 1) FROM t"),
-            "SELECT string_agg(__rdb_with_delimiter(s, d || ' ', false), '__rdb\u{1}own' ORDER BY id) FILTER (WHERE id > 1) AS string_agg FROM t"
+            "SELECT string_agg(__rdb_with_delimiter(s, d || ' '), '__rdb\u{1}own' ORDER BY id) FILTER (WHERE id > 1) AS string_agg FROM t"
         );
         assert_eq!(
             r("SELECT string_agg(DISTINCT s, d ORDER BY s) x FROM t"),
-            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, d, true), '__rdb\u{1}own') x FROM t"
+            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, d), '__rdb\u{1}ownvaldal') x FROM t"
+        );
+        assert_eq!(
+            r("SELECT string_agg(DISTINCT s, lower(d) ORDER BY LOWER( d ) DESC NULLS LAST) x FROM t"),
+            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, lower(d)), '__rdb\u{1}owndzlval') x FROM t"
         );
         for sql in [
             "SELECT string_agg(s, ', ' ORDER BY id), string_agg(s, NULL), string_agg(s, ','::text), string_agg(s, $1) FROM t",
-            "SELECT string_agg(DISTINCT s, d ORDER BY d) FROM t",
+            "SELECT string_agg(DISTINCT s, d ORDER BY id) FROM t",
             "SELECT string_agg(s, (SELECT max(d) FROM t)) FROM t",
         ] {
             assert_eq!(r(sql), sql);

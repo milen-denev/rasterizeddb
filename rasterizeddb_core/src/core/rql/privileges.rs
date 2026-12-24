@@ -1360,6 +1360,23 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
     Ok(())
 }
 
+/// The grants on column `from` of `relation`, once that is called `to`.
+pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
+    for row in &rows {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    for mut row in rows {
+        if let Some((privilege, _)) = row.privilege.split_once(':') {
+            row.privilege = column_key(privilege, to);
+        }
+        put(database, &row, tx).await?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Owners for a database from before them
 // ---------------------------------------------------------------------------
