@@ -229,6 +229,8 @@ mod rights_in_force_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod r11_rights_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod r13_rights_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod view_write_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod held_rows_tests;

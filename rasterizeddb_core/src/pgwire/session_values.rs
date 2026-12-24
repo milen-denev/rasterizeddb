@@ -1964,6 +1964,37 @@ mod tests {
     }
 
     #[test]
+    fn the_words_a_privilege_function_knows() {
+        for (function, words, unknown) in [
+            ("has_table_privilege", "select, INSERT with grant option", None),
+            ("has_table_privilege", "select, usage", Some("usage")),
+            ("has_table_privilege", "", Some("")),
+            ("has_table_privilege", "select with admin option", Some("select with admin option")),
+            ("has_column_privilege", "delete", Some("delete")),
+            ("has_database_privilege", "temp, connect", None),
+            ("pg_has_role", " member , usage with admin option", None),
+            ("pg_has_role", "foo", Some("foo")),
+        ] {
+            assert_eq!(unknown_privilege(function, words), unknown, "{function} {words}");
+        }
+    }
+
+    /// Every role is read only where one is named.
+    #[test]
+    fn a_role_is_looked_for_where_one_is_named() {
+        for (sql, asks) in [
+            ("SELECT has_table_privilege('t', 'select')", false),
+            ("SELECT has_table_privilege(current_user, 't', 'select')", false),
+            ("SELECT has_table_privilege('ra', 't', 'select')", true),
+            ("SELECT pg_has_role('ra', 'member')", true),
+            ("SELECT 'has_table_privilege(''ra'', 1, 2)'", false),
+            ("SELECT 1 -- pg_has_role('ra', 'member')", false),
+        ] {
+            assert_eq!(asks_of_a_named_role(sql, &[]), asks, "{sql}");
+        }
+    }
+
+    #[test]
     fn a_missing_setting_is_42704_unless_missing_ok() {
         assert_eq!(run("SELECT current_setting('nope')").unwrap_err().0, "42704");
         assert_eq!(
