@@ -374,6 +374,7 @@ async fn make_them(
             if_not_exists: false,
             parent: name.clone(),
             bound: WrittenBound::Range { from: side(low), to: side(high) },
+            method: None,
         };
         // The role may write the table without owning it.
         let was = std::mem::replace(&mut state.view_internal, true);

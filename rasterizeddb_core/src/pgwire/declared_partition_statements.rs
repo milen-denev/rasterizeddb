@@ -850,7 +850,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             );
             Ok(Ok(()))
         }
-        Statement::CreatePartition { name, parent, bound, .. } => {
+        Statement::CreatePartition { name, parent, bound, method, .. } => {
+            if let Some(Err(e)) = method.as_deref().map(crate::core::rql::lexer_ct::access_method_named) {
+                let (code, message) = e.split_once(": ").unwrap_or(("42704", e.as_str()));
+                return Ok(Err(refuse(code, message)));
+            }
             // (A partition made beside a statement: that one holds it.)
             if !state.parent_held {
                 step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
@@ -892,8 +896,12 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // and every row it is given is written into row groups.
             // Last: such a table takes no `SET DEFAULT`.
             #[cfg(feature = "columnar")]
-            if loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
+            if method.is_none() && loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
                 let sql = format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&name));
+                step!(run_plain(database, state, &sql, true).await?);
+            }
+            if let Some(method) = &method {
+                let sql = format!("ALTER TABLE {} SET ACCESS METHOD {}", quote_ident(&name), quote_ident(method));
                 step!(run_plain(database, state, &sql, true).await?);
             }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, state.current_tx()).await.map_err(engine));

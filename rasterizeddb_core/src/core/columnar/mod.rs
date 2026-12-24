@@ -46,6 +46,8 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
     if only {
         let what = match write {
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
+            // (Not in the words of the ALTER TABLE it is run as.)
+            WriteKind::Alter("UNIQUE INDEX") if !takes_alter("UNIQUE INDEX") => return Err(refuse_unique_index(table)),
             WriteKind::Alter(clause) if !takes_alter(clause) => {
                 return Err(format!(
                     "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
@@ -75,6 +77,14 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
     };
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
+}
+
+/// The refusal of a `CREATE UNIQUE INDEX` on column-only `table`.
+pub fn refuse_unique_index(table: &str) -> String {
+    format!(
+        "0A000: a unique index is not supported on column-only table \"{table}\": it has no key to find a row by; ALTER TABLE {table} SET \
+         ACCESS METHOD heap makes it a table that has"
+    )
 }
 
 /// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) is one

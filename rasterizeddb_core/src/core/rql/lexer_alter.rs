@@ -303,6 +303,12 @@ impl AlterAction {
             // Its documents are in its row groups already.
             AlterAction::InlineJson => "NO-OP",
             AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
+            // What a `CREATE UNIQUE INDEX` is run as.
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::join::find_keyword(description, crate::core::rql::unique_key::AS_INDEX, 0).is_some() =>
+            {
+                "UNIQUE INDEX"
+            }
             AlterAction::ConstraintClause { drop: false, description }
                 if crate::core::rql::unique_key::split_constraint_name(description)
                     .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "CHECK")) =>
@@ -1901,6 +1907,9 @@ mod tests {
             ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
             ("ALTER COLUMN v DROP EXPRESSION", "DROP EXPRESSION"),
             ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "ALTER COLUMN"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v)", "CONSTRAINT"),
             ("ADD CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
             ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),

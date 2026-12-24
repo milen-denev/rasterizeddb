@@ -255,6 +255,11 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
     }
     let Some(view) = database.schema_view(parts.table) else { return Ok(None) };
     let schema = view.schema();
+    // Before it is given the hidden columns: it takes those, and no index.
+    #[cfg(feature = "columnar")]
+    if schema.special.is_column_only() {
+        return Err(crate::core::columnar::refuse_unique_index(&schema.name));
+    }
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
     let table = schema.name.clone();
 
