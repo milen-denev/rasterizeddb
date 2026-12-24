@@ -393,6 +393,43 @@ fn as_a_condition(sql: &str, at: usize, written: &str, joins: bool) -> String {
     }
 }
 
+/// How `x COLLATE "C"` is written where a statement reads a case-insensitive
+/// column (`pgwire::byte_collations`).
+const BYTES: &str = "(CASE WHEN TRUE THEN ";
+
+/// Whether `text` is all one `x COLLATE "C"`.
+fn is_by_its_bytes(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(BYTES) && matching_close(text, 0) == Some(text.len() - 1)
+}
+
+/// Whether the one column `query` gives is such a value.
+fn gives_bytes(query: &str) -> bool {
+    let query = query.trim_start();
+    if !starts_with_keyword(query, "SELECT") {
+        return false;
+    }
+    let item = super::cte::without_set_quantifier(&query["SELECT".len()..]).trim_start();
+    if !item.starts_with(BYTES) {
+        return false;
+    }
+    let Some(close) = matching_close(item, 0) else { return false };
+    let rest = item[close + 1..].trim_start();
+    rest.is_empty() || starts_with_keyword(rest, "AS") || starts_with_keyword(rest, "FROM")
+}
+
+/// PostgreSQL's 42P22: a column's own collation against that of a subquery's
+/// column, neither of which was given for the comparison.
+fn neither_wins(by: &str) -> String {
+    format!("could not determine which collation to use for string {by}")
+}
+
+/// `sql` with the column list of [`keyed_subquery`] as the names of the
+/// query under it: that pass over the statement is done by now.
+fn columns_named(sql: String, database: &Database) -> String {
+    super::table_column_lists::rewrite_in(database, &sql).unwrap_or(sql)
+}
+
 /// `inner`, a subquery, with each of its columns that has a collation in
 /// `strengths` as its key.
 fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
@@ -405,7 +442,11 @@ fn keyed_subquery(inner: &str, strengths: &[Option<Strength>]) -> String {
             None => format!("__k.{name}"),
         })
         .collect();
-    format!("SELECT {} FROM ({}) AS __k({})", items.join(", "), inner.trim(), names.join(", "))
+    let inner = inner.trim();
+    // (The names take the place of its own, by which these may read them.)
+    let named = ["GROUP", "ORDER"].iter().any(|clause| find_keyword(inner, clause, 0).is_some());
+    let inner = if named { format!("SELECT * FROM ({inner}) AS __j") } else { inner.to_string() };
+    format!("SELECT {} FROM ({inner}) AS __k({})", items.join(", "), names.join(", "))
 }
 
 /// The keys of the elements of `array`, which is no subquery.
@@ -1085,7 +1126,7 @@ fn compared_on_keys(text: &str, of: &dyn Fn(&str, &str) -> Option<Strength>, own
             from = 0;
         }
     }
-    changed.then_some(text)
+    changed.then(|| columns_named(text, database))
 }
 
 /// The columns whose values a write puts in as text of a row (`UPDATE …
@@ -1244,7 +1285,8 @@ pub(crate) fn output_strengths(query: &str, database: &Database) -> Vec<Option<S
 /// whose `x` has none of its own, made of keys. `None` for any other.
 pub(crate) fn in_on_keys(sql: &str, found: &super::subquery::InSubquery, database: &Database) -> Result<Option<String>, String> {
     let strengths = output_strengths(&found.inner_sql, database);
-    if strengths.is_empty() {
+    let bytes = gives_bytes(&found.inner_sql);
+    if strengths.is_empty() && !bytes {
         return Ok(None);
     }
     let items = items_of(sql);
@@ -1278,12 +1320,19 @@ pub(crate) fn in_on_keys(sql: &str, found: &super::subquery::InSubquery, databas
             at
         }
     };
-    let (Some(from), [Some(strength)]) = (operand_start(sql, to), strengths.as_slice()) else { return Ok(None) };
+    let Some(from) = operand_start(sql, to) else { return Ok(None) };
     let operand = sql[from..to].trim_end();
-    let Some(function) = strength.function().filter(|_| !has_its_own(operand)) else { return Ok(None) };
+    if bytes && has_its_own(operand) {
+        return Err(neither_wins("hashing"));
+    }
+    let [Some(strength)] = strengths.as_slice() else { return Ok(None) };
+    // (An explicit `COLLATE "C"` outranks the subquery's column.)
+    let own = has_its_own(operand) || is_by_its_bytes(operand);
+    let Some(function) = strength.function().filter(|_| !own) else { return Ok(None) };
     let word = if found.negated_start.is_some() { "NOT IN" } else { "IN" };
     let inner = keyed_subquery(&found.inner_sql, &strengths);
-    Ok(Some(format!("{}{function}({operand}) {word} ({inner}){}", &sql[..from], &sql[found.end..])))
+    let written = format!("{}{function}({operand}) {word} ({inner}){}", &sql[..from], &sql[found.end..]);
+    Ok(Some(columns_named(written, database)))
 }
 
 /// The same of `x op ANY (SELECT n …)`.
@@ -1291,22 +1340,28 @@ pub(crate) fn quantified_on_keys(
     sql: &str,
     found: &crate::core::sql_scan::QuantifiedSubquery,
     database: &Database,
-) -> Option<String> {
-    let strengths = output_strengths(&found.inner_sql, database);
-    let [Some(strength)] = strengths.as_slice() else { return None };
-    if matches!(column_strength(&found.operand, &items_of(sql), database), Some(Some(_))) || !COMPARES.contains(&found.op) {
-        return None;
+) -> Result<Option<String>, String> {
+    let has_its_own = || matches!(column_strength(&found.operand, &items_of(sql), database), Some(Some(_)));
+    if gives_bytes(&found.inner_sql) && has_its_own() {
+        return Err(neither_wins(if found.op == "=" && !found.all { "hashing" } else { "comparison" }));
     }
-    Some(format!(
-        "{}{}({}) {} {} ({}){}",
+    let strengths = output_strengths(&found.inner_sql, database);
+    let [Some(strength)] = strengths.as_slice() else { return Ok(None) };
+    let Some(function) = strength.function() else { return Ok(None) };
+    if !COMPARES.contains(&found.op) || is_by_its_bytes(&found.operand) || has_its_own() {
+        return Ok(None);
+    }
+    // (In a form the scan's reader leaves to the evaluator.)
+    let written = format!(
+        "{}(CASE WHEN TRUE THEN {function}({}) END) {} {} ({}){}",
         &sql[..found.start],
-        strength.function()?,
         found.operand.trim(),
         found.op,
         if found.all { "ALL" } else { "ANY" },
         keyed_subquery(&found.inner_sql, &strengths),
         &sql[found.end..]
-    ))
+    );
+    Ok(Some(columns_named(written, database)))
 }
 
 /// `EXISTS` over several columns, run once and compared as tuples: each outer
@@ -1330,7 +1385,7 @@ pub(crate) fn exists_on_keys(sql: &str, spec: &mut super::subquery::MultiCorrela
             *outer = format!("(CASE WHEN TRUE THEN {function}({outer}) END)");
         }
     }
-    spec.inner_sql = keyed_subquery(&spec.inner_sql, &keyed);
+    spec.inner_sql = columns_named(keyed_subquery(&spec.inner_sql, &keyed), database);
 }
 
 /// `sql` with the comparison of the value at `span`, which `query` gave, made
@@ -1339,7 +1394,8 @@ pub(crate) fn value_on_keys(sql: &str, span: Range<usize>, query: &str, database
     let strengths = output_strengths(query, database);
     let [Some(strength)] = strengths.as_slice() else { return None };
     let items = items_of(sql);
-    on_keys(sql, span, *strength, &|other| matches!(column_strength(other, &items, database), Some(Some(_))))
+    let own = |other: &str| is_by_its_bytes(other) || matches!(column_strength(other, &items, database), Some(Some(_)));
+    on_keys(sql, span, *strength, &own).map(|text| columns_named(text, database))
 }
 
 /// `a.n = b.t` as the `ON` of a join, where `n` has a nondeterministic
@@ -1347,7 +1403,6 @@ pub(crate) fn value_on_keys(sql: &str, span: Range<usize>, query: &str, database
 /// by its bytes (`b.t COLLATE "C"`), the other's bytes too. `strength_of`
 /// tells a side's collation, `None` for none.
 pub(crate) fn joined_sides(sides: [&str; 2], strength_of: &dyn Fn(&str) -> Option<Strength>) -> Option<[String; 2]> {
-    const BYTES: &str = "(CASE WHEN TRUE THEN ";
     let strengths = sides.map(strength_of);
     let by_bytes = sides.map(|side| side.starts_with(BYTES));
     if by_bytes.contains(&true) {
@@ -1733,6 +1788,29 @@ mod tests {
             ),
         ] {
             assert_eq!(on(sql).as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_sorted_subquery_keeps_its_own_names() {
+        let keyed = |query: &str| keyed_subquery(query, &[Some(Strength::CaseInsensitive)]);
+        assert_eq!(keyed("SELECT n AS m FROM q"), "SELECT __rdb_ci_key(__k.__v1) FROM (SELECT n AS m FROM q) AS __k(__v1)");
+        assert_eq!(
+            keyed("SELECT n AS m FROM q ORDER BY m LIMIT 1"),
+            "SELECT __rdb_ci_key(__k.__v1) FROM (SELECT * FROM (SELECT n AS m FROM q ORDER BY m LIMIT 1) AS __j) AS __k(__v1)"
+        );
+    }
+
+    #[test]
+    fn a_subquery_of_bytes_is_told() {
+        let bytes = "(CASE WHEN TRUE THEN n  END)";
+        assert!(is_by_its_bytes(bytes));
+        assert!(!is_by_its_bytes(&format!("{bytes} || 'x'")) && !is_by_its_bytes("n"));
+        for query in [format!("SELECT {bytes} AS n FROM q"), format!("SELECT DISTINCT {bytes} FROM q"), format!("select {bytes}")] {
+            assert!(gives_bytes(&query), "{query}");
+        }
+        for query in [format!("SELECT {bytes} || 'x' FROM q"), format!("SELECT n FROM q WHERE {bytes} = 'x'"), "SELECT n FROM q".into()] {
+            assert!(!gives_bytes(&query), "{query}");
         }
     }
 

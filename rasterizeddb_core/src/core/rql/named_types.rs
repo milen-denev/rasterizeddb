@@ -124,6 +124,13 @@ fn into_texts(sql: &str, columns: &dyn Fn(&str) -> Option<Vec<(String, bool)>>) 
     (!edits.is_empty()).then(|| super::whole_rows::with_edits(sql, edits))
 }
 
+/// `sql` with the types told to `pg_typeof` alone: before
+/// `sql_scan::catalog_syntax`, which leaves a cast to `name`, `oid` or
+/// `"char"` as one to the type it is kept as.
+pub(crate) fn told(database: &Database, sql: &str) -> Option<String> {
+    contains_ignore_ascii_case(sql, b"pg_typeof").then(|| written(sql, &|name| wire_types::table(database, name), false)).flatten()
+}
+
 /// [`rewrite`] over the relations `table` knows; `names`: what is put out is
 /// shown to a client, not read by what runs the statement.
 fn written(sql: &str, table: &dyn Fn(&str) -> Option<Columns>, names: bool) -> Option<String> {
@@ -153,7 +160,7 @@ fn shown(sql: &str, branches: &[enum_order::Branch], several: bool) -> Vec<(usiz
     let mut edits = Vec::new();
     for branch in branches {
         let call = |k: usize, item: &PutOut| {
-            let function = kind(k)?;
+            let function = kind(k).filter(|_| !of_a_group(&item.name))?;
             let text = item.text.trim();
             let lower = text.to_ascii_lowercase();
             let cast = lower.rsplit_once("::").is_some_and(|(_, ty)| ty.trim_start().starts_with("reg") && !ty.contains([')', ' ']));
@@ -161,7 +168,9 @@ fn shown(sql: &str, branches: &[enum_order::Branch], several: bool) -> Vec<(usiz
             // alone in the list.)
             let literal = text.starts_with('\'') || lower.starts_with("cast('");
             let alone = !(literal && (several || branch.distinct));
-            if ((cast || lower.starts_with("cast")) && alone) || lower.starts_with("to_reg") || lower.starts_with("__reg") {
+            // (`pg_typeof` answers a name here.)
+            let named = ["to_reg", "__reg", "pg_typeof"].iter().any(|call| lower.starts_with(call));
+            if ((cast || lower.starts_with("cast")) && alone) || named {
                 return None;
             }
             // One the query is sorted by is cast to its own type: `reg_casts`
@@ -194,6 +203,13 @@ fn shown(sql: &str, branches: &[enum_order::Branch], several: bool) -> Vec<(usiz
     edits
 }
 
+/// Whether `name` is one `grouped_select` gives a key it reads from the
+/// groups: the query around it shows it. Shown here too, the key would be an
+/// expression over itself, and be read from groups of its own without end.
+fn of_a_group(name: &str) -> bool {
+    name.strip_prefix("__w").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,9 +230,33 @@ mod tests {
             ("SELECT pg_typeof(c) FROM (SELECT 't'::regclass AS c) q", Some("SELECT pg_typeof(c, '__rdb:regclass') FROM (SELECT 't'::regclass AS c) q")),
             ("SELECT pg_typeof(n, '__rdb:name') FROM t", None),
             ("SELECT pg_typeof(id + 1), pg_typeof('a') FROM t", None),
+            ("SELECT pg_typeof(id) FROM t GROUP BY pg_typeof(id)", None),
+            // As `grouped_select` writes a key.
+            ("SELECT __w0 AS \"a\" FROM (SELECT CASE WHEN true THEN pg_typeof(id) END AS __w0 FROM t) __g",
+             Some("SELECT __regtype_name(__w0) AS \"a\" FROM (SELECT CASE WHEN true THEN pg_typeof(id) END AS __w0 FROM t) __g")),
+            ("SELECT CASE WHEN true THEN pg_typeof(id) END AS __w0 FROM t", None),
         ] {
             assert_eq!(rewritten(sql).as_deref(), wanted, "{sql}");
         }
+    }
+
+    /// Read before the casts are written as those to the types here.
+    #[test]
+    fn pg_typeof_is_told_the_type_of_a_cast() {
+        let told = |sql: &str| written(sql, &|_| None, false);
+        for (value, ty) in [
+            ("'a'::name", "name"),
+            ("5::oid", "oid"),
+            ("'a'::\"char\"", "\"char\""),
+            ("'a'::varchar", "character varying"),
+            ("'t'::regclass", "regclass"),
+        ] {
+            let wanted = |inner: &str, rest: &str| Some(format!("SELECT pg_typeof({inner}, '__rdb:{ty}'){rest}"));
+            assert_eq!(told(&format!("SELECT pg_typeof({value})")), wanted(value, ""));
+            let from = format!(" FROM (SELECT {value} AS n) q");
+            assert_eq!(told(&format!("SELECT pg_typeof(n){from}")), wanted("n", &from));
+        }
+        assert_eq!(told("SELECT DISTINCT 't'::regclass"), None);
     }
 
     #[test]

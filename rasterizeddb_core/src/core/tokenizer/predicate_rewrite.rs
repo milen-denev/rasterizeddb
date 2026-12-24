@@ -6223,7 +6223,7 @@ fn beside_padded_literals(body: &str, at: usize, op_end: usize, keyword: bool, s
     let column = |side: &str| -> Option<bool> {
         let name = side.trim();
         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | ':')) {
-            return None;
+            return (text_kind(side, schema) == Some(TextSide::Varying)).then_some(true);
         }
         let column = resolve_column(name, schema)?;
         let field = schema.iter().find(|f| f.name == column && !f.is_deleted).filter(|f| reads_padded_as_text(f))?;
@@ -6404,6 +6404,21 @@ fn column_text_kind(operand: &str, schema: &SmallVec<[SchemaField; 20]>) -> Opti
         Some(TextTypmod::Varchar(_)) => Some(TextSide::Varying),
         _ => None,
     }
+}
+
+/// The [`TextSide`] of `operand`: a column's, or that of a `COALESCE`,
+/// `GREATEST`, `LEAST` or `CASE` by the type of its branches.
+fn text_kind(operand: &str, schema: &SmallVec<[SchemaField; 20]>) -> Option<TextSide> {
+    use crate::core::rql::expr::{parse, yields_bpchar, yields_varchar};
+    let inner = operand.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    if !["COALESCE", "GREATEST", "LEAST", "CASE"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(inner, word)) {
+        return column_text_kind(operand, schema);
+    }
+    let expr = parse(operand, schema).ok()?;
+    if yields_bpchar(&expr) {
+        return Some(TextSide::Padded);
+    }
+    yields_varchar(&expr).then_some(TextSide::Varying)
 }
 
 /// Whether `schema` holds both a `character(n)` and a `character varying`
@@ -7497,7 +7512,7 @@ fn lift_comparison(
             }
         }
         let (left, right): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-            match (column_text_kind(left, schema), column_text_kind(right, schema)) {
+            match (text_kind(left, schema), text_kind(right, schema)) {
                 (Some(TextSide::Padded), Some(TextSide::Varying)) => (left.into(), format!(" rtrim({})", right.trim()).into()),
                 (Some(TextSide::Varying), Some(TextSide::Padded)) => (format!("rtrim({}) ", left.trim()).into(), right.into()),
                 _ => match (legacy_char_operand(left, schema), legacy_char_operand(right, schema)) {
@@ -7775,7 +7790,7 @@ fn spell_out_list_or_range(
                     // beside a `character(n)` blank-padded (`lift_comparison`).
                     if column(item) {
                         let (l, r): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-                            match (column_text_kind(left, schema), column_text_kind(item, schema)) {
+                            match (column_text_kind(left, schema), text_kind(item, schema)) {
                                 (Some(TextSide::Padded), Some(TextSide::Varying)) => {
                                     (left.into(), format!("rtrim({})", item.trim()).into())
                                 }

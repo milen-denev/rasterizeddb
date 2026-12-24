@@ -754,7 +754,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     }
     if !sql.contains(['=', '<', '>', '|', '&'])
         && !extreme
-        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in", "coalesce", "greatest", "least", "except", "values", "array"]
+        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in", "coalesce", "greatest", "least", "except", "intersect", "values", "array"]
             .into_iter()
             .any(has)
     {
@@ -771,12 +771,20 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     if !database.types.is_empty() && !database.types.mentioned_in(sql).is_empty() {
         return true;
     }
+    // Arrays in the branches of a set operation, whatever the items are named.
+    let combined = ["union", "intersect", "except"].into_iter().any(has);
+    if combined && sql.contains("[]") {
+        return true;
+    }
     super::lock_set::relation_references(sql).iter().any(|r| {
         let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
         relation.is_some_and(|relation| {
             let schema = relation.schema();
             let labelled = |c: &super::check::CheckConstraint| !c.is_deleted && user_types::constraint_parts(&c.name, &c.expression).is_some_and(|(_, column)| has(&column));
             schema.fields.iter().any(|f| {
+                if combined && !f.is_deleted && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_)) {
+                    return true;
+                }
                 let oid = f.db_type.pg_oid() as i32;
                 !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || f.db_type == DbType::ARRAY) && (has(&f.name) || (sql.contains('*') && has("union")))
             }) || schema.checks.iter().any(labelled)

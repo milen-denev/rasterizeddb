@@ -284,6 +284,7 @@ async fn arrays_of_two_kinds_are_no_one_type() {
         ("select iv from ar union select t from ar", "!42846 UNION could not convert type text[] to interval[]"),
         ("select * from (select i from ar) q union select * from (select t from ar) r", "!42846 UNION could not convert type text[] to integer[]"),
         ("select * from (select t from ar) q union all select * from (select t from ar) r", "{a} / {a}"),
+        ("select * from (select i from ar) q intersect select * from (select t from ar) r", "!42846 INTERSECT could not convert type text[] to integer[]"),
         ("select case when id = 1 then i else t end from ar", "!42846 CASE/WHEN could not convert type integer[] to text[]"),
         ("select case when id = 1 then t else i end from ar", "!42846 CASE/WHEN could not convert type text[] to integer[]"),
         ("select case when id = 1 then i else x end from ar", "!42804 CASE types integer and integer[] cannot be matched"),
@@ -356,6 +357,8 @@ async fn types_of_the_catalogues_through_a_query() {
         ("select pg_typeof(n) from (select 'a'::\"char\" as n) q", "\"char\""),
         ("select pg_typeof(n) from (select 'rt'::regclass as n) q", "regclass"),
         ("select pg_typeof('rt'::regclass)", "regclass"),
+        ("select pg_typeof(id), count(*) from rt group by pg_typeof(id)", "integer|2"),
+        ("select case when true then pg_typeof(id) end from rt group by case when true then pg_typeof(id) end", "integer"),
         ("select 'rt'::regclass union select 'rt'::regclass", "rt"),
         ("select distinct 'rt'::regclass", "rt"),
         ("select distinct 'rt'::regclass, 1 from rt", "rt|1"),
@@ -468,6 +471,10 @@ async fn a_varchar_of_branches_beside_a_character() {
         ("select id, coalesce(v,'q') = c, greatest(v,'a') = c, case when true then v end = c, coalesce(x,'q') = c, coalesce(v,x) = c from vc order by id", "1|t|t|t|t|t / 2|t|t|t|f|t / 3|t|f|NULL|t|NULL"),
         ("select id from vc where coalesce(v,'q') = 'ab '::char(5) order by id", "1 / 2"),
         ("select id from vc where c = coalesce(v,'q') order by id", "1 / 2 / 3"),
+        ("select id from vc where greatest(v,'a') = c order by id", "1 / 2"),
+        ("select id from vc where case when true then v end = c and id > 0 order by id", "1 / 2"),
+        ("select count(*) from vc where c <> coalesce(v,'q')", "0"),
+        ("select id from vc where c in (coalesce(v,'q')) order by id", "1 / 2 / 3"),
     ])
     .await;
 }

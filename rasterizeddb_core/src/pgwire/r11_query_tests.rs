@@ -148,6 +148,8 @@ async fn a_comparison_takes_the_collation_of_either_side() {
     let db = db().await;
     let mut s = session(&db);
     collated(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE q3 (n TEXT COLLATE rdb_ci)").await;
+    ok(&db, &mut s, "INSERT INTO q3 VALUES ('X')").await;
     for (sql, rows) in [
         ("SELECT id FROM q1 WHERE n = t ORDER BY id", &["1", "2", "3"][..]),
         ("SELECT id FROM q1 WHERE n > t ORDER BY id", &[]),
@@ -166,6 +168,13 @@ async fn a_comparison_takes_the_collation_of_either_side() {
         ("SELECT q1.id, q2.id FROM q1 JOIN q2 ON q1.n = q2.n COLLATE \"C\" ORDER BY 1, 2", &["2,1"]),
         ("SELECT q1.id, q2.id FROM q1 JOIN q2 ON q1.n COLLATE \"C\" = q2.n ORDER BY 1, 2", &["2,1"]),
         ("SELECT id FROM q1 WHERE n COLLATE \"C\" IN (SELECT n FROM q2) ORDER BY id", &["2"]),
+        ("SELECT id FROM q1 WHERE n COLLATE \"C\" = ANY (SELECT n FROM q2) ORDER BY id", &["2"]),
+        ("SELECT id FROM q1 WHERE n COLLATE \"C\" = (SELECT n FROM q2 WHERE id = 1) ORDER BY id", &["2"]),
+        ("SELECT id FROM q1 WHERE t IN (SELECT * FROM q3) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t IN (SELECT n AS m FROM q2 ORDER BY m LIMIT 1) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE t <= ALL (SELECT n FROM q2) ORDER BY id", &["1", "2"]),
+        ("SELECT id FROM q1 WHERE id > 1 AND t < ANY (SELECT n FROM q2) ORDER BY id", &["2", "3"]),
+        ("SELECT (SELECT n FROM q2 WHERE id = 1) IN (SELECT t FROM q1 WHERE id = 1)", &["t"]),
     ] {
         assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
     }
@@ -173,6 +182,7 @@ async fn a_comparison_takes_the_collation_of_either_side() {
     ok(&db, &mut s, "UPDATE q1 SET t = (SELECT n FROM q2 WHERE id = 1) WHERE id = 3").await;
     assert_eq!(cells(&db, &mut s, "SELECT t FROM q1 WHERE id = 3").await, ["X"]);
     assert_eq!(refused(&db, &mut s, "SELECT id FROM q1 WHERE n IN (SELECT n COLLATE \"C\" FROM q2)").await, "42P22");
+    assert_eq!(refused(&db, &mut s, "SELECT id FROM q1 WHERE n = ANY (SELECT n COLLATE \"C\" FROM q2)").await, "42P22");
 }
 
 /// `COLLATE` of a case-insensitive collation over a column that has none.

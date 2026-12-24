@@ -729,7 +729,7 @@ fn parse_select_items(
                 }
                 // A type error is the statement's answer; falling through
                 // would report the item as an unsupported construct instead.
-                Err(e) if e.ends_with(" cannot be matched") => return Err(e),
+                Err(e) if e.ends_with(" cannot be matched") || e.contains(" could not convert type ") => return Err(e),
                 // A cast to a type name PostgreSQL does not have (42704).
                 Err(e) if e.starts_with("type \"") && e.ends_with("\" does not exist") => return Err(e),
                 // No overload for the arguments' types (42883), and what a

@@ -628,7 +628,11 @@ fn reg_arrays(sql: &str) -> Result<Option<String>, (&'static str, String)> {
                     // (`item_names` has given it its name. Under one in a
                     // subquery it is shown too: no reader wants its oids.)
                     let named = || past_a_name(sql, to).is_some_and(|to| crate::core::sql_scan::whole_select_item(sql, at, to));
-                    shown = put_out(sql, at, to) || (ty.is_some() && named());
+                    // (`named_types` shows an element by the first two.)
+                    let by_name = || left.strip_suffix('(').is_some_and(|l| {
+                        ["__regclass_name", "__regtype_name"].iter().any(|call| strip_word(l, call).is_some())
+                    });
+                    shown = put_out(sql, at, to) || (ty.is_some() && (by_name() || named()));
                     break;
                 }
             }
@@ -2405,6 +2409,11 @@ mod tests {
         assert_eq!(refused("SELECT * FROM unnest('{items}'::regclass[])"), "0A000");
         assert_eq!(r("SELECT x::regtype[], array_to_string(x::regtype[], ',') FROM p").as_deref(), Some("SELECT __regtype_names(x) AS x, array_to_string(__regtype_names(x), ',') FROM p"));
         assert_eq!((refused("SELECT x::regclass[] FROM p"), refused("SELECT 1 FROM p WHERE 23 = ANY (x::regtype[])")), ("0A000", "0A000"));
+        // An element, as `named_types` writes it.
+        assert_eq!(
+            r("SELECT __regclass_name(('{items}'::regclass[])[1]) AS \"regclass\"").as_deref(),
+            Some("SELECT __regclass_name((ARRAY['items'])[1]) AS \"regclass\"")
+        );
         assert_eq!(refused("SELECT '{nosuch}'::regtype[]"), "42704");
         assert_eq!(refused("SELECT 'nosuch'::regnamespace"), "3F000");
         assert_eq!(r("SELECT regs[1], ARRAY[a] FROM t"), None);
