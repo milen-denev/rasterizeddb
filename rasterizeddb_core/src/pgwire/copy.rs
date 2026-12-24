@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
 use super::view_statements::run_resolved as run_internal;
 use super::{
-    SessionState, fail_statement, read_frame_len, read_message_body, send_command_complete, refuse_message,
+    SessionState, fail_statement, read_frame_len, read_message_body, send_command_complete,
     send_message, sqlstate_for,
 };
 use crate::core::cancel;
@@ -2229,11 +2229,8 @@ where
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
         Err((code, message)) => {
-            if state.transaction.is_some() {
-                fail_statement(state, stream, code, &message).await
-            } else {
-                refuse_message(&mut state.error_in_batch, stream, code, &message).await
-            }
+            // Outside a block too: a string of several statements ends here.
+            fail_statement(state, stream, code, &message).await
         }
     }
 }

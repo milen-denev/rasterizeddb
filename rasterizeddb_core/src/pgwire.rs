@@ -18314,8 +18314,9 @@ fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
 /// with `BEGIN` is that block, characteristics and all), and not a statement
 /// that refuses to run inside one or acts outside the database's
 /// transactions: `CREATE`/`DROP`/`ALTER DATABASE`, `IMPORT`, `VACUUM`,
-/// `CHECKPOINT`, `COPY`. A batch holding any of those runs statement by
-/// statement, as before.
+/// `CHECKPOINT`. A batch holding any of those runs statement by
+/// statement, as before. The savepoint statements may: an implicit block
+/// refuses them (25P01), and is rolled back with the refusal.
 fn opens_an_implicit_block(sql: &str) -> bool {
     // Asked at every `Execute` outside a block, so it allocates nothing.
     let mut words = sql
@@ -18325,11 +18326,10 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         .filter(|w| !w.is_empty());
     let first = words.next().unwrap_or("");
     let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
-    let control = is(
-        first,
-        &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE"],
-    );
-    let outside = is(first, &["IMPORT", "VACUUM", "CHECKPOINT", "COPY"])
+    let control = is(first, &["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "PREPARE"])
+        && !(is(first, &["ROLLBACK"])
+            && words.clone().find(|w| !is(w, &["WORK", "TRANSACTION"])).is_some_and(|w| is(w, &["TO"])));
+    let outside = is(first, &["IMPORT", "VACUUM", "CHECKPOINT"])
         // A vault's PURGE or ROTATE KEY, which a block refuses (25001): they
         // change keys at once, past any rollback.
         || (is(first, &["VAULT"]) && words.clone().any(|w| is(w, &["PURGE", "ROTATE"])))
@@ -19807,13 +19807,15 @@ where
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
+            return Ok(true);
+        }
+        // PostgreSQL refuses rather than opening a block implicitly: a
+        // savepoint with nothing to roll back to is a mistake worth
+        // reporting. So it does in the implicit block of a batch, which is
+        // rolled back with it.
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "SAVEPOINT can only be used in transaction blocks").await?;
             return Ok(true);
         }
         if let Some((code, message)) = state.no_place_for_mark() {
@@ -19822,35 +19824,21 @@ where
         }
         // Read before the borrow below, which takes `state` mutably.
         let settings = state.settings_mark();
-        match state.transaction.as_mut() {
-            None => {
-                // PostgreSQL refuses rather than opening a block implicitly: a
-                // savepoint with nothing to roll back to is a mistake worth
-                // reporting.
-                refuse_message(
-                    &mut state.error_in_batch,
-                    stream,
-                    "25P01",
-                    "SAVEPOINT can only be used in transaction blocks",
-                )
-                .await?;
-            }
-            Some(t) => {
-                let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
-                let id = database.transactions.begin_savepoint(parent);
-                // A repeated name shadows the older rather than replacing it, so
-                // rolling back to it leaves the older one standing. Same as
-                // PostgreSQL.
-                t.savepoints.push(Savepoint {
-                    name,
-                    id,
-                    settings,
-                    ddl_steps: database.block_ddl_len(t.id),
-                    advisory: state.advisory.mark(),
-                    cursors: state.cursors.mark(),
-                });
-                send_command_complete(stream, "SAVEPOINT").await?;
-            }
+        if let Some(t) = state.transaction.as_mut() {
+            let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
+            let id = database.transactions.begin_savepoint(parent);
+            // A repeated name shadows the older rather than replacing it, so
+            // rolling back to it leaves the older one standing. Same as
+            // PostgreSQL.
+            t.savepoints.push(Savepoint {
+                name,
+                id,
+                settings,
+                ddl_steps: database.block_ddl_len(t.id),
+                advisory: state.advisory.mark(),
+                cursors: state.cursors.mark(),
+            });
+            send_command_complete(stream, "SAVEPOINT").await?;
         }
         return Ok(true);
     }
@@ -19862,6 +19850,10 @@ where
             fail_statement(state, stream, "42601", "ROLLBACK TO requires a savepoint name").await?;
             return Ok(true);
         };
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
+            return Ok(true);
+        }
         // An unknown savepoint fails the block, as in PostgreSQL: answered
         // with 3B001 and nothing more, the block went on, and a client that
         // had lost track of its savepoints committed writes it meant to undo.
@@ -19873,9 +19865,7 @@ where
         // writes to `state` while the block is still borrowed from it.
         let mut restore: Option<set_config::SettingsMark> = None;
         match state.transaction.as_mut() {
-            None => {
-                refuse_message(&mut state.error_in_batch, stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
-            }
+            None => {}
             Some(t) => {
                 // Innermost match wins, so a shadowed name resolves to the
                 // savepoint that shadowed it.
@@ -19951,13 +19941,11 @@ where
         // answered, as in PostgreSQL (25P02). Run here, a RELEASE merged away
         // the savepoint a ROLLBACK TO would have revived the block from.
         if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            refuse_message(
-                &mut state.error_in_batch,
-                stream,
-                "25P02",
-                "current transaction is aborted, commands ignored until end of transaction block",
-            )
-            .await?;
+            fail_statement(state, stream, "25P02", BLOCK_FAILED).await?;
+            return Ok(true);
+        }
+        if state.transaction.as_ref().is_none_or(|t| t.implicit) {
+            fail_statement(state, stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
             return Ok(true);
         }
         // As `ROLLBACK TO`: an unknown savepoint fails the block.
@@ -19966,9 +19954,7 @@ where
             return Ok(true);
         }
         match state.transaction.as_mut() {
-            None => {
-                refuse_message(&mut state.error_in_batch, stream, "25P01", "RELEASE SAVEPOINT can only be used in transaction blocks").await?;
-            }
+            None => {}
             Some(t) => match t.savepoints.iter().rposition(|sp| sp.name == name) {
                 None => {
                     refuse_message(
