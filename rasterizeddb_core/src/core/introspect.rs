@@ -3145,8 +3145,16 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
         );
         push(
             "retain_change_snapshots",
-            config.retain_change_snapshots().to_string(),
-            "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched",
+            // `prune_keeping` removes nothing at all without a count.
+            match config.retain_snapshots {
+                0 => "0".to_string(),
+                _ => config.retain_change_snapshots().to_string(),
+            },
+            if config.retain_snapshots == 0 {
+                "0, as retain_snapshots is, keeps every one of those taken because a table moved or a database was restored or branched"
+            } else {
+                "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched"
+            },
         );
 
         let staged = service.staged_bytes();
@@ -3977,7 +3985,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
         options: "",
-        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before cutting the files without one; 0 never checkpoints and never cuts them, so the pointer file only grows",
     },
     ConfigKey {
         section: "storage",

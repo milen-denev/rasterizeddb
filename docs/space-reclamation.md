@@ -315,8 +315,8 @@ move is its own transaction, and each leaves the table *valid* rather than merel
 A crash mid-compaction therefore loses only the batch in flight, leaving a table that is partly compacted and
 entirely correct, and the next run continues from there.
 
-Truncation happens last, after the log is checkpointed so no unreplayed record still refers to the range being
-dropped. A provider that cannot truncate reports `truncation_unsupported` and keeps the tail.
+Truncation happens last, after a checkpoint of the log where one gets through, and is itself in the log: a replay
+makes the cut after the records from before it. While a branch copies the files, they are not cut. A provider that cannot truncate reports `truncation_unsupported` and keeps the tail.
 
 Afterwards the filter is rebuilt from storage: every slot address changed, so it now indexes rows by addresses
 they no longer have. `backfill_row` re-*sets* each slot rather than merging into it, so the old bits do not
@@ -730,7 +730,7 @@ A table or partition is now due when it has at least `min_slots` slots and
 | `auto_compact.dead_fraction_max_slots` | `--auto-compact-dead-fraction-max-slots` | 131 072 | a run of about 1.5–2.5 s (11–20 µs a slot measured): a large plain table is not stopped for seconds because a quarter of it turned over, while a partition stays under it up to 4 M rows over 32 partitions. 0 is no limit |
 | `auto_compact.cooldown_secs` | `--auto-compact-cooldown-secs` | 600 | bounds how often one table or partition is stopped; with `time_share_pct` on, the longest wait after a run |
 | `auto_compact.time_share_pct` | `--auto-compact-time-share-pct` | 2 | the share of its time a table may spend stopped: a run of `d` is followed by a wait of `d × 100 / pct`, at most the cooldown. A table updated all the time that compacts in 40 ms is compacted every pass instead of every ten minutes; under the fixed cooldown, 2 000 bank accounts grew their pointer file from 0.15 MB to 13 MB between two runs and scans slowed with it. 0 waits the cooldown after every run |
-| `auto_compact.checkpoint_wait_ms` | `--auto-compact-checkpoint-wait-ms` | 250 | how long a run retries the log checkpoint, its table still stopped, before keeping the file tails (the space stays reusable; the next run tries again). Writes on the database's other tables keep a checkpoint declining, and the unbounded retry (40 attempts, ~7 s) held a hot table that long: n8n's connection pool timed out behind it. 0 never checkpoints, so no flush runs under the lock. An operator's `VACUUM FULL` keeps the long retry |
+| `auto_compact.checkpoint_wait_ms` | `--auto-compact-checkpoint-wait-ms` | 250 | how long a run retries the log checkpoint, its table still stopped, before it cuts the files without one. The cut is in the log, so a crash replays it after the records from before it; up to 1.2.9 the tails were kept instead, and under writes that never let a checkpoint through the pointer file grew without end. Writes on the database's other tables keep a checkpoint declining, and the unbounded retry (40 attempts, ~7 s) held a hot table that long: n8n's connection pool timed out behind it. 0 never checkpoints and never cuts, so no flush runs under the lock, and the pointer file only grows. An operator's `VACUUM FULL` keeps the long retry |
 
 Every key is hot: `SET CONFIG` writes the same atomics the flags seed, and
 each pass reads them afresh. As with every hot key, a change is not

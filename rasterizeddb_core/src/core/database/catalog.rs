@@ -1055,7 +1055,8 @@ impl DatabaseCatalog {
         // detached for a moment: as PostgreSQL does, the DROP waits up to
         // five seconds for the other sessions to leave before it refuses.
         for _ in 0..if force { 250 } else { 50 } {
-            let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
+            let (id, attached) =
+                self.databases.get(name).map(|e| (e.database.id, e.sessions.load(Ordering::Acquire))).unwrap_or((0, 0));
             if attached == 0 {
                 break;
             }
@@ -1069,6 +1070,11 @@ impl DatabaseCatalog {
                         session.terminate();
                     }
                 }
+                // The Redis port's and the broker's, which have no process id.
+                #[cfg(any(feature = "kv_cache", feature = "broker"))]
+                crate::core::listen::end_sessions_of(id);
+                #[cfg(not(any(feature = "kv_cache", feature = "broker")))]
+                let _ = id;
             }
             tokio::time::sleep(std::time::Duration::from_millis(if force { 20 } else { 100 })).await;
         }

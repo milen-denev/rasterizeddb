@@ -115,6 +115,18 @@ async fn the_reviewed_holes_stay_closed() {
     // --- ledger tables: no conversion, no drop inside retention or under a hold --------
     run(&admin, "CREATE LEDGER TABLE lt (id BIGINT NOT NULL) NO DELETE UNTIL 1 DAY AFTER INSERT").await;
     run(&admin, "INSERT INTO lt (id) VALUES (1)").await;
+    // Its history is its rows: for who may read them.
+    for sql in ["SHOW LEDGER HISTORY lt 1", "SHOW LEDGER RECEIPT lt 1", "SHOW LEDGER lt", "VERIFY LEDGER lt"] {
+        let e = refused(&clerk, sql).await;
+        assert!(e.ends_with("(SQLSTATE 42501)"), "{sql}: {e}");
+    }
+    let verify = lines(&clerk, "VERIFY LEDGER").await;
+    assert!(!verify.iter().any(|l| l.contains("lt: ")), "a table it may not read: {verify:?}");
+    run(&admin, "GRANT SELECT ON lt TO clerk").await;
+    for sql in ["VERIFY LEDGER lt", "VERIFY LEDGER"] {
+        let verify = lines(&clerk, sql).await;
+        assert!(verify.iter().any(|l| l.contains("lt: 1 row(s)")), "{sql}: {verify:?}");
+    }
     let e = refused(&admin, "ALTER TABLE lt PARTITION BY HASH (id) PARTITIONS 4").await;
     assert!(e.contains("0A000"), "converted: {e}");
     let e = refused(&admin, "DROP TABLE lt").await;
@@ -174,9 +186,21 @@ async fn the_reviewed_holes_stay_closed() {
     // from the sidecar the rewrite wrote, not this process's memory.
     rasterizeddb_enterprise::ledger::forget_process_state();
     rasterizeddb_enterprise::ledger::anchor::forget_process_state();
+    // As a run leaves it that stopped before its last head was anchored.
+    std::fs::remove_dir_all(&anchors).unwrap();
+    std::fs::create_dir_all(&anchors).unwrap();
 
     let db = Builder::open(&data).worker_threads(2).password("admin", "adminpw").start().await.unwrap();
     let admin = db.connect().await.unwrap();
+    // Anchored by the start alone: no statement asked for it, no row came.
+    let anchored = || std::fs::read_dir(&anchors).unwrap().flatten().any(|store| std::fs::read_dir(store.path()).unwrap().next().is_some());
+    for _ in 0..200 {
+        if anchored() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(anchored(), "the head was left unanchored");
     // The hold came through the rewrite and the restart.
     let e = refused(&admin, "DELETE FROM ht").await;
     assert!(e.contains("legal hold"), "the hold was lost: {e}");

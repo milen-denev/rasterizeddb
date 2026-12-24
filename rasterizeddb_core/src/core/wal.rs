@@ -2229,6 +2229,11 @@ impl Wal {
         CheckpointHold { wal: self.clone() }
     }
 
+    /// Whether a copy of the files is being taken under a [`CheckpointHold`].
+    pub fn checkpoints_held(&self) -> bool {
+        self.checkpoint_holds.load(Ordering::SeqCst) != 0
+    }
+
     /// Copies the log as it stands into `to`, whole records only, and returns
     /// the commit sequence it reaches.
     ///
@@ -6354,15 +6359,10 @@ mod tests {
         exec_sql(&db, &format!("INSERT INTO t (id, v) VALUES {};", values.join(", "))).await;
         exec_sql(&db, "DELETE FROM t WHERE id > 20;").await;
 
-        // An open transaction holding an in-place write: every checkpoint
-        // declines while it is there.
+        // A copy of the files being taken: no checkpoint runs, and no file is
+        // cut under it.
         let wal = wal_for(&dir_str).expect("a log");
-        let scratch = dir.path().join("scratch.db");
-        std::fs::write(&scratch, vec![0u8; 16]).unwrap();
-        let scratch_id = file_id_for_name("scratch.db");
-        wal.register_file(scratch_id, &scratch).unwrap();
-        let pending = wal.begin();
-        wal.log_in_place(pending, scratch_id, 0, b"held").unwrap();
+        let hold = wal.hold_checkpoints();
 
         // It succeeds, as PostgreSQL's does, and says why with a WARNING the
         // wire layer sends ahead of the completion.
@@ -6381,8 +6381,8 @@ mod tests {
         let rows = exec_sql(&db, "SELECT id FROM t WHERE id > 0").await;
         assert_eq!(crate::core::row::row::vec_into_rows(&rows[1..]).unwrap().len(), 20);
 
-        // Once the log can be cut, the same statement returns the space.
-        wal.commit_txn(pending).unwrap();
+        // Without it, the same statement returns the space.
+        drop(hold);
         let notices = crate::core::notice::collect(async {
             let out = exec_sql(&db, "VACUUM FULL t;").await;
             assert_eq!(out[0], 0, "{}", String::from_utf8_lossy(&out[1..]));
@@ -6391,6 +6391,81 @@ mod tests {
         .await;
         assert!(notices.is_empty(), "{notices:?}");
         assert_eq!(table.vacuum_stats().unwrap().full_untruncated.load(Ordering::Relaxed), 1);
+    }
+
+    /// Where a transaction always holds an in-place write, every checkpoint
+    /// declines. Compaction kept both tails then, and new pointer records go
+    /// at the end of their file: it grew with every one, for as long as that
+    /// went on. The files are cut all the same, and a crash replays the cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_bounds_the_files_while_checkpoints_decline() {
+        use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+        use crate::core::storage_providers::traits::StorageIO;
+        let _ = crate::MAX_PERMITS_THREADS.set(4);
+        let _ = crate::BATCH_SIZE.set(1024);
+        let dir = temp_dir();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let live_str = live.to_string_lossy().to_string();
+        let db = rclite::Arc::new(crate::core::database::Database::new(&live_str).await);
+        exec_sql(&db, "CREATE TABLE t (id UBIGINT, v VARCHAR);").await;
+        exec_sql(&db, "INSERT INTO t (id, v) VALUES (1, 'first'), (2, 'second');").await;
+
+        let wal = wal_for(&live_str).expect("a log");
+        let scratch = live.join("scratch.db");
+        std::fs::write(&scratch, vec![0u8; 16]).unwrap();
+        let scratch_id = file_id_for_name("scratch.db");
+        wal.register_file(scratch_id, &scratch).unwrap();
+        let pending = wal.begin();
+        wal.log_in_place(pending, scratch_id, 0, b"held").unwrap();
+        assert!(!wal.checkpoint().unwrap());
+
+        let table = db.table_for_tests("t").unwrap().clone();
+        let slots = async || table.data().unwrap().io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        for round in 0..3 {
+            let values: Vec<String> = (100..300).map(|i| format!("({i}, '{}')", "x".repeat(50))).collect();
+            exec_sql(&db, &format!("INSERT INTO t (id, v) VALUES {};", values.join(", "))).await;
+            exec_sql(&db, "DELETE FROM t WHERE id >= 100;").await;
+            assert!(slots().await >= 202);
+            let report = crate::core::auto_compact::CHECKPOINT_BUDGET
+                .scope(std::time::Duration::from_millis(1), table.compact())
+                .await
+                .expect("compaction");
+            assert!(report.truncation_skipped.is_none() && report.pointer_bytes_freed > 0, "{report:?}");
+            assert_eq!(slots().await, 2, "round {round}");
+        }
+        exec_sql(&db, "INSERT INTO t (id, v) VALUES (3, 'third');").await;
+        assert!(!wal.checkpoint().unwrap(), "the log still holds all of it");
+
+        // What a crash leaves here: every record since the start is replayed
+        // over files that are already cut.
+        let crashed = dir.path().join("crashed");
+        std::fs::create_dir_all(&crashed).unwrap();
+        for entry in std::fs::read_dir(&live).unwrap().flatten() {
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), crashed.join(entry.file_name())).unwrap();
+            }
+        }
+        let crashed_str = crashed.to_string_lossy().to_string();
+        // The pool file names absolute paths: the first directory's.
+        #[cfg(feature = "storage_pools")]
+        {
+            let pool = crashed.join(crate::core::storage::POOL_FILE);
+            if let Ok(text) = std::fs::read_to_string(&pool) {
+                std::fs::write(&pool, text.replace(&live_str, &crashed_str)).unwrap();
+            }
+        }
+        let again = rclite::Arc::new(crate::core::database::Database::new(&crashed_str).await);
+        let rows = exec_sql(&again, "SELECT v FROM t WHERE id > 0").await;
+        assert_eq!(crate::core::row::row::vec_into_rows(&rows[1..]).unwrap().len(), 3);
+        let reopened = again.table_for_tests("t").unwrap().clone();
+        let len = reopened.data().unwrap().io_pointers.get_len().await;
+        assert_eq!(len, 3 * ROW_POINTER_RECORD_LEN as u64, "the replay grew the file back");
+
+        wal.commit_txn(pending).unwrap();
+        drop((table, reopened, db, again));
+        let _ = remove_for(&live_str);
+        let _ = remove_for(&crashed_str);
     }
 
     /// A checkpoint syncs the files the log's records describe, not every

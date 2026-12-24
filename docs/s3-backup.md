@@ -248,7 +248,7 @@ process list.
 | `--s3-snapshot-interval-secs` | 86400 | 0 = manual only. See §10.9 |
 | `--s3-wal-flush-secs` | 300 | The recovery point objective |
 | `--s3-wal-bundle-mb` | 64 | Flush early when staging reaches this |
-| `--s3-retain-snapshots` | 7 | 0 = keep everything |
+| `--s3-retain-snapshots` | 7 | 0 = keep everything, the snapshots of the next row too |
 | `--s3-retain-change-snapshots` | half of the above, at least 1 | Kept beside them: snapshots taken because a change needed one. See below |
 | `--s3-rollover-hours` | 0 | Fresh snapshot, then delete every earlier generation. 0 = never |
 | `--s3-incremental-min-mb` | 0 | Files of at least this many MiB are stored by content and reused. 0 = every snapshot is one full archive. §10.15 |
@@ -346,6 +346,13 @@ cluster (sharding.md §12).
 - Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
   does not keep a snapshot because of a mark. A mark goes with the last snapshot
   it can be restored from, and until then the bundles it needs are kept.
+- Retention waits for whoever reads a snapshot. A restore, on any server or from
+  the command line, and a standby's first copy write an object under
+  `<prefix>/readers/` that names the snapshot and expires after an hour; they
+  renew it every five minutes and delete it at the end. The snapshot and the log
+  it needs stay until then. A reader that may not write to the bucket restores
+  all the same, with a warning in its log, and is not waited for; neither is one
+  older than 1.2.10.
 - A table moved to another location, a database restored, branched or taken into
   backups: each needs a snapshot at once, whose id ends in `-change`. They do
   not use up `--s3-retain-snapshots`: that many scheduled ones are kept, and the
@@ -372,8 +379,8 @@ volume or object count.
 | Snapshot ≤ one part | 1 `PUT` + 1 manifest `PUT` |
 | Snapshot, *n* parts | 1 create + *n* parts + 1 complete + 1 manifest |
 | Archive flush | 1 `PUT` per bundle + 1 manifest `PUT` |
-| Retention prune | 1 manifest `PUT` + 1 batch delete per 1000 objects |
-| Restore | 1 manifest `GET` + 1 snapshot `GET` + 1 `GET` per needed bundle |
+| Retention prune | 1 manifest `PUT` + 1 batch delete per 1000 objects + 2 lists of `readers/` |
+| Restore | 2 manifest `GET` + 1 snapshot `GET` + 1 `GET` per needed bundle + 1 `PUT` and 1 delete under `readers/`, and a `PUT` every 5 minutes |
 
 A database writing ten times as fast makes the same number of requests: the
 flush bundles every segment cut since the last one into a single object. At the
@@ -1112,7 +1119,9 @@ Things the implementation cannot do for you:
 - **Restrict the credentials.** The client needs `s3:PutObject`,
   `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`,
   `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the prefix, and
-  nothing else. The second copy (§10.19) needs the same on its own prefix.
+  nothing else. The second copy (§10.19) needs the same on its own prefix. A
+  server that only restores needs `s3:GetObject`; give it `s3:PutObject` and
+  `s3:DeleteObject` on `<prefix>/readers/` too, so that retention waits for it.
 - **Verify a restore, on a schedule.** `VERIFY BACKUP` does the whole drill
   in one statement: it restores the newest snapshot and its archived log (or
   `FROM SNAPSHOT '<id>'`, `AT LSN n`, `AT TIME '<t>'`) into a scratch

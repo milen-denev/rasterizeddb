@@ -207,6 +207,102 @@ async fn retention_keeps_what_changes_and_restores_must_not_retire() {
     site.end();
 }
 
+/// A pin as a reader in another process writes it, under `at`.
+fn pin_of(snapshot: &str, until: u64) -> Vec<u8> {
+    format!("{{\"snapshot\":\"{snapshot}\",\"until\":{until}}}").into_bytes()
+}
+
+/// A restore or a standby's first copy in another process holds its snapshot
+/// by an object in the backup's location, until that is gone or expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_waits_for_readers_of_other_processes() {
+    async fn ids(site: &Site) -> Vec<String> {
+        site.service.manifest_snapshot().await.snapshots.iter().map(|s| s.id.clone()).collect()
+    }
+    let site = Site::new(|c, _| c.retain_snapshots = 1).await;
+    let config = site.service.config().clone();
+    let key = config.key("readers/other.json");
+    let object = format!("{}/{key}", config.bucket);
+    let now = super::timeutil::now_unix();
+    let first = site.service.snapshot_now().await.expect("snapshot").id;
+    site.s3.store.lock().objects.insert(object.clone(), pin_of(&first, now + 600));
+    site.note(2).await;
+    let second = site.service.snapshot_now().await.expect("snapshot").id;
+    site.service.prune().await.expect("prune");
+    assert_eq!(ids(&site).await.len(), 2, "the pinned one stays");
+    let from_first = RecoveryTarget::Snapshot(first.clone());
+    assert_eq!(site.restored(&config, from_first.clone()).await.unwrap().0, 400);
+
+    // Expired, it holds nothing, and goes. One written between the catalogue
+    // without the snapshot and the deletion brings the snapshot back.
+    site.s3.store.lock().objects.insert(object.clone(), pin_of(&first, now - 1));
+    site.s3.store.lock().then_appears =
+        Some((MANIFEST_KEY.to_string(), format!("{object}.late"), pin_of(&first, now + 600)));
+    site.service.prune().await.expect("prune");
+    assert!(site.s3.store.lock().then_appears.is_none(), "the catalogue was published");
+    let kept = ids(&site).await;
+    assert!(kept.contains(&first) && kept.contains(&second), "{kept:?}");
+    assert!(!site.objects().contains(&key), "an expired pin is removed");
+    assert_eq!(site.restored(&config, from_first.clone()).await.unwrap().0, 400);
+
+    site.s3.store.lock().objects.remove(&format!("{object}.late"));
+    site.service.prune().await.expect("prune");
+    assert_eq!(ids(&site).await, [second.clone()]);
+    assert!(site.restored(&config, from_first).await.is_err());
+
+    // What this version's own readers write, and take away.
+    let client = super::BackupClient::new(&config).expect("client");
+    let pin = super::pins::ReadPin::new(&client, &config, &second).await;
+    assert!(super::pins::pinned_in(client.raw(), &config).await.unwrap().contains(&second));
+    pin.release().await;
+    assert!(super::pins::pinned_in(client.raw(), &config).await.unwrap().is_empty());
+    // Credentials that only read restore as before.
+    site.s3.store.lock().refuse_writes = true;
+    assert_eq!(site.restored(&config, RecoveryTarget::Latest).await.unwrap().0, 400);
+    site.s3.store.lock().refuse_writes = false;
+    assert!(!site.objects().iter().any(|k| k.contains("readers/")));
+    site.end();
+}
+
+/// Retention may take a snapshot from the catalogue just as a reader pins it,
+/// and puts it back when it sees the pin: the reader looks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_waits_for_its_snapshot_to_be_put_back() {
+    let site = Site::new(|c, _| c.retain_snapshots = 1).await;
+    let config = site.service.config().clone();
+    let (pin, catalogue) = (
+        format!("{}/{}", config.bucket, config.key("readers/other.json")),
+        format!("{}/{}", config.bucket, config.key(MANIFEST_KEY)),
+    );
+    let first = site.service.snapshot_now().await.expect("snapshot").id;
+    let until = super::timeutil::now_unix() + 600;
+    site.s3.store.lock().objects.insert(pin.clone(), pin_of(&first, until));
+    site.note(2).await;
+    site.service.snapshot_now().await.expect("snapshot");
+    // Everything as it is with both, and the catalogue without the first.
+    let both = site.s3.store.lock().objects.clone();
+    site.s3.store.lock().objects.remove(&pin);
+    site.service.prune().await.expect("prune");
+    let without = site.s3.store.lock().objects[&catalogue].clone();
+    {
+        let mut store = site.s3.store.lock();
+        store.objects = both.clone();
+        store.objects.remove(&pin);
+        store.then_appears = Some(("readers/".to_string(), catalogue.clone(), without.clone()));
+    }
+    let store = site.s3.store.clone();
+    let retention = tokio::spawn(async move {
+        while store.lock().objects[&catalogue] != without {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        store.lock().objects.insert(catalogue.clone(), both[&catalogue].clone());
+    });
+    assert_eq!(site.restored(&config, RecoveryTarget::Snapshot(first)).await.unwrap().0, 400);
+    retention.await.unwrap();
+    site.end();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_snapshot_comes_by_age() {
     let site = Site::new(|c, _| c.options.full_max_age_secs = 2).await;

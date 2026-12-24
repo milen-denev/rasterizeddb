@@ -350,8 +350,8 @@ impl LedgerHooks for LedgerGuard {
             // holds the bytes it was opened with).
             self.overlay.write().entry(ledger).or_default().extend_from_slice(record);
             let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-            let hash = chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
-            anchor::note_append(store_key, &chain, hash);
+            chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
+            anchor::note_append(store_key, &chain);
         }
         Ok(())
     }
@@ -426,15 +426,19 @@ impl LedgerHooks for LedgerGuard {
         }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
         let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-        let hash = chain.lock().append(top, &items)?;
-        anchor::note_append(store_key, &chain, hash);
+        chain.lock().append(top, &items)?;
+        anchor::note_append(store_key, &chain);
         Ok(())
     }
 
-    fn database_opened(&self, store_key: &str) {
+    fn database_opened(&self, store_key: &str, table: &TableSchema) {
         // Reading the chain raises the trusted clock past every stamp in it.
         if let Err(e) = store::reopen(store_key) {
             log::error!("ledger chain of {store_key}: {e}");
+        }
+        // Its policy was read by `check_open`, or the table is not open.
+        if let Ok(policy) = self.policy(table) {
+            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
         }
         if let Ok(chain) = store::chain(store_key) {
             anchor::note_open(store_key, &chain);

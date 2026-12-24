@@ -1517,8 +1517,7 @@ where
         // Asked as the rows come, as each INSERT asks: a load may be longer
         // than what is left of the disk, or of the database's limit.
         if failure.is_none() && crate::core::write_floor::is_low() {
-            let refusal = crate::core::write_floor::refusal();
-            failure = Some(("53100", refusal.trim_start_matches("53100: ").to_string()));
+            failure = Some(("53100", crate::core::write_floor::refusal()));
         }
         #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
         if let Some(lane) = &mut lane
@@ -1600,8 +1599,7 @@ async fn lane_blocks(
     };
     // The other batches are INSERT statements, checked as such.
     if crate::core::tenant_quota::is_over(database) {
-        let refusal = crate::core::tenant_quota::refusal(database);
-        return Ok(Err(("53100", refusal.trim_start_matches("53100: ").to_string())));
+        return Ok(Err(("53100", crate::core::tenant_quota::refusal(database))));
     }
     crate::core::tenant_limits::adding();
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;

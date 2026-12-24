@@ -94,6 +94,7 @@ pub mod copy;
 pub mod crypt;
 pub mod manifest;
 pub mod marks;
+mod pins;
 
 #[cfg(test)]
 mod pitr_tests;
@@ -507,9 +508,10 @@ fn retention_gate() -> &'static RwLock<()> {
 /// one entry for each restore.
 static PINNED: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// Keeps retention from removing a snapshot while a restore reads it. A
-/// restore takes as long as its download, and a snapshot removed under it
-/// failed it on the first object that was gone.
+/// Keeps this process's retention from removing a snapshot while a restore
+/// reads it. A restore takes as long as its download, and a snapshot removed
+/// under it failed it on the first object that was gone. Part of a
+/// [`pins::ReadPin`], which every process sees.
 struct PinnedSnapshot((String, String, String));
 
 impl PinnedSnapshot {
@@ -3540,49 +3542,58 @@ impl BackupService {
         }
 
         let gate = retention_gate().write().await;
+        let changes = self.config.retain_change_snapshots();
         let mut pinned = pinned_snapshots(&self.config);
         // What a restore from the second copy reads goes from there once this
         // catalogue no longer names it.
-        if let Some(copy) = &self.config.options.copy {
-            pinned.extend(pinned_snapshots(&copy.config(&self.config)));
+        let copy = self.config.options.copy.as_ref().map(|copy| copy.config(&self.config));
+        if let Some(copy) = &copy {
+            pinned.extend(pinned_snapshots(copy));
         }
-        let doomed: Vec<String> = {
-            let mut manifest = self.manifest.lock().await;
-            let plan = manifest.plan_retention_with(keep, self.config.retain_change_snapshots(), &pinned);
-            if plan.doomed.is_empty() {
+        if self.manifest.lock().await.plan_retention_with(keep, changes, &pinned).doomed.is_empty() {
+            return Ok(0);
+        }
+        // Those that restores of other processes read (`pins`).
+        pinned.extend(pins::pinned_in(self.client.raw(), &self.config).await?);
+        if let Some(copy) = &copy {
+            let there = async { pins::pinned_in(BackupClient::new(copy)?.raw(), copy).await }.await;
+            match there {
+                Ok(there) => pinned.extend(there),
+                // Nothing goes from the copy before its own look at the pins.
+                Err(e) => warn!("Who reads the backup copy is not known ({e}); retention here goes on"),
+            }
+        }
+        let mut put_back = false;
+        let doomed = loop {
+            let retired = self.manifest.lock().await.retire(keep, changes, &pinned);
+            let Some(mut retired) = retired else {
+                if put_back {
+                    self.publish_manifest().await?;
+                }
                 return Ok(0);
+            };
+            // Catalogue first. An object that outlives its entry is orphaned
+            // storage; an entry that outlives its object is a restore that
+            // fails partway through, which is far worse.
+            self.publish_manifest().await?;
+            // A reader that pinned a snapshot since goes by the catalogue
+            // from before this one: the snapshot comes back.
+            let late = pins::pinned_in(self.client.raw(), &self.config).await;
+            if let Ok(late) = &late
+                && !retired.snapshots.iter().any(|s| late.contains(&s.id))
+            {
+                break std::mem::take(&mut retired.doomed);
             }
-            manifest.snapshots = plan.snapshots;
-            manifest.segments = plan.segments;
-            // A fence goes with the bundle it is in: one whose bundle no
-            // survivor replays is behind every snapshot kept.
-            let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
-            manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
-            // A mark no snapshot kept can be restored to goes with them.
-            let served: Vec<String> =
-                manifest.marks.iter().filter(|m| manifest.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
-            manifest.marks.retain(|m| served.contains(&m.name));
-            // A sidecar shipment below every kept snapshot's first sequence
-            // is applied by no restore: each starts from its snapshot's
-            // full shipment, which is at or above it.
-            let mut doomed = plan.doomed;
-            let floors: Option<Vec<u64>> = manifest.snapshots.iter().map(|s| s.first_segment_sequence).collect();
-            if let Some(floor) = floors.and_then(|f| f.into_iter().min()) {
-                manifest.sidecars.retain(|s| {
-                    let keep = s.sequence >= floor;
-                    if !keep {
-                        doomed.push(s.key.clone());
-                    }
-                    keep
-                });
+            self.manifest.lock().await.put_back(retired);
+            put_back = true;
+            match late {
+                Ok(late) => pinned.extend(late),
+                Err(e) => {
+                    self.publish_manifest().await?;
+                    return Err(e);
+                }
             }
-            doomed
         };
-
-        // Catalogue first. An object that outlives its entry is orphaned
-        // storage; an entry that outlives its object is a restore that fails
-        // partway through, which is far worse.
-        self.publish_manifest().await?;
         drop(gate);
         self.client.delete_objects(&doomed).await?;
 

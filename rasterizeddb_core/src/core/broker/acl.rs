@@ -344,11 +344,23 @@ pub async fn removed(database: &rclite::Arc<Database>, main: &tokio::runtime::Ha
     let _ = main.spawn(async move { record_removed(&db, kind, &name).await }).await;
 }
 
-/// [`removed`], not waited for: a connection's cleanup as it closes (an
-/// auto-delete queue whose last consumer was this connection's).
-pub fn removed_detached(database: &rclite::Arc<Database>, main: &tokio::runtime::Handle, kind: Kind, name: &str) {
-    let (db, name) = (database.clone(), name.to_string());
-    drop(main.spawn(async move { record_removed(&db, kind, &name).await }));
+/// [`removed`], not waited for: a connection's cleanup as it closes
+/// (auto-delete queues whose last consumer was this connection's). `session`
+/// is the connection's, so that a `DROP DATABASE` waits for the rows to go.
+pub fn removed_detached(
+    database: &rclite::Arc<Database>,
+    main: &tokio::runtime::Handle,
+    gone: Vec<(Kind, String)>,
+    session: crate::core::listen::Attached,
+) {
+    let db = database.clone();
+    drop(main.spawn(async move {
+        for (kind, name) in gone {
+            record_removed(&db, kind, &name).await;
+        }
+        drop(db);
+        drop(session);
+    }));
 }
 
 /// [`removed`], run where it is called.

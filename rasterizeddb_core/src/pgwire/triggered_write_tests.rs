@@ -83,6 +83,27 @@ async fn a_refusal_in_a_body_keeps_its_code() {
     assert_eq!(super::trigger_exec::failed(&s.state, "something else".to_string()).0, "XX000");
 }
 
+/// A failure of a step around a statement, reported without a code, has the
+/// one its message leads with, and says it in the code's own field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_without_a_code_has_its_messages() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    for (message, code, said) in [
+        ("53100: database \"d\" is over its storage limit", "53100", "database \"d\" is over its storage limit"),
+        ("the pages are gone", "XX000", "the pages are gone"),
+    ] {
+        let mut s = session(&db);
+        super::fail_statement(&mut s.state, &mut s.server, "XX000", message).await.unwrap();
+        assert_eq!(s.state.statement_sqlstate.as_deref(), Some(code), "{message}");
+        // Whoever runs it as a step of its own still reads the code there.
+        assert_eq!(s.state.statement_error.as_deref(), Some(message));
+        drop(s.server);
+        let mut answer = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut s.client, &mut answer).await.unwrap();
+        assert_eq!(super::view_statements::error_in(&answer), Some((code.to_string(), said.to_string())));
+    }
+}
+
 /// A loop that never ends, and never waits, ends with its statement's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loop_without_an_end_stops_at_the_timeout() {

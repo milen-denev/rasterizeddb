@@ -445,6 +445,21 @@ async fn scenario(dir: &Path) {
     assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));
     assert_eq!(tds_refusal(&ms, "clerk", "pw", "small").await.map(|e| e.0), Some(17809));
     drop(held);
+
+    // A customer that is dropped has no session left on either port, one
+    // that is idle or one at work, before its files go; another's goes on.
+    tds.send_batch(sql).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let began = std::time::Instant::now();
+    catalog.drop_database_force("acme", "postgres").await.expect("its sessions are ended first");
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    for sock in [&mut clerk.sock, &mut tds.sock] {
+        let mut rest = Vec::new();
+        // (Closed by the server; what it says before is its own.)
+        tokio::time::timeout(wait, sock.read_to_end(&mut rest)).await.expect("the connection is closed").ok();
+    }
+    assert!(boss.query("SELECT 1").await.is_ok(), "another customer's session");
+    assert!(MySql::login(&my, "clerk", "pw", "acme").await.is_err(), "it is gone");
 }
 
 #[test]

@@ -2310,7 +2310,7 @@ impl Database {
                 continue;
             }
             if table.schema.special.is_special() && !in_memory {
-                crate::core::ledger_hooks::database_opened(location);
+                crate::core::ledger_hooks::database_opened(location, &table.schema);
                 // Past every id the chain names, before a statement runs: a
                 // restored database's log may end below some (see
                 // `LedgerHooks::highest_chained_tx`).

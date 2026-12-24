@@ -257,7 +257,7 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
             let Some(socket) = listen::tls_accept(socket, shared.config.tls.as_ref(), &peer, "kafka").await else {
                 return;
             };
-            if let Err(e) = connection(socket, shared, client_host(&peer)).await {
+            if let Some(Err(e)) = listen::until_ended(connection(socket, shared, client_host(&peer))).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("kafka: connection from {peer} ended: {e}");
                 }

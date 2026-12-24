@@ -581,8 +581,8 @@ fn audit_path(store_key: &str) -> Option<std::path::PathBuf> {
 pub(crate) fn audit_now(store_key: &str, vault: u128, line: &str) -> Result<(), String> {
     let item = audit_line(store_key, vault, line)?;
     let chain = store::chain(store_key)?;
-    let hash = chain.lock().append(0, &[item]).map_err(|e| format!("55000: the vault audit could not be chained ({e})"))?;
-    crate::ledger::anchor::note_append(store_key, &chain, hash);
+    chain.lock().append(0, &[item]).map_err(|e| format!("55000: the vault audit could not be chained ({e})"))?;
+    crate::ledger::anchor::note_append(store_key, &chain);
     Ok(())
 }
 

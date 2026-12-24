@@ -9653,6 +9653,10 @@ where
     };
     // A `RAISE`'s own words, which are nothing the engine said.
     let raised = crate::core::notice::raised(message).is_some();
+    // Reported without a code by a caller that read the server's own tables:
+    // the one the message leads with (a full database's 53100, a standby's
+    // 25006).
+    let sqlstate = if sqlstate == "XX000" && !raised { sqlstate_for(message) } else { sqlstate };
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).filter(|_| !raised).and_then(|function| {
@@ -15941,7 +15945,7 @@ where
             && (crate::core::write_floor::disk_is_low() || !crate::core::tenant_quota::exempt_write(&purpose))
         {
             let refusal = crate::core::write_floor::refusal();
-            fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+            fail_statement(state, stream, "53100", &refusal).await?;
             return Ok(());
         }
         // Not the server's own upkeep, which goes on over the limit.
@@ -15961,7 +15965,7 @@ where
         }
     {
         let refusal = crate::core::tenant_quota::refusal(database);
-        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+        fail_statement(state, stream, "53100", &refusal).await?;
         return Ok(());
     }
 

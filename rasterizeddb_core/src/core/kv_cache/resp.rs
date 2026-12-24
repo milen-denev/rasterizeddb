@@ -368,14 +368,14 @@ async fn connection(
     // cleanup below (its subscriptions, the client count) runs for it too.
     let ran = {
         use futures::FutureExt;
-        std::panic::AssertUnwindSafe(conn.run(socket)).catch_unwind().await
+        crate::core::listen::until_ended(std::panic::AssertUnwindSafe(conn.run(socket)).catch_unwind()).await
     };
     match ran {
-        Ok(Err(e)) if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe => {
+        Some(Ok(Err(e))) if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe => {
             warn!("kv cache: connection from {peer} ended: {e}");
         }
-        Ok(_) => {}
-        Err(_) => warn!("kv cache: connection from {peer} ended: a command panicked"),
+        Some(Ok(_)) | None => {}
+        Some(Err(_)) => warn!("kv cache: connection from {peer} ended: a command panicked"),
     }
     conn.cleanup();
     // The database it ended on counts it now (`Conn::switch`).

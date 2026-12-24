@@ -3112,8 +3112,9 @@ impl<S: StorageIO> Table<S> {
     /// a table that is partly compacted and entirely correct, and the next run
     /// picks up where this one stopped.
     ///
-    /// Truncation happens last, after the log is checkpointed so that no
-    /// unreplayed record still refers to the range being dropped. A provider
+    /// Truncation happens last. The cut is logged, so a replay makes it too,
+    /// after the records from before it. The log is checkpointed first where
+    /// it can be, which leaves a replay less to do. A provider
     /// that cannot truncate reports `truncation_unsupported` and keeps the
     /// tail — the space is reusable either way, just not returned.
     ///
@@ -3434,13 +3435,11 @@ impl<S: StorageIO> Table<S> {
 
         // --- Phase 3: give the tails back ---
         //
-        // After the log is checkpointed, so no unreplayed record can re-extend
-        // a file past the point we are about to cut it at.
-        if let Some(wal) = d
-            .io_pointers
-            .get_location()
-            .and_then(|location| crate::core::wal::wal_for(&location))
-        {
+        // After the log is checkpointed, where it can be. Where it cannot, an
+        // unreplayed record may still name an offset past the cut: a replay
+        // applies it and then the cut itself, which is logged after it.
+        let location = d.io_pointers.get_location();
+        if let Some(wal) = location.as_deref().and_then(crate::core::wal::wal_for) {
             {
                 // A checkpoint declines while another is running or while any
                 // transaction holds an in-place write — both routine under
@@ -3478,10 +3477,6 @@ impl<S: StorageIO> Table<S> {
                     }
                 }
                 match outcome {
-                    // Only a checkpoint that actually ran makes truncation safe.
-                    // A declined one (`Ok(false)`) leaves live records that
-                    // still name offsets past the cut, so a crash would replay
-                    // them back beyond the new end — the tail must stay.
                     Ok(true) => {}
                     Ok(false) if checkpoint_attempts == 0 => {
                         // auto_compact.checkpoint_wait_ms = 0: never tried.
@@ -3489,6 +3484,17 @@ impl<S: StorageIO> Table<S> {
                         report.truncation_skipped =
                             Some("auto_compact.checkpoint_wait_ms is 0: tails are kept");
                     }
+                    // Declined for the whole wait: some transaction always held
+                    // an in-place write. New slots go at the end of the
+                    // pointer file, so where this went on, keeping the tail
+                    // made that file grow without end. Every move is
+                    // committed in the log and so is the cut
+                    // ([`StorageIO::truncate_logged`]), which a replay makes
+                    // at its place among them. Not while a load bypasses the
+                    // log, nor under a copy of the files being taken.
+                    Ok(false)
+                        if !wal.checkpoints_held()
+                            && !location.as_deref().is_some_and(crate::core::bulk_load::is_active) => {}
                     Ok(false) => {
                         log::warn!(
                             "Compaction of {}: checkpoint declined ({} attempts in {} ms, log still active); \
@@ -3499,8 +3505,8 @@ impl<S: StorageIO> Table<S> {
                         );
                         report.truncation_unsupported = true;
                         report.truncation_skipped = Some(
-                            "the write-ahead log could not be checkpointed: other \
-                             transactions kept it busy for the whole attempt",
+                            "the database's files are being copied, or a load is bypassing the \
+                             write-ahead log",
                         );
                     }
                     Err(e) => {

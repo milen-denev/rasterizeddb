@@ -262,6 +262,14 @@ async fn a_full_database_still_takes_the_operators_writes_and_the_catalogues() {
         "INSERT INTO mine SELECT q.a, 'b' FROM (VALUES (10), (11)) q(a)",
         "WITH w AS (SELECT id + 10 AS id FROM mine) INSERT INTO mine SELECT id, 'b' FROM w",
         "INSERT INTO mine SELECT d.id + 10, 'b' FROM (SELECT id FROM mine WHERE id > 0) d",
+        // Written by a statement the server runs for the client's.
+        "CREATE TEMP TABLE held (id INT)",
+        "CREATE MATERIALIZED VIEW kept AS SELECT id FROM mine",
+        "CREATE TABLE more AS SELECT id FROM mine",
+        "SELECT id INTO more FROM mine",
+        "DO $$ BEGIN INSERT INTO mine VALUES (2, 'b'); END $$",
+        "CREATE INDEX mine_v ON mine (v)",
+        "ALTER TABLE mine ADD COLUMN w INT",
     ] {
         let (code, message) = clerk.refusal(sql).await;
         assert_eq!(code, "53100", "{sql}: {message}");
