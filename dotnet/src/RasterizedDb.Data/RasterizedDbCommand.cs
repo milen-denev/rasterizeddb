@@ -526,10 +526,11 @@ public sealed class RasterizedDbCommand : DbCommand
         }
         catch (Exception e)
         {
-            if (e is RasterizedDbException { Kind: RasterizedDbErrorKind.Transport or RasterizedDbErrorKind.Timeout } early)
+            if (e is RasterizedDbException early)
             {
+                early.On = connection;
                 // Lost on a question asked ahead of the statement, which has not been sent.
-                early.NotSent = true;
+                early.NotSent |= early.Kind is RasterizedDbErrorKind.Transport or RasterizedDbErrorKind.Timeout;
             }
 
             connector.Writer.Reset();
@@ -578,7 +579,10 @@ public sealed class RasterizedDbCommand : DbCommand
                     ? $"the connection failed inside a transaction, on a request that may have committed it: {e.Message}"
                     : $"the connection failed inside a transaction, which the server rolled back: {e.Message}",
                 inner: e,
-                commitOutcomeUnknown: unknown);
+                commitOutcomeUnknown: unknown)
+            {
+                On = connection,
+            };
         }
         finally
         {
@@ -602,10 +606,19 @@ public sealed class RasterizedDbCommand : DbCommand
             response.Return();
             throw Stopped(e, cancellation);
         }
-        catch
+        catch (Exception e)
         {
+            Of(e, connection);
             response.Return();
             throw;
+        }
+    }
+
+    private static void Of(Exception e, object on)
+    {
+        if (e is RasterizedDbException error)
+        {
+            error.On = on;
         }
     }
 
@@ -731,8 +744,9 @@ public sealed class RasterizedDbCommand : DbCommand
                 ? ReadText(null, mux.Connector, ref response, mode, behavior)
                 : ReadBinary(null, mux.Connector, parsed, ref response, mode, behavior, source);
         }
-        catch
+        catch (Exception e)
         {
+            Of(e, source);
             response.Return();
             throw;
         }

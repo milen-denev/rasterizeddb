@@ -142,7 +142,8 @@ public sealed class RasterizedDbDataSource : DbDataSource
     /// runs it again in a new transaction, up to <paramref name="retries"/> times. The body may therefore
     /// run more than once: keep what it does outside the database to after it returns. A COMMIT whose
     /// connection failed is never retried: whether it committed is unknown. Nor is anything that took
-    /// its whole timeout.
+    /// its whole timeout, nor a failure of a statement that the body ran on another connection, or on a
+    /// data source: what the body did there before is not undone with this transaction.
     /// </summary>
     public async Task<T> ExecuteInTransactionAsync<T>(
         Func<RasterizedDbConnection, RasterizedDbTransaction, CancellationToken, Task<T>> body,
@@ -165,7 +166,7 @@ public sealed class RasterizedDbDataSource : DbDataSource
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     return value;
                 }
-                catch (RasterizedDbException e) when (attempt < retries && RunsAgain(e, transaction is not null))
+                catch (RasterizedDbException e) when (attempt < retries && RunsAgain(e, transaction is null ? null : connection))
                 {
                     failure = e;
                 }
@@ -185,16 +186,25 @@ public sealed class RasterizedDbDataSource : DbDataSource
         }
     }
 
-    /// <summary>Whether a transaction that failed so is run again: nothing of it is left, and it did not wait in vain already.</summary>
-    private static bool RunsAgain(RasterizedDbException e, bool begun)
+    /// <summary>Whether a transaction that failed so is run again: nothing of it is left, and it did not wait in vain already.
+    /// <paramref name="begun"/> is the transaction's connection, once its block was open.</summary>
+    private static bool RunsAgain(RasterizedDbException e, RasterizedDbConnection? begun)
     {
         if (e.Kind == RasterizedDbErrorKind.Timeout || e.InnerException is RasterizedDbException { Kind: RasterizedDbErrorKind.Timeout })
         {
             return false;
         }
 
-        // A connection lost at BEGIN had nothing to lose.
-        return e.IsSafeToRetry || (!begun && e.Kind == RasterizedDbErrorKind.Transport);
+        if (begun is null)
+        {
+            // A connection lost at BEGIN had nothing to lose.
+            return e.IsSafeToRetry || e.Kind == RasterizedDbErrorKind.Transport;
+        }
+
+        // Of a statement on another connection it is certain only that this one statement did nothing. A
+        // failure that does not say where it was is another's (a connection that could not be opened),
+        // but for a conflict met while rows were read.
+        return e.IsSafeToRetry && (ReferenceEquals(e.On, begun) || (e.On is null && e.IsTransient));
     }
 
     public Task ExecuteInTransactionAsync(

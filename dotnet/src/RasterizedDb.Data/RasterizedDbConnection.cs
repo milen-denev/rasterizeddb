@@ -280,7 +280,7 @@ public sealed class RasterizedDbConnection : DbConnection
                 : $"the transaction was idle for {idle / 1000.0:F1} s, and the server closes a connection idle for {Connector.ServerIdleCloseMs / 1000} s, rolling back its transaction";
             connector.Break();
             TransactionLost();
-            throw new RasterizedDbException(RasterizedDbErrorKind.TransactionLost, why);
+            throw new RasterizedDbException(RasterizedDbErrorKind.TransactionLost, why) { On = this };
         }
 
         _connector = null;

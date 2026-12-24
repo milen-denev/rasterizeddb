@@ -203,6 +203,12 @@ public sealed class RasterizedDbException : DbException
     internal bool NotSent { get; set; }
 
     /// <summary>
+    /// What the failed statement ran on: its <see cref="RasterizedDbConnection"/>, or the data source whose
+    /// shared connection it took. Null when that is not known, or when no connection was opened.
+    /// </summary>
+    internal object? On { get; set; }
+
+    /// <summary>
     /// A code that says "not now" (the server or its shard is away, starting, stopping or full), and
     /// nothing about what the server can do.
     /// </summary>

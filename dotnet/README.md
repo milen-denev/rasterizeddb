@@ -138,6 +138,9 @@ values travel apart, so the text is the same bytes every time.
 (25P02) until it is rolled back. `RasterizedDbDataSource.ExecuteInTransactionAsync` runs a body again
 after a failure that is safe to retry (above; a serialization failure, a deadlock, a connection lost
 before the COMMIT), but not after a timeout, and never repeats a COMMIT whose outcome is unknown (`RasterizedDbException.CommitOutcomeUnknown`).
+Only a failure on the transaction's own connection counts: one of a statement that the body ran on
+another connection, or on the data source, is thrown, because what the body did there before is not
+rolled back with the transaction.
 
 `IsolationLevel.Serializable` is serializable snapshot isolation (server 1.2.1 and later): a transaction
 that would complete a write skew with another serializable one fails with 40001. The server tracks

@@ -269,6 +269,91 @@ public sealed class RetryTests
         Assert.Single(server.Statements("COMMIT"));
     }
 
+    /// <summary>Catches work done on another connection a second time because a later statement there was refused or lost.</summary>
+    [Theory]
+    [InlineData("refused", false)]
+    [InlineData("refused", true)]
+    [InlineData("conflict", false)]
+    [InlineData("conflict", true)]
+    [InlineData("lost", false)]
+    [InlineData("nobody", false)]
+    public async Task A_failure_on_another_connection_does_not_run_the_body_again(string how, bool shared)
+    {
+        await using var server = new FakeServer
+        {
+            Answer = text => text.Contains("NOTICES") ? [4, .. Message('S', "rdb.refusals\0exact\0"), .. Message('Z', "I")] : Blocks(text),
+        };
+        await using var away = new FakeServer
+        {
+            Answer = text =>
+                text.Contains("NOTICES") ? [4, .. Message('S', "rdb.refusals\0exact\0"), .. Message('Z', "I")]
+                : !text.Contains("UPDATE") ? Blocks(text)
+                : Gateway(how == "conflict" ? "conflict (SQLSTATE 40001)" : "57P03: the shard is being replaced"),
+        };
+        await using var source = new RasterizedDbDataSource(server.ConnectionString("Notices=true"));
+        await using var other = new RasterizedDbDataSource(how == "nobody"
+            ? $"Socket={Path.GetTempPath()}/rdbt-nobody-{Guid.NewGuid():N}.sock;Timeout=5"
+            : away.ConnectionString("Notices=true"));
+        var runs = 0;
+        var error = await Fails(() => source.ExecuteInTransactionAsync(async (_, _, token) =>
+        {
+            runs++;
+            if (shared)
+            {
+                await other.CreateCommand("UPDATE one").ExecuteNonQueryAsync(token);
+                return;
+            }
+
+            await using var connection = await other.OpenConnectionAsync(token);
+            if (how == "lost")
+            {
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                await away.CloseAll();
+                await transaction.CommitAsync(token);
+            }
+
+            await new RasterizedDbCommand("UPDATE one", connection).ExecuteNonQueryAsync(token);
+        }));
+        Assert.True(error.IsSafeToRetry);
+        Assert.Equal(1, runs);
+        Assert.Empty(server.Statements("COMMIT"));
+    }
+
+    [Theory]
+    [InlineData("57P03: the shard is being replaced")]
+    [InlineData("conflict (SQLSTATE 40001)")]
+    public async Task A_refusal_on_the_transactions_own_connection_runs_it_again(string refusal)
+    {
+        var refused = false;
+        await using var server = new FakeServer
+        {
+            Answer = text =>
+            {
+                if (text.Contains("NOTICES"))
+                {
+                    return [4, .. Message('S', "rdb.refusals\0exact\0"), .. Message('Z', "I")];
+                }
+
+                if (!text.Contains("UPDATE") || refused)
+                {
+                    return Blocks(text);
+                }
+
+                refused = true;
+                return Gateway(refusal);
+            },
+        };
+        await using var source = new RasterizedDbDataSource(server.ConnectionString("Notices=true"));
+        var runs = 0;
+        await source.ExecuteInTransactionAsync(async (connection, _, token) =>
+        {
+            runs++;
+            await new RasterizedDbCommand("UPDATE one", connection) { ResultFormat = RasterizedDbResultFormat.Binary }.ExecuteNonQueryAsync(token);
+        }).WaitAsync(Bound);
+        Assert.Equal(2, runs);
+        Assert.Single(server.Statements("COMMIT"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
