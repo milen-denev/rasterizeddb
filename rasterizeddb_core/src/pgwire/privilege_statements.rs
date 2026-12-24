@@ -967,7 +967,7 @@ pub(super) async fn merge_refusal(
     of: &MergeUse,
 ) -> Result<bool, (&'static str, String)> {
     let me = state.principal.name.as_str();
-    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| t.name == target || t.real == target) {
+    if state.principal.may_administer() || !state.role_rights() || state.own_tables.iter().any(|t| t == target) || state.temp_tables.iter().any(|t| t.real == target) {
         return Ok(false);
     }
     let tx = state.current_tx();

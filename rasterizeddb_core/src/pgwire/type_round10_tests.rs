@@ -690,3 +690,28 @@ async fn a_generated_column_reads_a_null_as_its_columns_type() {
     ])
     .await;
 }
+
+/// `MERGE INTO public.t` writes the permanent table beside a temporary one of
+/// its name; it wrote the temporary one. Mutation: `target_text` gives the
+/// bare name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_into_a_table_with_its_schema_passes_a_temporary_one_by() {
+    let (of_public, of_temp) = ("SELECT * FROM public.bo ORDER BY id", "SELECT * FROM bo ORDER BY id");
+    answers_once(&[
+        "CREATE TABLE bo (id int PRIMARY KEY, v int){u}",
+        "INSERT INTO bo VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TEMP TABLE bo (id int PRIMARY KEY, v int)",
+        "INSERT INTO bo VALUES (1, 1), (2, 2), (9, 9)",
+    ], &[
+        ("MERGE INTO public.bo p USING bo s ON p.id = s.id WHEN MATCHED AND s.id = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)", ""),
+        (of_public, "2|2 / 3|30 / 9|9"),
+        (of_temp, "1|1 / 2|2 / 9|9"),
+        ("MERGE INTO public.bo USING (VALUES (3, 5)) AS s(k, n) ON bo.id = s.k WHEN MATCHED THEN UPDATE SET v = bo.v + s.n RETURNING bo.id, bo.v", "3|35"),
+        ("MERGE INTO bo USING (VALUES (9, 5)) AS s(k, n) ON bo.id = s.k WHEN MATCHED THEN UPDATE SET v = bo.v + s.n RETURNING bo.id, bo.v", "9|14"),
+        ("MERGE INTO pg_temp.bo x USING (VALUES (1)) AS s(k) ON x.id = s.k WHEN MATCHED THEN DELETE", ""),
+        ("WITH m AS (MERGE INTO public.bo p USING bo s ON p.id = s.id WHEN MATCHED THEN DELETE RETURNING p.id) SELECT * FROM m ORDER BY id", "2 / 9"),
+        (of_public, "3|35"),
+        (of_temp, "2|2 / 9|14"),
+    ])
+    .await;
+}

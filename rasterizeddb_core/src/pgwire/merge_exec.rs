@@ -424,7 +424,7 @@ async fn target_rights(database: &Arc<Database>, state: &SessionState, merge: &M
             of_both.push(format!("{}.*", quote_ident(&merge.target_alias)));
         }
     }
-    let target = quote_ident(&merge.target);
+    let target = target_text(state, merge);
     let mut queries =
         vec![format!("SELECT {} FROM {target} AS {}, {}", of_both.join(", "), quote_ident(&merge.target_alias), merge.source)];
     if !of_source.is_empty() {
@@ -436,6 +436,18 @@ async fn target_rights(database: &Arc<Database>, state: &SessionState, merge: &M
         .map_err(|(code, message)| (code.to_string(), message))?;
     // What a function reads is asked where it runs: each step asks then.
     Ok(some && !policy_paths::calls_a_routine(database, &all).await)
+}
+
+/// The target as the statements `merge` runs name it. A temporary table is
+/// its real name by now (`temp_tables::rewrite`), so a target with the name
+/// the session gave one is the permanent table, which was written with its
+/// schema: `MERGE INTO public.t` wrote the temporary `t`.
+fn target_text(state: &SessionState, merge: &Merge) -> String {
+    let name = quote_ident(&merge.target);
+    match state.temp_tables.iter().any(|t| t.name == merge.target) {
+        true => format!("public.{name}"),
+        false => name,
+    }
 }
 
 async fn holds(database: &Arc<Database>, state: &mut SessionState, with: &With, condition: &str) -> io::Result<Result<bool, Failure>> {
@@ -1646,7 +1658,7 @@ async fn merge_with_triggers(
         }
     }
     let triggers = database.has_table(crate::core::rql::triggers::TRIGGER_TABLE);
-    let mut table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
+    let mut table = merge.target.clone();
     if triggers && into == MergeInto::View
         && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
     {
@@ -1694,7 +1706,7 @@ async fn merge_rows(
     changed: &mut bool,
 ) -> io::Result<Result<u64, Failure>> {
     let fields = visible_fields(schema);
-    let target = quote_ident(&merge.target);
+    let target = target_text(state, merge);
     let target_alias = bare_name(&merge.target_alias);
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
     let keyed = crate::core::rql::triggers::key_columns(schema).is_some();
@@ -1706,7 +1718,7 @@ async fn merge_rows(
 
     // What the policies ask of a row it updates, and of one it deletes. A
     // temporary table goes by its real name.
-    let table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
+    let table = merge.target.clone();
     let updates = merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
     let deletes = merge.clauses.iter().any(|c| c.action == Action::Delete);
     let (mut may_update, mut may_delete) = (None, None);
