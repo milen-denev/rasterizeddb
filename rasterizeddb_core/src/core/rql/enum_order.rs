@@ -1299,6 +1299,10 @@ impl<'a> Pass<'a> {
             return Err(Stop::Unread);
         }
         let (mut target, mut i) = self.relation(lo + 2, &Scope { ctes: &[], ..*scope });
+        // `t (a, b)` is a table and its column list here, not a call.
+        if target.columns.is_none() && self.punct(i, '(') {
+            target.columns = target.name.as_deref().and_then(|name| (self.table)(name));
+        }
         if self.is(i, "as") {
             target.name = self.ident(i + 1);
             i += 2;
