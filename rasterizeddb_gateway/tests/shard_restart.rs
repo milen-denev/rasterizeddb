@@ -17,8 +17,23 @@ use std::time::{Duration, Instant};
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 
+/// A port for a server this test starts, given once. Not one the system picks
+/// (`bind` to port 0): between that and the server's own bind the system may
+/// give the number again, to a test beside this one or to an outgoing
+/// connection. So below the numbers it gives, from a place of this process's
+/// own.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: AtomicUsize = AtomicUsize::new(0);
+    const FIRST: usize = 10_000;
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let end = range.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(32_768).max(FIRST + 5_000);
+    loop {
+        let n = std::process::id() as usize * 97 + GIVEN.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + n % (end - FIRST)) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn core_bin() -> Option<PathBuf> {
@@ -29,11 +44,22 @@ fn core_bin() -> Option<PathBuf> {
     beside.exists().then_some(beside)
 }
 
-fn wait_port(port: u16, what: &str) {
+/// Until `server` listens on every one of `ports`; fails at once when it ends.
+fn wait_ports(server: &mut Child, ports: &[u16], what: &str) {
     let deadline = Instant::now() + Duration::from_secs(120);
-    while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
-        assert!(Instant::now() < deadline, "{what} did not listen on {port}");
-        std::thread::sleep(Duration::from_millis(50));
+    for port in ports {
+        while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("{what} ended before it listened on {port}: {status}");
+            }
+            assert!(Instant::now() < deadline, "{what} did not listen on {port}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // One that cannot have a port of its own may listen on the others for a
+    // moment, and then ends.
+    if let Some(status) = server.try_wait().unwrap() {
+        panic!("{what} ended: {status}");
     }
 }
 
@@ -119,8 +145,7 @@ impl Cluster {
             .stderr(Stdio::null())
             .spawn()
             .expect("gateway");
-        wait_port(listen, "the gateway");
-        wait_port(api_port, "the gateway's API");
+        wait_ports(&mut c.gateway, &[listen, api_port], "the gateway");
         c
     }
 
@@ -136,8 +161,7 @@ impl Cluster {
             .stderr(Stdio::null())
             .spawn()
             .expect("the engine");
-        self.shard = Some(child);
-        wait_port(self.shard_port, "the shard");
+        wait_ports(self.shard.insert(child), &[self.shard_port, self.pg_port], "the shard");
     }
 
     /// SIGTERM, wait for the exit, start again.
@@ -769,7 +793,7 @@ async fn a_native_session_is_what_it_was_or_ends_after_a_restart() {
     let listen = format!("127.0.0.1:{port}");
     let native = ["--auth", "trust", "--native-listen", &listen, "--native-role", "rasterized", "--native-database", "postgres"];
     let mut c = Cluster::start_with("native", core, &native);
-    wait_port(port, "the native front end");
+    wait_ports(&mut c.gateway, &[port], "the gateway's native front end");
     async fn connect(addr: &str) -> rastcp::client::TcpClient {
         rastcp::client::TcpClientBuilder::new(addr)
             .trust(rastcp::tls::Trust::AcceptAny)

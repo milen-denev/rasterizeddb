@@ -605,7 +605,7 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
                 );
             }
             let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
-            open_session(conn, session, &database, &role, params, whole).await
+            open_session(conn, session, &database, &role, params, pinned, whole).await
         }
         Request::Pg { session, map_epoch, bytes, routed, checked } => {
             pg(conn, session, bytes, routed, checked, map_epoch, served.map.epoch()).await
@@ -681,7 +681,7 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
                 );
             }
             let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
-            open_native(conn, session, &database, &role, multiplexed, whole).await
+            open_native(conn, session, &database, &role, multiplexed, pinned, whole).await
         }
         Request::Native { session, map_epoch, bytes } => {
             let Some(n) = conn.natives.lock().unwrap().get(&session).cloned() else {
@@ -1074,7 +1074,7 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
 /// Opens a gateway client's native session (`NativeOpen`): the role must
 /// exist here and may log in, as for [`open_session`]; its attributes are
 /// this shard's.
-async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, multiplexed: bool, whole: bool) -> Response {
+async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, multiplexed: bool, pinned: bool, whole: bool) -> Response {
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
     };
@@ -1085,7 +1085,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
         return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
     }
     let (context, connection) =
-        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed);
+        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed, pinned);
     drop(guard);
     // The gateway opens it as its client logs in: that is when it is told.
     if let Err((code, message)) = crate::core::database::admit_gateway_native(&connection).await {
@@ -1098,7 +1098,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     Response::Done
 }
 
-async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut params: Vec<(String, String)>, whole: bool) -> Response {
+async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut params: Vec<(String, String)>, pinned: bool, whole: bool) -> Response {
     use crate::pgwire::proxied::{BridgeOptions, OpenRefused, PgBridge, ProxiedLogin};
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -1185,7 +1185,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
     }
     if let Some(c) = crate::core::cancel::session_by_pid(bridge.pid) {
-        c.opened_by_a_gateway();
+        c.opened_by_a_gateway(pinned);
     }
     let backend_key = ((bridge.pid as u32 as u64) << 32) | bridge.key as u32 as u64;
     conn.targets.lock().unwrap().insert(session, bridge.pid);

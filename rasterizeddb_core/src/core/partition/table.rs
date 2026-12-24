@@ -2388,7 +2388,15 @@ impl PartitionedTable {
     /// `false` when the table has none for it, and the caller seeds it from
     /// the partitions' maximum and then calls [`Self::track_serial`].
     pub(crate) fn resume_serial(&self, name: &str) -> io::Result<bool> {
-        Ok(self.live()?.parts.board.serials.resume(name))
+        let committed = |tx| self.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed);
+        Ok(self.live()?.parts.board.serials.resume(name, committed))
+    }
+
+    /// Notes that `tx`'s `TRUNCATE … RESTART IDENTITY` begins `SERIAL`
+    /// sequence `name` again: its reservation is no floor once that commits.
+    pub(crate) fn restart_serial(&self, name: &str, tx: TxId) -> io::Result<()> {
+        self.live()?.parts.board.serials.restart(name, tx);
+        Ok(())
     }
 
     /// Reserves `SERIAL` sequence `name` from here on, seeded at `last`.

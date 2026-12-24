@@ -1304,6 +1304,7 @@ async fn apply_one(
         return;
     }
     applied.advance(record.origin, record.seq);
+    crate::core::rql::sequence_catalog::statements_applied(database, &record.statements);
 
     if group.waiting.is_empty() {
         group.before = before;

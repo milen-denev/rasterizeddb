@@ -1474,6 +1474,46 @@ async fn exists_over_a_select_without_from_answers_as_postgresql_does() {
     .expect("bounded");
 }
 
+/// `ALTER SEQUENCE … RESTART` and `DROP SEQUENCE` are undone by a ROLLBACK,
+/// their counters with them: both counted from 1 again after it. As
+/// PostgreSQL has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rolled_back_sequence_change_leaves_its_counter() {
+    let db = db().await;
+    let mut s = session(&db);
+    let one_of = |n: i64| vec![vec![Some(n.to_string())]];
+    for change in [
+        "ALTER SEQUENCE q RESTART",
+        "ALTER SEQUENCE q INCREMENT BY 10 RESTART WITH 1000",
+        "ALTER SEQUENCE q RENAME TO other",
+        "DROP SEQUENCE q",
+    ] {
+        ok(&db, &mut s, "CREATE SEQUENCE q").await;
+        for n in 1..=5 {
+            assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(n), "{change}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, change).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, "SELECT last_value FROM q").await, one_of(5), "{change}");
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(6), "{change}");
+        // To a savepoint, in a block that commits.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "SAVEPOINT a").await;
+        ok(&db, &mut s, change).await;
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(7), "{change}");
+        // And kept by a COMMIT.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE q RESTART WITH 50").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(50), "{change}");
+        ok(&db, &mut s, "DROP SEQUENCE q").await;
+        assert!(rows(&db, &mut s, "SELECT nextval('q')").await.is_err(), "{change}");
+    }
+}
+
 /// A sequence read as a relation is PostgreSQL's one row of `last_value`,
 /// `log_cnt` and `is_called` (42P01 here before), for a `CREATE SEQUENCE`
 /// one and a serial column's; a write to one is 42809. Every answer is

@@ -1341,6 +1341,9 @@ pub struct SessionCancel {
     /// A gateway opened the session, for a client of its own.
     #[cfg(feature = "sharding")]
     by_gateway: std::sync::atomic::AtomicBool,
+    /// ...whose login is kept to this shard: it has no other.
+    #[cfg(feature = "sharding")]
+    pinned: std::sync::atomic::AtomicBool,
     /// That client named this shard, by a route key of its own
     /// (`SET rdb.shard_named`).
     #[cfg(feature = "sharding")]
@@ -1424,6 +1427,8 @@ impl SessionCancel {
             #[cfg(feature = "sharding")]
             by_gateway: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
+            pinned: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "sharding")]
             named: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "sharding")]
             read_by: std::sync::Mutex::new(Default::default()),
@@ -1463,10 +1468,20 @@ impl SessionCancel {
         self.outer.as_deref().unwrap_or(self)
     }
 
-    /// The session is a gateway's, for a client of its own.
+    /// The session is a gateway's, for a client of its own. `pinned`: one
+    /// whose login is kept to this shard.
     #[cfg(feature = "sharding")]
-    pub(crate) fn opened_by_a_gateway(&self) {
+    pub(crate) fn opened_by_a_gateway(&self, pinned: bool) {
+        self.pinned.store(pinned, std::sync::atomic::Ordering::Release);
         self.by_gateway.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the session is a gateway's whose login may run on any shard.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn roams(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let c = self.connection();
+        c.by_gateway.load(Acquire) && !c.pinned.load(Acquire)
     }
 
     /// Whether the gateway's client named this shard itself.

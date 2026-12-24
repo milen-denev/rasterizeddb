@@ -696,6 +696,23 @@ pub(crate) fn begins_with_word(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| w.len() == n && t[..n].eq_ignore_ascii_case(w.as_bytes()))
 }
 
+/// `text` from its first word: past the white space and comments a tool puts
+/// before a statement. (A comment in a comment ends with the inner one, as
+/// `rasterizeddb_core`'s classifier reads it.)
+pub(crate) fn past_comments(text: &str) -> &str {
+    let mut t = text.trim_start();
+    loop {
+        let end = if t.starts_with("--") {
+            t.find('\n').map(|i| i + 1)
+        } else if t.starts_with("/*") {
+            t[2..].find("*/").map(|i| i + 4)
+        } else {
+            return t;
+        };
+        t = end.map_or("", |i| &t[i..]).trim_start();
+    }
+}
+
 /// The first words of every statement [`local_of`] tells apart.
 const LOCAL_HEADS: &[&str] =
     &["show", "begin", "start", "commit", "end", "rollback", "abort", "discard", "reset", "listen", "unlisten", "set"];
@@ -2971,7 +2988,12 @@ impl Session {
     /// in a failed block.
     async fn tell_named(&mut self, shard: u32) -> bool {
         let key = self.local_key.as_ref().or(self.route_key.as_ref()).filter(|_| self.login.pinned.is_none());
-        let named = key.is_some_and(|k| self.core.map().shard_of_block(k.block()) == shard);
+        let map = self.core.map();
+        // `fixed_shard`: the operator gave this gateway's clients one shard.
+        let named = match key {
+            Some(k) => map.shard_of_block(k.block()) == shard,
+            None => self.login.pinned.is_none() && self.core.shared.cfg.fixed_shard == Some(shard) && map.shards().len() > 1,
+        };
         if self.part.is_some() || self.txn.status == b'E' || self.vs.get(&shard).is_none_or(|vs| vs.named == named) {
             return true;
         }

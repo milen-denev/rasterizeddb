@@ -11,13 +11,15 @@
 //! one, against a newer shard: one before 1.2.10 does not tell the shard that
 //! its client named it, and DDL over a spread table's rows is refused then).
 //!
-//! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE.
+//! And what every shard runs on its own rows alone: DDL, VACUUM, TRUNCATE. And
+//! that no schema change reaches one of them alone, in a move of rows too.
 
 #![cfg(unix)]
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rasterizeddb_router::KeyFamily;
@@ -25,8 +27,23 @@ use rasterizeddb_router::key::{KeyValue, shard_block};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
+/// A port for a server this test starts, given once. Not one the system picks
+/// (`bind` to port 0): between that and the server's own bind the system may
+/// give the number again, to a test beside this one or to an outgoing
+/// connection. So below the numbers it gives, from a place of this process's
+/// own.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: AtomicUsize = AtomicUsize::new(0);
+    const FIRST: usize = 10_000;
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let end = range.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(32_768).max(FIRST + 5_000);
+    loop {
+        let n = std::process::id() as usize * 97 + GIVEN.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + n % (end - FIRST)) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn gateway_bin() -> PathBuf {
@@ -41,11 +58,22 @@ fn core_bin() -> Option<PathBuf> {
     beside.exists().then_some(beside)
 }
 
-fn wait_port(port: u16, what: &str) {
+/// Until `server` listens on every one of `ports`; fails at once when it ends.
+fn wait_ports(server: &mut Child, ports: &[u16], what: &str) {
     let deadline = Instant::now() + Duration::from_secs(120);
-    while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
-        assert!(Instant::now() < deadline, "{what} did not listen on {port}");
-        std::thread::sleep(Duration::from_millis(50));
+    for port in ports {
+        while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("{what} ended before it listened on {port}: {status}");
+            }
+            assert!(Instant::now() < deadline, "{what} did not listen on {port}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // One that cannot have a port of its own may listen on the others for a
+    // moment, and then ends.
+    if let Some(status) = server.try_wait().unwrap() {
+        panic!("{what} ended: {status}");
     }
 }
 
@@ -72,7 +100,10 @@ struct Cluster {
 
 impl Cluster {
     fn start(name: &str, core: &Path) -> Cluster {
-        let dir = std::env::temp_dir().join(format!("rdb-gw-schema-{name}-{}", std::process::id()));
+        // Several tests may start one of the same name at once.
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rdb-gw-schema-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ca_key = KeyPair::generate().unwrap();
@@ -119,8 +150,7 @@ impl Cluster {
             c.procs.push(child);
         }
         for n in 0..2 {
-            wait_port(links[n], "a shard");
-            wait_port(shards[n], "a shard's pgwire");
+            wait_ports(&mut c.procs[n], &[links[n], shards[n]], "a shard");
         }
         for (n, port) in gateways.iter().enumerate() {
             let conf = p(&format!("gw{n}.conf"));
@@ -140,7 +170,7 @@ impl Cluster {
                 .spawn()
                 .expect("the gateway");
             c.procs.push(child);
-            wait_port(*port, "a gateway");
+            wait_ports(c.procs.last_mut().unwrap(), &[*port], "a gateway");
         }
         c
     }
@@ -514,9 +544,11 @@ async fn every_shard_runs_a_schema_change_on_its_own_rows() {
     ];
     let refused = |got: String| got.starts_with("ERROR RDB02").then(|| "RDB02".to_string()).unwrap_or(got);
     for sql in unasked {
-        let got = refused(simple(&reader, sql).await);
+        // Several statements are not sent at all, as one alone is not.
+        let want = if sql.starts_with("BEGIN") { "ERROR 0A000" } else { "ERROR RDB02" };
+        let got = simple(&reader, sql).await;
         let _ = reader.simple_query("ROLLBACK").await;
-        r.check(&format!("{sql}, through a gateway"), got, "RDB02");
+        r.check(&format!("{sql}, through a gateway"), got.chars().take(11).collect(), want);
     }
     for sql in ["DO $$ BEGIN TRUNCATE part; END $$", "SELECT empty_part()"] {
         let got = match reader.execute(sql, &[]).await {
@@ -578,6 +610,19 @@ async fn every_shard_runs_a_schema_change_on_its_own_rows() {
         r.check(&format!("a new SERIAL column, connection {i}"), got.chars().take(11).collect(), "ERROR 0A000");
     }
 
+    // RESTART IDENTITY of a serial column added later: each shard counts
+    // from the start of its own values again.
+    let numbers = "SELECT num FROM part ORDER BY num";
+    let first = r.held(numbers).await;
+    let row = |k: i64| format!("INSERT INTO part (id, v, n) VALUES ({k}, 1, 1)");
+    r.ddl("TRUNCATE part RESTART IDENTITY").await;
+    for k in &keys {
+        reader.simple_query(&row(*k)).await.unwrap();
+    }
+    let again = r.held(numbers).await;
+    let least = |all: &[String]| all.iter().map(|one| one.split(';').next().unwrap_or_default().to_string()).collect::<Vec<_>>().join(",");
+    r.check("the numbers after RESTART IDENTITY", least(&again), &least(&first));
+
     // Emptied on one shard, the other's rows stay until it is asked too.
     let here = keys.iter().filter(|k| shard_of(**k) == 0).count();
     r.ddl[0].simple_query("TRUNCATE part").await.unwrap();
@@ -593,6 +638,181 @@ async fn every_shard_runs_a_schema_change_on_its_own_rows() {
     let got = simple(&reader, "SELECT count(*), sum(made) FROM part").await;
     r.check("the rows written after it", got, "8|16");
 
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
+}
+
+/// A schema change that touches no rows, which a gateway would take to one
+/// shard: in a block, a function, a request of several statements, behind a
+/// comment. Refused, and nothing changed; a temporary table is the session's
+/// own, and a client that names the shard, or is connected to it, is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_schema_change_reaches_one_shard_alone() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    let c = connect(r.cluster.gateways[0]).await;
+    r.ddl("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, s TEXT) PARTITION BY HASH (id)").await;
+    r.ddl("CREATE TABLE home (id BIGINT PRIMARY KEY, v INT)").await;
+    r.ddl("CREATE TABLE ref (id BIGINT PRIMARY KEY, v INT)").await;
+    r.ddl("SHARD REFERENCE TABLE ref").await;
+    r.ddl("CREATE ROLE reader").await;
+    r.ddl("CREATE FUNCTION made() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE one (id INT); RETURN 1; END $$").await;
+    let keys: Vec<i64> = (1..=8).collect();
+    for k in &keys {
+        c.simple_query(&format!("INSERT INTO t (id, v) VALUES ({k}, {k})")).await.unwrap();
+    }
+    let schema = "SELECT string_agg(table_name || '.' || column_name || coalesce(column_default, ''), ',' ORDER BY table_name, column_name) \
+                  FROM information_schema.columns WHERE table_schema = 'public'";
+    let before = r.held(schema).await;
+    let refused = |got: String| match got.get(..11) {
+        Some("ERROR RDB02" | "ERROR 0A000") => "refused".to_string(),
+        _ => got,
+    };
+    let changes = [
+        "ALTER TABLE t DROP COLUMN s",
+        "ALTER TABLE t ALTER COLUMN v SET DEFAULT 5",
+        "ALTER TABLE home RENAME COLUMN v TO w",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE TABLE one (id INT)",
+        "CREATE TABLE one AS SELECT 1 AS x",
+        "DROP TABLE home",
+        "CREATE VIEW one AS SELECT 1 AS x",
+        "CREATE SEQUENCE one",
+        "CREATE FUNCTION one() RETURNS INT LANGUAGE sql AS 'SELECT 1'",
+        "GRANT SELECT ON home TO reader",
+        "TRUNCATE ref",
+    ];
+    for sql in changes {
+        for asked in [
+            format!("BEGIN; {sql}; COMMIT"),
+            format!("SELECT 1; {sql}"),
+            format!("DO $x$ BEGIN {sql}; END $x$"),
+        ] {
+            let got = refused(simple(&c, &asked).await);
+            let _ = c.simple_query("ROLLBACK").await;
+            r.check(&asked, got, "refused");
+        }
+    }
+    for sql in ["SELECT made()", "/* v2 */ CREATE TABLE one (id INT)", "-- v2\nDROP TABLE home", "SELECT 1 AS x INTO one", "SELECT id INTO one FROM t"] {
+        let got = refused(simple(&c, sql).await);
+        r.check(sql, got, "refused");
+    }
+    let after = r.held(schema).await;
+    r.check("the shards' schemas after what was refused", after.join(";"), &before.join(";"));
+
+    // A write beside reads is not fanned out as a read.
+    for sql in ["SELECT 1; TRUNCATE t", "SELECT 1; UPDATE t SET v = 0", "SELECT id FROM t; DELETE FROM t", "INSERT INTO ref VALUES (1, 1); SELECT 1"] {
+        let got = refused(simple(&c, sql).await);
+        r.check(sql, got, "refused");
+    }
+    let got = simple(&c, "SELECT count(*), sum(v) FROM t").await;
+    r.check("the rows after what was refused", got, "8|36");
+
+    // The session's own.
+    for sql in [
+        "BEGIN; CREATE TEMP TABLE tmp (id INT); ALTER TABLE tmp ADD COLUMN v INT; CREATE INDEX tmp_v ON tmp (v); INSERT INTO tmp VALUES (1, 2); COMMIT",
+        "DO $$ BEGIN CREATE TEMP TABLE tmp2 AS SELECT 1 AS x; DROP TABLE tmp2; END $$",
+        "BEGIN; TRUNCATE tmp; DROP TABLE tmp; COMMIT",
+    ] {
+        let got = simple(&c, sql).await;
+        r.check(sql, got, "");
+    }
+
+    // One that says which shard, and one that is there.
+    let key = |shard: usize| keys.iter().find(|k| shard_of(**k) == shard).unwrap();
+    c.simple_query(&format!("SET rdb.route_key = {}", key(1))).await.unwrap();
+    let got = simple(&c, "DO $$ BEGIN CREATE TABLE named (id INT); END $$").await;
+    r.check("a DO block with a route key", got, "");
+    let got = simple(&r.ddl[1], "BEGIN; CREATE TABLE named (id INT); COMMIT").await;
+    r.check("several statements on the shard itself", got, "");
+    let got = r.held("SELECT to_regclass('named') IS NOT NULL").await.join(",");
+    r.check("the table on both", got, "t,t");
+
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
+}
+
+/// A rewrite and a TRUNCATE at each step of a range's move from shard 0 to
+/// shard 1, as `rdb-shard` runs it: done whole or refused whole on each
+/// shard, and right on both once what was refused is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_while_a_range_moves_is_whole_or_refused() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(Way::Direct, &core).await;
+    let reader = connect(r.cluster.gateways[0]).await;
+    const LO: u64 = 0x4000_0000_0000;
+    const HI: u64 = 0x8000_0000_0000;
+    let block = |k: i64| shard_block(KeyValue::Int(k as i128), KeyFamily::Integer).unwrap();
+    let keys: Vec<i64> = (1..=16).collect();
+    let moving: Vec<i64> = keys.iter().copied().filter(|k| (LO..HI).contains(&block(*k))).collect();
+    assert!(!moving.is_empty() && keys.iter().any(|k| block(*k) < LO) && keys.iter().any(|k| block(*k) >= HI));
+    let steps = ["fenced", "copied", "map on the destination", "map on the source", "given", "unfenced"];
+    for i in 0..steps.len() {
+        for t in ["rewritten", "emptied"] {
+            r.ddl(&format!("CREATE TABLE {t}{i} (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)")).await;
+            for k in &keys {
+                reader.simple_query(&format!("INSERT INTO {t}{i} (id, v) VALUES ({k}, {k})")).await.unwrap();
+            }
+        }
+    }
+    // (`Run::ddl`'s connections: the destination, then the source.)
+    let map = std::fs::read_to_string(r.cluster.dir.join("cluster.map")).unwrap();
+    let map = map.replace("epoch 1", "epoch 2").replace(&format!("range {HI:#x} 1"), &format!("range {LO:#x} 1"));
+    let range = format!("RANGE {LO:#x} {HI:#x}");
+    let mut again: Vec<(usize, usize, String)> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        match i {
+            0 => _ = r.ddl[1].simple_query(&format!("SHARD FENCE {range}")).await.unwrap(),
+            1 => {
+                r.ddl[0].simple_query(&format!("SHARD TAKE {range}")).await.unwrap();
+                for later in 1..steps.len() {
+                    for t in ["rewritten", "emptied"] {
+                        for k in &moving {
+                            r.ddl[0].simple_query(&format!("INSERT INTO {t}{later} (id, v) VALUES ({k}, {k})")).await.unwrap();
+                        }
+                    }
+                }
+            }
+            2 => _ = r.ddl[0].simple_query(&format!("SHARD MAP INSTALL '{map}'")).await.unwrap(),
+            3 => _ = r.ddl[1].simple_query(&format!("SHARD MAP INSTALL '{map}'")).await.unwrap(),
+            4 => _ = r.ddl[1].simple_query(&format!("SHARD GIVE {range}")).await.unwrap(),
+            _ => _ = r.ddl[1].simple_query(&format!("SHARD UNFENCE {range}")).await.unwrap(),
+        }
+        for sql in [format!("ALTER TABLE rewritten{i} ALTER COLUMN v TYPE TEXT USING (v::text || 'x')"), format!("TRUNCATE emptied{i}")] {
+            let got = simple(&r.ddl[0], &sql).await;
+            r.check(&format!("{step}: {sql}, destination"), got, "");
+            let got = simple(&r.ddl[1], &sql).await;
+            // Refused for as long as the source holds rows it is to give up,
+            // and as something to try again while it is fenced.
+            let want = ["ERROR 57P03", "ERROR 57P03", "ERROR 57P03", "ERROR RDB02", "", ""][i];
+            r.check(&format!("{step}: {sql}, source"), got.chars().take(11).collect(), want);
+            if !want.is_empty() {
+                again.push((i, 1, sql));
+            }
+        }
+    }
+    for (i, n, sql) in again {
+        let got = simple(&r.ddl[n], &sql).await;
+        r.check(&format!("{sql} again after the move ({})", steps[i]), got, "");
+    }
+    // The first step's rows were never copied: the test left them out, as a
+    // move does that finds the two schemas differ.
+    let rows = keys.iter().map(|k| format!("{k}|{k}x")).collect::<Vec<_>>().join(";");
+    let mut ids = Vec::new();
+    for i in 1..steps.len() {
+        ids.push(simple(&reader, &format!("SELECT id, v FROM rewritten{i} ORDER BY id")).await);
+        ids.push(simple(&reader, &format!("SELECT count(*) FROM emptied{i}")).await);
+    }
+    for (n, got) in ids.into_iter().enumerate() {
+        let what = format!("{}, {}", steps[n / 2 + 1], if n % 2 == 0 { "rewritten" } else { "emptied" });
+        r.check(&format!("the rows after the move: {what}"), got, if n % 2 == 0 { &rows } else { "0" });
+    }
     let shown = r.problems.join("\n  ");
     assert!(r.problems.is_empty(), "{} wrong:\n  {shown}", r.problems.len());
 }

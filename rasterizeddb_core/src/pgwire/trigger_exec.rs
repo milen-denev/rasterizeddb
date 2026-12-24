@@ -1460,6 +1460,10 @@ fn body_refusal(
             return Some((code.to_string(), message.to_string()));
         }
     }
+    #[cfg(feature = "sharding")]
+    if let Some((code, message)) = super::one_shard::refusal(database, state, text) {
+        return Some((code.to_string(), message));
+    }
     // Most of a body is reads and writes, and a trigger's runs for each row.
     let first = first_word(text);
     if !triggers::is_utility(first)
@@ -3385,6 +3389,9 @@ async fn default_value(
             // does, or it hands out their ids again.
             if let Some(name) = crate::core::rql::sequence::parse_nextval(&d.expression) {
                 crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+                if crate::core::rql::sequence::any_changed() {
+                    Box::pin(crate::core::rql::sequence_catalog::wait_until_free(database, &name, tx)).await?;
+                }
                 Box::pin(crate::core::rql::executor::ready_sequence(database, &name, tx)).await?;
             }
             // One that reads a table, in this transaction, for this row.

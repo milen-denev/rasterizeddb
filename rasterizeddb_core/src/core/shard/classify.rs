@@ -18,7 +18,8 @@
 //! a multi-row or `INSERT … SELECT` insert) that mentions a partitioned
 //! table is `NeedsKey`; DDL is `NeedsKey` too, since cluster DDL runs from
 //! the operator tool (B1a.10), never through the gateway. A shape that
-//! touches only plain tables is `Home`.
+//! touches only plain tables is `Home`. A request of several statements is
+//! judged by all of them ([`several`]).
 
 use rasterizeddb_router::KeyFamily;
 use rasterizeddb_router::key::{KeyValue, shard_block};
@@ -31,6 +32,85 @@ use crate::core::sql_scan::{skip_comment, skip_quoted};
 
 /// The template for `text` (module docs).
 pub fn classify(database: &Database, source: Source, text: &str) -> RouteTemplate {
+    // One shard has it all: nothing in a request can miss another.
+    if database.held_whole() || super::map_state::current().is_some_and(|m| m.map.shards().len() < 2) {
+        return classify_one(database, source, text);
+    }
+    // (A comment before it is no word of a statement.)
+    let text = crate::core::sql_scan::after_leading_comments(text);
+    let whole = match super::ddl::changes_schema(text) {
+        // `SELECT … INTO t`, `EXPLAIN ANALYZE CREATE TABLE …`, `SHARD
+        // REFERENCE TABLE t` too, which do not begin as one.
+        true => RouteTemplate::NeedsKey,
+        false => classify_one(database, source, text),
+    };
+    if source == Source::Shape && text.trim_end().trim_end_matches(';').contains(';') {
+        let statements = crate::pgwire::split_statements(text);
+        if statements.len() > 1 {
+            return several(database, &statements, whole);
+        }
+    }
+    whole
+}
+
+/// The template of a request of several statements, whose text read as one
+/// is `whole`. Reads alone are what `whole` says.
+///
+/// With a write among them it is a write. A fan-out merges the answers of one
+/// statement, and a read's runs on each shard for itself: a write in one was
+/// neither asked for (`unrouted_writes`) nor done everywhere or nowhere. So it
+/// fans out only when every statement would, alone, as the same write. A write
+/// that every shard has to make is not sent to one shard either, as a
+/// `BEGIN; …; COMMIT` is.
+fn several(database: &Database, statements: &[String], whole: RouteTemplate) -> RouteTemplate {
+    let mut writes = false;
+    let mut on_every_shard = false;
+    let mut alike = true;
+    for s in statements {
+        let s = crate::core::sql_scan::after_leading_comments(s);
+        let schema = super::ddl::changes_schema(s);
+        if !schema && !is_write(s) {
+            alike = false;
+            continue;
+        }
+        writes = true;
+        let spread = !schema && matches!(classify_inner(database, Source::Shape, s), RouteTemplate::FanOut { writes: true, .. });
+        alike &= spread;
+        // Of a table every shard holds: DDL, `TRUNCATE`, `VACUUM`. That of
+        // any other is the shard's to judge, which knows the temporary ones.
+        on_every_shard |= spread || (names_no_row(s) && words(s).iter().any(|w| on_all_shards(database, w)));
+    }
+    match whole {
+        whole if !writes => whole,
+        RouteTemplate::FanOut { writes: true, .. } if alike => whole,
+        RouteTemplate::FanOut { .. } | RouteTemplate::Gather { .. } | RouteTemplate::Broadcast { .. } => RouteTemplate::NeedsKey,
+        _ if on_every_shard => RouteTemplate::NeedsKey,
+        whole => whole,
+    }
+}
+
+/// Whether `s` writes, by its first word.
+fn is_write(s: &str) -> bool {
+    matches!(first_word(s).as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY")
+        || names_no_row(s)
+        || (first_word(s) == "WITH" && words(s).iter().any(|w| matches!(w.as_str(), "insert" | "update" | "delete" | "merge")))
+}
+
+/// Whether `s` is about whole tables: no `WHERE` of its could name a shard.
+fn names_no_row(s: &str) -> bool {
+    matches!(first_word(s).as_str(), "TRUNCATE" | "VACUUM" | "REINDEX" | "CLUSTER" | "REFRESH" | "IMPORT") || super::ddl::changes_schema(s)
+}
+
+/// Whether every shard holds `table`, or a part of it.
+fn on_all_shards(database: &Database, table: &str) -> bool {
+    match database.relation(table) {
+        Some(Relation::Partitioned(_)) => true,
+        Some(Relation::Plain(_)) => super::reference::is_reference(&database.name, table),
+        None => false,
+    }
+}
+
+fn classify_one(database: &Database, source: Source, text: &str) -> RouteTemplate {
     match classify_inner(database, source, text) {
         RouteTemplate::Slot { index, family } if source == Source::Parse => RouteTemplate::Param { index, family },
         // A read refused for want of one key is gathered instead (B4.5):
@@ -882,6 +962,56 @@ mod prepared_shape_tests {
             classify(&db, Source::Parse, "DECLARE c CURSOR FOR SELECT v FROM orders WHERE id = $1"),
             RouteTemplate::Param { .. }
         ));
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+}
+
+#[cfg(test)]
+mod several_tests {
+    use super::*;
+    use crate::core::rql::lexer_s1::recognize_query_purpose;
+
+    /// A request with a write in it is a write; reads alone are what they
+    /// were; a comment is no word of a statement.
+    #[tokio::test]
+    async fn a_request_with_a_write_is_judged_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = crate::MAX_PERMITS_THREADS.set(4);
+        let _ = crate::BATCH_SIZE.set(512);
+        let db = rclite::Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "c").await);
+        for sql in [
+            "CREATE TABLE m (id INT PRIMARY KEY, v INT) PARTITION BY HASH (id)",
+            "CREATE TABLE m2 (id INT PRIMARY KEY, v INT) PARTITION BY HASH (id)",
+            "CREATE TABLE plain (id INT PRIMARY KEY, v INT)",
+        ] {
+            let out = crate::core::rql::executor::execute(recognize_query_purpose(sql).unwrap(), db.clone()).await;
+            assert!(out.first().is_some_and(|b| *b != 3), "{}", String::from_utf8_lossy(&out));
+        }
+        let c = |sql: &str| classify(&db, Source::Shape, sql);
+        for sql in [
+            "SELECT 1; TRUNCATE m",
+            "SELECT 1; UPDATE m SET v = 1",
+            "SELECT id FROM m; DELETE FROM m2",
+            "UPDATE m SET v = 1; SELECT 1",
+            "BEGIN; TRUNCATE m; COMMIT",
+            "BEGIN; ALTER TABLE m ADD COLUMN w INT; COMMIT",
+            "/* v2 */ CREATE TABLE n (id INT)",
+            "SELECT 1 AS x INTO n",
+            "SELECT id INTO n FROM m",
+            "WITH a AS (SELECT 1 AS x) SELECT * INTO n FROM a",
+            "EXPLAIN ANALYZE CREATE TABLE n AS SELECT 1 AS x",
+        ] {
+            assert_eq!(c(sql), RouteTemplate::NeedsKey, "{sql}");
+        }
+        assert!(matches!(c("UPDATE m SET v = 1; UPDATE m2 SET v = 2"), RouteTemplate::FanOut { writes: true, .. }));
+        for sql in ["SELECT id FROM m; SELECT id FROM m2", "SELECT 1; SELECT id FROM m", "SELECT 1; SELECT 2"] {
+            assert_eq!(c(sql), classify_one(&db, Source::Shape, sql), "{sql}");
+        }
+        for sql in ["SELECT 1; INSERT INTO plain VALUES (1, 1)", "BEGIN; TRUNCATE plain; COMMIT", "SELECT 1; CREATE TEMP TABLE t (id INT)", "SELECT 1 AS x INTO TEMP t"] {
+            assert_eq!(c(sql), RouteTemplate::Home, "{sql}");
+        }
+        assert!(matches!(c("/* c */ SELECT v FROM m WHERE id = $1"), RouteTemplate::Slot { .. }));
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
     }

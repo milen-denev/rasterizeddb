@@ -302,6 +302,13 @@ impl Database {
                 return Err(in_use());
             }
         }
+        // As its COMMIT would be: the COMMIT PREPARED is not to fail for the
+        // ids it took. (Those another leader gives while it is prepared are
+        // not held against it.)
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::rql::sequence_catalog::drew_before_others(self.id, tx) {
+            return Err(crate::core::rql::sequence_catalog::IDS_REPEAT.to_string());
+        }
         // The rows first, on every location, then the outcome.
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
