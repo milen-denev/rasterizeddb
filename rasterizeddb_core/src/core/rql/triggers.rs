@@ -695,7 +695,8 @@ pub enum PlStmt {
     Block { body: Vec<PlStmt>, handlers: Vec<(Vec<String>, Vec<PlStmt>)> },
     /// `FOR target IN <query> LOOP … END LOOP`: `target` a record, a scalar
     /// or several scalars. `dynamic`: the query is `EXECUTE <expression>`.
-    ForQuery { targets: Vec<String>, query: String, dynamic: bool, body: Vec<PlStmt> },
+    /// `array`: the one whose elements a `FOREACH` without `SLICE` goes over.
+    ForQuery { targets: Vec<String>, query: String, dynamic: bool, array: Option<String>, body: Vec<PlStmt> },
     /// `FOR i IN [REVERSE] a .. b [BY step] LOOP … END LOOP`.
     ForRange { var: String, from: String, to: String, step: Option<String>, reverse: bool, body: Vec<PlStmt> },
     /// `WHILE cond LOOP … END LOOP`; a bare `LOOP` has no condition.
@@ -1031,7 +1032,7 @@ fn for_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refu
         _ => (source.to_string(), false),
     };
     let body = loop_body(body_tail, items, at)?;
-    Ok(PlStmt::ForQuery { targets, query, dynamic, body })
+    Ok(PlStmt::ForQuery { targets, query, dynamic, array: None, body })
 }
 
 /// How the query of a `FOREACH … SLICE n` loop starts ([`foreach_loop`]).
@@ -1070,7 +1071,7 @@ fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, 
         0 => format!("SELECT unnest({array})"),
         n => format!("{SLICES}{array}, {n}))"),
     };
-    Ok(PlStmt::ForQuery { targets, query, dynamic: false, body })
+    Ok(PlStmt::ForQuery { targets, query, dynamic: false, array: (slice == 0).then(|| array.to_string()), body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and
@@ -1670,6 +1671,7 @@ mod tests {
             targets: vec!["x".into()],
             query: format!("{SLICES}a, 1))"),
             dynamic: false,
+            array: None,
             body: vec![PlStmt::Null],
         }]);
         let refused = parse_plpgsql("BEGIN FOREACH x SLICE n IN ARRAY a LOOP NULL; END LOOP; END");
@@ -1731,10 +1733,11 @@ mod tests {
                 targets: vec!["r".into()],
                 query: "SELECT a, 'LOOP; x' AS b FROM t WHERE a IN (SELECT 1)".into(),
                 dynamic: false,
+                array: None,
                 body: vec![PlStmt::Leave { exit: false, when: Some("r.a IS NULL".into()) }, PlStmt::Leave { exit: true, when: None }],
             },
             PlStmt::ForRange { var: "i".into(), from: "10".into(), to: "1".into(), step: Some("2".into()), reverse: true, body: null() },
-            PlStmt::ForQuery { targets: vec!["k".into(), "v".into()], query: "'SELECT 1, 2'".into(), dynamic: true, body: null() },
+            PlStmt::ForQuery { targets: vec!["k".into(), "v".into()], query: "'SELECT 1, 2'".into(), dynamic: true, array: None, body: null() },
             PlStmt::While { cond: Some("n < 3".into()), body: vec![PlStmt::Assign { target: "n".into(), expr: "n + 1".into() }] },
             PlStmt::While { cond: None, body: vec![PlStmt::Leave { exit: true, when: Some("n > 9".into()) }] },
         ]);

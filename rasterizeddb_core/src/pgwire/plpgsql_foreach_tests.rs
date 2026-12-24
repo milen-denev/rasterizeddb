@@ -87,3 +87,21 @@ async fn foreach_slice_walks_the_parts_of_an_array() {
         assert!(e.contains(message), "{e}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreach_refuses_a_null_and_an_array_to_put_an_element_in() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (declared, array, message) in [
+        ("x int; a int[]", "a", "FOREACH expression must not be null"),
+        ("x int; a int[]", "NULL::int[]", "FOREACH expression must not be null"),
+        ("x int[]; a int[] := '{1,2}'", "a", "FOREACH loop variable must not be of an array type"),
+    ] {
+        let sql = format!("DO $$ DECLARE {declared}; BEGIN FOREACH x IN ARRAY {array} LOOP NULL; END LOOP; END $$");
+        let e = send(&db, &mut s, &sql).await.expect_err(message);
+        assert!(e.contains(message), "{e}");
+    }
+    // An empty array is no NULL, and a query of the same text no FOREACH.
+    ok(&db, &mut s, "DO $$ DECLARE x int; a int[] := '{}'; BEGIN FOREACH x IN ARRAY a LOOP RAISE 'never'; END LOOP; END $$").await;
+    ok(&db, &mut s, "DO $$ DECLARE x int; a int[]; BEGIN FOR x IN SELECT unnest(a) LOOP RAISE 'never'; END LOOP; END $$").await;
+}

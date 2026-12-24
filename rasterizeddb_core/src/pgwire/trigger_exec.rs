@@ -1293,7 +1293,8 @@ async fn run_statements(
                     other => return Ok(other),
                 }
             }
-            PlStmt::ForQuery { targets, query: source, dynamic, body } => {
+            PlStmt::ForQuery { targets, query: source, dynamic, array, body } => {
+                let holds_arrays = |ty: &str| ty.trim_end().ends_with(']') || ty.to_ascii_lowercase().contains(" array");
                 let sql = if *dynamic {
                     let run = match Box::pin(trigger_records::dynamic(database, state, ctx, source, new.as_ref(), old.as_ref(), vars)).await? {
                         Ok(run) => run,
@@ -1310,7 +1311,7 @@ async fn run_statements(
                 } else {
                     // A part of an array would be taken by a text variable.
                     let into = vars.iter().rfind(|(name, _, _)| source.starts_with(triggers::SLICES) && targets.first() == Some(name));
-                    if into.is_some_and(|(_, ty, _)| !ty.trim_end().ends_with(']') && !ty.to_ascii_lowercase().contains(" array")) {
+                    if into.is_some_and(|(_, ty, _)| !holds_arrays(ty)) {
                         let message = "FOREACH ... SLICE loop variable must be of an array type";
                         return Ok(Err(("42804".into(), message.into())));
                     }
@@ -1330,6 +1331,26 @@ async fn run_statements(
                     Err(e) => return Ok(Err(failure(e))),
                 };
                 let any = !found.rows.is_empty();
+                if let Some(array) = array {
+                    // No element: a NULL is told from an empty array. (Not of
+                    // a call, which would run twice.)
+                    if !any && !array.contains('(') {
+                        let asked = match substitute(&format!("SELECT ({array}) IS NULL"), ctx, new.as_ref(), old.as_ref(), vars) {
+                            Ok(asked) => asked,
+                            Err(e) => return Ok(Err(e)),
+                        };
+                        let null = match Box::pin(query_as_caller(database, state, &asked, &[])).await? {
+                            Ok(null) => null,
+                            Err(e) => return Ok(Err(failure(e))),
+                        };
+                        if null.rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()) == Some("t") {
+                            return Ok(Err(("22004".into(), "FOREACH expression must not be null".into())));
+                        }
+                    }
+                    if vars.iter().rfind(|(name, _, _)| targets.first() == Some(name)).is_some_and(|(_, ty, _)| holds_arrays(ty)) {
+                        return Ok(Err(("42804".into(), "FOREACH loop variable must not be of an array type".into())));
+                    }
+                }
                 for row in found.rows {
                     let placed =
                         trigger_records::place_row(database, state, ctx, new, vars, targets, &found.names, &found.types, Some(row));
