@@ -878,6 +878,13 @@ pub(super) async fn default_refusal(
     {
         return refuse("42804", &format!("column \"{column}\" is of type {to} but default expression is of type {from}"));
     }
+    // (An enum's column is one of text here, under a check of its labels.)
+    if let Some((table, own)) = &own
+        && let Some(under) = database.schema_view(table)
+        && let Some(message) = crate::core::rql::user_types::refused_default(under.schema(), own, value)
+    {
+        return refuse("22P02", &message);
+    }
     // A constant alone is read as the column's type now, as PostgreSQL reads
     // it, and not by the first INSERT that takes it.
     if !is_constant(value) {
