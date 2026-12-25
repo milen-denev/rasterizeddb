@@ -145,6 +145,30 @@ impl std::fmt::Debug for SwapHold {
     }
 }
 
+/// The renames of blocks whose undo is running, by the database and the
+/// block, as [`renames`] has them: their steps are out of the block by then.
+static UNDOING: parking_lot::Mutex<Vec<(u64, TxId, String, String)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Keeps a block's renames in [`UNDOING`] until its undo is over.
+struct Undoing(u64, TxId);
+
+impl Drop for Undoing {
+    fn drop(&mut self) {
+        UNDOING.lock().retain(|(database, root, ..)| (*database, *root) != (self.0, self.1));
+    }
+}
+
+/// What `steps` renamed: the name before, and the one it ended with.
+fn renames(steps: &[Step]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for step in steps {
+        let Undo::Renamed { from, to } = &step.undo else { continue };
+        out.iter_mut().filter(|(_, last)| last == from).for_each(|(_, last)| last.clone_from(to));
+        out.push((from.clone(), to.clone()));
+    }
+    out
+}
+
 /// The hidden name a dropped table is set aside under when the block
 /// creates a table of its name: `__txd_<tx>_<seq>`, which the catalogue views
 /// do not list (a `__` name is the engine's own).
@@ -986,6 +1010,31 @@ impl Database {
         self.block_ddl.iter().any(|steps| Some(*steps.key()) != root && !steps.value().is_empty())
     }
 
+    /// The renames of every block that has not ended, or whose undo is
+    /// running: the table has its name before for everybody else.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn renames_in_blocks(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for steps in self.block_ddl.iter() {
+            out.extend(renames(steps.value()));
+        }
+        // After the blocks: a step is here before it is out of its block.
+        let undoing = UNDOING.lock();
+        out.extend(undoing.iter().filter(|(database, ..)| *database == self.id).map(|(_, _, from, to)| (from.clone(), to.clone())));
+        out
+    }
+
+    /// Notes the renames among block `root`'s steps past `keep`, which are to
+    /// be undone, before they are taken out of it.
+    fn undoing(&self, root: TxId, keep: usize) -> Option<Undoing> {
+        let renamed = self.block_ddl.get(&root).map(|steps| renames(steps.get(keep..).unwrap_or_default()))?;
+        if renamed.is_empty() {
+            return None;
+        }
+        UNDOING.lock().extend(renamed.into_iter().map(|(from, to)| (self.id, root, from, to)));
+        Some(Undoing(self.id, root))
+    }
+
     /// The tables block `root` has a deferred drop pending for.
     pub(crate) fn block_drops_pending(&self, root: TxId) -> Vec<String> {
         self.block_ddl.get(&root).map_or_else(Vec::new, |steps| {
@@ -1167,6 +1216,7 @@ impl Database {
         if let Some(dir) = &self.location {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), false);
         }
+        let _undoing = self.undoing(root, 0);
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
         // Boxed, here and in `block_ddl_rollback_to`: undoing a step reopens
         // tables, and that future (12 KB) held inline was part of every
@@ -1235,6 +1285,7 @@ impl Database {
     /// block's ROLLBACK, or the next open, tries them again; the caller must
     /// not let the block commit over them.
     pub(crate) async fn block_ddl_rollback_to(&self, root: TxId, keep: usize) -> Result<(), String> {
+        let _undoing = self.undoing(root, keep);
         let undone = match self.block_ddl.get_mut(&root) {
             Some(mut steps) if steps.len() > keep => steps.split_off(keep),
             _ => return Ok(()),

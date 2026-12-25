@@ -1276,12 +1276,60 @@ impl Model {
             .or_else(|| self.index(oid).map(|(_, i)| i.name.clone()))
     }
 
+    /// What was called `from`, and what is called after it, before a block
+    /// that has not ended renamed it `to`: the type (`regclass`, `regtype`)
+    /// and the oid of each, with its name as that type shows it.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn names_before(&self, from: &str, to: &str) -> Vec<((&'static str, i64), String)> {
+        use crate::core::rql::reg_casts::regclass_text;
+        let mut out = names_of_table(from);
+        let to_oid = oid_of(to);
+        let Some(rel) = self.rels.iter().find(|r| r.oid == to_oid) else { return out };
+        // `t_pkey` and `t_id_seq` follow the table.
+        let followed = |name: &str| name.strip_prefix(&*rel.name).filter(|rest| rest.starts_with('_')).map(|rest| format!("{from}{rest}"));
+        for index in &rel.indexes {
+            for name in std::iter::once(index.name.clone()).chain(followed(&index.name)) {
+                out.push((("regclass", index_oid(from, &name)), regclass_text(&name)));
+            }
+        }
+        for name in self.sequences.iter().filter_map(|s| followed(&s.name)) {
+            out.push((("regclass", oid_of(&name)), regclass_text(&name)));
+        }
+        out
+    }
+
+    /// The same of those of `tables` it does not list, which it was read
+    /// without.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn names_since(&self, tables: &[String]) -> Vec<((&'static str, i64), String)> {
+        let listed: std::collections::HashSet<i64> = self.listed().map(|r| r.oid).collect();
+        let since = |name: &&String| !crate::core::rql::catalog_views::is_internal(name) && !listed.contains(&oid_of(name));
+        tables.iter().filter(since).flat_map(|name| names_of_table(name)).collect()
+    }
+
     fn role_name(&self, oid: i64) -> Option<String> {
         self.roles
             .iter()
             .find(|r| r.oid == oid)
             .map(|r| r.name.clone())
     }
+}
+
+/// The oids of the table `name`, of its row's type and of the array of that,
+/// each with its name as `regclass` and `regtype` show it. None for one of
+/// the engine's own.
+#[cfg(feature = "logical_replication")]
+fn names_of_table(name: &str) -> Vec<((&'static str, i64), String)> {
+    use crate::core::rql::{reg_casts, user_types};
+    if crate::core::rql::catalog_views::is_internal(name) {
+        return Vec::new();
+    }
+    let (row, shown) = (user_types::oid_of(name), user_types::display_name(name));
+    vec![
+        (("regclass", oid_of(name)), reg_casts::regclass_text(name)),
+        (("regtype", row + 1), format!("{shown}[]")),
+        (("regtype", row), shown),
+    ]
 }
 
 /// A publication's oid.
@@ -3220,7 +3268,12 @@ pub fn collation_name(oid: i64) -> String {
 
 /// `oid::regrole` as text, the number for an oid of no role.
 pub fn role_shown(oid: i64) -> String {
-    match lookup().and_then(|model| model.role_name(oid)) {
+    role_text(oid, lookup().and_then(|model| model.role_name(oid)))
+}
+
+/// [`role_shown`] of the role called `name`, `None` for an oid of no role.
+pub(crate) fn role_text(oid: i64, name: Option<String>) -> String {
+    match name {
         Some(name) => crate::core::rql::reg_casts::regclass_text(&name),
         None if oid == 0 => "-".to_string(),
         None => oid.to_string(),
@@ -3236,6 +3289,30 @@ pub fn namespace_shown(oid: i64) -> String {
         NS_INFORMATION_SCHEMA => "information_schema".to_string(),
         other => other.to_string(),
     }
+}
+
+/// `oid::regtype` as text, `-` for 0 and the number for an oid no type has.
+pub fn regtype_name(oid: i64) -> String {
+    match oid {
+        0 => "-".to_string(),
+        _ => format_type(oid, None).unwrap_or_else(|| oid.to_string()),
+    }
+}
+
+/// `oid` as a column of the type `ty`, one of
+/// `type_modifier::REG_COLUMN_TYPES`, shows it: what a `SELECT` of the column
+/// calls, for who gives out rows without one. `Err` where no model is there to
+/// read a function's name by.
+#[cfg(feature = "logical_replication")]
+pub(crate) fn reg_shown(ty: &str, oid: i64) -> Result<String, String> {
+    Ok(match ty {
+        "regclass" => regclass_name(oid),
+        "regtype" => regtype_name(oid),
+        "regproc" | "regprocedure" => return routine_name(oid, ty == "regprocedure"),
+        "regrole" => role_shown(oid),
+        "regnamespace" => namespace_shown(oid),
+        _ => oid.to_string(),
+    })
 }
 
 /// The collations every database lists.

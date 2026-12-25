@@ -83,12 +83,17 @@ struct Cell {
 impl Layout {
     pub fn of(schema: &TableSchema) -> Layout {
         use crate::core::rql::nullable::{flag_field, visible_fields};
+        use crate::core::rql::type_modifier::TextTypmod;
         let cells = visible_fields(&schema.fields)
             .iter()
             .map(|f| Cell {
                 write_order: f.write_order,
                 null: flag_field(&f.name, &schema.fields).map(|flag| flag.write_order),
-                kind: f.literal_type(),
+                // (Kept without its blanks, which a `SELECT` gives back.)
+                kind: match f.text_typmod() {
+                    Some(TextTypmod::Bpchar(n)) if f.db_type == DbType::STRING => DbType::bpchar(n),
+                    _ => f.literal_type(),
+                },
                 scale: f.scale,
             })
             .collect();
@@ -110,13 +115,14 @@ impl Layout {
             .collect()
     }
 
-    /// `raw`, a change of this table told as one of `rel`, as text.
+    /// `raw`, a change of this table told as one of `rel`, as text: a
+    /// `timestamptz` in UTC, not in the zone of the session that commits.
     fn change(&self, rel: Arc<RelationDesc>, raw: &Raw) -> Change {
-        match raw {
+        crate::core::session_zone::in_utc(|| match raw {
             Raw::Insert { new } => Change::Insert { rel, new: self.decode(new) },
             Raw::Delete { old } => Change::Delete { rel, old: self.decode(old) },
             Raw::Update { old, new } => Change::Update { rel, old: self.decode(old), new: self.decode(new) },
-        }
+        })
     }
 
     /// A table of text columns stored in their order.
@@ -298,7 +304,8 @@ pub struct RelationDesc {
     pub keyed: bool,
 }
 
-/// A row's visible columns as text, `None` for `NULL`.
+/// A row's visible columns as text, `None` for `NULL`. A `regclass` or one of
+/// its kin is its number here, and in the spool: [`Names`] has the name.
 pub type Tuple = Vec<Option<String>>;
 
 #[derive(Clone, Debug)]
@@ -1460,6 +1467,157 @@ impl Drop for Prepared {
     }
 }
 
+// ------------------------------------------------------------------ names
+
+/// What the oids in the columns of `regclass` and its kin are called, for who
+/// sends changes. Read from the slot's database when a change is sent, not
+/// when it was made: reading it takes statements, which a commit cannot run.
+///
+/// An oid is made of its object's name, so one found keeps its name, and the
+/// catalogue is read again only for an oid it did not have.
+#[derive(Default)]
+pub struct Names {
+    /// Each name found, by the type and the oid.
+    found: std::collections::HashMap<(&'static str, i64), String>,
+    /// The catalogue, and the position up to which every transaction had
+    /// committed when it was read.
+    read: Option<(u64, Arc<crate::core::rql::catalog_model::Model>)>,
+    /// The roles, likewise: read without the rest, as the first superuser has
+    /// one oid under every name.
+    roles: Option<(u64, Vec<(i64, String)>)>,
+    /// Which of the two [`Names::lacks`] found wanting.
+    want_model: bool,
+    want_roles: bool,
+}
+
+/// The objects of a database have oids from here; what is below is
+/// PostgreSQL's own, the same in each. (But for the first superuser.)
+const FIRST_OWN_OID: i64 = 16_384;
+
+/// How many names are held before they are looked up anew.
+const MOST_NAMES: usize = 65_536;
+
+impl Names {
+    /// Whether the catalogue is to be read (again) for `changes`, of the
+    /// transaction at `lsn`: they have an oid whose name is not known, and
+    /// what it names may be newer than the last reading.
+    pub fn lacks(&mut self, lsn: u64, changes: &[Change]) -> bool {
+        use crate::core::rql::type_modifier::reg_name;
+        if self.found.len() > MOST_NAMES {
+            self.found.clear();
+        }
+        (self.want_model, self.want_roles) = (false, false);
+        for change in changes {
+            let rel = change.rel();
+            for (i, column) in rel.columns.iter().enumerate() {
+                let Some(ty) = reg_name(column.type_oid) else { continue };
+                // (Of an old row under a key, the key alone is sent.)
+                let (new, old) = match change {
+                    Change::Insert { new, .. } => (Some(new), None),
+                    Change::Update { old, new, .. } => (Some(new), Some(old)),
+                    Change::Delete { old, .. } => (None, Some(old)),
+                };
+                let old = old.filter(|_| column.key || !rel.keyed);
+                for text in [new, old].into_iter().flatten().filter_map(|t| t.get(i)?.as_deref()) {
+                    let Ok(oid) = text.parse::<i64>() else { continue };
+                    if self.knows(ty, oid, lsn) {
+                        continue;
+                    }
+                    match ty {
+                        "regrole" => self.want_roles = true,
+                        _ => self.want_model = true,
+                    }
+                }
+            }
+        }
+        self.want_model || self.want_roles
+    }
+
+    /// Whether the name of `oid`, or that it has none, is known for the
+    /// transaction at `lsn`.
+    fn knows(&mut self, ty: &'static str, oid: i64, lsn: u64) -> bool {
+        if self.found.contains_key(&(ty, oid)) {
+            return true;
+        }
+        let of_a_role = ty == "regrole";
+        if !of_a_role || oid == 0 || oid >= FIRST_OWN_OID {
+            if let Some(name) = self.look_up(ty, oid) {
+                self.found.insert((ty, oid), name);
+                return true;
+            }
+            // Nothing of the database's could have it.
+            if !of_a_role && (oid < FIRST_OWN_OID || ty == "regnamespace") {
+                return true;
+            }
+        }
+        let upto = if of_a_role { self.roles.as_ref().map(|r| r.0) } else { self.read.as_ref().map(|r| r.0) };
+        upto.is_some_and(|upto| upto >= lsn)
+    }
+
+    /// The name of `oid` by what was read last; `None` where it has none.
+    fn look_up(&self, ty: &'static str, oid: i64) -> Option<String> {
+        use crate::core::rql::{catalog_model, own_temporaries};
+        if ty == "regrole" {
+            let name = self.roles.as_ref().and_then(|(_, roles)| roles.iter().find(|r| r.0 == oid)).map(|r| r.1.clone());
+            return (oid == 0 || name.is_some()).then(|| catalog_model::role_text(oid, name));
+        }
+        let shown = if oid < FIRST_OWN_OID || ty == "regnamespace" {
+            catalog_model::reg_shown(ty, oid)
+        } else {
+            let (_, model) = self.read.as_ref()?;
+            own_temporaries::reading_now(model.clone(), || catalog_model::reg_shown(ty, oid))
+        };
+        // (A name of digits alone is shown in quotes.)
+        shown.ok().filter(|name| *name != oid.to_string())
+    }
+
+    /// Reads what [`Names::lacks`] found wanting from `database`, for the
+    /// transactions up to the one at `lsn`, which has committed, at least. The
+    /// type is hidden: the catalogue is read by statements, and one of them may
+    /// read a slot.
+    #[allow(clippy::type_complexity)]
+    pub fn read<'a>(
+        &'a mut self,
+        database: &'a rclite::Arc<crate::core::database::Database>,
+        lsn: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        use crate::core::mvcc::transaction::FROZEN_TX;
+        use crate::core::rql::{catalog_model, catalog_views, statement_snapshot};
+        Box::pin(async move {
+            let upto = released(database.id).max(lsn);
+            if self.want_roles {
+                self.roles = Some((upto, statement_snapshot::apart(catalog_model::role_oids(database)).await));
+            }
+            if self.want_model {
+                // A block's RENAME is seen before it commits, and it may roll
+                // back: until it ends the table has its old name too. One
+                // undone while the catalogue was read is found by the tables
+                // there are after it.
+                let mut renamed = database.renames_in_blocks();
+                let model = statement_snapshot::apart(catalog_views::model_for(database, FROZEN_TX)).await?;
+                renamed.extend(database.renames_in_blocks());
+                for (from, to) in &renamed {
+                    self.found.extend(model.names_before(from, to));
+                }
+                self.found.extend(model.names_since(&database.relation_names()));
+                self.read = Some((upto, Arc::new(model)));
+            }
+            Ok(())
+        })
+    }
+
+    /// A value of a column of the type `type_oid` as a `SELECT` shows it, once
+    /// [`Names::lacks`] was asked for its change.
+    fn shown<'t>(&self, type_oid: u32, text: &'t str) -> std::borrow::Cow<'t, str> {
+        let Some(ty) = crate::core::rql::type_modifier::reg_name(type_oid) else { return text.into() };
+        let Ok(oid) = text.parse::<i64>() else { return text.into() };
+        match self.found.get(&(ty, oid)) {
+            Some(name) => name.clone().into(),
+            None => self.look_up(ty, oid).map_or_else(|| text.into(), Into::into),
+        }
+    }
+}
+
 // --------------------------------------------------------------- pgoutput
 
 /// Microseconds between the Unix epoch and PostgreSQL's (2000-01-01).
@@ -1470,12 +1628,14 @@ fn put_str(b: &mut Vec<u8>, s: &str) {
     b.push(0);
 }
 
-fn put_tuple(b: &mut Vec<u8>, t: &Tuple, only_keys: Option<&RelationDesc>) {
+fn put_tuple(b: &mut Vec<u8>, rel: &RelationDesc, t: &Tuple, only_keys: bool, names: &Names) {
     b.extend_from_slice(&(t.len() as i16).to_be_bytes());
     for (i, cell) in t.iter().enumerate() {
-        let shown = only_keys.is_none_or(|rel| rel.columns.get(i).is_some_and(|c| c.key));
+        let column = rel.columns.get(i);
+        let shown = !only_keys || column.is_some_and(|c| c.key);
         match cell {
             Some(text) if shown => {
+                let text = names.shown(column.map_or(0, |c| c.type_oid), text);
                 b.push(b't');
                 b.extend_from_slice(&(text.len() as i32).to_be_bytes());
                 b.extend_from_slice(text.as_bytes());
@@ -1522,7 +1682,7 @@ fn key_changed(rel: &RelationDesc, old: &Tuple, new: &Tuple) -> bool {
     rel.columns.iter().enumerate().any(|(i, c)| c.key && old.get(i) != new.get(i))
 }
 
-pub fn pgoutput_change(change: &Change) -> Vec<u8> {
+pub fn pgoutput_change(change: &Change, names: &Names) -> Vec<u8> {
     let rel = change.rel();
     let mut b = Vec::new();
     match change {
@@ -1530,30 +1690,30 @@ pub fn pgoutput_change(change: &Change) -> Vec<u8> {
             b.push(b'I');
             b.extend_from_slice(&rel.id.to_be_bytes());
             b.push(b'N');
-            put_tuple(&mut b, new, None);
+            put_tuple(&mut b, rel, new, false, names);
         }
         Change::Update { old, new, .. } => {
             b.push(b'U');
             b.extend_from_slice(&rel.id.to_be_bytes());
             if !rel.keyed {
                 b.push(b'O');
-                put_tuple(&mut b, old, None);
+                put_tuple(&mut b, rel, old, false, names);
             } else if key_changed(rel, old, new) {
                 b.push(b'K');
-                put_tuple(&mut b, old, Some(rel));
+                put_tuple(&mut b, rel, old, true, names);
             }
             b.push(b'N');
-            put_tuple(&mut b, new, None);
+            put_tuple(&mut b, rel, new, false, names);
         }
         Change::Delete { old, .. } => {
             b.push(b'D');
             b.extend_from_slice(&rel.id.to_be_bytes());
             if rel.keyed {
                 b.push(b'K');
-                put_tuple(&mut b, old, Some(rel));
+                put_tuple(&mut b, rel, old, true, names);
             } else {
                 b.push(b'O');
-                put_tuple(&mut b, old, None);
+                put_tuple(&mut b, rel, old, false, names);
             }
         }
     }
@@ -1587,10 +1747,10 @@ fn type_name(oid: u32) -> &'static str {
 }
 
 fn quoted(oid: u32) -> bool {
-    !matches!(oid, 16 | 20 | 21 | 23 | 700 | 701 | 1700)
+    !matches!(oid, 16 | 20 | 21 | 23 | 26 | 700 | 701 | 1700)
 }
 
-fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) {
+fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool, names: &Names) {
     for (i, c) in rel.columns.iter().enumerate() {
         if only_keys && !c.key {
             continue;
@@ -1607,7 +1767,7 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
             None => out.push_str("null"),
             Some(v) if quoted(c.type_oid) => {
                 out.push('\'');
-                out.push_str(&v.replace('\'', "''"));
+                out.push_str(&names.shown(c.type_oid, v).replace('\'', "''"));
                 out.push('\'');
             }
             Some(v) => out.push_str(v),
@@ -1616,26 +1776,26 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
 }
 
 /// A change as the `test_decoding` plugin prints it.
-pub fn text_change(change: &Change) -> String {
+pub fn text_change(change: &Change, names: &Names) -> String {
     let rel = change.rel();
     let mut out = format!("table public.{}: ", crate::core::rql::reg_casts::regclass_text(&rel.name));
     match change {
         Change::Insert { new, .. } => {
             out.push_str("INSERT:");
-            text_tuple(&mut out, rel, new, false);
+            text_tuple(&mut out, rel, new, false, names);
         }
         Change::Update { old, new, .. } => {
             out.push_str("UPDATE:");
             if !rel.keyed || key_changed(rel, old, new) {
                 out.push_str(" old-key:");
-                text_tuple(&mut out, rel, old, rel.keyed);
+                text_tuple(&mut out, rel, old, rel.keyed, names);
                 out.push_str(" new-tuple:");
             }
-            text_tuple(&mut out, rel, new, false);
+            text_tuple(&mut out, rel, new, false, names);
         }
         Change::Delete { old, .. } => {
             out.push_str("DELETE:");
-            text_tuple(&mut out, rel, old, rel.keyed);
+            text_tuple(&mut out, rel, old, rel.keyed, names);
         }
     }
     out
@@ -1745,24 +1905,24 @@ mod tests {
     fn text_decoding_shapes() {
         let r = rel(true);
         let ins = Change::Insert { rel: r.clone(), new: vec![Some("1".into()), Some("o'k".into())] };
-        assert_eq!(text_change(&ins), "table public.t: INSERT: id[integer]:1 name[text]:'o''k'");
+        assert_eq!(text_change(&ins, &Names::default()), "table public.t: INSERT: id[integer]:1 name[text]:'o''k'");
         let upd = Change::Update {
             rel: r.clone(),
             old: vec![Some("1".into()), Some("a".into())],
             new: vec![Some("1".into()), None],
         };
-        assert_eq!(text_change(&upd), "table public.t: UPDATE: id[integer]:1 name[text]:null");
+        assert_eq!(text_change(&upd, &Names::default()), "table public.t: UPDATE: id[integer]:1 name[text]:null");
         let moved = Change::Update {
             rel: r.clone(),
             old: vec![Some("1".into()), Some("a".into())],
             new: vec![Some("2".into()), Some("a".into())],
         };
         assert_eq!(
-            text_change(&moved),
+            text_change(&moved, &Names::default()),
             "table public.t: UPDATE: old-key: id[integer]:1 new-tuple: id[integer]:2 name[text]:'a'"
         );
         let del = Change::Delete { rel: r, old: vec![Some("1".into()), Some("a".into())] };
-        assert_eq!(text_change(&del), "table public.t: DELETE: id[integer]:1");
+        assert_eq!(text_change(&del, &Names::default()), "table public.t: DELETE: id[integer]:1");
     }
 
     #[test]
@@ -1772,12 +1932,12 @@ mod tests {
         assert_eq!(relation[0], b'R');
         assert_eq!(&relation[1..5], &7u32.to_be_bytes());
         assert!(relation.windows(7).any(|w| w == b"public\0"));
-        let ins = pgoutput_change(&Change::Insert { rel: r.clone(), new: vec![Some("1".into()), None] });
+        let ins = pgoutput_change(&Change::Insert { rel: r.clone(), new: vec![Some("1".into()), None] }, &Names::default());
         assert_eq!(ins, [&b"I"[..], &7u32.to_be_bytes(), b"N", &2i16.to_be_bytes(), b"t", &1i32.to_be_bytes(), b"1", b"n"].concat());
-        let del = pgoutput_change(&Change::Delete { rel: r, old: vec![Some("1".into()), Some("a".into())] });
+        let del = pgoutput_change(&Change::Delete { rel: r, old: vec![Some("1".into()), Some("a".into())] }, &Names::default());
         assert_eq!(del, [&b"D"[..], &7u32.to_be_bytes(), b"K", &2i16.to_be_bytes(), b"t", &1i32.to_be_bytes(), b"1", b"n"].concat());
         // Without a key the whole old row identifies it.
-        let full = pgoutput_change(&Change::Delete { rel: rel(false), old: vec![Some("1".into()), Some("a".into())] });
+        let full = pgoutput_change(&Change::Delete { rel: rel(false), old: vec![Some("1".into()), Some("a".into())] }, &Names::default());
         assert_eq!(full[5], b'O');
     }
 

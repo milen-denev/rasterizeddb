@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::core::cancel::{self, StatementCancel};
 use crate::core::cdc::{self, Slot, Transaction};
+use crate::core::database::Database;
 use crate::core::rql::expr::Value;
 use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, split_top_level, string_literal_end};
 
@@ -562,7 +563,7 @@ impl Drop for Body {
 
 /// The rows of the call with `args` in the running statement's `FROM`: lsn,
 /// xid and data, read the first time they are asked for.
-pub(crate) async fn rows(args: &[String], consume: bool, database: u64) -> Result<Rows, String> {
+pub(crate) async fn rows(args: &[String], consume: bool, database: &rclite::Arc<Database>) -> Result<Rows, String> {
     if DESCRIBED.try_with(|_| ()).is_ok() {
         return Ok(Rows::default());
     }
@@ -586,7 +587,7 @@ pub(crate) async fn rows(args: &[String], consume: bool, database: u64) -> Resul
     if let Some(rows) = reads.again(consume, &args) {
         return Ok(rows);
     }
-    let slot = cdc::slot(database, &call.slot).ok_or_else(|| told(missing(&call.slot)))?;
+    let slot = cdc::slot(database.id, &call.slot).ok_or_else(|| told(missing(&call.slot)))?;
     let (from, mine) = reads.so_far(&slot);
     let using = match mine {
         Some(using) => using,
@@ -594,7 +595,7 @@ pub(crate) async fn rows(args: &[String], consume: bool, database: u64) -> Resul
     };
     let mut walk = Walk::new(slot.clone(), &call, from);
     let mut charged = 0u64;
-    let rows = match gather(&mut walk, &call, what, &statement, &mut charged).await {
+    let rows = match gather(database, &mut walk, &call, what, &statement, &mut charged).await {
         Ok(rows) => Arc::new(rows),
         Err(refusal) => {
             statement.give_back(charged);
@@ -614,8 +615,16 @@ pub(crate) async fn rows(args: &[String], consume: bool, database: u64) -> Resul
 }
 
 /// Every row of `walk`, charged to `statement`.
-async fn gather(walk: &mut Walk, call: &Call, what: &str, statement: &StatementCancel, charged: &mut u64) -> Result<Vec<Vec<String>>, Refusal> {
+async fn gather(
+    database: &rclite::Arc<Database>,
+    walk: &mut Walk,
+    call: &Call,
+    what: &str,
+    statement: &StatementCancel,
+    charged: &mut u64,
+) -> Result<Vec<Vec<String>>, Refusal> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut names = cdc::Names::default();
     while let Some(t) = walk.transaction()? {
         let lsn = crate::auth::quote(&cdc::lsn_text(t.lsn));
         let xid = crate::auth::quote(&t.xid.to_string());
@@ -651,7 +660,10 @@ async fn gather(walk: &mut Walk, call: &Call, what: &str, statement: &StatementC
                     add(vec![call.begin_line(&t)])?;
                     begun = true;
                 }
-                add(some.iter().map(cdc::text_change).collect())?;
+                if names.lacks(t.lsn, some) {
+                    names.read(database, t.lsn).await.map_err(|e| ("XX000", e))?;
+                }
+                add(some.iter().map(|change| cdc::text_change(change, &names)).collect())?;
             }
             drop(block);
             tokio::task::yield_now().await;

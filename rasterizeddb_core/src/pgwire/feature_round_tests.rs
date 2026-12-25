@@ -784,6 +784,54 @@ async fn pgoutput_streams_a_publication() {
     ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_out_slot").await;
 }
 
+/// The walsender sends a `regclass` as its name in the slot's database, under
+/// the type's own oid, whatever another database's catalogue was read for.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pgoutput_sends_an_object_identifier_as_its_name() {
+    let (db, other) = (db().await, db().await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wal_named (id INT)").await;
+    ok(&db, &mut s, "CREATE TABLE wal_regs (c REGCLASS PRIMARY KEY, t REGTYPE)").await;
+    ok(&db, &mut s, "CREATE PUBLICATION frt_reg_pub FOR TABLE wal_regs").await;
+    ok(&db, &mut s, "CREATE_REPLICATION_SLOT frt_reg_slot LOGICAL pgoutput").await;
+    ok(&db, &mut s, "INSERT INTO wal_regs VALUES ('wal_named', 'int4')").await;
+    ok(&db, &mut s, "DELETE FROM wal_regs WHERE t = 23").await;
+    ok(&other, &mut session(&other), "SELECT relname FROM pg_class WHERE relname = 'none'").await;
+
+    let Session { state, server, client } = &mut s;
+    let serve = async {
+        let start = "START_REPLICATION SLOT frt_reg_slot LOGICAL 0/0 (proto_version '1', publication_names 'frt_reg_pub')";
+        Box::pin(handle_simple_query(&db, state, server, start)).await.unwrap();
+    };
+    let consume = async {
+        assert_eq!(frame(client).await.0, b'W');
+        let mut messages = Vec::new();
+        while messages.len() < 7 {
+            let (kind, body) = frame(client).await;
+            assert_eq!(kind, b'd');
+            if body[0] == b'w' {
+                messages.push(body[25..].to_vec());
+            }
+        }
+        client.write_all(&[b'c', 0, 0, 0, 4]).await.unwrap();
+        while frame(client).await.0 != b'Z' {}
+        messages
+    };
+    let ((), messages) = tokio::join!(serve, consume);
+    let of = |tag: u8| messages.iter().find(|m| m[0] == tag).unwrap_or_else(|| panic!("no {}", char::from(tag)));
+    for (column, oid) in [(&b"c\0"[..], 2205u32), (&b"t\0"[..], 2206)] {
+        let told = [column, &oid.to_be_bytes()].concat();
+        assert!(of(b'R').windows(told.len()).any(|w| w == told), "{oid}");
+    }
+    let text = |value: &str| [&b"t"[..], &(value.len() as i32).to_be_bytes(), value.as_bytes()].concat();
+    let row = [&b"N"[..], &2i16.to_be_bytes(), text("wal_named").as_slice(), text("integer").as_slice()].concat();
+    assert_eq!(of(b'I')[5..], row[..]);
+    let key = [&b"K"[..], &2i16.to_be_bytes(), text("wal_named").as_slice(), b"n"].concat();
+    assert_eq!(of(b'D')[5..], key[..]);
+    ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_reg_slot").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
     let db = db().await;

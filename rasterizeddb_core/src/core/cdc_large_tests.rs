@@ -191,7 +191,7 @@ fn spilled_changes_keep_the_layout_they_were_made_in() {
         let mut read = told[0].read();
         while let Some(block) = read.next_block().unwrap() {
             for change in block.iter() {
-                lines.push(text_change(change));
+                lines.push(text_change(change, &Names::default()));
                 if !rels.iter().any(|r| Arc::ptr_eq(r, change.rel())) {
                     rels.push(change.rel().clone());
                 }

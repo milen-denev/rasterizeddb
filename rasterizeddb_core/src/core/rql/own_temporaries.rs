@@ -81,6 +81,12 @@ pub(crate) async fn reading<F: std::future::Future>(model: Arc<Model>, run: F) -
     MODEL.scope(Mutex::new(Some(model)), run).await
 }
 
+/// [`reading`] of what waits for nothing.
+#[cfg(feature = "logical_replication")]
+pub(crate) fn reading_now<R>(model: Arc<Model>, run: impl FnOnce() -> R) -> R {
+    MODEL.sync_scope(Mutex::new(Some(model)), run)
+}
+
 /// The model [`keep_model`] kept.
 pub(crate) fn kept_model() -> Option<Arc<Model>> {
     MODEL.try_with(|kept| kept.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten()

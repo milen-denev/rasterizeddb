@@ -3576,10 +3576,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         RegclassName => text_value(crate::core::rql::catalog_model::regclass_name(int_of(&args[0], "the relation's oid")?)),
         // An oid no type has is shown as the number, as PostgreSQL shows it.
-        RegtypeName => {
-            let oid = int_of(&args[0], "the type's oid")?;
-            text_value(crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string()))
-        }
+        RegtypeName => text_value(crate::core::rql::catalog_model::regtype_name(int_of(&args[0], "the type's oid")?)),
         // `typinput` and its kin are the names already.
         RegprocName | RegprocedureName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
         RegprocName | RegprocedureName => {
@@ -3617,7 +3614,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             for oid in list.split([' ', ',']).filter(|oid| !oid.is_empty()) {
                 names.push(match oid.parse::<i64>() {
                     Ok(oid) => {
-                        let name = crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string());
+                        let name = crate::core::rql::catalog_model::regtype_name(oid);
                         format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
                     }
                     Err(_) if oid.eq_ignore_ascii_case("NULL") => "NULL".to_string(),

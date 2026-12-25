@@ -892,3 +892,149 @@ async fn a_slot_is_read_by_a_prepared_statement() {
     served.expect("the session ended cleanly");
     ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_ext')").await;
 }
+
+/// A `regclass` and its kin are told by the name a `SELECT` shows, also in an
+/// old key, `-` for 0 and the number for an object that is gone; an `oid` is a
+/// number without quotes. As PostgreSQL's output functions and
+/// `test_decoding` have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_identifiers_are_told_by_name() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE rr (id INT)",
+        "CREATE TABLE \"Odd one\" (id INT)",
+        "CREATE TABLE gone (id INT)",
+        "CREATE ROLE told_who",
+        "CREATE TABLE regs (id INT, c REGCLASS, t REGTYPE, p REGPROC, q REGPROCEDURE, r REGROLE, n REGNAMESPACE, o OID, w NAME, PRIMARY KEY (id, c))",
+        "SELECT pg_create_logical_replication_slot('sf_regs', 'test_decoding')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let gone = show(ok(&db, &mut s, "SELECT 'gone'::regclass::oid").await).remove(0);
+    for sql in [
+        "INSERT INTO regs VALUES (1, 'rr', 'int4', 'now', 'lower(text)', 'told_who', 'public', 25, 'rr')",
+        "INSERT INTO regs (id, c, t, p, q) VALUES (2, '0', 0, '-', '0')",
+        "INSERT INTO regs (id, c) VALUES (3, 'gone')",
+        "UPDATE regs SET c = '\"Odd one\"' WHERE id = 3",
+        "DELETE FROM regs WHERE id = 1",
+        "DROP TABLE gone",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let nulls = "t[regtype]:null p[regproc]:null q[regprocedure]:null r[regrole]:null n[regnamespace]:null o[oid]:null w[name]:null";
+    let want = [
+        "table public.regs: INSERT: id[integer]:1 c[regclass]:'rr' t[regtype]:'integer' p[regproc]:'now' q[regprocedure]:'lower(text)' \
+         r[regrole]:'told_who' n[regnamespace]:'public' o[oid]:25 w[name]:'rr'"
+            .to_string(),
+        "table public.regs: INSERT: id[integer]:2 c[regclass]:'-' t[regtype]:'-' p[regproc]:'-' q[regprocedure]:'-' \
+         r[regrole]:null n[regnamespace]:null o[oid]:null w[name]:null"
+            .to_string(),
+        format!("table public.regs: INSERT: id[integer]:3 c[regclass]:'{gone}' {nulls}"),
+        format!("table public.regs: UPDATE: old-key: id[integer]:3 c[regclass]:'{gone}' new-tuple: id[integer]:3 c[regclass]:'\"Odd one\"' {nulls}"),
+        "table public.regs: DELETE: id[integer]:1 c[regclass]:'rr'".to_string(),
+    ];
+    for call in ["pg_logical_slot_peek_changes('sf_regs', NULL, NULL)", "pg_logical_slot_get_changes('sf_regs', NULL, NULL)"] {
+        assert_eq!(changes(&ok(&db, &mut s, "SELECT data FROM pg_logical_slot_peek_changes('sf_regs', NULL, NULL) WHERE true").await), want);
+        assert_eq!(changes(&ok(&db, &mut s, &format!("SELECT * FROM {call}")).await), want, "{call}");
+    }
+    // One made after the names were read last.
+    ok(&db, &mut s, "CREATE TABLE later (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO regs (id, c) VALUES (4, 'later')").await;
+    assert_eq!(
+        changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('sf_regs', NULL, NULL)").await),
+        [format!("table public.regs: INSERT: id[integer]:4 c[regclass]:'later' {nulls}")]
+    );
+    assert_eq!(show(ok(&db, &mut s, "SELECT t FROM regs WHERE id = 2").await), ["-"], "as a SELECT shows it");
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_regs')").await;
+}
+
+/// A `character(n)` is told with its blanks, as a `SELECT` gives it, and a
+/// `timestamptz` in UTC, whatever the zone of the session that wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_does_not_depend_on_the_writers_session() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE zoned (k CHAR(4) PRIMARY KEY, at TIMESTAMPTZ)").await;
+    ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('sf_zoned', 'test_decoding')").await;
+    ok(&db, &mut s, "SET TIME ZONE 'Asia/Tokyo'").await;
+    ok(&db, &mut s, "INSERT INTO zoned VALUES ('ab', '2026-01-01 09:00:00')").await;
+    ok(&db, &mut s, "DELETE FROM zoned WHERE k = 'ab'").await;
+    assert_eq!(changes(&ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('sf_zoned', NULL, NULL)").await), [
+        "table public.zoned: INSERT: k[character(4)]:'ab  ' at[timestamp with time zone]:'2026-01-01 00:00:00+00'",
+        "table public.zoned: DELETE: k[character(4)]:'ab  '",
+    ]);
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_zoned')").await;
+}
+
+/// A `RENAME` in a block that is still open is another session's: the change is
+/// told by the name the table has for everybody else, which a ROLLBACK keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_that_has_not_committed_changes_no_name() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    for sql in [
+        "CREATE TABLE rr (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX by_v ON rr (v)",
+        "CREATE TABLE regs (id INT PRIMARY KEY, c REGCLASS, t REGTYPE)",
+        "SELECT pg_create_logical_replication_slot('sf_open', 'test_decoding')",
+        "INSERT INTO regs VALUES (1, 'rr', 'rr'), (2, 'rr_pkey', NULL), (3, 'by_v', NULL)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let want = [
+        "table public.regs: INSERT: id[integer]:1 c[regclass]:'rr' t[regtype]:'rr'",
+        "table public.regs: INSERT: id[integer]:2 c[regclass]:'rr_pkey' t[regtype]:null",
+        "table public.regs: INSERT: id[integer]:3 c[regclass]:'by_v' t[regtype]:null",
+    ];
+    let peek = "SELECT * FROM pg_logical_slot_peek_changes('sf_open', NULL, NULL)";
+    for sql in ["BEGIN", "ALTER TABLE rr RENAME TO rs", "SAVEPOINT a", "ALTER TABLE rs RENAME TO rt", "ROLLBACK TO a", "ROLLBACK"] {
+        ok(&db, &mut other, sql).await;
+        assert_eq!(changes(&ok(&db, &mut s, peek).await), want, "after {sql}");
+    }
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_open')").await;
+}
+
+/// The catalogue is read again only for an object whose name is not known yet,
+/// however new the transaction is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_once_read_is_not_read_again() {
+    use crate::core::cdc::{Change, Column, Names, RelationDesc, text_change};
+    use crate::core::rql::catalog_model::regclass_oid;
+    let of = |type_oid: u32, oid: i64| {
+        let columns = vec![Column { name: "c".into(), type_oid, typmod: -1, key: false }];
+        let rel = std::sync::Arc::new(RelationDesc { id: 7, name: "t".into(), columns, keyed: false });
+        [Change::Insert { rel, new: vec![Some(oid.to_string())] }]
+    };
+    let told = |names: &Names, change: &[Change; 1]| text_change(&change[0], names).rsplit(':').next().unwrap_or_default().to_string();
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE kept (id INT)").await;
+
+    let mut names = Names::default();
+    for (type_oid, oid, name) in [(2206, 23, "'integer'"), (2205, 0, "'-'"), (2205, 1259, "'pg_class'"), (4096, 0, "'-'"), (4089, 2200, "'public'")] {
+        let change = of(type_oid, oid);
+        assert!(!names.lacks(u64::MAX, &change), "{name} is the same in every database");
+        assert_eq!(told(&names, &change), name);
+    }
+    let (kept, later, never) = (of(2205, regclass_oid("kept")), of(2205, regclass_oid("later")), of(2205, regclass_oid("never")));
+    assert!(names.lacks(1, &kept));
+    names.read(&db, 1).await.unwrap();
+    assert!(!names.lacks(u64::MAX, &kept), "its oid is made of its name");
+    assert_eq!(told(&names, &kept), "'kept'");
+
+    ok(&db, &mut s, "CREATE TABLE later (id INT)").await;
+    ok(&db, &mut s, "DROP TABLE kept").await;
+    assert!(names.lacks(u64::MAX, &later));
+    names.read(&db, u64::MAX).await.unwrap();
+    for (change, name) in [(&later, "'later'".to_string()), (&kept, "'kept'".to_string()), (&never, format!("'{}'", regclass_oid("never")))] {
+        assert!(!names.lacks(u64::MAX, change), "{name}");
+        assert_eq!(told(&names, change), name);
+    }
+
+    // The first superuser's oid stays when the role is renamed.
+    let first = of(4096, 10);
+    assert!(names.lacks(1, &first));
+    names.read(&db, 1).await.unwrap();
+    assert!(!names.lacks(1, &first) && names.lacks(u64::MAX, &first));
+}
