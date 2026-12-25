@@ -7023,8 +7023,10 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"::reg") && !contains_ignore_ascii_case(sql, b"::\"reg") {
         return None;
     }
-    let mut text = sql.to_string();
-    let mut changed = false;
+    // `('t')::regclass`, as a function's argument is written, is no computed one.
+    let plain = crate::core::rql::reg_casts::plain_constants(sql);
+    let mut changed = plain.is_some();
+    let mut text = plain.unwrap_or_else(|| sql.to_string());
     for _ in 0..16 {
         let lower = text.to_ascii_lowercase();
         let bytes = text.as_bytes();
@@ -7083,7 +7085,19 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
             text = marked;
             continue;
         }
-        let replacement = format!("{function}({operand})");
+        // `'n:' || (t.o)::regclass`: a column's cast is its name in a text.
+        let inner = text[open + 1..close].trim();
+        let after = text[close + 3 + target.len()..].trim_start();
+        let in_a_text = text[..start].trim_end().ends_with("||") || after.starts_with("||") || after.starts_with("::text");
+        let is_column = start == open
+            && in_a_text
+            && !inner.eq_ignore_ascii_case("null")
+            && inner.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '"'))
+            && inner.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'.' | b'"'));
+        let replacement = match is_column {
+            true => format!("{inner}::{}", target.trim_matches('"')),
+            false => format!("{function}({operand})"),
+        };
         text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
         changed = true;
     }
@@ -9917,6 +9931,11 @@ mod tests {
         );
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
+        assert_eq!(computed_reg_casts("SELECT 1 FROM c WHERE oid = (c.n)::regclass").as_deref(), Some("SELECT 1 FROM c WHERE oid = rdb_regclass((c.n))"));
+        for (argument, read) in [("(('t'))", "'t'"), ("(1259)", "1259"), ("(c.oid)", "c.oid")] {
+            let read = format!("SELECT 'n:' || {read}::regclass FROM c");
+            assert_eq!(computed_reg_casts(&format!("SELECT 'n:' || {argument}::regclass FROM c")), Some(read));
+        }
     }
 
     #[test]

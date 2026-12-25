@@ -2376,7 +2376,11 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // which the statement's model knows.
             let name = reg_name(&s(0));
             use crate::core::rql::catalog_model::{named_oid, regclass_oid};
-            int_value(named_oid(&name).unwrap_or_else(|| regclass_oid(&name)))
+            // (A number is the oid.)
+            match s(0).trim().parse::<u32>() {
+                Ok(oid) => int_value(i64::from(oid)),
+                Err(_) => int_value(named_oid(&name).unwrap_or_else(|| regclass_oid(&name))),
+            }
         }
         // `…::regtype` of a computed type name: as `format_type` prints it.
         RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
