@@ -120,6 +120,11 @@ pub enum AlterAction {
     SetAccessMethod {
         kind: crate::core::row::schema::SpecialTable,
     },
+    /// `REPLICA IDENTITY …` (`rql::replica_identity`): what the change stream
+    /// names an old row by.
+    ReplicaIdentity {
+        to: crate::core::rql::replica_identity::Wanted,
+    },
     /// `RECOMPRESS`: every row rewritten under the table's compression as it
     /// stands now, with dictionaries trained from the values the table holds
     /// (`core::compression::train`).
@@ -256,6 +261,7 @@ impl AlterAction {
             AlterAction::RenameIndex { .. } => "RENAME INDEX",
             AlterAction::SetRowCompression { .. } => "SET COMPRESSION",
             AlterAction::SetAccessMethod { .. } => "SET ACCESS METHOD",
+            AlterAction::ReplicaIdentity { .. } => "REPLICA IDENTITY",
             AlterAction::Recompress => "RECOMPRESS",
             AlterAction::InlineJson => "SET JSON STORAGE",
             AlterAction::NoOp { .. } => "NO-OP",
@@ -1036,14 +1042,8 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
         "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {
-            let how = rest_upper[2..].join(" ");
-            if how != "DEFAULT" {
-                return Err(format!(
-                    "0A000: ALTER TABLE ... REPLICA IDENTITY {how} is not supported: a changed row is named by its primary key, and by \
-                     all its columns in a table without one"
-                ));
-            }
-            AlterAction::NoOp { reason: "the replica identity every table has" }
+            let to = crate::core::rql::replica_identity::parse(&rest[2..]).map_err(|at| near(rest.get(2 + at)))?;
+            AlterAction::ReplicaIdentity { to }
         }
         other @ ("OF" | "NOT" | "IN" | "ATTACH" | "DETACH" | "SPLIT" | "MERGE" | "FORCE" | "RECOMPRESS" | "EXPORT" | "IMPORT") => {
             return Err(format!("ALTER TABLE ... {} is not supported yet", other));

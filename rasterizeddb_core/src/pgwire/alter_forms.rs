@@ -160,7 +160,14 @@ fn of_a_column(table: &str, schema: &TableSchema, column: &str, rest: &[String],
             }
             let keyed = crate::core::rql::unique_key::primary_key_of_named(schema, table)
                 .is_some_and(|k| k.columns.iter().any(|c| crate::core::rql::collation::base_of_key(c).eq_ignore_ascii_case(column)));
-            (keyed && !rekeyed).then(|| ("42P16", format!("column \"{shown}\" is in a primary key")))
+            if keyed && !rekeyed {
+                return Some(("42P16", format!("column \"{shown}\" is in a primary key")));
+            }
+            let of_identity = crate::core::rql::replica_identity::index_columns(&schema.type_modifiers);
+            of_identity
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(column))
+                .then(|| ("42P16", format!("column \"{shown}\" is in index used as replica identity")))
         }
         ["SET", "STORAGE", kind] => {
             if !["PLAIN", "EXTERNAL", "EXTENDED", "MAIN", "DEFAULT"].contains(&kind.trim_matches('\'')) {

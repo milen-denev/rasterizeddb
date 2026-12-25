@@ -21820,6 +21820,7 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
                 | AlterAction::RenameConstraint { .. }
                 | AlterAction::RenameIndex { .. }
                 | AlterAction::SetAccessMethod { .. }
+                | AlterAction::ReplicaIdentity { .. }
                 | AlterAction::NoOp { .. }
         )
     };

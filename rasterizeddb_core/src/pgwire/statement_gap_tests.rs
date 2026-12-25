@@ -79,3 +79,81 @@ async fn a_temporary_table_has_triggers_policies_and_grants() {
     ])
     .await;
 }
+
+/// Breaks when `REPLICA IDENTITY` is not kept, not shown, or is given an index
+/// that cannot be one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_has_the_replica_identity_it_was_given() {
+    let shown = "SELECT relreplident FROM pg_class WHERE relname = 'ri'";
+    let index = "SELECT indexrelid::regclass FROM pg_index WHERE indisreplident";
+    in_order(&[
+        ("CREATE TABLE ri (a int primary key, b int not null unique, c int unique, d int not null, e int not null)", ""),
+        ("CREATE UNIQUE INDEX ri_part ON ri (d) WHERE d > 0", ""),
+        ("CREATE INDEX ri_n ON ri (d)", ""),
+        ("CREATE UNIQUE INDEX ri_de ON ri (d, e)", ""),
+        (shown, "d"),
+        ("ALTER TABLE ri REPLICA IDENTITY USING INDEX ri_part", "!0A000 cannot use partial index \"ri_part\" as replica identity"),
+        ("ALTER TABLE ri REPLICA IDENTITY USING INDEX ri_n", "!42809 cannot use non-unique index \"ri_n\" as replica identity"),
+        (
+            "ALTER TABLE ri REPLICA IDENTITY USING INDEX ri_c_key",
+            "!42809 index \"ri_c_key\" cannot be used as replica identity because column \"c\" is nullable",
+        ),
+        ("ALTER TABLE ri REPLICA IDENTITY USING INDEX nope", "!42704 index \"nope\" for table \"ri\" does not exist"),
+        ("ALTER TABLE ri REPLICA IDENTITY foo", "!42601 syntax error at or near \"foo\""),
+        ("ALTER TABLE ONLY ri REPLICA IDENTITY FULL", ""),
+        (shown, "f"),
+        ("ALTER TABLE ri REPLICA IDENTITY USING INDEX ri_de", ""),
+        (shown, "i"),
+        ("ALTER INDEX ri_de RENAME TO ri_dex", ""),
+        ("ALTER TABLE ri RENAME COLUMN d TO dd", ""),
+        (index, "ri_dex"),
+        ("ALTER TABLE ri ALTER e DROP NOT NULL", "!42P16 column \"e\" is in index used as replica identity"),
+        ("DROP INDEX ri_dex", ""),
+        (shown, "i"),
+        (index, ""),
+        ("BEGIN", ""),
+        ("ALTER TABLE ri REPLICA IDENTITY NOTHING", ""),
+        (shown, "n"),
+        ("ROLLBACK", ""),
+        (shown, "i"),
+        ("ALTER TABLE ri REPLICA IDENTITY USING INDEX ri_pkey", ""),
+        (index, "ri_pkey"),
+        ("ALTER TABLE ri REPLICA IDENTITY DEFAULT", ""),
+        (shown, "d"),
+        (index, ""),
+    ])
+    .await;
+}
+
+/// Breaks when the stream does not name an old row as the table's replica
+/// identity says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stream_names_an_old_row_by_the_replica_identity() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE ri (a int primary key, b int not null unique, c text)",
+        "INSERT INTO ri VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+        "SELECT pg_create_logical_replication_slot('gap_ri', 'test_decoding', true)",
+    ] {
+        assert!(!one(&db, &mut s, sql).await.starts_with('!'), "{sql}");
+    }
+    let steps = [
+        ("DEFAULT", "DELETE FROM ri WHERE a = 1", "DELETE: a[integer]:1"),
+        (
+            "FULL",
+            "UPDATE ri SET c = 'w' WHERE a = 2",
+            "UPDATE: old-key: a[integer]:2 b[integer]:20 c[text]:'y' new-tuple: a[integer]:2 b[integer]:20 c[text]:'w'",
+        ),
+        ("FULL", "DELETE FROM ri WHERE a = 2", "DELETE: a[integer]:2 b[integer]:20 c[text]:'w'"),
+        ("USING INDEX ri_b_key", "DELETE FROM ri WHERE a = 3", "DELETE: b[integer]:30"),
+    ];
+    for (identity, change, told) in steps {
+        assert_eq!(one(&db, &mut s, &format!("ALTER TABLE ri REPLICA IDENTITY {identity}")).await, "", "{identity}");
+        assert_eq!(one(&db, &mut s, change).await, "", "{change}");
+        let changes = one(&db, &mut s, "SELECT data FROM pg_logical_slot_get_changes('gap_ri', NULL, NULL)").await;
+        let lines: Vec<&str> = changes.split(" / ").filter_map(|l| l.strip_prefix("table public.ri: ")).collect();
+        assert_eq!(lines, [told], "{identity}: {change}");
+    }
+    one(&db, &mut s, "SELECT pg_drop_replication_slot('gap_ri')").await;
+}

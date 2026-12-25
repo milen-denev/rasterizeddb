@@ -66,6 +66,7 @@ pub(crate) mod comments;
 pub(crate) mod row_address;
 mod row_calls;
 pub(crate) mod row_version;
+pub mod replica_identity;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
 pub(crate) mod join_write;

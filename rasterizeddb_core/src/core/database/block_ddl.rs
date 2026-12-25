@@ -485,6 +485,7 @@ fn declares_alone(sql: &str, rows: bool) -> bool {
         | AlterAction::ValidateConstraint { .. }
         | AlterAction::RenameConstraint { .. }
         | AlterAction::RenameIndex { .. }
+        | AlterAction::ReplicaIdentity { .. }
         | AlterAction::SetRowCompression { .. } => rows,
         AlterAction::ConstraintClause { drop: false, description } => {
             rows && !crate::core::sql_scan::contains_ignore_ascii_case(description, b"PRIMARY")

@@ -570,6 +570,14 @@ pub(crate) struct Column {
     pub compression: String,
 }
 
+/// [`Rel::replica`] of a table, whose columns these are.
+fn replica_of(schema: &TableSchema, columns: &[Column]) -> (&'static str, Vec<i64>) {
+    use crate::core::rql::replica_identity;
+    let of = replica_identity::index_columns(&schema.type_modifiers);
+    let keys = columns.iter().filter(|c| of.iter().any(|name| c.name.eq_ignore_ascii_case(name))).map(|c| c.attnum).collect();
+    (replica_identity::letter(&schema.type_modifiers), keys)
+}
+
 /// An index, as `pg_index` and `pg_class` list it.
 #[derive(Debug, Clone)]
 pub(crate) struct Index {
@@ -691,6 +699,8 @@ pub(crate) struct Rel {
     pub acl: Vec<String>,
     /// Row-level security on, and forced on its owner (R3).
     pub rls: (bool, bool),
+    /// `relreplident`, and the columns of the index that is it, by number.
+    pub replica: (&'static str, Vec<i64>),
     /// Its `search_text` columns, as `pg_rdb_search_columns` lists them:
     /// (column, configuration, embedding, declaration, pending). The
     /// embedding is `none`, `background` or `immediate`; pending is how many
@@ -701,6 +711,15 @@ pub(crate) struct Rel {
     pub columnar: bool,
     /// Of those, a column-only one (`USING column_only`).
     pub column_only: bool,
+}
+
+impl Rel {
+    /// The index that is the table's replica identity, by oid.
+    pub(crate) fn replica_index(&self) -> Option<i64> {
+        let of = &self.replica.1;
+        let is = |i: &&Index| i.unique && i.predicate.is_none() && i.keys.len() == of.len() && i.keys.iter().all(|k| of.contains(k));
+        (!of.is_empty()).then(|| self.indexes.iter().find(is).map(|i| i.oid)).flatten()
+    }
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
@@ -1005,6 +1024,7 @@ fn temporary_sequence(oid: i64, name: &str, owner: i64) -> Rel {
         options: Vec::new(),
         acl: Vec::new(),
         rls: (false, false),
+        replica: ("n", Vec::new()),
         search: Vec::new(),
         columnar: false,
         column_only: false,
@@ -1158,6 +1178,7 @@ impl Model {
                 options: Vec::new(),
                 acl: aclitems(&self.acl, real, "arwdDxtm"),
                 rls: crate::core::rql::policies::rls_state(&self.acl, real),
+                replica: replica_of(&schema, &columns),
                 search: Vec::new(),
                 columnar: false,
                 column_only: false,
@@ -2267,6 +2288,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            replica: replica_of(&schema, &columns),
             search: search_columns(database.id, name, &schema),
             columnar: schema.special.is_columnar(),
             column_only: schema.special.is_column_only(),
@@ -2367,6 +2389,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("n", Vec::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,
@@ -2408,6 +2431,7 @@ pub(crate) async fn build_model(
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("n", Vec::new()),
             owner: owner(name),
             columns: Vec::new(),
             indexes: Vec::new(),
@@ -4496,7 +4520,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(rel.rls.0),
                     V::B(rel.rls.1),
                     V::B(true),
-                    t(if matches!(rel.kind, "r" | "p") { "d" } else { "n" }),
+                    t(rel.replica.0),
                     V::B(false),
                     if rel.acl.is_empty() { V::N } else { V::TA(rel.acl.clone()) },
                     if rel.options.is_empty() { V::N } else { V::TA(rel.options.clone()) },
@@ -4574,7 +4598,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(!rel.constraints.iter().any(|c| c.index == i.oid && c.contype != "f" && c.deferral.deferrable())),
                         V::B(false),
                         V::B(false),
-                        V::B(false),
+                        V::B(rel.replica_index() == Some(i.oid)),
                         V::A(i.keys.clone()),
                         V::A(vec![0; i.keys.len()]),
                         V::A(i.options()),
@@ -4883,6 +4907,7 @@ mod tests {
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("d", Vec::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,

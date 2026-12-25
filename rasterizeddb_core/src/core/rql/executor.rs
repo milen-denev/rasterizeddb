@@ -30139,6 +30139,26 @@ async fn alter_table_action(
                 Err(failure) => reload_failed(failure, ""),
             };
         }
+        AlterAction::ReplicaIdentity { to } => {
+            let records = match Box::pin(crate::core::rql::replica_identity::records(database, &plan.table_name, &schema, &to, tx)).await {
+                Ok(records) => records,
+                Err(e) => return ddl_error(&e),
+            };
+            return match database
+                .reload_atomic(&plan.table_name, |old| async move {
+                    let io = old.io_schema.clone();
+                    let mut writes = crate::core::torn_tail::SidecarWrites::default();
+                    for record in &records {
+                        crate::core::rql::type_modifier::stage(&*io, &mut writes, record).map_err(|e| e.to_string())?;
+                    }
+                    writes.commit(&*io).await.map_err(|e| e.to_string())
+                })
+                .await
+            {
+                Ok(()) => ddl_ok(0),
+                Err(failure) => reload_failed(failure, ""),
+            };
+        }
         AlterAction::SetAccessMethod { kind } => {
             return Box::pin(set_access_method(database, &plan.table_name, schema, kind, tx)).await;
         }

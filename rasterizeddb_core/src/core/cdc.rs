@@ -282,7 +282,8 @@ pub struct Column {
     pub name: String,
     pub type_oid: u32,
     pub typmod: i32,
-    /// Part of the primary key.
+    /// Part of the key that names a row: the primary key, or the table's
+    /// replica identity (`rql::replica_identity`).
     pub key: bool,
 }
 
@@ -388,7 +389,7 @@ fn tuple_bytes(t: &Tuple) -> usize {
 
 /// What a consumer is told of `schema`.
 pub fn describe(schema: &TableSchema) -> RelationDesc {
-    let key: Vec<String> = crate::core::rql::unique_key::primary_key_of(schema).map(|k| k.columns).unwrap_or_default();
+    let key = crate::core::rql::replica_identity::stream_key(schema);
     let columns: Vec<Column> = crate::core::rql::nullable::visible_fields(&schema.fields)
         .iter()
         .map(|f| {
@@ -1508,7 +1509,8 @@ pub fn pgoutput_relation(rel: &RelationDesc) -> Vec<u8> {
     b.push(if rel.keyed { b'd' } else { b'f' });
     b.extend_from_slice(&(rel.columns.len() as i16).to_be_bytes());
     for c in &rel.columns {
-        b.push(u8::from(c.key));
+        // (A whole row names itself by every column.)
+        b.push(u8::from(c.key || !rel.keyed));
         put_str(&mut b, &crate::core::sql_scan::shown_spaces(&c.name));
         b.extend_from_slice(&c.type_oid.to_be_bytes());
         b.extend_from_slice(&c.typmod.to_be_bytes());
