@@ -82,6 +82,47 @@ async fn front_end_answer(
     }
 }
 
+/// Writes `routine` and its rights, in one transaction: with no owner on
+/// record yet, or none after a stop between the two, one with a name of the
+/// engine's was taken for one of an earlier release, which every role calls
+/// (`functions::is_everyones`).
+async fn write_routine(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &functions::Routine,
+    replaced: bool,
+    security_definer: bool,
+) -> io::Result<Result<(), String>> {
+    use crate::core::rql::routine_rights;
+    use super::view_statements::run_internal;
+    let own_block = state.transaction.is_none();
+    // (`routine_rights::stored` holds it for a statement in no block. Taken
+    // before the block begins, which then sees what the last holder wrote.)
+    let _naming = match own_block {
+        true => Some(crate::core::rql::privileges::naming(database, &routine_rights::name_key(routine.kind.noun(), &routine.name)).await),
+        false => None,
+    };
+    // The role this is run for, before the statements of the engine's own.
+    let me = state.principal.name.clone();
+    let maker = state.role_rights().then_some(me.as_str());
+    if own_block && let Err(e) = run_internal(database, state, "BEGIN ISOLATION LEVEL READ COMMITTED").await? {
+        return Ok(Err(e));
+    }
+    let tx = state.current_tx();
+    let mut written = functions::store(database, routine, replaced, tx).await;
+    if written.is_ok() {
+        // Its owner, and SECURITY DEFINER as a marker beside it; a
+        // replacement without it runs as its callers again.
+        let definer = security_definer.then_some(me.as_str());
+        written = Box::pin(routine_rights::stored(database, routine, replaced, maker, definer, tx)).await;
+    }
+    if own_block {
+        let ended = run_internal(database, state, if written.is_ok() { "COMMIT" } else { "ROLLBACK" }).await?;
+        written = written.and(ended.map(|_| ()));
+    }
+    Ok(written)
+}
+
 pub(super) async fn handle_routine_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -156,19 +197,10 @@ where
                 }
                 crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
             }
-            if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+            match Box::pin(write_routine(database, state, &routine, existing.is_some(), security_definer)).await? {
+                Ok(()) => send_command_complete(stream, verb).await,
+                Err(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
             }
-            // Its owner, and SECURITY DEFINER as a marker beside it; a
-            // replacement without it runs as its callers again.
-            let me = state.principal.name.as_str();
-            let (maker, definer) = (state.role_rights().then_some(me), security_definer.then_some(me));
-            let written =
-                Box::pin(crate::core::rql::routine_rights::stored(database, &routine, existing.is_some(), maker, definer, tx)).await;
-            if let Err(e) = written {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-            }
-            send_command_complete(stream, verb).await
         }
         RoutineStatement::Drop { kind, targets, if_exists } => {
             let verb = if kind == RoutineKind::Function { "DROP FUNCTION" } else { "DROP PROCEDURE" };

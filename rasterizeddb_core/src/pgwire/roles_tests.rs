@@ -4563,3 +4563,29 @@ async fn a_materialized_view_calls_what_the_views_under_it_do() {
     // The session's own calls are its own again.
     assert_eq!(first_cell(&db, &mut s, "SELECT length('mine')").await.as_deref(), Some("mine"));
 }
+
+/// A function and its owner are written together, in no block of the
+/// session's: after one that is refused there is none either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_made_with_its_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ann", "eve"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ann, eve").await;
+    act_as(&mut s, Some("eve"));
+    ok(&db, &mut s, "CREATE FUNCTION upper(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$").await;
+    assert!(s.state.transaction.is_none());
+    act_as(&mut s, Some("ann"));
+    let e = refused(&db, &mut s, "CREATE FUNCTION upper(x text) RETURNS text LANGUAGE sql AS 'SELECT x'").await;
+    assert!(e.contains("already exists"), "{e}");
+    assert!(s.state.transaction.is_none());
+    assert_eq!(first_cell(&db, &mut s, "SELECT upper('a')").await.as_deref(), Some("A"));
+    act_as(&mut s, Some("eve"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT upper('a')").await.as_deref(), Some("eves"));
+    // In a block it is the block's.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE FUNCTION reverse(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$").await;
+    assert!(s.state.transaction.is_some());
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT reverse('ab')").await.as_deref(), Some("ba"));
+}
