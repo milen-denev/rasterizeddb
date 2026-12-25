@@ -219,6 +219,11 @@ async fn every(database: &Arc<Database>, state: &SessionState) -> Vec<Index> {
     out
 }
 
+/// The names every index the session may name is stored under.
+pub(super) async fn stored_names(database: &Arc<Database>, state: &SessionState) -> Vec<String> {
+    every(database, state).await.into_iter().map(|i| i.stored).collect()
+}
+
 /// Whether the session may name an index `name`.
 pub(super) async fn is_there(database: &Arc<Database>, state: &SessionState, name: &str) -> bool {
     every(database, state).await.iter().any(|i| i.stored.eq_ignore_ascii_case(name) || i.shown.eq_ignore_ascii_case(name))

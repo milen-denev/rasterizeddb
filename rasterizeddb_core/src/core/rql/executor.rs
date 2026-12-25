@@ -21582,11 +21582,33 @@ fn check_not_compiled(name: &str, expression: &str, fields: &[crate::core::row::
 /// `fields`, for the first name in it that is none of them.
 pub(crate) fn unknown_column(expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<String> {
     let there = |word: &str| fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(word));
-    // (`extract(year FROM d)` has a word that is no column.)
-    let a_field = |end: usize| crate::core::sql_scan::starts_with_keyword(expression[end..].trim_start(), "FROM");
-    let missing = crate::core::rql::lateral::bare_names(expression)
-        .into_iter()
-        .find(|(word, at)| !there(word) && !a_field(at + word.len()));
+    // Words of the syntax that are no column's unless a column has the name:
+    // what cannot be read here is not refused for one of them.
+    const SYNTAX: &[&str] = &[
+        "TIME", "PLACING", "BOTH", "LEADING", "TRAILING", "ASYMMETRIC", "NORMALIZED", "NFC", "NFD", "NFKC", "NFKD", "YEAR", "MONTH",
+        "DAY", "HOUR", "MINUTE", "SECOND", "TO", "JSON", "OBJECT", "SCALAR", "DOCUMENT", "CONTENT", "WITHOUT", "UNIQUE", "KEYS",
+        "RETURNING", "ON", "ERROR", "EMPTY", "VARIADIC", "CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA", "TABLEOID", "CTID",
+        "XMIN", "XMAX", "CMIN", "CMAX",
+    ];
+    let no_column = |word: &str, at: usize| {
+        let (before, after) = (&expression[..at], &expression[at + word.len()..]);
+        let next = after.trim_start();
+        SYNTAX.iter().any(|k| k.eq_ignore_ascii_case(word))
+            // (`extract(year FROM d)` has a word that is no column, and so
+            // has `f(a => 1)`.)
+            || crate::core::sql_scan::starts_with_keyword(next, "FROM")
+            || next.starts_with("=>")
+            || next.starts_with(":=")
+            || before.split_whitespace().next_back().is_some_and(|w| w.eq_ignore_ascii_case("COLLATE"))
+            // Part of a name with other letters.
+            || before.ends_with(|c: char| !c.is_ascii())
+            || after.starts_with(|c: char| !c.is_ascii() || c == '$')
+    };
+    // (A comment's words are none of it.)
+    if expression.contains("--") || expression.contains("/*") {
+        return None;
+    }
+    let missing = crate::core::rql::lateral::bare_names(expression).into_iter().find(|(word, at)| !there(word) && !no_column(word, *at));
     missing.map(|(word, _)| format!("column \"{}\" does not exist", word.to_lowercase()))
 }
 
