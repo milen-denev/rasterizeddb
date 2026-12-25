@@ -160,7 +160,9 @@ pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Op
             .cloned()
     };
     let resolve = |columns: &[String]| columns.iter().map(|c| live(c)).collect::<Option<Vec<_>>>();
-    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none());
+    // A deferrable key names no row, as it is no replica identity in
+    // PostgreSQL: until it is checked, two rows may have it.
+    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none() && !k.deferral.deferrable());
 
     let key = |fields: Vec<crate::core::row::schema::SchemaField>| {
         let scales = fields
@@ -169,12 +171,14 @@ pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Op
             .collect();
         IdentifyingKey { fields, scales, whole_row: false, spelled: Vec::new() }
     };
-    if let Some(field) = schema.primary_key.as_deref().and_then(live) {
+    let primary = crate::core::rql::unique_key::primary_key_of(schema)
+        .filter(|pk| !crate::core::rql::unique_key::deferral_of(schema, &pk.name).deferrable());
+    if let Some(field) = schema.primary_key.as_deref().filter(|_| primary.is_some()).and_then(live) {
         return Some(key(vec![field]));
     }
     // A composite primary key, by its mark or its name
     // (`unique_key::primary_key_of`).
-    if let Some(fields) = crate::core::rql::unique_key::primary_key_of(schema).and_then(|pk| resolve(&pk.columns)) {
+    if let Some(fields) = primary.and_then(|pk| resolve(&pk.columns)) {
         return Some(key(fields));
     }
 

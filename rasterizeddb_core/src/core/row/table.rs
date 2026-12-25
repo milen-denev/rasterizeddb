@@ -5011,6 +5011,9 @@ impl<S: StorageIO> Table<S> {
             #[cfg(not(feature = "columnar"))]
             let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition).await?;
             if let Some((existing, in_flight)) = found {
+                if self.puts_off(key, &tuple, row_write, written_by, assigned.is_some(), in_flight) {
+                    continue;
+                }
                 // Another transaction's unfinished write: replayed, not
                 // guessed at — the single-column rule above, for the reason
                 // given there.
@@ -5038,12 +5041,84 @@ impl<S: StorageIO> Table<S> {
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(Self::unique_key_constraint(position), OwnKeys::key(tuple.iter().copied()))
+                && !self.puts_off(key, &tuple, row_write, written_by, true, false)
             {
                 violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, Some(row_write)));
             }
         }
 
         violations.into_result()
+    }
+
+    /// Whether the clash of `row_write` on `key`, whose value is `tuple`, is
+    /// looked at later ([`deferred_constraints::put_off`]). `changes`: the
+    /// statement updates rows.
+    ///
+    /// [`deferred_constraints::put_off`]: crate::core::rql::deferred_constraints::put_off
+    fn puts_off(
+        &self,
+        key: &crate::core::rql::unique_key::UniqueKey,
+        tuple: &[(&SchemaField, &[u8])],
+        row_write: &RowWrite,
+        written_by: TxId,
+        changes: bool,
+        in_flight: bool,
+    ) -> bool {
+        use crate::core::rql::deferred_constraints::{KeyValue, put_off};
+        if !key.deferral.deferrable() {
+            return false;
+        }
+        let Some(manager) = self.versions.load_full() else { return false };
+        // `cache_scope`: the database's id, the table's name, the instance.
+        let mut scope = self.cache_scope.split('\0');
+        let Some(Ok(database)) = scope.next().map(str::parse::<u64>) else { return false };
+        let Some(table) = scope.next() else { return false };
+        let value = || KeyValue {
+            table: table.to_string(),
+            name: key.name.clone(),
+            values: tuple.iter().map(|(field, value)| (field.name.clone(), value.to_vec())).collect(),
+            message: self.duplicate_key(&self.shown_key_name(key), tuple, Some(row_write)),
+        };
+        put_off(database, manager.top_level(written_by), key.deferral, changes, in_flight, value, &key.name)
+    }
+
+    /// Whether two rows that `tx` sees have the value `values` of the key
+    /// `name`. An error to be tried again where the second is of a
+    /// transaction that has not ended.
+    pub(crate) async fn key_held_twice(&self, name: &str, values: &[(String, Vec<u8>)], tx: TxId) -> Result<bool> {
+        let found = self.schema.unique_keys.iter().enumerate().find(|(_, k)| !k.is_deleted && k.name.eq_ignore_ascii_case(name));
+        let Some((position, _)) = found else { return Ok(false) };
+        let mut tuple: Vec<(&SchemaField, &[u8])> = Vec::with_capacity(values.len());
+        for (column, value) in values {
+            let Some(field) = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) else {
+                return Ok(false);
+            };
+            tuple.push((field, value.as_slice()));
+        }
+        // As an insert of the value looks for it (`index_probe`).
+        let stripe = Self::constraint_stripe(Self::unique_key_constraint(position), tuple.iter().copied());
+        let _write = self.unique_lock.lock(&[stripe]).await;
+        let visibility = self.visibility_for(tx);
+        let mut met = std::collections::HashSet::new();
+        let (mut held, mut waits) = (0, false);
+        while let Some((row, in_flight)) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None).await? {
+            met.insert(row);
+            if in_flight {
+                waits = true;
+            } else {
+                held += 1;
+            }
+            if held > 1 {
+                return Ok(true);
+            }
+        }
+        if held == 1 && waits {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("UNIQUE constraint {name} is being written by another transaction{}", Self::CONFLICT_RETRYABLE),
+            ));
+        }
+        Ok(false)
     }
 
     /// Id of a live row whose whole tuple equals `tuple`, other than

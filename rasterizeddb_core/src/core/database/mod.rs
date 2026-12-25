@@ -3132,6 +3132,10 @@ impl Database {
         if crate::core::ledger_hooks::installed() || self.replication.is_active() {
             return false;
         }
+        // It may still be refused as it ends.
+        if crate::core::rql::deferred_constraints::unsettled() {
+            return false;
+        }
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() || crate::core::shard::certified::enabled() {
             return false;
@@ -5494,6 +5498,9 @@ impl Database {
         if create_table.unique_keys.iter().any(|k| k.nulls_equal) && temp_seed(&create_table.table_name).is_none() {
             self.may_have_equal_nulls(&create_table.table_name)?;
         }
+        if create_table.unique_keys.iter().any(|k| k.deferral.deferrable()) {
+            self.may_defer_keys(&create_table.table_name, create_table.special, false)?;
+        }
         // A column-only table's rows are not where a document's store would
         // look for them.
         if create_table.special.is_column_only() {
@@ -5739,6 +5746,21 @@ impl Database {
         #[cfg(not(feature = "sharding_raft"))]
         let _ = table;
         self.require_on_disk(incompat::UNIQUE_NULLS_V1)
+    }
+
+    /// Before `table` is given a DEFERRABLE key: refused where its check
+    /// cannot be put off.
+    pub(crate) fn may_defer_keys(&self, table: &str, special: crate::core::row::schema::SpecialTable, partitioned: bool) -> io::Result<()> {
+        let refused = |what: String| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        if special.is_column_only() || partitioned {
+            let kind = if partitioned { "a hash-partitioned table" } else { "a column-only table" };
+            return refused(format!("0A000: a DEFERRABLE key of {kind} is not supported (\"{table}\")"));
+        }
+        #[cfg(feature = "sharding_raft")]
+        if temp_seed(table).is_none() {
+            crate::core::shard::members::may_defer_keys(table).or_else(refused)?;
+        }
+        Ok(())
     }
 
     fn creates_durably(&self, table_name: &str) -> bool {

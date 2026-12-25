@@ -776,11 +776,15 @@ impl TableSchema {
         let keys: Vec<String> = self
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1)
+            // (Two rows may have a deferrable one's value for a while.)
+            .filter(|k| !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1 && !k.deferral.deferrable())
             .map(|k| k.columns[0].clone())
             .collect();
         for field in self.fields.iter_mut() {
             field.determines_row = keys.iter().any(|c| c.eq_ignore_ascii_case(&field.name));
+        }
+        if self.unique_keys.iter().any(|k| !k.is_deleted && k.deferral.deferrable()) {
+            crate::core::rql::deferred_constraints::note_deferrable_key();
         }
     }
 

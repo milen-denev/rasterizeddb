@@ -944,6 +944,9 @@ impl Database {
         if ct.unique_keys.iter().any(|k| k.nulls_equal) {
             self.may_have_equal_nulls(&ct.table_name)?;
         }
+        if ct.unique_keys.iter().any(|k| k.deferral.deferrable()) {
+            self.may_defer_keys(&ct.table_name, ct.special, true)?;
+        }
         let mut schema =
             Table::create_schema_files_with(io_schema.clone(), &ct.table_name, columns, &ct.unique_columns, &own_scale)
                 .await?;

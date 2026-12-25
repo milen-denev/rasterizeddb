@@ -67,6 +67,7 @@ pub fn fingerprint(schema: &TableSchema) -> u128 {
         if k.nulls_equal {
             b.push(b'N');
         }
+        b.extend_from_slice(k.deferral.sql().as_bytes());
         match &k.predicate {
             Some(p) => {
                 b.push(1);

@@ -574,13 +574,14 @@ fn inline_constraints(action: &AlterTable, segment: &str) -> Result<Vec<AlterTab
     let upper: Vec<String> = after.iter().map(|w| w.to_ascii_uppercase()).collect();
     let has = |seq: &[&str]| upper.windows(seq.len()).any(|w| w.iter().map(String::as_str).eq(seq.iter().copied()));
     let nulls = if has(&["NULLS", "NOT", "DISTINCT"]) { " NULLS NOT DISTINCT" } else { "" };
+    let when = crate::core::rql::unique_key::inline_deferral(&words[at + 1..])?.sql();
 
     let mut out = Vec::new();
     // A primary key is unique already; written both ways, it is the one key.
     if has(&["PRIMARY", "KEY"]) {
-        out.push(clause(format!("{}PRIMARY KEY ({})", named(name_for("PRIMARY")), quote(name))));
+        out.push(clause(format!("{}PRIMARY KEY ({}){when}", named(name_for("PRIMARY")), quote(name))));
     } else if upper.iter().any(|w| w == "UNIQUE") {
-        out.push(clause(format!("{}UNIQUE{nulls} ({})", named(name_for("UNIQUE")), quote(name))));
+        out.push(clause(format!("{}UNIQUE{nulls} ({}){when}", named(name_for("UNIQUE")), quote(name))));
     }
     if let Some(k) = references {
         // From `REFERENCES` to the end: the target, its columns, the

@@ -340,3 +340,101 @@ async fn a_row_written_out_is_given_as_the_tables() {
     ])
     .await;
 }
+
+/// A key says when it is checked, however it was declared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferrable_keys_are_told() {
+    agree(&[
+        ("create table a (id int primary key deferrable, v int)", &[]),
+        ("create table b (id int, v int, constraint bk unique (id, v) deferrable initially deferred)", &[]),
+        ("create table c (id int unique deferrable initially deferred, w int unique)", &[]),
+        ("create table d (id int)", &[]),
+        ("alter table d add constraint dk primary key (id) deferrable initially deferred", &[]),
+        ("alter table d add column n int unique deferrable", &[]),
+        ("create table f (like a including all)", &[]),
+        ("select conname, contype, condeferrable, condeferred, pg_get_constraintdef(oid) from pg_constraint where contype in ('p','u') and conname not like 'pg%' order by 1", &["a_pkey,p,t,f,PRIMARY KEY (id) DEFERRABLE", "bk,u,t,t,UNIQUE (id, v) DEFERRABLE INITIALLY DEFERRED", "c_id_key,u,t,t,UNIQUE (id) DEFERRABLE INITIALLY DEFERRED", "c_w_key,u,f,f,UNIQUE (w)", "d_n_key,u,t,f,UNIQUE (n) DEFERRABLE", "dk,p,t,t,PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED", "f_pkey,p,t,f,PRIMARY KEY (id) DEFERRABLE"]),
+        ("select c.relname, i.indimmediate from pg_index i join pg_class c on c.oid = i.indexrelid where c.relname in ('a_pkey', 'bk', 'c_id_key', 'c_w_key', 'dk') order by 1", &["a_pkey,f", "bk,f", "c_id_key,f", "c_w_key,t", "dk,f"]),
+        ("select constraint_name, is_deferrable, initially_deferred from information_schema.table_constraints where constraint_type in ('PRIMARY KEY', 'UNIQUE') and table_schema = 'public' order by 1", &["a_pkey,YES,NO", "bk,YES,YES", "c_id_key,YES,YES", "c_w_key,NO,NO", "d_n_key,YES,NO", "dk,YES,YES", "f_pkey,YES,NO"]),
+        ("create table g (id int, constraint x check (id > 0) deferrable)", &["!0A000"]),
+        ("create table g (id int not null deferrable)", &["!42601"]),
+        ("create table g (id int primary key not deferrable initially deferred)", &["!42601"]),
+        ("create table g (id int primary key deferrable deferrable)", &["!42601"]),
+        ("create unique index gi on d (id) deferrable", &["!42601"]),
+    ])
+    .await;
+}
+
+/// Rows may pass each other's values within one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferrable_key_is_checked_as_the_statement_ends() {
+    agree(&[
+        ("create table a (id int primary key deferrable, v int)", &[]),
+        ("insert into a values (1, 1), (2, 2), (3, 3)", &[]),
+        ("update a set id = id + 1", &[]),
+        ("select * from a order by id", &["2,1", "3,2", "4,3"]),
+        ("update a set id = case id when 2 then 3 when 3 then 2 else id end", &[]),
+        ("select * from a order by id", &["2,2", "3,1", "4,3"]),
+        ("insert into a values (2, 9)", &["!23505"]),
+        ("insert into a values (8, 8), (8, 9)", &["!23505"]),
+        ("update a set id = 5", &["!23505"]),
+        ("update a set id = 4 where v = 1", &["!23505"]),
+        ("select * from a order by id", &["2,2", "3,1", "4,3"]),
+        ("insert into a values (2, 9) on conflict (id) do nothing", &["!55000"]),
+        ("insert into a values (2, 9) on conflict do nothing", &["!55000"]),
+        ("insert into a values (2, 9) on conflict on constraint a_pkey do nothing", &["!55000"]),
+        ("create table e (x int references a (id))", &["!55000"]),
+        ("begin", &[]),
+        ("update a set id = id + 1", &[]),
+        ("update a set id = 9", &["!23505"]),
+        ("rollback", &[]),
+        ("select * from a order by id", &["2,2", "3,1", "4,3"]),
+    ])
+    .await;
+}
+
+/// INITIALLY DEFERRED and SET CONSTRAINTS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferred_key_is_checked_at_commit() {
+    agree(&[
+        ("create table b (id int, v int, constraint bk unique (id) deferrable initially deferred)", &[]),
+        ("create table a (id int primary key deferrable, v int)", &[]),
+        ("insert into b values (1, 1)", &[]),
+        ("insert into b values (1, 2)", &["!23505"]),
+        ("begin", &[]),
+        ("insert into b values (1, 2)", &[]),
+        ("select * from b order by v", &["1,1", "1,2"]),
+        ("delete from b where v = 1", &[]),
+        ("commit", &[]),
+        ("select * from b order by v", &["1,2"]),
+        ("begin", &[]),
+        ("insert into b values (1, 3)", &[]),
+        ("commit", &["!23505"]),
+        ("select * from b order by v", &["1,2"]),
+        ("begin", &[]),
+        ("insert into b values (1, 3)", &[]),
+        ("set constraints bk immediate", &["!23505"]),
+        ("rollback", &[]),
+        ("begin", &[]),
+        ("set constraints all immediate", &[]),
+        ("insert into b values (1, 3)", &["!23505"]),
+        ("rollback", &[]),
+        ("insert into a values (1, 1)", &[]),
+        ("begin", &[]),
+        ("set constraints a_pkey deferred", &[]),
+        ("insert into a values (1, 2)", &[]),
+        ("update a set id = 9 where v = 1", &[]),
+        ("commit", &[]),
+        ("select * from a order by id", &["1,2", "9,1"]),
+        ("begin", &[]),
+        ("savepoint s", &[]),
+        ("insert into b values (1, 3)", &[]),
+        ("rollback to s", &[]),
+        ("commit", &[]),
+        ("begin", &[]),
+        ("insert into b values (1, 3)", &[]),
+        ("alter table b add column w int", &["!55006"]),
+        ("rollback", &[]),
+        ("select * from b order by v", &["1,2"]),
+    ])
+    .await;
+}

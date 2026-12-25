@@ -24,15 +24,24 @@
 //! only by a transaction that wrote under a deferred key. The
 //! `foreign_keys.deferral` switch ([`set_enabled`]) turns it off: every key
 //! is then checked at once, as before.
+//!
+//! # `DEFERRABLE` keys: UNIQUE and PRIMARY KEY
+//!
+//! One is checked as the statement ends, or at COMMIT where it is deferred.
+//! A write that meets its value in another row notes the value ([`put_off`])
+//! and goes on; when it is due, the value is looked up as an insert looks it
+//! up, and two rows with it refuse the statement or the COMMIT
+//! ([`check_keys`]). Only values that met another are looked up.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use rclite::Arc;
 use std::sync::LazyLock;
 
 use crate::core::database::Database;
 use crate::core::mvcc::transaction::TxId;
-use crate::core::rql::foreign_key::ForeignKey;
+use crate::core::rql::foreign_key::{Deferral, ForeignKey};
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -55,6 +64,92 @@ pub struct Pending {
     pub child_side: bool,
 }
 
+/// A value of a DEFERRABLE key that a write found in another row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct KeyValue {
+    pub table: String,
+    /// The key's name.
+    pub name: String,
+    /// Its columns, each with the value as the check compares it.
+    pub values: Vec<(String, Vec<u8>)>,
+    /// What is said when two rows have it.
+    pub message: String,
+}
+
+/// What a block put off.
+#[derive(Default)]
+pub struct PutOff {
+    references: Vec<Pending>,
+    keys: HashSet<KeyValue>,
+}
+
+impl PutOff {
+    pub fn is_empty(&self) -> bool {
+        self.references.is_empty() && self.keys.is_empty()
+    }
+}
+
+/// Whether a DEFERRABLE key was ever seen here: no statement asks for more
+/// before.
+static ANY_KEY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_deferrable_key() {
+    ANY_KEY.store(true, Ordering::Relaxed);
+}
+
+/// Whether a write may have to be run in [`until_its_end`].
+pub(crate) fn any_key() -> bool {
+    ANY_KEY.load(Ordering::Relaxed)
+}
+
+tokio::task_local! {
+    /// The values the statement that is run is to look up as it ends.
+    static AT_END: RefCell<HashSet<KeyValue>>;
+}
+
+/// Whether the statement that is run may yet be refused as it ends.
+pub(crate) fn unsettled() -> bool {
+    AT_END.try_with(|noted| !noted.borrow().is_empty()).unwrap_or(false)
+}
+
+/// Runs `statement`, one attempt of `tx`, and gives its answer with the
+/// values it is to be asked of now.
+pub(crate) async fn until_its_end<F: std::future::Future>(statement: F) -> (F::Output, Vec<KeyValue>) {
+    AT_END
+        .scope(RefCell::default(), async {
+            let answer = statement.await;
+            (answer, AT_END.with(|noted| noted.take().into_iter().collect()))
+        })
+        .await
+}
+
+/// A write of `tx`, a transaction whose top is `top`, meets `value` in
+/// another row. `true` when that is looked up later: at COMMIT where the key
+/// is deferred, else as the statement ends where it `changes` rows, which
+/// may give the value up before then. `in_flight`: the other row is of a
+/// transaction that has not ended, which the statement waits for as ever.
+pub(crate) fn put_off(
+    database: u64,
+    top: TxId,
+    deferral: Deferral,
+    changes: bool,
+    in_flight: bool,
+    value: impl FnOnce() -> KeyValue,
+    name: &str,
+) -> bool {
+    if !deferral.deferrable() {
+        return false;
+    }
+    if enabled()
+        && let Some(block) = BLOCKS.lock().get_mut(&(database, top))
+        && deferred_in(block, name, deferral)
+    {
+        block.pending.keys.insert(value());
+        return true;
+    }
+    changes && !in_flight && AT_END.try_with(|noted| noted.borrow_mut().insert(value())).is_ok()
+}
+
 #[derive(Default)]
 struct Block {
     /// `SET CONSTRAINTS ALL …`: deferred or immediate, for every deferrable key.
@@ -62,7 +157,7 @@ struct Block {
     /// `SET CONSTRAINTS name, … …`, by lower-cased name.
     named: HashMap<String, bool>,
     /// Keys noted for COMMIT, each once.
-    pending: Vec<Pending>,
+    pending: PutOff,
 }
 
 /// Open blocks, by (database, top-level transaction).
@@ -95,13 +190,17 @@ pub fn forget(database_id: u64, tx: TxId) {
 
 /// Whether `fk` waits for COMMIT in `tx` now.
 fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
-    if !fk.deferral.deferrable() {
+    deferred_in(block, &fk.name, fk.deferral)
+}
+
+fn deferred_in(block: &Block, name: &str, deferral: Deferral) -> bool {
+    if !deferral.deferrable() {
         return false;
     }
-    if let Some(mode) = block.named.get(&fk.name.to_ascii_lowercase()) {
+    if let Some(mode) = block.named.get(&name.to_ascii_lowercase()) {
         return *mode;
     }
-    block.all.unwrap_or(fk.deferral.initially_deferred())
+    block.all.unwrap_or(deferral.initially_deferred())
 }
 
 /// Whether a check of `fk` made now in `tx` would wait for COMMIT.
@@ -139,11 +238,12 @@ fn note(database: &Database, tx: TxId, table: &str, fk: &ForeignKey, child_side:
     }
     match block
         .pending
+        .references
         .iter_mut()
         .find(|p| p.table.eq_ignore_ascii_case(table) && p.name.eq_ignore_ascii_case(&fk.name))
     {
         Some(p) => p.child_side |= child_side,
-        None => block.pending.push(Pending { table: table.to_string(), name: fk.name.clone(), child_side }),
+        None => block.pending.references.push(Pending { table: table.to_string(), name: fk.name.clone(), child_side }),
     }
     true
 }
@@ -152,7 +252,7 @@ fn note(database: &Database, tx: TxId, table: &str, fk: &ForeignKey, child_side:
 /// is in no block (PostgreSQL warns and does nothing). Otherwise the noted
 /// keys that became immediate, which the caller validates now
 /// ([`validate_all`]): PostgreSQL checks them as the statement runs.
-pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, deferred: bool) -> Option<Vec<Pending>> {
+pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, deferred: bool) -> Option<PutOff> {
     let mut blocks = BLOCKS.lock();
     let block = blocks.get_mut(&key(database, tx))?;
     match names {
@@ -167,28 +267,72 @@ pub fn set_constraints(database: &Database, tx: TxId, names: Option<&[String]>, 
         }
     }
     if deferred {
-        return Some(Vec::new());
+        return Some(PutOff::default());
     }
-    let (now, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut block.pending).into_iter().partition(|p| {
-        names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&p.name)))
-    });
-    block.pending = keep;
-    Some(now)
+    let named = |name: &str| names.is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(name)));
+    let pending = std::mem::take(&mut block.pending);
+    let (references, later) = pending.references.into_iter().partition(|p| named(&p.name));
+    let (keys, later_keys) = pending.keys.into_iter().partition(|k| named(&k.name));
+    block.pending = PutOff { references: later, keys: later_keys };
+    Some(PutOff { references, keys })
 }
 
 /// The keys noted for COMMIT, taken.
-pub fn take_pending(database: &Database, tx: TxId) -> Vec<Pending> {
+pub fn take_pending(database: &Database, tx: TxId) -> PutOff {
     BLOCKS.lock().get_mut(&key(database, tx)).map(|b| std::mem::take(&mut b.pending)).unwrap_or_default()
 }
 
 /// Validates each noted key; the first violation, worded as PostgreSQL words
 /// a deferred one, is the error.
-pub async fn validate_all(database: &Arc<Database>, tx: TxId, keys: &[Pending]) -> Result<(), String> {
-    for p in keys {
+pub async fn validate_all(database: &Arc<Database>, tx: TxId, put_off: &PutOff) -> Result<(), String> {
+    check_keys(database, tx, put_off.keys.iter()).await?;
+    for p in &put_off.references {
         validate(database, tx, &p.table, &p.name, p.child_side).await?;
     }
     Ok(())
 }
+
+/// Whether `table` has a value that a block of `tx` looks up at its COMMIT:
+/// what it is asked of may not be changed meanwhile (PostgreSQL's "pending
+/// trigger events").
+pub(crate) fn has_pending_key(database: &Database, tx: TxId, table: &str) -> bool {
+    any_key()
+        && BLOCKS.lock().get(&key(database, tx)).is_some_and(|b| b.pending.keys.iter().any(|k| k.table.eq_ignore_ascii_case(table)))
+}
+
+/// Refuses each of `keys` that two rows have, as `tx` sees them. A row of a
+/// transaction that has not ended is waited for, as an insert waits for it.
+pub(crate) async fn check_keys<'a>(database: &Arc<Database>, tx: TxId, keys: impl Iterator<Item = &'a KeyValue>) -> Result<(), String> {
+    use crate::core::rql::conflict_wait::{Pacing, Pause, Site, capture};
+    for key in keys {
+        let mut pacing = Pacing::new(Site::Block);
+        loop {
+            crate::core::cancel::go_on()?;
+            // (One that was dropped since has nothing left to hold.)
+            let Some(crate::core::database::Relation::Plain(table)) = database.relation(&key.table) else { break };
+            let (held, met) = capture(table.key_held_twice(&key.name, &key.values, tx)).await;
+            let refused = match held {
+                Ok(false) => break,
+                Ok(true) => {
+                    crate::core::rql::failing_row::note_table(&key.message, &key.table);
+                    return Err(key.message.clone());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => e.to_string(),
+                Err(e) => return Err(e.to_string()),
+            };
+            match pacing.pause(database, database.row_locks.owner_of(tx), met.blocker, 12).await {
+                Pause::Retry => {}
+                Pause::GiveUp => return Err(refused.trim_end_matches(TABLE_RETRYABLE).to_string()),
+                Pause::Fail(message) => return Err(message),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What ends the message of a conflict that is to be tried again.
+const TABLE_RETRYABLE: &str =
+    crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::CONFLICT_RETRYABLE;
 
 fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -364,12 +508,30 @@ pub async fn with_partitions(database: &Arc<Database>, names: &[String]) -> Resu
             }
         }
     }
+    let mut unique: Vec<(String, String, Vec<String>)> = Vec::new();
+    database.each_schema(|table, schema| {
+        let deferrable = schema.unique_keys.iter().filter(|k| !k.is_deleted && k.deferral.deferrable());
+        unique.extend(deferrable.map(|k| (table.to_string(), k.name.clone(), k.columns.clone())));
+    });
+    let mut found: Vec<usize> = (0..unique.len()).filter(|i| names.iter().any(|n| n.eq_ignore_ascii_case(&unique[*i].1))).collect();
+    let mut at = 0;
+    while at < found.len() {
+        let (parent, _, columns) = &unique[found[at]];
+        at += 1;
+        for (i, (table, name, own)) in unique.iter().enumerate() {
+            let same = own.len() == columns.len() && own.iter().zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if same && !found.contains(&i) && dp::noted_parent(database, table).is_some_and(|of| of.eq_ignore_ascii_case(parent)) {
+                out.push(name.clone());
+                found.push(i);
+            }
+        }
+    }
     Ok(out)
 }
 
 /// The names a `SET CONSTRAINTS name, …` lists, checked as PostgreSQL checks
 /// them before acting: a foreign key that is not `DEFERRABLE`, or another
-/// constraint (a key or index of the name; only foreign keys defer here), is
+/// constraint (a key or index of the name) that is not, is
 /// 42809 "constraint … is not deferrable"; a name nothing holds is 42704.
 pub fn check_named(database: &Database, names: &[String]) -> Result<(), (&'static str, String)> {
     for name in names {
@@ -385,6 +547,10 @@ pub fn check_named(database: &Database, names: &[String]) -> Result<(), (&'stati
                 } else {
                     other = true;
                 }
+            }
+            if crate::core::rql::unique_key::deferral_of(schema, name).deferrable() {
+                deferrable = true;
+                return;
             }
             let pkey = format!("{}_pkey", schema.name);
             if pkey.eq_ignore_ascii_case(name)

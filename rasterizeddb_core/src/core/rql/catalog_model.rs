@@ -1814,6 +1814,7 @@ fn table_indexes(
             .iter()
             .any(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index_name));
         if unique && predicate.is_none() && !made_as_index {
+            let deferral = crate::core::rql::unique_key::deferral_of(schema, &index_name);
             constraints.push(Constraint {
                 oid: constraint_oid(name, &index_name),
                 name: index_name.clone(),
@@ -1827,17 +1828,18 @@ fn table_indexes(
                 match_type: " ",
                 foreign_columns: Vec::new(),
                 definition: format!(
-                    "{} ({})",
+                    "{} ({}){}",
                     match (primary, nulls_equal) {
                         (true, _) => "PRIMARY KEY",
                         (_, true) => "UNIQUE NULLS NOT DISTINCT",
                         _ => "UNIQUE",
                     },
-                    column_list
+                    column_list,
+                    deferral.sql()
                 ),
                 expression: None,
                 delete_columns: Vec::new(),
-                deferral: Default::default(),
+                deferral,
             });
         }
     }
@@ -4405,7 +4407,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::I(i.keys.len() as i64),
                         V::B(i.nulls_equal),
                         V::B(false),
-                        V::B(true),
+                        V::B(!rel.constraints.iter().any(|c| c.index == i.oid && c.contype != "f" && c.deferral.deferrable())),
                         V::B(false),
                         V::B(false),
                         V::B(false),

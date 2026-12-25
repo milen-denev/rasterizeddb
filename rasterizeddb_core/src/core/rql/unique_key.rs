@@ -65,6 +65,7 @@ use std::io;
 
 use rclite::Arc;
 
+use crate::core::rql::foreign_key::{Deferral, parse_deferral};
 use crate::core::storage_providers::traits::StorageIO;
 
 /// Columns one constraint may span.
@@ -108,6 +109,13 @@ const ORIGIN_PRIMARY: u8 = 2;
 /// (`incompat::UNIQUE_NULLS_V1`).
 const ORIGIN_NULLS_EQUAL: u8 = 0x10;
 
+/// Where a key says when it is checked ([`UniqueKey::deferral`]): the last
+/// byte of its first column's slot, which a build that predates it does not
+/// read: it checks the key at once.
+const DEFERRAL_AT: usize = 129 + 128;
+const DEFERRABLE: u8 = 0x40;
+const INITIALLY_DEFERRED: u8 = 0x80;
+
 /// The words [`crate::core::rql::lexer_alter::unique_index_as_constraint`]
 /// writes after a key's column list to say the key is an index: `ALTER TABLE
 /// t ADD CONSTRAINT i UNIQUE (a) AS INDEX`. Not PostgreSQL syntax, like the
@@ -147,6 +155,9 @@ pub struct UniqueKey {
     /// `NULLS NOT DISTINCT`: two rows with a NULL in the same columns, and
     /// the same values in the others, conflict. Never of a primary key.
     pub nulls_equal: bool,
+    /// `DEFERRABLE` / `INITIALLY DEFERRED`: the key is checked as the
+    /// statement ends, or at COMMIT (`deferred_constraints`).
+    pub deferral: Deferral,
 }
 
 /// A partial key's predicate, compiled once per loaded schema.
@@ -265,6 +276,7 @@ impl UniqueKey {
             from_index: false,
             primary: false,
             nulls_equal: false,
+            deferral: Deferral::NotDeferrable,
         }
     }
 
@@ -560,6 +572,12 @@ impl UniqueKey {
         for (i, column) in self.columns.iter().take(MAX_COLUMNS).enumerate() {
             write_name(&mut out, 129 + i * 129, column);
         }
+        if self.deferral.deferrable() {
+            out[DEFERRAL_AT] |= DEFERRABLE;
+        }
+        if self.deferral.initially_deferred() {
+            out[DEFERRAL_AT] |= INITIALLY_DEFERRED;
+        }
         let count_at = 129 + 129 * MAX_COLUMNS;
         out[count_at] = self.columns.len().min(MAX_COLUMNS) as u8;
         out[count_at + 1] = if self.is_deleted {
@@ -651,6 +669,11 @@ fn decode(raw: &[u8]) -> Result<Record, String> {
         from_index: raw[ORIGIN_AT] & !ORIGIN_NULLS_EQUAL == ORIGIN_INDEX,
         primary: raw[ORIGIN_AT] == ORIGIN_PRIMARY,
         nulls_equal: raw[ORIGIN_AT] & ORIGIN_NULLS_EQUAL != 0,
+        deferral: match raw[DEFERRAL_AT] {
+            flags if flags & DEFERRABLE == 0 => Deferral::NotDeferrable,
+            flags if flags & INITIALLY_DEFERRED == 0 => Deferral::DeferrableImmediate,
+            _ => Deferral::DeferrableDeferred,
+        },
     }))
 }
 
@@ -1194,6 +1217,10 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         }
         _ => None,
     };
+    let deferral = parse_deferral(&tail[..where_at.unwrap_or(tail.len())])?;
+    if from_index && deferral.deferrable() {
+        return Err("syntax error at or near \"DEFERRABLE\"".to_string());
+    }
 
     // An unnamed PRIMARY KEY is `<table>_pkey` in PostgreSQL, whatever its
     // columns; a composite one was named like a UNIQUE (`t_a_b_key`), so
@@ -1211,6 +1238,7 @@ pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, Stri
         predicate,
         from_index,
         nulls_equal: before.or(after) == Some(NullsAre::Equal),
+        deferral,
         ..UniqueKey::new(name, columns)
     }))
 }
@@ -1258,6 +1286,69 @@ pub(crate) fn nulls_clause(words: &str) -> Option<NullsAre> {
     } else {
         None
     }
+}
+
+/// When the `UNIQUE` or `PRIMARY KEY` among `words`, what is written on a
+/// column behind its type, is checked. The words say it of the constraint
+/// before them, and only of one that can be put off.
+pub(crate) fn inline_deferral(words: &[&str]) -> Result<Deferral, String> {
+    #[derive(PartialEq)]
+    enum After {
+        Key,
+        Reference,
+        Other,
+    }
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let word = |i: usize| upper.get(i).map_or("", String::as_str);
+    let mut after = After::Other;
+    let mut said: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < upper.len() {
+        let taken = match word(i) {
+            "NOT" if word(i + 1) == "DEFERRABLE" => 2,
+            "DEFERRABLE" => 1,
+            "INITIALLY" if matches!(word(i + 1), "DEFERRED" | "IMMEDIATE") => 2,
+            _ => 0,
+        };
+        if taken > 0 {
+            match after {
+                After::Key => said.extend(upper[i..i + taken].iter().map(String::as_str)),
+                After::Reference => {}
+                After::Other => return Err(format!("42601: misplaced {} clause", upper[i..i + taken].join(" "))),
+            }
+            i += taken;
+            continue;
+        }
+        match word(i) {
+            "CONSTRAINT" => i += 1,
+            "UNIQUE" | "PRIMARY" => after = After::Key,
+            "REFERENCES" => after = After::Reference,
+            // (Not that of `ON DELETE SET NULL`, nor of `NULLS NOT DISTINCT`.)
+            "NULL" if i == 0 || word(i - 1) != "SET" => after = After::Other,
+            "COLLATE" | "GENERATED" => after = After::Other,
+            _ => {}
+        }
+        i += 1;
+    }
+    parse_deferral(&said.join(" "))
+}
+
+/// When the key called `name` is checked.
+pub(crate) fn deferral_of(schema: &crate::core::row::schema::TableSchema, name: &str) -> Deferral {
+    schema.unique_keys.iter().find(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(name)).map(|k| k.deferral).unwrap_or_default()
+}
+
+/// Whether the one column `column` is a deferrable key's and no other's: two
+/// rows may have a value of it until the key is checked, so nothing that
+/// takes a value for one row may go by it.
+pub(crate) fn may_repeat(schema: &crate::core::row::schema::TableSchema, column: &str) -> bool {
+    let over = |k: &&UniqueKey| {
+        !k.is_deleted && k.predicate.is_none() && matches!(k.columns.as_slice(), [only] if only.eq_ignore_ascii_case(column))
+    };
+    let mut keys = schema.unique_keys.iter().filter(over).peekable();
+    keys.peek().is_some()
+        && keys.all(|k| k.deferral.deferrable())
+        && !schema.fields.iter().any(|f| f.is_unique && !f.is_deleted && f.name.eq_ignore_ascii_case(column))
 }
 
 /// Whether the live key called `name` is `NULLS NOT DISTINCT`.
@@ -1463,6 +1554,27 @@ mod tests {
             ..UniqueKey::new("gone".to_string(), vec!["a".to_string()])
         };
         assert!(UniqueKey::from_vec(&key.into_vec()).unwrap().is_deleted);
+    }
+
+    #[test]
+    fn a_deferrable_key_round_trips() {
+        for deferral in [Deferral::NotDeferrable, Deferral::DeferrableImmediate, Deferral::DeferrableDeferred] {
+            let key = UniqueKey { deferral, ..UniqueKey::new("k".to_string(), vec!["a".to_string(), "b".to_string()]) };
+            let read = UniqueKey::from_vec(&key.into_vec()).unwrap();
+            assert!(read.deferral == deferral);
+            assert_eq!(read.columns, key.columns);
+        }
+    }
+
+    #[test]
+    fn a_column_says_when_its_key_is_checked() {
+        let said = |text: &str| inline_deferral(&text.split_whitespace().collect::<Vec<_>>());
+        assert!(matches!(said("UNIQUE"), Ok(Deferral::NotDeferrable)));
+        assert!(matches!(said("PRIMARY KEY DEFERRABLE"), Ok(Deferral::DeferrableImmediate)));
+        assert!(matches!(said("NOT NULL UNIQUE INITIALLY DEFERRED"), Ok(Deferral::DeferrableDeferred)));
+        // The reference's, not the key's.
+        assert!(matches!(said("UNIQUE REFERENCES p (id) DEFERRABLE"), Ok(Deferral::NotDeferrable)));
+        assert!(said("NOT NULL DEFERRABLE").unwrap_err().starts_with("42601"));
     }
 
     /// A partial key's two records, and what a build that predates them makes
@@ -1922,13 +2034,14 @@ mod stored_name_tests {
                 from_index: false,
                 primary: false,
                 nulls_equal: false,
+                deferral: Default::default(),
             };
             let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
             assert_eq!((back.name.as_str(), back.columns.as_slice()), (name, key.columns.as_slice()), "{name}");
         }
         // Cut within 128 bytes at a character boundary, never inside one.
         let long = "名".repeat(50);
-        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false, nulls_equal: false };
+        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false, nulls_equal: false, deferral: Default::default() };
         let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
         assert!(long.starts_with(&back.name) && back.name.len() <= 128 && back.name.len() % 3 == 0);
         for (given, name, if_exists) in [

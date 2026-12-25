@@ -108,7 +108,8 @@ pub(super) fn keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> V
     if let Some(primary) = unique_key::primary_key_of(ours) {
         let own = key(&primary.columns, None, false);
         if their_primary.is_none_or(|k| key(&k.columns, None, false) != own) {
-            out.push(format!("ALTER TABLE {table} ADD PRIMARY KEY ({})", list(&primary.columns)));
+            let deferral = unique_key::deferral_of(ours, &primary.name).sql();
+            out.push(format!("ALTER TABLE {table} ADD PRIMARY KEY ({}){deferral}", list(&primary.columns)));
         }
         made.push(own);
     }
@@ -144,7 +145,7 @@ pub(super) fn keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> V
             });
         } else {
             let nulls = if k.nulls_equal { "NULLS NOT DISTINCT " } else { "" };
-            out.push(format!("ALTER TABLE {table} ADD UNIQUE {nulls}({})", list(&k.columns)));
+            out.push(format!("ALTER TABLE {table} ADD UNIQUE {nulls}({}){}", list(&k.columns), k.deferral.sql()));
         }
         made.push(own);
     }

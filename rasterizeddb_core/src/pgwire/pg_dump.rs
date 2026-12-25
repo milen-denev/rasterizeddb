@@ -1814,7 +1814,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         &index.definition,
                         &keys,
                         index.keys.len(),
-                        constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str())),
+                        constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str(), c.deferral)),
                         part_of.map_or(0, |i| i.oid),
                         index.nulls_equal,
                     ));
@@ -2026,7 +2026,7 @@ fn index_row(
     definition: &str,
     keys: &str,
     count: usize,
-    constraint: Option<(&str, &str, i64, &str)>,
+    constraint: Option<(&str, &str, i64, &str, crate::core::rql::foreign_key::Deferral)>,
     part_of: i64,
     nulls_equal: bool,
 ) -> Vec<(&'static str, Cell)> {
@@ -2044,8 +2044,8 @@ fn index_row(
         ("indisclustered", flag(false)),
         ("contype", constraint.map(|c| c.0.to_string())),
         ("conname", constraint.and_then(|c| s(c.1))),
-        ("condeferrable", constraint.map(|_| "f".to_string())),
-        ("condeferred", constraint.map(|_| "f".to_string())),
+        ("condeferrable", constraint.and_then(|c| flag(c.4.deferrable()))),
+        ("condeferred", constraint.and_then(|c| flag(c.4.initially_deferred()))),
         ("contableoid", constraint.map(|_| PG_CONSTRAINT.to_string())),
         ("conoid", constraint.map(|c| c.2.to_string())),
         ("condef", constraint.and_then(|c| s(c.3))),

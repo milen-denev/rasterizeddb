@@ -348,6 +348,15 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     (remainder.trim().to_string(), Some(expression))
 }
 
+/// Refuses a `CHECK` whose definition without its clause, `beside`, says it
+/// may be put off, as PostgreSQL does.
+pub(crate) fn not_deferrable(beside: &str) -> Result<(), String> {
+    match crate::core::rql::foreign_key::parse_deferral(beside)?.deferrable() {
+        true => Err("0A000: CHECK constraints cannot be marked DEFERRABLE".to_string()),
+        false => Ok(()),
+    }
+}
+
 /// The first `CHECK (…)` of `definition`: where its keyword starts, where
 /// the clause ends (past its closing parenthesis), and its expression.
 pub fn clause_at(definition: &str) -> Option<(usize, usize, String)> {

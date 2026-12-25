@@ -378,6 +378,7 @@ async fn read_constraints(
                 con.confupdtype::text AS onupdate, \
                 con.confdeltype::text AS ondelete, \
                 con.convalidated::text AS validated, \
+                con.condeferrable::text AS deferrable, \
                 con.confmatchtype::text AS matchtype, \
                 to_jsonb(con) ->> 'confdelsetcols' AS delsetcols, \
                 to_jsonb(ix) ->> 'indnullsnotdistinct' AS nullsequal \
@@ -436,6 +437,9 @@ async fn read_constraints(
         let Some(table) = tables.iter_mut().find(|t| t.oid == relid) else {
             continue;
         };
+        if is_true(result.get(row, "deferrable")) {
+            table.notes.push(format!("constraint {name} is DEFERRABLE on the source; here it is checked at once"));
+        }
 
         match kind {
             'p' => table.primary_key = columns,
