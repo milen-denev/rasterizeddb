@@ -410,10 +410,12 @@ impl Slot {
             return Err(format!("replication slot \"{}\": its change stream spool is not open", self.name));
         };
         let transactions = self.transactions.clone();
-        let keep = move |root: u64| {
-            transactions
-                .as_ref()
-                .is_none_or(|t| t.outcome(root) == crate::core::mvcc::TxOutcome::Committed)
+        // A record is durable before its commit, and may be read long after a
+        // crash between the two: as recorded, since a forgotten outcome reads
+        // as committed, and the slot sent what never happened.
+        let keep = move |root: u64| match &transactions {
+            Some(t) => t.recorded_outcome(root).map(|o| o == crate::core::mvcc::TxOutcome::Committed),
+            None => Ok(true),
         };
         spool
             .read(from, upto, limit, cursor, keep)
@@ -1228,6 +1230,47 @@ pub fn parse_lsn(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record is on disk before its commit. If a crash came between the two,
+    /// the slot never sends it, also once vacuum has let the outcome be
+    /// forgotten, which then reads as committed.
+    #[test]
+    fn a_spooled_transaction_that_did_not_commit_is_not_sent_once_forgotten() {
+        use crate::core::mvcc::status::StatusLog;
+        use crate::core::mvcc::{TransactionManager, TxOutcome};
+        const DATABASE: u64 = u64::MAX - 1210;
+        let dir = tempfile::tempdir().unwrap();
+        let transactions = Arc::new(TransactionManager::new(StatusLog::open_with(dir.path().join("status"), true).unwrap()));
+        let (lost, sent) = (transactions.begin(), transactions.begin());
+        transactions.abort(lost);
+        transactions.commit(sent);
+        let spool = Spool::open(&dir.path().join("rdb_cdc")).unwrap();
+        for (lsn, root) in [(10, lost), (11, sent)] {
+            let body = crate::core::cdc_spool::encode_changes(root as u32, 0, &[]);
+            spool.append(|| ((), lsn, root, body)).unwrap();
+        }
+        SPOOLS.insert(DATABASE, Arc::new(spool));
+        let slot = Slot {
+            name: "s".into(),
+            database: DATABASE,
+            database_name: "d".into(),
+            plugin: "test_decoding".into(),
+            created_at: 0,
+            queue: Mutex::new(SlotQueue::default()),
+            streaming: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            transactions: Some(transactions.clone()),
+            durable: Some(dir.path().join("rdb_cdc")),
+            budget: AtomicUsize::new(0),
+        };
+        let positions = || slot.read_spool(0, 100, 10, &mut None).unwrap().0.iter().map(|t| t.lsn).collect::<Vec<_>>();
+        let before = positions();
+        transactions.forget_all_so_far();
+        let after = positions();
+        SPOOLS.remove(&DATABASE);
+        assert_eq!(transactions.outcome(lost), TxOutcome::Committed, "not forgotten, so nothing is shown");
+        assert_eq!((before, after), (vec![11], vec![11]));
+    }
 
     fn rel(keyed: bool) -> Arc<RelationDesc> {
         Arc::new(RelationDesc {
