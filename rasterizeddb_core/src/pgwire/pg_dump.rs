@@ -1019,7 +1019,7 @@ fn unlisted(stmt: &str, name: &str) -> Option<String> {
 
 /// The first cell of what `sql` returns, run through this session's own
 /// statement path (inside its transaction); `None` for no row or NULL.
-async fn scalar(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Result<Option<String>, String> {
+pub(super) async fn scalar(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Result<Option<String>, String> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_client = std::mem::replace(&mut state.client_text, false);

@@ -60,7 +60,38 @@ pub(super) fn is_command(query: &str) -> bool {
         && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(trimmed), "SELECT")
         // One scan for what all four names share, before the rest.
         && crate::core::sql_scan::contains_ignore_ascii_case(trimmed, b"_slot")
-        && slot_call(trimmed).is_some()
+        && (slot_call(trimmed).is_some() || drops_listed(trimmed).is_some())
+}
+
+/// `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots …`,
+/// how a tool's clean-up drops the slots it lists: the query of their names,
+/// and what the column is called.
+fn drops_listed(query: &str) -> Option<(String, String)> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, starts_with_keyword};
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(query);
+    let text = text.trim().trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if !starts_with_keyword(text, "SELECT") || text.contains(';') {
+        return None;
+    }
+    let (function, args, tail) = called(text["SELECT".len()..].trim_start())?;
+    let [arg] = args.as_slice() else { return None };
+    let column = !arg.is_empty() && !arg.as_bytes()[0].is_ascii_digit() && arg.bytes().all(|b| is_identifier_byte(b) || b == b'.');
+    if function != 1 || !column {
+        return None;
+    }
+    let from = crate::core::rql::join::find_keyword(tail, "FROM", 0)?;
+    let alias = alias_alone(&tail[..from])?;
+    let source = tail[from + "FROM".len()..].trim_start();
+    let bare = match source.get(.."pg_catalog.".len()) {
+        Some(head) if head.eq_ignore_ascii_case("pg_catalog.") => &source["pg_catalog.".len()..],
+        _ => source,
+    };
+    // (A second slot function in it would be left out.)
+    if !starts_with_keyword(bare, "pg_replication_slots") || SLOT_FUNCTIONS.iter().any(|f| contains_ignore_ascii_case(source, f.as_bytes())) {
+        return None;
+    }
+    let names = format!("SELECT string_agg(listed.name, ',') FROM (SELECT {arg} AS name FROM {source}) listed");
+    Some((names, alias.unwrap_or_else(|| SLOT_FUNCTIONS[1].to_string())))
 }
 
 /// `CREATE | ALTER | DROP PUBLICATION`.
@@ -483,12 +514,29 @@ fn alias_alone(tail: &str) -> Option<Option<String>> {
     one_word.then(|| Some(name.to_ascii_lowercase()))
 }
 
-async fn slot_function<S>(database: &Arc<Database>, state: &SessionState, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
+async fn slot_function<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, text: &str) -> io::Result<Result<(), Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
         return Ok(Err(("25P02", super::BLOCK_FAILED.to_string())));
+    }
+    if let Some((names, column)) = drops_listed(text) {
+        // A slot's name holds letters, digits and `_` alone.
+        let listed = match super::pg_dump::scalar(database, state, &names).await {
+            Ok(listed) => listed.unwrap_or_default(),
+            Err(e) => return Ok(Err((super::sqlstate_for(&e), e))),
+        };
+        let mut rows = Vec::new();
+        for name in listed.split(',').filter(|n| !n.is_empty()) {
+            if let Err(e) = cdc::drop_slot(database.id, name) {
+                return Ok(Err((if e.contains("is active") { "55006" } else { "42704" }, e)));
+            }
+            rows.push(vec![Some(String::new())]);
+        }
+        text_rows(stream, &[column.as_str()], &rows).await?;
+        send_command_complete(stream, &format!("SELECT {}", rows.len())).await?;
+        return Ok(Ok(()));
     }
     let Some(call) = slot_call(text) else {
         return Ok(Err(("42601", "the slot function call could not be read".to_string())));
@@ -945,6 +993,8 @@ mod tests {
             "SELECT * FROM pg_create_logical_replication_slot('s', 'test_decoding')",
             "SELECT pg_create_logical_replication_slot('s', 'test_decoding', true)",
             "SELECT pg_drop_replication_slot('s') AS gone",
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots",
+            "SELECT pg_drop_replication_slot(s.slot_name) AS gone FROM pg_catalog.pg_replication_slots s WHERE NOT active",
         ] {
             assert!(is_command(alone), "{alone}");
         }
@@ -962,7 +1012,10 @@ mod tests {
             "SELECT DISTINCT xid FROM pg_logical_slot_get_changes('s', NULL, NULL)",
             "SELECT data::jsonb FROM pg_logical_slot_get_changes('s', NULL, NULL)",
             "SELECT pg_drop_replication_slot('s') WHERE false",
-            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots",
+            "SELECT pg_drop_replication_slot(slot_name) FROM t",
+            "SELECT pg_drop_replication_slot(slot_name || 'x') FROM pg_replication_slots",
+            "SELECT pg_drop_replication_slot(slot_name), 1 FROM pg_replication_slots",
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots; SELECT 1",
             "SELECT 'made' FROM pg_create_logical_replication_slot('s', 'test_decoding')",
         ] {
             assert!(!is_command(other), "{other}");
