@@ -6389,7 +6389,7 @@ impl<S: StorageIO> Table<S> {
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
         let generation = self.cache_generation();
-        let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
+        let cache_generation = (cache && self.caches_queries() && !crate::core::vector::proposed_in_scope()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
         // Read from an index in the statement's order when one holds it
         // (`ordered_window_rows`). Boxed: taken by few statements, and held
@@ -6845,7 +6845,7 @@ impl<S: StorageIO> Table<S> {
         // retired by a mutation that lands while it runs.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
         let generation = self.cache_generation();
-        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
+        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries() && !crate::core::vector::proposed_in_scope());
 
         // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
         // An ordered read is row mode's either way (`process_into_bytes`),
