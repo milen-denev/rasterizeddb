@@ -1952,8 +1952,14 @@ pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<It
         out.extend_from_slice(&oid.to_be_bytes());
         return out;
     }
-    let has_null = elements.clone().any(|e| e.is_none());
-    let mut out = Vec::with_capacity(12 + dims.len() * 8);
+    // Its room is taken once: a large array grown by doubling took more
+    // beside it.
+    let (mut has_null, mut size) = (false, 12 + dims.len() * 8);
+    for element in elements.clone() {
+        has_null |= element.is_none();
+        size += 4 + element.map_or(0, <[u8]>::len);
+    }
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&(dims.len() as i32).to_be_bytes());
     out.extend_from_slice(&i32::from(has_null).to_be_bytes());
     out.extend_from_slice(&oid.to_be_bytes());
