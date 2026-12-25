@@ -588,6 +588,10 @@ fn domain_at<'d>(sql: &str, at: usize, defs: &'d [Domain]) -> Option<(&'d Domain
     if sql.as_bytes().get(end).is_some_and(|b| is_identifier_byte(*b) || *b == b'.' || *b == b'(' || *b == b'[') {
         return None;
     }
+    let in_public = sql[at..end].trim_start().split_once('.').is_some_and(|(schema, _)| fold(schema.trim()) == "public");
+    if !in_public && crate::core::rql::user_types::is_engines_type(&name) {
+        return None;
+    }
     defs.iter().find(|d| d.name == name).map(|d| (d, end))
 }
 
@@ -1093,5 +1097,16 @@ mod tests {
             Some("value for domain posint violates check constraint \"posint_check\"")
         );
         assert_eq!(violation("new row for relation \"t\" violates check constraint \"c\""), None);
+    }
+
+    #[test]
+    fn a_domain_named_like_an_engines_type_is_the_one_in_public() {
+        let defs = [parse_definition("text", "int CHECK (VALUE > 0)").unwrap(), parse_definition("citext", "text").unwrap()];
+        for sql in ["SELECT 'a'::text", "SELECT CAST('a' AS \"text\")", "SELECT 'a'::pg_catalog.text", "CREATE TABLE t (a text)"] {
+            assert_eq!(rewrite_with(sql, &defs).unwrap(), None, "{sql}");
+        }
+        for sql in ["SELECT 1::public.text", "SELECT 'a'::citext", "CREATE TABLE t (a public.text)"] {
+            assert!(rewrite_with(sql, &defs).unwrap().is_some(), "{sql}");
+        }
     }
 }
