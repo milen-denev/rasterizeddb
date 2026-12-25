@@ -443,7 +443,7 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
         } else {
             continue;
         };
-        if !privileges::allows(&rows, role, relation, "SELECT") {
+        if !privileges::allows(&rows, role, relation, "SELECT") && !privileges::granted(&rows, role, &r.name, "SELECT") {
             return Some(("42501", format!("permission denied for sequence {}", r.name)));
         }
     }

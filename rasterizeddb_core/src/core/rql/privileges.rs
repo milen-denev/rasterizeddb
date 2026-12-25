@@ -1941,9 +1941,17 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
         return false;
     };
     let acting = roles_of(rows, role);
-    if acting.iter().any(|r| r == owner) {
-        return true;
-    }
+    acting.iter().any(|r| r == owner) || granted_to(rows, &acting, relation, privilege)
+}
+
+/// Whether `role`, a role it acts as or PUBLIC was granted `privilege` on
+/// `relation`, whoever owns it: a SERIAL column's sequence has no owner of
+/// its own, and is granted by name all the same.
+pub fn granted(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
+    granted_to(rows, &roles_of(rows, role), relation, privilege)
+}
+
+fn granted_to(rows: &[AclRow], acting: &[String], relation: &str, privilege: &str) -> bool {
     rows.iter().any(|r| {
         r.relation == relation
             && r.privilege == privilege

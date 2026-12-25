@@ -33,42 +33,48 @@ pub(crate) const LENT: &str = "_lent_by_";
 
 /// Whether `role` may call `func` on sequence `name`, as PostgreSQL has it:
 /// `nextval` needs USAGE or UPDATE, `currval` USAGE or SELECT, `setval`
-/// UPDATE. A SERIAL or identity column's sequence, which has no ACL of its
-/// own here, is its table's: a write to the table lets it advance, a read
-/// lets it be read. One neither owned nor a column's is a superuser's alone.
+/// UPDATE. A SERIAL or identity column's sequence, which has no owner of its
+/// own here, is its table's too: a write to the table lets it advance, and
+/// lets `currval` tell what the session took, a read lets it be read. One
+/// neither owned nor a column's is a superuser's alone, to use and to grant.
+/// `last_value` is asked for the value the sequence is at.
 ///
 /// `table_of` is the table whose column reads `name`, asked for only when the
 /// sequence has no owner.
 pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table_of: impl FnOnce() -> Option<String>) -> bool {
+    let needs: &[&str] = match func {
+        "nextval" => &["USAGE", "UPDATE"],
+        "currval" | "last_value" => &["USAGE", "SELECT"],
+        _ => &["UPDATE"],
+    };
     if privileges::owner_of(rows, name).is_some() {
-        let needs: &[&str] = match func {
-            "nextval" => &["USAGE", "UPDATE"],
-            "currval" => &["USAGE", "SELECT"],
-            _ => &["UPDATE"],
-        };
         return needs.iter().any(|p| privileges::allows(rows, role, name, p));
     }
-    table_of().is_some_and(|table| of_table(rows, role, func, &table))
+    needs.iter().any(|p| privileges::granted(rows, role, name, p))
+        || table_of().is_some_and(|table| of_table(rows, role, func, &table))
 }
 
 /// [`allowed`] for a sequence that is a column's of `table`.
 fn of_table(rows: &[AclRow], role: &str, func: &str, table: &str) -> bool {
-    let needs: &[&str] = if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] };
+    let needs: &[&str] = match func {
+        "currval" => &["SELECT", "INSERT", "UPDATE"],
+        "last_value" => &["SELECT"],
+        _ => &["INSERT", "UPDATE"],
+    };
     needs.iter().any(|p| privileges::allows(rows, role, table, p))
 }
 
-/// Whether `role` may be told the value sequence `name` is at, as `currval`
-/// and a read of the sequence are asked: USAGE or SELECT on it, or SELECT on
+/// Whether `role` may be told the value sequence `name` is at: USAGE or SELECT on it, or SELECT on
 /// the table whose column's it is (`columns`,
 /// `sequence_catalog::implicit_sequences`).
 pub(crate) fn told(rows: &[AclRow], role: &str, name: &str, columns: &[(String, String, String)]) -> bool {
     let of = columns.iter().find(|(s, _, _)| s == name);
-    allowed(rows, role, "currval", name, || of.map(|(_, table, _)| table.clone()))
+    allowed(rows, role, "last_value", name, || of.map(|(_, table, _)| table.clone()))
         // (One `ADD COLUMN … SERIAL` made has the owner its table has.)
         || of.is_some_and(|(_, table, column)| {
             sequence::sequence_name(table, column) == name
                 && privileges::owner_of(rows, name) == privileges::owner_of(rows, table)
-                && of_table(rows, role, "currval", table)
+                && of_table(rows, role, "last_value", table)
         })
 }
 
@@ -396,5 +402,16 @@ mod tests {
         assert!(may("ann", "nextval", "t_id_seq") && may("bob", "currval", "t_id_seq"));
         assert!(!may("bob", "nextval", "t_id_seq") && !may("eve", "currval", "t_id_seq"));
         assert!(!may("ann", "nextval", "nobodys"));
+        // What was granted on a column's sequence itself, and on its table.
+        let rows = [
+            row("t", "ann", "OWNER"),
+            row("t", "ida", "INSERT"),
+            row("t_id_seq", "uma", "USAGE"),
+            row("t_id_seq", "public", "SELECT"),
+        ];
+        let may = |role: &str, func: &str| allowed(&rows, role, func, "t_id_seq", || Some("t".to_string()));
+        assert!(may("uma", "nextval") && !may("uma", "setval") && may("eve", "last_value") && !may("eve", "nextval"));
+        let may = |role: &str, func: &str| allowed(&rows[..2], role, func, "t_id_seq", || Some("t".to_string()));
+        assert!(may("ida", "nextval") && may("ida", "currval") && !may("ida", "last_value"));
     }
 }

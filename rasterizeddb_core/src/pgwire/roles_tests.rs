@@ -4014,6 +4014,51 @@ async fn a_statement_of_a_body_is_asked_about_by_itself() {
     }
 }
 
+/// What is granted on a SERIAL column's sequence itself counts, without a
+/// right to its table, and goes with the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_on_a_columns_sequence_counts() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ga", "gb", "gc"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ga").await;
+    act_as(&mut s, Some("ga"));
+    for sql in [
+        "CREATE TABLE st (id SERIAL PRIMARY KEY, a INT)",
+        "CREATE TABLE st2 (id SERIAL PRIMARY KEY, a INT)",
+        "CREATE FUNCTION new_id() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''st2_id_seq'')'",
+        "GRANT INSERT ON st TO gb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT USAGE, SELECT ON SEQUENCE st_id_seq, st2_id_seq TO gb").await;
+    act_as(&mut s, Some("gb"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT new_id()").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(pg_get_serial_sequence('st2', 'id'))").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('st2_id_seq')").await.as_deref(), Some("3"));
+    ok(&db, &mut s, "SELECT last_value FROM st2_id_seq").await;
+    ok(&db, &mut s, "INSERT INTO st (a) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT currval(pg_get_serial_sequence('st', 'id'))").await.as_deref(), Some("1"));
+    let e = refused(&db, &mut s, "SELECT setval('st2_id_seq', 90)").await;
+    assert!(e.contains("permission denied for sequence st2_id_seq"), "{e}");
+    act_as(&mut s, Some("gc"));
+    for sql in ["SELECT new_id()", "SELECT nextval('st2_id_seq')", "SELECT last_value FROM st2_id_seq"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence st2_id_seq"), "{sql}: {e}");
+    }
+    // A later table of the name has a sequence nobody was granted.
+    act_as(&mut s, Some("ga"));
+    ok(&db, &mut s, "DROP TABLE st2").await;
+    ok(&db, &mut s, "CREATE TABLE st2 (id SERIAL PRIMARY KEY, a INT)").await;
+    act_as(&mut s, Some("gb"));
+    for sql in ["SELECT new_id()", "SELECT nextval('st2_id_seq')"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence st2_id_seq"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "INSERT INTO st (a) VALUES (2)").await;
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

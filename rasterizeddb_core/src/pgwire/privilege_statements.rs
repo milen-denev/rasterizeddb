@@ -4086,6 +4086,35 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
     }
 }
 
+/// What was granted on the sequence of a SERIAL column of a table called
+/// `name` that is gone is not granted on the new one's: a column's sequence
+/// went with its table, and its rows stayed.
+async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[AclRow], tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::{sequence::sequence_name, sequence_catalog};
+    let small = name.to_ascii_lowercase();
+    let mut named: Vec<String> = rows
+        .iter()
+        .map(|r| &r.relation)
+        .filter(|r| r.ends_with("_seq") && r.strip_prefix(&small).is_some_and(|rest| rest.starts_with('_')))
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    named.sort();
+    named.dedup();
+    // Its columns' own, by their names, and no other table's too.
+    let mut columns = sequence_catalog::implicit_sequences(database);
+    columns.retain(|(s, t, c)| sequence_name(t, c) == *s);
+    let own = |t: &str| t.eq_ignore_ascii_case(name);
+    named.retain(|n| columns.iter().any(|(s, _, _)| s == n) && columns.iter().all(|(s, t, _)| s != n || own(t)));
+    let kept = sequence_catalog::load(database, Some(&named), tx).await?;
+    for sequence in named.iter().filter(|s| !kept.iter().any(|d| d.name == **s)) {
+        privileges::forget_relation(database, sequence, tx).await?;
+    }
+    Ok(())
+}
+
 /// After a `CREATE` made `name`: its creator owns it, and the creator's
 /// default privileges are granted on it.
 pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState, name: &str) {
@@ -4106,6 +4135,10 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     if let Err(e) = privileges::mark_asked(database, name, &me, tx).await {
         log::warn!("\"{name}\" could not be marked as one whose rights are asked: {e}");
     }
+    let rows = privileges::load(database, tx).await.unwrap_or_default();
+    if let Err(e) = Box::pin(forget_earlier_sequences(database, name, &rows, tx)).await {
+        log::warn!("what was granted on earlier sequences of \"{name}\" was not forgotten: {e}");
+    }
     // A sequence takes its own kind's defaults; a table, a view or a
     // materialized view the tables' (R2).
     let is_sequence = crate::core::rql::sequence_catalog::load(database, Some(&[name.to_string()]), tx)
@@ -4113,12 +4146,7 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
         .is_ok_and(|s| !s.is_empty());
     let kind = if is_sequence { privileges::DefaultKind::Sequences } else { privileges::DefaultKind::Tables };
     let relation = kind.relation(&me);
-    let defaults: Vec<AclRow> = privileges::load(database, tx)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.relation == relation)
-        .collect();
+    let defaults: Vec<AclRow> = rows.into_iter().filter(|r| r.relation == relation).collect();
     for d in defaults {
         let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: false };
         let _ = privileges::put(database, &row, tx).await;
