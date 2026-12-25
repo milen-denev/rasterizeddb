@@ -996,3 +996,38 @@ async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
         }
     }
 }
+
+/// A journal left beside the data (its undo failed, or a start could not read
+/// the outcome) is settled by the recorded outcome of its transaction, though
+/// that is forgotten by the time of the start that takes it up.
+///
+/// Mutation: `recover_files` is given `outcome` for `recorded_outcome`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let db = Arc::new(open(dir.path()).await);
+    let mut ended = Vec::new();
+    for (table, commits) in [("undone", false), ("done", true)] {
+        exec(&db, &format!("CREATE TABLE {table} (id INT)")).await.expect("create");
+        let tx = db.transactions.begin();
+        if commits {
+            db.transactions.commit(tx);
+        } else {
+            db.transactions.abort(tx);
+        }
+        let undo = block_ddl::Undo::Drop { table: table.to_string() };
+        rewrite::write_intent(&block_ddl::intent_path(&root, tx, 0), &block_ddl::encode(tx, &undo)).expect("intent");
+        ended.push(tx);
+    }
+    let forgotten = forget(&db).await;
+    assert!(ended.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {ended:?}");
+    shut(db, dir.path());
+
+    let db = Arc::new(open(dir.path()).await);
+    assert_eq!((db.has_table("undone"), db.has_table("done")), (false, true));
+    for tx in ended {
+        assert!(!block_ddl::intent_path(&root, tx, 0).exists(), "the journal of {tx} is settled");
+    }
+    shut(db, dir.path());
+}
