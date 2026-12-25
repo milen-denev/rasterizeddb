@@ -1618,8 +1618,12 @@ async fn an_object_is_changed_by_its_owner_alone() {
     act_as(&mut s, Some("other_r"));
     ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
     ok(&db, &mut s, "CREATE FUNCTION fires() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'").await;
+    // A quoted name that reads as a DELETE is a name: nothing of `sec` is
+    // asked for or gone (the count below).
+    let named = "WITH \"x\tAS\t(DELETE\tFROM\tsec\tRETURNING\tid),\ty\" AS (SELECT 1) SELECT 1";
+    assert_eq!(first_cell(&db, &mut s, named).await.as_deref(), Some("1"));
     for sql in [
-        "WITH \"x\tAS\t(DELETE\tFROM\tsec\tRETURNING\tid),\ty\" AS (SELECT 1) SELECT 1",
+        "WITH x AS (DELETE FROM sec RETURNING id), y AS (SELECT 1) SELECT 1",
         "ALTER TABLE sec ADD COLUMN z SERIAL",
         "ALTER TABLE /**/sec ADD COLUMN z SERIAL",
         "ALTER TABLE sec DROP COLUMN v, ADD CONSTRAINT c UNIQUE USING INDEX sec_uq",

@@ -475,7 +475,10 @@ async fn a_key_is_neither_enforced_nor_not_enforced() {
         ("CREATE TABLE ne (a int, UNIQUE (a) ENFORCED)", "!0A000 UNIQUE constraints cannot be marked ENFORCED"),
         ("CREATE TABLE ne (a int, CONSTRAINT k PRIMARY KEY (a) NOT ENFORCED)", "!0A000 PRIMARY KEY constraints cannot be marked NOT ENFORCED"),
         ("CREATE TABLE ne (a int, NOT NULL a NOT ENFORCED)", "!0A000 NOT NULL constraints cannot be marked NOT ENFORCED"),
-        ("CREATE TABLE ne (a int, CHECK (a > 0) NOT ENFORCED)", "!0A000 NOT ENFORCED constraints are not supported"),
+        // A `CHECK` takes it, and is then not asked of a row.
+        ("CREATE TABLE ne (a int, CHECK (a > 0) NOT ENFORCED)", ""),
+        ("INSERT INTO ne VALUES (-1) RETURNING a", "-1"),
+        ("DROP TABLE ne", ""),
         ("CREATE TABLE ne (enforced boolean UNIQUE, a int CONSTRAINT c CHECK (a > 0) ENFORCED, UNIQUE (a, enforced))", ""),
         ("ALTER TABLE ne ADD UNIQUE (a) NOT ENFORCED", "!0A000 UNIQUE constraints cannot be marked NOT ENFORCED"),
         ("ALTER TABLE ne ALTER CONSTRAINT c NOT ENFORCED", "!42809 cannot alter enforceability of constraint \"c\" of relation \"ne\""),

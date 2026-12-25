@@ -37148,6 +37148,10 @@ fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
     if !sql.contains(SESSION_TABLE_PREFIX) {
         return false;
     }
+    // (The tables a TRUNCATE names are not in its lock set.)
+    if let QueryPurpose::Truncate(sql) = query {
+        return matches!(crate::core::rql::truncate::parse(sql), Some(Ok(t)) if !t.tables.is_empty() && t.tables.iter().all(|name| gone(name)));
+    }
     let mut written = crate::core::rql::lock_set::statement_lock_set(sql)
         .into_iter()
         .filter(|(_, mode)| *mode != TableMode::AccessShare)
