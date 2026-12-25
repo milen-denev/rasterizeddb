@@ -612,6 +612,7 @@ impl Database {
         if let Some((name, true)) = &created
             && self.table_stands(name)
         {
+            self.note_found_there(root, name);
             return Ok(true);
         }
         if let Some((name, kept)) = created
@@ -622,6 +623,7 @@ impl Database {
             Box::pin(self.lock_names(&[(name.clone(), exclusive)], crate::core::mvcc::owner::current())).await?;
             if kept && !held && (self.has_table(&name) || self.is_partitioned(&name)) {
                 self.release_exclusive(&name);
+                self.note_found_there(root, &name);
                 return Ok(true);
             }
         }
@@ -659,6 +661,30 @@ impl Database {
             self.register(root, Undo::Drop { table }, true)?;
         }
         Ok(true)
+    }
+
+    /// Keeps that block `root` was to make `name` and found it there: no undo
+    /// is registered, and no lock is kept on it.
+    fn note_found_there(&self, root: TxId, name: &str) {
+        let mut found = self.found_there.lock();
+        // (A statement that failed before it looked left its own.)
+        found.retain(|(tx, _)| *tx != root && self.transactions.outcome(*tx) == crate::core::mvcc::TxOutcome::InProgress);
+        found.push((root, name.to_string()));
+    }
+
+    /// A `CREATE … IF NOT EXISTS` of the running block is to make `name`,
+    /// whose ACCESS EXCLUSIVE it holds. Where another session dropped the
+    /// table after [`Self::block_ddl_prepare`] found it, its undo is registered
+    /// now: the table stayed through the block's ROLLBACK.
+    pub(crate) fn undo_a_late_create(&self, name: &str) -> Result<(), String> {
+        let Some(root) = crate::core::mvcc::owner::current().map(|o| o.owner.id()) else { return Ok(()) };
+        {
+            let mut found = self.found_there.lock();
+            let Some(at) = found.iter().position(|(tx, n)| *tx == root && n.eq_ignore_ascii_case(name)) else { return Ok(()) };
+            found.swap_remove(at);
+        }
+        self.transactions.mark_wrote(root);
+        self.register(root, Undo::Drop { table: name.to_string() }, true)
     }
 
     /// Before block `root` renames `from` to `to` (2026-11-12): its schema

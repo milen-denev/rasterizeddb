@@ -23197,6 +23197,13 @@ async fn execute_create_table_as(
         }
         return ddl_error(&format!("relation \"{}\" already exists", table_name));
     }
+    // (Made by a plain CREATE of its own below, which takes the name's lock
+    // and refuses it when it was made meanwhile.)
+    if statement.if_not_exists
+        && let Err(e) = database.undo_a_late_create(&table_name)
+    {
+        return ddl_error(&e);
+    }
     match Box::pin(crate::core::rql::cte::create_table_as(&statement, database, tx)).await {
         Ok(Some(rows)) => ddl_ok(rows),
         Ok(None) => vec![0u8],
@@ -34939,6 +34946,9 @@ async fn lock_create_target(
     let there = create_table_already_satisfied(create_table, database);
     if there && !held {
         database.release_exclusive(name);
+    }
+    if !there && create_table.if_not_exists {
+        database.undo_a_late_create(name)?;
     }
     Ok(there)
 }

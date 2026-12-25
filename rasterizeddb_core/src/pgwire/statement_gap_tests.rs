@@ -256,3 +256,29 @@ async fn a_not_null_is_a_constraint_with_a_name() {
     ])
     .await;
 }
+
+/// Breaks when a block's `CREATE TABLE IF NOT EXISTS` leaves its table after a
+/// `ROLLBACK` because another session dropped the one that was there while the
+/// statement was on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_made_after_anothers_drop_goes_with_the_block() {
+    use crate::core::mvcc::owner::{OwnerKind, under};
+    let db = db().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    const CREATE: &str = "CREATE TABLE IF NOT EXISTS late (a int)";
+    for commits in [false, true] {
+        assert_eq!(one(&db, &mut other, "CREATE TABLE late (a int, b int)").await, "");
+        assert_eq!(one(&db, &mut s, "BEGIN").await, "");
+        let root = s.state.transaction.as_ref().expect("a block").id;
+        // The statement's two steps, with the DROP between them.
+        let prepared = under(&db.transactions, root, OwnerKind::Block, db.block_ddl_prepare(root, CREATE)).await;
+        assert_eq!(prepared, Ok(true));
+        assert_eq!(one(&db, &mut other, "DROP TABLE late").await, "");
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(CREATE).expect("a CREATE TABLE");
+        let made = crate::core::rql::executor::execute_in_txn(purpose, db.clone(), root).await;
+        assert_ne!(made.first(), Some(&3), "{}", String::from_utf8_lossy(&made));
+        assert!(db.has_table("late"));
+        assert_eq!(one(&db, &mut s, if commits { "COMMIT" } else { "ROLLBACK" }).await, "");
+        assert_eq!(db.has_table("late"), commits);
+    }
+}
