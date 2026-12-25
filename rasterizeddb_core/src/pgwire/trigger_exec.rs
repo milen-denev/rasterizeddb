@@ -3562,11 +3562,14 @@ where
         }
     }
     let mut out = HeldWire::new(database);
-    let fired = trigger_whole::StatementTriggers::of_statement();
+    let now = trigger_whole::returns_as_of_now(database, state, stmt).await;
+    let opened = if now { None } else { trigger_whole::open_returning_mark(database, state, stmt, source.as_ref()) };
+    let (mark, began) = opened.unzip();
+    let fired = trigger_whole::StatementTriggers::of_statement().returning_under(began, now);
     // What its triggers raise is sent with the reply, and not lost with a
     // statement run in between (`notice::hold`).
     let notices = crate::core::notice::hold();
-    let mut result = Box::pin(fire_in_block(
+    let result = Box::pin(fire_in_block(
         database,
         state,
         &mut out,
@@ -3581,7 +3584,11 @@ where
         &fired,
         source,
     ))
-    .await?;
+    .await;
+    if let Some(mark) = mark {
+        trigger_whole::close_mark(database, state, mark, matches!(result, Ok(Ok(_))));
+    }
+    let mut result = result?;
     if result.is_ok()
         && let Err(e) = Box::pin(fired.end(database, state)).await?
     {
@@ -4722,13 +4729,13 @@ async fn fire_write(
                     }
                     false => list.clone(),
                 };
-                let projected = match project(&list, &row, fields) {
+                let projected = match project(database, &list, &row, fields) {
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
                 let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
                 let read = Box::pin(query_resolved_in(database, state, &text, result_formats));
-                let rows = match crate::core::rql::statement_snapshot::under(began.clone(), read).await? {
+                let rows = match crate::core::rql::statement_snapshot::under(fired.returns_under(), read).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -4751,7 +4758,7 @@ async fn fire_write(
     {
         // No row: the description is still owed, and a list that names what
         // is not there is still refused. Computed over no row.
-        let projected = match project(list, &ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside }, fields) {
+        let projected = match project(database, list, &ReturningRow { target: &known_as, event, old: None, new: None, beside: &beside }, fields) {
             Ok(text) => text,
             Err(e) => return Ok(Err(e)),
         };
@@ -5968,6 +5975,34 @@ struct ReturningRow<'a> {
     beside: &'a [Beside],
 }
 
+/// What the names in a subquery of a `RETURNING` mean first.
+struct OwnNames {
+    /// What its relations go by.
+    relations: Vec<String>,
+    /// The columns it reads, with the names of their relations.
+    names: Vec<String>,
+    /// Whether those are all; not where it reads a query, a function or a view.
+    known: bool,
+}
+
+impl OwnNames {
+    fn of(query: &str, database: &Database) -> OwnNames {
+        use crate::core::rql::join_write;
+        let relations = join_write::own_relations(query);
+        match join_write::own_names(query, &[], database) {
+            Some(names) => OwnNames { relations, names, known: true },
+            // (A table held to policies is read as a query of it.)
+            None => {
+                let mut names = relations.clone();
+                for relation in crate::core::rql::lock_set::relation_references(query) {
+                    names.extend(join_write::columns_of(&relation.name, database).unwrap_or_default());
+                }
+                OwnNames { relations, names, known: false }
+            }
+        }
+    }
+}
+
 /// Whether `rest`, what follows a column in a list of outputs, leaves it an
 /// item of its own: nothing, the next item, or its label.
 pub(super) fn ends_item(rest: &str) -> bool {
@@ -5986,8 +6021,14 @@ pub(super) fn ends_item(rest: &str) -> bool {
 /// A `RETURNING` list over the stored row: `*` as every column, and each
 /// column name (bare, or qualified by the target's name) as its value;
 /// `old.` and `new.` give the row as it was and as it is, NULL where there
-/// is none, as in PostgreSQL 18.
-fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schema::SchemaField]) -> Result<String, Failure> {
+/// is none, as in PostgreSQL 18. A name in a subquery is a column of what that
+/// reads before it is one of the row.
+fn project(
+    database: &Database,
+    list: &str,
+    row: &ReturningRow<'_>,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Result<String, Failure> {
     // `shown`: the item itself, which a `character(n)` leaves with its
     // padding; an expression reads it as the type it is.
     let lit = |values: Option<&Values>, c: &str, shown: bool| {
@@ -6006,13 +6047,9 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
             let others: String = others.map(|(label, c)| format!(", {}.{}", quote_ident(label), quote_ident(c))).collect();
             return Ok(format!("{}{others}", every(stored)));
         }
-        // A subquery's own relations: a name qualified by one is its.
         let nested = crate::core::sql_scan::contains_ignore_ascii_case(item, b"select");
-        let inner: Vec<String> = if nested {
-            crate::core::rql::lock_set::relation_references(item).into_iter().map(|r| r.name).collect()
-        } else {
-            Vec::new()
-        };
+        // Each parenthesis open, with what its query reads where it opens one.
+        let mut open: Vec<Option<OwnNames>> = Vec::new();
         // The item's text with each column name replaced.
         let bytes = item.as_bytes();
         let mut out = String::new();
@@ -6029,6 +6066,16 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
             }
             if !starts(b) {
                 let ch = item[i..].chars().next().expect("in bounds");
+                if nested && ch == '(' {
+                    let within = item[i + 1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+                    let query = ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(within, w));
+                    open.push(query.then(|| {
+                        let close = crate::core::sql_scan::matching_close(item, i).unwrap_or(item.len());
+                        OwnNames::of(&item[i + 1..close], database)
+                    }));
+                } else if nested && ch == ')' {
+                    open.pop();
+                }
                 out.push(ch);
                 i += ch.len_utf8();
                 continue;
@@ -6070,8 +6117,22 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
             }
             let column = if star { None } else { names.pop().map(|(name, _)| name) };
             let values = match names.last() {
-                None => stored,
-                Some((q, _)) if inner.iter().any(|r| r.eq_ignore_ascii_case(q)) => {
+                None => {
+                    let queries = || open.iter().flatten();
+                    let own = |name: &String| queries().any(|q| q.names.iter().any(|n| n.eq_ignore_ascii_case(name)));
+                    if column.as_ref().is_some_and(own) {
+                        out.push_str(written);
+                        continue;
+                    }
+                    // Taken for the row's, it could be another value.
+                    if let Some(column) = column.as_ref().filter(|c| field(fields, c).is_some() && queries().any(|q| !q.known)) {
+                        let message =
+                            format!("column \"{column}\" in a subquery of RETURNING needs the name of its table: write it as table.{column}");
+                        return Err(("0A000".into(), message));
+                    }
+                    stored
+                }
+                Some((q, _)) if open.iter().flatten().any(|own| own.relations.iter().any(|r| r.eq_ignore_ascii_case(q))) => {
                     out.push_str(written);
                     continue;
                 }

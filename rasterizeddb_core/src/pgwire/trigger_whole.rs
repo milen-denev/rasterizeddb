@@ -46,6 +46,10 @@ pub(super) struct StatementTriggers {
     /// another (a `MERGE`, a `COPY` by batches): what fires for the statement
     /// waits aside, so that the rows of all of them are one run of the queue.
     many_writes: bool,
+    /// See [`Self::returns_under`]; of a statement that is no part of a `WITH`.
+    returns: Option<Visibility>,
+    /// See [`returns_as_of_now`].
+    returns_now: bool,
 }
 
 /// What the parts of a `WITH` share, each of which reads as if it were alone.
@@ -345,9 +349,26 @@ impl StatementTriggers {
                     apart: false,
                     over_partitions: false,
                     many_writes: false,
+                    returns: None,
+                    returns_now: false,
                 }
             }
         }
+    }
+
+    /// Those of a statement whose `RETURNING` reads tables under `returns`, or
+    /// as they are `now`.
+    pub(super) fn returning_under(self, returns: Option<Visibility>, now: bool) -> StatementTriggers {
+        StatementTriggers { returns, returns_now: now, ..self }
+    }
+
+    /// The snapshot from before the statement's first write, which a query in
+    /// its `RETURNING` reads under: it sees none of the statement's rows.
+    pub(super) fn returns_under(&self) -> Option<Visibility> {
+        if self.returns_now {
+            return self.began();
+        }
+        self.parts.as_ref().map(|p| p.began.clone()).or_else(|| self.returns.clone())
     }
 
     /// Those of a statement with several parts that write.
@@ -1090,6 +1111,41 @@ pub(in crate::pgwire) fn open_mark(database: &Arc<Database>, state: &mut Session
         cursors,
     });
     Some((id, began))
+}
+
+/// Whether the `RETURNING` of the write `stmt` calls a `VOLATILE` function that
+/// reads a table and is put into the list: it is to see what is written by
+/// then. (One that is run reads as of now by itself.)
+pub(in crate::pgwire) async fn returns_as_of_now(database: &Arc<Database>, state: &SessionState, stmt: &str) -> bool {
+    use crate::core::rql::functions;
+    let Some((_, list)) = crate::core::rql::lexer_ir::returning_split(stmt) else { return false };
+    for name in functions::called_routines(database, list) {
+        let loaded = Box::pin(functions::load(database, Some(&name), state.current_tx())).await.unwrap_or_default();
+        let put_in = |r: &functions::Routine| match r.language.as_str() {
+            "sql" => crate::core::rql::run_form::is_one_query(&r.body),
+            "plpgsql" => functions::plpgsql_return_expression(&r.body).is_some(),
+            _ => false,
+        };
+        let reads = |r: &functions::Routine| crate::core::sql_scan::contains_ignore_ascii_case(&r.body, b"from");
+        if loaded.iter().any(|r| r.volatility == 'v' && reads(r) && put_in(r)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`open_mark`] for the write `stmt` whose `RETURNING` may read a table: its
+/// rows are written one after another, and it would see those before each.
+pub(in crate::pgwire) fn open_returning_mark(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    source: Option<&Visibility>,
+) -> Option<(TxId, Visibility)> {
+    let (_, list) = crate::core::rql::lexer_ir::returning_split(stmt)?;
+    let reads = crate::core::sql_scan::contains_ignore_ascii_case(list, b"select")
+        || !crate::core::rql::functions::called_routines(database, list).is_empty();
+    if reads { open_mark(database, state, source) } else { None }
 }
 
 /// Takes the savepoint `id` off again, its writes `kept` or undone.

@@ -328,7 +328,8 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
         ("(a INTEGER PRIMARY KEY, b TEXT)", &[
             ("SELECT id, s FROM src ORDER BY id RETURNING a, b, a * 2 AS c", ALL),
             ("SELECT id + 100, s FROM src ORDER BY id RETURNING *", ALL),
-            ("SELECT id + 200, s FROM src ORDER BY id RETURNING (SELECT count(*) FROM t)", 0),
+            // (Answered before the rows are stored: see below.)
+            ("SELECT id + 200, s FROM src ORDER BY id RETURNING (SELECT count(*) FROM t)", ALL),
             ("SELECT id + 300, s FROM src ORDER BY id RETURNING random() < 2", 0),
             // (Ended by the list, once the rows were there: none is counted.)
             ("SELECT id + 400, s FROM src ORDER BY id RETURNING 1 / (a - 420)", 0),
@@ -385,6 +386,18 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
             let _ = pg(&db, &mut s, &format!("INSERT INTO t {insert}")).await;
             assert_eq!(took() - before, *taken, "{definition}: {insert}");
         }
+    }
+
+    // A query of the list reads the table as the statement found it.
+    for sql in ["DROP TABLE IF EXISTS t", "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)", "INSERT INTO t VALUES (1000, 'there')"] {
+        pg(&db, &mut s, sql).await.unwrap();
+    }
+    for (insert, found) in [
+        ("SELECT id, s FROM src ORDER BY id RETURNING (SELECT count(*) FROM t)", 1),
+        ("VALUES (2001, 'a'), (2002, 'b') RETURNING (SELECT count(*) FROM t WHERE a > 0)", 1 + ALL),
+    ] {
+        let (rows, _) = pg(&db, &mut s, &format!("INSERT INTO t {insert}")).await.unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|row| *row == format!("[{found}]")), "{insert}: {rows:?}");
     }
 
     // A key that waits for COMMIT, met there and not.
