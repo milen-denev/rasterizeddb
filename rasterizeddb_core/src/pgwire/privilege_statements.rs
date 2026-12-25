@@ -2770,9 +2770,24 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
     None
 }
 
+/// `SELECT … INTO t …` as the `CREATE TABLE t AS SELECT …` it is run as
+/// (`sql_scan::statement_shorthands`); `None` for any other statement.
+pub(super) fn select_into(stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    let stmt = after_leading_comments(stmt);
+    if !starts_with_keyword(stmt, "SELECT") || !contains_ignore_ascii_case(stmt, b"into") {
+        return None;
+    }
+    let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let text = crate::core::sql_scan::statement_shorthands(&plain);
+    starts_with_keyword(&text, "CREATE").then(|| text.into_owned())
+}
+
 /// The relation a `CREATE` statement makes, when it does not exist yet: a
 /// table (not a temporary one), a view, a materialized view or a sequence.
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    let into = select_into(stmt);
+    let stmt = into.as_deref().unwrap_or(stmt);
     // Read past a leading note: behind one, the CREATE went unseen and its
     // creator was not recorded as the owner.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
