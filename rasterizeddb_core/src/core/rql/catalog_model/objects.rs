@@ -585,13 +585,15 @@ fn routine_acl(acl: &[AclRow], key: &str) -> Vec<String> {
     if !closed && grants.is_empty() {
         return Vec::new();
     }
-    let owner = acl_name(privileges::owner_of(acl, key).unwrap_or("postgres"));
+    let holder = privileges::owner_of(acl, key).unwrap_or("postgres");
+    let owner = acl_name(holder);
     let mut out = Vec::new();
     if !closed {
         out.push(format!("=X/{owner}"));
     }
     out.push(format!("{owner}=X/{owner}"));
-    for g in grants {
+    // (What the owner was granted besides is in its own item.)
+    for g in grants.into_iter().filter(|g| g.grantee != holder) {
         out.push(format!("{}=X{}/{}", acl_name(&g.grantee), if g.grantable { "*" } else { "" }, acl_name(&g.grantor)));
     }
     out
