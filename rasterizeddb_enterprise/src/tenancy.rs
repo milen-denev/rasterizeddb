@@ -327,7 +327,9 @@ mod tests {
         assert!(p.may_use(&op, ProcessSurface::StoragePaths).is_ok());
         assert!(p.check_statement(&op, "BACKUP NOW").is_err(), "the deny-list holds it to STORAGE");
         assert!(p.check_statement(&op, "STANDBY FOLLOW x").is_err());
-        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- */ STORAGE ADD").is_err(), "STORAGE to one reader only");
+        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- */ STORAGE ADD").is_ok(), "one comment, and STORAGE");
+        assert!(p.check_statement(&op, "/* /* */ BACKUP NOW -- STORAGE ADD").is_err());
+        assert!(p.check_statement(&op, "/* /* */ STORAGE ADD").is_err(), "STORAGE to one reader only");
         assert!(p.may_use(&op, ProcessSurface::SetConfig).is_err(), "nothing else process-wide");
         assert!(p.check_statement(&customer, add).unwrap_err().starts_with("42501: STORAGE ADD"));
         assert!(p.check_statement(&customer, "storage drop store kv_disk").is_err());

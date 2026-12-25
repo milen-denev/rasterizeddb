@@ -268,11 +268,11 @@ fn kv_words(stmt: &str) -> Option<Vec<String>> {
 
 /// What the engine may make of `stmt`: its text with strings in their standard
 /// form and without comments, by the engine's own functions. More than one
-/// text where comments nest: the parser ends a comment at the first `*/`
-/// (`lexer_s1::strip_sql_comments`, as pgwire's splitter does), and the
-/// checks that look past leading comments count them
-/// (`sql_scan::block_comment_end`), so `/* /* */ CREATE DATABASE x` is a
-/// statement to one and nothing to the other. Strings are made standard past
+/// text where a nested comment is not closed: the parser ends it at its first
+/// `*/` (`lexer_s1::strip_sql_comments`, as pgwire's splitter does:
+/// `sql_scan::CommentEnds`), and to `sql_scan::block_comment_end` it goes to
+/// the end of the text, so `/* /* */ CREATE DATABASE x` is a statement to one
+/// and nothing to the other. Strings are made standard past
 /// nested comments too, so what only the parser takes for code is without
 /// that until the engine reads its own text again, which pgwire does and
 /// the native protocol does not: both are here. A statement is refused when
@@ -408,7 +408,7 @@ impl<'a> Iterator for Words<'a> {
                     }
                 }
                 b'/' if s.get(self.i + 1) == Some(&b'*') => {
-                    // To the first `*/`, as the parser reads it.
+                    // (None is left in one of the `readings`.)
                     let body = self.i + 2;
                     self.i = s[body..].windows(2).position(|w| w == b"*/").map_or(s.len(), |p| body + p + 2);
                 }
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn gate_words_skip_comments_strings_and_wrappers() {
         assert_eq!(words("  /* a */ create -- x\n DATABASE foo;"), ["create", "DATABASE", "foo"]);
-        assert_eq!(words("/* /* */ create DATABASE foo"), ["create", "DATABASE", "foo"], "to the first */, as the parser");
+        assert_eq!(words("/* /* */ create DATABASE foo"), ["create", "DATABASE", "foo"], "not closed: to its first */, as the parser");
         assert_eq!(words("SELECT 1 LIKE'\\' AND pg_notify('c', 'x')"), ["SELECT", "LIKE", "AND", "pg_notify"], "no E string");
         assert_eq!(words("SELECT 'CREATE DATABASE x', E'it\\'s' FROM t"), ["SELECT", "FROM", "t"]);
         assert_eq!(words("SELECT $$DROP DATABASE$$, $q$ x $q$, $1 AS y"), ["SELECT", "AS", "y"]);
@@ -639,7 +639,7 @@ mod tests {
         for refused in [
             "/* /* */ CREATE DATABASE x",
             "/* a /* b */ c */ CREATE DATABASE x",
-            // To a reader that counts them, all before the CREATE is comment.
+            // Closed: all before the CREATE is comment.
             "/* /* */ SELECT 1 */ CREATE DATABASE x",
             "/*/ */ CREATE/**/DATABASE x",
             "CREATE -- /*\n DATABASE x -- */",
