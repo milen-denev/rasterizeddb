@@ -22,11 +22,16 @@ fn called(ctx: &Context<'_>) -> String {
     }
 }
 
+/// The line that tells of the function of `ctx`, `doing` what.
+pub(super) fn place(ctx: &Context<'_>, doing: &str) -> String {
+    format!("PL/pgSQL function {}{doing}", called(ctx))
+}
+
 /// Adds the function of `ctx`, whose error was in no statement of it: `doing`
 /// what, with a space before it, or nothing.
 pub(super) fn of_body(state: &mut SessionState, ctx: &Context<'_>, doing: &str) {
     if !ctx.placed.swap(true, Ordering::Relaxed) {
-        state.raised_in.push(format!("PL/pgSQL function {}{doing}", called(ctx)));
+        state.raised_in.push(place(ctx, doing));
     }
 }
 

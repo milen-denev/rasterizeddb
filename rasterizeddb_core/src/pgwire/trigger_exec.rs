@@ -2634,6 +2634,8 @@ pub(super) async fn run_function(
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
+    // (Asked now: `ctx` borrows the rows, which `finish` takes.)
+    let place = returned.is_some().then(|| plpgsql_context::place(&ctx, ""));
     let Some(returned) = returned else { return ran };
     if let Err(e) = ran? {
         return Ok(Err(e));
@@ -2641,7 +2643,7 @@ pub(super) async fn run_function(
     Ok(match returned.finish() {
         Some(json) => Ok(Some(json)),
         None => {
-            plpgsql_context::of_body(state, &ctx, "");
+            state.raised_in = place.into_iter().collect();
             Err(("2F005".into(), "control reached end of function without RETURN".into()))
         }
     })
