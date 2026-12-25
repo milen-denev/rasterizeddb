@@ -1034,11 +1034,13 @@ impl Model {
         for (name, real) in own {
             let Some(relation) = database.relation(real) else { continue };
             let schema = relation.schema();
-            let columns = typed_columns(&schema, &self.types);
+            let mut columns = typed_columns(&schema, &self.types);
             let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
             let (mut indexes, mut constraints) = table_indexes(real, &schema, &columns, shared, true);
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
+            // (A serial column's reads the sequence named after the table.)
+            columns.iter_mut().filter_map(|c| c.default.as_mut()).for_each(written);
             for index in &mut indexes {
                 written(&mut index.name);
                 written(&mut index.definition);

@@ -108,6 +108,12 @@ where
     if let Some(t) = state.transaction.as_mut() {
         t.queried = true;
     }
+    // One of a temporary table's, which stands before a permanent one.
+    match super::temp_sequences::change(database, &state.temp_tables, &statement, state.transaction.is_some()) {
+        Ok(false) => {}
+        Ok(true) => return send_command_complete(stream, verb).await,
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    }
     if let Err(e) = sequence_catalog::ensure_loaded(database).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }

@@ -438,3 +438,42 @@ async fn a_deferred_key_is_checked_at_commit() {
     ])
     .await;
 }
+
+/// The sequence of a temporary table's column is known by its name, before a permanent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_tables_sequence_is_found() {
+    agree(&[
+        ("create temp table tt (id serial, v int)", &[]),
+        ("insert into tt (v) values (1), (2)", &[]),
+        ("select nextval('tt_id_seq')", &["3"]),
+        ("select currval('tt_id_seq'), lastval()", &["3,3"]),
+        ("select nextval('pg_temp.tt_id_seq')", &["4"]),
+        ("select nextval('tt_id_seq'::regclass)", &["5"]),
+        ("select nextval('public.tt_id_seq')", &["!42P01"]),
+        ("select setval('tt_id_seq', 50)", &["50"]),
+        ("insert into tt (v) values (3) returning id", &["51"]),
+        ("select last_value, is_called from tt_id_seq", &["51,t"]),
+        ("select nextval(pg_get_serial_sequence('tt', 'id'))", &["52"]),
+        ("select pg_get_serial_sequence('tt', 'v')", &["NULL"]),
+        ("alter sequence tt_id_seq restart with 100", &[]),
+        ("insert into tt (v) values (4) returning id", &["100"]),
+        ("alter sequence tt_id_seq restart", &[]),
+        ("select nextval('tt_id_seq')", &["1"]),
+        ("drop sequence tt_id_seq", &["!2BP01"]),
+        ("create temp table ti (id int generated always as identity, v int)", &[]),
+        ("insert into ti (v) values (1) returning id", &["1"]),
+        ("select nextval('ti_id_seq')", &["2"]),
+        ("create table pt (id serial, v int)", &[]),
+        ("insert into pt (v) values (1)", &[]),
+        ("create temp table pt (id serial, v int)", &[]),
+        ("insert into pt (v) values (1), (2), (3)", &[]),
+        ("select last_value from pt_id_seq", &["3"]),
+        ("select nextval('pt_id_seq')", &["4"]),
+        ("select nextval('public.pt_id_seq')", &["2"]),
+        ("drop table pt", &[]),
+        ("select nextval('pt_id_seq')", &["3"]),
+        ("drop table tt", &[]),
+        ("select nextval('tt_id_seq')", &["!42P01"]),
+    ])
+    .await;
+}

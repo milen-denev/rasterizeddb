@@ -62,6 +62,7 @@ pub(crate) mod notify;
 pub mod broker_outbox;
 pub(crate) mod explain;
 mod table_oids;
+mod temp_sequences;
 mod temp_tables;
 mod temp_views;
 pub(crate) use temp_tables::permanent_first;
@@ -6812,7 +6813,9 @@ async fn describe_in_session(
     let query = bound.as_deref().unwrap_or(query);
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
-    describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
+    let query = temp_rewritten.as_deref().unwrap_or(query);
+    let sequences_named = temp_sequences::rewrite(database, &state.temp_tables, query);
+    describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -16289,6 +16292,16 @@ where
                 None => text,
             };
             temp_rewritten.as_str()
+        }
+        None => stmt,
+    };
+    // And the sequences of their columns.
+    let temp_sequences_named;
+    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, &state.temp_tables, stmt) } {
+        Some(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            temp_sequences_named = text;
+            temp_sequences_named.as_str()
         }
         None => stmt,
     };
