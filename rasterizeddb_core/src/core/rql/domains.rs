@@ -401,11 +401,18 @@ const TYPE_WORDS: &[&str] = &[
     "VARYING", "WITH", "WITHOUT", "YEAR", "ZONE",
 ];
 
-/// The tokens of `text` outside its brackets, each with where it begins.
+/// The first of [`COLUMN_CLAUSES`] that `text` holds, in brackets, in quotes
+/// or as a part of a word too: `CREATE TABLE` looks for some of them so.
+fn clause_in(text: &str) -> Option<&'static str> {
+    let upper = text.to_ascii_uppercase();
+    COLUMN_CLAUSES.iter().copied().find(|k| upper.contains(k))
+}
+
+/// The tokens of `text` outside its brackets, each with where it stands.
 /// Refused is a text that does not end where it is put into a statement: with
 /// a comma, a semicolon or a column's clause outside brackets, with brackets
 /// that do not match, or with a comment after its last word.
-fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, usize)>, Refusal> {
+fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, std::ops::Range<usize>)>, Refusal> {
     let near = |at: usize| refusal("42601", format!("syntax error at or near \"{}\"", text[at..].split_whitespace().next().unwrap_or("")));
     let (tokens, spans) = tokens_spanned(text);
     let end = spans.last().map_or(0, |s| s.end);
@@ -413,7 +420,7 @@ fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, usize)>, Refusal> {
         return Err(near(end));
     }
     let mut open: Vec<char> = Vec::new();
-    let mut out: Vec<(Tok<'_>, usize)> = Vec::new();
+    let mut out: Vec<(Tok<'_>, std::ops::Range<usize>)> = Vec::new();
     for (token, span) in tokens.into_iter().zip(&spans) {
         match token {
             Tok::Punct(c @ ('(' | '[')) => open.push(c),
@@ -429,7 +436,7 @@ fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, usize)>, Refusal> {
             {
                 return Err(near(span.start));
             }
-            token => out.push((token, span.start)),
+            token => out.push((token, span.clone())),
         }
     }
     // (And as `ALTER TABLE` and `CREATE TABLE` split what they are given.)
@@ -442,19 +449,43 @@ fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, usize)>, Refusal> {
 /// Refuses a `DEFAULT` that is more than one expression: `1, DROP COLUMN c`
 /// became an action of the `ALTER TABLE` it is written into.
 fn one_expression(text: &str) -> Result<(), Refusal> {
-    unbracketed(text).map(|_| ())
+    unbracketed(text)?;
+    // (And as a column's definition is taken apart where it is written into
+    // one: that reads some spaces, brackets and quotes in another way.)
+    const HEAD: &str = "x int DEFAULT";
+    let (rest, _) = crate::core::rql::check::split_column_clauses(&format!("{HEAD} {text}"));
+    let (rest, _) = crate::core::rql::generated::split_clause(&rest);
+    let (rest, _) = crate::core::rql::column_default::split_clause(&rest);
+    // (`DEFAULT NULL` is left where it is.)
+    match clause_in(rest.strip_prefix(HEAD).unwrap_or(&rest)) {
+        Some(clause) => Err(refusal("42601", format!("syntax error at or near \"{clause}\""))),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a base type that is more than a type's name.
 fn one_type(text: &str) -> Result<(), Refusal> {
     let tokens = unbracketed(text)?;
     let mut named = false;
+    // Where the name ends.
+    let mut name_end = 0;
     for (i, (token, at)) in tokens.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &tokens[i].0);
         let fits = match token {
-            // The name, with its schema before it.
-            Tok::Word { .. } if before.is_none() || before == Some(&Tok::Punct('.')) => true,
-            Tok::Punct('.') => !named && matches!(before, Some(Tok::Word { .. })),
+            // The name, with its schema before it: with no space between
+            // them, where the column's type would end for `CREATE TABLE`, nor
+            // one in a word, which is none to `tokens_spanned` when it is not
+            // an ASCII one.
+            Tok::Word { text, quoted } if before.is_none() || before == Some(&Tok::Punct('.')) => {
+                let joined = at.start == name_end || before.is_none();
+                name_end = at.end;
+                joined && (*quoted || !text.contains(char::is_whitespace))
+            }
+            Tok::Punct('.') => {
+                let joined = at.start == name_end;
+                name_end = at.end;
+                joined && !named && matches!(before, Some(Tok::Word { .. }))
+            }
             Tok::Word { text, quoted: false } => {
                 named = true;
                 TYPE_WORDS.iter().chain(&["COMPRESSION"]).any(|k| text.eq_ignore_ascii_case(k))
@@ -463,10 +494,17 @@ fn one_type(text: &str) -> Result<(), Refusal> {
             _ => false,
         };
         if !fits {
-            return Err(refusal("42601", format!("syntax error at or near \"{}\"", text[*at..].split_whitespace().next().unwrap_or(""))));
+            return Err(refusal("42601", format!("syntax error at or near \"{}\"", text[at.start..].split_whitespace().next().unwrap_or(""))));
         }
     }
-    if tokens.is_empty() { Err(refusal("42601", "syntax error in CREATE DOMAIN: no base type")) } else { Ok(()) }
+    if tokens.is_empty() {
+        return Err(refusal("42601", "syntax error in CREATE DOMAIN: no base type"));
+    }
+    // What follows the name is read for clauses by its words alone.
+    match clause_in(&text[name_end..]) {
+        Some(clause) => Err(refusal("42601", format!("syntax error at or near \"{clause}\""))),
+        None => Ok(()),
+    }
 }
 
 /// Refuses to write the definition of `domain` into a statement when it is
@@ -1137,7 +1175,30 @@ mod tests {
             ("int GENERATED ALWAYS AS (1) STORED", false),
             ("int 5", false),
             ("int foo", false),
+            ("int . REFERENCES year(id)", false),
+            ("int . UNIQUE", false),
+            ("int . \"a UNIQUE b\"", false),
+            ("int . notunique", false),
+            ("numeric(5,2) . UNIQUE", false),
+            ("int( REFERENCES year(id) )", false),
+            ("int( UNIQUE )", false),
+            ("int[ UNIQUE ]", false),
+            ("int('x UNIQUE y')", false),
+            ("int\u{2003}UNIQUE", false),
+            ("int\u{a0}UNIQUE", false),
+            ("int DEFAULT 1\u{3000}UNIQUE", false),
+            ("int DEFAULT 1\u{a0}REFERENCES year(id)", false),
+            ("int DEFAULT \u{3000}UNIQUE", false),
+            ("int DEFAULT ARRAY[1 UNIQUE ]", false),
+            ("int DEFAULT x . UNIQUE", false),
+            ("int DEFAULT 7 + (GENERATED (')', ') UNIQUE '))", false),
             ("int", true),
+            ("\"Check Status\"", true),
+            ("public.unique_kind", true),
+            ("text DEFAULT 'my UNIQUE key, it''s a CHECK'", true),
+            ("text DEFAULT 'a\u{3000}UNIQUE b'", true),
+            ("text DEFAULT 'generated (auto)'", true),
+            ("text DEFAULT lower('REFERENCES t(id)')", true),
             ("int[] DEFAULT ARRAY[1,2]", true),
             ("int ARRAY[3]", true),
             ("numeric(10,2) DEFAULT round(1.234, 2) NOT NULL", true),
