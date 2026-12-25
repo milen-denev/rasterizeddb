@@ -2726,10 +2726,9 @@ as PostgreSQL names a row:
 3. else, as before composite keys counted, a one-column `UNIQUE` that may hold
    NULL.
 
-A row whose key holds a NULL names no row (a unique key admits any number of
-NULLs): `FOR UPDATE` and the write-back refuse it with an error rather than
-name every NULL row by the bytes a NULL travels as, which used to write a
-NULL-keyed row back by `= NULL` and silently skip it. A one-column key locks by
+A key that holds a NULL names no row (a unique key admits any number of
+NULLs). `FOR UPDATE` locks such a row by its other values, so two rows that
+are equal in all of them share a lock. A one-column key locks by
 the column's stored bytes; a composite one by each component's
 `encode_canonical`, which is length-prefixed, so `(1, 23)` and `(12, 3)`
 cannot meet. A decimal is keyed by its value (unscaled with trailing zeros

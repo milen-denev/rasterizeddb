@@ -1,0 +1,187 @@
+//! Locks of rows beside writers and beside rows without a key, what psql and
+//! the catalogue show, and what PL/pgSQL refuses. The answers are PostgreSQL
+//! 18's.
+
+use super::feature_round_tests::{Rows, column, db, ok, q};
+use super::owner_tests::{Session, session};
+use super::*;
+use std::time::Duration;
+
+fn code(result: &Result<Rows, String>) -> String {
+    match result {
+        Ok(rows) => format!("{rows:?}"),
+        Err(e) => e.split('\0').find_map(|f| f.strip_prefix('C')).unwrap_or(e).to_string(),
+    }
+}
+
+/// `sql` begun by a session of its own, which is given back with the answer.
+fn begun(db: &Arc<Database>, mut s: Session, sql: &str) -> tokio::task::JoinHandle<(Session, Result<Rows, String>)> {
+    let (db, sql) = (db.clone(), sql.to_string());
+    tokio::spawn(async move {
+        let answer = q(&db, &mut s, &sql).await;
+        (s, answer)
+    })
+}
+
+/// Longer than a wait goes on before it is looked at for a deadlock.
+const LONG_ENOUGH: Duration = Duration::from_millis(1300);
+
+/// Mutation: one lock for all rows whose key is NULL: b waits for a row it did
+/// not ask for. Or the lock of a row by its key alone: none of them meet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_row_whose_key_is_null_has_a_lock_of_its_own() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "create table t(id int unique, name text, v int, n numeric)").await;
+    ok(&db, &mut a, "insert into t values (null,'x',1,1.5), (null,'y',1,1.5), (null,null,1,1.50), (null,null,1,2.5), (7,'x',1,1.5)").await;
+    ok(&db, &mut a, "begin").await;
+    ok(&db, &mut a, "select v from t where name = 'x' and id is null for update").await;
+    ok(&db, &mut b, "begin").await;
+    for free in ["name = 'y'", "name is null and n = 1.5", "n = 2.5", "id = 7"] {
+        let sql = format!("select v from t where {free} for update nowait");
+        assert_eq!(column(&ok(&db, &mut b, &sql).await), ["1"], "{free}");
+    }
+    let same = q(&db, &mut b, "select v from t where name = 'x' and id is null for update nowait").await;
+    assert_eq!(code(&same), "55P03");
+    ok(&db, &mut b, "rollback").await;
+    let skips = "select name, n from t where id is null order by name, n for update skip locked";
+    assert_eq!(ok(&db, &mut b, skips).await.len(), 3);
+    // A write of the row waits, and one of another does not.
+    ok(&db, &mut b, "update t set v = 5 where name = 'y'").await;
+    let writes = begun(&db, b, "update t set v = v + 10 where name = 'x' and id is null");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!writes.is_finished(), "the row was written under another's lock");
+    ok(&db, &mut a, "update t set v = v + 1 where name = 'x' and id is null").await;
+    ok(&db, &mut a, "commit").await;
+    let (mut b, answer) = writes.await.unwrap();
+    answer.unwrap();
+    assert_eq!(column(&ok(&db, &mut b, "select v from t where name = 'x' and id is null").await), ["12"]);
+}
+
+/// What is read under the lock is what is written over, whoever else writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_change_of_a_row_whose_key_is_null_is_missed() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "create table t(id int unique, name text, v int)").await;
+    ok(&db, &mut s, "insert into t values (null,'x',0), (null,'y',0)").await;
+    let mut all = Vec::new();
+    for n in 0..4 {
+        let db = db.clone();
+        all.push(tokio::spawn(async move {
+            let mut s = session(&db);
+            let name = if n % 2 == 0 { "x" } else { "y" };
+            for _ in 0..20 {
+                ok(&db, &mut s, "begin").await;
+                let v = column(&ok(&db, &mut s, &format!("select v from t where name = '{name}' for update")).await);
+                let v: i32 = v[0].parse().unwrap();
+                ok(&db, &mut s, &format!("update t set v = {} where name = '{name}'", v + 1)).await;
+                ok(&db, &mut s, "commit").await;
+                ok(&db, &mut s, "update t set v = v + 1").await;
+            }
+        }));
+    }
+    for one in all {
+        one.await.unwrap();
+    }
+    assert_eq!(column(&ok(&db, &mut s, "select v from t order by name").await), ["120", "120"]);
+}
+
+/// Mutation: a reader that waits for the writer keeps the row's lock from it:
+/// 40P01.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_writes_a_row_again_that_another_waits_for() {
+    let db = db().await;
+    for (first, again) in [
+        ("id = 5", "update t set v = v + 1 where id = 5"),
+        ("true", "update t set v = v + 1 where id = 5"),
+        ("true", "update t set v = v + 1"),
+        ("id <= 10", "update t set v = v + 1"),
+        ("id = 5", "select v from t where id = 5 for update"),
+    ] {
+        let (mut a, b) = (session(&db), session(&db));
+        ok(&db, &mut a, "drop table if exists t").await;
+        ok(&db, &mut a, "create table t(id int primary key, v int)").await;
+        ok(&db, &mut a, "insert into t select g, 0 from generate_series(1, 3000) g").await;
+        ok(&db, &mut a, "begin").await;
+        ok(&db, &mut a, &format!("update t set v = v + 1 where {first}")).await;
+        let reads = begun(&db, b, "select v from t where id = 5 for update");
+        tokio::time::sleep(LONG_ENOUGH).await;
+        assert!(!reads.is_finished(), "{first}: a row another is writing was locked");
+        ok(&db, &mut a, again).await;
+        // The other goes on waiting: the writer has not ended.
+        tokio::time::sleep(LONG_ENOUGH).await;
+        assert!(!reads.is_finished(), "{first}, {again}");
+        ok(&db, &mut a, "commit").await;
+        let (_, answer) = reads.await.unwrap();
+        let expected = if again.starts_with("select") { "1" } else { "2" };
+        assert_eq!(column(&answer.unwrap()), [expected], "{first}, {again}");
+    }
+}
+
+/// Mutation: whoever asks for a row beside the writer of many waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_the_writer_of_many_has_not_written_are_free() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "create table t(id int primary key, v int)").await;
+    ok(&db, &mut a, "insert into t select g, 0 from generate_series(1, 3000) g").await;
+    ok(&db, &mut a, "begin").await;
+    ok(&db, &mut a, "update t set v = 1 where id <= 2000").await;
+    ok(&db, &mut a, "savepoint s").await;
+    ok(&db, &mut a, "delete from t where id = 2100").await;
+    ok(&db, &mut a, "rollback to s").await;
+    ok(&db, &mut a, "savepoint s2").await;
+    ok(&db, &mut a, "delete from t where id = 2001").await;
+    ok(&db, &mut b, "begin").await;
+    let next = "select id from t where id >= 1999 order by id limit 2 for update skip locked";
+    assert_eq!(column(&ok(&db, &mut b, next).await), ["2002", "2003"]);
+    assert_eq!(column(&ok(&db, &mut b, "select v from t where id = 2500 for update").await), ["0"]);
+    assert_eq!(column(&ok(&db, &mut b, "select v from t where id = 2100 for update").await), ["0"]);
+    // Each now has what the other asks for only where that is so.
+    let writes = begun(&db, a, "update t set v = 7 where id in (2500, 2501)");
+    tokio::time::sleep(LONG_ENOUGH).await;
+    assert!(!writes.is_finished(), "a row was written under another's lock");
+    assert_eq!(column(&ok(&db, &mut b, "select v from t where id = 2600 for update").await), ["0"]);
+    ok(&db, &mut b, "update t set v = v + 1 where id = 2500").await;
+    ok(&db, &mut b, "commit").await;
+    let (mut a, answer) = writes.await.unwrap();
+    answer.unwrap();
+    ok(&db, &mut a, "commit").await;
+    let all = "select count(*), sum(v) from t";
+    assert_eq!(ok(&db, &mut a, all).await, [[Some("2999".to_string()), Some("2014".to_string())]]);
+}
+
+/// Two that lock and write a row each beside writers of the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_of_many_rows_and_lockers_of_one_lose_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "create table t(id int primary key, v int)").await;
+    ok(&db, &mut s, "insert into t select g, 0 from generate_series(1, 1500) g").await;
+    let mut all = Vec::new();
+    for n in 0..4 {
+        let db = db.clone();
+        all.push(tokio::spawn(async move {
+            let mut s = session(&db);
+            for _ in 0..10 {
+                if n == 0 {
+                    ok(&db, &mut s, "begin").await;
+                    ok(&db, &mut s, "update t set v = v + 1").await;
+                    ok(&db, &mut s, "update t set v = v + 1 where id = 1400").await;
+                    ok(&db, &mut s, "commit").await;
+                    continue;
+                }
+                ok(&db, &mut s, "begin").await;
+                let v = column(&ok(&db, &mut s, "select v from t where id = 1400 for update").await);
+                let v: i32 = v[0].parse().unwrap();
+                ok(&db, &mut s, &format!("update t set v = {} where id = 1400", v + 1)).await;
+                ok(&db, &mut s, "commit").await;
+            }
+        }));
+    }
+    for one in all {
+        one.await.unwrap();
+    }
+    assert_eq!(column(&ok(&db, &mut s, "select v from t where id in (1, 1400) order by id").await), ["10", "50"]);
+}

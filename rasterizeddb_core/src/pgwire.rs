@@ -351,6 +351,8 @@ mod o1_name_tests;
 #[cfg(test)]
 mod o1_query_tests;
 #[cfg(test)]
+mod x1_locks_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;

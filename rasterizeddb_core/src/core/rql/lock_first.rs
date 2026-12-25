@@ -131,28 +131,22 @@ impl Targets {
         order.extend(self.first.clone());
         order.extend(self.keys.iter().filter(|key| Some(*key) != self.first.as_ref()).cloned());
         for key in &order {
-            let mut newly = !locks.holds(&self.table, key, tx);
+            // Before it is asked for: the lock is in place while a writer of
+            // the row is waited for.
+            if !locks.holds(&self.table, key, tx) {
+                held.keys.push(key.clone());
+            }
             let asked = Instant::now();
             loop {
                 let ended = watch.notified();
                 tokio::pin!(ended);
                 // Before the row is asked for, so an end in between wakes it.
                 ended.as_mut().enable();
-                let holder = match locks.acquire(&self.table, key, tx, LockStrength::Update, &live) {
-                    Acquired::Held(holder) => holder,
-                    Acquired::Yes => {
-                        if std::mem::take(&mut newly) {
-                            held.keys.push(key.clone());
-                        }
-                        // The lock is kept while a writer that marked the row
-                        // before it ends: the next writer meets the lock, and
-                        // this is how a writer that never pauses is passed.
-                        match locks.row_writer_on(&self.table, key, tx, &owner_live) {
-                            Some(writer) => writer,
-                            None => break,
-                        }
-                    }
-                };
+                // The lock is kept while a writer that marked the row before
+                // it ends: the next writer meets the lock, and this is how a
+                // writer that never pauses is passed.
+                let asked_for = locks.acquire_to_read(&self.table, key, tx, LockStrength::Update, &live, &owner_live);
+                let Acquired::Held(holder) = asked_for else { break };
                 if let Some(reason) = crate::core::cancel::tripped() {
                     return Taken::Failed(reason.eval_error().as_str().to_string());
                 }
