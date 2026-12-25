@@ -1376,13 +1376,14 @@ async fn bound_arguments<'t>(
         return Ok(None);
     }
     // A word there that nothing around it answers for (`AS 'SELECT secret'`,
-    // a view's column since renamed) would be the body's as well.
+    // a view's column since renamed) would be the body's as well, and so may
+    // one that something there only may have.
     for query in &brought {
         let query = format!("({query})");
-        Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], &body)?;
+        Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], &body, true)?;
     }
     let args: Vec<(usize, &str)> = call.at.iter().copied().zip(call.args.iter().map(String::as_str)).collect();
-    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body)
+    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body, false)
 }
 
 /// `body` with its strings in the standard form and no comments, as the text

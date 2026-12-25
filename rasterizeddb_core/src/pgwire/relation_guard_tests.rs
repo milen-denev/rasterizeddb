@@ -1924,8 +1924,17 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "INSERT INTO moved VALUES (1, 'x')",
         "CREATE VIEW stale AS SELECT secret AS x FROM moved",
         "ALTER TABLE moved RENAME COLUMN secret TO other",
+        // Whose relations may have the column, or have not.
+        "CREATE FUNCTION rows_of() RETURNS TABLE(x int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION folded() RETURNS text LANGUAGE sql AS 'SELECT max(secret) FROM (SELECT (id) FROM mine) q'",
+        "CREATE FUNCTION joined() RETURNS text LANGUAGE sql AS 'SELECT max(v || secret) FROM mine, rows_of()'",
+        "CREATE FUNCTION most() RETURNS text LANGUAGE sql AS 'SELECT max(v) FROM mine, rows_of()'",
     ] {
         ok(&db, &mut s, sql).await;
+    }
+    for sql in ["SELECT greet(folded())", "SELECT greet(joined())", "SELECT nested(folded())", "SELECT pl(joined())"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000"), "{sql}: {e}");
     }
     for sql in [
         "SELECT greet(said())",
@@ -1966,6 +1975,7 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     assert!(!e.contains("s1"), "{e}");
     for (sql, rows) in [
         ("SELECT greet('a')", 1),
+        ("SELECT id FROM mine WHERE greet(most()) = 'm2ann'", 2),
         ("SELECT id FROM mine WHERE greet(v) = v || 'ann'", 2),
         ("SELECT id FROM mine WHERE nested(v) = v || 'ann'", 2),
         ("SELECT id FROM mine sal WHERE name_of(sal.id) IN ('ann', 'bob')", 2),

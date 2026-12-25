@@ -1124,12 +1124,16 @@ impl<'a> Scope<'a> {
     /// of this text, `args` with where each begins, for `body` to take: each
     /// column that `body` could answer for written with the name of the
     /// relation it is of. `None` when `body` could answer for none.
+    /// `as_kept` when they are put in as they are kept, and not as written
+    /// here (what an argument brings in by name): a column that a relation
+    /// only may have, which would be the body's where it has not, is refused.
     pub(crate) fn bind(
         &self,
         function: &str,
         call: &Range<usize>,
         args: &[(usize, &str)],
         body: &Scope<'_>,
+        as_kept: bool,
     ) -> Result<Option<Bound>, Refusal> {
         let t = &self.text;
         let mut taken: Vec<String> = Vec::new();
@@ -1222,6 +1226,15 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 match read {
+                    Read::Of(_, false) if as_kept => {
+                        return Err((
+                            "0A000",
+                            format!(
+                                "function {function}: it cannot be told whose \"{word}\" is in a function or a view that an argument \
+                                 reads, and the function's body reads relations of its own; name the relation of the column there (t.col)"
+                            ),
+                        ));
+                    }
                     // (Written so, a name read wrongly here is an error where
                     // it is run, and never a column of the body.)
                     Read::Of(n, _) if !self.items[n].label.is_empty() => {
@@ -1395,7 +1408,7 @@ mod tests {
             .into_iter()
             .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a))
             .collect();
-        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known))?;
+        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known), false)?;
         // One that need not be bound is put in as it is given.
         Ok(bound.unwrap_or_else(|| Bound { args: args.iter().map(|(_, a)| a.to_string()).collect(), ..Bound::default() }))
     }
@@ -1672,6 +1685,31 @@ mod tests {
             "\"o\".n",
             &["o"],
         );
+    }
+
+    /// What an argument brings in by name is not written anew: a column that
+    /// is not surely of a relation there may be the body's.
+    #[test]
+    fn a_column_brought_in_is_surely_of_a_relation_there() {
+        let brought = |query: &str| {
+            let text = format!("({query})");
+            let body = Scope::read(BODY, &known);
+            let got = Scope::read(&text, &known).bind("f", &(0..0), &[(0, text.as_str())], &body, true);
+            got.map(|_| ()).map_err(|e| e.0)
+        };
+        for query in [
+            "SELECT max(secret) FROM (SELECT (id) FROM mine) q",
+            "SELECT max(secret) FROM mine, h()",
+            "SELECT max(v || secret) FROM mine, h()",
+            "SELECT max(secret) FROM mine CROSS JOIN (SELECT (w) FROM other) q",
+            "SELECT upper(secret) FROM (SELECT (id) FROM mine) q LIMIT 1",
+        ] {
+            assert_eq!(brought(query), Err("0A000"), "{query}");
+        }
+        assert_eq!(brought("SELECT using(secret)"), Err("42703"));
+        for query in ["SELECT max(id) FROM mine", "SELECT max(v) FROM mine, h()", "SELECT max(q.id) FROM (SELECT (id) FROM mine) q", "SELECT max(id) FROM (SELECT * FROM mine) q"] {
+            assert_eq!(brought(query), Ok(()), "{query}");
+        }
     }
 
     #[test]
