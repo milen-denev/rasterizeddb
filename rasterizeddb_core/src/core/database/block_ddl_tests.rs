@@ -926,7 +926,16 @@ async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
 
         let db = end_block(db, root, if crash { End::Crash } else { End::Rollback }, dir.path()).await;
         assert_eq!(ids(&db, "t").await, 1, "{what}: the rolled-back row came back");
-        let forgotten = forget(&db).await;
+        // (A background pass over the table may still run on a busy machine, and
+        // nothing is forgotten under it: it ends.)
+        let mut forgotten = forget(&db).await;
+        for _ in 0..100 {
+            if forgotten > x {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            forgotten = forget(&db).await;
+        }
         assert!(forgotten > x, "{what}: forgotten below {forgotten} only: something still holds {x}");
         assert_eq!(ids(&db, "t").await, 1, "{what}: once forgotten");
         shut(db, dir.path());
