@@ -991,8 +991,8 @@ unnecessary here; the uniqueness is not, and conflating the two is a bug.
 
 `UNIQUE` and `PRIMARY KEY` constraints may be `DEFERRABLE [INITIALLY
 DEFERRED]`, and `SET CONSTRAINTS` moves them as it does a foreign key. Such a
-key is checked as the statement ends (`UPDATE t SET id = id + 1` works), or at
-`COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
+key is checked as the statement ends (`UPDATE t SET id = id + 1` works, and so
+does a `MERGE` that swaps two values), or at `COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
 `ON CONFLICT` or of a foreign key (55000), and `ALTER TABLE` waits for the end
 of a transaction that has such a check to make (55006). Unlike PostgreSQL,
 `TRUNCATE` and `DROP TABLE` do not wait: the check is of the rows there are at
@@ -1002,7 +1002,8 @@ Refused (0A000): a `DEFERRABLE` key of a hash-partitioned or a column-only
 table, of a table of a Raft group, and over a case-insensitive column. A key
 that was declared `DEFERRABLE` in 1.2.9 or earlier, where the word was ignored,
 stays checked row by row until it is declared again. An import from PostgreSQL
-makes such keys, and foreign keys, plain ones and says so.
+keeps `DEFERRABLE` on `UNIQUE` constraints and foreign keys; a primary key
+becomes a plain one, and the import says so.
 
 ## Foreign keys
 
@@ -2431,7 +2432,7 @@ source) all run now and are no longer gaps. What is still missing:
   - A `SECURITY DEFINER` function does not read a temporary view of its caller
     (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
     it. Give the function `SET search_path = public, pg_temp`, as PostgreSQL
-    advises, or name the permanent relation with its schema in it.
+    advises (any schema of the database's own may stand for `public`), or name the permanent relation with its schema in it.
   - A function that a policy calls reads the permanent relations, never a
     temporary one, where PostgreSQL reads the session's: a role could choose
     the rows it sees by a temporary table of its own. One that a `DEFAULT` or

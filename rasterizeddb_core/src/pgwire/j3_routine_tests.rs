@@ -501,3 +501,79 @@ async fn a_defaults_function_reads_the_temporary_relation() {
     ])
     .await;
 }
+
+/// A `SET` names columns, all of them, whatever variables there are; so do
+/// the targets of an `INTO`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_is_written_is_a_columns() {
+    agree(&[
+        ("create table t (id int primary key, a int, b int, v text)", &[]),
+        ("insert into t values (1, 1, 1, 'x')", &[]),
+        ("create function sets(b int) returns int language plpgsql as $$ begin update t set a = 2, b = 3 where id = 1; update t set (a, b) = (a + 1, 5) where id = 1; return (select t.b from t where t.id = 1); end $$", &[]),
+        ("select sets(7)", &["5"]),
+        ("create function merges(v text) returns text language plpgsql as $$ begin merge into t using (values (2)) s(k) on t.id = s.k when matched then update set a = 1, v = 'n' when not matched then insert (id, v) values (s.k, v); return (select t.v from t where t.id = 2); end $$", &[]),
+        ("select merges('new')", &["new"]),
+        ("create function upserts(b int) returns int language plpgsql as $$ begin insert into t values (1, 0, b) on conflict (id) do update set a = 8, b = 9; return (select t.b from t where t.id = 1); end $$", &[]),
+        ("select upserts(7)", &["9"]),
+        ("create function setsql(b int) returns int language sql as $$ update t set a = 4, b = 6 where id = 1 returning t.b $$", &[]),
+        ("select setsql(7)", &["6"]),
+        ("create function amb(b int) returns void language plpgsql as $$ begin update t set a = b; end $$", &[]),
+        ("select amb(1)", &["!42702"]),
+        ("create function into2(k int) returns int language plpgsql stable as $$ declare a int; b int; begin select t.a, t.b into a, b from t where t.id = k; return a + b; end $$", &[]),
+        ("select into2(t.id) from t where t.id = 1", &["10"]),
+    ])
+    .await;
+}
+
+/// A statement whose rows are written one by one is one statement to a
+/// DEFERRABLE key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferrable_key_is_asked_of_all_the_rows() {
+    agree(&[
+        ("create table d (id int primary key, pos int unique deferrable, v text)", &[]),
+        ("insert into d values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')", &[]),
+        ("merge into d using (values (1, 2), (2, 1)) s(i, p) on d.id = s.i when matched then update set pos = s.p", &[]),
+        ("select id, pos from d order by id", &["1,2", "2,1", "3,3"]),
+        ("merge into d using (values (1, 3)) s(i, p) on d.id = s.i when matched then update set pos = s.p", &["!23505"]),
+        ("create function touch() returns trigger language plpgsql as $$ begin new.v := 't'; return new; end $$", &[]),
+        ("create trigger tt before update on d for each row execute function touch()", &[]),
+        ("update d set pos = pos + 1", &[]),
+        ("select id, pos, v from d order by id", &["1,3,t", "2,2,t", "3,4,t"]),
+        ("update d set pos = 4", &["!23505"]),
+        ("select id, pos from d order by id", &["1,3", "2,2", "3,4"]),
+        ("merge into d using (values (1, 2), (2, 3)) s(i, p) on d.id = s.i when matched then update set pos = s.p", &[]),
+        ("select id, pos from d order by id", &["1,2", "2,3", "3,4"]),
+        ("drop trigger tt on d", &[]),
+        // A trigger's body has statements of its own.
+        ("create table log (n int unique deferrable)", &[]),
+        ("insert into log values (1)", &[]),
+        ("create function noted() returns trigger language plpgsql as $$ begin insert into log values (2); begin update log set n = 1; exception when unique_violation then new.v := 'caught'; end; delete from log where n = 2; return new; end $$", &[]),
+        ("create trigger nn before update on d for each row execute function noted()", &[]),
+        ("update d set pos = 9 where id = 3", &[]),
+        ("select v from d where id = 3", &["caught"]),
+        ("select n from log", &["1"]),
+    ])
+    .await;
+}
+
+/// What a body sets for the block alone ends with the block, beside a setting
+/// of the function's own; and what it calls looks where it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setting_of_the_function_leaves_the_others_as_they_are() {
+    agree(&[
+        ("create function loc() returns text language plpgsql set my.x = 'in' as $$ begin perform set_config('my.z', 'local', true); return current_setting('my.z'); end $$", &[]),
+        ("begin", &[]),
+        ("select loc()", &["local"]),
+        ("select current_setting('my.z')", &["local"]),
+        ("commit", &[]),
+        ("select current_setting('my.z') = ''", &["t"]),
+        ("create table m (id int)", &[]),
+        ("insert into m values (1)", &[]),
+        ("create function inner_f() returns bigint language sql stable as 'select count(*) from m'", &[]),
+        ("create function outer_f() returns bigint language sql stable set search_path = public, pg_temp as 'select inner_f()'", &[]),
+        ("create temp table m (id int)", &[]),
+        ("select inner_f()", &["0"]),
+        ("select outer_f()", &["1"]),
+    ])
+    .await;
+}
