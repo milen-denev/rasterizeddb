@@ -790,10 +790,21 @@ impl Reader<'_> {
                     while b > a + 1 && ["asc", "desc", "nulls", "first", "last"].iter().any(|w| toks[b - 1].is_word(w)) {
                         b -= 1;
                     }
-                    if b - a == 1 && toks[a].is_name() && aliases.contains(&toks[a].text) {
-                        continue;
+                    // `(x)` names what `x` does, and `GROUP BY (x, y)` is both.
+                    let (mut a, mut b) = (a, b);
+                    while toks[a].text == "("
+                        && self.close_of(a).is_some_and(|close| close + 1 == b && close > a + 1)
+                        && !["select", "with", "values"].iter().any(|w| toks[a + 1].is_word(w))
+                    {
+                        (a, b) = (a + 1, b - 1);
                     }
-                    self.expression(a, b, &scopes, false)?;
+                    let terms = if word == "group" { self.items(a, b) } else { vec![(a, b)] };
+                    for (a, b) in terms {
+                        if b - a == 1 && toks[a].is_name() && aliases.contains(&toks[a].text) {
+                            continue;
+                        }
+                        self.expression(a, b, &scopes, false)?;
+                    }
                 }
             }
         }
@@ -1308,6 +1319,9 @@ mod tests {
         // An output name is a name in ORDER BY alone, not in an expression.
         assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY b + nosuch", msg), col("b"));
         assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY b, nosuch", msg), col("nosuch"));
+        assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY (b) DESC, ((nosuch))", msg), col("nosuch"));
+        assert_eq!(diag("SELECT a + 1 AS b, a AS c FROM fx GROUP BY (b, c) ORDER BY (b)", msg), None);
+        assert_eq!(diag("SELECT a FROM fx ORDER BY (SELECT id), (SELECT nosuch)", msg), col("nosuch"));
         // ON is read before the select list.
         assert_eq!(
             diag("SELECT nosuch FROM fx f JOIN fx g ON f.id = g.nosuch", msg),
