@@ -10376,7 +10376,13 @@ async fn retype_by_cast(
         let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-        match run_subquery(&probe, database, tx).await {
+        // (A function's own query in its place would read the table's column
+        // for its table's.)
+        let found = match crate::core::rql::table_defaults::holds_a_query(&judged) {
+            true => Err(String::new()),
+            false => run_subquery(&probe, database, tx).await,
+        };
+        match found {
             Ok(rows) if rows.is_empty() => {}
             Ok(_) => {
                 return Err(format!(
@@ -27625,7 +27631,11 @@ async fn retype_numeric(
             let normalized = crate::core::rql::check::normalize_over(&check.said_here(Some(database.id), &schema.fields)?, &schema.fields);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
-            match run_subquery(&probe, database, reader).await {
+            let found = match crate::core::rql::table_defaults::holds_a_query(&judged) {
+                true => Err(String::new()),
+                false => run_subquery(&probe, database, reader).await,
+            };
+            match found {
                 Ok(rows) if !rows.is_empty() => {
                     return Err(format!(
                         "check constraint \"{}\" of relation \"{}\" is violated by some row",

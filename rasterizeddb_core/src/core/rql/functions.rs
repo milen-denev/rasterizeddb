@@ -2652,8 +2652,11 @@ async fn inline_calls_of(
     let mut most = crate::core::stack_limit::most_text(sql.len());
     let mut of_its_own = 32usize << 20;
     let mut views = ViewColumns::new();
+    // (An `ALTER … USING` is run as this gives it, but where it is asked only
+    // what its functions read, `policy_paths::kept_values_refusal`.)
     let of_a_table = super::stored_calls::is_declaration(sql)
-        || crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER");
+        || (bodies.is_some_and(|bodies| bodies.callers)
+            && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "ALTER"));
     'pass: for _ in 0..MAX_DEPTH {
         let known = |n: &str| database.functions.names.contains_key(n);
         // The outermost calls this pass: one inside another's arguments is
