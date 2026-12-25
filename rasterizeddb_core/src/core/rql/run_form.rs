@@ -86,7 +86,11 @@ pub(crate) fn mismatch(database: &Database, routine: &Routine, new: bool) -> Opt
         None => last.to_string(),
     };
     let given = output_width(&query)?;
-    let is_a_value = |ty: &str| crate::core::rql::expr::cast_target(ty).is_some();
+    // (An array is a value too: a string is none, and is not read as one.)
+    let is_a_value = |ty: &str| {
+        let ty = ty.trim_end();
+        crate::core::rql::expr::cast_target(ty.strip_suffix("[]").unwrap_or(ty)).is_some()
+    };
     let types = |given: usize| {
         let types = if new { crate::core::rql::assignment::written_types(database, &query) } else { None };
         types.filter(|types| types.len() == given).unwrap_or_else(|| vec![None; given])
