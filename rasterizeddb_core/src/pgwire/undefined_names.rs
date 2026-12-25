@@ -370,15 +370,21 @@ pub(super) fn diagnose(
 /// the message names the function alone.
 pub(super) fn undefined_call(sql: &str, name: &str, in_from: bool) -> Option<(&'static str, String)> {
     let toks = tokens(sql)?;
+    // Where its name begins, with the schema written before it.
+    let from = |open: usize| if open > 2 && toks[open - 2].kind == Kind::Dot { open - 3 } else { open - 1 };
     let open = (1..toks.len()).find(|&i| {
         toks[i].text == "("
             && matches!(toks[i - 1].kind, Kind::Word | Kind::Quoted)
             && toks[i - 1].text == name
-            && (!in_from || i.checked_sub(2).is_some_and(|k| ["from", "join", "lateral"].iter().any(|w| toks[k].is_word(w))))
+            && (!in_from || from(i).checked_sub(1).is_some_and(|k| ["from", "join", "lateral"].iter().any(|w| toks[k].is_word(w))))
     })?;
+    let display = match from(open) {
+        at if at + 1 < open => format!("{}.{name}", toks[at].text),
+        _ => name.to_string(),
+    };
     let reader = Reader { toks: &toks, report: true, function: None, columns_of: &|_: &str| None };
     let close = reader.close_of(open)?;
-    match reader.undefined_function(name, open, close, &[]) {
+    match reader.undefined_function(&display, open, close, &[]) {
         Stop::Undefined(code, message) => Some((code, message)),
         Stop::Unsure => None,
     }
@@ -1393,6 +1399,11 @@ mod tests {
             f("SELECT public.nosuchfn(1)", "column \"public.nosuchfn(1)\" does not exist").as_deref(),
             Some("42883 function public.nosuchfn(integer) does not exist")
         );
+        for (sql, in_from) in [("SELECT * FROM pg_temp.nosuchfn(1)", true), ("SELECT 1 WHERE pg_temp.nosuchfn(1) = 1", false)] {
+            let told = undefined_call(sql, "nosuchfn", in_from);
+            assert_eq!(told, Some(("42883", "function pg_temp.nosuchfn(integer) does not exist".to_string())), "{sql}");
+        }
+        assert_eq!(undefined_call("SELECT pg_temp.nosuchfn(1)", "nosuchfn", true), None);
         // An argument's unknown column first, as PostgreSQL reads it.
         assert_eq!(
             f("SELECT nosuchfn(nosuch) FROM fx", "function 'nosuchfn' is not supported yet").as_deref(),
