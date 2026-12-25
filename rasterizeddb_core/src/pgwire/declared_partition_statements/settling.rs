@@ -452,7 +452,8 @@ impl Entry {
         if !database.has_table(table) {
             // A statement of its own: an empty table outliving a rolled-back
             // block holds nothing.
-            dp::run(database, if self.held { HELD_DDL } else { TABLE_DDL }, None).await.map_err(engine)?;
+            let made = dp::run(database, if self.held { HELD_DDL } else { TABLE_DDL }, None).await;
+            crate::core::rql::user_types::there_now(database, table, made).map_err(engine)?;
         }
         let quote = crate::auth::quote;
         let (rule, settled, whole) = (quote(&self.rule), quote(&self.settled), quote(&self.whole));
