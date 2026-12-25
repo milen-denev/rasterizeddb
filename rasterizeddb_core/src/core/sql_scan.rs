@@ -3059,6 +3059,16 @@ pub fn derived_column_lists(sql: &str) -> Option<String> {
         if !ok {
             continue;
         }
+        // `ORDER BY` and `GROUP BY` name the query's own columns, not those of
+        // the list: read from it, where they name one of either.
+        let clauses = ["GROUP", "ORDER"].iter().filter_map(|k| find_keyword(body, k, list_start)).min().map_or("", |at| &body[at..]);
+        if let Some(read) = named_from(body, list_start + lead, list_end, &items, &names, [&select_list[..lead], clauses]) {
+            // (With the lists of the derived tables in it.)
+            edits.push((body_at, close, derived_column_lists(&read).unwrap_or(read)));
+            edits.push((clause_at, list_close + 1, format!("AS {alias}")));
+            i = close;
+            continue;
+        }
         let items_at = body_at + list_start + lead;
         let gap = if list_end < body.len() { " " } else { "" };
         edits.push((items_at, body_at + list_end, format!("{}{gap}", renamed.join(", "))));
@@ -3080,6 +3090,55 @@ pub fn derived_column_lists(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// The query `body`, whose list `items` ends at `list_end`, read by a select
+/// that gives its first columns the `names`; `None` unless one of `clauses`
+/// names a column that is called otherwise after than before.
+fn named_from(body: &str, list_at: usize, list_end: usize, items: &[&str], names: &[&str], clauses: [&str; 2]) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, tokens_spanned};
+    if clauses.iter().all(|c| c.trim().is_empty()) {
+        return None;
+    }
+    // Each name as it stands between quotes.
+    let quoted = |name: &str| if name.starts_with('"') { name.to_string() } else { format!("\"{}\"", name.to_ascii_lowercase()) };
+    let label = |item: &str| {
+        let label = crate::core::rql::cte::item_label(item)?;
+        let item = item.trim_end();
+        let own = format!("\"{label}\"");
+        Some(if item.ends_with(&own) { own } else { quoted(&label) })
+    };
+    let labels: Vec<Option<String>> = items.iter().map(|item| label(item)).collect();
+    let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    let changed: Vec<&String> =
+        labels.iter().zip(&names).filter(|(label, name)| label.as_ref() != Some(*name)).flat_map(|(label, name)| label.iter().chain([name])).collect();
+    let named = |text: &str| {
+        let (toks, spans) = tokens_spanned(text);
+        (0..toks.len()).any(|i| {
+            matches!(toks[i], Tok::Word { .. })
+                && !(i > 0 && toks[i - 1] == Tok::Punct('.'))
+                && changed.contains(&&quoted(&text[spans[i].clone()]))
+        })
+    };
+    if !clauses.iter().any(|c| named(c)) {
+        return None;
+    }
+    let (mut own, mut read) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+    for (n, item) in items.iter().enumerate() {
+        let item = item.trim();
+        // (Of two of one name neither can be read.)
+        if item == "*" || item.ends_with(".*") || labels[n].is_some() && labels[..n].contains(&labels[n]) {
+            return None;
+        }
+        let label = labels[n].clone().unwrap_or_else(|| format!("__u{n}"));
+        own.push(if labels[n].is_some() { item.to_string() } else { format!("{item} AS {label}") });
+        read.push(match names.get(n) {
+            Some(name) => format!("__r.{label} AS {name}"),
+            None => format!("__r.{label}"),
+        });
+    }
+    let gap = if list_end < body.len() { " " } else { "" };
+    Some(format!("SELECT {} FROM ({}{}{gap}{}) AS __r", read.join(", "), &body[..list_at], own.join(", "), &body[list_end..]))
 }
 
 /// A select item without its alias when it ends in one written without
@@ -10836,6 +10895,16 @@ mod derived_column_list_tests {
                 "SELECT * FROM (SELECT x IS NULL, CASE WHEN a THEN 1 END FROM t) AS z(n, c)",
                 "SELECT * FROM (SELECT x IS NULL AS n, CASE WHEN a THEN 1 END AS c FROM t) AS z",
             ),
+            // A clause names the query's own columns.
+            (
+                "SELECT * FROM (SELECT id AS a, n AS b FROM t ORDER BY a LIMIT 1) AS r(b, a)",
+                "SELECT * FROM (SELECT __r.\"a\" AS \"b\", __r.\"b\" AS \"a\" FROM (SELECT id AS a, n AS b FROM t ORDER BY a LIMIT 1) AS __r) AS r",
+            ),
+            (
+                "SELECT * FROM (SELECT id, n + 1 FROM t ORDER BY n) AS r(n)",
+                "SELECT * FROM (SELECT __r.\"id\" AS \"n\", __r.__u1 FROM (SELECT id, n + 1 AS __u1 FROM t ORDER BY n) AS __r) AS r",
+            ),
+            ("SELECT * FROM (SELECT id FROM t ORDER BY n) AS r(x)", "SELECT * FROM (SELECT id AS x FROM t ORDER BY n) AS r"),
         ];
         for (sql, want) in cases {
             assert_eq!(derived_column_lists(sql).as_deref(), Some(want), "{sql}");

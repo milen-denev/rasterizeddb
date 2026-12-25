@@ -195,9 +195,21 @@ fn held(text: &Text<'_>, at: usize) -> Held {
     }
     match (from, whole && !named) {
         (false, _) => Held::Nothing,
-        (true, false) => Held::Calls,
-        (true, true) => Held::All,
+        (true, false) if named || !reads_unnamed(text) => Held::Calls,
+        (true, _) => Held::All,
     }
+}
+
+/// Whether the statement reads a column by the name of one that has none.
+fn reads_unnamed(text: &Text<'_>) -> bool {
+    text.sql.contains("\"?column?")
+        && (0..text.t.len()).any(|i| text.kind(i) == Some(Kind::Quoted) && text.text(i).starts_with("\"?column?") && !(i > 0 && text.is(i - 1, "AS")))
+}
+
+/// `sql` with a name for each column it reads by the name of one that has
+/// none.
+pub(crate) fn with_unnamed(sql: String) -> String {
+    if sql.contains("\"?column?") { rewrite(&sql).unwrap_or(sql) } else { sql }
 }
 
 /// Whether the item in `l..h` is a number, `NULL`, `TRUE` or `FALSE`.
@@ -257,7 +269,11 @@ fn names_apart(text: &Text<'_>, items: &[(usize, usize)], query: (usize, usize),
     let may_yield = |l: usize, h: usize| h > l && (text.text(h - 1) == "]" || is_subquery(text, l, h) || zoned(l, h));
     let mut called: Vec<Option<String>> =
         items.iter().map(|&(l, h)| if own && h > l { clause_name(text, l, h) } else { None }).collect();
-    let mut constant: Vec<bool> = items.iter().map(|&(l, h)| own && h > l && is_constant(text, l, h)).collect();
+    // Of a statement that reads `"?column?"`, whatever else has no name too.
+    let unnamed = |l: usize, h: usize| !is_star(l, h) && crate::core::rql::cte::item_label(text.span(l, h)).is_none();
+    let read = own && reads_unnamed(text);
+    let mut constant: Vec<bool> =
+        items.iter().map(|&(l, h)| own && h > l && (is_constant(text, l, h) || read && unnamed(l, h))).collect();
     if constant.contains(&true) || called.iter().any(Option::is_some) {
         let held = held(text, query.0);
         if held != Held::All {
@@ -464,6 +480,16 @@ mod tests {
         ] {
             check(sql, "(as written)");
         }
+    }
+
+    #[test]
+    fn a_column_with_no_name_is_read_by_the_one_it_shows() {
+        check("SELECT \"?column?\" FROM (SELECT 1) s", "SELECT \"?column?\" FROM (SELECT 1 AS \"?column?\") s");
+        check(
+            "SELECT s.\"?column?\" + 1 FROM (SELECT id + 1, 2 AS b FROM a UNION SELECT 1, 2) s",
+            "SELECT s.\"?column?\" + 1 FROM (SELECT id + 1 AS \"?column?\", 2 AS b FROM a UNION SELECT 1, 2) s",
+        );
+        check("SELECT s.x AS \"?column?\" FROM (SELECT id + 1, 2 AS x FROM a) s", "(as written)");
     }
 
     #[test]

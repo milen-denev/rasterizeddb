@@ -53,3 +53,37 @@ async fn a_temporary_table_is_back_after_the_block_that_replaced_it() {
     ])
     .await;
 }
+
+/// ORDER BY and GROUP BY in a derived table name its own query's columns, not
+/// its column list's, and a column with no name is read as "?column?".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_are_those_of_the_query_that_has_them() {
+    agree(&[
+        ("create table t(id int, n int, a int)", &[]),
+        ("insert into t values (1, 30, 7), (2, 20, 5), (3, 10, 6)", &[]),
+        ("select * from (select id as a, n as b from t order by a desc limit 1) as r(b, a)", &["3,10"]),
+        ("select * from (select id a from t union select 9 order by a desc limit 2) as r(b)", &["9", "3"]),
+        ("select * from (select n / 20 as k, count(*) as c from t group by k order by k) as r(x, y)", &["0,1", "1,2"]),
+        ("select * from (select n / 20 as k, count(*) as c from t group by k order by c, k desc) as r(k, c)", &["0,1", "1,2"]),
+        ("select * from (select id from t order by n) as r(n)", &["3", "2", "1"]),
+        ("select * from (select id, n from t order by n + id) as r(n, id)", &["3,10", "2,20", "1,30"]),
+        ("select * from (select distinct on (a) n / 20 as a, id from t order by a, id) as r(x, y)", &["0,3", "1,1"]),
+        ("select r.x, s.y from (select id as k from t order by k desc limit 2) as r(x), (select k as q from (select n as p from t order by p limit 1) as i(k) order by q) as s(y) order by 1", &["2,10", "3,10"]),
+        ("select \"?column?\" from (select 1) as s", &["1"]),
+        ("select \"?column?\" + 1 from (select id * 2 from t where id = 2) as s", &["5"]),
+        ("select x.\"?column?\" from (select 1 union select 2) x order by 1", &["1", "2"]),
+        ("create view q1(a) as select 1", &[]),
+        ("select * from q1", &["1"]),
+        ("select a + 1 from q1 where a = 1", &["2"]),
+        ("create view q2(a) as select id + 1 from t", &[]),
+        ("select sum(a) from q2", &["9"]),
+        ("create view q3(a, b) as select 1, id from t union select 2, 3 order by 2, 1", &[]),
+        ("select * from q3 where a = 2", &["2,3"]),
+        ("alter view q1 rename column a to z", &[]),
+        ("select z from q1", &["1"]),
+        ("create view q4 as select 5", &[]),
+        ("alter view q4 rename column \"?column?\" to v", &[]),
+        ("select v from q4", &["5"]),
+    ])
+    .await;
+}
