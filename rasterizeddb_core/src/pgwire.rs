@@ -11005,6 +11005,9 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
     } else if message.starts_with("column reference \"") && message.ends_with("\" is ambiguous") {
         // A bare name more than one relation has.
         "42702"
+    } else if message.starts_with("relation \"") && message.ends_with("\" does not exist") {
+        // A computed `::regclass` of no relation's name.
+        "42P01"
     } else if (message.starts_with("function ") && message.ends_with(") does not exist"))
         || (message.starts_with("operator does not exist: ") && message.contains("character"))
     {

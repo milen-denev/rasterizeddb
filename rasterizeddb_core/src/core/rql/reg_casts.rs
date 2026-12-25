@@ -543,7 +543,7 @@ fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<
 /// (`'t'::regclass AS c`). A named item of a subquery is read by what is
 /// around it, as the oid, and so is a branch of a set operation, and a
 /// statement of a function's body (`WHERE oid = r.c` over its record).
-fn put_out(sql: &str, start: usize, end: usize) -> bool {
+pub(crate) fn put_out(sql: &str, start: usize, end: usize) -> bool {
     if crate::core::sql_scan::whole_select_item(sql, start, end) {
         return !in_a_compared_query(sql, start);
     }

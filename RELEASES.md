@@ -167,6 +167,8 @@ This release keeps the databases of different customers on one server further ap
 - `CREATE TABLE … AS` keeps `regclass`, `regtype` and their kin when they are read from the catalogue (`SELECT oid::regclass FROM pg_class`) or grouped by, and names a column of `5::oid` `oid`; `oid::regclass::oid` works over the catalogue.
 - A view that joins `pg_class` or another catalogue is described without asking for its own columns again (54001 before).
 - A text column cast to `regtype` gives the type's own name: `'int4'` is `integer`.
+- A `regclass` made of a text the query computes (`('a' || n)::regclass`) is shown as the relation's name, where it was its number, and one that names no relation is refused (42P01).
+- A PL/pgSQL function that returns `regclass`, `regtype` or one of their kin, or rows of them, can be called; it was refused with "cast to 'regclass' is not supported yet".
 
 ### Functions a table calls
 

@@ -7159,8 +7159,30 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
             text = marked;
             continue;
         }
-        let replacement = format!("{function}({operand})");
-        text = format!("{}{}{}", &text[..start], replacement, &text[close + 3 + target.len()..]);
+        let end = close + 3 + target.len();
+        // Where the row shows it, or a text is made of it, it is the name.
+        // (The keys of a grouped query are written as its items are.)
+        let rest = text[end..].trim_start();
+        let as_text = rest
+            .strip_prefix("::")
+            .map(str::trim_start)
+            .and_then(|ty| ["text", "varchar", "name"].into_iter().find(|w| starts_with_keyword(ty, w)).map(|w| text.len() - ty.len() + w.len()));
+        let shown = (as_text.is_some()
+            || rest.starts_with("||")
+            || text[..start].trim_end().ends_with("||")
+            || crate::core::rql::reg_casts::put_out(&text, start, end))
+            && !contains_ignore_ascii_case(&text, b"group by");
+        let replacement = match function {
+            "rdb_regclass" if shown => format!("__regclass_name(rdb_regclass({operand}, true))"),
+            _ => format!("{function}({operand})"),
+        };
+        // It keeps the name PostgreSQL gives the item.
+        let item_end = as_text.unwrap_or(end);
+        let label = match whole_select_item(&text, start, item_end) {
+            true => format!(" AS {}", crate::core::rql::views::quote_ident(&crate::core::rql::distinct_on::figure_name(&text[start..item_end]))),
+            false => String::new(),
+        };
+        text = format!("{}{}{}{label}{}", &text[..start], replacement, &text[end..item_end], &text[item_end..]);
         changed = true;
     }
     let text = text.replace('\u{1}', "");
@@ -10016,6 +10038,7 @@ mod tests {
             computed_reg_casts(r#"SELECT ('"' || s || '"."' || n || '"')::"regtype" AS t, x::regclass FROM v"#).as_deref(),
             Some(r#"SELECT rdb_regtype(('"' || s || '"."' || n || '"')) AS t, x::regclass FROM v"#)
         );
+        assert_eq!(computed_reg_casts("SELECT ('a' || n)::regclass FROM v").as_deref(), Some("SELECT __regclass_name(rdb_regclass(('a' || n), true)) AS \"regclass\" FROM v"));
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
     }

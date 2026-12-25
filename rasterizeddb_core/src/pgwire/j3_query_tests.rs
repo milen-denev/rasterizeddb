@@ -363,3 +363,37 @@ async fn a_table_made_of_object_identifiers() {
     )
     .await;
 }
+
+/// A `regclass` worked out of a text, or returned by a function that is run,
+/// is shown as its name, as PostgreSQL 18 shows it.
+#[tokio::test]
+async fn object_identifiers_that_are_computed_are_shown_by_name() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TABLE rr1 (id int)",
+        "INSERT INTO rr1 VALUES (1)",
+        "CREATE FUNCTION k1() RETURNS TABLE(c regclass, t regtype) LANGUAGE plpgsql AS $$ BEGIN c := 'rr1'; t := 'int4'; RETURN NEXT; \
+         RETURN QUERY SELECT 'rr1'::regclass, 'text'::regtype; END $$",
+        "CREATE FUNCTION k2() RETURNS regclass LANGUAGE plpgsql AS $$ DECLARE n int := 0; BEGIN FOR i IN 1..2 LOOP n := n + 1; END LOOP; \
+         RETURN 'rr1'::regclass; END $$",
+        "CREATE FUNCTION k3() RETURNS SETOF regproc LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 'now'::regproc; RETURN QUERY SELECT 'now'::regproc; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT ('rr' || id)::regclass FROM rr1", &["rr1"]),
+            ("SELECT ('rr' || id)::regclass::text FROM rr1", &["rr1"]),
+            ("SELECT 'a ' || ('rr' || id)::regclass FROM rr1", &["a rr1"]),
+            ("SELECT id FROM rr1 WHERE ('rr' || id)::regclass = 'rr1'::regclass", &["1"]),
+            ("SELECT * FROM k1()", &["rr1,integer", "rr1,text"]),
+            ("SELECT c::text FROM k1()", &["rr1", "rr1"]),
+            ("SELECT k2()", &["rr1"]),
+            ("SELECT * FROM k3()", &["now", "now"]),
+        ],
+    )
+    .await;
+    all_refused(&db, &mut s, &[("SELECT ('nosuch' || id)::regclass FROM rr1", "42P01", "relation \"nosuch1\" does not exist")]).await;
+}
