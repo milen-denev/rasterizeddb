@@ -809,6 +809,14 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if dp::generated_key(database, &name, std::slice::from_ref(key)).is_some() {
                     return Ok(Err(refuse("42P17", format!("cannot use generated column in partition key: \"{key}\" is a generated column"))));
                 }
+                // The bounds are compared by the values' bytes, which would
+                // part values that are equal under the collation.
+                if !crate::core::rql::collation::of(&column.name, &schema.fields).is_binary() {
+                    return Ok(Err(refuse(
+                        "0A000",
+                        format!("a partition key over column \"{key}\" is not supported with a case-insensitive collation yet"),
+                    )));
+                }
                 let Some(kind) = Kind::of(column) else {
                     return Ok(Err(refuse(
                         "0A000",
@@ -2422,6 +2430,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             // Its rows were placed without the value (a table made before
             // such a key was refused): they may be in any partition.
             if loaded.generated_key(c.column.as_str()) {
+                return None;
+            }
+            // Nor does its bytes' place say where its equals are.
+            if !crate::core::rql::collation::of(&c.column, &loaded.schema.fields).is_binary() {
                 return None;
             }
             if !(kind.ordered() || c.op == "=") {

@@ -214,6 +214,15 @@ async fn a_generated_column_is_no_partition_key() {
         assert!(e.contains("42P17") && e.contains("cannot use generated column in partition key"), "{sql}: {e}");
         assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname = 'q'").await, "0", "{sql}");
     }
+    // Nor is one whose equal values have other bytes.
+    for sql in [
+        "CREATE TABLE q (a INT, n TEXT COLLATE rdb_ci) PARTITION BY LIST (n)",
+        "CREATE ANALYTICS TABLE q (ts TIMESTAMPTZ NOT NULL, n TEXT COLLATE rdb_ci) WITH (partition_by = 'n')",
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("case-insensitive collation"), "{sql}: {e}");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname = 'q'").await, "0", "{sql}");
+    }
     // Any other column may be one.
     ok(&db, &mut s, "CREATE TABLE q (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a)").await;
     ok(&db, &mut s, "CREATE TABLE q_1 PARTITION OF q FOR VALUES FROM (0) TO (10)").await;
@@ -221,6 +230,15 @@ async fn a_generated_column_is_no_partition_key() {
     ok(&db, &mut s, "INSERT INTO q (a) VALUES (5), (15)").await;
     assert_eq!(lines(&db, &mut s, "SELECT a, b FROM q WHERE a = 15").await, "15|30");
     assert_eq!(lines(&db, &mut s, "SELECT a, b FROM q_1").await, "5|10");
+
+    // One made before a case-insensitive key was refused finds its rows.
+    let table = "CREATE TABLE spelt (a INT, n TEXT COLLATE rdb_ci)";
+    ok(&db, &mut s, table).await;
+    store_parent(&db, "spelt", Strategy::List, &["n".to_string()], &[table.to_string()], None, None).await.unwrap();
+    ok(&db, &mut s, "CREATE TABLE spelt_1 PARTITION OF spelt FOR VALUES IN ('ab')").await;
+    ok(&db, &mut s, "CREATE TABLE spelt_d PARTITION OF spelt DEFAULT").await;
+    ok(&db, &mut s, "INSERT INTO spelt VALUES (1, 'ab'), (2, 'AB')").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM spelt WHERE n = 'Ab'").await, "2");
 
     // One made before that was refused, whose rows are in its default
     // partition: read, not looked for where the key says.
