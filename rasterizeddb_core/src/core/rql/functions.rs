@@ -44,6 +44,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::rql::call_scope::{self, Bound, Scope, Taken};
+use crate::core::rql::views::{ViewDef, ViewKind};
 
 /// The system table routines are kept in.
 pub const FUNCTION_TABLE: &str = "__rdb_functions";
@@ -696,7 +697,7 @@ struct Call {
 const OF_ITS_WRITER: &str = "_of_its_writer";
 
 /// A call's name without [`OF_ITS_WRITER`], and whether it had it.
-fn unmarked(name: &str) -> (&str, bool) {
+pub(crate) fn unmarked(name: &str) -> (&str, bool) {
     match name.strip_suffix(OF_ITS_WRITER) {
         Some(plain) if !plain.is_empty() => (plain, true),
         _ => (name, false),
@@ -744,7 +745,17 @@ async fn may_be_either(database: &Arc<Database>, sql: &str) -> bool {
 /// a superuser (module comment), or that is written `public.f(…)`; `None`
 /// when there is none.
 pub(crate) async fn marked_for(database: &Arc<Database>, sql: &str, writers: &[String], tx: Option<TxId>) -> Result<Option<String>, String> {
-    if writers.is_empty() || !may_call_a_routine(database, sql).await {
+    match writers.is_empty() {
+        true => Ok(None),
+        false => marked_of(database, sql, writers, tx).await,
+    }
+}
+
+/// [`marked_for`] of a text without its marks, which may have no writer that
+/// is known: the calls of what every role calls by such a name, and of
+/// `public.f(…)`, are marked all the same.
+async fn marked_of(database: &Arc<Database>, sql: &str, writers: &[String], tx: Option<TxId>) -> Result<Option<String>, String> {
+    if !may_call_a_routine(database, sql).await {
         return Ok(None);
     }
     let calls = calls_in(sql, &|n: &str| database.functions.names.contains_key(n) && is_engines(n));
@@ -765,6 +776,22 @@ pub(crate) async fn marked_for(database: &Arc<Database>, sql: &str, writers: &[S
         }
     }
     Ok((!put.is_empty()).then(|| with_put_in(sql, put)))
+}
+
+/// `routine` with the marks of [`marked_for`] in its body, which its owner
+/// wrote, and `callers` where it runs as who calls it; `None` where there are
+/// none.
+async fn body_of_its_writers(database: &Arc<Database>, routine: &Routine, callers: &[String], tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
+    if routine.language == crate::core::js::LANGUAGE || !may_be_either(database, &routine.body).await {
+        return Ok(None);
+    }
+    let rows = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
+    let key = crate::core::rql::routine_rights::key_for(&rows, routine);
+    let owner = crate::core::rql::privileges::owner_of(&rows, &key).map(str::to_string);
+    let callers: &[String] = if crate::core::rql::privileges::is_definer(&rows, &key) { &[] } else { callers };
+    let names: Vec<String> = owner.into_iter().chain(callers.iter().cloned()).collect();
+    let marked = Box::pin(marked_of(database, &routine.body, &names, tx)).await.map_err(|e| ("XX000", e))?;
+    Ok(marked.map(|body| Routine { body, ..routine.clone() }))
 }
 
 /// [`marked_for`] of `text`, the query of the view `name` or a
@@ -907,11 +934,13 @@ const SEQUENCE_CALLS: [&str; 3] = ["nextval", "currval", "setval"];
 /// `body`, that of a function whose sequence calls are another's than the
 /// caller's, with `mark` (`sequence_rights::Asked::lend`) on each: after its
 /// arguments, and after the name of each routine called (`names`), whose own
-/// body [`inline_calls`] marks in turn.
-pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -> String {
+/// body [`inline_calls`] marks in turn. A routine's rows and its column go by
+/// its own name all the same. Without `sequences`, only the routines are
+/// marked.
+pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool, sequences: bool) -> String {
     use crate::core::rql::sequence_rights::LENT;
     let mut put: Vec<(usize, String)> = Vec::new();
-    for call in calls_in(body, &|n| SEQUENCE_CALLS.contains(&n)) {
+    for call in calls_in(body, &|n| sequences && SEQUENCE_CALLS.contains(&n)) {
         let called = match (call.name.as_str(), call.args.len()) {
             ("nextval" | "currval", 1) | ("setval", 3) => "",
             ("setval", 2) => ", true",
@@ -919,7 +948,12 @@ pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -
         };
         put.push((call.span.end - 1, format!("{called}, '{LENT}{mark}'")));
     }
+    let rows = crate::core::rql::lock_set::function_references(body);
+    let query = !["BEGIN", "DECLARE"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(body.trim_start(), word));
     for call in calls_in(body, &|n| !SEQUENCE_CALLS.contains(&n) && names(n)) {
+        if rows.iter().any(|r| r.span.start == call.span.start && !r.aliased) || (query && bare_select_item(body, &call.span)) {
+            put.push((call.span.end, format!(" AS {}", crate::core::rql::views::quote_ident(unmarked(&call.name).0))));
+        }
         put.push((name_end(body, &call), format!("{LENT}{mark}")));
     }
     with_put_in(body, put)
@@ -1437,39 +1471,180 @@ fn plpgsql_return_expression(body: &str) -> Option<String> {
     Some(inner[7..].trim().to_string())
 }
 
-/// The arguments of `call`, written in `text`, as `routine`'s body takes
-/// them ([`Scope::bind`]), when that reads a relation of its own: put into
-/// that body's query, `k` in `cat_name(cat)` was read as the body's own
-/// `cats.cat` rather than the calling row's value, and `f(secret)` as a
-/// column of a table that only the function may read. `scope` is `text` as
-/// read for a call before, and `views` the columns of the views met so far.
+/// `call`'s arguments with each bare column of the statement's relation
+/// qualified by it, when `routine`'s body reads a relation of its own: put
+/// into that body's query, `k` in `cat_name(cat)` was read as the body's
+/// own `cats.cat` rather than the calling row's value, and every row got the
+/// first one's answer. A call is passed values, as in PostgreSQL. With more
+/// than one relation in the statement, an argument naming a column of one
+/// of them bare is refused rather than guessed at.
+fn outer_qualified_args(database: &Arc<Database>, text: &str, call: &Call, routine: &Routine) -> Result<Vec<String>, Refusal> {
+    if !routine.body.to_ascii_lowercase().contains("from") || routine.language == crate::core::js::LANGUAGE {
+        return Ok(call.args.clone());
+    }
+    let refs: Vec<_> = crate::core::rql::lock_set::relation_references(text)
+        .into_iter()
+        .filter(|r| !(call.span.start <= r.span.start && r.span.end <= call.span.end))
+        .collect();
+    let columns_of = |name: &str| -> Vec<String> {
+        database
+            .schema_view(name)
+            .map(|v| v.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.to_ascii_lowercase()).collect())
+            .unwrap_or_default()
+    };
+    if refs.len() == 1 {
+        let r = &refs[0];
+        let qualifier = if r.aliased { alias_after(text, r.span.end) } else { r.name.clone() };
+        let columns = columns_of(&r.name);
+        if qualifier.is_empty() || columns.is_empty() {
+            return Ok(call.args.clone());
+        }
+        let quoted = crate::core::rql::views::quote_ident(&qualifier);
+        return Ok(call.args.iter().map(|a| qualify_bare(a, &columns, &quoted)).collect());
+    }
+    let columns: Vec<String> = refs.iter().flat_map(|r| columns_of(&r.name)).collect();
+    if call.args.iter().any(|a| qualify_bare(a, &columns, "\u{0}") != *a) {
+        return Err((
+            "0A000",
+            format!(
+                "function {}: an argument names a column without its table, and the function's body reads a \
+                 table of its own; qualify the column (t.col)",
+                routine.name
+            ),
+        ));
+    }
+    Ok(call.args.clone())
+}
+
+/// `arg` with each bare word in `columns` (outside literals and quoted
+/// names, not a part of a qualified name, not a call) written `q.word`.
+fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
+    let bytes = arg.as_bytes();
+    let mut out = String::with_capacity(arg.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let end = crate::core::sql_scan::string_literal_end(bytes, i, false);
+            out.push_str(&arg[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+            out.push_str(&arg[i..end]);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$') {
+                j += 1;
+            }
+            let word = arg[i..j].to_ascii_lowercase();
+            let after_dot = i > 0 && bytes[i - 1] == b'.';
+            let before = arg[j..].trim_start();
+            let cast_type = i >= 2 && &bytes[i - 2..i] == b"::";
+            if !after_dot && !before.starts_with('.') && !before.starts_with('(') && !cast_type && columns.contains(&word) {
+                out.push_str(q);
+                out.push('.');
+            }
+            out.push_str(&arg[i..j]);
+            i = j;
+            continue;
+        }
+        let ch = arg[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The arguments of `call`, written in `text`, as the body of `routine` takes
+/// them, which reads with rights the caller has not ([`Scope::bind`]): put
+/// into it, `f(secret)` read the column of a table that only the function may
+/// read. `None` where they can be put in as those of any call are. `scope` is
+/// `text` as read for a call before, `views` are the views met so far,
+/// `writers` the roles whose text the statement is, and `named` gives the
+/// routine that a word calls and whether the call is in another's body.
+#[allow(clippy::too_many_arguments)]
 async fn bound_arguments<'t>(
     database: &Arc<Database>,
     text: &'t str,
     scope: &mut Option<Scope<'t>>,
-    views: &mut std::collections::HashMap<String, Vec<String>>,
+    views: &mut std::collections::HashMap<String, ViewDef>,
     call: &Call,
     routine: &Routine,
+    writers: &[String],
+    named: &(dyn Fn(&str) -> Option<(String, bool)> + Sync),
     tx: Option<TxId>,
-) -> Result<Bound, Refusal> {
-    let as_given = || Bound { args: call.args.clone(), ..Bound::default() };
+) -> Result<Option<Bound>, Refusal> {
     let names = |a: &String| a.bytes().any(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'"' || b >= 0x80);
     // (One that no call can put in is refused by `call_text`.)
-    let Some(body) = query_put_in(routine).filter(|_| call.args.iter().any(names)) else { return Ok(as_given()) };
-    let mut unread = call_scope::relations_of(std::iter::once(body.as_str()));
+    let Some(body) = query_put_in(routine).filter(|_| call.args.iter().any(names)) else { return Ok(None) };
+    // (The names are read before what an argument reads is looked for in them.)
+    crate::core::rql::views::may_name_a_view(database, text).await;
+    let mut unread = call_scope::views_of(&body);
     if scope.is_none() {
-        unread.extend(call_scope::relations_of(std::iter::once(text)));
+        unread.extend(call_scope::views_of(text));
     }
     let unread: Vec<String> = unread.into_iter().filter(|n| !views.contains_key(n) && database.views.contains(n)).collect();
     if !unread.is_empty() {
         let found = crate::core::rql::views::views_among(database, &unread, tx).await.map_err(|e| ("XX000", e))?;
-        views.extend(found.into_iter().map(|v| (v.name, v.columns)));
+        views.extend(found.into_iter().map(|v| (v.name.clone(), v)));
+    }
+    // What the arguments bring in by name: the bodies of the functions they
+    // call and the queries of the views they read, and what those do. Each as
+    // it is put in: a name the engine answers is its writer's own function
+    // there, or the engine's, which brings nothing. (`true` for the text that
+    // the statement's writers run as themselves.)
+    let mut brought: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, usize, bool)> = std::collections::HashSet::new();
+    let mut waiting: Vec<(String, bool)> = call.args.iter().map(|arg| (arg.clone(), true)).collect();
+    while let Some((text, theirs)) = waiting.pop() {
+        let found = calls_in(&text, &|n| named(n).is_some());
+        let found = Box::pin(of_routines(database, found, tx)).await?;
+        let called: Vec<(String, usize, bool)> = found
+            .into_iter()
+            .filter_map(|c| named(&c.name).map(|(name, lent)| (name, c.args.len(), theirs && !lent)))
+            .collect();
+        for (name, args, theirs) in called {
+            if !seen.insert((name.clone(), args, theirs)) {
+                continue;
+            }
+            let routines = load(database, Some(&name), tx).await.map_err(|e| ("XX000", e))?;
+            let Some(routine) = called_one(&routines, args) else { continue };
+            let rows = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
+            let definer = crate::core::rql::privileges::is_definer(&rows, &crate::core::rql::routine_rights::key_for(&rows, routine));
+            let callers: &[String] = if theirs { writers } else { &[] };
+            let of_writers = body_of_its_writers(database, routine, callers, tx).await?;
+            if let Some(body) = query_put_in(of_writers.as_ref().unwrap_or(routine)) {
+                brought.push(body.clone());
+                waiting.push((body, theirs && !definer));
+            }
+        }
+        for name in call_scope::views_of(&text) {
+            if !database.views.contains(&name) || !seen.insert((name.clone(), usize::MAX, false)) {
+                continue;
+            }
+            for view in crate::core::rql::views::views_among(database, &[name], tx).await.map_err(|e| ("XX000", e))? {
+                if view.kind != ViewKind::Materialized {
+                    let query = Box::pin(marked_for_relation(database, view.definition.clone(), &view.name, tx)).await.map_err(|e| ("XX000", e))?;
+                    brought.push(query.clone());
+                    waiting.push((query, false));
+                }
+                views.insert(view.name.clone(), view);
+            }
+        }
     }
     let columns = |name: &str| -> Option<Vec<String>> {
-        if let Some(columns) = views.get(name).filter(|columns| !columns.is_empty()) {
-            return Some(columns.clone());
+        if let Some(view) = views.get(name).filter(|view| !view.columns.is_empty()) {
+            return Some(view.columns.clone());
         }
-        let view = database.schema_view(name)?;
+        let Some(view) = database.schema_view(name) else {
+            let columns = crate::core::rql::catalog_views::columns_of(&name.to_ascii_lowercase())?;
+            return Some(columns.iter().map(|(name, _)| name.to_string()).collect());
+        };
         // In the order an alias names them; those of the engine's own last.
         let mut fields: Vec<_> = view.schema().fields.iter().filter(|f| !f.is_deleted).collect();
         fields.sort_by_key(|f| (crate::core::rql::nullable::is_hidden(&f.name), f.write_order));
@@ -1478,10 +1653,17 @@ async fn bound_arguments<'t>(
     };
     let body = Scope::read(&body, &columns);
     if !body.reads() {
-        return Ok(as_given());
+        return Ok(None);
+    }
+    // A word there that nothing around it answers for (`AS 'SELECT secret'`,
+    // a view's column since renamed) would be the body's as well, and so may
+    // one that something there only may have.
+    for query in &brought {
+        let query = format!("({query})");
+        Scope::read(&query, &columns).bind(&routine.name, &(0..0), &[(0, query.as_str())], &body, true)?;
     }
     let args: Vec<(usize, &str)> = call.at.iter().copied().zip(call.args.iter().map(String::as_str)).collect();
-    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body)
+    scope.get_or_insert_with(|| Scope::read(text, &columns)).bind(&routine.name, &call.span, &args, &body, false)
 }
 
 /// `body` with its strings in the standard form and no comments, as the text
@@ -1748,28 +1930,33 @@ pub async fn inline_calls(
     invokers_only: bool,
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
-    inline_marked(database, sql, tx, role, invokers_only, None, writers).await
+    inline_marked(database, sql, tx, role, invokers_only, None, None, writers).await
 }
 
-/// [`inline_calls`] of every function a statement calls, for running it: the
-/// sequences a `SECURITY DEFINER` function's body takes values from are its
-/// owner's to ask about (`asked`, the statement's).
+/// [`inline_calls`] of every function a statement calls, for `caller` (`None`:
+/// a superuser). What a `SECURITY DEFINER` function's body reads with its
+/// owner's rights is not the caller's to name in an argument
+/// ([`bound_arguments`]), and the sequences it takes values from are its
+/// owner's to ask about (`asked`, the statement's, where it is run).
 pub(crate) async fn inline_as_owners(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
+    caller: Option<&str>,
     asked: Option<&crate::core::rql::sequence_rights::Asked>,
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
-    inline_marked(database, sql, tx, None, false, asked, writers).await
+    inline_marked(database, sql, tx, None, false, caller, asked, writers).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn inline_marked(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
     role: Option<&str>,
     invokers_only: bool,
+    caller: Option<&str>,
     asked: Option<&crate::core::rql::sequence_rights::Asked>,
     writers: &[String],
 ) -> Result<Option<String>, Refusal> {
@@ -1779,19 +1966,29 @@ async fn inline_marked(
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     let mut cache: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
-    let mut views: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut views: std::collections::HashMap<String, ViewDef> = std::collections::HashMap::new();
     let marked = Box::pin(marked_for(database, sql, writers, tx)).await.map_err(|e| ("XX000", e))?;
     let mut changed = marked.is_some();
     let mut text = marked.unwrap_or_else(|| sql.to_string());
+    // Whose each body is that is put in: by the statement's marks, or by some
+    // that are read here alone.
+    let own_marks = (asked.is_none() && caller.is_some())
+        .then(|| crate::core::rql::sequence_rights::Asked::of(database, caller.unwrap_or_default(), Vec::new()));
+    let marks = asked.or(own_marks.as_deref());
     for _ in 0..MAX_DEPTH {
         // A name with a mark on it is the function's, called in a body whose
         // calls are another's ([`lent_calls`]).
         let marked = |n: &str| -> Option<(String, String)> {
             let (name, mark) = n.rsplit_once(LENT)?;
-            asked?.lent(mark).then(|| (name.to_string(), mark.to_string()))
+            marks?.lent(mark).then(|| (name.to_string(), mark.to_string()))
         };
         let plain = |n: &str| is_known(database, n);
         let known = |n: &str| plain(n) || marked(n).is_some();
+        // The routine of a call's name, and whether it has such a mark.
+        let named = |n: &str| -> Option<(String, bool)> {
+            let (name, lent) = marked(n).map(|(name, _)| (name, true)).or_else(|| plain(n).then(|| (n.to_string(), false)))?;
+            Some((unmarked(&name).0.to_string(), lent))
+        };
         let found = calls_in(&text, &known);
         let found = Box::pin(of_routines(database, found, tx)).await?;
         // The outermost calls this pass: one inside another's arguments is
@@ -1814,7 +2011,7 @@ async fn inline_marked(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        // The words of the bodies put in.
+        // The relations read by the bodies put in with their owner's rights.
         let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut scope: Option<Scope<'_>> = None;
         for (call, mark) in &calls {
@@ -1824,8 +2021,14 @@ async fn inline_marked(
             }
             let routines = &cache[&call.name];
             // (One of the engine's names is here for a routine it is a call of.)
-            let Some(routine) = called_one(routines, call.args.len()) else { continue };
-            if role.is_some() || invokers_only || asked.is_some() {
+            let Some(routine) = called_one(routines, call.args.len()) else {
+                // (No function's: its error is to name it as it was written.)
+                if let Some(mark) = mark {
+                    replaced.push((call.span.clone(), text[call.span.clone()].replacen(&format!("{LENT}{mark}"), "", 1)));
+                }
+                continue;
+            };
+            if role.is_some() || invokers_only || marks.is_some() {
                 if acl.is_none() {
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
                 }
@@ -1842,53 +2045,48 @@ async fn inline_marked(
             }
             // Its body's calls are its owner's, or those of who the body that
             // calls it runs as.
-            let mark = match asked {
-                Some(asked) if crate::core::rql::privileges::is_definer(rows, &key) => {
+            let callers: &[String] = if mark.is_some() { &[] } else { writers };
+            let mark = match marks {
+                Some(marks) if crate::core::rql::privileges::is_definer(rows, &key) => {
                     let owner = crate::core::rql::privileges::owner_of(rows, &key);
                     let asked_of = match owner {
                         Some(owner) => (!crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser)).then_some(owner),
                         None => None,
                     };
-                    Some(asked.lend(asked_of))
+                    Some(marks.lend(asked_of))
                 }
                 _ => mark.clone(),
             };
             // And those of the engine's names in it that its writer means by
-            // routines of its own, or who runs it as itself.
-            let of_writer;
-            let routine = if routine.language != crate::core::js::LANGUAGE && may_be_either(database, &routine.body).await {
-                let rows = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
-                let key = crate::core::rql::routine_rights::key_for(&rows, routine);
-                let owner = crate::core::rql::privileges::owner_of(&rows, &key).map(str::to_string);
-                let callers: &[String] = if crate::core::rql::privileges::is_definer(&rows, &key) { &[] } else { writers };
-                let names: Vec<String> = owner.into_iter().chain(callers.iter().cloned()).collect();
-                match Box::pin(marked_for(database, &routine.body, &names, tx)).await.map_err(|e| ("XX000", e))? {
-                    Some(body) => {
-                        of_writer = Routine { body, ..routine.clone() };
-                        &of_writer
-                    }
-                    None => routine,
-                }
-            } else {
-                routine
+            // routines of its own, or who runs it as itself: not the caller,
+            // where the body that calls it reads with another's rights.
+            let of_writers = body_of_its_writers(database, routine, callers, tx).await?;
+            let routine = of_writers.as_ref().unwrap_or(routine);
+            // Whether it reads with other rights than the caller's.
+            let as_another = match (caller, marks, &mark) {
+                (Some(caller), Some(marks), Some(mark)) => !marks.lent_by(mark, caller),
+                _ => false,
             };
             let lent;
             let routine = match mark {
                 Some(mark) if routine.language != crate::core::js::LANGUAGE => {
-                    let body = lent_calls(&routine.body, &mark, &|n: &str| {
+                    let of_a_routine = |n: &str| {
                         let (name, of_its_writer) = unmarked(n);
                         plain(n) && (of_its_writer || !is_engines(name))
-                    });
+                    };
+                    let body = lent_calls(&routine.body, &mark, &of_a_routine, asked.is_some());
                     lent = Routine { body, ..routine.clone() };
                     &lent
                 }
                 _ => routine,
             };
-            if routine.language != crate::core::js::LANGUAGE
-                && let Some(body) = query_put_in(routine)
-            {
-                brought.extend(crate::core::rql::lock_set::named_words(&body).into_iter().map(|w| w.name.to_lowercase()));
+            if as_another && let Some(body) = query_put_in(routine) {
+                brought.extend(call_scope::relations_of(&body).into_iter().map(|name| name.to_lowercase()));
             }
+            let bound = match as_another {
+                true => Box::pin(bound_arguments(database, &text, &mut scope, &mut views, call, routine, writers, &named, tx)).await?,
+                false => None,
+            };
             let from = from_items.iter().find(|(start, _)| *start == call.span.start);
             let text_for = match from {
                 Some((_, aliased)) => {
@@ -1924,7 +2122,7 @@ async fn inline_marked(
                             );
                         }
                     }
-                    let bound = Box::pin(bound_arguments(database, &text, &mut scope, &mut views, call, routine, tx)).await?;
+                    let bound = bound.unwrap_or_else(|| Bound { args: call.args.clone(), ..Bound::default() });
                     // (`LATERAL f(t.a)` says so itself.)
                     let before = text[..call.span.start].trim_end().as_bytes();
                     written.lateral = bound.lateral && !before.len().checked_sub(7).is_some_and(|at| before[at..].eq_ignore_ascii_case(b"LATERAL"));
@@ -1932,7 +2130,10 @@ async fn inline_marked(
                     call_text(routine, &bound.args, true, alias, &written)?
                 }
                 None => {
-                    let bound = Box::pin(bound_arguments(database, &text, &mut scope, &mut views, call, routine, tx)).await?;
+                    let bound = match bound {
+                        Some(bound) => bound,
+                        None => Bound { args: outer_qualified_args(database, &text, call, routine)?, ..Bound::default() },
+                    };
                     call_text(routine, &bound.args, false, "", &FromCall { taken: bound.taken, ..FromCall::default() })?
                 }
             };
@@ -2060,7 +2261,7 @@ mod tests {
 
     #[test]
     fn the_calls_of_a_body_are_marked() {
-        let marked = |body: &str| lent_calls(body, "m0", &|n: &str| n == "g");
+        let marked = |body: &str| lent_calls(body, "m0", &|n: &str| n == "g", true);
         assert_eq!(
             marked("SELECT nextval('s'), pg_catalog.currval(lower('S')), setval('s', g(1)), setval('s', 2, false), 'nextval(1)'"),
             "SELECT nextval('s', '_lent_by_m0'), pg_catalog.currval(lower('S'), '_lent_by_m0'), \
@@ -2075,7 +2276,18 @@ mod tests {
         let query = marked("SELECT nextval('s')");
         let whole = 0..query.len();
         assert_eq!(unlent_calls(&query, &|_: &str| true, &[whole]), query);
-        assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1), \"g_lent_by_m0\"(2), t.g(3), h(4)");
+        assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1) AS \"g\", \"g_lent_by_m0\"(2) AS \"g\", t.g(3), h(4)");
+        // Its rows go by its name.
+        assert_eq!(
+            marked("SELECT h(g.a) FROM g(1), g(2) x WHERE g(3) = 1"),
+            "SELECT h(g.a) FROM g_lent_by_m0(1) AS \"g\", g_lent_by_m0(2) x WHERE g_lent_by_m0(3) = 1"
+        );
+        // And by the name it was written with where that has a mark of its own.
+        assert_eq!(
+            lent_calls("SELECT g_of_its_writer(1), \"g_of_its_writer\"(2) + 1, g(3)", "m0", &|n: &str| unmarked(n).1, true),
+            "SELECT g_of_its_writer_lent_by_m0(1) AS \"g\", \"g_of_its_writer_lent_by_m0\"(2) + 1, g(3)"
+        );
+        assert_eq!(lent_calls("SELECT nextval('s') + g(1)", "m0", &|n: &str| n == "g", false), "SELECT nextval('s') + g_lent_by_m0(1)");
     }
 
     #[test]

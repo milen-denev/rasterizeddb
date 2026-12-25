@@ -4424,6 +4424,11 @@ impl SessionState {
         }
     }
 
+    /// The session's role as the caller of functions; `None` for a superuser.
+    fn caller(&self) -> Option<&str> {
+        (!self.principal.may_administer()).then_some(self.principal.name.as_str())
+    }
+
     /// Begins the notes of a statement's checks (`core::rights`): none for a
     /// role that administers, and those of the statement it is a step of for
     /// the engine's own text. Returned are the notes there were, to put back
@@ -7693,8 +7698,11 @@ pub(crate) async fn describe_query(
             None => Ok(None),
         };
     }
+    // Bound as they are where it runs (`functions::inline_as_owners`).
+    let caller = crate::core::rights::role();
+    let caller = caller.as_deref();
     let inlined_calls;
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false, &[]).await {
+    let stmt = match crate::core::rql::functions::inline_as_owners(database, stmt, None, caller, None, &[]).await {
         Ok(Some(text)) => {
             inlined_calls = text;
             inlined_calls.as_str()
@@ -7705,7 +7713,7 @@ pub(crate) async fn describe_query(
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
             // A function a view's query calls, as the execute path puts it in.
-            expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false, &[]).await {
+            expanded_views = match crate::core::rql::functions::inline_as_owners(database, &text, None, caller, None, &[]).await {
                 Ok(Some(inlined)) => inlined,
                 _ => text,
             };
@@ -13677,7 +13685,12 @@ where
         (!state.principal.may_administer() && crate::core::rql::lock_set::is_declaration(stmt)).then_some(state.principal.name.as_str())
     });
     let writers = state.writers();
-    let stmt = match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, calls_as.is_some(), &writers).await {
+    // (All of them, when the engine's own text calls them.)
+    let inlined = match calls_as {
+        Some(_) => Box::pin(crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), calls_as, true, &writers)).await,
+        None => Box::pin(crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), state.caller(), None, &writers)).await,
+    };
+    let stmt = match inlined {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -13776,7 +13789,7 @@ where
             return Ok(());
         }
         let asked = crate::core::rql::sequence::session::asked();
-        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref(), &[]).await;
+        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), state.caller(), asked.as_deref(), &[]).await;
         // What a declaration keeps is read by later statements, and by
         // earlier releases: without the marks of this one.
         let inlined = match (inlined, &asked) {
@@ -13842,7 +13855,7 @@ where
                 // what their bodies read, was asked for with the view
                 // (`privilege_statements::check`).
                 let asked = crate::core::rql::sequence::session::asked();
-                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), asked.as_deref(), &[]).await {
+                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), state.caller(), asked.as_deref(), &[]).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;

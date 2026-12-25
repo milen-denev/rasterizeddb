@@ -191,6 +191,12 @@ impl Asked {
         lender_at(&self.held(), mark).is_some()
     }
 
+    /// Whether `mark` is for the calls of a function that runs as `role`.
+    pub(crate) fn lent_by(&self, mark: &str, role: &str) -> bool {
+        let held = self.held();
+        lender_at(&held, mark).is_some_and(|at| held.lenders[at].as_deref() == Some(role))
+    }
+
     /// The refusal when `text`, a declaration with its functions written out,
     /// names a sequence in an expression it keeps that the role, or the owner
     /// of the `SECURITY DEFINER` function the call is in, has no right to.
@@ -343,7 +349,7 @@ pub(crate) fn stored_text(expression: &str) -> String {
             if crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
                 && !sequence_catalog::computes_a_name(expression) =>
         {
-            functions::lent_calls(expression, &asked.lend(None), &|_: &str| false)
+            functions::lent_calls(expression, &asked.lend(None), &|_: &str| false, true)
         }
         _ => expression.to_string(),
     }

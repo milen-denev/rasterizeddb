@@ -1110,13 +1110,14 @@ async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>,
     if let Some(refusal) = privilege_statements::definer_refusal_of(database, actor.role, tx, &text).await {
         return Err(refusal);
     }
-    if let Some(inlined) = functions::inline_calls(database, &text, tx, None, false, &[]).await? {
+    let caller = (!actor.superuser).then_some(actor.role);
+    if let Some(inlined) = functions::inline_as_owners(database, &text, tx, caller, None, &[]).await? {
         text = inlined;
         changed = true;
     }
     if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await? {
         // A function a view's query calls, as the view's.
-        text = functions::inline_calls(database, &expanded, tx, None, false, &[]).await?.unwrap_or(expanded);
+        text = functions::inline_as_owners(database, &expanded, tx, caller, None, &[]).await?.unwrap_or(expanded);
         changed = true;
     }
     if changed {
@@ -1367,11 +1368,11 @@ fn rewrite_within(
 }
 
 /// `stmt` with another name for each of its `WITH` items, at any depth, that
-/// is called as one of `names` (lowercased), the words of a text about to be
-/// put into it: a view's query or a function's body, which reads the
-/// catalogue's relations and never the statement's items. An item is put in by
-/// name over the whole text, and one called as a table that text reads, or as
-/// an alias in it, was read there in its place. `None` when none is.
+/// is called as one of `names` (lowercased), the relations that a text about
+/// to be put into it reads: a view's query or a `SECURITY DEFINER` function's
+/// body, which reads the catalogue's and never the statement's items. An item
+/// is put in by name over the whole text, and one called as a table that text
+/// reads was read there in its place. `None` when none is.
 pub(crate) fn with_items_renamed(stmt: &str, names: &std::collections::HashSet<String>) -> Result<Option<String>, Refusal> {
     if names.is_empty() || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"WITH") {
         return Ok(None);

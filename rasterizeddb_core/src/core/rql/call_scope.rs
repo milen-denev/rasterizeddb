@@ -2,18 +2,20 @@
 //!
 //! A function's body is put into the statement that calls it
 //! (`rql::functions`), its arguments in the place of its parameters. There a
-//! name in an argument was read as the body's: `k` given as `secret` was the
-//! column `secret` of the table the body reads, whatever the caller may read.
-//! An argument is a value, computed where the call stands. So each column it
-//! names is looked up there first, in the queries around the call
+//! name in an argument may be read as the body's: `k` given as `secret` was
+//! the column `secret` of the table the body reads. Where the body reads with
+//! rights the caller has not (a `SECURITY DEFINER` function's), a word that
+//! it could answer for is looked up in the queries around the call
 //! ([`Scope`]), and is written with the name of the relation it is of; one
-//! that is of none, and that the body would answer for, is refused. A
-//! relation of the body that goes by a name so written is given another
-//! ([`relabelled`]).
+//! that is of none is refused. A relation of the body that goes by a name so
+//! written is given another ([`relabelled`]). All other arguments are put in
+//! as they are given.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 
+use super::catalog_views;
 use super::functions::Refusal;
 use super::lock_set::{
     alias_at, begins_clause, column_key, cte_at, cte_items, declared_queries, is_any, is_declaration, name_at, opens_a_query, tokens_spanned,
@@ -118,8 +120,8 @@ pub(crate) struct Scope<'a> {
 enum Read {
     /// A column of this item; `false` when the item only may have it.
     Of(usize, bool),
-    /// More than one relation has it, this item the first.
-    Several(usize),
+    /// More than one relation has it.
+    Several,
     /// None is known to have it, and more than one may.
     Unknown,
     None,
@@ -146,7 +148,7 @@ pub(crate) struct Taken {
 /// Set-returning functions of one column, which goes by the item's alias.
 const ONE_COLUMN: &[&str] = &[
     "generate_series", "unnest", "regexp_split_to_table", "string_to_table", "generate_subscripts", "json_object_keys",
-    "jsonb_object_keys",
+    "jsonb_object_keys", "regexp_matches", "jsonb_path_query",
 ];
 
 /// Those whose columns' names are known.
@@ -284,8 +286,10 @@ impl<'a> Text<'a> {
         self.after_dot(i) || self.before(i, 1, &["AS"]) || (self.before(i, 1, &["DISTINCT"]) && self.before(i, 2, &["IS", "NOT"]))
     }
 
-    /// The names a query written from `from` to `to` gives its columns.
-    fn outputs(&self, mut from: usize, mut to: usize) -> Outputs {
+    /// The names a query written from `from` to `to` gives its columns;
+    /// `star` are those of the `*` at a token, or of the relation that goes by
+    /// a label before it.
+    fn outputs(&self, mut from: usize, mut to: usize, star: &dyn Fn(usize, Option<&str>) -> Outputs) -> Outputs {
         // `((SELECT …))`.
         while self.punct(from, '(') && self.close[from] < to {
             to = self.close[from];
@@ -316,11 +320,11 @@ impl<'a> Text<'a> {
         let mut i = start;
         loop {
             let ends = i >= to
-                || (self.any(i, &["FROM"]) && !self.no_list(i))
+                || (self.any(i, &["FROM"]) && self.opens_list(i, from))
                 || (self.any(i, &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR"])
                     && begins_clause(&self.toks, i));
             if ends || self.punct(i, ',') {
-                self.output(start, i.min(to), &mut out);
+                self.output(start, i.min(to), &mut out, star);
                 start = i + 1;
             }
             if ends {
@@ -332,7 +336,7 @@ impl<'a> Text<'a> {
 
     /// Adds the column the select-list item from `from` to `to` makes, by its
     /// name where that is certain.
-    fn output(&self, mut from: usize, to: usize, out: &mut Outputs) {
+    fn output(&self, mut from: usize, to: usize, out: &mut Outputs, star: &dyn Fn(usize, Option<&str>) -> Outputs) {
         if self.any(from, &["DISTINCT", "ALL"]) {
             from += 1;
             if self.any(from, &["ON"]) && self.punct(from + 1, '(') {
@@ -344,7 +348,15 @@ impl<'a> Text<'a> {
         }
         let last = to - 1;
         if self.punct(last, '*') {
-            out.more = true;
+            // `*`, `t.*`; of anything else (`(f(1)).*`) nothing is known.
+            let label = if last > from + 1 && self.punct(last - 1, '.') { self.word(last - 2) } else { None };
+            let all = match last == from || label.is_some() {
+                true => star(last, label.as_deref()),
+                false => Outputs::unknown(),
+            };
+            out.names.extend(all.names);
+            out.maybe.extend(all.maybe);
+            out.more |= all.more;
             return;
         }
         if last > from && self.any(last - 1, &["AS"]) {
@@ -392,6 +404,69 @@ impl<'a> Text<'a> {
         out.more |= closes && head.is_none() && (cast || of_call.is_none());
         out.unsure([label, head, of_call].into_iter().flatten());
     }
+
+    /// Whether a value is due at `i`, the first token of its text being
+    /// `first`.
+    fn value_due(&self, i: usize, first: usize) -> bool {
+        i == first
+            || match &self.toks[i - 1] {
+                // `OPERATOR(=) a`, `DISTINCT ON (b) a`.
+                Tok::Punct(')') => self
+                    .opener(i - 1)
+                    .is_some_and(|at| self.before(at, 1, &["OPERATOR"]) || (self.before(at, 1, &["ON"]) && self.before(at, 2, &["DISTINCT"]))),
+                Tok::Punct(']' | '.') => false,
+                Tok::Punct(_) => true,
+                Tok::Word { .. } => (self.any(i - 1, BEFORE_A_VALUE) && !self.after_dot(i - 1)) || self.infix(i - 1, first),
+                Tok::Other => false,
+            }
+    }
+
+    /// Whether the word at `i` is an operator: it stands after a value.
+    fn infix(&self, i: usize, first: usize) -> bool {
+        self.any(i, INFIX)
+            && i > first
+            && match &self.toks[i - 1] {
+                Tok::Punct(c) => matches!(c, ')' | ']'),
+                Tok::Word { .. } => !self.any(i - 1, BEFORE_A_VALUE) || self.after_dot(i - 1),
+                Tok::Other => true,
+            }
+    }
+
+    /// Whether the `FROM` at `i`, in what begins at `first`, opens a relation
+    /// list. Before a parenthesis, where a value is due, it is the name of a
+    /// function (`'a' || from(b)`): any word may be one here.
+    fn opens_list(&self, i: usize, first: usize) -> bool {
+        if self.no_list(i) || !self.punct(i + 1, '(') {
+            return !self.no_list(i);
+        }
+        // The `*` of a select list, and not a product.
+        let star = i > first + 1
+            && self.punct(i - 1, '*')
+            && (matches!(self.toks[i - 2], Tok::Punct(',' | '.'))
+                || self.any(i - 2, &["SELECT", "DISTINCT", "ALL", "RETURNING"])
+                || self.before(i, 3, &["TOP"])
+                || self.opener(i - 2).is_some_and(|at| self.before(at, 1, &["ON"])));
+        star || !(self.value_due(i, first) || self.before(i, 1, &["RETURNING"]))
+    }
+
+    /// Whether the word at `i` comes right after the item of a relation list
+    /// that ends at `end`, or after the alias of a join in parentheses.
+    fn follows_item(&self, i: usize, end: Option<usize>) -> bool {
+        end.is_some_and(|end| i == end || (end > 0 && self.punct(end - 1, ')') && alias_at(&self.toks, end).is_some_and(|at| at + 1 == i)))
+    }
+
+    /// Whether the `JOIN` at `i` brings the next relation of the list whose
+    /// last item ends at `end`, and is not a function's name (`ON join(a)`).
+    fn joins(&self, i: usize, first: usize, end: Option<usize>) -> bool {
+        self.follows_item(i, end) || !self.value_due(i, first)
+    }
+
+    /// Whether the `UPDATE` at `i`, in what ends at `hi`, writes the relation
+    /// after it, and is not a function's name (`update(a)`).
+    fn updates(&self, i: usize, hi: usize) -> bool {
+        let named = matches!(self.toks.get(i + 1), Some(Tok::Word { .. })) && !(self.any(i + 1, &["ONLY"]) && self.punct(i + 2, '('));
+        named && (i + 2..hi).any(|at| self.within[at] == self.within[i] && self.any(at, &["SET"]))
+    }
 }
 
 struct Reader<'t, 'a> {
@@ -408,6 +483,24 @@ impl Reader<'_, '_> {
         self.names[range.start.min(end)..end].fill(true);
     }
 
+    /// What a `*` at the token `at`, of a query already read, stands for.
+    /// Said to be short where it is of several relations: a join may make
+    /// one column of two.
+    fn star(&self, at: usize, label: Option<&str>) -> Outputs {
+        let of: Vec<&Item> = self
+            .items
+            .iter()
+            .filter(|item| item.visible.contains(&at) && label.is_none_or(|label| item.label.eq_ignore_ascii_case(label)))
+            .collect();
+        let mut out = Outputs { more: of.len() != 1, ..Outputs::default() };
+        for item in of {
+            out.names.extend(item.outputs.names.iter().cloned());
+            out.maybe.extend(item.outputs.maybe.iter().cloned());
+            out.more |= item.outputs.more || item.opaque;
+        }
+        out
+    }
+
     /// Reads the queries written from `lo` to `hi`, the text or what a
     /// parenthesis holds.
     fn query(&mut self, lo: usize, hi: usize) {
@@ -418,6 +511,8 @@ impl Reader<'_, '_> {
         let mut branch = lo;
         let (mut begun, mut list, mut writes) = (false, false, false);
         let mut target: Option<usize> = None;
+        // Where the last item read ends.
+        let mut end: Option<usize> = None;
         let mut i = lo;
         while i < hi {
             match &text.toks[i] {
@@ -428,6 +523,7 @@ impl Reader<'_, '_> {
                 }
                 Tok::Punct(',') if list => {
                     i = self.item(i + 1, hi, &mut own);
+                    end = Some(i);
                     continue;
                 }
                 Tok::Word { quoted: false, .. } if !text.after_dot(i) => {
@@ -452,14 +548,14 @@ impl Reader<'_, '_> {
                         if let Some((_, start, next, _)) = name_at(&text.toks, i + 1) {
                             self.mark(start..next);
                         }
-                    } else if text.any(i, &["UPDATE"]) && !list && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) {
-                        if !begun {
-                            branch = i;
-                        }
-                        begun = true;
+                    } else if text.any(i, &["UPDATE"]) && !begun && !text.before(i, 1, &["FOR", "KEY", "DO", "ON", "OF"]) && text.updates(i, hi) {
+                        (branch, begun) = (i, true);
                         i = self.item(i + 1, hi, &mut own);
                         continue;
-                    } else if text.any(i, &["INTO"]) && text.before(i, 1, &["INSERT", "MERGE"]) {
+                    } else if text.any(i, &["INTO"])
+                        && text.before(i, 1, &["INSERT", "MERGE"])
+                        && matches!(text.toks.get(i + 1), Some(Tok::Word { .. }))
+                    {
                         begun = true;
                         let inserts = text.before(i, 1, &["INSERT"]);
                         if inserts {
@@ -473,26 +569,32 @@ impl Reader<'_, '_> {
                             }
                         } else {
                             i = self.item(i + 1, hi, &mut own);
+                            end = Some(i);
                         }
                         continue;
-                    } else if text.any(i, &["FROM"]) && begun && !text.no_list(i) {
+                    } else if text.any(i, &["FROM"]) && begun && text.opens_list(i, lo) {
                         list = true;
                         i = self.item(i + 1, hi, &mut own);
+                        end = Some(i);
                         continue;
                     } else if text.any(i, &["USING"]) {
-                        if writes && begun {
+                        // (Neither is the call of a function of that name.)
+                        let follows = text.follows_item(i, end);
+                        if writes && begun && (follows || !text.punct(i + 1, '(') || opens_a_query(text.toks.get(i + 2))) {
                             (list, writes) = (true, false);
                             i = self.item(i + 1, hi, &mut own);
+                            end = Some(i);
                             continue;
                         }
-                        if text.punct(i + 1, '(') {
+                        if list && follows && text.punct(i + 1, '(') {
                             // A join's columns.
                             self.mark(i + 1..text.past(i + 1));
                             i = text.past(i + 1);
                             continue;
                         }
-                    } else if text.any(i, &["JOIN"]) && list {
+                    } else if text.any(i, &["JOIN"]) && list && text.joins(i, lo, end) {
                         i = self.item(i + 1, hi, &mut own);
+                        end = Some(i);
                         continue;
                     } else if text.any(
                         i,
@@ -560,7 +662,7 @@ impl Reader<'_, '_> {
             let alias = alias_at(&text.toks, close + 1).filter(|&at| at < hi);
             if opens_a_query(text.toks.get(inner)) && (inner == i + 1 || alias.is_some()) {
                 self.query(i + 1, close);
-                let outputs = text.outputs(i + 1, close);
+                let outputs = text.outputs(i + 1, close, &|at, label| self.star(at, label));
                 let n = self.items.len();
                 let past = self.add(String::new(), outputs, false, i..close + 1, alias, None, hi, own);
                 self.items[n].lateral = lateral;
@@ -568,10 +670,12 @@ impl Reader<'_, '_> {
             }
             // A join in parentheses: its items are this list's.
             let mut at = self.item(i + 1, close, own);
+            let mut end = Some(at);
             while at < close {
-                if text.punct(at, ',') || text.any(at, &["JOIN"]) {
+                if text.punct(at, ',') || (text.any(at, &["JOIN"]) && text.joins(at, i + 1, end)) {
                     at = self.item(at + 1, close, own).max(at + 1);
-                } else if text.any(at, &["USING"]) && text.punct(at + 1, '(') {
+                    end = Some(at);
+                } else if text.any(at, &["USING"]) && text.punct(at + 1, '(') && text.follows_item(at, end) {
                     self.mark(at + 1..text.past(at + 1));
                     at = text.past(at + 1);
                 } else {
@@ -599,8 +703,10 @@ impl Reader<'_, '_> {
             }
             let alias = alias_at(&text.toks, after).filter(|&at| at < hi);
             let known = ONE_COLUMN.contains(&name_lower.as_str()) || NAMED_COLUMNS.contains(&name_lower.as_str());
+            // The name it goes by has no mark of whose function it is.
+            let label = super::functions::unmarked(&name_lower).0.to_string();
             // The one column goes by the item's name.
-            let called = alias.and_then(|at| text.word(at)).unwrap_or_else(|| name_lower.clone());
+            let called = alias.and_then(|at| text.word(at)).unwrap_or_else(|| label.clone());
             let mut outputs = match name_lower.as_str() {
                 f if ONE_COLUMN.contains(&f) => Outputs::of(vec![called]),
                 "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" => Outputs::of(vec!["key".to_string(), "value".to_string()]),
@@ -610,7 +716,7 @@ impl Reader<'_, '_> {
             if after > close + 1 {
                 outputs.names.push("ordinality".to_string());
             }
-            return self.add(name_lower.clone(), outputs, !known, start..after, alias, Some(name_lower), hi, own);
+            return self.add(label, outputs, !known, start..after, alias, Some(name_lower), hi, own);
         }
         let alias = alias_at(&text.toks, next).filter(|&at| at < hi);
         let (outputs, opaque) = self.relation(&name, start, next);
@@ -645,8 +751,14 @@ impl Reader<'_, '_> {
                 _ => None,
             })
             .flatten();
+        // (Whatever view a role has made by its name.)
+        let written = || text.spans.get(start).zip(text.spans.get(next.saturating_sub(1))).and_then(|(from, to)| text.sql.get(from.start..to.end));
         match cte {
             Some(n) => (self.of_item(&text.ctes[n]), false),
+            None if written().is_some_and(catalog_views::is_the_catalogues) => match catalog_views::columns_of(&name.to_ascii_lowercase()) {
+                Some(columns) => (Outputs::of(columns.iter().map(|(name, _)| name.to_lowercase()).collect()), false),
+                None => (Outputs::unknown(), true),
+            },
             None => match (self.columns)(name) {
                 Some(names) => (Outputs::of(names.iter().map(|n| n.to_lowercase()).collect()), false),
                 None => (Outputs::unknown(), true),
@@ -667,7 +779,7 @@ impl Reader<'_, '_> {
             at += 1;
         }
         let mut outputs = match text.punct(at, '(') {
-            true => text.outputs(at + 1, text.close[at]),
+            true => text.outputs(at + 1, text.close[at], &|at, label| self.star(at, label)),
             false => Outputs::unknown(),
         };
         outputs.listed(listed);
@@ -771,7 +883,7 @@ impl<'a> Scope<'a> {
             match has.as_slice() {
                 [n] => return Read::Of(*n, true),
                 [] => {}
-                has => return self.joined_by(word, has).map_or(Read::Several(has[0]), |n| Read::Of(n, true)),
+                has => return self.joined_by(word, has).map_or(Read::Several, |n| Read::Of(n, true)),
             }
             if SYSTEM.contains(&word)
                 && let [n] = group.as_slice()
@@ -846,35 +958,6 @@ impl<'a> Scope<'a> {
             || (0..self.names.len()).any(|i| self.names[i] && self.text.word(i).is_some_and(|w| w.eq_ignore_ascii_case(label)))
     }
 
-    /// Whether a value is due at `i`, the first token of its text being
-    /// `first`.
-    fn value_due(&self, i: usize, first: usize) -> bool {
-        i == first
-            || match &self.text.toks[i - 1] {
-                // `OPERATOR(=) a`, `DISTINCT ON (b) a`.
-                Tok::Punct(')') => {
-                    let t = &self.text;
-                    t.opener(i - 1).is_some_and(|at| t.before(at, 1, &["OPERATOR"]) || (t.before(at, 1, &["ON"]) && t.before(at, 2, &["DISTINCT"])))
-                }
-                Tok::Punct(']' | '.') => false,
-                Tok::Punct(_) => true,
-                Tok::Word { .. } => (self.text.any(i - 1, BEFORE_A_VALUE) && !self.text.after_dot(i - 1)) || self.infix(i - 1, first),
-                Tok::Other => false,
-            }
-    }
-
-    /// Whether the word at `i` is an operator: it stands after a value.
-    fn infix(&self, i: usize, first: usize) -> bool {
-        let t = &self.text;
-        t.any(i, INFIX)
-            && i > first
-            && match &t.toks[i - 1] {
-                Tok::Punct(c) => matches!(c, ')' | ']'),
-                Tok::Word { .. } => !t.any(i - 1, BEFORE_A_VALUE) || t.after_dot(i - 1),
-                Tok::Other => true,
-            }
-    }
-
     /// Whether the word at `i` is of the `FOR [NO KEY] UPDATE` or `FOR [KEY]
     /// SHARE` of a query, and not the length in `substring(a FROM 1 FOR key)`.
     fn locks(&self, i: usize, first: usize) -> bool {
@@ -891,7 +974,7 @@ impl<'a> Scope<'a> {
     /// of the language there, or names no value: told by what is beside it.
     fn no_column(&self, i: usize, first: usize) -> bool {
         let t = &self.text;
-        let due = self.value_due(i, first);
+        let due = self.text.value_due(i, first);
         // The type after `::` or in a CAST, a label, a collation.
         if i > first && (t.before(i, 1, &["AS", "COLLATE"]) || (i > first + 1 && t.punct(i - 1, ':') && t.punct(i - 2, ':'))) {
             return true;
@@ -904,6 +987,19 @@ impl<'a> Scope<'a> {
         if t.any(i, &["TRUE", "FALSE", "NULL", "DEFAULT"]) {
             return true;
         }
+        // `make_interval(days => 5)`: a parameter, by its name.
+        if matches!(t.toks.get(i.wrapping_sub(1)), Some(Tok::Punct('(' | ',')))
+            && t.punct(i + 1, '=')
+            && t.punct(i + 2, '>')
+            && t.spans[i + 1].end == t.spans[i + 2].start
+            && t.before(t.within[i], 2, &["MAKE_INTERVAL"])
+        {
+            return true;
+        }
+        // `LIMIT ALL`.
+        if t.any(i, &["ALL"]) && i > first && t.any(i - 1, &["LIMIT"]) {
+            return true;
+        }
         let ends = i + 1 >= t.toks.len() || matches!(t.toks[i + 1], Tok::Punct(',' | ')' | ']' | '|' | '=' | '<' | '>' | '/' | '%' | ':'));
         if t.any(i, RESERVED) {
             if !due {
@@ -911,7 +1007,9 @@ impl<'a> Scope<'a> {
             }
             // `NOT LIKE`, `IS NOT DISTINCT FROM`, `OVER (ORDER BY …)`.
             let after_not = t.before(i, 1, &["NOT"]) && t.any(i, &["LIKE", "ILIKE", "BETWEEN", "SIMILAR", "IN", "DISTINCT"]);
-            let clause = (t.any(i, &["ORDER", "GROUP"]) && t.any(i + 1, &["BY"])) || (t.any(i, &["FROM"]) && t.before(i, 1, &["DISTINCT"]));
+            let clause = (t.any(i, &["ORDER", "GROUP"]) && t.any(i + 1, &["BY"]))
+                || (t.any(i, &["FROM"]) && t.before(i, 1, &["DISTINCT"]))
+                || (t.any(i, &["WHEN"]) && i > first && t.any(i - 1, &["CASE"]) && !t.any(i + 1, &["WHEN"]));
             return clause || (!ends && (after_not || t.any(i, PREFIX)));
         }
         let next = |words: &[&str]| t.any(i + 1, words);
@@ -937,7 +1035,7 @@ impl<'a> Scope<'a> {
             || (t.any(i, &["NULLS"]) && !due && next(&["FIRST", "LAST"]))
             || (t.any(i, &["FIRST", "LAST"]) && prev(&["NULLS"]))
             || (t.any(i, &["FIRST", "NEXT"]) && prev(&["FETCH"]))
-            || (t.any(i, &["ROW", "ROWS"]) && !due && next(&["ONLY", "WITH"]))
+            || (t.any(i, &["ROW", "ROWS"]) && !due && self.clause_of(i).is_some_and(|at| at > first && t.any(at, &["OFFSET", "FETCH"])))
             || (t.any(i, &["TIES"]) && prev(&["WITH", "EXCLUDE"]))
             || (t.any(i, &["PARTITION"]) && next(&["BY"]) && (!due || (i > first && t.punct(i - 1, '('))))
             || (t.any(i, &["BY"]) && prev(&["PARTITION", "ORDER", "GROUP"]))
@@ -953,6 +1051,12 @@ impl<'a> Scope<'a> {
             || (t.any(i, &["RECURSIVE", "ORDINALITY"]) && prev(&["WITH"]))
             || (t.any(i, &["UNKNOWN", "JSON", "DOCUMENT", "NORMALIZED"]) && (prev(&["IS"]) || (prev(&["NOT"]) && i > first + 1 && t.any(i - 2, &["IS"]))))
             || (t.any(i, &["VALUE", "SCALAR", "OBJECT"]) && prev(&["JSON"]))
+            // `JSON_VALUE(a, '$.b' RETURNING int NULL ON EMPTY)`.
+            || (t.within[i] > first + 1
+                && t.word(t.within[i] - 2).is_some_and(|called| called.starts_with("json_"))
+                && (prev(&["RETURNING"])
+                    || (t.any(i, &["EMPTY", "ERROR"]) && prev(&["ON"]))
+                    || (t.any(i, &["ERROR"]) && !due && next(&["ON"]) && !prev(&["DEFAULT"]))))
             // `FOR UPDATE OF m`, `OVER w`, `WINDOW w AS (…)`: a name.
             || (prev(&["OF"]) && i > first + 1 && self.locks(i - 2, first))
             || (prev(&["OVER"]) && i > first + 1 && t.punct(i - 2, ')'))
@@ -998,7 +1102,7 @@ impl<'a> Scope<'a> {
         if within <= first || !(within..i).any(selects) {
             return false;
         }
-        if !self.value_due(i, first) {
+        if !self.text.value_due(i, first) {
             return self.ends_select_item(i);
         }
         // `ORDER BY a`, `GROUP BY b, a`: the whole of an item.
@@ -1021,7 +1125,7 @@ impl<'a> Scope<'a> {
         (within..i).any(|at| {
             t.within[at] == within
                 && t.word(at).is_some_and(|w| w == word)
-                && (t.before(at, 1, &["AS"]) || (self.ends_select_item(at) && (!self.value_due(at, first) || self.whole_item(at))))
+                && (t.before(at, 1, &["AS"]) || (self.ends_select_item(at) && (!self.text.value_due(at, first) || self.whole_item(at))))
         })
     }
 
@@ -1037,30 +1141,49 @@ impl<'a> Scope<'a> {
 
     /// The arguments of the call of `function` written at the bytes `call`
     /// of this text, `args` with where each begins, for `body` to take: each
-    /// column written with the name of the relation it is of.
-    pub(crate) fn bind(&self, function: &str, call: &Range<usize>, args: &[(usize, &str)], body: &Scope<'_>) -> Result<Bound, Refusal> {
+    /// column that `body` could answer for written with the name of the
+    /// relation it is of. `None` when `body` could answer for none.
+    /// `as_kept` when they are put in as they are kept, and not as written
+    /// here (what an argument brings in by name): a column that a relation
+    /// only may have, which would be the body's where it has not, is refused.
+    pub(crate) fn bind(
+        &self,
+        function: &str,
+        call: &Range<usize>,
+        args: &[(usize, &str)],
+        body: &Scope<'_>,
+        as_kept: bool,
+    ) -> Result<Option<Bound>, Refusal> {
         let t = &self.text;
         let mut taken: Vec<String> = Vec::new();
         let mut bound = Bound::default();
+        let mut needed = false;
         let list = self
             .items
             .iter()
             .find(|item| t.spans.get(item.span.start).is_some_and(|s| s.start == call.start))
             .map(|item| item.visible.clone());
-        let mut take = |n: usize, lateral: &mut bool| {
+        let mut take = |n: usize| {
             let item = &self.items[n];
-            *lateral |= list.as_ref() == Some(&item.visible);
+            bound.lateral |= list.as_ref() == Some(&item.visible);
             if !taken.contains(&item.label) {
                 taken.push(item.label.clone());
             }
+        };
+        let unclear = |word: &str| -> Result<Option<Bound>, Refusal> {
+            Err((
+                "0A000",
+                format!(
+                    "function {function}: it cannot be told whose \"{word}\" an argument names, and the function's body reads \
+                     relations of its own; compute the argument in a subquery, or name the relation of its columns (t.col)"
+                ),
+            ))
         };
         for &(from, arg) in args {
             let first = t.spans.partition_point(|s| s.start < from);
             let end = t.spans.partition_point(|s| s.start < from + arg.len());
             let mut out = String::with_capacity(arg.len() + 16);
             let mut copied = from;
-            // Whether the item is of a query among the arguments themselves.
-            let inner = |n: usize| self.items[n].span.start >= first && self.items[n].span.start < end;
             let mut i = first;
             while i < end {
                 let Tok::Word { quoted, .. } = &t.toks[i] else {
@@ -1068,6 +1191,14 @@ impl<'a> Scope<'a> {
                     continue;
                 };
                 if self.names[i] || t.after_dot(i) && i > first {
+                    // (A relation called as an item of the body's own WITH
+                    // would be that item there.)
+                    if self.names[i]
+                        && let Some(word) = t.word(i)
+                        && body.text.ctes.iter().any(|item| item.name.eq_ignore_ascii_case(&word))
+                    {
+                        return unclear(&word);
+                    }
                     i += 1;
                     continue;
                 }
@@ -1088,7 +1219,10 @@ impl<'a> Scope<'a> {
                     let of = if star { last } else { last - 2 };
                     let label = t.word(of).unwrap_or_default();
                     match self.labelled(&label, written) {
-                        Some(n) => take(n, &mut bound.lateral),
+                        Some(n) => {
+                            needed |= body.goes_by(&label);
+                            take(n);
+                        }
                         None if t.before(written, 2, &["OPERATOR"]) => {}
                         None if body.goes_by(&label) => {
                             return Err(("42P01", format!("missing FROM-clause entry for table \"{label}\"")));
@@ -1098,67 +1232,62 @@ impl<'a> Scope<'a> {
                     continue;
                 }
                 let word = t.word(written).unwrap_or_default();
-                if self.no_column(written, first) {
+                if !body.answers(&word) || self.no_column(written, first) {
                     continue;
                 }
-                let missing = || {
-                    // The column a CHECK or an index is of: it is there, and
-                    // no query around the call names its table.
-                    if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 {
-                        return Err((
-                            "0A000",
-                            format!(
-                                "function {function} reads a table: a call of it with a column is not supported in a constraint or an index; \
-                                 use a trigger, or a foreign key"
-                            ),
-                        ));
-                    }
-                    Err(("42703", format!("column \"{word}\" does not exist")))
-                };
-                if !*quoted && t.any(written, VALUES) {
-                    // The session's own, unless the body would read a column.
-                    if body.knows(&word) {
-                        return missing();
-                    }
+                // The session's own, unless the body would read a column.
+                let session = !*quoted && t.any(written, VALUES);
+                if session && !body.knows(&word) {
                     continue;
                 }
-                let read = self.column(&word, written);
-                if self.is_label(written, first, matches!(read, Read::Of(_, true))) {
+                let read = if session { Read::None } else { self.column(&word, written) };
+                if !session && self.is_label(written, first, matches!(read, Read::Of(_, true))) {
                     continue;
                 }
                 match read {
-                    // One of a query among the arguments, by a name the body
-                    // does not know.
-                    Read::Of(n, true) if inner(n) && !body.answers(&word) => {}
+                    Read::Of(_, false) if as_kept => {
+                        return Err((
+                            "0A000",
+                            format!(
+                                "function {function}: it cannot be told whose \"{word}\" is in a function or a view that an argument \
+                                 reads, and the function's body reads relations of its own; name the relation of the column there (t.col)"
+                            ),
+                        ));
+                    }
                     // (Written so, a name read wrongly here is an error where
                     // it is run, and never a column of the body.)
                     Read::Of(n, _) if !self.items[n].label.is_empty() => {
-                        take(n, &mut bound.lateral);
+                        needed = true;
+                        take(n);
                         let at = t.spans[written].start;
                         out.push_str(&t.sql[copied..at]);
                         out.push_str(&quote_ident(&self.items[n].label));
                         out.push('.');
                         copied = at;
                     }
-                    Read::Several(n) if inner(n) && !body.answers(&word) => {}
-                    Read::Several(_) => {
+                    Read::Of(..) | Read::Several | Read::Unknown => return unclear(&word),
+                    // The column a CHECK or an index is of: it is there, and
+                    // no query around the call names its table.
+                    Read::None if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 => {
                         return Err((
                             "0A000",
                             format!(
-                                "function {function}: an argument names a column without its table, and the function's body reads a \
-                                 table of its own; qualify the column (t.col)"
+                                "function {function} reads a table with its owner's rights: a call of it with a column is not \
+                                 supported in a constraint or an index; use a trigger, or a foreign key"
                             ),
                         ));
                     }
-                    _ if body.answers(&word) => return missing(),
-                    _ => {}
+                    Read::None => return Err(("42703", format!("column \"{word}\" does not exist"))),
                 }
             }
             out.push_str(&t.sql[copied..from + arg.len()]);
             bound.args.push(out);
         }
+        if !needed {
+            return Ok(None);
+        }
         bound.taken = taken.into_iter().map(|label| Taken { column: body.has_column(&label), label }).collect();
-        Ok(bound)
+        Ok(Some(bound))
     }
 
     /// Whether a relation in it may have a column called `name`.
@@ -1173,7 +1302,9 @@ impl<'a> Scope<'a> {
 
 /// `body` with another name for each of its relations that goes by one of
 /// `taken`: what the arguments put into it mean by that name is the caller's.
-/// `args` are those, and `parameters` the words they are put in for.
+/// `args` are those, and `parameters` the words they are put in for. No one
+/// can tell the names it gives: a function that an argument calls is put into
+/// the body later, and would read its relation by one.
 pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameters: &[String]) -> String {
     if taken.is_empty() {
         return body.to_string();
@@ -1181,15 +1312,13 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
     let scope = Scope::read(body, &|_| None);
     let t = &scope.text;
     let mut edits: HashMap<(usize, usize), String> = HashMap::new();
-    let mut n = 0;
     for Taken { label, column } in taken {
         if !scope.items.iter().any(|item| item.label.eq_ignore_ascii_case(label)) {
             continue;
         }
         // (A plain word: the reader of outer names looks for one.)
         let name = loop {
-            n += 1;
-            let name = format!("__b{n}");
+            let name = format!("__b{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish());
             if !body.contains(&name) && !args.iter().any(|a| a.contains(&name)) {
                 break name;
             }
@@ -1229,7 +1358,7 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
                 && !(i > 0 && t.punct(i - 1, ':'))
                 && !parameters.iter().any(|p| p.eq_ignore_ascii_case(label))
                 && !scope.items.iter().any(|item| item.function.is_some() && item.label.eq_ignore_ascii_case(label))
-                && scope.value_due(i, 0)
+                && scope.text.value_due(i, 0)
             {
                 // The whole row.
                 edits.insert((from, to), name.clone());
@@ -1245,9 +1374,16 @@ pub(crate) fn relabelled(body: &str, taken: &[Taken], args: &[String], parameter
     out
 }
 
-/// The names of the relations `texts` read, once each.
-pub(crate) fn relations_of<'t>(texts: impl Iterator<Item = &'t str>) -> HashSet<String> {
-    texts.flat_map(super::lock_set::relation_references).map(|r| r.name).collect()
+/// The names of the relations `text` reads that a view may have: of no other
+/// is one written `pg_tables`, the catalogue's (`views::expand`).
+pub(crate) fn views_of(text: &str) -> HashSet<String> {
+    let read = super::lock_set::relation_references(text).into_iter();
+    read.filter(|r| !catalog_views::is_the_catalogues(&text[r.span.clone()])).map(|r| r.name).collect()
+}
+
+/// The names of the relations `text` reads, once each.
+pub(crate) fn relations_of(text: &str) -> HashSet<String> {
+    super::lock_set::relation_references(text).into_iter().map(|r| r.name).collect()
 }
 
 #[cfg(test)]
@@ -1298,10 +1434,15 @@ mod tests {
             .into_iter()
             .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a))
             .collect();
-        Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known))
+        let bound = Scope::read(sql, &known).bind("f", &(start..end + 1), &args, &Scope::read(body, &known), false)?;
+        // One that need not be bound is put in as it is given.
+        Ok(bound.unwrap_or_else(|| Bound { args: args.iter().map(|(_, a)| a.to_string()).collect(), ..Bound::default() }))
     }
 
     const BODY: &str = "SELECT name FROM sal WHERE id = NULL";
+
+    /// One that may have a column of any name.
+    const UNTOLD: &str = "SELECT 1 FROM untold";
 
     #[test]
     fn an_argument_never_names_a_column_of_the_body() {
@@ -1335,7 +1476,6 @@ mod tests {
             ("INSERT INTO mine VALUES (1, f(secret))", "42703"),
             ("INSERT INTO mine AS m (SELECT 1, f(secret))", "42703"),
             ("SELECT f(id) FROM mine JOIN other ON true", "0A000"),
-            ("SELECT f(value) FROM cfg, jsonb_each('{}') e", "0A000"),
             ("SELECT f(id) FROM seen, mine JOIN other USING (id)", "0A000"),
             ("SELECT f(id) FROM mine JOIN other ON true JOIN seen USING (id)", "0A000"),
             ("SELECT f(id) FROM mine FULL JOIN other USING (id)", "0A000"),
@@ -1362,31 +1502,24 @@ mod tests {
         }
     }
 
+    fn written(sql: &str, body: &str, arg: &str, taken: &[&str]) {
+        let got = bound(sql, body).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(got.args, [arg], "{sql}");
+        assert_eq!(got.taken.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), taken, "{sql}");
+        assert_eq!(got.lateral, !taken.is_empty() && sql.contains("mine, f("), "{sql}");
+    }
+
     #[test]
     fn an_argument_is_written_with_the_relation_it_is_of() {
         for (sql, arg, taken) in [
             ("SELECT f(id) FROM mine", "\"mine\".id", &["mine"][..]),
             ("SELECT f(\"id\") FROM mine m", "\"m\".\"id\"", &["m"]),
-            ("SELECT f(m.id) FROM mine m, other", "m.id", &["m"]),
             ("SELECT f(id) FROM sal", "\"sal\".id", &["sal"]),
-            ("SELECT f(v || w) FROM mine JOIN other USING (id)", "\"mine\".v || \"other\".w", &["mine", "other"]),
             ("SELECT f(id) FROM mine JOIN other USING (id)", "\"mine\".id", &["mine"]),
             ("SELECT f(id) FROM mine m LEFT JOIN other o USING (id)", "\"m\".id", &["m"]),
             ("SELECT f(id) FROM mine NATURAL LEFT JOIN other", "\"mine\".id", &["mine"]),
             ("SELECT f(id) FROM mine RIGHT JOIN other USING (id)", "\"other\".id", &["other"]),
             ("SELECT f((SELECT max(id) FROM mine JOIN other USING (id)))", "(SELECT max(\"mine\".id) FROM mine JOIN other USING (id))", &["mine"]),
-            ("SELECT f(a) FROM (SELECT id AS a FROM mine) q, (SELECT 1 AS b) r", "\"q\".a", &["q"]),
-            ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
-            ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
-            ("SELECT f(g) FROM generate_series(1, 2) g", "\"g\".g", &["g"]),
-            ("SELECT f(key) FROM cfg c, generate_series(1, 2) g", "\"c\".key", &["c"]),
-            ("SELECT f(value) FROM cfg c JOIN generate_series(1, 2) g ON true", "\"c\".value", &["c"]),
-            ("SELECT f(value) FROM cfg c, unnest(ARRAY[1]) u", "\"c\".value", &["c"]),
-            ("SELECT f(value) FROM cfg c, unknown_one(1) u", "\"c\".value", &["c"]),
-            ("SELECT f(key) FROM cfg c, jsonb_array_elements('[1]') e", "\"c\".key", &["c"]),
-            ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
-            ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
-            ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
             ("SELECT f((SELECT max(id) FROM mine m WHERE m.id = o.id)) FROM other o", "(SELECT max(\"m\".id) FROM mine m WHERE m.id = o.id)", &["m", "o"]),
             ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT \"mine\".id AS x FROM mine ORDER BY x LIMIT 1)", &["mine"]),
             ("SELECT f((SELECT max(sal.id) FROM mine sal))", "(SELECT max(sal.id) FROM mine sal)", &["sal"]),
@@ -1408,7 +1541,6 @@ mod tests {
             ("UPDATE mine SET v = f(id)", "\"mine\".id", &["mine"]),
             ("DELETE FROM mine WHERE f(id) = 'a'", "\"mine\".id", &["mine"]),
             ("INSERT INTO mine SELECT 1, f(id) FROM other RETURNING id", "\"other\".id", &["other"]),
-            ("INSERT INTO mine VALUES (1) ON CONFLICT (id) DO UPDATE SET v = f(excluded.id)", "excluded.id", &["excluded"]),
             ("INSERT INTO mine VALUES (1) RETURNING f(id)", "\"mine\".id", &["mine"]),
             ("SELECT * FROM mine, f(id)", "\"mine\".id", &["mine"]),
             (
@@ -1418,10 +1550,38 @@ mod tests {
             ),
             ("WITH c AS (SELECT 1) SELECT f(id) FROM mine, c", "\"mine\".id", &["mine"]),
         ] {
-            let got = bound(sql, BODY).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            assert_eq!(got.args, [arg], "{sql}");
-            assert_eq!(got.taken.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), taken, "{sql}");
-            assert_eq!(got.lateral, sql.contains("mine, f("), "{sql}");
+            written(sql, BODY, arg, taken);
+        }
+        for (sql, arg, taken) in [
+            ("SELECT f(v || w) FROM mine JOIN other USING (id)", "\"mine\".v || \"other\".w", &["mine", "other"][..]),
+            ("SELECT f(a) FROM (SELECT id AS a FROM mine) q, (SELECT 1 AS b) r", "\"q\".a", &["q"]),
+            ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
+            ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
+            ("SELECT f(g) FROM generate_series(1, 2) g", "\"g\".g", &["g"]),
+            ("SELECT f(key) FROM cfg c, generate_series(1, 2) g", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM cfg c JOIN generate_series(1, 2) g ON true", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unnest(ARRAY[1]) u", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unknown_one(1) u", "\"c\".value", &["c"]),
+            ("SELECT f(key) FROM cfg c, jsonb_array_elements('[1]') e", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
+            ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
+            ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
+        ] {
+            written(sql, UNTOLD, arg, taken);
+        }
+        // What the body could not answer for is put in as it is given.
+        for sql in [
+            "SELECT f(v || w) FROM mine JOIN other USING (id)",
+            "SELECT f(m.id) FROM mine m, other",
+            "SELECT f(value) FROM cfg, jsonb_each('{}') e",
+            "SELECT * FROM mine, f(v)",
+            "SELECT f(nowhere)",
+            "CREATE INDEX i ON mine (f(v))",
+            "INSERT INTO mine VALUES (1) ON CONFLICT (id) DO UPDATE SET v = f(excluded.id)",
+        ] {
+            let start = sql.find("f(").unwrap() + 2;
+            let end = crate::core::sql_scan::matching_close(sql, start - 1).unwrap();
+            written(sql, BODY, &sql[start..end], &[]);
         }
     }
 
@@ -1430,7 +1590,11 @@ mod tests {
         let cases: &[(&str, &[&str], &[&str], bool)] = &[
             ("(SELECT 1 AS secret) q(a)", &["a"], &[], false),
             ("(SELECT 1 AS secret, 2 AS b) q(a)", &["a", "b"], &[], false),
-            ("(SELECT *, id AS b FROM mine) q(a)", &["a"], &[], true),
+            ("(SELECT *, id AS b FROM mine) q(a)", &["a", "v", "b"], &[], false),
+            ("(SELECT m.* FROM mine m, other) q", &["id", "v"], &[], false),
+            ("(SELECT * FROM mine, other) q", &["id", "v", "id", "w"], &[], true),
+            ("(SELECT * FROM (SELECT * FROM mine) r) q", &["id", "v"], &[], false),
+            ("(SELECT * FROM untold) q", &[], &[], true),
             ("mine q(a)", &["a", "v"], &[], false),
             ("(VALUES (1, 2)) q(a)", &["a", "column2"], &[], false),
             ("(SELECT DISTINCT ON (v) id, m.v, id x, max(id), id::text FROM mine m) q", &["id", "v", "x", "max", "id"], &[], false),
@@ -1479,13 +1643,137 @@ mod tests {
             "(SELECT count(*) FILTER (WHERE v > 'a') FROM mine)",
             "(SELECT rank() OVER (PARTITION BY v ORDER BY v DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM mine LIMIT 1)",
             "(SELECT v label FROM mine FETCH FIRST 1 ROW ONLY)",
+            "(SELECT v FROM mine ORDER BY v OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY)",
+            "(SELECT v FROM mine OFFSET 1 ROWS)",
+            "(SELECT max(v) FROM mine LIMIT ALL)",
+            "JSON_VALUE('{}', '$.a' RETURNING int NULL ON EMPTY ERROR ON ERROR)",
         ] {
-            let got = bound(&format!("SELECT f({arg})"), BODY).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
-            assert_eq!(got.args, [arg]);
+            let got = bound(&format!("SELECT f({arg})"), UNTOLD).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+            assert_eq!(got.args[0].replace("\"mine\".", ""), arg);
         }
-        // What the body has no column for is the statement's own to report.
-        assert_eq!(bound("SELECT f(nowhere)", BODY).unwrap().args, ["nowhere"]);
-        assert!(bound("SELECT f(nowhere)", "SELECT 1 FROM untold").is_err());
+        assert_eq!(bound("SELECT f(nowhere)", UNTOLD).err().map(|e| e.0), Some("42703"));
+    }
+
+    /// Whose a column is may be told by a `*`; where it is not, the remedy is
+    /// said and not that there is none.
+    #[test]
+    fn a_column_of_a_star_is_told_or_the_call_is_refused() {
+        let joined = "SELECT f((SELECT v FROM (SELECT * FROM mine) x JOIN (SELECT * FROM other) y ON y.id = x.id))";
+        written(joined, UNTOLD, "(SELECT \"x\".v FROM (SELECT * FROM mine) x JOIN (SELECT * FROM other) y ON y.id = x.id)", &["x", "y"]);
+        let unknown = "SELECT f((SELECT v FROM (SELECT * FROM a) x JOIN (SELECT * FROM b) y ON y.id = x.id))";
+        assert_eq!(bound(unknown, UNTOLD).err().map(|e| e.0), Some("0A000"));
+        // A relation called as an item of the body's own WITH.
+        let own = "WITH mine AS (SELECT secret AS v FROM sal) SELECT max(v) FROM mine";
+        assert_eq!(bound("SELECT f((SELECT max(v) FROM mine))", own).err().map(|e| e.0), Some("0A000"));
+    }
+
+    /// `body` with `__b1` for the one name that [`relabelled`] gave in it.
+    fn told(body: String) -> String {
+        match body.find("__b") {
+            Some(at) => {
+                let name = body[at..at + 19].to_string();
+                assert!(name[3..].bytes().all(|b| b.is_ascii_hexdigit()), "{body}");
+                body.replace(&name, "__b1")
+            }
+            None => body,
+        }
+    }
+
+    /// The name given cannot be told from another call's.
+    #[test]
+    fn a_name_given_to_a_relation_of_the_body_is_another_each_time() {
+        let once = || relabelled("SELECT name FROM sal", &[Taken { label: "sal".to_string(), column: false }], &[], &[]);
+        let (one, other) = (once(), once());
+        assert_ne!(one, other);
+        assert_eq!(told(one), told(other));
+    }
+
+    /// Any word may be a function's name: what one is given is looked up as
+    /// any argument is, and is no list of columns and no relation.
+    #[test]
+    fn the_arguments_of_a_function_called_as_a_word_of_a_query_are_looked_up() {
+        for sql in [
+            "SELECT f(using(secret))",
+            "SELECT f(update(secret))",
+            "SELECT f(upper(using(secret)))",
+            "SELECT f(using(secret)) FROM mine",
+            "SELECT f((SELECT max(using(secret)) FROM mine))",
+            "SELECT f((SELECT max(v) FROM mine WHERE using(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE join(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE update(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine WHERE from(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine GROUP BY v HAVING from(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine JOIN other ON join(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM mine JOIN other ON using(secret) = 'a'))",
+            "SELECT f((SELECT max(v) FROM (mine JOIN other ON true AND join(secret) = 'a')))",
+            "SELECT f((SELECT max(v) FROM (mine JOIN other ON true AND using(secret) = 'a')))",
+            "SELECT f(('a', 'b') IN (SELECT from('a'), secret))",
+            "SELECT f(('a', 'b') IN (SELECT 2 * from('a'), secret))",
+            "SELECT f(delete('a') || using(secret))",
+            "SELECT f(delete('a') || from(secret))",
+        ] {
+            assert_eq!(bound(sql, BODY).err().map(|e| e.0), Some("42703"), "{sql}");
+        }
+        // Those of a query are read as before.
+        for (arg, want) in [
+            ("(SELECT max(v) FROM (mine JOIN other USING (id)))", "(SELECT max(v) FROM (mine JOIN other USING (id)))"),
+            ("(SELECT max(v) FROM mine CROSS JOIN (other JOIN seen USING (id)))", "(SELECT max(v) FROM mine CROSS JOIN (other JOIN seen USING (id)))"),
+            ("(SELECT max(v) FROM mine JOIN (other JOIN seen USING (id)) o USING (id))", "(SELECT max(v) FROM mine JOIN (other JOIN seen USING (id)) o USING (id))"),
+        ] {
+            assert_eq!(bound(&format!("SELECT f({arg})"), BODY).unwrap().args, [want]);
+        }
+        written("SELECT f((SELECT max(id) FROM (SELECT * FROM (mine)) q))", BODY, "(SELECT max(\"q\".id) FROM (SELECT * FROM (mine)) q)", &["q"]);
+        written("WITH o AS (SELECT 1) UPDATE mine SET v = f(id)", BODY, "\"mine\".id", &["mine"]);
+        written("UPDATE ONLY mine m SET v = f(id)", BODY, "\"m\".id", &["m"]);
+        written("DELETE FROM mine USING other WHERE f(v || w) = 'a'", UNTOLD, "\"mine\".v || \"other\".w", &["mine", "other"]);
+        written(
+            "MERGE INTO mine m USING (SELECT id AS n FROM other) o ON m.id = o.n WHEN MATCHED THEN UPDATE SET v = f(n)",
+            UNTOLD,
+            "\"o\".n",
+            &["o"],
+        );
+    }
+
+    /// `make_interval(days => 5)` names a parameter by the word, whatever the
+    /// body has of that name.
+    #[test]
+    fn a_parameter_named_in_a_call_is_no_column() {
+        for (body, arg, want) in [
+            (UNTOLD, "make_interval(days => 5)", "make_interval(days => 5)"),
+            (UNTOLD, "make_interval(hours => 1, mins => 2)", "make_interval(hours => 1, mins => 2)"),
+            ("SELECT name FROM sal", "make_interval(name => id)", "make_interval(name => \"mine\".id)"),
+        ] {
+            let got = bound(&format!("SELECT f({arg}) FROM mine"), body).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+            assert_eq!(got.args, [want]);
+        }
+        for arg in ["make_interval(days => secret)", "make_interval(secret = > 1)", "upper(secret => 'a')", "make_interval(secret >= 1)", "(secret => 'a')"] {
+            assert_eq!(bound(&format!("SELECT f({arg})"), BODY).err().map(|e| e.0), Some("42703"), "{arg}");
+        }
+    }
+
+    /// What an argument brings in by name is not written anew: a column that
+    /// is not surely of a relation there may be the body's.
+    #[test]
+    fn a_column_brought_in_is_surely_of_a_relation_there() {
+        let brought = |query: &str| {
+            let text = format!("({query})");
+            let body = Scope::read(BODY, &known);
+            let got = Scope::read(&text, &known).bind("f", &(0..0), &[(0, text.as_str())], &body, true);
+            got.map(|_| ()).map_err(|e| e.0)
+        };
+        for query in [
+            "SELECT max(secret) FROM (SELECT (id) FROM mine) q",
+            "SELECT max(secret) FROM mine, h()",
+            "SELECT max(v || secret) FROM mine, h()",
+            "SELECT max(secret) FROM mine CROSS JOIN (SELECT (w) FROM other) q",
+            "SELECT upper(secret) FROM (SELECT (id) FROM mine) q LIMIT 1",
+        ] {
+            assert_eq!(brought(query), Err("0A000"), "{query}");
+        }
+        assert_eq!(brought("SELECT using(secret)"), Err("42703"));
+        for query in ["SELECT max(id) FROM mine", "SELECT max(v) FROM mine, h()", "SELECT max(q.id) FROM (SELECT (id) FROM mine) q", "SELECT max(id) FROM (SELECT * FROM mine) q"] {
+            assert_eq!(brought(query), Ok(()), "{query}");
+        }
     }
 
     #[test]
@@ -1501,7 +1789,7 @@ mod tests {
             ("SELECT q.a FROM (SELECT 1 AS a) q", "q", "SELECT __b1.a FROM (SELECT 1 AS a) __b1"),
             ("SELECT name FROM sal WHERE id = k", "mine", "SELECT name FROM sal WHERE id = k"),
         ] {
-            let got = relabelled(body, &taken(label), &[], &["k".to_string()]);
+            let got = told(relabelled(body, &taken(label), &[], &["k".to_string()]));
             let want = want.replace("row_to_json(sal)", "row_to_json(__b1)");
             assert_eq!(got, want, "{body}");
         }
