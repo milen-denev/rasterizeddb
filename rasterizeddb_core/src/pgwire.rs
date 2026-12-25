@@ -333,6 +333,8 @@ mod j3_routine_tests;
 #[cfg(test)]
 mod k1_function_tests;
 #[cfg(test)]
+mod m1_feature_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod exclusion_tests;

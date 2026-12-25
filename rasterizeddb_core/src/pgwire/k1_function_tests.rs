@@ -7,7 +7,7 @@ use super::owner_tests::session;
 
 /// Runs each statement in turn, in one session, and says every one whose
 /// rows (cells with commas between, or `!` and the code) are not PostgreSQL's.
-async fn agree(cases: &[(&str, &[&str])]) {
+pub(super) async fn agree(cases: &[(&str, &[&str])]) {
     let db = db().await;
     let mut s = session(&db);
     let mut wrong = Vec::new();
