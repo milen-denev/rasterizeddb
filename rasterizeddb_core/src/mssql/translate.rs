@@ -25,7 +25,7 @@ use super::catalog::{self, Extras};
 use super::lex::{Tok, Token, matching_paren, split_commas};
 use crate::core::database::Database;
 use crate::sqlcompat::{
-    call, find_top, ident_sql, kw, literal_str, quote_ident, render_text, wrap,
+    Given, call, find_top, ident_sql, kw, literal_str, quote_ident, render_text, wrap,
 };
 
 /// A local variable's, or a function's, value.
@@ -782,11 +782,11 @@ pub(crate) fn type_tokens(tokens: &[Token]) -> std::sync::Arc<[Token]> {
 /// client asked for is refused.
 pub(crate) fn typed_parameters(tokens: Vec<Token>, env: &dyn Env, copy: bool) -> Result<Vec<Token>, TsqlError> {
     let mut finer = None;
-    let typed = crate::sqlcompat::typed_outputs(tokens.clone(), |t, beside| typed_parameter(t, beside, env, false, &mut finer));
+    let typed = crate::sqlcompat::typed_outputs(tokens.clone(), true, |t, given| typed_parameter(t, given, env, false, &mut finer));
     match finer {
         None => Ok(typed),
         Some(_) if copy => {
-            Ok(crate::sqlcompat::typed_outputs(tokens, |t, beside| typed_parameter(t, beside, env, true, &mut finer)))
+            Ok(crate::sqlcompat::typed_outputs(tokens, true, |t, given| typed_parameter(t, given, env, true, &mut finer)))
         }
         Some(name) => Err(TsqlError::unsupported(format!(
             "SELECT … INTO of @{name}, a time whose seventh digit the new column would not keep (CAST it to one of six digits)"
@@ -798,7 +798,7 @@ pub(crate) fn typed_parameters(tokens: Vec<Token>, env: &dyn Env, copy: bool) ->
 /// it as it is. `finer` is given the name of a time with a seventh digit;
 /// `as_text` casts every type that keeps one to text, so that the branches
 /// of a UNION agree.
-fn typed_parameter(t: &Token, beside_operator: bool, env: &dyn Env, as_text: bool, finer: &mut Option<String>) -> Option<Vec<Token>> {
+fn typed_parameter(t: &Token, given: Given, env: &dyn Env, as_text: bool, finer: &mut Option<String>) -> Option<Vec<Token>> {
     let Tok::UserVar(name) = &t.tok else { return None };
     let ty = env.declared_type(name)?;
     // A type the engine does not have: as before.
@@ -808,9 +808,18 @@ fn typed_parameter(t: &Token, beside_operator: bool, env: &dyn Env, as_text: boo
         kind.as_str(),
         "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "DECIMAL" | "NUMERIC" | "DEC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
     );
-    // What `+` means of a string is read from the parameter itself.
-    if beside_operator && !number {
-        return None;
+    // Beside a column a string or a bit is of the column's type
+    // (`ISNULL(created, @text)`, `ISNULL(n, @bit)`), as the literal is; a
+    // cast one was refused there.
+    let takes_the_others = matches!(
+        kind.as_str(),
+        "BIT" | "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "CHARACTER" | "TEXT" | "NTEXT" | "SYSNAME" | "XML"
+    );
+    match given {
+        // What `+` means of a string is read from the parameter itself.
+        Given::Operand if !number => return None,
+        Given::Part if takes_the_others => return None,
+        _ => {}
     }
     let text = env.param_text(name).unwrap_or_else(|| env.variable(name).and_then(|v| v.text()));
     let keeps = keeps_ticks(&ty);
@@ -11149,6 +11158,13 @@ mod tests {
             (
                 "SELECT TOP (@p0) CASE WHEN a = @p0 THEN @p0 ELSE 0 END AS c, ISNULL(@none, x) AS d, LEFT(b, @p0) AS l FROM t",
                 "SELECT TOP (@p0) CASE WHEN a = @p0 THEN CAST(@p0 AS int) ELSE 0 END AS c, ISNULL(CAST(@none AS datetime2), x) AS d, LEFT(b, @p0) AS l FROM t",
+            ),
+            // An `=` names the column.
+            ("SELECT k = @p1, d = @none FROM t", "SELECT k = CAST(@p1 AS nvarchar(20)), d = CAST(@none AS datetime2) FROM t"),
+            // Beside a column a string is of the column's type.
+            (
+                "SELECT ISNULL(d, @digits) AS a, CASE WHEN x = 1 THEN d ELSE @p1 END AS b, (@p1) AS c FROM t",
+                "SELECT ISNULL(d, @digits) AS a, CASE WHEN x = 1 THEN d ELSE @p1 END AS b, (CAST(@p1 AS nvarchar(20))) AS c FROM t",
             ),
             ("SELECT CAST(@p0 AS bigint) AS k, a IN (@p0) AS i FROM t", "SELECT CAST(@p0 AS bigint) AS k, a IN (@p0) AS i FROM t"),
         ] {

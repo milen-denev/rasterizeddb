@@ -471,6 +471,17 @@ pub(crate) fn find_top(tokens: &[Token], from: usize, words: &[&str]) -> Option<
     None
 }
 
+/// What a value [`typed_outputs`] finds is of its column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Given {
+    /// All of it.
+    Column,
+    /// A call's argument or a `CASE`'s branch: other values stand for it.
+    Part,
+    /// Beside an operator.
+    Operand,
+}
+
 /// Where a query's token stands, for [`typed_outputs`].
 #[derive(Clone, Copy, Default)]
 struct Outputs {
@@ -481,32 +492,41 @@ struct Outputs {
     rest: bool,
     /// In a `CASE`'s condition.
     when: bool,
+    /// In a call's arguments.
+    part: bool,
+    /// How many `CASE`s it is in, in these parentheses.
+    cases: usize,
 }
 
 /// Whether the first and the later things in the parentheses after `word`
-/// are values the query gives out as they are.
-fn outputs_after(word: &str) -> (bool, bool) {
+/// are values the query gives out as they are, and whether it is a call.
+fn outputs_after(word: &str) -> (bool, bool, bool) {
     match word {
         "VALUES" | "ROW" | "SELECT" | "DISTINCT" | "ALL" | "BY" | "THEN" | "ELSE" | "CASE" | "OVER" | "GROUP" | "SETS"
-        | "ROLLUP" | "CUBE" | "UNION" | "EXCEPT" | "INTERSECT" => (true, true),
+        | "ROLLUP" | "CUBE" | "UNION" | "EXCEPT" | "INTERSECT" => (true, true, false),
         // Calls whose answer has their arguments' type.
         "ISNULL" | "IFNULL" | "COALESCE" | "NULLIF" | "GREATEST" | "LEAST" | "MIN" | "MAX" | "SUM" | "AVG" | "ABS"
-        | "CEILING" | "FLOOR" | "SQUARE" | "FIRST_VALUE" | "LAST_VALUE" => (true, true),
-        "ROUND" => (true, false),
-        "IIF" | "IF" | "CHOOSE" => (false, true),
-        _ => (false, false),
+        | "CEILING" | "FLOOR" | "SQUARE" | "FIRST_VALUE" | "LAST_VALUE" => (true, true, true),
+        "ROUND" => (true, false, true),
+        "IIF" | "IF" | "CHOOSE" => (false, true, true),
+        _ => (false, false, false),
     }
 }
 
 /// `tokens`, a query a table is made from, with each parameter or variable
 /// that gives one of its columns a type replaced by what `typed` makes of it
-/// (`CAST(@p AS int)`); `None` leaves it. `typed` is told whether it stands
-/// beside an operator. The engine is sent a bound value as a literal, and
-/// the column made of it had the literal's type, not the declared one.
+/// (`CAST(@p AS int)`); `None` leaves it. `typed` is told what it is of the
+/// column. The engine is sent a bound value as a literal, and the column made
+/// of it had the literal's type, not the declared one. With `names`, an `=`
+/// before a value names its column (T-SQL's `SELECT k = @p`).
 ///
 /// Not one a condition, a `LIMIT` or a call of any other kind reads: those
 /// give the value a type themselves.
-pub(crate) fn typed_outputs(tokens: Vec<Token>, mut typed: impl FnMut(&Token, bool) -> Option<Vec<Token>>) -> Vec<Token> {
+pub(crate) fn typed_outputs(
+    tokens: Vec<Token>,
+    names: bool,
+    mut typed: impl FnMut(&Token, Given) -> Option<Vec<Token>>,
+) -> Vec<Token> {
     let value = |t: &Token| matches!(t.tok, Tok::Param(_) | Tok::UserVar(_));
     if !tokens.iter().any(value) {
         return tokens;
@@ -520,11 +540,12 @@ pub(crate) fn typed_outputs(tokens: Vec<Token>, mut typed: impl FnMut(&Token, bo
         if t.is_op("(") {
             outer.push(at);
             let listed = at.list && !at.when;
-            let (first, later) = match before {
+            let (first, later, call) = match before {
                 Some(b) if b.ident().is_some() || matches!(b.tok, Tok::Raw(_)) => outputs_after(&b.upper().unwrap_or_default()),
-                _ => (true, true),
+                _ => (true, true, false),
             };
-            at = Outputs { list: listed && first, rest: listed && later, when: false };
+            let part = at.part || at.cases > 0 || call;
+            at = Outputs { list: listed && first, rest: listed && later, when: false, part, cases: 0 };
         } else if t.is_op(")") {
             at = outer.pop().unwrap_or_default();
         } else if t.is_op(",") {
@@ -538,20 +559,38 @@ pub(crate) fn typed_outputs(tokens: Vec<Token>, mut typed: impl FnMut(&Token, bo
             }) || after.is_some_and(|t| t.is_word("PRECEDING") || t.is_word("FOLLOWING"));
             if at.list && !at.when && !read {
                 let operator = |t: Option<&Token>| t.is_some_and(|t| matches!(&t.tok, Tok::Op(o) if !matches!(o.as_str(), "(" | ")" | "," | ";")));
-                if let Some(cast) = typed(t, operator(before) || operator(after)) {
+                let part = at.part || at.cases > 0;
+                let named = names && !part && before.is_some_and(|b| b.is_op("="));
+                let given = if (operator(before) && !named) || operator(after) {
+                    Given::Operand
+                } else if part {
+                    Given::Part
+                } else {
+                    Given::Column
+                };
+                if let Some(cast) = typed(t, given) {
                     out.extend(cast);
                     continue;
                 }
             }
         } else if let Some(word) = t.upper().filter(|_| !before.is_some_and(|b| b.is_op("."))) {
             match word.as_str() {
-                "SELECT" | "VALUES" | "BY" => at = Outputs { list: true, rest: true, when: false },
+                "SELECT" | "VALUES" | "BY" => at = Outputs { list: true, rest: true, part: at.part, ..Outputs::default() },
                 // `a IS DISTINCT FROM b`.
                 "FROM" if before.is_some_and(|b| b.is_word("DISTINCT")) => {}
-                "FROM" | "WHERE" | "ON" | "HAVING" | "JOIN" | "USING" | "SET" | "INTO" | "LIMIT" | "FETCH" => at = Outputs::default(),
-                "OFFSET" if after.is_some_and(|t| value(t) || t.is_op("(") || matches!(t.tok, Tok::Num(_))) => at = Outputs::default(),
+                "FROM" | "WHERE" | "ON" | "HAVING" | "JOIN" | "USING" | "SET" | "INTO" | "LIMIT" | "FETCH" => {
+                    at = Outputs { part: at.part, ..Outputs::default() }
+                }
+                "OFFSET" if after.is_some_and(|t| value(t) || t.is_op("(") || matches!(t.tok, Tok::Num(_))) => {
+                    at = Outputs { part: at.part, ..Outputs::default() }
+                }
+                "CASE" => at.cases += 1,
                 "WHEN" => at.when = true,
-                "THEN" | "ELSE" | "END" => at.when = false,
+                "THEN" | "ELSE" => at.when = false,
+                "END" => {
+                    at.when = false;
+                    at.cases = at.cases.saturating_sub(1);
+                }
                 _ => {}
             }
         }

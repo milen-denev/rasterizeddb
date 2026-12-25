@@ -4572,7 +4572,7 @@ impl Session {
                 };
                 let tokens = if makes {
                     let types = &prepared.param_types;
-                    crate::sqlcompat::typed_outputs(tokens, |t, beside| made_column(t, beside, types, &values))
+                    crate::sqlcompat::typed_outputs(tokens, false, |t, given| made_column(t, given, types, &values))
                 } else {
                     tokens
                 };
@@ -6867,10 +6867,18 @@ fn decode_params(
 /// bound with; `None` leaves it to its value (a string, an unsigned number
 /// past `bigint`, a NULL bound with no type or as a decimal, whose scale is
 /// not known). As a literal a date or a NULL made a text column.
-fn made_column(t: &Token, beside_operator: bool, types: &[(u8, bool)], values: &[Option<ParamValue>]) -> Option<Vec<Token>> {
+fn made_column(
+    t: &Token,
+    given: crate::sqlcompat::Given,
+    types: &[(u8, bool)],
+    values: &[Option<ParamValue>],
+) -> Option<Vec<Token>> {
+    use crate::sqlcompat::Given;
     use results::*;
     let Tok::Param(k) = t.tok else { return None };
     let ty = match (types.get(k)?.0, values.get(k)?) {
+        // `IFNULL(?, name)`: the others say the type of a NULL.
+        (_, None) if given == Given::Part => return None,
         (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, None) => "SIGNED",
         (T_TINY | T_SHORT | T_LONG | T_INT24 | T_LONGLONG | T_YEAR, Some(ParamValue::Num(n))) if n.parse::<i64>().is_ok() => "SIGNED",
         (T_FLOAT, _) => "FLOAT",
@@ -6878,8 +6886,9 @@ fn made_column(t: &Token, beside_operator: bool, types: &[(u8, bool)], values: &
         (T_DECIMAL | T_NEWDECIMAL, Some(ParamValue::Text(n))) if crate::pg_params::is_numeric_literal(n) => {
             return Some(vec![Token::new(num_token(n.trim()))]);
         }
-        // What an operator means of these is read from the value.
-        _ if beside_operator => return None,
+        // What an operator means of these is read from the value, and beside
+        // a column (`IFNULL(name, ?)`) they are of the column's type.
+        _ if given != Given::Column => return None,
         (T_DATE, _) => "DATE",
         (T_DATETIME | T_TIMESTAMP, _) => "DATETIME",
         (T_TIME, _) => "TIME",
