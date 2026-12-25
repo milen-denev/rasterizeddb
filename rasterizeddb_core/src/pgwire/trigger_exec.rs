@@ -2567,6 +2567,17 @@ pub(super) async fn run_plpgsql_calls(
             }
             None => standing_for(&call, &value),
         };
+        // `pg_typeof(f())`: the value put in is the name's text.
+        let asked = call.rows.is_none()
+            && stmt[..call.span.start].trim_end().strip_suffix('(').is_some_and(|before| {
+                let before = before.trim_end();
+                before.len().checked_sub("pg_typeof".len()).and_then(|at| before.get(at..)).is_some_and(|w| w.eq_ignore_ascii_case("pg_typeof"))
+            })
+            && stmt[call.span.end..].trim_start().starts_with(')');
+        let replacement = match crate::core::rql::functions::object_identifier(&call.routine, &call.routine.return_type) {
+            Some(ty) if asked => replacement.map(|value| format!("{value}, '{}{ty}'", crate::core::rql::output_types::NAMED)),
+            _ => replacement,
+        };
         match replacement {
             Ok(replacement) => edits.push((call.span, replacement)),
             Err((code, message)) => return Ok(Err((code.to_string(), message))),

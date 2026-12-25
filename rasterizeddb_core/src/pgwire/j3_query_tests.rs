@@ -391,6 +391,7 @@ async fn object_identifiers_that_are_computed_are_shown_by_name() {
             ("SELECT * FROM k1()", &["rr1,integer", "rr1,text"]),
             ("SELECT c::text FROM k1()", &["rr1", "rr1"]),
             ("SELECT k2()", &["rr1"]),
+            ("SELECT pg_typeof(k2())", &["regclass"]),
             ("SELECT * FROM k3()", &["now", "now"]),
         ],
     )

@@ -236,6 +236,11 @@ are `bigint` and `text`, so:
   - there are no columns of `regoper`, `regoperator`, `regcollation`,
     `regconfig` or `regdictionary`, nor of an array of any of these types;
   - a server before 1.2.10 reads such a column as a `bigint`;
+  - `CREATE TABLE ... AS` of an array of them makes a `text[]` of the names;
+  - a column of these types that a PL/pgSQL function gives (`RETURNS TABLE (c
+    regclass)`, `RETURNS SETOF regtype`) is the name as a `text`: compare it
+    with a text, not with an `oid`, which is refused, and `pg_typeof` of the
+    column says `text`;
 - an array beside one of another kind, and an enum's value or array beside a
   text, have no operator and no common type (42883, 42804, 42846). The arrays
   kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;

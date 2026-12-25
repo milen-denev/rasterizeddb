@@ -953,7 +953,17 @@ pub(crate) fn cast_as(routine: &Routine, value: &str, ty: &str) -> Result<String
 /// pass reads the casts of the text it is put in any more: a `regclass` and
 /// its kin are the name they are shown as.
 pub(crate) fn returned_as(routine: &Routine, value: &str, ty: &str) -> Result<String, Refusal> {
-    const SHOWN: [&str; 11] = [
+    match object_identifier(routine, ty) {
+        Some("regconfig") => Ok(format!("CAST(({value}) AS text)")),
+        Some(name) => Ok(format!("__{name}_name(CAST(({value}) AS text))")),
+        None => cast_as(routine, value, ty),
+    }
+}
+
+/// `ty`, a type `routine` is declared with, where it is `regclass` or one of
+/// its kin.
+pub(crate) fn object_identifier(routine: &Routine, ty: &str) -> Option<&'static str> {
+    const TYPES: &[&str] = &[
         "regclass",
         "regtype",
         "regproc",
@@ -967,11 +977,7 @@ pub(crate) fn returned_as(routine: &Routine, value: &str, ty: &str) -> Result<St
         "regconfig",
     ];
     let base = base_type(&routine.types, ty).trim().trim_start_matches("pg_catalog.").to_ascii_lowercase();
-    match SHOWN.iter().find(|name| **name == base) {
-        Some(&"regconfig") => Ok(format!("CAST(({value}) AS text)")),
-        Some(name) => Ok(format!("__{name}_name(CAST(({value}) AS text))")),
-        None => cast_as(routine, value, ty),
-    }
+    TYPES.iter().find(|name| **name == base).copied()
 }
 
 /// Makes the table the routines are kept in, when there is none yet.
