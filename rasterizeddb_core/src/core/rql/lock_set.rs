@@ -2027,6 +2027,22 @@ fn create_table_as(toks: &[Tok<'_>]) -> Option<usize> {
     None
 }
 
+/// Whether the DDL `sql` is a table's or an index's, a `TRUNCATE` among them:
+/// what is done to a partitioned or a settling table by statements of its own.
+/// (Not a view's, a routine's or a policy's, whose queries run later.)
+pub(crate) fn is_table_ddl(sql: &str) -> bool {
+    const BEFORE: &[&str] = &["TEMP", "TEMPORARY", "GLOBAL", "LOCAL", "UNLOGGED", "UNIQUE", "ANALYTICS", "SETTLING"];
+    let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if crate::core::sql_scan::starts_with_keyword(sql, "TRUNCATE") {
+        return true;
+    }
+    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(sql, verb)) {
+        return false;
+    }
+    let toks = tokens_spanned(sql).0;
+    (1..toks.len()).find(|&i| !is_any(&toks, i, BEFORE)).is_some_and(|i| is_any(&toks, i, &["TABLE", "INDEX"]))
+}
+
 /// The queries the DDL `sql`, or a `TRUNCATE`, holds in parentheses, each as
 /// it stands between them, or the one query of a `CREATE TABLE … AS`, for
 /// which the second of the answer is true. None for a statement that is no
@@ -2465,6 +2481,33 @@ mod tests {
         assert_eq!(set("CREATE UNIQUE INDEX IF NOT EXISTS ix ON ONLY t ((doc->>'k'))"), s(&[("t", AE)]));
         assert_eq!(set("CREATE TABLE n (id INT REFERENCES p (id))"), s(&[]));
         assert_eq!(set("CREATE TABLE n (id INT, g INT GENERATED ALWAYS AS (id * 2) STORED)"), s(&[]));
+    }
+
+    #[test]
+    fn what_is_a_tables_ddl() {
+        for sql in [
+            "CREATE TABLE n (id int)",
+            "/* a */ create unlogged table\"n\" (id int)",
+            "CREATE TEMP TABLE n (id int)",
+            "CREATE SETTLING TABLE n (id int) SETTLE WHEN (id > 1)",
+            "ALTER TABLE n ADD COLUMN a int",
+            "CREATE UNIQUE INDEX i ON n (id)",
+            "DROP TABLE n",
+            "TRUNCATE n",
+        ] {
+            assert!(is_table_ddl(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE POLICY p ON n USING (id IN (SELECT id FROM t))",
+            "CREATE OR REPLACE VIEW v AS SELECT * FROM (SELECT id FROM t) x",
+            "CREATE PUBLICATION p FOR TABLE n",
+            "CREATE \"table\"",
+            "ALTER VIEW v RENAME TO w",
+            "SELECT 1",
+            "CREATE",
+        ] {
+            assert!(!is_table_ddl(sql), "{sql}");
+        }
     }
 
     #[test]

@@ -16896,6 +16896,16 @@ where
     {
         return Ok(done);
     }
+    // The queries it holds, with the role's rights: a settling table's and a
+    // partitioned one's statement is run below as statements of the engine's,
+    // which are asked for nothing.
+    if !state.partition_internal
+        && state.role_rights()
+        && crate::core::rql::lock_set::is_table_ddl(stmt)
+        && let Some((code, message)) = Box::pin(privilege_statements::ddl_reads_refusal(database, state, resolved, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A settling table made, changed, settled now or dropped.
     #[cfg(feature = "columnar")]
     if !state.partition_internal
@@ -17421,7 +17431,8 @@ where
             return Ok(());
         }
     };
-    // The queries a schema change holds, which the check below reads none of.
+    // The queries a schema change holds, which the check below reads none of
+    // (a table's were asked above as it was written).
     if sequence_role.is_some()
         && let Some((code, message)) = Box::pin(privilege_statements::ddl_reads_refusal(database, state, resolved, stmt)).await
     {

@@ -2952,6 +2952,50 @@ async fn a_query_in_any_ddl_is_read_with_the_rights_of_its_role() {
     assert!(e.contains("42601"), "{e}");
 }
 
+/// Those of a partitioned table's DDL too, which is run as statements of the
+/// engine's own; what the role may read is taken as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_the_ddl_of_a_partitioned_table_is_read_with_the_rights_of_its_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO closed_t (id, v) VALUES (1, 739)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE p (a INT, b INT) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut s, "INSERT INTO p (a, b) VALUES (1, 1)").await;
+    let query = "(SELECT v FROM closed_t WHERE id = 1)";
+    for sql in [
+        format!("CREATE TABLE q (a INT, n NUMERIC({query})) PARTITION BY RANGE (a)"),
+        format!("CREATE TABLE q (a INT, n NUMERIC({query})) PARTITION BY HASH (a)"),
+        format!("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO ({query})"),
+        format!("ALTER TABLE p ADD COLUMN n NUMERIC({query})"),
+        format!("ALTER TABLE p ALTER COLUMN b TYPE NUMERIC({query})"),
+        format!("/* of p */ ALTER TABLE p ADD COLUMN n NUMERIC({query})"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("permission denied") && !e.contains("739"), "{sql}: {e}");
+        let e = refused(&db, &mut s, &format!("DO $$ BEGIN {sql}; END $$")).await;
+        assert!(e.contains("permission denied") && !e.contains("739"), "in a body: {sql}: {e}");
+    }
+    assert!(!db.has_table("q") && !db.has_table("p2"));
+    refused(&db, &mut s, "SELECT n FROM p").await;
+    // A policy's query is asked for when it is run.
+    ok(&db, &mut s, "CREATE TABLE own_t (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE POLICY kept ON own_t USING (id IN (SELECT id FROM closed_t))").await;
+    // Its own DDL goes on.
+    ok(&db, &mut s, "ALTER TABLE p ADD COLUMN n NUMERIC(10, 2)").await;
+    ok(&db, &mut s, "CREATE INDEX p_b ON p (b)").await;
+    ok(&db, &mut s, "TRUNCATE p").await;
+    ok(&db, &mut s, "DROP TABLE p").await;
+}
+
 /// A COPY needs INSERT on the columns it fills, whether or not a row comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_of_no_rows_needs_insert() {
