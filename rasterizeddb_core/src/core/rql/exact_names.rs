@@ -301,7 +301,7 @@ fn created(t: &Text<'_>, at: usize, columns_of: Known<'_>, out: &mut Vec<(usize,
     for (a, b) in t.split(open + 1, close) {
         if t.is(a, "LIKE") {
             own = None;
-        } else if !t.is_any(a, &["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"])
+        } else if !t.is_any(a, &["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "NOT"])
             && let (Some(own), Some(name)) = (own.as_mut(), t.name(a))
         {
             own.push(name);

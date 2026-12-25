@@ -95,6 +95,10 @@ pub(super) fn told<'m>(sqlstate: &str, message: &'m str, called: bool) -> Told<'
         }
         text
     };
+    // (An exclusion's ends with a row's values.)
+    if sqlstate == "23P01" {
+        return Told { message, detail: None, hint: None };
+    }
     // A row's values may say anything, a DETAIL or a HINT too.
     if let Some((head, detail)) = message.strip_suffix(')').and_then(|m| m.split_once(ROW_FOLLOWS)) {
         return Told { message: head, detail: Some(format!("{}{detail}", &ROW_FOLLOWS[" (DETAIL: ".len()..])), hint: None };

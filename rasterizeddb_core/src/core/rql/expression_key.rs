@@ -138,8 +138,34 @@ fn unwrapped(text: &str) -> &str {
 }
 
 /// Whether `item` is an expression, not a column with its modifiers.
-fn is_expression(item: &str) -> bool {
+pub(crate) fn is_expression(item: &str) -> bool {
     !item.trim().is_empty() && crate::core::rql::unique_key::key_column(item).is_err()
+}
+
+/// The expression `item` of a key's list is, without what surrounds it.
+pub(crate) fn expression_of(item: &str) -> &str {
+    unwrapped(without_modifiers(item))
+}
+
+/// Whether `text` is one call of a function and nothing around it.
+pub(crate) fn is_call(text: &str) -> bool {
+    let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    word > 0
+        && text[word..].starts_with('(')
+        && crate::core::rql::unique_key::list_close(&text[word..]) == Some(text.len() - word - 1)
+}
+
+/// What `item` of a key's list is called in a name derived from it: its
+/// column, the function it calls, or `expr`.
+pub(crate) fn label(item: &str) -> String {
+    match crate::core::rql::unique_key::key_column(item) {
+        Ok(column) => column,
+        Err(_) => {
+            let text = expression_of(item);
+            let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if is_call(text) { text[..word].to_ascii_lowercase() } else { "expr".to_string() }
+        }
+    }
 }
 
 /// Whether `sql` is a `CREATE UNIQUE INDEX` with an expression in its key:
@@ -162,22 +188,7 @@ pub fn named(sql: &str) -> Option<String> {
     if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
         return None;
     }
-    let mut what: Vec<String> = Vec::with_capacity(parts.items.len());
-    for item in &parts.items {
-        let label = match crate::core::rql::unique_key::key_column(item) {
-            Ok(column) => column.to_string(),
-            // After its function, or `expr`.
-            Err(_) => {
-                let text = unwrapped(without_modifiers(item));
-                let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
-                let call = word > 0 && text[word..].starts_with('(') && {
-                    crate::core::rql::unique_key::list_close(&text[word..]) == Some(text.len() - word - 1)
-                };
-                if call { text[..word].to_ascii_lowercase() } else { "expr".to_string() }
-            }
-        };
-        what.push(label);
-    }
+    let what: Vec<String> = parts.items.iter().map(|item| label(item)).collect();
     let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", parts.table, what.join("_")), "_idx");
     Some(format!(
         "{} \"{}\" {}{}{}",
@@ -221,7 +232,7 @@ pub fn column_name(expression: &str) -> String {
 }
 
 /// The type the hidden column is declared with, or why there is none.
-fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, String> {
+pub(crate) fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, String> {
     let db_type = crate::core::rql::expr::static_type(expr);
     Ok(match db_type {
         DbType::STRING | DbType::CHAR => "TEXT",
@@ -243,6 +254,37 @@ fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, Stri
             ))
         }
     })
+}
+
+/// `expression` of a key over `fields`, read with the functions it calls put
+/// in. Refused where it may give another value at another time.
+pub(crate) fn read(
+    database: &Database,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Result<crate::core::rql::expr::Expr, String> {
+    // The column keeps the client's text beside that (`stored_calls`), and is
+    // named after it.
+    let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression))
+        .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+    // One whose function reads a table is read with a NULL in the place of
+    // what it gives (`rql::asked`).
+    let resolved: std::borrow::Cow<'_, str> = match crate::core::rql::asked::stand_ins_now(database, expression) {
+        Ok(Some(text)) => text.into(),
+        Ok(None) => resolved,
+        Err(e) if e == crate::core::rql::asked::NOT_IMMUTABLE => {
+            return Err("functions in index expression must be marked IMMUTABLE".to_string());
+        }
+        Err(e) => return Err(e.replace("a generated column", "a unique index")),
+    };
+    let volatile = |text: &str| {
+        crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
+    };
+    if volatile(expression) || volatile(&resolved) {
+        return Err("functions in index expression must be marked IMMUTABLE".to_string());
+    }
+    crate::core::rql::generated::parse_expression(&resolved, fields)
+        .map_err(|e| format!("cannot read the index expression {expression}: {e}"))
 }
 
 /// What `sql` runs as, when it is a `CREATE UNIQUE INDEX` with an expression
@@ -271,28 +313,7 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
             continue;
         }
         let expression = unwrapped(without_modifiers(item));
-        // Read with the functions it calls put in; the column keeps the
-        // client's text beside that (`stored_calls`), and is named after it.
-        let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression))
-            .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
-        // One whose function reads a table is read with a NULL in the place of
-        // what it gives (`rql::asked`).
-        let resolved: std::borrow::Cow<'_, str> = match crate::core::rql::asked::stand_ins_now(database, expression) {
-            Ok(Some(text)) => text.into(),
-            Ok(None) => resolved,
-            Err(e) if e == crate::core::rql::asked::NOT_IMMUTABLE => {
-                return Err("functions in index expression must be marked IMMUTABLE".to_string());
-            }
-            Err(e) => return Err(e.replace("a generated column", "a unique index")),
-        };
-        let volatile = |text: &str| {
-            crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
-        };
-        if volatile(expression) || volatile(&resolved) {
-            return Err("functions in index expression must be marked IMMUTABLE".to_string());
-        }
-        let parsed = crate::core::rql::generated::parse_expression(&resolved, &fields)
-            .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+        let parsed = read(database, expression, &fields)?;
         let column = column_name(expression);
         if !items.iter().any(|i| i == &column) {
             let known = fields.iter().any(|f| f.name.eq_ignore_ascii_case(&column));
@@ -453,7 +474,7 @@ fn target_columns(database: &Database, table: &str, list: &str, after: &str) -> 
     names.sort();
     names.dedup();
     let predicate = crate::core::sql_scan::starts_with_keyword(after.trim_start(), "WHERE");
-    let found = schema.unique_keys.iter().filter(|k| !k.is_deleted && (predicate || k.predicate.is_none())).any(|k| {
+    let found = schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none() && (predicate || k.predicate.is_none())).any(|k| {
         // A key on a collation's companion is a key on its column.
         let mut columns: Vec<String> = k
             .columns

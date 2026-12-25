@@ -2971,7 +2971,9 @@ pub(crate) fn shared_declarations(schema: &crate::core::row::schema::TableSchema
     for f in schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted && Some(f.write_order as u32) != pk) {
         out.push((implicit_key_name(&schema.name, &f.name), true, vec![f.write_order as u32], None));
     }
-    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+    // (An exclusion constraint's index is listed from the constraint: what is
+    // built is over a part of its columns, or not at all.)
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()) {
         if let Some(columns) = key.columns.iter().map(|c| by_name(c)).collect::<Option<Vec<u32>>>() {
             out.push((key.name.clone(), true, columns, key.predicate_display()));
         }
@@ -3023,7 +3025,7 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
     for index in indexes.list().iter() {
         // A primary key over a text that ignores case has an index on the
         // column and one on its companion, of one name.
-        if hidden(&index.decl.name) || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index.decl.name)) {
+        if hidden(&index.decl.name) || crate::core::rql::exclusion::named(&schema, &index.decl.name).is_some() || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index.decl.name)) {
             continue;
         }
         let columns: Vec<String> = match &index.path {
@@ -3088,6 +3090,10 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
                 predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
             ),
         ));
+    }
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_some()) {
+        let shown = |c: &str| crate::core::rql::exclusion::shown_column(c, &schema.generated);
+        defs.extend(crate::core::rql::exclusion::index_definition(key, name, shown).map(|definition| (key.name.clone(), definition)));
     }
     for g in indexes.gin().iter() {
         if let Some(source) = g.text.as_ref().filter(|s| s.ann) {

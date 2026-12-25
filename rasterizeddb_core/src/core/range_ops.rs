@@ -203,6 +203,39 @@ pub fn set_operation(op: &str, db_type: &DbType, a: &[u8], b: &[u8]) -> Result<V
     }
 }
 
+/// `a && b` of two ranges of one type; `None` for bytes that are no range.
+pub fn overlap(db_type: &DbType, a: &[u8], b: &[u8]) -> Option<bool> {
+    Some(overlaps(&read(db_type, a)?, &read(db_type, b)?))
+}
+
+/// Two of `ranges` that overlap, by their places; `Err` for bytes that are no
+/// range. Read in the order of their lower bounds: one that begins before the
+/// furthest end so far overlaps the range that has it.
+pub fn first_overlap(db_type: &DbType, ranges: &[&[u8]]) -> Result<Option<(usize, usize)>, String> {
+    let bad = || format!("malformed range value of type {}", crate::core::value_codec::pg_input_type_name(db_type));
+    let mut read_all = Vec::with_capacity(ranges.len());
+    for (at, bytes) in ranges.iter().enumerate() {
+        let range = read(db_type, bytes).ok_or_else(bad)?;
+        if !range.empty {
+            read_all.push((at, range));
+        }
+    }
+    read_all.sort_by(|(_, a), (_, b)| cmp(&a.lo, &b.lo));
+    let mut furthest: Option<&(usize, Range)> = None;
+    for next in &read_all {
+        if let Some(reaching) = furthest {
+            if overlaps(&reaching.1, &next.1) {
+                return Ok(Some((next.0, reaching.0)));
+            }
+            if cmp(&reaching.1.hi, &next.1.hi) == Ordering::Greater {
+                continue;
+            }
+        }
+        furthest = Some(next);
+    }
+    Ok(None)
+}
+
 /// A positional test over two ranges of one type: `<<`, `>>`, `&<`, `&>`,
 /// `-|-`. An empty range is in no position (`false`).
 pub fn position(op: &str, db_type: &DbType, a: &[u8], b: &[u8]) -> Option<bool> {
@@ -336,6 +369,17 @@ mod tests {
         assert_eq!(set("-", &i, "(,5)", "[3,)").as_deref(), Ok("(,3)"));
         let n = DbType::NUMRANGE;
         assert_eq!(set("*", &n, "[1.5,2.5)", "[2,3]").as_deref(), Ok("[2,2.5)"));
+        assert_eq!(overlap(&i, &r(&i, "[1,5)"), &r(&i, "[4,9)")), Some(true));
+        assert_eq!(overlap(&i, &r(&i, "[1,5)"), &r(&i, "[5,9)")), Some(false));
+        assert_eq!(overlap(&i, &r(&i, "empty"), &r(&i, "(,)")), Some(false));
+        let first = |of: &[&str]| {
+            let all: Vec<Vec<u8>> = of.iter().map(|text| r(&i, text)).collect();
+            first_overlap(&i, &all.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(first(&["[5,9)", "empty", "[1,5)", "[9,)", "empty"]), None);
+        // The long one is not the neighbour of the one it overlaps.
+        assert_eq!(first(&["[7,8)", "[1,9)", "[20,30)"]), Some((0, 1)));
+        assert_eq!(first(&["(,)", "[7,8)"]), Some((1, 0)));
         // A continuous range keeps the bound a difference leaves open.
         assert_eq!(set("-", &n, "[1,3]", "[2,3]").as_deref(), Ok("[1,2)"));
         assert_eq!(set("-", &n, "[1,3]", "(2,4]").as_deref(), Ok("[1,2]"));

@@ -138,6 +138,7 @@ pub(crate) mod conflict_arbiter;
 pub mod collation;
 pub mod pg_regex;
 pub mod executor;
+pub mod exclusion;
 pub mod expression_key;
 pub(crate) mod failing_row;
 pub mod generated;

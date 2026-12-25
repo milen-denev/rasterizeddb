@@ -81,20 +81,25 @@ pub(super) fn refusal(loaded: &Loaded, theirs: &TableSchema, name: &str) -> Opti
 pub(super) fn keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> Vec<String> {
     use crate::core::rql::collation::base_of_key;
     let Some(view) = database.schema_view(name) else { return Vec::new() };
-    // Each key's columns, whichever way they are listed, its predicate, and
-    // whether its NULLs are equal.
-    type Key = (Vec<String>, Option<String>, bool);
+    // Each key's columns, whichever way they are listed, its predicate,
+    // whether its NULLs are equal, and what an exclusion compares.
+    type Key = (Vec<String>, Option<String>, bool, Option<String>);
+    let rule = crate::core::rql::exclusion::rule;
     let key = |columns: &[String], predicate: Option<&String>, nulls_equal: bool| -> Key {
         let mut columns: Vec<String> = columns.iter().map(|c| c.trim().to_ascii_lowercase()).collect();
         columns.sort_unstable();
-        (columns, predicate.cloned(), nulls_equal)
+        (columns, predicate.cloned(), nulls_equal, None)
     };
     let has = |schema: &TableSchema| -> Vec<Key> {
         let single = schema.fields.iter().filter(|f| !f.is_deleted && f.is_unique);
         let several = schema.unique_keys.iter().filter(|k| !k.is_deleted);
         single
             .map(|f| key(std::slice::from_ref(&f.name), None, false))
-            .chain(several.map(|k| key(&k.columns, k.predicate.as_ref(), k.nulls_equal)))
+            .chain(several.map(|k| {
+                let mut own = key(&k.columns, k.predicate.as_ref(), k.nulls_equal);
+                own.3 = rule(k);
+                own
+            }))
             .chain(unique_key::primary_key_of(schema).map(|k| key(&k.columns, None, false)))
             .collect()
     };
@@ -121,11 +126,15 @@ pub(super) fn keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> V
         }
     }
     for k in ours.unique_keys.iter().filter(|k| !k.is_deleted) {
-        let own = key(&k.columns, k.predicate.as_ref(), k.nulls_equal);
+        let mut own = key(&k.columns, k.predicate.as_ref(), k.nulls_equal);
+        own.3 = rule(k);
         if theirs.contains(&own) || made.contains(&own) {
             continue;
         }
-        if k.is_index() {
+        let shown = |c: &str| crate::core::rql::exclusion::shown_column(c, &ours.generated);
+        if let Some(clause) = crate::core::rql::exclusion::definition(k, shown) {
+            out.push(format!("ALTER TABLE {table} ADD {clause}"));
+        } else if k.is_index() {
             // As the parent's own statement made it: a predicate, an
             // expression, an order.
             let made_by = |s: &&String| {

@@ -40,7 +40,7 @@ pub(crate) fn same_columns(columns: &[String], named: &[String]) -> bool {
 /// Whether a key over every row of the table has exactly the columns `named`.
 pub(crate) fn full_key(schema: &TableSchema, named: &[String]) -> bool {
     let single = |name: &str| same_columns(&[name.to_string()], named);
-    schema.unique_keys.iter().any(|k| !k.is_deleted && k.predicate.is_none() && same_columns(&k.columns, named))
+    schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_whole() && same_columns(&k.columns, named))
         || schema.primary_key.as_deref().is_some_and(single)
         || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted && single(&f.name))
 }
@@ -55,7 +55,7 @@ pub(crate) fn partial_keys<'s>(
     let mut found = Vec::new();
     let Some(predicate) = predicate else { return Ok(found) };
     let mut said: Option<Result<Cond, String>> = None;
-    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && same_columns(&k.columns, named)) {
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none() && same_columns(&k.columns, named)) {
         let Some(own) = key.predicate.as_deref() else { continue };
         if same_text(own, predicate) {
             found.push(key);

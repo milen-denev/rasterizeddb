@@ -160,7 +160,7 @@ pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Op
             .cloned()
     };
     let resolve = |columns: &[String]| columns.iter().map(|c| live(c)).collect::<Option<Vec<_>>>();
-    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none());
+    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole());
 
     let key = |fields: Vec<crate::core::row::schema::SchemaField>| {
         let scales = fields

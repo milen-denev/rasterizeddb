@@ -22,6 +22,7 @@ use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::declared_partitions::{
     self as dp, Bound, Edge, KeyConstraint, Kind, Parent, ParentDdl, Partition, Scalar, Statement, Strategy, WrittenBound,
 };
+use crate::core::rql::exclusion;
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
@@ -617,22 +618,28 @@ async fn bound_of(
 /// The unique constraint of `schema` that leaves a key column out, if
 /// any: each partition keeps its own rows unique, so a constraint is the
 /// whole table's only when the whole key is part of it (PostgreSQL's rule).
-fn unique_without_key(schema: &TableSchema, keys: &[String]) -> Option<String> {
+fn unique_without_key(schema: &TableSchema, keys: &[String]) -> Option<Failure> {
     let has = |columns: &[String]| keys.iter().all(|key| columns.iter().any(|c| c.eq_ignore_ascii_case(key)));
     if let Some(pk) = &schema.primary_key {
         let columns: Vec<String> = pk.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
         if !columns.is_empty() && !has(&columns) {
-            return Some("PRIMARY KEY".to_string());
+            return Some(unique_refusal("PRIMARY KEY", keys));
         }
     }
-    if let Some(k) = schema.unique_keys.iter().find(|k| !k.is_deleted && !has(&k.columns)) {
-        return Some(format!("unique constraint \"{}\"", k.name));
+    for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+        if k.exclusion.is_some() {
+            if let Some(why) = crate::core::database::partitioned::declared_key_refusal(keys, k, &schema.name) {
+                return Some(refuse("0A000", why));
+            }
+        } else if !has(&k.columns) {
+            return Some(unique_refusal(&format!("unique constraint \"{}\"", k.name), keys));
+        }
     }
     schema
         .fields
         .iter()
         .find(|f| !f.is_deleted && f.is_unique && !has(std::slice::from_ref(&f.name)))
-        .map(|f| format!("UNIQUE on column \"{}\"", f.name))
+        .map(|f| unique_refusal(&format!("UNIQUE on column \"{}\"", f.name), keys))
 }
 
 fn unique_refusal(what: &str, keys: &[String]) -> Failure {
@@ -831,8 +838,8 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 }
                 named.push(column.name.clone());
             }
-            if let Some(what) = unique_without_key(&schema, &named) {
-                return Ok(Err(unique_refusal(&what, &named)));
+            if let Some(refusal) = unique_without_key(&schema, &named) {
+                return Ok(Err(refusal));
             }
             if let Some(options) = &analytics {
                 // By time alone, or by `partition_by` and then time.
@@ -1683,11 +1690,14 @@ struct TableKey {
     primary: bool,
     /// `NULLS NOT DISTINCT`, which another key over the same columns is not.
     nulls_equal: bool,
+    /// What an exclusion constraint compares (`exclusion::rule`).
+    rule: Option<String>,
 }
 
 impl TableKey {
-    fn is_as(&self, primary: bool, columns: &[String], nulls_equal: bool) -> bool {
+    fn is_as(&self, primary: bool, columns: &[String], nulls_equal: bool, rule: Option<&str>) -> bool {
         self.primary == primary
+            && self.rule.as_deref() == rule
             && self.nulls_equal == nulls_equal
             && self.columns.len() == columns.len()
             && self.columns.iter().zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -1701,41 +1711,46 @@ fn keys_of(database: &Database, table: &str) -> Vec<TableKey> {
     let schema = view.schema();
     let mut keys: Vec<TableKey> = Vec::new();
     if let Some(key) = unique_key::primary_key_of(schema) {
-        keys.push(TableKey { name: key.name, columns: key.columns, primary: true, nulls_equal: false });
+        keys.push(TableKey { name: key.name, columns: key.columns, primary: true, nulls_equal: false, rule: None });
     }
     let named = schema
         .unique_keys
         .iter()
         .filter(|k| !k.is_deleted && !k.is_index())
-        .map(|k| (k.name.clone(), k.columns.clone(), k.nulls_equal));
+        .map(|k| (k.name.clone(), k.columns.clone(), k.nulls_equal, exclusion::rule(k)));
     let inline = schema
         .fields
         .iter()
         .filter(|f| !f.is_deleted && f.is_unique)
-        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()], false));
-    for (name, columns, nulls_equal) in named.chain(inline) {
+        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()], false, None));
+    for (name, columns, nulls_equal, rule) in named.chain(inline) {
         // (A primary key declared with its column is marked unique too.)
-        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns, false)));
+        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns, false, rule.as_deref())));
         if !is_primary {
-            keys.push(TableKey { name, columns, primary: false, nulls_equal });
+            keys.push(TableKey { name, columns, primary: false, nulls_equal, rule });
         }
     }
     keys
 }
 
 /// The table and the key of `ALTER TABLE t ADD [CONSTRAINT k] PRIMARY KEY |
-/// UNIQUE (…)`; `None` for a statement that is not that alone.
+/// UNIQUE (…) | EXCLUDE …`; `None` for a statement that is not that alone.
 fn added_key(stmt: &str) -> Option<(String, crate::core::rql::unique_key::UniqueKey)> {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     use crate::core::sql_scan::contains_ignore_ascii_case;
-    if !(contains_ignore_ascii_case(stmt, b"PRIMARY KEY") || contains_ignore_ascii_case(stmt, b"UNIQUE")) {
+    if ![b"PRIMARY KEY".as_slice(), b"UNIQUE", b"EXCLUDE"].iter().any(|word| contains_ignore_ascii_case(stmt, word)) {
         return None;
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
     let [one] = actions.as_slice() else { return None };
     let AlterAction::ConstraintClause { drop: false, description } = &one.action else { return None };
-    let key = crate::core::rql::unique_key::parse_clause(description, &one.table_name).ok()??;
+    let (clause, _) = crate::core::rql::unique_key::strip_if_not_exists(description);
+    // (An exclusion's expressions are read as the columns that keep them.)
+    let key = match exclusion::parse(&clause, &one.table_name).ok()? {
+        Some(read) => read.key,
+        None => crate::core::rql::unique_key::parse_clause(description, &one.table_name).ok()??,
+    };
     (!key.is_index()).then(|| (one.table_name.clone(), key))
 }
 
@@ -1763,7 +1778,7 @@ fn drops_their_own(database: &Database, stmt: &str, theirs: String, parent: &str
         let has = |n: &str| own.iter().any(|k| k.name.eq_ignore_ascii_case(n)) || checks.iter().any(|c| c.eq_ignore_ascii_case(n));
         let called = if has(&carried) {
             carried
-        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns, key.nulls_equal))) {
+        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns, key.nulls_equal, key.rule.as_deref()))) {
             k.name.clone()
         } else if key.is_none() && checks.iter().any(|c| c.eq_ignore_ascii_case(name)) {
             name.clone()
@@ -1776,7 +1791,7 @@ fn drops_their_own(database: &Database, stmt: &str, theirs: String, parent: &str
     out
 }
 
-/// `ALTER TABLE ONLY partition ADD CONSTRAINT … PRIMARY KEY | UNIQUE (…)` of
+/// `ALTER TABLE ONLY partition ADD CONSTRAINT … PRIMARY KEY | UNIQUE (…)`, or `EXCLUDE …`, of
 /// a key the partition already has from its parent, as a dump writes it
 /// beside the parent's: the key takes the name. `Ok(false)` for any other
 /// statement.
@@ -1795,7 +1810,8 @@ where
     let Ok(Some(parent)) = dp::parent_of(database, &table, state.current_tx()).await else {
         return Ok(false);
     };
-    let same = |k: &TableKey| k.is_as(key.primary, &key.columns, key.nulls_equal);
+    let rule = exclusion::rule(&key);
+    let same = |k: &TableKey| k.is_as(key.primary, &key.columns, key.nulls_equal, rule.as_deref());
     let Some(held) = keys_of(database, &table).into_iter().find(|k| same(k)) else {
         return Ok(false);
     };
@@ -1889,7 +1905,7 @@ async fn carry_ddl(
     for partition in &parent.partitions {
         // A partition that has the key keeps its own, as in PostgreSQL.
         if let Some((_, key)) = &key
-            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns, key.nulls_equal))
+            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns, key.nulls_equal, exclusion::rule(key).as_deref()))
         {
             continue;
         }
@@ -1936,8 +1952,8 @@ async fn carry_ddl(
     {
         let found = unique_without_key(view.schema(), &parent.keys);
         drop(view);
-        if let Some(what) = found {
-            return Ok(Err(unique_refusal(&what, &parent.keys)));
+        if let Some(refusal) = found {
+            return Ok(Err(refusal));
         }
     }
     // A key, an index or a JSON column added where the partitions are to

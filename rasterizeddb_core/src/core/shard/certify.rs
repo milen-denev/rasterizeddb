@@ -297,6 +297,14 @@ impl TableKeys {
             }
         }
         for u in schema.unique_keys.iter().filter(|u| !u.is_deleted) {
+            // Two rows one node would compare meet on the values of the `=`
+            // columns, on the constraint itself where it has none.
+            if let Some(exclusion) = &u.exclusion {
+                if let Some(orders) = exclusion.equal_columns(&u.columns).map(|c| order_of(c)).collect::<Option<Vec<_>>>() {
+                    uniques.push((format!("{},excluding", u.name), orders));
+                }
+                continue;
+            }
             let Some(orders) = u.columns.iter().map(|c| order_of(c)).collect::<Option<Vec<_>>>() else { continue };
             // (Beside a plain one of the same columns, which skips NULLs.)
             let label = u.columns.join(",") + if u.nulls_equal { ",nulls" } else { "" };

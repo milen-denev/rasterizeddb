@@ -107,6 +107,12 @@ const ORIGIN_PRIMARY: u8 = 2;
 /// directory is marked before the first such record is written
 /// (`incompat::UNIQUE_NULLS_V1`).
 const ORIGIN_NULLS_EQUAL: u8 = 0x10;
+/// An exclusion constraint ([`UniqueKey::exclusion`]): its method is in the
+/// two bits of [`super::exclusion::Method::bits`], and the operator of each
+/// column in the last byte of the column's slot, which a name never reaches
+/// either. A build that does not know it would hold its columns unique, so
+/// the directory is marked first (`incompat::EXCLUSION_V1`).
+const ORIGIN_EXCLUSION: u8 = 0x20;
 
 /// The words [`crate::core::rql::lexer_alter::unique_index_as_constraint`]
 /// writes after a key's column list to say the key is an index: `ALTER TABLE
@@ -147,6 +153,9 @@ pub struct UniqueKey {
     /// `NULLS NOT DISTINCT`: two rows with a NULL in the same columns, and
     /// the same values in the others, conflict. Never of a primary key.
     pub nulls_equal: bool,
+    /// An `EXCLUDE` constraint: how its columns are compared. `None` for a
+    /// key, whose columns are unique together.
+    pub exclusion: Option<super::exclusion::Exclusion>,
 }
 
 /// A partial key's predicate, compiled once per loaded schema.
@@ -265,14 +274,23 @@ impl UniqueKey {
             from_index: false,
             primary: false,
             nulls_equal: false,
+            exclusion: None,
         }
+    }
+
+    /// Whether its columns name one row at most of the whole table (NULLs
+    /// aside), which is what a plan, a foreign key or an `ON CONFLICT
+    /// (columns)` takes a key for: not a partial key, nor an exclusion
+    /// constraint.
+    pub fn is_whole(&self) -> bool {
+        self.predicate.is_none() && self.exclusion.is_none()
     }
 
     /// Whether `DROP INDEX` drops this key: one `CREATE UNIQUE INDEX` made. A
     /// partial key always counts, as one written before the mark existed
     /// still is: only `CREATE UNIQUE INDEX` ever made one.
     pub fn is_index(&self) -> bool {
-        self.from_index || self.predicate.is_some()
+        self.from_index || (self.predicate.is_some() && self.exclusion.is_none())
     }
 
     /// The predicate, compiled against `fields`; `Ok(None)` for a key that
@@ -434,6 +452,10 @@ pub fn dropped_with_column(
     keys.iter()
         .filter(|k| !k.is_deleted)
         .filter(|k| {
+            // An exclusion constraint goes with any column of it.
+            if k.exclusion.is_some() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+                return true;
+            }
             let Some(text) = k.predicate.as_deref() else {
                 return false;
             };
@@ -557,6 +579,12 @@ impl UniqueKey {
         if self.nulls_equal {
             out[ORIGIN_AT] |= ORIGIN_NULLS_EQUAL;
         }
+        if let Some(exclusion) = &self.exclusion {
+            out[ORIGIN_AT] = ORIGIN_EXCLUSION | exclusion.method.bits();
+            for (i, operator) in exclusion.operators.iter().take(MAX_COLUMNS).enumerate() {
+                out[129 + i * 129 + ORIGIN_AT] = operator.byte();
+            }
+        }
         for (i, column) in self.columns.iter().take(MAX_COLUMNS).enumerate() {
             write_name(&mut out, 129 + i * 129, column);
         }
@@ -640,6 +668,18 @@ fn decode(raw: &[u8]) -> Result<Record, String> {
     for i in 0..count {
         columns.push(read_name(raw, 129 + i * 129)?);
     }
+    let exclusion = match raw[ORIGIN_AT] & ORIGIN_EXCLUSION != 0 {
+        false => None,
+        true => {
+            let operators: Option<Vec<_>> =
+                (0..count).map(|i| super::exclusion::Operator::from_byte(raw[129 + i * 129 + ORIGIN_AT])).collect();
+            let method = super::exclusion::Method::from_bits(raw[ORIGIN_AT]);
+            let (Some(method), Some(operators)) = (method, operators) else {
+                return Err(format!("exclusion constraint {name} compares its columns in a way this build does not know"));
+            };
+            Some(super::exclusion::Exclusion { method, operators })
+        }
+    };
     Ok(Record::Key(UniqueKey {
         name,
         columns,
@@ -651,6 +691,7 @@ fn decode(raw: &[u8]) -> Result<Record, String> {
         from_index: raw[ORIGIN_AT] & !ORIGIN_NULLS_EQUAL == ORIGIN_INDEX,
         primary: raw[ORIGIN_AT] == ORIGIN_PRIMARY,
         nulls_equal: raw[ORIGIN_AT] & ORIGIN_NULLS_EQUAL != 0,
+        exclusion,
     }))
 }
 
@@ -884,6 +925,23 @@ fn starts_with_words(text: &str, words: &[&str]) -> Option<usize> {
     Some(at)
 }
 
+/// The column of a table's `[CONSTRAINT name] NOT NULL column`, PostgreSQL
+/// 18's constraint of its own, which is the column's `NOT NULL` here; `None`
+/// for any other clause.
+pub fn not_null_clause(clause: &str) -> Result<Option<String>, String> {
+    let (_, rest) = split_constraint_name(clause)?;
+    let Some(after) = starts_with_words(rest, &["NOT", "NULL"]) else { return Ok(None) };
+    let Some((column, end)) = crate::core::sql_scan::leading_identifier(&rest[after..]) else {
+        return Err("syntax error at end of input".to_string());
+    };
+    let tail = rest[after + end..].trim();
+    match tail.to_ascii_uppercase().split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] | ["NO", "INHERIT"] => Ok(Some(column)),
+        ["NOT", "VALID"] => Err("0A000: a NOT NULL constraint marked NOT VALID is not supported".to_string()),
+        _ => Err(format!("syntax error at or near \"{}\"", tail.split_whitespace().next().unwrap_or_default())),
+    }
+}
+
 /// A leading `CONSTRAINT <name>` split off `clause`: the name, unquoted
 /// (a quoted name keeps its spaces and non-ASCII characters, and `""` is a
 /// quote), and the text after it. `None` for the name when the clause does
@@ -1003,7 +1061,7 @@ pub fn primary_key_of(schema: &crate::core::row::schema::TableSchema) -> Option<
 pub fn primary_key_of_named(schema: &crate::core::row::schema::TableSchema, table: &str) -> Option<PrimaryKey> {
     // A key `CREATE UNIQUE INDEX` made is an index, never the primary key,
     // whatever it is called and whichever column it is over.
-    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.is_index());
+    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.is_index() && k.exclusion.is_none());
     if let Some(key) = whole().find(|k| k.primary) {
         return Some(PrimaryKey { name: key.name.clone(), columns: key.columns.clone(), inline: false });
     }
@@ -1116,7 +1174,17 @@ pub fn dropped_constraint_cascades(description: &str) -> bool {
 /// clause *was* a unique constraint and could not be honoured — which a
 /// migration needs to hear, because the alternative is an application trusting
 /// a constraint that is not there.
+///
+/// An `EXCLUDE` of columns is read too. One of expressions needs their hidden
+/// columns made first, which `CREATE TABLE` and `ALTER TABLE` do themselves
+/// ([`super::exclusion::parse`]).
 pub fn parse_clause(clause: &str, table: &str) -> Result<Option<UniqueKey>, String> {
+    if let Some(read) = super::exclusion::parse(clause, table)? {
+        return match read.expressions.first() {
+            None => Ok(Some(read.key)),
+            Some((_, text)) => Err(format!("an exclusion constraint over the expression {text} is not supported here")),
+        };
+    }
     let trimmed = clause.trim();
 
     // `CONSTRAINT name UNIQUE (…)` names the constraint first; a quoted name
@@ -1230,9 +1298,16 @@ fn strip_as_index(text: &str) -> Option<&str> {
     Some(rest.trim_start())
 }
 
-/// Whether `raw`, a table's whole unique-key sidecar, holds a live key whose
-/// NULLs are equal: what a restored directory is fenced for
-/// (`incompat::UNIQUE_NULLS_V1`). Read from the bytes alone.
+/// Whether `raw`, a table's whole unique-key sidecar, holds a live exclusion
+/// constraint: what a restored directory is fenced for
+/// (`incompat::EXCLUSION_V1`). Read from the bytes alone.
+pub fn sidecar_holds_an_exclusion(raw: &[u8]) -> bool {
+    raw.chunks_exact(UNIQUE_KEY_SIZE as usize)
+        .filter(|record| !crate::core::torn_tail::is_unwritten(record))
+        .any(|record| matches!(decode(record), Ok(Record::Key(key)) if key.exclusion.is_some() && !key.is_deleted))
+}
+
+/// [`sidecar_holds_an_exclusion`], of a key whose NULLs are equal.
 pub fn sidecar_holds_equal_nulls(raw: &[u8]) -> bool {
     raw.chunks_exact(UNIQUE_KEY_SIZE as usize)
         .filter(|record| !crate::core::torn_tail::is_unwritten(record))
@@ -1859,7 +1934,8 @@ mod constraint_name_tests {
         assert_eq!((key.name.as_str(), key.columns.as_slice()), ("my key", &["d".to_string()][..]));
         let key = parse_clause("CONSTRAINT \"名\" UNIQUE (c)", "t").unwrap().expect("a unique key");
         assert_eq!(key.name, "名");
-        assert!(parse_clause("CONSTRAINT \"unique\" EXCLUDE USING gist (c WITH =)", "t").unwrap().is_none());
+        let key = parse_clause("CONSTRAINT \"unique\" EXCLUDE USING gist (c WITH =)", "t").unwrap().expect("an exclusion");
+        assert!(key.exclusion.is_some() && key.name == "unique");
     }
 }
 
@@ -1922,13 +1998,22 @@ mod stored_name_tests {
                 from_index: false,
                 primary: false,
                 nulls_equal: false,
+                exclusion: None,
             };
             let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
             assert_eq!((back.name.as_str(), back.columns.as_slice()), (name, key.columns.as_slice()), "{name}");
         }
+        // An exclusion constraint's method and operators are kept beside it.
+        let clause = "CONSTRAINT x EXCLUDE USING gist (a WITH =, b WITH <>, r WITH &&, s WITH -|-)";
+        let key = parse_clause(clause, "t").unwrap().unwrap();
+        let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
+        assert_eq!((&back.exclusion, &back.columns), (&key.exclusion, &key.columns));
+        assert_eq!(crate::core::rql::exclusion::definition(&back, |c| c.to_string()).unwrap(), clause["CONSTRAINT x ".len()..]);
+        assert!(sidecar_holds_an_exclusion(&key.into_vec()) && !sidecar_holds_an_exclusion(&UniqueKey::new("k".into(), vec!["a".into()]).into_vec()));
+        assert!(!back.is_whole() && !back.is_index());
         // Cut within 128 bytes at a character boundary, never inside one.
         let long = "名".repeat(50);
-        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false, nulls_equal: false };
+        let key = UniqueKey { name: long.clone(), columns: vec!["c".into()], is_deleted: false, predicate: None, compiled: Default::default(), from_index: false, primary: false, nulls_equal: false, exclusion: None };
         let back = UniqueKey::from_vec(&key.into_vec()).unwrap();
         assert!(long.starts_with(&back.name) && back.name.len() <= 128 && back.name.len() % 3 == 0);
         for (given, name, if_exists) in [

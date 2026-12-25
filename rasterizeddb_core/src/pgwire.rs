@@ -313,6 +313,8 @@ mod r14_names_tests;
 mod r15_tempview_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
+#[cfg(test)]
+mod exclusion_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -10785,13 +10787,13 @@ where
     let settled = state.key_settled.take().is_some_and(|settled| settled == message);
     let told_message = match state.catalog.get(&state.database_name) {
         Some(_) if settled || raised => None,
-        Some(database) if matches!(sqlstate, "23505" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
+        Some(database) if matches!(sqlstate, "23505" | "23P01" | "23503" | "23001") => Box::pin(told_keys::shortened(&database, state, message)).await,
         Some(database) if matches!(sqlstate, "23502" | "23514" | "44000") => Box::pin(told_keys::with_its_row(&database, state, without_code(message, sqlstate))).await,
         _ => None,
     };
     let message = told_message.as_deref().unwrap_or(message);
     // Settled for the role that ran it, whoever's statement it fails.
-    if state.view_internal && matches!(sqlstate, "23505" | "23503" | "23001") && (settled || state.role_rights()) {
+    if state.view_internal && matches!(sqlstate, "23505" | "23P01" | "23503" | "23001") && (settled || state.role_rights()) {
         state.key_settled = Some(message.to_string());
     }
     // A type there is none of, in PostgreSQL's words (42704, 3F000).
@@ -10919,7 +10921,7 @@ where
     let called = !error_position::is_about_functions(&state.error_text);
     // The table of a key, which the message does not name.
     let table = match state.catalog.get(&state.database_name) {
-        Some(database) if sqlstate == "23505" && !raised && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
+        Some(database) if matches!(sqlstate, "23505" | "23P01") && !raised && INTERNAL_RUN.try_with(|_| ()).is_err() => told_keys::table_of(&database, state, message),
         _ => None,
     };
     // (Not with an error of a statement run for the COPY.)
@@ -19644,6 +19646,8 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
         ("duplicate value for unique", "23505"),
         ("duplicate key value", "23505"),
         ("could not create unique index", "23505"),
+        ("violates exclusion constraint", "23P01"),
+        ("could not create exclusion constraint", "23P01"),
         ("violates foreign key constraint", "23503"),
         ("violates restrict setting of foreign key constraint", "23001"),
         ("violates not-null constraint", "23502"),
@@ -19895,7 +19899,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // The key a constraint's message ends with (`…: key (a)=(x) already
     // exists`) is the client's too, and stands outside any quotes.
     let m = match m.find(": key (") {
-        Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") => &m[..at],
+        Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") || m[..at].contains("could not create exclusion constraint") => &m[..at],
         _ => m.as_str(),
     };
     // And so is a row told with it (`rql::failing_row`).
@@ -19925,7 +19929,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
         "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
         "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",
     ] {
@@ -19940,6 +19944,27 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     #[cfg(feature = "sharding")]
     if one_shard::is_refusal(message) {
         return "RDB02";
+    }
+    // Exclusion constraints (`rql::exclusion`).
+    if has("violates exclusion constraint") || has("could not create exclusion constraint") {
+        return "23P01";
+    }
+    if has("not supported with exclusion constraints") || has(" is not commutative") || has("is not a member of an operator family") {
+        return "42809";
+    }
+    if has("functions in index predicate must be marked immutable") {
+        return "42P17";
+    }
+    if has("does not support exclusion constraints")
+        || has("does not support multicolumn indexes")
+        || has("constraints cannot be marked not valid")
+        || has("must include all partitioning columns")
+        || has("cannot match partition key to index")
+    {
+        return "0A000";
+    }
+    if raw.starts_with("access method \"") && has("does not exist") {
+        return "42704";
     }
     // A row as a value (`rql::records`).
     if has("has pseudo-type record") {
@@ -27519,9 +27544,16 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
 /// key value violates unique constraint "k"` and `Key (a)=(1) already exists.`,
 /// which the engine writes after a colon (`Table::duplicate_key`).
 /// Or of two rows that share the key of an index that is to be: `could not
-/// create unique index "k"` and `Key (a)=(1) is duplicated.`.
+/// create unique index "k"` and `Key (a)=(1) is duplicated.`. An exclusion
+/// constraint's are laid out alike.
 fn duplicate_key_fields(message: &str) -> Option<(&str, String)> {
-    let name = ["duplicate key value violates unique constraint \"", "could not create unique index \""]
+    const LEADS: [&str; 4] = [
+        "duplicate key value violates unique constraint \"",
+        "could not create unique index \"",
+        "conflicting key value violates exclusion constraint \"",
+        "could not create exclusion constraint \"",
+    ];
+    let name = LEADS
         .iter()
         .find_map(|lead| message.strip_prefix(lead))?;
     let at = message.len() - name.len() + name.find("\": key (")? + 1;
@@ -27648,7 +27680,7 @@ where
     let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
     let denied = (sqlstate == "42501" && raised.is_none()).then(|| signal::detail(message)).flatten();
     let message = denied.map_or(message, |(head, _)| head);
-    let duplicate = (sqlstate == "23505" && raised.is_none()).then(|| duplicate_key_fields(message)).flatten();
+    let duplicate = (matches!(sqlstate, "23505" | "23P01") && raised.is_none()).then(|| duplicate_key_fields(message)).flatten();
     let message = duplicate.as_ref().map_or(message, |(head, _)| *head);
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());

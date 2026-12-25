@@ -93,7 +93,7 @@ impl<S: StorageIO> Table<S> {
     /// load does not know how to check.
     pub(crate) fn key_shapes(&self) -> std::io::Result<Vec<StdArc<Shape>>> {
         self.data()?;
-        if self.schema.unique_keys.iter().any(|k| k.predicate.is_some()) {
+        if self.schema.unique_keys.iter().any(|k| !k.is_whole()) {
             return Err(column_only_refusal(&self.schema.name, "a partial unique index"));
         }
         Ok(self.keys_checked().iter().map(|(fields, ..)| StdArc::new(Shape::new(fields, &self.schema.fields))).collect())

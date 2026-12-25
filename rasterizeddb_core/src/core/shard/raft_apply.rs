@@ -1387,7 +1387,7 @@ fn nameless(schema: &crate::core::row::schema::TableSchema, img: &Image) -> bool
     !schema.special.is_column_only()
         && schema.primary_key.as_deref().and_then(live).is_none_or(null)
         && schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).all(null)
-        && schema.unique_keys.iter().filter(|k| !k.is_deleted).all(|k| !k.nulls_equal && k.columns.iter().any(|c| live(c).is_some_and(null)))
+        && schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()).all(|k| !k.nulls_equal && k.columns.iter().any(|c| live(c).is_some_and(null)))
 }
 
 /// Deletes the rows `rows` of `table`, which are [`nameless`], in one look

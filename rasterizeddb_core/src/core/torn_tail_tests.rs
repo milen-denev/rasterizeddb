@@ -1045,6 +1045,7 @@ impl Sidecar {
                     from_index: false,
                     primary: false,
                     nulls_equal: false,
+                    exclusion: None,
                 };
                 unique_key::append(io, &key).await
             }
@@ -1122,6 +1123,7 @@ impl Sidecar {
                     from_index: false,
                     primary: false,
                     nulls_equal: false,
+                    exclusion: None,
                 },
             ),
             Sidecar::Def => column_default::stage(

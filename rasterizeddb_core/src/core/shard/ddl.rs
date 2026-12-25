@@ -67,6 +67,13 @@ pub fn fingerprint(schema: &TableSchema) -> u128 {
         if k.nulls_equal {
             b.push(b'N');
         }
+        if let Some(exclusion) = &k.exclusion {
+            b.push(b'X');
+            put_str(&mut b, exclusion.method.name());
+            for operator in &exclusion.operators {
+                put_str(&mut b, operator.text());
+            }
+        }
         match &k.predicate {
             Some(p) => {
                 b.push(1);

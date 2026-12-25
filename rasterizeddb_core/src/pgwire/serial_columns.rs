@@ -108,7 +108,7 @@ pub(super) fn parse(stmt: &str) -> Option<Result<Added, Failure>> {
 
 fn is_constraint_word(word: &str) -> bool {
     let word = word.split('(').next().unwrap_or(word);
-    ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE", "NOT"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 fn adds_a_constraint(action: &str) -> bool {

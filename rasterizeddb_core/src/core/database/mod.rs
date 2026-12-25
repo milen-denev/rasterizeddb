@@ -5494,10 +5494,15 @@ impl Database {
         if create_table.unique_keys.iter().any(|k| k.nulls_equal) && temp_seed(&create_table.table_name).is_none() {
             self.may_have_equal_nulls(&create_table.table_name)?;
         }
+        if create_table.unique_keys.iter().any(|k| k.exclusion.is_some()) && temp_seed(&create_table.table_name).is_none() {
+            self.may_exclude(&create_table.table_name)?;
+        }
         // A column-only table's rows are not where a document's store would
         // look for them.
         if create_table.special.is_column_only() {
-            let what = if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
+            let what = if create_table.unique_keys.iter().any(|k| k.exclusion.is_some()) {
+                Some("an EXCLUDE constraint")
+            } else if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
                 Some("a partial unique index")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
@@ -5739,6 +5744,15 @@ impl Database {
         #[cfg(not(feature = "sharding_raft"))]
         let _ = table;
         self.require_on_disk(incompat::UNIQUE_NULLS_V1)
+    }
+
+    /// [`Self::may_have_equal_nulls`], of an exclusion constraint.
+    pub(crate) fn may_exclude(&self, table: &str) -> io::Result<()> {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_exclude(table).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = table;
+        self.require_on_disk(incompat::EXCLUSION_V1)
     }
 
     fn creates_durably(&self, table_name: &str) -> bool {

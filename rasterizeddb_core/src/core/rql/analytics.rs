@@ -450,7 +450,7 @@ fn columns_of_type(list: &str, types: &[&str]) -> Vec<String> {
         let (toks, _) = lock_set::tokens_spanned(piece);
         let [Tok::Word { text, quoted }, Tok::Word { text: kind, quoted: false }, ..] = toks.as_slice() else { continue };
         let not_a_column = !quoted
-            && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"].iter().any(|w| text.eq_ignore_ascii_case(w));
+            && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "NOT", "LIKE"].iter().any(|w| text.eq_ignore_ascii_case(w));
         if not_a_column || !types.iter().any(|t| kind.eq_ignore_ascii_case(t)) {
             continue;
         }

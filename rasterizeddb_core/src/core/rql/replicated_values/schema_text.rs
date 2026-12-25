@@ -40,7 +40,7 @@ fn past_words<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
 }
 
 fn is_constraint(item: &str) -> bool {
-    ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE"].iter().any(|k| strip_word(item, k).is_some())
+    ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE", "NOT"].iter().any(|k| strip_word(item, k).is_some())
 }
 
 /// The name and type a column's definition begins with.

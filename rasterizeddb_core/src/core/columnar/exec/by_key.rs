@@ -49,7 +49,7 @@ fn named<'s>(q: &Query, meta: &TableMeta, schema: &'s crate::core::row::schema::
             .map(|pairs| pairs.into_iter().unzip())
     };
     let own = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).find_map(|f| cells(std::slice::from_ref(&f.name)));
-    own.or_else(|| schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none()).find_map(|k| cells(&k.columns)))
+    own.or_else(|| schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole()).find_map(|k| cells(&k.columns)))
 }
 
 /// The columns that `e`, a condition, holds to a literal by `=`.

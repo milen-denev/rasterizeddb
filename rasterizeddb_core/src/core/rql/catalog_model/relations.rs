@@ -671,7 +671,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "constraint_column_usage" => {
             let mut rows = Vec::new();
             for rel in model.rels.iter().filter(|r| matches!(r.kind, "r" | "p")) {
-                for c in &rel.constraints {
+                // (PostgreSQL's view leaves out an exclusion's.)
+                for c in rel.constraints.iter().filter(|c| c.contype != "x") {
                     // A foreign key uses the columns it references.
                     let (table, keys) = if c.contype == "f" {
                         match model.rels.iter().find(|r| r.oid == c.foreign_table) {
