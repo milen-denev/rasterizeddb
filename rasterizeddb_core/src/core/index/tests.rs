@@ -1986,9 +1986,11 @@ fn an_or_beside_a_long_predicate_is_distributed() {
     // Beside a predicate that is already a handful of rows, nothing is
     // distributed: `t < 5` is five slots.
     let short = MaskExpr::And(vec![int_pred(3, SargOp::Lt, 5), MaskExpr::Or(vec![int_pred(0, SargOp::Eq, 1), int_pred(0, SargOp::Eq, 2)])]);
-    let before = estimate::DISTRIBUTED.load(Ordering::Relaxed);
     assert_eq!(indexes.plan(&short, &fields, 5_000), Some(vec![0, 1, 2, 3, 4]));
-    assert_eq!(estimate::DISTRIBUTED.load(Ordering::Relaxed), before);
+    // (Not asked of the counter, which other tests' statements raise too.)
+    let MaskExpr::And(children) = &short else { unreachable!() };
+    let beside: Vec<&SargPredicate> = children.iter().filter_map(|c| if let MaskExpr::Pred(p) = c { Some(p) } else { None }).collect();
+    assert_eq!(indexes.eval_nested(children, &beside, &fields, 5_000), None);
 }
 
 /// Conjunctions with an `OR` among them, at random, with estimates on and
