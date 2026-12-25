@@ -55,6 +55,25 @@ async fn a_generated_column_is_made_of_the_value_stored() {
     .await;
 }
 
+/// A float or a text cast to `numeric` in a condition is compared with all its
+/// places, whatever stores the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_float_as_numeric_is_compared_with_its_places() {
+    for storage in ["", " using columnar", " using column_only"] {
+        let create = format!("create table w(id int, r numeric, f float8, t text){storage}");
+        agree(&[
+            (create.as_str(), &[]),
+            ("insert into w values (1, 0.988347473424291, 0.988347473424291, '0.988347473424291'), (2, 0.000000000123, 0.000000000123, '1.23e-10'), (3, null, null, null)", &[]),
+            ("select r = f::numeric, r <> t::numeric, cast(f as numeric) >= r, r in (f::numeric), r = coalesce(f::numeric, 0) from w order by id", &["t,f,t,t,t", "t,f,t,t,t", "NULL,NULL,NULL,NULL,NULL"]),
+            ("select id, f::numeric = id, f::numeric > 0, case when r = f::numeric then 1 end from w where id < 3 order by id", &["1,f,t,1", "2,f,t,1"]),
+            ("select id from w where r = f::numeric and r = t::numeric order by id", &["1", "2"]),
+            ("select id from w where (f + 0)::numeric < r", &[]),
+            ("select id from w where r = (t || 'x')::numeric", &["!22P02"]),
+        ])
+        .await;
+    }
+}
+
 /// What an `UPDATE` draws for a column, by whatever statement, is drawn once:
 /// the generated columns are made of the value that is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

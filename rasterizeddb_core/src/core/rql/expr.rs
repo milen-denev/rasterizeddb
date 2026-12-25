@@ -10920,6 +10920,24 @@ pub(crate) fn decimal_value_as_any(bytes: &[u8]) -> Result<crate::core::rql::wid
         .ok_or_else(|| "a numeric could not be read".to_string())
 }
 
+/// The NUMERIC of a float or a text whose cast was `refused` for the engine's
+/// nine places, in a cell carrying its own scale; `None` for what is no
+/// number, or has more than 38 digits.
+#[cold]
+fn own_places(value: &Value, refused: &str) -> Option<Value> {
+    if refused.starts_with("invalid input syntax") {
+        return None;
+    }
+    use crate::core::rql::{pg_numeric as pgn, wide_numeric::{self, AnyNum}};
+    let Value::Data { bytes, db_type } = value else { return None };
+    let number = match db_type {
+        DbType::F64 => AnyNum::N(pgn::from_f64(f64::from_le_bytes(bytes.as_slice().try_into().ok()?))?),
+        DbType::F32 => AnyNum::N(pgn::from_f32(f32::from_le_bytes(bytes.as_slice().try_into().ok()?))?),
+        _ => AnyNum::from(wide_numeric::parse_text(std::str::from_utf8(bytes).ok()?)?),
+    };
+    matches!(number, AnyNum::N(_)).then(|| Value::Data { bytes: number.to_cell(), db_type: DbType::DECIMAL })
+}
+
 /// An exact value as a NUMERIC cell: at the engine's nine places when it is
 /// exact there, otherwise in a cell carrying its own scale.
 pub(crate) fn pgnum_as_decimal_value(v: crate::core::rql::pg_numeric::PgNum) -> Value {
@@ -11938,6 +11956,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         bytes: crate::core::value_codec::format_decimal_scaled(shown, scale).into_bytes(),
                         db_type: DbType::STRING,
                     }
+                }
+                _ if *target == DbType::DECIMAL && matches!(value.db_type(), Some(DbType::F64 | DbType::F32 | DbType::STRING)) => {
+                    cast(value.clone(), target).or_else(|refused| own_places(&value, &refused).ok_or(refused))?
                 }
                 _ => match cast(value, target)? {
                     // An array's element is tagged `TIMESTAMP`; what is
