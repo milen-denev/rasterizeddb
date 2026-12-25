@@ -1032,8 +1032,10 @@ impl Replication {
     ///
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
-    /// carries information, so it applies. Nor is one with a schema change ever:
-    /// what follows it needs the change.
+    /// carries information, so it applies. Nor is one of schema changes alone,
+    /// which writes no table. One that has both goes by the tables of its
+    /// writes: applied for the change's sake, its old rows went over newer
+    /// ones, and a node on 1.2.9 decides so too.
     ///
     /// What a `WITH` feeds a write with is no table it writes: the relations
     /// made and dropped in the record ([`rows_alone`]). No node has a stamp
@@ -1044,7 +1046,7 @@ impl Replication {
     /// by node id, so both ends of a link reach the same verdict rather than
     /// each keeping its own write.
     pub fn is_superseded(&self, record: &TxnRecord) -> bool {
-        let Some(own) = rows_alone(&record.statements) else { return false };
+        let own = rows_alone(&record.statements).unwrap_or_default();
         let mut written = record.tables.iter().filter(|table| !own.contains(&table.as_str())).peekable();
         written.peek().is_some()
             && written.all(|table| match self.table_stamp(table) {
@@ -2193,10 +2195,36 @@ mod tests {
         assert!(!replication.is_superseded(&of(&fed[..2], &tables[..1], 4_000)), "it stays behind the record");
         assert!(!replication.is_superseded(&of(&fed[2..], &tables, 4_000)), "it was there before the record");
         let with_another = [&fed[..], &["ALTER TABLE t ADD COLUMN c INTEGER"]].concat();
-        assert!(!replication.is_superseded(&of(&with_another, &tables, 4_000)), "a schema change");
+        assert!(!replication.is_superseded(&of(&with_another, &tables, 4_000)), "as 1.2.9 has it");
         // A read's alone: no table is written.
         let read = [fed[0], fed[1], fed[3]];
         assert!(!replication.is_superseded(&of(&read, &tables[..1], 4_000)));
+    }
+
+    /// A block's old row write is dropped whatever schema change stands beside
+    /// it, as every version does it: applied, it went over a newer row here,
+    /// and the node that made it had the newer one. A schema change alone
+    /// writes no table and is never dropped.
+    ///
+    /// Mutation: a record with a schema change is never superseded.
+    #[test]
+    fn a_schema_change_does_not_carry_an_old_write_over_a_newer_one() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string()], 5_000, 1);
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let both = ["UPDATE t SET n = 1 WHERE id = 1", "CREATE INDEX i ON t (n)"];
+        assert!(replication.is_superseded(&of(&both, &["t"], 4_000)));
+        assert!(!replication.is_superseded(&of(&both, &["t"], 6_000)), "the remote write is later");
+        let made = ["CREATE TABLE u (id INT)", "INSERT INTO u (id) VALUES (1)", both[0]];
+        assert!(!replication.is_superseded(&of(&made, &["u", "t"], 4_000)), "u has no later write");
+        assert!(!replication.is_superseded(&of(&both[1..], &[], 4_000)));
     }
 
     #[test]

@@ -425,9 +425,11 @@ engine stores no per-row commit stamp, so the finest granularity available is
 "when did this node last commit anything to this table". A record older than the
 local write to *every* table it touches is dropped; one that is newer for any of
 them still carries information and applies. Ties are broken by node id so both
-ends of a link reach the same verdict. Schema changes are never dropped this way
-— a `CREATE TABLE` discarded as superseded would leave everything after it with
-nowhere to go.
+ends of a link reach the same verdict. Schema changes on their own are never
+dropped this way — a `CREATE TABLE` discarded as superseded would leave
+everything after it with nowhere to go. A transaction that has row writes beside
+a schema change goes by the tables of its row writes, and is dropped or applied
+whole.
 
 When each table was last written is rebuilt at start from the replication log,
 as far back as the log goes. It used to be kept in memory only, so after a
