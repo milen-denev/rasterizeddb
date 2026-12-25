@@ -139,7 +139,7 @@ async fn a_sample_schema_reads_as_postgresql_lists_it() {
         ),
         (
             "SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conname = 'orders_total_check'".to_string(),
-            vec!["(total >= 0)"],
+            vec!["(total >= (0)::numeric)"],
         ),
         // Indexes.
         (
