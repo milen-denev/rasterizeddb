@@ -522,6 +522,15 @@ fn strip_regclass_casts(stmt: &str) -> Option<String> {
     Some(out)
 }
 
+/// The name `pg_get_serial_sequence` gives sequence `name`, for `nextval` to
+/// read: in double quotes when it has capitals.
+fn serial_sequence(name: &str) -> String {
+    match name.bytes().any(|b| b.is_ascii_uppercase()) {
+        true => format!("public.{}", crate::core::rql::views::quote_ident(name)),
+        false => format!("public.{name}"),
+    }
+}
+
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:
 /// the sequence the column's default reads (`'public.t_id_seq'`), or one
 /// `OWNED BY` it, or NULL.
@@ -567,7 +576,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                         lit(&format!("public.{}", t.to_lowercase())),
                         raw[1],
                         lit(&c.to_lowercase()),
-                        lit(&format!("public.{seq}"))
+                        lit(&serial_sequence(seq))
                     ));
                 }
                 case.push_str(" END)");
@@ -603,7 +612,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             });
         out.push_str(&stmt[cursor..at]);
         match answer {
-            Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
+            Some(seq) => out.push_str(&format!("'{}'", serial_sequence(&seq).replace('\'', "''"))),
             None => out.push_str("NULL"),
         }
         cursor = close + 1;

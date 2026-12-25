@@ -4059,6 +4059,34 @@ async fn a_grant_on_a_columns_sequence_counts() {
     ok(&db, &mut s, "INSERT INTO st (a) VALUES (2)").await;
 }
 
+/// A default that reads `"VIC_ID_SEQ"` reads no `vic_id_seq`: its table gives
+/// no right to the other, however the tables are listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_capital_name_is_another_sequence() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ca"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ca").await;
+    ok(&db, &mut s, "CREATE TABLE vic (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO vic (v) VALUES (1), (2)").await;
+    act_as(&mut s, Some("ca"));
+    ok(&db, &mut s, "CREATE SEQUENCE \"VIC_ID_SEQ\"").await;
+    for n in 0..8 {
+        ok(&db, &mut s, &format!("CREATE TABLE c{n} (id BIGINT DEFAULT nextval('\"VIC_ID_SEQ\"'), v INT)")).await;
+    }
+    for sql in ["SELECT setval('vic_id_seq', 1000)", "SELECT nextval(lower('VIC_ID_SEQ'))", "SELECT last_value FROM vic_id_seq"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence vic_id_seq"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "INSERT INTO c0 (v) VALUES (1)").await;
+    let named = first_cell(&db, &mut s, "SELECT pg_get_serial_sequence('c0', 'id')").await;
+    assert_eq!(named.as_deref(), Some("public.\"VIC_ID_SEQ\""));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(pg_get_serial_sequence('c0', 'id'))").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"VIC_ID_SEQ\"')").await.as_deref(), Some("3"));
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('vic_id_seq')").await.as_deref(), Some("3"));
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

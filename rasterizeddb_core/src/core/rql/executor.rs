@@ -13741,13 +13741,12 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         for table in &tables {
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
-                let Some(name) = crate::core::rql::sequence::parse_nextval(&default.expression) else {
+                let Some(name) = crate::core::rql::sequence::read_by_default(&default.expression) else {
                     continue;
                 };
                 // The table's own sequences only, as PostgreSQL restarts
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
-                let name = name.to_ascii_lowercase();
                 if name == crate::core::rql::sequence::sequence_name(table, &default.column) {
                     crate::core::rql::sequence::restart(database.id, &name, tx);
                 }
