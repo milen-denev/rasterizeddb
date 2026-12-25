@@ -86,6 +86,37 @@ async fn ids_of_a_committed_restart_are_not_given_again_after_a_crash() {
     assert!(next < 100, "{next}: the restart was lost");
 }
 
+/// A `setval` to a value the reservation covers already, or back: known to the
+/// counter in memory alone, the sequence went on after the reservation.
+///
+/// Mutation: `flush` without `record_set` (38 and 33 or more).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setval_is_there_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = on_disk(dir.path(), "seq_set_crash").await;
+        let mut a = session(&db);
+        for name in ["back", "again"] {
+            ok(&db, &mut a, &format!("CREATE SEQUENCE {name}")).await;
+            assert_eq!(one(&db, &mut a, &format!("SELECT nextval('{name}') FROM generate_series(1, 5)")).await, "1,2,3,4,5");
+        }
+        assert_eq!(one(&db, &mut a, "SELECT setval('back', 3)").await, "3");
+        assert_eq!(one(&db, &mut a, "SELECT setval('again', 7, false)").await, "7");
+        // No clean stop.
+    }
+    {
+        let db = on_disk(dir.path(), "seq_set_crash").await;
+        let mut a = session(&db);
+        assert_eq!(one(&db, &mut a, "SELECT nextval('back')").await, "4");
+        assert_eq!(one(&db, &mut a, "SELECT nextval('again')").await, "7");
+    }
+    // And what was taken since is not given again.
+    let db = on_disk(dir.path(), "seq_set_crash").await;
+    let mut a = session(&db);
+    let next: i64 = one(&db, &mut a, "SELECT nextval('back')").await.parse().unwrap();
+    assert!(next > 4, "{next} was given before the crash");
+}
+
 /// Mutations: `wait_until_free` that returns at once (values of a block that
 /// rolls back are handed out by it and again after it).
 #[tokio::test(flavor = "multi_thread")]

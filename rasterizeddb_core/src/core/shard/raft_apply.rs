@@ -657,6 +657,7 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     // waited for that commit for ever. A restart tells this replica's own
     // entries apart by their transaction's outcome (`apply_command`).
     let _ = catalog;
+    crate::core::rql::serial_records::proposed(index);
     Ok(Some(index))
 }
 
@@ -1304,6 +1305,7 @@ pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxI
         Some(Relation::Partitioned(pt)) => {
             let w = write_of(Relation::Partitioned(pt.clone()).schema(), img)?;
             crate::core::rql::sequence_catalog::row_arrived(db.id, &pt.shell().schema, &w);
+            pt.see_serials().map_err(|e| format!("{table}: {e}"))?;
             pt.insert_row_in_txn(w, tx).await.map_err(|e| format!("{table}: {e}"))
         }
         None => Err(format!("{table} does not exist here (schemas diverged)")),
@@ -1620,6 +1622,15 @@ impl ShardMachine {
         // session's open block that has not ended by itself in a moment
         // ([`block_gives_way`]).
         const ENDS_BY_ITSELF: u32 = 50;
+        crate::core::rql::serial_records::applying(db.id, index);
+        // Whose partitions the tables are that rows come of below, which is
+        // asked of memory: before the entry, which may hold that catalogue.
+        // Unread, the first value taken here reads the rows for it.
+        if !self.past_first.contains(&c.database)
+            && let Err(e) = crate::core::rql::declared_partitions::know_partitions(&db).await
+        {
+            log::warn!("the partitions of {} could not be read: {e}", c.database);
+        }
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let again = !self.past_first.contains(&c.database);
         let mut attempt = 0;
@@ -1791,6 +1802,8 @@ impl ShardMachine {
         // the entry's, not those before it, and one that was tried again or
         // failed has said nothing.
         crate::core::rql::sequence_catalog::entry_applied(&db, &c.ops);
+        crate::core::rql::sequence_catalog::parents_ids_applied(&db, &c.ops);
+        crate::core::rql::serial_records::entry_applied(&db, &c.ops);
         owner.release();
         self.applied.insert(c.database.clone(), index);
         if again {

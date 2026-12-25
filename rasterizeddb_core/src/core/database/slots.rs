@@ -446,6 +446,7 @@ const ENGINE_CATALOGUE_TABLES: &[&str] = &[
     "__rdb_mysql_names",
     "__rdb_tds_names",
     crate::core::rql::collations::COLLATION_TABLE,
+    crate::core::rql::serial_records::RECORD_TABLE,
 ];
 
 const _: () = assert!(ENGINE_CATALOGUE_TABLES.len() <= 32);

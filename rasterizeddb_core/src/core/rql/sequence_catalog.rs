@@ -738,7 +738,7 @@ pub async fn hold(database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), 
 
 /// Waits for `turn`, or for the statement to be asked to stop. `sequence`:
 /// what it wants to change, where its `lock_timeout` counts too.
-async fn until_stopped<T>(sequence: Option<&str>, turn: impl std::future::Future<Output = T>) -> Result<T, String> {
+pub(super) async fn until_stopped<T>(sequence: Option<&str>, turn: impl std::future::Future<Output = T>) -> Result<T, String> {
     let started = tokio::time::Instant::now();
     tokio::pin!(turn);
     loop {
@@ -860,16 +860,88 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
         return Ok(());
     }
     crate::core::rql::executor::settle_restarts(database);
+    let elsewhere = counted_elsewhere(database);
     for (name, s) in sequence::changed_in(database.id, block) {
-        if !s.called.load(Ordering::SeqCst) {
-            continue;
-        }
-        if let Some(target) = sequence::reserve_needed(&s) {
+        let called = s.called.load(Ordering::SeqCst);
+        if called && let Some(target) = sequence::reserve_needed(&s) {
             run(database, &value_update(&name, target, true, ""), Some(block)).await?;
             reserved_to(&s, target);
+        } else if !elsewhere && !is_temporary(database.id, &name) && !as_its_row(&s) {
+            // `setval` put it back since: nobody else takes values of it.
+            let last = s.last.load(Ordering::SeqCst);
+            run(database, &value_update(&name, last, called, ""), Some(block)).await?;
+            s.reserved.store(if called { last } else { last.saturating_sub(s.increment) }, Ordering::SeqCst);
         }
     }
     Ok(())
+}
+
+/// Whether the row of `s` says just where it is: no value was taken since,
+/// and none is reserved.
+fn as_its_row(s: &ExplicitSequence) -> bool {
+    let last = s.last.load(Ordering::SeqCst);
+    let at = if s.called.load(Ordering::SeqCst) { last } else { last.saturating_sub(s.increment) };
+    s.reserved.load(Ordering::SeqCst) == at
+}
+
+/// Writes the rows of the sequences `set` that a session's `setval` moved, to
+/// say just that. Past the reservation it was written ahead as a value taken
+/// is; to one that is covered, or back, only this node knew of it, and a crash
+/// or the next leader went on after the reservation.
+///
+/// Not where other nodes count too: to them the row says how far to go on.
+async fn record_set(
+    database: &Arc<Database>,
+    set: std::collections::HashMap<usize, (String, std::sync::Arc<ExplicitSequence>)>,
+) -> Result<(), String> {
+    for (name, s) in set.into_values() {
+        if is_temporary(database.id, &name) {
+            continue;
+        }
+        wait_until_free(database, &name, None).await?;
+        let alone = until_stopped(Some(&name), writing(database.id).write_owned()).await?;
+        // Altered or dropped since: that one's row is not of this counter.
+        if !sequence::explicit(database.id, &name).is_some_and(|now| std::sync::Arc::ptr_eq(&now, &s)) {
+            continue;
+        }
+        // Goes on when the statement is cancelled, as in [`record_ahead`].
+        let (own, shown) = (database.clone(), name.clone());
+        let written = tokio::spawn(async move {
+            let _alone = alone;
+            let (last, called) = lowered(&s);
+            write_value(&own, &name, last, called, "").await?;
+            if called {
+                reserved_to(&s, last);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the write did not finish: {e}")));
+        if let Err(e) = written {
+            if !in_a_led_group() {
+                return Err(e);
+            }
+            log::warn!("sequence \"{shown}\": where it was set to could not be recorded: {e}");
+            return Err(format!(
+                "57P03: the value the sequence \"{shown}\" was set to could not be recorded with this shard's Raft group, and the \
+                 next leader may not know of it: set it again"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where `s` is, for its row to say just that. The reservation is lowered in
+/// memory before the counter is read. A value taken after that read then finds
+/// itself past the reservation, and is written ahead ([`flush`]) once the
+/// exact one has been, before any client is told of it; one taken before it is
+/// in what was read. Left so when the write fails: the row may be there.
+fn lowered(s: &ExplicitSequence) -> (i64, bool) {
+    s.reserved.store(s.last.load(Ordering::SeqCst).saturating_sub(s.increment), Ordering::SeqCst);
+    // `called` first: a first value taken between the two reads leaves it
+    // unset here, and is past the reservation as any later one is.
+    let called = s.called.load(Ordering::SeqCst);
+    (s.last.load(Ordering::SeqCst), called)
 }
 
 /// Puts `def` in the place of the sequence `was` (`None`: a new one) for `tx`,
@@ -1354,19 +1426,124 @@ pub(crate) fn row_arrived(database: u64, schema: &crate::core::row::schema::Tabl
             })
             .and_then(sequence::count_of);
         if let Some(value) = value.filter(|v| *v > 0) {
-            sequence::seed(database, &name, value);
-            #[cfg(feature = "sharding_raft")]
-            IDS_ARRIVED.fetch_add(1, Ordering::SeqCst);
+            id_came(database, &name, value);
+        }
+    }
+}
+
+/// The id `value` of the counter `name` came from another node.
+fn id_came(database: u64, name: &str, value: i64) {
+    sequence::seed(database, name, value);
+    #[cfg(feature = "sharding_raft")]
+    {
+        crate::core::rql::serial_records::id_came(database, name, value);
+        ids_came();
+    }
+}
+
+/// Counts [`IDS_ARRIVED`].
+#[cfg(feature = "sharding_raft")]
+pub(super) fn ids_came() {
+    IDS_ARRIVED.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The counters of the parents that `table`, attached to one as a partition,
+/// does not read itself, by its columns that hold their ids: `(sequence,
+/// column)`. A row given to the parent has its id from there, whichever
+/// partition it goes to. From memory alone, so that an apply may ask too:
+/// looking the parent up in the catalogue, the entry that writes that
+/// waited for itself. A partition that was detached still counts, a gap at
+/// most.
+pub(crate) fn parents_counters(
+    database: &Database,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+) -> Vec<(String, String)> {
+    use crate::core::rql::column_default::expression_for;
+    use crate::core::rql::declared_partitions::noted_parent;
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut parent = noted_parent(database, table);
+    // (A partition may be partitioned itself. Bounded: names are only noted.)
+    for _ in 0..16 {
+        let Some(name) = parent else { break };
+        if let Some(view) = database.schema_view(&name) {
+            for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
+                let Some(sequence) = sequence::parse_nextval(&default.expression) else { continue };
+                let own = expression_for(&default.column, &schema.defaults).and_then(sequence::parse_nextval);
+                if own.as_ref() != Some(&sequence) && !out.iter().any(|(s, c)| *s == sequence && *c == default.column) {
+                    out.push((sequence, default.column.clone()));
+                }
+            }
+        }
+        parent = noted_parent(database, &name);
+    }
+    out
+}
+
+/// The tables that hold ids of their parent's counters and do not read them
+/// themselves ([`parents_counters`]), as [`implicit_sequences`] gives those
+/// that do. The names of the partitions are to be known.
+pub(crate) fn parents_sequences(database: &Database) -> Vec<(String, String, String)> {
+    if !database.has_table(crate::core::rql::declared_partitions::PART_TABLE) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for table in database.relation_names() {
+        let Some(view) = database.schema_view(&table) else { continue };
+        for (name, column) in parents_counters(database, &table, view.schema()) {
+            out.push((name.to_ascii_lowercase(), table.clone(), column));
+        }
+    }
+    out
+}
+
+/// The entry of another leader's that wrote `ops` is committed here, and with
+/// it the names of the partitions it made: the ids in the rows of partitions
+/// raise the counters of their parents ([`parents_counters`]), as
+/// [`row_arrived`] does those a table reads itself.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn parents_ids_applied(database: &Database, ops: &[crate::core::shard::capture::Op]) {
+    use crate::core::shard::capture::Op;
+    if crate::core::shard::certified::enabled() || !database.has_table(crate::core::rql::declared_partitions::PART_TABLE) {
+        return;
+    }
+    // By table: the sequence, and the place and type of the column.
+    let mut counters: std::collections::HashMap<&str, Vec<(String, u64, crate::core::db_type::DbType)>> = Default::default();
+    for op in ops {
+        let (Op::Insert { table, row } | Op::Update { table, new: row, .. }) = op else { continue };
+        let of = counters.entry(table.as_str()).or_insert_with(|| {
+            let Some(view) = database.schema_view(table) else { return Vec::new() };
+            let fields = &view.schema().fields;
+            parents_counters(database, table, view.schema())
+                .into_iter()
+                // (One with a row of its own follows that.)
+                .filter(|(name, _)| sequence::explicit(database.id, name).is_none())
+                .filter_map(|(name, column)| {
+                    let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))?;
+                    Some((name, field.write_order, field.db_type.clone()))
+                })
+                .collect()
+        });
+        for (name, column, db_type) in of.iter() {
+            let value = row
+                .iter()
+                .find(|(order, _, _)| u64::from(*order) == *column)
+                .and_then(|(_, _, bytes)| sequence::value_in(bytes, db_type))
+                .and_then(sequence::count_of);
+            if let Some(value) = value.filter(|v| *v > 0) {
+                id_came(database.id, name, value);
+            }
         }
     }
 }
 
 /// A block takes an id from the counter behind a `SERIAL` or identity column
 /// on a Raft leader: by database and transaction, how many ids of other
-/// leaders had come before it ([`IDS_ARRIVED`]). Entries are taken out by the
-/// commit, those of others now and then ([`note_drawn`]).
+/// leaders had come before it ([`IDS_ARRIVED`]), and the counters it took of.
+/// Entries are taken out by the commit, those of others now and then
+/// ([`note_drawn`]).
 #[cfg(feature = "sharding_raft")]
-static DREW: std::sync::LazyLock<dashmap::DashMap<(u64, TxId), u64>> = std::sync::LazyLock::new(dashmap::DashMap::new);
+static DREW: std::sync::LazyLock<dashmap::DashMap<(u64, TxId), (u64, Vec<String>)>> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// How many rows of other leaders have held an id of such a counter.
 #[cfg(feature = "sharding_raft")]
@@ -1390,7 +1567,10 @@ pub(crate) fn note_drawn(database: &Database, name: &str, tx: TxId) {
             DREW.retain(|(db, tx), _| *db != database.id || database.transactions.is_running(*tx));
         }
         let block = database.transactions.top_level(tx);
-        DREW.entry((database.id, block)).or_insert_with(|| IDS_ARRIVED.load(Ordering::SeqCst));
+        let mut drew = DREW.entry((database.id, block)).or_insert_with(|| (IDS_ARRIVED.load(Ordering::SeqCst), Vec::new()));
+        if !drew.1.iter().any(|known| known == name) {
+            drew.1.push(name.to_string());
+        }
     }
     #[cfg(not(feature = "sharding_raft"))]
     let _ = (database, name, tx);
@@ -1405,7 +1585,13 @@ pub(crate) const IDS_REPEAT: &str = "40001: could not serialize access: the bloc
 /// that one did not know of them, and may have given the same. Forgets it.
 #[cfg(feature = "sharding_raft")]
 pub(crate) fn drew_before_others(database: u64, tx: TxId) -> bool {
-    DREW.remove(&(database, tx)).is_some_and(|(_, before)| before != IDS_ARRIVED.load(Ordering::SeqCst))
+    DREW.remove(&(database, tx)).is_some_and(|(_, (before, _))| before != IDS_ARRIVED.load(Ordering::SeqCst))
+}
+
+/// The counters without a row of their own that the block `tx` took ids of.
+#[cfg(all(feature = "sharding_raft", feature = "sharding_2pc"))]
+pub(super) fn drawn_by(database: u64, tx: TxId) -> Vec<String> {
+    DREW.get(&(database, tx)).map(|drew| drew.1.clone()).unwrap_or_default()
 }
 
 /// Writes ahead every sequence of `database` whose values have reached past
@@ -1419,16 +1605,33 @@ pub async fn flush(
     database: &Arc<Database>,
     session: Option<&std::sync::Mutex<sequence::session::SessionSequences>>,
 ) -> Result<(), String> {
+    let grouped = sequence::signs() & sequence::ELSEWHERE != 0;
+    // This statement's, whatever comes of it (but for a `setval`, only in a
+    // group: `drawn`).
+    let (drawn, set, counted) = match session {
+        Some(session) if grouped || sequence::session::any_set() => session.lock().unwrap_or_else(|e| e.into_inner()).take_moved(),
+        _ => Default::default(),
+    };
+    // The counters without a row here.
+    #[cfg(feature = "sharding_raft")]
+    if grouped {
+        // A restart that has committed leaves its record outdated.
+        if sequence::any_changed() {
+            crate::core::rql::executor::settle_restarts(database);
+        }
+        if !counted.is_empty() || crate::core::rql::serial_records::any_outdated() {
+            // Boxed: rare, and part of every statement's future otherwise.
+            Box::pin(crate::core::rql::serial_records::settle(database, counted)).await?;
+        }
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    let _ = (grouped, counted);
     if !database.has_table(SEQUENCE_TABLE) {
         return Ok(());
     }
-    // This statement's, whatever comes of it (only in a group: `drawn`).
-    let drawn = match session {
-        Some(session) if sequence::signs() & sequence::ELSEWHERE != 0 => {
-            std::mem::take(&mut session.lock().unwrap_or_else(|e| e.into_inner()).drawn)
-        }
-        _ => Default::default(),
-    };
+    if !set.is_empty() && !counted_elsewhere(database) {
+        Box::pin(record_set(database, set)).await?;
+    }
     let (mut short, being_written) = needing_reserve(database);
     if being_written {
         short = Box::pin(after_the_writes(database)).await?;
@@ -1463,7 +1666,7 @@ async fn after_the_writes(database: &Arc<Database>) -> Result<Vec<(String, i64)>
 }
 
 /// Whether another member hands out this node's sequences' values after it.
-fn in_a_led_group() -> bool {
+pub(super) fn in_a_led_group() -> bool {
     #[cfg(feature = "sharding_raft")]
     return crate::core::shard::raft_apply::group().is_some() && !crate::core::shard::certified::enabled();
     #[cfg(not(feature = "sharding_raft"))]
@@ -1471,10 +1674,11 @@ fn in_a_led_group() -> bool {
 }
 
 /// A sequence of which `drawn` holds a value that the row does not cover.
+/// Not one that `setval(…, false)` set last, whose value is still to be given.
 /// Asked of the counter the value is of: whoever has changed the sequence
 /// since wrote that one's row first ([`hold`]), or could not.
 fn uncovered(drawn: &std::collections::HashMap<usize, sequence::session::Drawn>) -> Option<&str> {
-    drawn.values().find(|d| !covers(&d.of, d.value)).map(|d| d.name.as_str())
+    drawn.values().find(|d| d.of.called.load(Ordering::SeqCst) && !covers(&d.of, d.value)).map(|d| d.name.as_str())
 }
 
 /// Whether the row of `s` says of `value`.
@@ -1489,6 +1693,11 @@ fn covers(s: &ExplicitSequence, value: i64) -> bool {
 /// one of those were handed out before the change and are not written yet.
 fn needing_reserve(database: &Database) -> (Vec<(String, i64)>, bool) {
     let mut short = sequence::explicit_needing_reserve(database.id);
+    // One just made or set, with no value taken since, is left as its row
+    // says. (Where other nodes count, they are to stay behind this one's.)
+    if !short.is_empty() && !counted_elsewhere(database) {
+        short.retain(|(name, _)| sequence::explicit(database.id, name).is_none_or(|s| !as_its_row(&s)));
+    }
     let mut being_written = false;
     if !short.is_empty() && sequence::any_changed() {
         crate::core::rql::executor::settle_restarts(database);
@@ -2325,6 +2534,29 @@ mod tests {
         assert_eq!(uncovered(&drawn(133)), None);
         sequence::settle_restarts(DB, |_| Some(true));
         sequence::forget_explicit(DB, "s");
+    }
+
+    /// Mutations: `lowered` that leaves the reservation (6 to 34 would be
+    /// given with the row at 5, and again after a crash); `as_its_row` that
+    /// is never true (the row just written is moved on at once).
+    #[test]
+    fn a_sequence_just_set_is_left_as_its_row_says() {
+        let s = counter(1, 5, true, 34);
+        assert!(!as_its_row(&s));
+        assert_eq!(lowered(&s), (5, true));
+        assert!(!covers(&s, 5), "not before the row is written");
+        reserved_to(&s, 5);
+        assert!(as_its_row(&s) && covers(&s, 5) && !covers(&s, 6));
+        // The next value is the one set.
+        let s = counter(1, 7, false, 34);
+        assert_eq!(lowered(&s), (7, false));
+        assert!(as_its_row(&s) && !covers(&s, 7));
+        // Downwards.
+        let s = counter(-2, -10, true, -74);
+        assert_eq!(lowered(&s), (-10, true));
+        assert!(!covers(&s, -10));
+        reserved_to(&s, -10);
+        assert!(as_its_row(&s) && covers(&s, -10) && !covers(&s, -12));
     }
 
     #[test]

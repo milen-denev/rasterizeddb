@@ -910,7 +910,9 @@ leaves no gap, a crash one of up to 1024 values (8192 after statements that
 insert many rows). Ids deleted before the upgrade are not known. Two
 differences from PostgreSQL are left: an id written explicitly above the
 counter is passed over after a restart, and a `setval` is on disk with the next
-write to the table or the clean stop, so a crash straight after one forgets it.
+write to the table or the clean stop, so a crash straight after one forgets it
+(not in a Raft group, which records it). `setval` of a `CREATE SEQUENCE`
+sequence is on disk before it is answered.
 
 Statements accepted without acting, each for a stated reason rather than
 silently: extensions, schemas,

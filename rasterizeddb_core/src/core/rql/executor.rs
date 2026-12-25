@@ -26868,6 +26868,9 @@ async fn seed_sequences(
     if !applied_here(database, tx) {
         free_sequences(database, &target.schema().defaults, tx).await?;
         crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
+        if crate::core::rql::serial_records::is_unread(database) {
+            Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await?;
+        }
         // That was all there was to do.
         if !has_unseeded_sequence(database, table_name, target.schema(), tx) {
             return Ok(());
@@ -26897,11 +26900,18 @@ async fn raise_sequences(
     own: Option<(&str, &crate::core::database::Relation)>,
     tx: TxId,
 ) -> Result<bool, String> {
-    use crate::core::rql::sequence;
+    use crate::core::rql::{declared_partitions, sequence};
+    // The names say which tables a parent numbers. (An apply may hold the
+    // table they are in.)
+    if !applied_here(database, tx) && declared_partitions::partitions_are_unread(database) {
+        declared_partitions::know_partitions(database).await?;
+    }
     let mut complete = true;
     let mut done = Vec::new();
     let mut read = std::collections::HashSet::new();
-    for (name, table, _) in crate::core::rql::sequence_catalog::implicit_sequences(database) {
+    let mut readers = crate::core::rql::sequence_catalog::implicit_sequences(database);
+    readers.extend(crate::core::rql::sequence_catalog::parents_sequences(database));
+    for (name, table, _) in readers {
         // (A `CREATE SEQUENCE` one keeps its own place on disk.)
         if !names.contains(&name)
             || own.is_some_and(|(own, _)| own.eq_ignore_ascii_case(&table))
@@ -26976,6 +26986,10 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     settle_restarts(database);
     if sequence::signs() & sequence::ELSEWHERE != 0 {
         crate::core::rql::sequence_catalog::note_drawn(database, name, tx);
+        // What a leader before took or set of it, which no row says.
+        if crate::core::rql::serial_records::is_unread(database) && !applied_here(database, tx) {
+            Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await?;
+        }
     }
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
@@ -27021,6 +27035,16 @@ async fn seed_from(
         if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
             && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
             && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
+        {
+            wanted.push((name, field.clone()));
+        }
+    }
+    // And those of a parent it is a partition of, which it may not read.
+    for (name, column) in crate::core::rql::sequence_catalog::parents_counters(database, table_name, &table.schema) {
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
+            && !crate::core::rql::sequence::restarted_by(database.id, &name, database.transactions.top_level(tx))
+            && let Some(field) = table.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))
         {
             wanted.push((name, field.clone()));
         }
@@ -27246,7 +27270,7 @@ fn has_unseeded_sequence(
                     if signs & sequence::ELSEWHERE != 0 {
                         // Of every one: the insert takes a value of each next.
                         sequence_catalog::note_drawn(database, &name, tx);
-                        moved = sequence_catalog::is_behind(database);
+                        moved = sequence_catalog::is_behind(database) || crate::core::rql::serial_records::is_unread(database);
                     }
                     moved |= signs >= sequence::CHANGED && sequence::row_changed_by(database.id, &name).is_some_and(|by| by != block);
                 }
@@ -31699,6 +31723,13 @@ async fn alter_table_action(
             // (One that is an object of its own, as a restored dump makes it,
             // keeps its name: a default moved to another would count anew.)
             if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await {
+                return ddl_error(&e);
+            }
+            // Before the counter has another name, which its record has not.
+            if crate::core::rql::serial_records::is_unread(database)
+                && !applied_here(database, tx)
+                && let Err(e) = Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await
+            {
                 return ddl_error(&e);
             }
             let mut staying = sequences_named_elsewhere(database, &plan.table_name);

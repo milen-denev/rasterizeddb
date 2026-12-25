@@ -22493,6 +22493,11 @@ async fn check_before_prepare(
     if let Err(message) = Box::pin(crate::core::rql::sequence_catalog::reserve_with(database, tx)).await {
         return Err((sqlstate_for(&message), message));
     }
+    // Another member may lead before it is committed, and give ids.
+    #[cfg(feature = "sharding_raft")]
+    if let Err(message) = Box::pin(crate::core::rql::serial_records::reserve_for_prepare(database, tx)).await {
+        return Err((sqlstate_for(&message), message));
+    }
     if !database.transactions.ssi.precommit(tx) {
         return Err(("40001", crate::core::mvcc::ssi::FAILURE.to_string()));
     }

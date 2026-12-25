@@ -2220,6 +2220,9 @@ pub(super) async fn counters_follow_rename(database: &Arc<Database>, state: &mut
     if database.has_table(sequence_catalog::SEQUENCE_TABLE) && sequence_catalog::ensure_loaded(database).await.is_err() {
         return;
     }
+    if Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await.is_err() {
+        return;
+    }
     let mut tables = vec![to.clone()];
     tables.extend(loaded.partition_names());
     let own: std::collections::HashSet<String> = sequence::named_by(&loaded.schema.defaults).collect();

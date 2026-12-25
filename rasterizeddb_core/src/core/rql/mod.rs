@@ -201,6 +201,9 @@ pub mod rollups;
 pub mod declared_partitions;
 pub mod publications;
 pub mod sequence_catalog;
+/// How far the counters without a row of their own got, for a next leader.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+pub(crate) mod serial_records;
 pub mod functions;
 pub(crate) mod routine_settings;
 pub(crate) mod run_form;
