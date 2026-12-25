@@ -11363,6 +11363,7 @@ pub(crate) mod table_checksums;
 pub(crate) mod serials;
 #[path = "table_rewrites.rs"]
 mod rewrites;
+pub(crate) use rewrites::enabled as write_runs_enabled;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

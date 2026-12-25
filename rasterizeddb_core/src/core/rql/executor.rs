@@ -13424,10 +13424,11 @@ async fn update_from_join(
     // functions, and nothing that computes. The columns such an expression
     // reads are projected instead, and the expression is evaluated per row
     // once they are in hand.
-    let (target_schema, target_modifiers, default_reads_table): (
+    let (target_schema, target_modifiers, default_reads_table, by_key): (
         Vec<crate::core::row::schema::SchemaField>,
         Vec<crate::core::rql::type_modifier::TypeModifier>,
         bool,
+        Option<crate::core::row::schema::TableSchema>,
     ) = {
         let entry = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = entry
@@ -13436,7 +13437,8 @@ async fn update_from_join(
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         let default_reads_table = assignments.iter().any(|(_, value)| value.eq_ignore_ascii_case("DEFAULT"))
             && handle.schema.defaults.iter().any(|d| crate::core::rql::table_defaults::reads(database.id, d));
-        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table)
+        let by_key = values_by_key(database, &handle.schema, &key, tx).then(|| handle.schema.clone());
+        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table, by_key)
     };
 
     let mut projection = key.projection(target_alias);
@@ -13825,10 +13827,12 @@ async fn update_from_join(
     };
     for (chunk, together) in chunks {
         let batch = if (batching || together) && chunk.len() > 1 {
-            batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
+            let by_key = by_key.as_ref().filter(|_| !together);
+            batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers, by_key)
         } else {
             None
         };
+        let (batch, values) = batch.map_or((None, None), |(sql, values)| (Some(sql), values));
         if together {
             // Row by row, one would be given the values another is yet to be
             // found by, and be written again as that one.
@@ -13856,7 +13860,8 @@ async fn update_from_join(
             .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
             continue;
         };
-        let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
+        let write = Box::pin(run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx));
+        let response = crate::core::rql::joined_values::within(values, write).await?;
         if response.first() == Some(&3u8) {
             // The rows one by one say which failed and why, as they always
             // have; the statement fails either way. Not of a conflict: it
@@ -14471,6 +14476,11 @@ fn batch_key_filter(key: &IdentifyingKey, chunk: &[JoinedWrite], shared: Option<
 /// all its branches, as PostgreSQL's does, so `'1.5'` beside `3` made an
 /// integer of it and failed, where each written alone is assigned to the
 /// column as what it is.
+///
+/// Given `by_key`, the table's schema where [`values_by_key`] holds, such a
+/// column's values are handed over beside the statement, which is to be run
+/// `joined_values::within` them, and its `CASE` is of the first row alone.
+#[allow(clippy::too_many_arguments)]
 fn batch_update_sql(
     table: &str,
     columns: &[String],
@@ -14479,8 +14489,12 @@ fn batch_update_sql(
     key: &IdentifyingKey,
     schema: &[crate::core::row::schema::SchemaField],
     modifiers: &[crate::core::rql::type_modifier::TypeModifier],
-) -> Option<String> {
+    by_key: Option<&crate::core::row::schema::TableSchema>,
+) -> Option<(String, Option<std::sync::Arc<crate::core::rql::joined_values::Values>>)> {
     let mut sets: Vec<String> = Vec::with_capacity(columns.len());
+    let mut handed = by_key.and_then(|schema| {
+        crate::core::rql::joined_values::Batch::of(schema, table, key, chunk.iter().map(|w| w.key_literals.as_slice()))
+    });
     for (j, column) in columns.iter().enumerate() {
         let bare = column.trim_matches('"');
         let first = chunk.first()?.values.get(j)?;
@@ -14493,6 +14507,14 @@ fn batch_update_sql(
             .find(|f| !f.is_deleted && f.name == bare)
             .or_else(|| schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(bare)))?;
         let cast = batch_cast_type(field, modifiers)?;
+        if let Some(batch) = handed.as_mut()
+            && chunk.iter().all(|w| w.values.len() == columns.len())
+            && let Some(mark) = batch.take(field, &cast, chunk.iter().filter_map(|w| w.values.get(j).map(String::as_str)))
+        {
+            let named = &chunk.first()?.named;
+            sets.push(format!("{column} = CASE WHEN ({named}) THEN CAST(({first}) AS {cast}){} END", fault_beside(&cast, &mark)));
+            continue;
+        }
         let mut choice = String::from("CASE");
         for w in chunk {
             choice.push_str(&format!(" WHEN ({}) THEN CAST(({}) AS {})", w.named, w.values.get(j)?, cast));
@@ -14501,7 +14523,22 @@ fn batch_update_sql(
         choice.push_str(" END");
         sets.push(format!("{} = {}", column, choice));
     }
-    Some(format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), batch_key_filter(key, chunk, shared)))
+    let sql = format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), batch_key_filter(key, chunk, shared));
+    Some((sql, handed.and_then(|batch| batch.finish())))
+}
+
+/// Whether the values of a batch written into the table of `schema` may be
+/// found by `key` (`joined_values::may`): here only on a node that sends its
+/// statements to no peer, which would be sent the text without them.
+fn values_by_key(
+    database: &Arc<Database>,
+    schema: &crate::core::row::schema::TableSchema,
+    key: &IdentifyingKey,
+    tx: TxId,
+) -> bool {
+    !database.replication.is_active()
+        && !database.replication.is_applying(tx)
+        && crate::core::rql::joined_values::may(schema, key)
 }
 
 /// The `ELSE` of a batched `CASE` in a session whose zone is not UTC, when
@@ -14514,13 +14551,18 @@ fn unnamed_row_fault(key: &IdentifyingKey, cast: &str) -> String {
     if crate::core::session_zone::current().is_utc() || !key.fields.iter().any(|f| f.db_type == DbType::DATETIME) {
         return String::new();
     }
-    let fault = "CAST('a joined row that no key names' AS INTEGER)";
+    fault_beside(cast, "a joined row that no key names")
+}
+
+/// An `ELSE` of a `CASE` of branches cast to `cast` that fails, saying `text`.
+fn fault_beside(cast: &str, text: &str) -> String {
+    let fault = format!("CAST('{text}' AS INTEGER)");
     match cast {
         // Types an integer has a cast to; the others refuse the text themselves.
         "SMALLINT" | "INTEGER" | "BIGINT" | "REAL" | "DOUBLE PRECISION" | "TEXT" => format!(" ELSE CAST({fault} AS {cast})"),
         c if c.starts_with("NUMERIC") => format!(" ELSE CAST({fault} AS {cast})"),
-        "BYTEA" => " ELSE CAST('\\xa joined row that no key names' AS BYTEA)".to_string(),
-        _ => format!(" ELSE CAST('a joined row that no key names' AS {cast})"),
+        "BYTEA" => format!(" ELSE CAST('\\x{text}' AS BYTEA)"),
+        _ => format!(" ELSE CAST('{text}' AS {cast})"),
     }
 }
 
@@ -16141,7 +16183,9 @@ impl HeldUpserts {
     async fn write_group(&mut self, group: HeldGroup, database: &Arc<Database>, depth: usize, tx: TxId) -> Option<Vec<u8>> {
         let HeldGroup { at, writes, keys, inserts } = group;
         let schema = self.target.schema();
-        let Some(mut sql) = batch_update_sql(&self.table, &self.columns, &writes, None, &self.key, &schema.fields, &schema.type_modifiers)
+        let by_key = values_by_key(database, schema, &self.key, tx).then_some(schema);
+        let Some((mut sql, values)) =
+            batch_update_sql(&self.table, &self.columns, &writes, None, &self.key, &schema.fields, &schema.type_modifiers, by_key)
         else {
             return Some(ddl_error("ON CONFLICT DO UPDATE: the rows could not be written together"));
         };
@@ -16161,6 +16205,7 @@ impl HeldUpserts {
                 return Some(ddl_error(&format!("could not parse the rewritten {}", sql_literal(&sql))));
             };
             let update = CONFLICT_UPDATE_DEPTH.scope(depth, execute_with_context_boxed(purpose, database.clone(), depth, tx));
+            let update = crate::core::rql::joined_values::within(values.clone(), Box::pin(update));
             let (response, met) = crate::core::rql::conflict_wait::capture(Box::pin(update)).await;
             if !is_retryable_conflict(&response) {
                 break response;

@@ -24,13 +24,18 @@ const ROW_BYTES: usize = 16 << 10;
 
 /// Whether a statement by `written_by` that writes `rows` rows does it in runs.
 pub(super) fn in_runs(rows: usize, written_by: TxId) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     rows > RUN_FROM
         && written_by != FROZEN_TX
         && written_by != NO_TX
         // The long layout's pointers keep more than a run writes.
         && cfg!(not(feature = "enable_long_row"))
-        && *ON.get_or_init(|| std::env::var("RDB_WRITE_RUNS").map_or(true, |v| v != "0"))
+        && enabled()
+}
+
+/// Whether many rows are written together (`RDB_WRITE_RUNS`).
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDB_WRITE_RUNS").map_or(true, |v| v != "0"))
 }
 
 /// The `xmax` stamps of a run: what [`RowPointer::delete`] writes of each.

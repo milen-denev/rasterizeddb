@@ -362,6 +362,8 @@ impl Expr {
                 inner.map_columns(each)
             }
             Expr::Truth(cond) => cond.map_columns(each),
+            // Of one statement's rows, which no join reads.
+            Expr::ByKey(_) => false,
             Expr::Case { whens, otherwise } => {
                 whens.iter_mut().all(|(c, e)| c.map_columns(each) && e.map_columns(each))
                     && otherwise.as_mut().is_none_or(|o| o.map_columns(each))
