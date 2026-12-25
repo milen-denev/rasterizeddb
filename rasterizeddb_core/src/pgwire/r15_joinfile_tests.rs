@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use rclite::Arc;
 use tokio::io::AsyncReadExt;
 
-use super::feature_round_tests::{db, ok, q};
+use super::feature_round_tests::{db, db_for, ok, q};
 use super::owner_tests::{Session, session};
 use super::{handle_bind, handle_execute, handle_parse};
 use crate::core::database::Database;
@@ -107,7 +107,7 @@ async fn a_cursor_over_a_join_gives_all_of_its_rows() {
         ),
     ];
     for storage in storages() {
-        let db = db().await;
+        let db = db_for(storage).await;
         let mut s = session(&db);
         joined_tables(&db, &mut s, storage).await;
         // Every form of a plain table, and of the others the first five.
