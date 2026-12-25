@@ -21950,17 +21950,11 @@ async fn declare_calls(
         {
             return Err(message);
         }
-        let own_scale = column.data_type == crate::core::db_type::DbType::DECIMAL
-            && !create_table
-                .type_modifiers
-                .iter()
-                .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&default.column));
         crate::core::rql::table_defaults::validate(
             database,
             &default.expression,
             default.written.as_deref(),
             &column.data_type,
-            own_scale,
         )?;
     }
     Ok(())
@@ -22622,6 +22616,10 @@ fn recompute_generated_in_update(
             crate::core::rql::generated::expression_for(name, &schema.generated).is_none()
         })
         .map(|(name, value)| {
+            // Computed once, by the write itself (`anew` below).
+            if gives_anew(&value) {
+                return (name, value);
+            }
             let quoted = value.trim().starts_with('\'');
             let null = value.trim().eq_ignore_ascii_case("NULL");
             match schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) {
@@ -31400,14 +31398,11 @@ async fn alter_table_action(
                 }
             }
             if let Some(expression) = default.as_deref() {
-                let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
-                    && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier);
                 if let Err(e) = crate::core::rql::table_defaults::validate(
                     database,
                     expression,
                     default_written.as_deref(),
                     &db_type,
-                    own_scale,
                 ) {
                     return ddl_error(&e);
                 }
@@ -32763,8 +32758,6 @@ async fn alter_table_action(
                 && expression.is_some()
                 && let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))
             {
-                let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
-                    && !schema.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name));
                 if let Err(e) = known_functions(database, &[], &stored) {
                     return ddl_error(&e);
                 }
@@ -32783,7 +32776,7 @@ async fn alter_table_action(
                     return ddl_error(&format!("42804: column \"{name}\" is of type {to} but default expression is of type {from}"));
                 }
                 if let Err(e) =
-                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
+                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type)
                 {
                     return ddl_error(&e);
                 }
@@ -37078,9 +37071,18 @@ fn is_retryable_conflict(response: &[u8]) -> bool {
 /// A `REPEATABLE READ` block pins its snapshot, so a replay there sees the
 /// same world and conflicts again; the bounded attempts then surface the
 /// error, which is what that level is supposed to do.
-pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
-    if database.replication.is_applying(tx) && is_of_a_peers_temporary(&database, &query) {
-        return ddl_ok(0);
+pub async fn execute_in_txn(mut query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
+    if database.replication.is_applying(tx) {
+        if is_of_a_peers_temporary(&database, &query) {
+            return ddl_ok(0);
+        }
+        // Beside one, a table that is here is emptied.
+        if let QueryPurpose::Truncate(sql) = &mut query
+            && let Some(Ok(all)) = peers_truncate(sql)
+            && let Some(rest) = all.without(|name| is_a_gone_temporary(&database, name))
+        {
+            *sql = rest;
+        }
     }
     // Under the scope already in place (a statement's sub-execution joins its
     // owner); otherwise under the transaction's root, which is a block's owner
@@ -37101,12 +37103,17 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
 /// session's later writes, which are refused for the want of them.
 fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
     use crate::core::rql::cte::SESSION_TABLE_PREFIX;
-    let gone = |name: &str| name.starts_with(SESSION_TABLE_PREFIX) && !database.has_table(name);
+    let gone = |name: &str| is_a_gone_temporary(database, name);
     let sql = match query {
         QueryPurpose::InsertRow(data) => return gone(&data.table_name),
+        // (No lock set tells what these name.)
+        QueryPurpose::Truncate(sql) => {
+            return matches!(peers_truncate(sql), Some(Ok(all)) if all.tables.iter().all(|name| gone(name)));
+        }
+        QueryPurpose::CreateTable(sql) => return references_a_gone_temporary(database, sql),
+        QueryPurpose::AddColumn(sql) if references_a_gone_temporary(database, sql) => return true,
         QueryPurpose::UpdateRow(sql)
         | QueryPurpose::DeleteRow(sql)
-        | QueryPurpose::Truncate(sql)
         | QueryPurpose::DropTable(sql)
         | QueryPurpose::CreateIndex(sql)
         | QueryPurpose::AddColumn(sql)
@@ -37122,6 +37129,38 @@ fn is_of_a_peers_temporary(database: &Database, query: &QueryPurpose) -> bool {
         .filter(|(_, mode)| *mode != TableMode::AccessShare)
         .peekable();
     written.peek().is_some() && written.all(|(name, _)| gone(&name))
+}
+
+fn is_a_gone_temporary(database: &Database, name: &str) -> bool {
+    name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && !database.has_table(name)
+}
+
+/// A `TRUNCATE` that names a session's temporary table.
+fn peers_truncate(sql: &str) -> Option<Result<crate::core::rql::truncate::Truncate, String>> {
+    if !sql.contains(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        return None;
+    }
+    crate::core::rql::truncate::parse(sql)
+}
+
+/// Whether `sql` makes or alters a session's temporary table with a foreign
+/// key to one that is gone.
+fn references_a_gone_temporary(database: &Database, sql: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned, word_text};
+    if !sql.contains(crate::core::rql::cte::SESSION_TABLE_PREFIX) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"references") {
+        return false;
+    }
+    let (toks, _) = tokens_spanned(sql);
+    // The first word after the statement's own is its table, which may
+    // reference itself.
+    let word = |tok: &Tok<'_>| match tok {
+        Tok::Word { text, quoted } => Some(word_text(text, *quoted)),
+        _ => None,
+    };
+    let own = toks.iter().filter_map(word).find(|name| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+    toks.windows(2).filter(|pair| is_kw(&pair[0], "REFERENCES")).filter_map(|pair| word(&pair[1])).any(|name| {
+        own.as_ref() != Some(&name) && is_a_gone_temporary(database, &name)
+    })
 }
 
 /// A statement run again with its subqueries replaced. One inside another

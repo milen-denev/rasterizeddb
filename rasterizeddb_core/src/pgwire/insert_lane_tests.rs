@@ -393,9 +393,10 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
     for sql in ["DROP TABLE IF EXISTS t", "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)", "INSERT INTO t VALUES (1000, 'there')"] {
         pg(&db, &mut s, sql).await.unwrap();
     }
+    // (The rows of `src` are numbered from 0.)
     for (insert, found) in [
         ("SELECT id, s FROM src ORDER BY id RETURNING (SELECT count(*) FROM t)", 1),
-        ("VALUES (2001, 'a'), (2002, 'b') RETURNING (SELECT count(*) FROM t WHERE a > 0)", 1 + ALL),
+        ("VALUES (2001, 'a'), (2002, 'b') RETURNING (SELECT count(*) FROM t WHERE a > 0)", ALL),
     ] {
         let (rows, _) = pg(&db, &mut s, &format!("INSERT INTO t {insert}")).await.unwrap();
         assert!(!rows.is_empty() && rows.iter().all(|row| *row == format!("[{found}]")), "{insert}: {rows:?}");

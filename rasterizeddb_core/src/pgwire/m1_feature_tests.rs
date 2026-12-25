@@ -55,6 +55,71 @@ async fn a_generated_column_is_made_of_the_value_stored() {
     .await;
 }
 
+/// What an `UPDATE` draws for a column, by whatever statement, is drawn once:
+/// the generated columns are made of the value that is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_an_update_draws_is_the_one_a_generated_column_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["create table five(id int primary key)", "insert into five select g from generate_series(1, 5) g", "create sequence dr"] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let columnar = if cfg!(feature = "columnar") { " using columnar" } else { "" };
+    for (t, kind) in [("dr_h", ""), ("dr_c", columnar), ("dr_p", " partition by range (id)")] {
+        let columns = "id int primary key, r numeric, f float8, i int, s numeric(9, 3), hr numeric generated always as (r * 2) stored, \
+                       hf float8 generated always as (f * 2) stored, hi int generated always as (i + 1) stored, \
+                       hs numeric(9, 3) generated always as (s + 1) stored";
+        let mut made = vec![format!("create table {t}({columns}){kind}")];
+        if kind.contains("partition") {
+            made.push(format!("create table {t}_1 partition of {t} for values from (0) to (3)"));
+            made.push(format!("create table {t}_2 partition of {t} for values from (3) to (100)"));
+        }
+        made.push(format!("insert into {t}(id) select id from five"));
+        for sql in &made {
+            q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let drawn = "r = random(), f = random(), i = nextval('dr'), s = random() * 100";
+        for sql in [
+            format!("update {t} set {drawn}"),
+            format!("update {t} set {drawn} returning id"),
+            format!("insert into {t}(id) select id from five on conflict (id) do update set {drawn}"),
+            format!("update {t} set r = random() + five.id, f = random() + five.id, i = nextval('dr'), s = random() * five.id from five where five.id = {t}.id"),
+            format!("merge into {t} using five on five.id = {t}.id when matched then update set {drawn}"),
+        ] {
+            q(&db, &mut s, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let asked = format!("select count(*), bool_and(hr = r * 2 and hf = f * 2 and hi = i + 1 and hs = s + 1), count(distinct r) > 1, max(i) - min(i) from {t}");
+            let rows = q(&db, &mut s, &asked).await.unwrap_or_else(|e| panic!("{asked}: {e}"));
+            let row: Vec<_> = rows[0].iter().map(|c| c.as_deref().unwrap_or("NULL")).collect();
+            assert_eq!(row, ["5", "t", "t", "4"], "{sql}");
+        }
+    }
+}
+
+/// A `DEFAULT` of a NUMERIC column has all its places, and a cast in it is
+/// made before the column takes the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_the_value_its_expression_has() {
+    agree(&[
+        ("create table z1(id int, a numeric(20, 17) default 0.12345678901234567, b numeric default 0.12345678901234567::float8, c numeric(20, 10) default '0.12345678912', d numeric default 2.5::int)", &[]),
+        ("insert into z1(id) values (1)", &[]),
+        ("select * from z1", &["1,0.12345678901234567,0.123456789012346,0.1234567891,3"]),
+        ("alter table z1 add column e numeric(20, 15) default 0.123456789012", &[]),
+        ("alter table z1 alter column c set default 0.98765432198", &[]),
+        ("insert into z1(id) values (2)", &[]),
+        ("select c, e from z1 order by id", &["0.1234567891,0.123456789012000", "0.9876543220,0.123456789012000"]),
+        ("create table z2(id int, a numeric default 1/3.0, b float8 default 1/3.0, c int default 2.5::float8 + 0, d int default 2.5 + 0, e text default 2.50::int, f text default '2024-1-2'::date, g text default 1/3.0, h bigint default 1e10::float8)", &[]),
+        ("insert into z2 values (1)", &[]),
+        ("select * from z2", &["1,0.33333333333333333333,0.3333333333333333,2,3,3,2024-01-02,0.33333333333333333333,10000000000"]),
+        ("create table z4(id int, a text default 't'::bool, b text default '2024-1-2'::timestamp, c text default '4:5'::time, d varchar(10) default 2.50::int, e text default ('2024-1-2'::text)::timestamp)", &[]),
+        ("insert into z4 values (1)", &[]),
+        ("select * from z4", &["1,true,2024-01-02 00:00:00,04:05:00,3,2024-01-02 00:00:00"]),
+        ("create table z3(a numeric(5, 2) default 'abc')", &["!22P02"]),
+        ("create table z3(a numeric(5, 2) default 123456)", &[]),
+        ("insert into z3 default values", &["!22003"]),
+    ])
+    .await;
+}
+
 /// What each run of a function raises reaches the client, whether it is run
 /// for a row, for a value or before the statement, and once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

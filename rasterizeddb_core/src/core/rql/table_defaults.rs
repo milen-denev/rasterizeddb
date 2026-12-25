@@ -233,7 +233,6 @@ pub(crate) fn validate(
     expression: &str,
     written: Option<&str>,
     db_type: &DbType,
-    own_scale: bool,
 ) -> Result<(), String> {
     let Some(written) = written.filter(|_| holds_a_query(expression)) else {
         // Its value is another session's by the time it is one: only what it
@@ -244,7 +243,7 @@ pub(crate) fn validate(
             let stands = stands.strip_prefix("SELECT ").unwrap_or(&stands);
             return super::expr::parse(stands, &[]).map(|_| ());
         }
-        return super::column_default::validate(expression, db_type, own_scale);
+        return super::column_default::validate(expression, db_type);
     };
     if holds_a_query(written) {
         return Err(format!("0A000: {NO_SUBQUERY}"));

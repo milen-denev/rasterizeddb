@@ -1027,9 +1027,10 @@ impl<'a> Text<'a> {
         told.then_some(false)
     }
 
-    /// Whether something it reads goes by the name `word`.
-    pub(crate) fn has_label(&self, word: &str) -> bool {
-        self.items().any(|i| i.label == word)
+    /// Whether something that the queries around the byte `at` read goes by the
+    /// name `word`: what another query reads is not seen there.
+    pub(crate) fn sees_label(&self, at: usize, word: &str) -> bool {
+        self.scopes(self.token_at(at)).into_iter().flat_map(|(_, items)| items).any(|i| i.label == word)
     }
 
     /// The `ORDER BY`, `DISTINCT ON (` or `GROUP BY` of `query` itself whose

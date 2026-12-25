@@ -28,6 +28,30 @@ pub struct Truncate {
     pub cascade: bool,
 }
 
+impl Truncate {
+    /// The statement without the tables that are `gone`; `None` where none of
+    /// its tables is, or all are.
+    pub(crate) fn without(&self, gone: impl Fn(&str) -> bool) -> Option<String> {
+        let rest: Vec<&String> = self.tables.iter().filter(|name| !gone(name)).collect();
+        if rest.is_empty() || rest.len() == self.tables.len() {
+            return None;
+        }
+        // Quoted as `parse` reads a name.
+        let named = |name: &&String| match self.only.contains(*name) {
+            true => format!("ONLY \"{name}\""),
+            false => format!("\"{name}\""),
+        };
+        let mut sql = format!("TRUNCATE {}", rest.iter().map(named).collect::<Vec<_>>().join(", "));
+        if self.restart_identity {
+            sql.push_str(" RESTART IDENTITY");
+        }
+        if self.cascade {
+            sql.push_str(" CASCADE");
+        }
+        Some(sql)
+    }
+}
+
 /// The statement, `None` when it is not a `TRUNCATE`, `Err` with
 /// PostgreSQL's 42601 wording when it is one this cannot read.
 pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
@@ -166,6 +190,14 @@ mod tests {
         assert_eq!(t.only, vec!["b".to_string()]);
         let t = ok("TRUNCATE TABLE x*");
         assert_eq!(t.tables, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn a_table_is_left_out() {
+        let without_a = |sql: &str| ok(sql).without(|name| name == "a");
+        assert_eq!(without_a("TRUNCATE a, only B, \"C\" restart identity cascade").as_deref(), Some("TRUNCATE ONLY \"B\", \"C\" RESTART IDENTITY CASCADE"));
+        assert_eq!(without_a("TRUNCATE a"), None);
+        assert_eq!(without_a("TRUNCATE b"), None);
     }
 
     #[test]

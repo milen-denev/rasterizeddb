@@ -303,6 +303,25 @@ pub fn strip_redundant_cast(text: &str) -> &str {
     }
 }
 
+/// Whether the cast [`strip_redundant_cast`] took off `whole` to leave `text`
+/// says more than a column of `db_type` does: `2.5::int` is 3 to a NUMERIC or
+/// a text column, and `2.5::float8` 2 to an integer one.
+fn cast_counts(whole: &str, text: &str, db_type: &DbType) -> bool {
+    let Some(cast) = whole.strip_prefix(text).and_then(|rest| rest.trim_start().strip_prefix("::")) else { return false };
+    let cast = cast.trim();
+    let is = |names: &[&str]| names.iter().any(|name| cast.eq_ignore_ascii_case(name));
+    let integer = || is(&["smallint", "int2", "int", "integer", "int4", "bigint", "int8"]);
+    let float = || is(&["real", "float4", "float8"]);
+    match db_type {
+        DbType::DECIMAL => integer() || float(),
+        DbType::F32 | DbType::F64 => integer(),
+        DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => {
+            integer() || float() || is(&["numeric", "decimal", "date", "bool", "boolean", "time", "timestamp", "timestamptz", "uuid"])
+        }
+        ty => is_integer_type(ty) && float(),
+    }
+}
+
 /// The expression inside parentheses that enclose the **whole** of it, peeled
 /// as many times as they are written: `('[]'::jsonb)` is `'[]'::jsonb`, as
 /// PostgreSQL reads it (and as `pg_dump` and ORMs write a default). `(a) + (b)`
@@ -497,10 +516,10 @@ fn is_integer_type(db_type: &DbType) -> bool {
 /// row got 2 — and the declaration has no database whose sequence it could
 /// rightly take one from anyway.
 ///
-/// `own_scale` says the column is an unconstrained NUMERIC in the
-/// seventeen-byte slot, which keeps a default's every decimal place rather
-/// than the sixteen-byte slot's nine.
-pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
+/// A constant of a NUMERIC column may have any number of places: the column
+/// keeps them, or a declared `NUMERIC(p, s)` rounds them as the row is
+/// written, which also refuses what is past its precision.
+pub fn validate(expression: &str, db_type: &DbType) -> Result<(), String> {
     let literal = evaluate_in(expression, db_type, None)?;
     // A number column's constant default has to be one the column can hold:
     // `SMALLINT DEFAULT 100000` or `INT DEFAULT 1.5` was accepted here, and
@@ -525,7 +544,7 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
     );
     // (One past an integer column's range is each row's to refuse.)
     if number && !literal.is_empty() && !literal.eq_ignore_ascii_case("NULL") && out_of_range(&literal, db_type).is_none() {
-        let size = if own_scale && *db_type == DbType::DECIMAL {
+        let size = if *db_type == DbType::DECIMAL {
             crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
         } else {
             db_type.get_size()
@@ -551,8 +570,8 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
 /// functions could be asked: one that calls a function the evaluator does
 /// not have is left for the executor, which puts the function in and
 /// validates what it became.
-pub fn validate_as_read(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
-    match validate(expression, db_type, own_scale) {
+pub fn validate_as_read(expression: &str, db_type: &DbType) -> Result<(), String> {
+    match validate(expression, db_type) {
         Err(_) if super::reg_columns::is_kept(expression, db_type) => Ok(()),
         Err(_) if super::functions::calls_an_unknown_function(expression) || super::table_defaults::asks_the_session(expression) => Ok(()),
         other => other,
@@ -595,6 +614,9 @@ fn evaluate_in(
         && text.starts_with('\'')
         && !crate::core::session_zone::current().is_utc()
     {
+        return general_default(whole, db_type, database);
+    }
+    if database.is_some() && cast_counts(whole, text, db_type) {
         return general_default(whole, db_type, database);
     }
     let upper = text.to_ascii_uppercase();
@@ -784,6 +806,19 @@ fn evaluate_in(
         );
     }
 
+    // `1 / 3.0` is a NUMERIC with all its places before it is the float or the
+    // integer of the column.
+    if database.is_some()
+        && (matches!(db_type, DbType::F32 | DbType::F64) || is_integer_type(db_type))
+        && crate::core::rql::expr::parse(text, &[]).is_ok_and(|e| crate::core::rql::expr::static_type(&e) == DbType::DECIMAL)
+    {
+        let number = general_default(text, &DbType::DECIMAL, database)?;
+        return Ok(match crate::core::value_codec::parse_decimal_rounded(&number, 0) {
+            Some(whole) if is_integer_type(db_type) => whole.to_string(),
+            _ => number,
+        });
+    }
+
     general_default(text, db_type, database)
 }
 
@@ -827,13 +862,25 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if database.is_none() {
         return Ok(String::new());
     }
+    // A `NUMERIC` with the places PostgreSQL gives it: `abs(20.0)` is 20.0.
+    if matches!(db_type, DbType::DECIMAL | DbType::STRING | DbType::CHAR)
+        && crate::core::rql::expr::static_type(&expr) == DbType::DECIMAL
+        && let Some(number) = crate::core::rql::expr::pg_numeric(&expr, &crate::core::row::row::Row::default(), &[])?
+    {
+        return Ok(match number.map(|number| number.to_text()) {
+            None => "NULL".to_string(),
+            Some(number) if *db_type == DbType::DECIMAL => number,
+            Some(number) => format!("'{number}'"),
+        });
+    }
     let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
     let crate::core::rql::expr::Value::Data { bytes, db_type: made } = &value else {
         return Ok("NULL".to_string());
     };
     // A wall clock is written without an offset, so a `timestamptz` column
-    // reads it in the session's zone; an instant below keeps its own.
-    if zoned
+    // reads it in the session's zone; an instant below keeps its own. A text
+    // column's has none in any zone.
+    if (zoned || matches!(db_type, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)))
         && matches!(made, DbType::DATETIME | DbType::TIMESTAMP)
         && (*made == DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr))
         && let Ok(us) = <[u8; 8]>::try_from(bytes.as_slice())
@@ -851,6 +898,19 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         && let Some(number) = super::pg_numeric::of_float(&value)
     {
         return Ok(number.to_text());
+    }
+    // Of an integer column, the nearest whole number, an even one from the
+    // middle (`rint`): 2.5 is 2, which as a NUMERIC is 3.
+    if is_integer_type(db_type) {
+        let float = match made {
+            DbType::F64 => <[u8; 8]>::try_from(bytes.as_slice()).ok().map(f64::from_le_bytes),
+            DbType::F32 => <[u8; 4]>::try_from(bytes.as_slice()).ok().map(|b| f64::from(f32::from_le_bytes(b))),
+            _ => None,
+        };
+        if let Some(float) = float.filter(|f| f.is_finite()) {
+            // (Never `-0`.)
+            return Ok(format!("{:.0}", float.round_ties_even() + 0.0));
+        }
     }
     let value_type = made.clone();
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
@@ -1079,8 +1139,8 @@ mod tests {
     fn validating_a_nextval_default_consumes_nothing() {
         let name = "validate_only_seq";
         let expression = format!("nextval('{}')", name);
-        validate(&expression, &DbType::I64, false).expect("nextval is understood");
-        validate(&expression, &DbType::I64, false).expect("nextval is understood");
+        validate(&expression, &DbType::I64).expect("nextval is understood");
+        validate(&expression, &DbType::I64).expect("nextval is understood");
         assert!(!crate::core::rql::sequence::is_seeded(NO_DB - 1, name));
         assert_eq!(evaluate(&expression, &DbType::I64, NO_DB - 1).unwrap(), "1");
     }
@@ -1088,8 +1148,8 @@ mod tests {
     #[test]
     fn a_number_is_no_default_of_a_date() {
         for ty in [DbType::DATE, DbType::TIMESTAMP, DbType::DATETIME] {
-            assert!(validate("2024.183", &ty, false).is_err_and(|e| e.starts_with("invalid DEFAULT 2024.183: ")), "{ty:?}");
-            validate("'2024.183'", &ty, false).unwrap();
+            assert!(validate("2024.183", &ty).is_err_and(|e| e.starts_with("invalid DEFAULT 2024.183: ")), "{ty:?}");
+            validate("'2024.183'", &ty).unwrap();
         }
     }
 
@@ -1201,6 +1261,40 @@ mod tests {
         assert_eq!(evaluate("TRUE", &DbType::STRING, NO_DB).unwrap(), "'true'");
         assert_eq!(evaluate("false", &DbType::BOOL, NO_DB).unwrap(), "0");
         assert_eq!(evaluate("NULL", &DbType::STRING, NO_DB).unwrap(), "NULL");
+    }
+
+    /// A cast to another type than the column's is a value of its own, and a
+    /// NUMERIC expression has all its places, whatever the column is.
+    #[test]
+    fn a_cast_that_changes_the_constant_is_kept() {
+        let numeric = DbType::DECIMAL;
+        for (text, ty, value) in [
+            ("2.5::int", &numeric, "3"),
+            ("0.12345678901234567::float8", &numeric, "0.123456789012346"),
+            ("'2.50'::float8", &numeric, "2.5"),
+            ("2.50::numeric", &numeric, "2.50"),
+            ("1 / 3.0", &numeric, "0.33333333333333333333"),
+            ("1 / 3.0", &DbType::F64, "0.33333333333333333333"),
+            ("5 / 2.0", &DbType::I32, "3"),
+            ("2.5::float8", &DbType::I32, "2"),
+            ("2.5::float8 + 1", &DbType::I32, "4"),
+            ("2.5", &DbType::I32, "3"),
+            ("2.50::int", &DbType::STRING, "'3'"),
+            ("'01'::int", &DbType::STRING, "'1'"),
+            ("'2024-1-2'::date", &DbType::STRING, "'2024-01-02'"),
+            ("'01'::text", &DbType::STRING, "'01'"),
+            ("'t'::bool", &DbType::STRING, "'true'"),
+            ("'4:5'::time", &DbType::STRING, "'04:05:00'"),
+            ("'2024-1-2'::timestamp", &DbType::STRING, "'2024-01-02 00:00:00'"),
+            ("'2024-1-2'::timestamptz", &DbType::STRING, "'2024-01-02 00:00:00+00'"),
+            ("NULL::int", &numeric, "NULL"),
+        ] {
+            assert_eq!(evaluate(text, ty, NO_DB).as_deref(), Ok(value), "{text} of {ty:?}");
+        }
+        for text in ["0.12345678901234567", "'0.12345678912'", "0.12345678901234567::float8", "1e-30"] {
+            assert_eq!(validate(text, &numeric), Ok(()), "{text}");
+        }
+        assert!(validate("'abc'", &numeric).is_err());
     }
 
     /// A default in parentheses, and a literal under an array cast, are the

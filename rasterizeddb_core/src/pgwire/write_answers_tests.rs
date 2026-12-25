@@ -1028,8 +1028,13 @@ async fn a_correlated_write_without_a_key() {
     let sql = "UPDATE h SET v = (SELECT max(k.a) FROM k WHERE k.a = h.id) WHERE (SELECT count(*) FROM k WHERE k.a = h.id) > 0 AND id < 3 RETURNING id, v";
     assert_eq!(cells(&db, &mut s, sql).await, ["2,2"]);
     assert_eq!(cells(&db, &mut s, "SELECT * FROM h ORDER BY id").await, ["1,10", "2,2", "3,30", "4,40"]);
-    // Rows alike in every column would share one answer.
-    let (code, message) = refused(&db, &mut s, "UPDATE k SET b = (SELECT (random() * h.id)::int FROM h WHERE h.id = k.a)").await;
+    // Each row has an answer of its own; rows alike in every column would
+    // share one, and that is refused.
+    let volatile = "UPDATE k SET b = (SELECT (random() * 0.4)::int + h.id FROM h WHERE h.id = k.a)";
+    ok(&db, &mut s, volatile).await;
+    assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3"]);
+    ok(&db, &mut s, "INSERT INTO k VALUES (4, 4, 4, 'y'), (4, 4, 4, 'y')").await;
+    let (code, message) = refused(&db, &mut s, volatile).await;
     assert!(code == "0A000" && message.contains("volatile"), "{message}");
 }
 
@@ -1192,8 +1197,17 @@ async fn a_query_in_returning_reads_what_was_there_before() {
             "WITH d AS (UPDATE s SET b = b || '!' RETURNING id, (SELECT string_agg(b, ',' ORDER BY id) FROM s) q) SELECT * FROM d ORDER BY id",
             &["1,x,y", "2,x,y"],
         ),
+        // A name of the row, and one of the same table's in a query beside it
+        // or within.
+        ("INSERT INTO t VALUES (30, 1), (31, 2) RETURNING id, (SELECT count(*) FROM t x WHERE x.id > t.id) - (SELECT count(*) FROM t)", &["30,-5", "31,-5"]),
+        ("INSERT INTO t VALUES (32, 1) RETURNING (SELECT max(id) FROM (SELECT id FROM t) q WHERE q.id < t.id)", &["31"]),
     ] {
-        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+        // (The rows an UPDATE or a DELETE gives have no order of their own.)
+        let mut told = cells(&db, &mut s, sql).await;
+        told.sort();
+        let mut rows = rows.to_vec();
+        rows.sort();
+        assert_eq!(told, rows, "{sql}");
     }
     assert_eq!(cells(&db, &mut s, "DELETE FROM p RETURNING (SELECT count(*) FROM p)").await, ["6"; 6]);
 }

@@ -2469,7 +2469,7 @@ where
         // (A client that is gone fails the query too.)
         let stopped = went?;
         if let Err(e) = ran? {
-            return Ok(Err((sqlstate_for(&e), e)));
+            return Ok(Err((failed_with(state, &e), e)));
         }
         if let Some(why) = stopped {
             return Ok(Err(why));
@@ -2692,7 +2692,14 @@ where
     let result = if copy.from {
         Box::pin(copy_from(database, state, stream, &copy)).await?
     } else {
-        Box::pin(copy_to(database, state, stream, &copy)).await?
+        // What fails in its query is told by the text of that query.
+        let query = copy.query.as_ref().filter(|query| state.error_text.contains(query.as_str())).cloned();
+        let whole = query.map(|query| std::mem::replace(&mut state.error_text, query));
+        let ran = Box::pin(copy_to(database, state, stream, &copy)).await;
+        if let Some(whole) = whole {
+            state.error_text = whole;
+        }
+        ran?
     };
     // An `Execute`'s: what follows the data is read before the answer goes,
     // so that no client reads of a success not committed yet. Alone before
