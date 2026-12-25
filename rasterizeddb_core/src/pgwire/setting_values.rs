@@ -29,6 +29,25 @@ fn invalid(name: &str, value: &str, why: &str) -> Refusal {
     ("22023", format!("invalid value for parameter \"{name}\": \"{value}\"{why}"))
 }
 
+/// Whether `stmt`, of `key`, is `SET [LOCAL | SESSION] key {= | TO} …` or
+/// `RESET key`: of a parameter by its name, and not `SET NAMES`, `SET
+/// TRANSACTION` or a statement of the engine's own.
+pub(super) fn is_plain(stmt: &str, key: &str) -> bool {
+    let (verb, mut rest) = word(stmt.trim().trim_end_matches(';').trim_end());
+    let set = verb.eq_ignore_ascii_case("SET");
+    loop {
+        let (name, after) = word(rest);
+        rest = after;
+        if name.eq_ignore_ascii_case(key) {
+            break;
+        }
+        if !set || !name.eq_ignore_ascii_case("LOCAL") && !name.eq_ignore_ascii_case("SESSION") {
+            return false;
+        }
+    }
+    if set { rest.starts_with('=') || word(rest).0.eq_ignore_ascii_case("TO") } else { rest.trim().is_empty() }
+}
+
 /// The items a `SET` gives its parameter, without their quotes; `None` for
 /// a `RESET`, `DEFAULT` or no value.
 fn values(stmt: &str, key: &str) -> Option<Vec<String>> {
@@ -210,6 +229,16 @@ mod tests {
     use super::*;
 
     /// Every answer is PostgreSQL 18's.
+    #[test]
+    fn a_parameter_is_set_by_its_name() {
+        for (stmt, key) in [("SET a = 1", "a"), ("set local A to 'x';", "a"), ("SET SESSION a=1", "a"), ("RESET a", "a")] {
+            assert!(is_plain(stmt, key), "{stmt}");
+        }
+        for (stmt, key) in [("SET NAMES 'utf8'", "names"), ("SET TRANSACTION READ ONLY", "transaction"), ("SET a", "a"), ("RESET a b", "a"), ("SET TIME ZONE 'UTC'", "timezone")] {
+            assert!(!is_plain(stmt, key), "{stmt}");
+        }
+    }
+
     #[test]
     fn a_value_that_is_none_is_refused() {
         let check = |stmt: &str, key: &str| refused(stmt, key).map(|(code, _)| code);

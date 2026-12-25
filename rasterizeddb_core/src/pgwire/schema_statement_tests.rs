@@ -583,3 +583,28 @@ async fn a_dropped_tables_keys_are_gone_to_its_block() {
     ])
     .await;
 }
+
+/// A parameter there is none of, or that only the server's start sets, was
+/// acknowledged and nothing set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_setting_is_refused() {
+    in_order(&[""], &[
+        ("A set nope = 1", "!42704"),
+        ("A set session nope to 'x'", "!42704"),
+        ("A reset nope", "!42704"),
+        ("A select set_config('nope', '1', false)", "!42704"),
+        ("A set fsync = off", "!55P02"),
+        ("A reset server_version", "!55P02"),
+        ("A set max_connections = 5", "!55P02"),
+        ("A set seed = 0.5", "!0A000"),
+        ("A set work_mem = '8MB'", ""),
+        ("A show work_mem", "8MB"),
+        ("A reset work_mem", ""),
+        ("A set client_min_messages to warning", ""),
+        ("A set statement_memory = '64MB'", ""),
+        ("A set app.nope = '1'", ""),
+        ("A show app.nope", "1"),
+        ("A reset all", ""),
+    ])
+    .await;
+}

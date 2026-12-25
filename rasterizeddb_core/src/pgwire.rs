@@ -24049,6 +24049,27 @@ where
     }
 }
 
+/// The refusal of a `SET` of a parameter that is none, or that only the
+/// server's start sets: acknowledged, a misspelt name set nothing and nobody
+/// was told. MySQL's and SQL Server's variables are their front ends' own.
+fn unknown_setting(state: &SessionState, stmt: &str, key: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::assignment::{IMPLICIT_ASSIGNMENT, IMPLICIT_PARAMETER};
+    if key.contains('.')
+        || key == "all"
+        || !setting_values::is_plain(stmt, key)
+        || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
+        || state.settings.get(IMPLICIT_PARAMETER).is_some_and(|v| v == "on")
+        || recognize_query_purpose(stmt).is_some()
+        || parse_database_statement(stmt).is_some()
+    {
+        return None;
+    }
+    if key == "seed" {
+        return Some(("0A000", "SET seed is not supported: use setseed()".to_string()));
+    }
+    known_settings::refused(key).filter(|(code, _)| *code == "55P02" || show_parameter(state, key).is_none())
+}
+
 /// A `SET`, `RESET` or `DISCARD ALL` of `key`, with what the settings were
 /// kept first, so that the end of the block (or of the statement, outside
 /// one) can put back what it undoes (`set_config::SettingsUndo`).
@@ -24071,7 +24092,7 @@ where
         fail_statement(state, stream, "42501", &message).await?;
         return Ok(true);
     }
-    let refused = setting_values::refused(stmt, key);
+    let refused = setting_values::refused(stmt, key).or_else(|| unknown_setting(state, stmt, key));
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {
