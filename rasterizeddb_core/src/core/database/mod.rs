@@ -8100,6 +8100,15 @@ async fn serve_native_request(
     }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,
+        // A marked request is answered in its own form: in the plain one a
+        // client reads a server that does not know such requests.
+        Err((code @ "57P01", message))
+            if request_vec.first() == Some(&crate::pgwire::NATIVE_MARK)
+                && !request_vec.starts_with(rastcp::exec::PREFIX)
+                && crate::pgwire::native_split_cancelable(&request_vec).is_none() =>
+        {
+            return crate::pgwire::native_simple_error(code, &message, b'I');
+        }
         Err((code @ "57P01", message)) => return error_response(&format!("{message} (SQLSTATE {code})")),
         Err((_, message)) => return error_response(&message),
     };

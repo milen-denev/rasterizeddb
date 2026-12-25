@@ -534,8 +534,11 @@ async fn a_login_does_not_reach_a_later_database_of_the_same_name() {
         let next = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("the new kopa");
         next.execute("CREATE TABLE theirs (id INT)", &[]).await.unwrap();
 
-        let refused = count(&unused, "theirs").await.expect_err("a login to the dropped kopa read the new one");
-        assert!(refused.to_string().contains("57P01"), "{refused}");
+        // (`simple_query` is one request. `count` asks first whether the
+        // server knows EXEC, and goes on over a connection of a new login.)
+        let refused = unused.simple_query("SELECT COUNT(*) FROM theirs").await;
+        let refused = refused.expect_err("a login to the dropped kopa read the new one");
+        assert_eq!(refused.sqlstate(), Some("57P01"), "{refused}");
         // The new one's own login, and another database's, go on.
         assert_eq!(count(&next, "theirs").await.unwrap(), 0);
         assert_eq!(current_database(&elsewhere).await, "other");
