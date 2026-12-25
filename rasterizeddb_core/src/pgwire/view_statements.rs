@@ -751,7 +751,7 @@ where
     // (Two that differ only by case are told apart by stand-ins until here,
     // `rql::case_marks`.)
     let inner: Vec<String> = described.iter().map(|(n, _)| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
-    let mut names = inner.clone();
+    let mut names: Vec<String> = inner.iter().map(|n| crate::core::rql::cte::unnumbered(n).to_string()).collect();
     if let Some(list) = &columns {
         if list.len() > names.len() {
             return fail_statement(
@@ -779,24 +779,18 @@ where
         return fail_statement(state, stream, "42P16", &format!("column \"{name}\" has pseudo-type {ty}")).await;
     }
     // A column list renames positionally: an outer select over the query,
-    // reading each inner column by the name it is described with.
+    // reading each inner column by the name it is described with, or by its
+    // place where the query has a name twice (`(a, b) AS SELECT 1, 2`).
     let renamed = names != inner;
-    if renamed {
-        let mut inner_seen: Vec<&str> = Vec::new();
-        for n in &inner {
-            if inner_seen.contains(&n.as_str()) {
-                return fail_statement(
-                    state,
-                    stream,
-                    "0A000",
-                    &format!("a view whose query returns the column \"{n}\" twice cannot be renamed by a column list yet"),
-                )
-                .await;
-            }
-            inner_seen.push(n);
-        }
-    }
-    let definition = if renamed {
+    let twice = inner.iter().enumerate().any(|(at, n)| {
+        let n = crate::core::rql::cte::unnumbered(n);
+        inner[..at].iter().any(|before| crate::core::rql::cte::unnumbered(before) == n)
+    });
+    let definition = if renamed && twice {
+        let listed: Vec<String> = names.iter().map(|n| views::quote_ident(n)).collect();
+        let items: Vec<String> = listed.iter().map(|n| format!("__v.{n} AS {n}")).collect();
+        format!("SELECT {} FROM ({}) AS __v ({})", items.join(", "), query, listed.join(", "))
+    } else if renamed {
         let items: Vec<String> = inner
             .iter()
             .zip(&names)

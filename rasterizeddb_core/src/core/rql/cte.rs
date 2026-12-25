@@ -550,6 +550,16 @@ pub(crate) fn constant_body(body: &str) -> Option<Vec<ConstantColumn>> {
     Some(columns)
 }
 
+/// What PostgreSQL calls a column with no name of its own, which a relation
+/// here numbers (`rql::item_names`).
+pub(crate) fn unnumbered(name: &str) -> &str {
+    const UNNAMED: &str = "?column?";
+    match name.strip_prefix(UNNAMED) {
+        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => UNNAMED,
+        _ => name,
+    }
+}
+
 /// The output names of a `SELECT` that is about to be materialised.
 ///
 /// Each item's own name, as PostgreSQL gives it. A list holding a `*` has
@@ -4645,6 +4655,13 @@ async fn build_table_as(
             && let Some(own) = lengths.get(index).copied().flatten().and_then(|(oid, _)| crate::core::rql::wire_types::cast_name_of(oid))
         {
             *name = own;
+        }
+    }
+    // (A statement's own relation keeps the numbers.)
+    let table = statement.name.trim_start_matches('"');
+    if !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX) {
+        for name in names.iter_mut().skip(statement.columns.len()) {
+            *name = unnumbered(*name);
         }
     }
     let names = names;

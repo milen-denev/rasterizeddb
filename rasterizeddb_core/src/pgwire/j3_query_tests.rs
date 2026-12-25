@@ -568,3 +568,46 @@ async fn an_undefined_name_is_told_before_a_wrong_pattern() {
     )
     .await;
 }
+
+/// A view's column list names columns by their place; a name kept twice is
+/// refused, one a query leaves out too.
+#[tokio::test]
+async fn a_view_names_the_columns_of_a_query_that_repeats_them() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE VIEW n1 (a, b) AS SELECT 1, 2",
+        "CREATE VIEW n2 (a, b) AS WITH q AS (SELECT 1 AS x) SELECT x, x + 1 AS x FROM q ORDER BY 1",
+        "CREATE VIEW n3 (a) AS SELECT 1, 2",
+        "CREATE VIEW n4 (a, b) AS SELECT la.id, lb.id FROM la JOIN lb ON la.v * 10 = lb.v",
+        "CREATE MATERIALIZED VIEW n5 (a, b) AS SELECT 1, 2",
+        "CREATE TABLE n6 (a) AS SELECT 1, 2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT b, a FROM n1 WHERE a = 1", &["2,1"]),
+            ("SELECT b FROM n2", &["2"]),
+            ("SELECT a, \"?column?\" FROM n3", &["1,2"]),
+            ("SELECT b FROM n4 ORDER BY a DESC", &["2", "1"]),
+            ("SELECT b FROM n5", &["2"]),
+            ("SELECT \"?column?\" FROM n6", &["2"]),
+        ],
+    )
+    .await;
+    let twice = "column \"?column?\" specified more than once";
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("CREATE VIEW n7 AS SELECT 1, 2", "42701", twice),
+            ("CREATE VIEW n7 (a) AS SELECT 1, 2, 3", "42701", twice),
+            ("CREATE TABLE n7 AS SELECT 1, 2", "42701", twice),
+            ("SELECT 1, NULL INTO n7", "42701", twice),
+            ("CREATE VIEW n7 (a, a) AS SELECT 1, 2", "42701", "column \"a\" specified more than once"),
+        ],
+    )
+    .await;
+}
