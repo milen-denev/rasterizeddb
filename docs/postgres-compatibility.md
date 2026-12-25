@@ -12,9 +12,6 @@ cargo test -p rasterizeddb_compat                     # regression guard + ORM t
 cargo run -p rasterizeddb_compat --example probe_one -- "<sql>"
 ```
 
-Out of scope by decision: `CREATE INDEX` — the engine has its own
-leaf-structure and bit-sliced filter indexing.
-
 ## Status
 
 **100 / 100 probes pass.** sea-orm performs find-by-id, filtered and ordered
@@ -120,9 +117,8 @@ join, `MIN`/`MAX`, a CTE or derived table, `RETURNING`, a window,
 `information_schema.columns` (`timestamp without time zone`), and a parameter
 compared with or written into the column. A typed driver therefore decodes it as
 a naive date-time (sqlx `NaiveDateTime`, tokio-postgres `Type::TIMESTAMP`) and
-refuses to read it as an instant, as against PostgreSQL. Not yet: an expression
-yielding the column's value (`CASE … THEN ts`) is still described as
-`timestamptz`.
+refuses to read it as an instant, as against PostgreSQL. So is an
+expression that yields the column's value (`CASE … THEN ts`).
 
 A literal typed by a cast or a type name (`'… 10:00+02'::timestamptz`,
 `TIMESTAMP '…'`, `CAST('…' AS timestamp with time zone)`) is read at that type
@@ -248,8 +244,9 @@ are `bigint` and `text`, so:
   `information_schema` to that session alone, in the schema `pg_temp_3`;
   `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
   A sequence there is refused (0A000);
-- a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
-  results; an enum is `text`, below.
+- the results of a function made with `CREATE FUNCTION` are described as `bigint`
+  and `text`, and so is a `regclass` column in a cursor's `FETCH`; an enum is
+  `text`, below.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -348,9 +345,8 @@ cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
 `::bit(1)` (it kept every bit before 1.2.10; `::"bit"` keeps them),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
-so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =
-…` and `WHERE iv::interval(0) = …` are refused (42601): a time or interval
-value an expression computes cannot be compared in a `WHERE` yet.
+so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). They work in a
+`WHERE` too.
 
 `ALTER COLUMN … TYPE` between text, `character(n)` and `character varying(n)`
 rewrites the stored values as PostgreSQL's rewrite does: past the length is
@@ -743,7 +739,7 @@ A match over an array whose elements are written out (`s ~ ANY ('{^a,z$}')`,
 `s !~~ ALL ('{a%}')`, `s LIKE ANY (ARRAY[lower(x) || '%'])`) is one match an
 element, by any of the match operators or words, and an array may stand in
 parentheses of its own (`x = ANY ((ARRAY[1, 2])::int[])`). A match over an array
-column or a subquery's rows (`s LIKE ANY (patterns)`) is refused.
+column, a computed array or a subquery's rows (`s LIKE ANY (patterns)`) works too.
 
 `generate_series` has no most rows. With a `LIMIT` alone it is made as far as
 that reads, and `count`, `sum`, `avg`, `min` and `max` over it are computed
@@ -794,7 +790,7 @@ match — returning *fewer* rows with no error.
 `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` add/rename/drop column all work,
 including quoted and schema-qualified names, `IF EXISTS`/`IF NOT EXISTS`, and
 types carrying a precision such as `NUMERIC(10,2)`. Table-level constraints in a
-`CREATE TABLE` body are skipped rather than parsed as columns.
+`CREATE TABLE` body are kept and checked.
 
 **`ADD COLUMN` on a populated table rewrites the rows.** A row is a fixed-width
 record, so a new column would otherwise be read at an offset the existing rows
@@ -904,7 +900,7 @@ counter is passed over after a restart, and a `setval` is on disk with the next
 write to the table or the clean stop, so a crash straight after one forgets it.
 
 Statements accepted without acting, each for a stated reason rather than
-silently: index DDL (the engine maintains its own indexes), extensions, schemas,
+silently: extensions, schemas,
 `ANALYZE`/`VACUUM`, and storage tuning —
 `ALTER TABLE … SET`/`RESET (reloptions)`, `SET TABLESPACE pg_default`,
 `SET UNLOGGED` (a table here is always logged), `CLUSTER ON`, and of a column
@@ -1027,8 +1023,8 @@ each value cut at 64 bytes. A role reads there what it may read in the table: a
 key whose every column it may `SELECT`, of a row those columns and the ones its
 statement wrote (`Failing row contains (id, n) = (3, -1).`), and nothing where row
 security holds it. For a row with a document kept in a table of its own, or in a
-table with encrypted columns, there is no DETAIL. A `NOT NULL` violation has none
-yet.
+table with encrypted columns, there is no DETAIL. A `NOT NULL` violation names its row
+the same way.
 
 Single-column constraints declared inline live on `SchemaField.is_unique`;
 everything table-level lives in a per-table sidecar, because a schema flag
@@ -1042,12 +1038,9 @@ PostgreSQL keeps `old_<column>_key`, and asking for that name here is 42704
 `_<column>_key`, which on a table with both `id` and `item_id` dropped the
 wrong column's constraint, and dropped one for a made-up name.
 
-Two limits remain. Uniqueness is checked against **committed** data, so two
-concurrent transactions can insert the same value and both commit — the probe was
-never an index and never locked. And `CREATE UNIQUE INDEX` is currently swallowed
-with the rest of index DDL, so it establishes **no** constraint: express
-uniqueness as a `UNIQUE` constraint instead. The access path genuinely is
-unnecessary here; the uniqueness is not, and conflating the two is a bug.
+Two transactions that write the same key wait for each other as in PostgreSQL:
+the second goes on when the first ends, with 23505 if it committed.
+`CREATE UNIQUE INDEX` enforces its key like a constraint.
 
 ## `DEFERRABLE` keys
 
@@ -1178,9 +1171,8 @@ as built") foreign keys also run to and from hash-partitioned tables, and:
   PostgreSQL's `<table>_<column>_fkey`, numbered on a collision; a column's own
   `CONSTRAINT n REFERENCES …` is named `n`.
 
-Still unlike PostgreSQL: a plain table may reference a column no unique key
-covers, and `CREATE TABLE` may reference a table that does not exist yet (each
-insert's check names it); identifiers are not case-folded.
+As in PostgreSQL the referenced columns need a unique or primary key (42830)
+and the referenced table must exist (42P01).
 
 ### Release note: foreign keys from older binaries
 
@@ -2102,8 +2094,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     `MERGE` needs SELECT on the columns of its target and source that it
     names, and each right its clauses need whether or not a row comes to them;
     one that calls a `CREATE FUNCTION` function needs SELECT on the whole
-    target. Over the MySQL and SQL Server protocols, what a write reads
-    is not asked for.
+    target. The same is asked over the MySQL and SQL Server protocols, but
+    for the id that a plain `INSERT` reports to its client.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it
@@ -2295,8 +2287,8 @@ change to the committed version if the row still qualifies (or skips it).
 ### `tableoid`
 
 The oid of the table a row is in, as `pg_class` shows it; of a partitioned
-table's row, the partition's. It is a `bigint` on the wire, as every oid here,
-and `tableoid::regclass` is the table's name as text where it is shown.
+table's row, the partition's. It is an `oid` on the wire, and
+`tableoid::regclass` a `regclass`, shown as the table's name.
 Refused (0A000), of an analytics table, whose partitions are made as rows come:
 as the target of a `MERGE`, and returned from an `UPDATE` of its time column.
 Refused too: `*` beside it over a partitioned table joined by `USING` or
@@ -2456,8 +2448,8 @@ source) all run now and are no longer gaps. What is still missing:
 
 - **Types**: `CREATE TYPE` for composites and ranges (enums work, see
   "Enum types" above), multirange types (`int4multirange`),
-  NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
-  PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
+  NUMERIC `NaN`. A `money` column is kept as a `NUMERIC`: it prints `12.5`, where
+  PostgreSQL prints `$12.50`, takes no `$1,234.50`, and `::money` is refused (0A000). `::regtype` over a column (`atttypid::regtype`) is the type's
   name, and sorts and compares by its oid as in PostgreSQL, in a grouped or
   `DISTINCT` query and in a set operation too. Under `DISTINCT ON`, and in a
   list with a `*`, such an `ORDER BY` key is refused (0A000) rather than sorted
@@ -2507,9 +2499,7 @@ source) all run now and are no longer gaps. What is still missing:
     and `CREATE TEMPORARY SEQUENCE`, is refused (0A000).
   - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
     and `COMMENT` on one or on a constraint of it are refused (`0A000`).
-- **Queries**: a set operation of a `date` column and a `timestamp` column
-  is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
-  the date a timestamp; values of different type
+- **Queries**: values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over
   empty input such a statement answers); of two equal `NUMERIC` values
@@ -2521,8 +2511,8 @@ source) all run now and are no longer gaps. What is still missing:
   have it, `TABLESAMPLE … REPEATABLE` (0A000: the sample is drawn anew on
   every run; `TABLESAMPLE BERNOULLI|SYSTEM (p)` itself works, `SYSTEM`
   sampling rows rather than pages),
-  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause inside a subquery
-  (the outermost one works).
+  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause no
+  window function uses.
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
   needs no key. Rows without a key are named by all their values and, but in a
   column-only table, cannot be locked: when another session writes one while the `MERGE` runs, the `MERGE`
@@ -2589,9 +2579,6 @@ source) all run now and are no longer gaps. What is still missing:
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
   `min_by`, `arg_max`, `arg_min`, `time_bucket`, `date_diff`, `try_cast`,
   `approx_count_distinct` (exact), `log2` and `ends_with`.
-- **Operators**: in a `WHERE`, a
-  `jsonb` operator over a function's result (`jsonb_set(doc, '{d}', '1') ? 'd'`)
-  is refused (0A000); over a column, and in a select list, it works.
 - **Table functions**: a `jsonb_array_elements` item's alias names the item,
   not its column, so `SELECT x FROM t, jsonb_array_elements_text(t.tags) x`
   fails (write `x.value`). A lateral `jsonb_each(t.j)` runs for every row of

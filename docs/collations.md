@@ -55,7 +55,7 @@ dropped. Nor of an index or a view that writes `COLLATE name` itself.
 - `UNIQUE`, `PRIMARY KEY` (`'abc'` and `'ABC'` are one key), `ON CONFLICT
   (column)`, `CREATE [UNIQUE] INDEX`, and a key added by `ALTER TABLE`;
 - a `FOREIGN KEY` between two such columns: a child `'abc'` finds its
-  parent `'ABC'` (`ON DELETE CASCADE`, `NO ACTION`, `RESTRICT`);
+  parent `'ABC'`, with every `ON DELETE` and `ON UPDATE` action;
 - `GROUP BY` (each group shows its least spelling under the collation),
   `SELECT DISTINCT` of columns (beside expressions too, since 1.2.3), `min`/`max`, `count(DISTINCT …)` and
   the other DISTINCT aggregates, over one table or a join, and, since 1.2.10,
@@ -78,9 +78,11 @@ not the Unicode Collation Algorithm's: `'Zoe'` sorts before `'Ännchen'`.
 ## Refused for now (`0A000`), rather than compared by the bytes
 
 A `UNION`/`INTERSECT`/`EXCEPT` branch of `*` beside a derived table
-over such a column (name the columns), a `CHECK` reading one, a partitioned
-table with one, a foreign key whose action would write the child's key
-(`SET NULL`, `SET DEFAULT`, `ON UPDATE CASCADE`), `ALTER COLUMN TYPE` to a
+over such a column (name the columns), a `CHECK` reading one, a table
+partitioned `BY HASH` with one, one as the key of `PARTITION BY` or the
+`partition_by` column of an analytics table (other columns of a table
+partitioned `BY RANGE` or `BY LIST` may have one), a `DEFERRABLE` key over one,
+`ALTER COLUMN TYPE` to a
 type that is not text, giving an existing column one by `ALTER TABLE`, and
 `= ANY (…)` with text made of one, or of an array made of one, in a join's
 `ON` (`a.n || '' = ANY (b.arr)`; the condition in the `WHERE` of a comma join
