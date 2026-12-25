@@ -2242,3 +2242,14 @@ async fn an_update_from_computes_with_the_sources_date() {
         vec![r(&[Some("1"), Some("2026-02-01")]), r(&[Some("2"), Some("2026-02-11")])]
     );
 }
+
+/// `'20240131'` for a timestamp is that day, stored and compared.
+#[tokio::test]
+async fn a_compact_date_is_a_timestamps_day() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE cd_t (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "INSERT INTO cd_t VALUES (1, '20240131'), (2, '2024-02-01 10:00:00')").await;
+    assert_eq!(one(&db, &mut s, "SELECT ts FROM cd_t WHERE id = 1").await, vec![r(&[Some("2024-01-31 00:00:00")])]);
+    assert_eq!(one(&db, &mut s, "SELECT id FROM cd_t WHERE ts >= '20240201'").await, vec![r(&[Some("2")])]);
+}
