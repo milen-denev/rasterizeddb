@@ -8786,6 +8786,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::sql_scan::first_laterals(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::set_branches::unnamed_queries(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
         catalog = text;
     }
@@ -14512,6 +14515,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `(SELECT … FROM LATERAL (…) x)` (`sql_scan::first_laterals`).
     if let Some(text) = crate::core::sql_scan::first_laterals(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `FROM (SELECT …)` without a name (`rql::set_branches::unnamed_queries`).
+    if let Some(text) = crate::core::rql::set_branches::unnamed_queries(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `SELECT a FROM t UNION VALUES (6)`: the list as the SELECT it means
