@@ -1633,6 +1633,10 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             if row != routine.id() {
                 routine.row = row;
             }
+            // (Of one parameter without a name nothing is stored.)
+            if routine.arg_names.is_empty() {
+                routine.arg_names = vec![String::new(); routine.arg_types.len()];
+            }
             routine.read_more();
             routine
         })
