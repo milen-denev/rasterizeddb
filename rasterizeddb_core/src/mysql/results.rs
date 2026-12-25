@@ -570,6 +570,8 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
         "23503" if notice.message.starts_with("update or delete on table") => (1451, "23000"),
         "23503" => (1452, "23000"),
         "23514" | "23P01" => (3819, "HY000"),
+        // ER_VIEW_CHECK_FAILED.
+        "44000" => (1369, "HY000"),
         "42P01" => (1146, "42S02"),
         "42703" => (1054, "42S22"),
         "42601" => (1064, "42000"),
@@ -659,7 +661,7 @@ mod tests {
 
     #[test]
     fn a_full_database_and_a_refused_right_have_their_own_numbers() {
-        for (code, number) in [("53100", 1114), ("42501", 1142)] {
+        for (code, number) in [("53100", 1114), ("42501", 1142), ("44000", 1369)] {
             let error = error_from_engine(&PgNotice { code: code.into(), message: "no".into(), ..Default::default() });
             assert_eq!(error.code, number, "{code}");
             assert!(error.message.contains(code), "{}", error.message);

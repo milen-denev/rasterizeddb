@@ -325,8 +325,8 @@ impl<'t, 's> Query<'t, 's> {
     /// themselves.
     fn left_as_it_is(&self, outermost: &[Found], items: &[(usize, usize)]) -> bool {
         // An `INSERT` reads its query's rows, which those passes answer a
-        // client with.
-        if (0..self.select).any(|i| self.t.is(i, "INSERT")) {
+        // client with, and none of them reads a write's subqueries.
+        if (0..self.select).any(|i| self.t.is_any(i, &["INSERT", "UPDATE", "DELETE", "MERGE"])) {
             return false;
         }
         let unnests = outermost.iter().all(|c| matches!(c.name.as_str(), "unnest" | "generate_subscripts"));
@@ -1607,6 +1607,24 @@ mod tests {
             "SELECT 'generate_series(1, 2)', a FROM t",
         ] {
             assert_eq!(moved(sql), "as written", "{sql}");
+        }
+    }
+
+    /// `DELETE … WHERE id IN (SELECT unnest(…))` was "function 'unnest' is
+    /// not supported yet".
+    #[test]
+    fn a_writes_subquery_is_not_left() {
+        for (sql, want) in [
+            (
+                "DELETE FROM t WHERE x IN (SELECT unnest(ARRAY[1, 2]))",
+                "DELETE FROM t WHERE x IN (SELECT __srf1.__srf1c1 AS unnest FROM unnest(ARRAY[1, 2]) AS __srf1(__srf1c1))",
+            ),
+            (
+                "UPDATE t SET a = 1 WHERE x IN (SELECT generate_series(1, 3))",
+                "UPDATE t SET a = 1 WHERE x IN (SELECT __srf1.__srf1c1 AS generate_series FROM generate_series(1, 3) AS __srf1(__srf1c1))",
+            ),
+        ] {
+            assert_eq!(moved(sql), want, "{sql}");
         }
     }
 

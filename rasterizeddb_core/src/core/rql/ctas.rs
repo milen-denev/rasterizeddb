@@ -328,6 +328,24 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
     Some(CreateTableAs { name, if_not_exists, columns, types, storage, storage_at, query: query.to_string(), query_span, with_data, enum_columns: said })
 }
 
+/// Whether `sql` makes a table that lasts and fills it (`CREATE TABLE … AS`,
+/// `SELECT … INTO`, `CREATE MATERIALIZED VIEW`). It is run in a block, which
+/// is what undoes the `CREATE` a crash cut off from its rows: the empty table
+/// stayed, a materialized view's as a plain one nothing but `DROP TABLE` took.
+pub(crate) fn fills_a_new_table(sql: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let text = after_leading_comments(sql);
+    if !starts_with_keyword(text, "CREATE") {
+        return crate::core::sql_scan::select_into(text).is_some();
+    }
+    let mut made = after_leading_comments(&text["CREATE".len()..]);
+    if starts_with_keyword(made, "UNLOGGED") {
+        made = after_leading_comments(&made["UNLOGGED".len()..]);
+    }
+    starts_with_keyword(made, "MATERIALIZED")
+        || (starts_with_keyword(made, "TABLE") && crate::core::rql::join::find_keyword(made, "AS", 0).is_some())
+}
+
 /// `text` without the trailing whitespace-separated `words`, matched
 /// case-insensitively, or `None` when it does not end with them. A quoted or
 /// commented `WITH DATA` ends in a quote or newline, never the bare word.
@@ -411,6 +429,28 @@ pub(crate) fn subquery_items_named(query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_makes_a_table_and_fills_it_is_told() {
+        for sql in [
+            "CREATE TABLE t AS SELECT 1",
+            "/* c */ create unlogged table if not exists t (a) using columnar as table s",
+            "CREATE /* c */ TABLE t AS SELECT 1",
+            "SELECT a INTO t FROM s",
+            "CREATE MATERIALIZED VIEW v AS SELECT 1",
+        ] {
+            assert!(fills_a_new_table(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) STORED)",
+            "CREATE TEMP TABLE t AS SELECT 1",
+            "CREATE VIEW v AS SELECT 1",
+            "SELECT 'into' FROM s",
+            "INSERT INTO t SELECT 1",
+        ] {
+            assert!(!fills_a_new_table(sql), "{sql}");
+        }
+    }
 
     fn p(sql: &str) -> Option<CreateTableAs> {
         parse(sql)

@@ -21447,9 +21447,10 @@ fn open_block(
 /// commit (`block_ddl`). Autocommitted, it stayed on this node alone.
 ///
 /// And whether it is a rename that a column or a default of `regclass` may
-/// have to follow, by writes that are to be one transaction with it.
+/// have to follow, by writes that are to be one transaction with it. And
+/// whether it makes a table and fills it (`ctas::fills_a_new_table`).
 pub(crate) fn certified_ddl(sql: &str) -> bool {
-    if crate::core::rql::reg_columns::follows_a_rename(sql) {
+    if crate::core::rql::reg_columns::follows_a_rename(sql) || crate::core::rql::ctas::fills_a_new_table(sql) {
         return true;
     }
     #[cfg(feature = "sharding_raft")]
@@ -27960,6 +27961,13 @@ where
         false => error_position::told(sqlstate, message, called),
     };
     let message = told.message;
+    // PostgreSQL says no more of a statement that was cancelled, wherever in
+    // it that was ("subquery failed: canceling statement …").
+    let message = if sqlstate == "57014" && raised.is_none() && INTERNAL_RUN.try_with(|_| ()).is_err() {
+        message.rfind("canceling statement due to ").map_or(message, |at| &message[at..])
+    } else {
+        message
+    };
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();

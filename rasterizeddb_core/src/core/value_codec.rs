@@ -1778,10 +1778,12 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
         true => array_bounds(text)?,
         false => (Vec::new(), text),
     };
-    let chars: Vec<char> = text.trim().chars().collect();
+    // Read by its bytes (whatever it looks for is ASCII): as characters a
+    // large array took four times its size beside it.
+    let bytes = text.trim().as_bytes();
     let mut at = 0usize;
-    let level = parse_level(&chars, &mut at)?;
-    if chars[at..].iter().any(|c| !c.is_whitespace()) {
+    let level = parse_level(bytes, &mut at)?;
+    if bytes[at..].iter().any(|b| !array_space(*b)) {
         return None;
     }
     let mut dims = Vec::new();
@@ -1820,27 +1822,32 @@ fn array_bounds(text: &str) -> Option<(Vec<(i32, usize)>, &str)> {
     Some((bounds, rest.strip_prefix('=')?))
 }
 
-fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
+/// The blanks PostgreSQL's array input skips (`array_isspace`).
+fn array_space(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b
+}
+
+fn parse_level(chars: &[u8], at: &mut usize) -> Option<Level> {
     crate::core::stack_limit::must();
-    while *at < chars.len() && chars[*at].is_whitespace() {
+    while *at < chars.len() && array_space(chars[*at]) {
         *at += 1;
     }
-    if chars.get(*at) != Some(&'{') {
+    if chars.get(*at) != Some(&b'{') {
         return None;
     }
     *at += 1;
     let mut arrays: Vec<Level> = Vec::new();
     let mut elements: Vec<Option<String>> = Vec::new();
     loop {
-        while *at < chars.len() && chars[*at].is_whitespace() {
+        while *at < chars.len() && array_space(chars[*at]) {
             *at += 1;
         }
         match chars.get(*at)? {
-            '}' if arrays.is_empty() && elements.is_empty() => {
+            b'}' if arrays.is_empty() && elements.is_empty() => {
                 *at += 1;
                 return Some(Level::Elements(Vec::new()));
             }
-            '{' => {
+            b'{' => {
                 if !elements.is_empty() {
                     return None;
                 }
@@ -1853,12 +1860,12 @@ fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
                 elements.push(parse_scalar(chars, at)?);
             }
         }
-        while *at < chars.len() && chars[*at].is_whitespace() {
+        while *at < chars.len() && array_space(chars[*at]) {
             *at += 1;
         }
         match chars.get(*at)? {
-            ',' => *at += 1,
-            '}' => {
+            b',' => *at += 1,
+            b'}' => {
                 *at += 1;
                 return Some(if arrays.is_empty() { Level::Elements(elements) } else { Level::Arrays(arrays) });
             }
@@ -1869,19 +1876,19 @@ fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
 
 /// One element: quoted (exact, `\` escaping), or unquoted up to a `,` or
 /// `}` (trimmed; an unquoted `NULL` is the null element).
-fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
-    let mut out = String::new();
-    if chars.get(*at) == Some(&'"') {
+fn parse_scalar(chars: &[u8], at: &mut usize) -> Option<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    if chars.get(*at) == Some(&b'"') {
         *at += 1;
         loop {
             match chars.get(*at)? {
-                '\\' => {
+                b'\\' => {
                     *at += 1;
                     out.push(*chars.get(*at)?);
                 }
-                '"' => {
+                b'"' => {
                     *at += 1;
-                    return Some(Some(out));
+                    return Some(Some(String::from_utf8(out).ok()?));
                 }
                 c => out.push(*c),
             }
@@ -1890,9 +1897,9 @@ fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
     }
     while let Some(c) = chars.get(*at) {
         match c {
-            ',' | '}' => break,
-            '{' | '"' => return None,
-            '\\' => {
+            b',' | b'}' => break,
+            b'{' | b'"' => return None,
+            b'\\' => {
                 *at += 1;
                 out.push(*chars.get(*at)?);
             }
@@ -1900,6 +1907,7 @@ fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
         }
         *at += 1;
     }
+    let out = String::from_utf8(out).ok()?;
     let trimmed = out.trim();
     if trimmed.is_empty() {
         return None;
@@ -1944,8 +1952,14 @@ pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<It
         out.extend_from_slice(&oid.to_be_bytes());
         return out;
     }
-    let has_null = elements.clone().any(|e| e.is_none());
-    let mut out = Vec::with_capacity(12 + dims.len() * 8);
+    // Its room is taken once: a large array grown by doubling took more
+    // beside it.
+    let (mut has_null, mut size) = (false, 12 + dims.len() * 8);
+    for element in elements.clone() {
+        has_null |= element.is_none();
+        size += 4 + element.map_or(0, <[u8]>::len);
+    }
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&(dims.len() as i32).to_be_bytes());
     out.extend_from_slice(&i32::from(has_null).to_be_bytes());
     out.extend_from_slice(&oid.to_be_bytes());
@@ -4404,6 +4418,17 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_array_text_is_read_by_its_bytes() {
+        let read = |text: &str| {
+            super::parse_nested_array(text).map(|a| (a.dims, a.elements.into_iter().map(|e| e.unwrap_or("-".into())).collect::<Vec<_>>().join("|")))
+        };
+        assert_eq!(read("{ \u{e9}t\u{e9} ,\"a, \u{65e5}\\\"\",\\\u{65e5}x,NULL,\"NULL\"} "), Some((vec![5], "\u{e9}t\u{e9}|a, \u{65e5}\"|\u{65e5}x|-|NULL".to_string())));
+        assert_eq!(read("{{\u{e9},b}\t,\u{b}{c,d}}"), Some((vec![2, 2], "\u{e9}|b|c|d".to_string())));
+        assert_eq!(read("{a}b"), None);
+        assert_eq!(read("{a,\"b}"), None);
+    }
 
     #[test]
     fn uuid_round_trips_with_and_without_hyphens() {

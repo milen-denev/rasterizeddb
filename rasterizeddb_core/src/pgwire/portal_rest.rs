@@ -45,15 +45,10 @@ impl SuspendedResult {
     pub(super) fn ended(&self) -> Vec<u8> {
         let tag = self.tag.as_deref().and_then(|c| c.get(5..)).unwrap_or(&[]);
         let tag = String::from_utf8_lossy(tag.split(|b| *b == 0).next().unwrap_or(&[])).into_owned();
-        let tag = match tag.split_whitespace().next().unwrap_or("SELECT") {
+        command_complete(&match tag.split_whitespace().next().unwrap_or("SELECT") {
             "INSERT" => "INSERT 0 0".to_string(),
             verb => format!("{verb} 0"),
-        };
-        let mut out = vec![b'C'];
-        out.extend_from_slice(&((tag.len() + 5) as i32).to_be_bytes());
-        out.extend_from_slice(tag.as_bytes());
-        out.push(0);
-        out
+        })
     }
 
     /// The next row, without what else was said on the way to it.
@@ -79,6 +74,25 @@ impl SuspendedResult {
     }
 }
 
+fn command_complete(tag: &str) -> Vec<u8> {
+    let mut out = vec![b'C'];
+    out.extend_from_slice(&((tag.len() + 5) as i32).to_be_bytes());
+    out.extend_from_slice(tag.as_bytes());
+    out.push(0);
+    out
+}
+
+/// The `CommandComplete` of the last page: PostgreSQL counts the rows of this
+/// `Execute`, not the `earlier` ones that others before it sent.
+fn without_earlier(complete: &[u8], earlier: u64) -> Vec<u8> {
+    let tag = complete.get(5..).and_then(|t| t.split(|b| *b == 0).next()).and_then(|t| std::str::from_utf8(t).ok());
+    let counted = tag.and_then(|t| t.rsplit_once(' ')).and_then(|(verb, n)| Some((verb, n.parse::<u64>().ok()?)));
+    match counted {
+        Some((verb, all)) if earlier > 0 => command_complete(&format!("{verb} {}", all.saturating_sub(earlier))),
+        _ => complete.to_vec(),
+    }
+}
+
 /// How the sending of a page ended.
 pub(super) enum Page {
     /// `PortalSuspended` was sent: there is more, or an error not met yet.
@@ -94,6 +108,7 @@ pub(super) async fn send_page<S>(stream: &mut S, result: &mut SuspendedResult, m
 where
     S: AsyncWrite + Unpin,
 {
+    let earlier = result.read;
     let mut rows = 0i32;
     let mut out: Vec<u8> = Vec::new();
     let full = |rows: i32| max_rows > 0 && rows == max_rows;
@@ -127,7 +142,7 @@ where
         page => page,
     };
     match (&page, &result.complete) {
-        (Page::Ended, Some(complete)) => out.extend_from_slice(complete),
+        (Page::Ended, Some(complete)) => out.extend_from_slice(&without_earlier(complete, earlier)),
         (Page::Suspended, _) => out.extend_from_slice(&[b's', 0, 0, 0, 4]),
         _ => {}
     }
@@ -303,8 +318,20 @@ mod tests {
             assert_eq!(sent, [message(b'T', b"d"), row(1), row(2), message(b'N', b"n"), message(b's', b"")].concat());
             sent.clear();
             assert!(matches!(send_page(&mut sent, &mut result, 2).await.unwrap(), Page::Ended));
-            assert_eq!(sent, [row(3), message(b'C', b"SELECT 3\0")].concat());
+            assert_eq!(sent, [row(3), message(b'C', b"SELECT 1\0")].concat(), "the rows of this Execute");
             assert_eq!((result.read, result.ended()), (3, message(b'C', b"SELECT 0\0")));
+        }
+    }
+
+    #[test]
+    fn a_tag_counts_the_rows_of_its_own_page() {
+        for (tag, earlier, want) in [
+            ("SELECT 20", 10, "SELECT 10"),
+            ("SELECT 20", 0, "SELECT 20"),
+            ("INSERT 0 7", 3, "INSERT 0 4"),
+            ("EXPLAIN", 2, "EXPLAIN"),
+        ] {
+            assert_eq!(without_earlier(&command_complete(tag), earlier), command_complete(want), "{tag}");
         }
     }
 
