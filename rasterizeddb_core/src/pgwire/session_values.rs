@@ -41,6 +41,19 @@ pub(crate) struct Session<'a> {
     pub setting: &'a dyn Fn(&str) -> Option<String>,
 }
 
+impl Session<'_> {
+    /// Whether it sees the sessions and locks of every database: a superuser
+    /// no tenancy policy holds to its own. (In its own it sees every role's.)
+    fn sees_every_database(&self) -> bool {
+        crate::core::policy_hooks::sees_every_database(&crate::core::policy_hooks::SessionContext {
+            role: self.user,
+            database: self.database,
+            protocol: "pgwire",
+            superuser: self.superuser,
+        })
+    }
+}
+
 /// Whether `sql` names a session value that [`rewrite`] would put in it, or
 /// asks `current_setting` for a parameter: what the native protocol hands to
 /// a pgwire session rather than run without one (`NativeSession::
@@ -596,7 +609,8 @@ fn is_show_sessions(sql: &str) -> bool {
 /// `rdb_sessions`: every connection on every protocol, one row each, what
 /// `pg_stat_activity` says and what it leaves to arithmetic: the protocol,
 /// and how long the session has been connected, in its transaction, in its
-/// statement and idle, in milliseconds. A superuser sees every database's;
+/// statement and idle, in milliseconds. A superuser sees every database's
+/// (its own alone where a tenancy policy holds it to that);
 /// any other role its own database's, with another role's client, times
 /// and statement left out, as `pg_stat_activity` shows them.
 fn sessions_relation(session: &Session) -> String {
@@ -609,10 +623,11 @@ fn sessions_relation(session: &Session) -> String {
     let now = std::time::SystemTime::now();
     let ms = |t: std::time::SystemTime| format!("{:.3}", now.duration_since(t).unwrap_or_default().as_secs_f64() * 1000.0);
     let null = || "NULL".to_string();
+    let everywhere = session.sees_every_database();
     let rows = crate::core::cancel::activities()
         .into_iter()
         .filter(|(_, a)| a.state != "starting")
-        .filter(|(_, a)| session.superuser || a.database == session.database)
+        .filter(|(_, a)| everywhere || a.database == session.database)
         .map(|(pid, a)| {
             let shown = session.superuser || a.user == session.user || a.user == session.session_user;
             let active = a.state == "active";
@@ -716,10 +731,11 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 ("backend_xmin", "bigint"), ("query_id", "bigint"), ("query", "text"), ("backend_type", "text"),
             ];
             let null = || "NULL".to_string();
+            let everywhere = session.sees_every_database();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
-                .filter(|(_, a)| session.superuser || a.database == session.database)
+                .filter(|(_, a)| everywhere || a.database == session.database)
                 .map(|(pid, a)| {
                     let shown = session.superuser || a.user == session.user || a.user == session.session_user;
                     let at = |t: Option<std::time::SystemTime>| if shown { t.map_or_else(null, timestamp_sql) } else { null() };
@@ -776,7 +792,7 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                         Some(_) => databases.iter().find(|d| d.id == l.database).map(|d| d.name.clone())?,
                         None => session.database.to_string(),
                     };
-                    if !session.superuser && name != session.database {
+                    if name != session.database && !session.sees_every_database() {
                         return None;
                     }
                     let mut row = vec!["NULL".to_string(); columns.len()];
@@ -1038,7 +1054,7 @@ fn wal_position(session: &Session) -> String {
     #[cfg(feature = "logical_replication")]
     {
         use crate::core::cdc;
-        let shared = crate::core::policy_hooks::installed() && !session.superuser;
+        let shared = crate::core::policy_hooks::installed() && !session.sees_every_database();
         cdc::lsn_text(if shared { cdc::position_in(session.database) } else { cdc::position() })
     }
     #[cfg(not(feature = "logical_replication"))]

@@ -2102,7 +2102,11 @@ pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64
     // Another database: a superuser's to measure, as PostgreSQL's needs
     // CONNECT on it; on a server of tenants anyone else would learn of
     // theirs.
-    if !current && !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+    let administers = || {
+        crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+            && crate::core::policy_hooks::session_is_process_admin(&model.database)
+    };
+    if !current && !administers() {
         return Err(match name {
             Some(n) => format!("permission denied for database {n}"),
             None => "permission denied for that database".to_string(),
