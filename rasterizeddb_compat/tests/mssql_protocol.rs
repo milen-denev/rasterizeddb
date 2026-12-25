@@ -5817,6 +5817,89 @@ async fn tiberius_a_cte_is_the_target_of_a_write() {
     assert_eq!((int(&r[0]), int(&r[1])), (vec![6], vec![2]));
 }
 
+/// A write to a CTE beside a session that changes its rows: what was chosen
+/// before the change is not written over it, no two workers take one job, and
+/// a row that no longer matches is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_to_a_cte_sees_its_rows_as_they_are() {
+    let wait = std::time::Duration::from_secs(30);
+    let s = start();
+    let mut other = connect(&s).await;
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Cw (Id int PRIMARY KEY, V int, Status int)").await.unwrap();
+    let claim = "WITH q AS (SELECT TOP (1) * FROM Cw WITH (ROWLOCK, UPDLOCK, READPAST) WHERE Status = 0 ORDER BY Id) \
+                 UPDATE q SET Status = 1 OUTPUT inserted.Id";
+    for (held, sql, answer, left) in [
+        ("UPDATE Cw SET V = 10 WHERE Id = 1", "WITH x AS (SELECT * FROM Cw WHERE Id = 1) UPDATE x SET V = V + 1 SELECT 0", vec![0], "11 0 0"),
+        (claim, claim, vec![2], "0 0 0"),
+        ("UPDATE Cw SET V = 500 WHERE Id = 2", "WITH x AS (SELECT * FROM Cw WHERE V < 100) DELETE FROM x WHERE Id = 2 SELECT 0", vec![0], "0 500 0"),
+    ] {
+        batch(&mut c, "DELETE FROM Cw; INSERT INTO Cw VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0)").await.unwrap();
+        batch(&mut other, &format!("BEGIN TRAN; {held}")).await.unwrap();
+        let running = tokio::spawn(async move {
+            let got = batch(&mut c, sql).await.map(|r| int(&r[0]));
+            (got, c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "it waits: {sql}");
+        batch(&mut other, "COMMIT").await.unwrap();
+        let got;
+        (got, c) = tokio::time::timeout(wait, running).await.expect("it goes on").unwrap();
+        assert_eq!(got.unwrap_or_else(|e| panic!("{sql}: {e}")), answer, "{sql}");
+        let values = int(&batch(&mut c, "SELECT V FROM Cw ORDER BY Id").await.unwrap()[0]);
+        assert_eq!(values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "), left, "{sql}");
+    }
+    // And in a transaction of its own, which goes on.
+    batch(&mut c, "UPDATE Cw SET V = 0").await.unwrap();
+    batch(&mut other, "BEGIN TRAN; UPDATE Cw SET V = 10 WHERE Id = 1").await.unwrap();
+    let running = tokio::spawn(async move {
+        let sql = "BEGIN TRAN; UPDATE Cw SET V = 7 WHERE Id = 3; WITH x AS (SELECT * FROM Cw WHERE Id = 1) UPDATE x SET V = V + 1; COMMIT";
+        let failed = batch(&mut c, sql).await.err();
+        (failed, c)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    batch(&mut other, "COMMIT").await.unwrap();
+    let (failed, mut c) = tokio::time::timeout(wait, running).await.expect("it goes on").unwrap();
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(int(&batch(&mut c, "SELECT V FROM Cw WHERE Id <> 2 ORDER BY Id").await.unwrap()[0]), [11, 7]);
+}
+
+/// UPDATE and DELETE whose FROM is a join in parentheses write the joined
+/// rows, not every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_over_a_join_in_parentheses() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Pj (Id int PRIMARY KEY, V int); INSERT INTO Pj VALUES (1, 1), (2, 2), (3, 3); \
+         CREATE TABLE Pn (I int PRIMARY KEY); INSERT INTO Pn VALUES (2)",
+    )
+    .await
+    .unwrap();
+    let r = batch(
+        &mut c,
+        "UPDATE Pj SET V = 20 FROM (Pj INNER JOIN Pn ON Pj.Id = Pn.I) SELECT @@ROWCOUNT \
+         SELECT V FROM Pj ORDER BY Id; \
+         WITH n AS (SELECT 3 AS i) UPDATE a SET V = 30 FROM Pn CROSS JOIN (Pj a JOIN n ON a.Id = n.i) SELECT @@ROWCOUNT; \
+         DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I) SELECT V FROM Pj ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!((int(&r[0]), int(&r[1])), (vec![1], vec![1, 20, 3]));
+    assert_eq!((int(&r[2]), int(&r[3])), (vec![1], vec![1, 30]));
+    // What else reads the target CTE reads its own columns: one email.
+    let r = batch(
+        &mut c,
+        "CREATE TABLE Pd (Id int PRIMARY KEY, Email nvarchar(20)); INSERT INTO Pd VALUES (1, N'a'), (2, N'a'); \
+         WITH c AS (SELECT Email FROM Pd), u AS (SELECT DISTINCT * FROM c) DELETE FROM c WHERE (SELECT COUNT(*) FROM u) > 1; \
+         SELECT COUNT(*) FROM Pd",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
 /// A MERGE behind a WITH: its CTEs as the source, inside a derived source
 /// and in a condition's subquery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

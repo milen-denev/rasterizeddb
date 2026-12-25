@@ -7,11 +7,13 @@
 //! name of its own first, so nothing reads the table's columns for it.
 //!
 //! **A CTE as the target** (`WITH c AS (SELECT …, ROW_NUMBER() OVER (…) AS rn
-//! FROM t) DELETE FROM c WHERE rn > 1`) is the table it reads: the CTE is
-//! given the table's key, the rows the write takes and the values it assigns
-//! are read from it by one more CTE, and the table's rows of those keys are
-//! written. A row is told from another by a key alone, so a table without
-//! one is refused, as is a CTE SQL Server would not write through.
+//! FROM t) DELETE FROM c WHERE rn > 1`) is the table it reads: a copy of the
+//! CTE is given the table's key, the rows the write takes and the values it
+//! assigns are read from it by one more CTE, and the table's rows of those
+//! keys are written. What else reads the CTE reads it as it was. A row is
+//! told from another by a key alone, so a table without one is refused, as is
+//! a CTE SQL Server would not write through. The engine writes such rows as
+//! they were chosen: one changed since is a conflict (`CHOSEN_BEFORE`).
 
 use std::collections::HashSet;
 
@@ -20,7 +22,7 @@ use crate::mssql::lex::decode_dots;
 
 /// The CTE holding the rows a write to a CTE takes, and the table written.
 const ROWS: &str = "rdb_rows";
-const TARGET: &str = "rdb_target";
+const TARGET: &str = crate::core::rql::executor::CHOSEN_BEFORE;
 
 fn quoted(name: &str) -> Token {
     Token::new(Tok::Quoted(name.to_string()))
@@ -270,19 +272,23 @@ fn relation_places(tokens: &[Token], merge: bool) -> Vec<usize> {
 /// Reads `fresh` wherever `tokens` read the relation `name`, still called
 /// `name` in the statement's columns.
 fn rename(tokens: &mut Vec<Token>, name: &str, fresh: &str, merge: bool) {
-    const NO_ALIAS: &[&str] = &["OUTPUT", "WHEN", "USING", "PIVOT", "UNPIVOT", "TABLESAMPLE", "WINDOW", "VALUES"];
     for at in relation_places(tokens, merge).into_iter().rev() {
-        if !names(&tokens[at], name) {
-            continue;
+        if names(&tokens[at], name) {
+            read_as(tokens, at, fresh);
         }
-        let aliased = tokens.get(at + 1).is_some_and(|t| {
-            t.ident().is_some() && !is_clause_word(t) && !NO_ALIAS.iter().any(|w| t.is_word(w))
-        });
-        let written = tokens[at].clone();
-        tokens[at].tok = Tok::Quoted(fresh.to_string());
-        if !aliased {
-            tokens.splice(at + 1..at + 1, [Token::word("AS"), written]);
-        }
+    }
+}
+
+/// Reads `fresh` for the relation named at `at`, still called what it is.
+fn read_as(tokens: &mut Vec<Token>, at: usize, fresh: &str) {
+    const NO_ALIAS: &[&str] = &["OUTPUT", "WHEN", "USING", "PIVOT", "UNPIVOT", "TABLESAMPLE", "WINDOW", "VALUES"];
+    let aliased = tokens.get(at + 1).is_some_and(|t| {
+        t.ident().is_some() && !is_clause_word(t) && !NO_ALIAS.iter().any(|w| t.is_word(w))
+    });
+    let written = tokens[at].clone();
+    tokens[at].tok = Tok::Quoted(fresh.to_string());
+    if !aliased {
+        tokens.splice(at + 1..at + 1, [Token::word("AS"), written]);
     }
 }
 
@@ -409,8 +415,12 @@ impl Reads {
     }
 }
 
-/// What a write to a CTE needs of it, once its query answers the key.
+/// What a write to a CTE needs of it, once a copy of it answers the key.
 struct Keyed {
+    /// Where the copy stands among the CTEs.
+    place: usize,
+    /// The CTEs copied, the one read by the next first.
+    copied: Vec<String>,
     table: String,
     /// The table's key; the CTE's `row_key(1..)`.
     keys: Vec<String>,
@@ -453,18 +463,18 @@ fn aggregates(expr: &[Token]) -> bool {
     false
 }
 
-/// Makes the CTE `at` answer the key of the one table it reads, itself or
-/// through CTEs before it, beside its own columns. A column of the table
-/// that nothing reads is left out: a `*` would have the CTE read a
-/// `datetime2(7)` no one asked for, which it cannot (`tick_refused`).
-fn keyed(definitions: &mut [Definition], at: usize, main: &Reads, env: &dyn Env) -> Result<Keyed, TsqlError> {
+/// Puts behind the CTE `at` a copy that answers the key of the one table it
+/// reads, itself or through CTEs before it, beside its own columns. A copy:
+/// the key would be in every other `*` over the CTE, and a DISTINCT or an
+/// EXCEPT there would tell rows apart by it. A column of the table that
+/// `reads`, what is read of the copy, does not hold is left out: a `*` would
+/// have it read a `datetime2(7)` no one asked for, which it cannot
+/// (`tick_refused`).
+fn keyed(definitions: &mut Vec<Definition>, at: usize, reads: &Reads, env: &dyn Env) -> Result<Keyed, TsqlError> {
     crate::core::stack_limit::must();
+    let mut at = at;
     let shown = decode_dots(&definitions[at].shown).into_owned();
-    let body = definitions[at].body.clone();
-    let mut reads = main.clone();
-    for (_, d) in definitions.iter().enumerate().filter(|(k, _)| *k != at) {
-        reads.note(&d.body);
-    }
+    let mut body = definitions[at].body.clone();
     let refused = |why: &str| TsqlError::unsupported(format!("a write to the common table expression '{shown}'{why}"));
     let grouped = || {
         TsqlError::new(
@@ -498,7 +508,7 @@ fn keyed(definitions: &mut [Definition], at: usize, main: &Reads, env: &dyn Env)
         }
     }
     let from = sources_at(&body, i, None).ok_or_else(|| refused(", which reads no table"))?;
-    let rest = find_top(&body, from + 1, &["WHERE", "GROUP", "HAVING", "ORDER", "OFFSET", "FOR", "OPTION", "WINDOW"])
+    let mut rest = find_top(&body, from + 1, &["WHERE", "GROUP", "HAVING", "ORDER", "OFFSET", "FOR", "OPTION", "WINDOW"])
         .unwrap_or(body.len());
     if find_top(&body, rest, &["GROUP", "HAVING"]).is_some()
         || find_top(&body[..rest], from, &["PIVOT", "UNPIVOT"]).is_some()
@@ -522,9 +532,18 @@ fn keyed(definitions: &mut [Definition], at: usize, main: &Reads, env: &dyn Env)
     };
     let before = definitions[..at].iter().position(|d| relation.bare && d.name == source);
     // The relation's columns, and the key's names among them.
+    let mut copied = Vec::new();
     let (table, keys, columns, key_names) = match before {
         Some(k) => {
-            let inner = keyed(definitions, k, main, env)?;
+            let mut own = Reads::default();
+            own.note(&body);
+            let inner = keyed(definitions, k, &own, env)?;
+            // Each copy was put before this one.
+            at += inner.copied.len();
+            copied = inner.copied;
+            let before = body.len();
+            read_as(&mut body, from + 1 + relation.at, &definitions[inner.place].name);
+            rest += body.len() - before;
             let named = (1..=inner.keys.len()).map(row_key).collect::<Vec<_>>();
             (inner.table, inner.keys, inner.columns, named)
         }
@@ -599,7 +618,7 @@ fn keyed(definitions: &mut [Definition], at: usize, main: &Reads, env: &dyn Env)
             None => Item { expr, name: alias, base: None, column: None },
         });
     }
-    if let Some(list) = definitions[at].columns.take() {
+    if let Some(list) = definitions[at].columns.clone() {
         let list = split_commas(&list);
         if list.len() != items.len() {
             let (number, than) = if list.len() < items.len() { (8158, "more") } else { (8159, "fewer") };
@@ -649,8 +668,17 @@ fn keyed(definitions: &mut [Definition], at: usize, main: &Reads, env: &dyn Env)
         out.push(quoted(&row_key(k + 1)));
     }
     out.extend(body[from..].iter().cloned());
-    definitions[at].body = out;
-    Ok(Keyed { table, keys, columns: all })
+    copied.push(definitions[at].name.clone());
+    let name = format!("rdb_keyed{}", copied.len());
+    let copy = Definition {
+        shown: definitions[at].shown.clone(),
+        written: quoted(&name),
+        name,
+        columns: None,
+        body: out,
+    };
+    definitions.insert(at + 1, copy);
+    Ok(Keyed { place: at + 1, copied, table, keys, columns: all })
 }
 
 /// Whether a value assigned reads no column: it is assigned as it stands
@@ -729,11 +757,16 @@ fn output_over(output: &[Token], keyed: &Keyed, shown: &str) -> Result<Vec<Token
 /// the table is joined to them by its key.
 fn write_table(with: &mut With, at: usize, write: Write, env: &dyn Env) -> Result<(), TsqlError> {
     let shown = decode_dots(&with.definitions[at].shown).into_owned();
-    let label = quoted(&write.target.last().and_then(|t| t.ident()).unwrap_or_default().to_lowercase());
-    let from = write.from.unwrap_or_default();
-    if !write.top.is_empty() && relations_of(&from)?.len() > 1 {
+    let called = write.target.last().and_then(|t| t.ident()).unwrap_or_default().to_lowercase();
+    let label = quoted(&called);
+    let mut from = write.from.unwrap_or_default();
+    let related = relations_of(&from)?;
+    if !write.top.is_empty() && related.len() > 1 {
         return Err(TsqlError::unsupported("UPDATE/DELETE TOP over a join"));
     }
+    let place = target_of(&related, &called)?
+        .map(|k| related[k].at)
+        .ok_or_else(|| TsqlError::syntax("the write's target is not in its FROM clause"))?;
     let mut reads = Reads::default();
     reads.note(&from);
     reads.note(write.filter.as_deref().unwrap_or_default());
@@ -762,6 +795,7 @@ fn write_table(with: &mut With, at: usize, write: Write, env: &dyn Env) -> Resul
         assigned.push((name.to_string(), value));
     }
     let keyed = keyed(&mut with.definitions, at, &reads, env)?;
+    read_as(&mut from, place, &with.definitions[keyed.place].name);
 
     let mut rows = vec![Token::word("SELECT")];
     rows.extend(write.top);
@@ -818,6 +852,16 @@ fn write_table(with: &mut With, at: usize, write: Write, env: &dyn Env) -> Resul
         columns: None,
         body: rows,
     });
+    // A CTE copied and read by nothing else goes: its `*` may hold a column
+    // that is refused where it is read. The one reading the others first.
+    for name in keyed.copied.iter().rev() {
+        let read = with.definitions.iter().any(|d| {
+            d.name != *name && relation_places(&d.body, false).into_iter().any(|p| names(&d.body[p], name))
+        });
+        if !read {
+            with.definitions.retain(|d| d.name != *name);
+        }
+    }
     let output = write.output.map(|o| output_over(&o, &keyed, &shown)).transpose()?;
     let mut joined = vec![quoted(&keyed.table), Token::word("AS"), quoted(TARGET)];
     joined.extend([Token::word("INNER"), Token::word("JOIN"), quoted(ROWS), Token::word("ON")]);

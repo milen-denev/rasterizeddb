@@ -42,6 +42,9 @@ const SERVER_NAME: &str = "rasterizeddb";
 const TOO_MANY_CONNECTIONS: &str =
     "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
+/// How often a write to a CTE that met another session's write is run again
+/// inside a transaction (`Session::forward_whole`).
+const CTE_WRITE_REPLAYS: usize = 8;
 
 /// T-SQL's SET options that are accepted and change nothing here. Any name
 /// not known at all is error 195 (`Session::set_option`).
@@ -2807,11 +2810,30 @@ impl Session {
             .next()
             .and_then(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|v| w.eq_ignore_ascii_case(v)))
             .unwrap_or("INSERT");
+        // A write to a CTE is held to the rows as it chose them, and one that
+        // another session changed is a conflict. The engine runs it again
+        // outside a block only; in one it is undone to its savepoint and
+        // run again here, where SQL Server would have waited for the row.
+        let again = guarded
+            && forward.statements.len() == 1
+            && behind.is_some()
+            && last_sql.contains(&format!(" AS {} ", crate::core::rql::executor::CHOSEN_BEFORE));
+        let mut replays = if again { CTE_WRITE_REPLAYS } else { 0 };
         self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
-            let outcome = self
-                .exchange(sql, &bound, capture, forward.extra_column.as_ref())
-                .await;
+            let outcome = loop {
+                let outcome = self
+                    .exchange(sql, &bound, capture, forward.extra_column.as_ref())
+                    .await;
+                let conflict = matches!(&outcome, Ok(Outcome::Failed(n, false)) if n.code == "40001");
+                if !conflict || replays == 0 {
+                    break outcome;
+                }
+                replays -= 1;
+                if self.silent(&format!("ROLLBACK TO SAVEPOINT {STATEMENT_SAVEPOINT}")).await.is_err() {
+                    break outcome;
+                }
+            };
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {

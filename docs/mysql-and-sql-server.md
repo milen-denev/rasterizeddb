@@ -80,7 +80,7 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
-| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update, a `DELETE` from several tables), which is refused |
+| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
@@ -345,6 +345,14 @@ set operation 4426, several tables 4405 (also where SQL Server would write
 one of them), a computed column assigned 4406. An `INSERT` or a `MERGE` into
 a CTE is refused. A `datetime2(7)` column the statement reads through a CTE
 is refused, as in a `SELECT`.
+
+A row another session changes between the CTE's reading and the write is
+waited for and never written over: the statement then runs again, so two
+workers that take the next row of a queue this way get two rows. After a few
+times, and inside a transaction under `SET XACT_ABORT ON` at once, it ends in
+error 1205, where SQL Server's update locks would have made it wait before it
+read. The hints `UPDLOCK` and `READPAST` in such a CTE change nothing: a row
+another session holds is waited for, not passed over.
 
 **Computed rows.** `GENERATE_SERIES(1, 3)` gives a column `value`, also inside
 `INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's

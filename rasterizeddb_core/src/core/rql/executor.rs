@@ -13018,6 +13018,15 @@ fn document_comparison_holds(value: &str, op: &str, literal: &str) -> Result<boo
     })
 }
 
+/// The target's alias in a write whose rows and values were all worked out
+/// before it, from rows it names by their key alone: the SQL Server front
+/// end's write to a CTE (`mssql::translate::with_write`). Its text reads no
+/// column of the target, so nothing in it says that a row changed since is
+/// not the one chosen: two sessions adding 1 kept one of the two, and two
+/// workers took the same job. It is written under the snapshot it was chosen
+/// by. (Another statement's alias of this name is only held to more.)
+pub(crate) const CHOSEN_BEFORE: &str = "rdb_target";
+
 /// Joins the target with the source, then writes each row back by key.
 #[allow(clippy::too_many_arguments)]
 /// `DELETE FROM t [AS] a USING <source> WHERE <cond> [RETURNING …]` — the
@@ -13194,8 +13203,9 @@ async fn delete_using_join(
             .unwrap_or_default()
     };
     let target_columns: Vec<String> = target_fields.iter().map(|f| f.name.clone()).collect();
-    let (terms, shared, as_joined) =
+    let (terms, shared, unchecked) =
         shared_terms(recheck_terms(condition, target_alias, &target_columns), keyed, table, target_alias, source_clause);
+    let as_joined = unchecked || target_alias.eq_ignore_ascii_case(CHOSEN_BEFORE);
     let recheck = terms
         .map(|terms| without_key_terms(terms, &key, target_alias))
         .filter(|t| !t.is_empty())
@@ -13469,6 +13479,8 @@ async fn update_from_join(
             target_schema.iter().filter(|f| !key.names().any(|k| k.eq_ignore_ascii_case(&f.name))).cloned().collect();
         reads_target(query, &beside_key, &[])
     });
+
+    as_joined |= target_alias.eq_ignore_ascii_case(CHOSEN_BEFORE);
 
     // And so are the rows a correlated condition chose by more of them.
     as_joined |= carried.iter().any(|reference| {

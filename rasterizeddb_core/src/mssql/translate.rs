@@ -8126,6 +8126,8 @@ enum Join {
 
 /// A relation of a FROM clause.
 struct Related {
+    /// Where it starts in the FROM clause.
+    at: usize,
     /// As written, with its alias and hints.
     written: Vec<Token>,
     /// A table's or a CTE's name, in lower case; `None` for a derived
@@ -8140,9 +8142,30 @@ struct Related {
     on: Vec<Token>,
 }
 
+/// Whether the parenthesis at `open` holds a statement's rows (`(SELECT …)`,
+/// `(VALUES …)`, `((SELECT …) UNION …)`), not joined relations.
+fn holds_rows(tokens: &[Token], open: usize) -> bool {
+    const ROWS: &[&str] = &["SELECT", "VALUES", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"];
+    let mut k = open + 1;
+    while tokens.get(k).is_some_and(|t| t.is_op("(")) {
+        let Some(close) = matching_paren(tokens, k) else { return false };
+        // `((SELECT …) AS x JOIN …)` is a join.
+        let whole = tokens.get(close + 1).is_some_and(|t| t.is_op(")"))
+            || ["UNION", "EXCEPT", "INTERSECT", "ORDER"].iter().any(|w| kw(tokens, close + 1, w));
+        if !whole {
+            return false;
+        }
+        k += 1;
+    }
+    ROWS.iter().any(|w| kw(tokens, k, w))
+}
+
 /// The relations of the FROM clause of an UPDATE, a DELETE or a CTE written
-/// to, inside `from` (without its FROM).
+/// to, inside `from` (without its FROM). Those of a join in parentheses are
+/// among them: taken for one derived table, it hid the target, and every row
+/// was written.
 fn relations_of(from: &[Token]) -> Result<Vec<Related>, TsqlError> {
+    crate::core::stack_limit::must();
     // `LEFT(a, 1)` is a call.
     let joins = |k: usize| {
         from[k].is_op(",")
@@ -8169,7 +8192,8 @@ fn relations_of(from: &[Token]) -> Result<Vec<Related>, TsqlError> {
     let mut k = 0;
     loop {
         let end = end_of(k, true);
-        let written = from[k..end].to_vec();
+        let at = k;
+        let written = from[at..end].to_vec();
         if written.is_empty() {
             return Err(TsqlError::syntax("FROM needs a table"));
         }
@@ -8182,7 +8206,31 @@ fn relations_of(from: &[Token]) -> Result<Vec<Related>, TsqlError> {
         } else if matches!(join, Join::Inner | Join::Outer) {
             return Err(TsqlError::syntax("JOIN needs ON"));
         }
-        out.push(related(written, join, on));
+        if written[0].is_op("(") && !holds_rows(&written, 0) {
+            let close = matching_paren(&written, 0)
+                .filter(|c| c + 1 == written.len())
+                .ok_or_else(|| TsqlError::syntax("a join in parentheses takes no name"))?;
+            let mut inside = relations_of(&written[1..close])?;
+            for r in inside.iter_mut() {
+                r.at += at + 1;
+            }
+            // Joined as the whole of it is, on its condition too.
+            if let Some(first) = inside.first_mut() {
+                first.join = join;
+            }
+            if let Some(last) = inside.last_mut().filter(|_| !on.is_empty()) {
+                if !last.on.is_empty() {
+                    let own = wrap(std::mem::take(&mut last.on));
+                    last.on.extend(own);
+                    last.on.push(Token::word("AND"));
+                    on = wrap(on);
+                }
+                last.on.extend(on);
+            }
+            out.extend(inside);
+        } else {
+            out.push(related(at, written, join, on));
+        }
         if k >= from.len() {
             return Ok(out);
         }
@@ -8210,7 +8258,7 @@ fn relations_of(from: &[Token]) -> Result<Vec<Related>, TsqlError> {
     }
 }
 
-fn related(written: Vec<Token>, join: Join, on: Vec<Token>) -> Related {
+fn related(at: usize, written: Vec<Token>, join: Join, on: Vec<Token>) -> Related {
     let past = |open: usize| matching_paren(&written, open).map_or(written.len(), |c| c + 1);
     let opens = |k: usize| written.get(k).is_some_and(|t| t.is_op("("));
     let (name, bare, mut k) = match table_name_at(&written, 0) {
@@ -8231,7 +8279,17 @@ fn related(written: Vec<Token>, join: Join, on: Vec<Token>) -> Related {
     }
     let alias = written.get(k).filter(|t| !is_clause_word(t)).and_then(|t| t.ident()).map(str::to_lowercase);
     let label = alias.clone().or_else(|| name.clone()).unwrap_or_default();
-    Related { written, name, bare, alias, label, join, on }
+    Related { at, written, name, bare, alias, label, join, on }
+}
+
+/// `related` among the relations whose columns may keep a 100 ns digit:
+/// [`from_relations`] passes over a join in parentheses.
+fn with_related(relations: &mut Vec<(String, Option<String>)>, related: &[Related]) {
+    for r in related {
+        if !relations.iter().any(|(label, _)| *label == r.label) {
+            relations.push((r.label.clone(), r.name.clone()));
+        }
+    }
 }
 
 /// Which of `related` an UPDATE or a DELETE of `target` writes: the one
@@ -8326,6 +8384,11 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     // The relations whose columns keep a 100 ns digit: its FROM's, and the
     // target.
     let mut tick_relations = from_at.map(|f| from_relations(&tokens, f)).unwrap_or_default();
+    let related = match from_at {
+        Some(f) => relations_of(&tokens[f + 1..where_at.unwrap_or(tokens.len())])?,
+        None => Vec::new(),
+    };
+    with_related(&mut tick_relations, &related);
     if !tick_relations.iter().any(|(l, _)| *l == target_name) {
         tick_relations.push((target_name.clone(), Some(target_name.clone())));
     }
@@ -8335,8 +8398,7 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let mut alias: Option<String> = None;
     let mut from_items: Vec<Token> = Vec::new();
     let mut conditions: Vec<Vec<Token>> = Vec::new();
-    if let Some(f) = from_at {
-        let related = relations_of(&tokens[f + 1..where_at.unwrap_or(tokens.len())])?;
+    if from_at.is_some() {
         if related.iter().any(|r| matches!(r.join, Join::Outer | Join::Apply)) {
             return Err(TsqlError::unsupported("an outer join in UPDATE … FROM"));
         }
@@ -8510,6 +8572,11 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     // The relations whose columns keep a 100 ns digit: its FROM's, and the
     // target (`DELETE FROM t [AS] x`).
     let mut tick_relations = from_at.map(|f| from_relations(&tokens, f)).unwrap_or_default();
+    let related = match from_at {
+        Some(f) => relations_of(&tokens[f + 1..where_at.unwrap_or(tokens.len())])?,
+        None => Vec::new(),
+    };
+    with_related(&mut tick_relations, &related);
     tick_relations.push((target.clone(), Some(target.clone())));
     let own_alias = if kw(&tokens, after, "AS") { tokens.get(after + 1) } else { tokens.get(after) }
         .filter(|t| t.ident().is_some() && !is_clause_word(t) && !t.is_word("OUTPUT"))
@@ -8525,8 +8592,6 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError>
     let mut conditions: Vec<Vec<Token>> = Vec::new();
     if let Some(f) = from_at {
         // DELETE p FROM t AS p JOIN u ON … → DELETE FROM t AS p USING u WHERE …
-        let sources = &tokens[f + 1..where_at.unwrap_or(tokens.len())];
-        let related = relations_of(sources)?;
         let own = target_of(&related, &target)?;
         if related.iter().any(|r| matches!(r.join, Join::Outer | Join::Apply)) {
             // USING joins as an inner join does, and `LEFT JOIN u … WHERE
@@ -11228,6 +11293,21 @@ mod tests {
             assert!(got.starts_with("withnas(select") && got.ends_with(end), "{sql}: {got}");
         }
         assert!(got("DELETE FROM d OUTPUT deleted.id WHERE id IN (SELECT i FROM n)").contains("returningidas"));
+        // A join in parentheses, the target in it. Mutation: read as one
+        // derived table, it left the target joined to nothing: every row.
+        for (sql, end) in [
+            ("UPDATE d SET v = 1 FROM (d INNER JOIN n ON d.id = n.i)", "updatedsetv=1fromnwhere(d.id=n.i)"),
+            (
+                "UPDATE a SET v = 1 FROM two JOIN ((d a JOIN n ON a.id = n.i)) ON two.a = a.id",
+                "updatedasasetv=1fromtwo,nwhere((a.id=n.i)and(two.a=a.id))",
+            ),
+            ("DELETE d FROM (d JOIN n ON d.id = n.i) WHERE n.i > 0", "deletefromdusingnwhere(d.id=n.i)and(n.i>0)"),
+        ] {
+            let got = got(sql);
+            assert!(got.ends_with(end), "{sql}: {got}");
+        }
+        assert_eq!(refusal(&e, "UPDATE x SET v = 1 FROM ((SELECT id, v FROM d) UNION ALL (SELECT id, v FROM d)) AS x"), 40000);
+        assert_eq!(refusal(&e, "UPDATE d SET v = 1 FROM (d JOIN two ON d.id = two.a) AS x"), 102);
         // A CTE's name is not the table's.
         let sql = squashed(&tr(&e, "WITH d AS (SELECT 7 AS id) INSERT INTO heap (id) SELECT id FROM d"));
         assert!(sql.starts_with("withd__withas(") && sql.ends_with("selectidfromd__withasd"), "{sql}");
@@ -11262,6 +11342,17 @@ mod tests {
         // OUTPUT names the table's column under the CTE's.
         let sql = got("WITH c AS (SELECT id AS k FROM d) DELETE FROM c OUTPUT deleted.k");
         assert!(sql.ends_with(r#"returningidas"k""#), "{sql}");
+        // What else reads the CTE reads it without the key. Mutation: the key
+        // put in the CTE itself, its DISTINCT kept every row.
+        let head = got("WITH c AS (SELECT email FROM d), u AS (SELECT DISTINCT * FROM c) SELECT 1 AS x");
+        let (c, _) = head.split_once(",uas(").unwrap();
+        let sql = got("WITH c AS (SELECT email FROM d), u AS (SELECT DISTINCT * FROM c) DELETE FROM c WHERE (SELECT COUNT(*) FROM u) > 1");
+        assert!(sql.starts_with(&format!("{c},rdb_keyed1as(")) && sql.contains("fromrdb_keyed1asc"), "{sql}");
+        // Read by the write alone, it is there once.
+        assert!(!got("WITH c AS (SELECT * FROM d) DELETE FROM c").contains("withcas("));
+        // Only the target's place reads the copy.
+        let sql = got("WITH c AS (SELECT id, v FROM d) DELETE x FROM c AS y JOIN c AS x ON x.v = y.id");
+        assert!(sql.contains("fromcasyjoinrdb_keyed1asxon"), "{sql}");
         // Of the table's own name.
         assert!(got("WITH d AS (SELECT * FROM dbo.d WHERE v = 1) DELETE FROM d").contains("deletefromdasrdb_target"));
         for (sql, number) in [
