@@ -132,8 +132,9 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             if items.peek().is_none() {
                 continue;
             }
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
+            // An entry whose transaction aborted after it was written, or is
+            // still prepared (its commit had no answer): its rows have not
+            // committed.
             match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -277,12 +278,27 @@ fn receipt(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>, ts: i64) -
     if let Some((seq, why)) = &read.broken {
         return Err(format!("XX001: the chain is broken at entry {seq}: {why}"));
     }
-    let Some((at, item)) = read
-        .entries
-        .iter()
-        .enumerate()
-        .find_map(|(i, e)| e.items.iter().find(|it| it.op == OP_INSERT && it.ledger == policy.id && it.row_ts == ts).map(|it| (i, it.clone())))
-    else {
+    let mut found = None;
+    for (i, e) in read.entries.iter().enumerate() {
+        let Some(item) = e.items.iter().find(|it| it.op == OP_INSERT && it.ledger == policy.id && it.row_ts == ts) else {
+            continue;
+        };
+        // A row that was not committed is proved to nobody (as in `verify`).
+        match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
+            Ok(true) => {}
+            Ok(false) => {
+                found = Some((i, item.clone()));
+                break;
+            }
+            Err(why) => {
+                return Err(format!(
+                    "58030: whether the row of \"{}\" stamped {ts} was committed could not be read (transaction {}): {why}",
+                    table.name, e.txid
+                ));
+            }
+        }
+    }
+    let Some((at, item)) = found else {
         return Err(format!("42704: no row of \"{}\" stamped {ts} is in the chain", table.name));
     };
     let entry = &read.entries[at];
