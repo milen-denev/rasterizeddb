@@ -12157,7 +12157,8 @@ mod tests {
             ("SELECT CAST(CEILING(v) / 2 AS int) FROM d", cast(&through_text("ceiling(v)/2"))),
             // A NULL parameter has no type.
             ("UPDATE d SET v = @nul / 2", format!("setv={}", through_text("null::float8/2"))),
-            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},1from", asked("s.x"))),
+            // (A whole number alone in a list is an int.)
+            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},{}from", asked("s.x"), cast("1"))),
         ] {
             let got = got(sql);
             // A subquery's text is its own matter: only that it is cut.
