@@ -68,7 +68,9 @@ This release keeps the databases of different customers on one server further ap
 ### Every server
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
-- **A function named by a reserved word is called with its name in quotes**, as in PostgreSQL: `"in"(1)`.
+- **A function named by a word that is syntax before a parenthesis** (`in`, `any`, `values`, `table`) **is called with its name in quotes**, as in PostgreSQL: `"in"(1)`.
+- **A function that a job of the server calls runs as its owner**: one in the query of a continuous materialized view, when the job brings the view up to date. It reads and writes what its owner may.
+- **`DISCARD ALL` is refused in a `SECURITY DEFINER` body** (25001).
 - **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
 - **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
 - **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.

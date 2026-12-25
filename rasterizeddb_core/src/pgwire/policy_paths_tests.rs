@@ -700,3 +700,42 @@ async fn a_statement_knows_whether_the_login_itself_sent_it() {
     // With no tenancy policy a superuser runs a routine as its caller.
     assert!(!policy_paths::runs_as_owner(&s.state, &db));
 }
+
+/// A routine's body is a client's text in a session of the engine's own too:
+/// it reaches no catalogue, and in a background job's it runs as its owner,
+/// also where the session bears that owner's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_has_nothing_of_the_engines_session() {
+    let (db, mut s) = guarded().await;
+    ok(&db, &mut s, "CREATE TABLE done (n INT)").await;
+    ok(&db, &mut s, "CREATE FUNCTION bosses() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO done VALUES (1); RETURN 1; END $$").await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "CREATE FUNCTION reach() RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DELETE FROM __rdb' || '_acl WHERE false'; RETURN 1; END $$",
+        "CREATE FUNCTION up() RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'ALTER ROLE ra SUPERUSER'; RETURN 1; END $$",
+        "CREATE FUNCTION up_owned() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE 'ALTER ROLE ra SUPERUSER'; RETURN 1; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    s.state.system_catalog = true;
+    let e = refused(&db, &mut s, "SELECT reach()").await;
+    assert!(e.contains("is a system catalog"), "{e}");
+    assert!(s.state.system_catalog, "and the session is itself again");
+    s.state.engines_job = true;
+    for name in ["rdb_analytics", "ra"] {
+        s.state.principal = Principal { name: name.to_string(), superuser: true, authenticated: true };
+        for sql in ["SELECT reach()", "SELECT up()", "SELECT up_owned()"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501"), "{name}: {sql}: {e}");
+            assert!(!crate::auth::lookup_role(&db, "ra").await.unwrap().is_superuser, "{name}: {sql}");
+            assert!(s.state.system_catalog && s.state.principal.superuser && s.state.principal.name == name, "{name}: {sql}");
+        }
+        // A superuser's function is run as it was.
+        ok(&db, &mut s, "SELECT bosses()").await;
+    }
+    s.state.system_catalog = false;
+    s.state.engines_job = false;
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM done").await, ["2"]);
+}

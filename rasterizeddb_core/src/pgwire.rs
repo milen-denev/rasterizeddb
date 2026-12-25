@@ -3781,8 +3781,12 @@ struct SessionState {
     /// side): the catalogue guard lets its statements reach the `__rdb_*`
     /// catalogues and `rdb_roles` (`privileges::catalog_refusal`). Never set
     /// for a session a client opened; `view_internal` is not this, since a
-    /// trigger's body and a view's query run under that one.
+    /// trigger's body and a view's query run under that one. Off while a
+    /// routine's body runs in it (`policy_paths::enter_body`).
     system_catalog: bool,
+    /// A session of a background job's (`analytics::Own`), which no one asked
+    /// for: what it calls runs as its owner (`policy_paths::runs_as_owner`).
+    engines_job: bool,
     /// The statements of the simple query being run were sent by a front
     /// end (MySQL, SQL Server) for its own catalogue, announced by a
     /// [`SYSTEM_STATEMENT_TAG`] message just before it: the catalogue guard
@@ -4372,6 +4376,7 @@ impl SessionState {
             own_tables: Vec::new(),
             analytics_made: Default::default(),
             system_catalog: false,
+            engines_job: false,
             system_statement: false,
             system_next: false,
             refreshing_materialized: None,
@@ -19528,7 +19533,10 @@ where
             state.reset_all();
             // PostgreSQL's `SET SESSION AUTHORIZATION DEFAULT`: the next
             // borrower of a pooled connection is not left in this one's role.
-            if let Some(login) = state.session_user.take() {
+            // (Not in a body that runs as its owner: `change_setting`.)
+            if state.definer_caller.is_none()
+                && let Some(login) = state.session_user.take()
+            {
                 state.principal = login;
             }
             state.statements.clear();
@@ -19709,6 +19717,11 @@ where
     if state.definer_caller.is_some() && matches!(key, "role" | "session_authorization") {
         let message = format!("cannot set parameter \"{key}\" within security-definer function");
         fail_statement(state, stream, "42501", &message).await?;
+        return Ok(true);
+    }
+    // Nor does it undo the role: `DISCARD ALL` is no function's to run.
+    if state.definer_caller.is_some() && key == "discard all" {
+        fail_statement(state, stream, "25001", "DISCARD ALL cannot be executed from a function").await?;
         return Ok(true);
     }
     // `SET LOCAL` outside a block has nothing to be local to but its own

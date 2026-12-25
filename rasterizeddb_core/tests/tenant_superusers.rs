@@ -144,6 +144,24 @@ fn a_superuser_in_a_customers_database_is_held_to_it() {
     refused(&mut there, "INSERT INTO u VALUES (1)");
     assert_eq!(ok(&mut there, "SELECT current_user"), ["rasterized"], "and the session is itself again");
 
+    // Nor does a body put the caller's rights back.
+    for sql in [
+        "CREATE FUNCTION clean() RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'DISCARD ALL'; CREATE ROLE evil; RETURN current_user; END $$",
+        "CREATE FUNCTION clean_owned() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE 'DISCARD ALL'; CREATE ROLE evil; RETURN current_user; END $$",
+    ] {
+        ok(&mut shop, sql);
+    }
+    for sql in ["SELECT clean()", "SELECT clean_owned()"] {
+        let e = there.simple(sql).expect_err(sql);
+        assert!(e.to_string().contains("DISCARD ALL cannot"), "{sql}: {e}");
+        assert_eq!(ok(&mut there, "SELECT current_user"), ["rasterized"], "after {sql}");
+    }
+    assert!(ok(&mut there, "SELECT rolname FROM pg_roles WHERE rolname = 'evil'").is_empty());
+    // A client's own does, as it did.
+    ok(&mut there, "SET ROLE clerk");
+    ok(&mut there, "DISCARD ALL");
+    assert_eq!(ok(&mut there, "SELECT current_user"), ["rasterized"]);
+
     // Its own login alone has the policy's exemption.
     ok(&mut there, "SELECT 'listed'");
     refused(&mut shop, "SELECT 'listed'");
