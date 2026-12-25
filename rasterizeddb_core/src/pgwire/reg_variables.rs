@@ -184,7 +184,9 @@ pub(super) async fn assigned(
             format!("{}::{from}::oid", quoted())
         }
         "oid" if !is_number(value) => format!("CAST({} AS oid)", quoted()),
-        "text" | "varchar" | "character varying" | "name" if is_numbered(from) && is_number(value) => format!("{}::{from}::text", quoted()),
+        "text" | "varchar" | "character varying" | "name" if (is_numbered(from) || matches!(from, "regclass" | "regtype")) && is_number(value) => {
+            format!("{}::{from}::text", quoted())
+        }
         _ => return Ok(None),
     };
     Ok(Some(Box::pin(value_of(database, state, &read)).await?))

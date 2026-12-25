@@ -1988,6 +1988,9 @@ tokio::task_local! {
     /// Whether what it answers is passed on to a client as it is, and not
     /// read by what runs it ([`keeps_oids`]).
     static PASSED_ON: bool;
+    /// Whether what runs it wants to know an oid it is given from another
+    /// number: the variables and records of a body ([`names_reg_types`]).
+    static NAMES_REG_TYPES: bool;
 }
 
 tokio::task_local! {
@@ -2196,7 +2199,20 @@ async fn view_calls_refusal(
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
-    PASSED_ON.scope(false, INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut))).await
+    let run = NAMES_REG_TYPES.scope(false, crate::core::row::late_error::apart(fut));
+    PASSED_ON.scope(false, INTERNAL_RUN.scope((), run)).await
+}
+
+/// [`internal_run`] of a query whose rows a body puts into its variables,
+/// when `of_body`.
+pub(super) async fn internal_run_of_body<F: std::future::Future>(of_body: bool, fut: F) -> F::Output {
+    internal_run(NAMES_REG_TYPES.scope(of_body, fut)).await
+}
+
+/// Whether a `regclass` or one of its kin, given as the oid, is described as
+/// what it is: elsewhere the number is one.
+pub(crate) fn names_reg_types() -> bool {
+    NAMES_REG_TYPES.try_with(|names| *names).unwrap_or(false)
 }
 
 /// [`internal_run`] of a query whose rows are the client's, a cursor's.
@@ -8428,6 +8444,12 @@ async fn describe_query_text(
         }
     }
     if let Ok(Some(text)) = crate::core::rql::reg_columns::rewrite(database, &catalog) {
+        // Written around a set operation, whose own query is described next:
+        // as it is, or it would be written around again, without end.
+        let around = crate::core::rql::enum_order::AROUND;
+        if text.contains(around) && !catalog.contains(around) {
+            return internal_run(describe_query(database, &text)).await;
+        }
         catalog = text;
     }
     if let Some(text) = crate::core::rql::named_types::rewrite(database, &catalog) {
@@ -8437,7 +8459,7 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
         &catalog,
         &|name: &str| database.schema_view(name).is_some() || database.views.contains(name),
-        &|name: &str| database.types.contains(name) || database.domains.contains(name),
+        &|name: &str| crate::core::rql::reg_casts::names_a_type(database, name),
     ) {
         catalog = text;
     }
@@ -14138,7 +14160,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     let reg = crate::core::rql::reg_casts::rewrite_with_functions(
         &stmt,
         &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
-        &|name: &str| database.types.contains(name) || database.domains.contains(name),
+        &|name: &str| crate::core::rql::reg_casts::names_a_type(database, name),
         &|name: &str| database.functions.may_hold(name),
     )?;
     take(&mut stmt, reg);
@@ -26568,7 +26590,13 @@ where
     // (Not for a front end, as in `may_have_wire_types`.)
     let own = PROXIED_SESSION.try_with(|_| ()).is_err();
     let declared = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| {
-        o.filter(|o| own && matches!(o.type_oid, 18 | 19 | 26)).map(|o| (o.type_oid, -1))
+        // (And a `regclass` or its kin to a statement of a body, which is
+        // given the oid.)
+        let kept = |oid: i32| {
+            matches!(oid, 18 | 19 | 26)
+                || (names_reg_types() && u32::try_from(oid).is_ok_and(|oid| crate::core::rql::type_modifier::reg_name(oid).is_some()))
+        };
+        o.filter(|o| own && kept(o.type_oid)).map(|o| (o.type_oid, -1))
     };
     let told = match &origins {
         Some(origins) if origins.iter().any(|o| declared(o).is_some()) => Some(

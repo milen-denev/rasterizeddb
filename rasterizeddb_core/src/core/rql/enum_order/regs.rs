@@ -18,6 +18,8 @@ pub(super) enum Out {
     Shown,
     /// Into a table made of them.
     Numbers,
+    /// To the query around it, as a relation of its `FROM` or its `WITH`.
+    Relation,
     /// Into columns of these types.
     Into(Rc<Vec<Option<usize>>>),
 }
@@ -30,6 +32,9 @@ pub(super) struct Star {
     /// `None` where it cannot be written out.
     pieces: Option<Vec<Result<usize, String>>>,
 }
+
+/// How a query that shows a set operation's columns ends.
+pub(crate) const AROUND: &str = ") AS reg_parts";
 
 /// The refusal of a `*` that puts out fewer columns than its tables have.
 pub(crate) const JOINED: &str = "a * over a join with USING or NATURAL of a table with a column of regclass or another such type is not supported: name the columns";
@@ -421,6 +426,17 @@ impl Pass<'_> {
     pub(super) fn reg_outputs(&mut self, list: (usize, usize), order: usize, hi: usize, outputs: &mut Outputs, out: &Out) -> Read<()> {
         match out {
             Out::Inner => Ok(()),
+            Out::Relation => {
+                // A key of its groups, or of a `DISTINCT`, is written as the item is.
+                let grouped = self.find(list.1, order, "group", Some("by")).is_some();
+                let keyed = self.punct(list.0 - 1, ')') || (self.is(list.0 - 1, "distinct") && order < hi);
+                if !grouped && !keyed {
+                    for output in &mut outputs.list {
+                        self.reg_carried(output);
+                    }
+                }
+                Ok(())
+            }
             Out::Into(types) => {
                 for (k, ty) in types.iter().enumerate() {
                     let Some(output) = outputs.list.get(k) else { break };
@@ -459,6 +475,19 @@ impl Pass<'_> {
         if output.ty.is_some_and(|ty| reg_of(ty).is_some() && !is_stored(ty)) && self.is_a_cast(&span) {
             let name = self.reg_label(output, &span);
             self.edits.push(Edit::After(span.end, format!("::oid{name}")));
+        }
+    }
+
+    /// An item cast to one of the types, as the oid the query around it
+    /// compares, sorts by and shows the name of.
+    fn reg_carried(&mut self, output: &mut Output) {
+        let Source::Expr(a, b) = output.source else { return };
+        let Some(ty) = output.ty.filter(|ty| reg_of(*ty).is_some() && !is_stored(*ty)) else { return };
+        // (`catalog_views` reads the others of a statement on the catalogue.)
+        let left = reg_of(ty) != Some("regtype") && crate::core::rql::catalog_views::may_name_a_view(self.sql);
+        if !left && self.is_a_cast(&self.bytes(a, b)) {
+            self.reg_number(output);
+            output.ty = wire_types::as_stored(ty);
         }
     }
 
@@ -563,7 +592,7 @@ impl Pass<'_> {
                 if other.ty == Some(wire_types::UNKNOWN) && text.starts_with('\'') && !matches!(out, Out::Into(_)) {
                     let name = reg_of(ty).unwrap_or("regclass");
                     self.edits.push(Edit::After(span.end, format!("::{name}::oid{label}")));
-                } else if matches!(out, Out::Inner | Out::Shown)
+                } else if matches!(out, Out::Inner | Out::Shown | Out::Relation)
                     && other.ty.is_some_and(|ty| reg_of(ty).is_some() && !is_stored(ty))
                     && self.is_a_cast(&span)
                 {
@@ -602,7 +631,7 @@ impl Pass<'_> {
             .collect();
         let span = self.bytes(lo, tail);
         self.edits.push(Edit::Before(span.start, format!("SELECT {} FROM (", items.join(", "))));
-        self.edits.push(Edit::After(span.end, ") AS reg_parts".to_string()));
+        self.edits.push(Edit::After(span.end, AROUND.to_string()));
         Ok(())
     }
 

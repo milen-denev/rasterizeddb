@@ -15,7 +15,8 @@
 //! A `DEFAULT 't'::regclass` is that oid too, worked out as it is declared
 //! ([`named_constant`]), with the name kept beside it for who asks to see it
 //! (`stored_calls`): an older binary reads the number. It follows a rename as
-//! a column's values do ([`defaults_to_follow`]).
+//! a column's values do ([`defaults_to_follow`]), and so do the rows of an
+//! `oid` or a `bigint` column that were given it.
 
 use std::cell::Cell;
 use std::sync::Mutex;
@@ -34,13 +35,19 @@ type Refusal = (&'static str, String);
 
 /// `sql` with those values written into it; `None` where it has none.
 pub(crate) fn rewrite(database: &Database, sql: &str) -> Result<Option<String>, Refusal> {
-    written(database, sql, !crate::pgwire::runs_for_another())
+    plainly(database, sql, !crate::pgwire::runs_for_another())
 }
 
 /// [`rewrite`] of a query that is run for another statement and shown to the
 /// client all the same, as `COPY (…) TO` shows it.
 pub(crate) fn shown(database: &Database, sql: &str) -> Result<Option<String>, Refusal> {
-    written(database, sql, true)
+    plainly(database, sql, true)
+}
+
+/// [`written`] of `sql` with its constants read first.
+fn plainly(database: &Database, sql: &str, shown: bool) -> Result<Option<String>, Refusal> {
+    let plain = super::reg_casts::plain_constants(sql);
+    Ok(written(database, plain.as_deref().unwrap_or(sql), shown)?.or(plain))
 }
 
 /// Whether a name that starts with `reg` stands where a cast's type does, or
@@ -68,6 +75,8 @@ fn written(database: &Database, sql: &str, shown: bool) -> Result<Option<String>
         contains_ignore_ascii_case(sql, b"reg") && names_a_reg_type(sql) && {
             let head = after_leading_comments(sql).trim_start();
             ["INSERT", "UPDATE", "MERGE", "WITH", "CREATE"].iter().any(|word| starts_with_keyword(head, word))
+                // Or be a column of a query it is read from.
+                || head.get("SELECT".len()..).is_some_and(|rest| contains_ignore_ascii_case(rest, b"select"))
         }
     };
     let has_columns = has_reg_columns();
@@ -95,12 +104,14 @@ fn written(database: &Database, sql: &str, shown: bool) -> Result<Option<String>
         }
     }
     let named = names.get();
-    if named {
+    if named || matches!(&read, Ok(Some(_))) {
         // A read kept by its shape would send the numbers.
         super::prepared::note_rewritten();
     }
     let text = match read {
         Ok(text) => text,
+        // (Only what a table holds is not read in another way.)
+        Err(Some(("0A000", _))) if !named => None,
         Err(Some(refusal)) => return Err(refusal),
         Err(None) if named => {
             let message = "this statement on a table with a column of regclass or another such type is not supported: write it more simply";
@@ -124,7 +135,7 @@ fn of_table_as(database: &Database, sql: &str) -> Result<Option<String>, Refusal
     let read = super::reg_casts::rewrite_with_functions(
         query,
         &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
-        &|name: &str| database.types.contains(name) || database.domains.contains(name),
+        &|name: &str| super::reg_casts::names_a_type(database, name),
         &|name: &str| database.functions.may_hold(name),
     )?;
     Ok(read.map(|query| format!("{}{query}{}", &sql[..made.query_span.start], &sql[made.query_span.end..])))
@@ -228,7 +239,7 @@ pub(super) fn named_constant<'a>(
                 super::reg_casts::rewrite_with_functions(
                     &asked,
                     &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
-                    &|name: &str| database.types.contains(name) || database.domains.contains(name),
+                    &|name: &str| super::reg_casts::names_a_type(database, name),
                     &|name: &str| database.functions.may_hold(name),
                 )
             };
@@ -379,6 +390,12 @@ async fn swap_named(database: &Arc<Database>, ty: &str, pairs: &[(i64, i64, Opti
                 let Some((_, to, name)) = pairs.iter().find(|(from, to, _)| from != to && default.expression == from.to_string()) else {
                     continue;
                 };
+                // The rows of an `oid` or a `bigint` column it was put into.
+                let held = view.schema().fields.iter().any(|f| !f.is_deleted && f.name == default.column && reg_type_of(f).is_none());
+                if held && !database.declared_partitions.contains(&table) {
+                    let column = super::views::quote_ident(&default.column);
+                    writes.push(format!("UPDATE {} SET {column} = {to} WHERE {column} = {}", super::views::quote_ident(&table), default.expression));
+                }
                 let name = name.clone().unwrap_or_else(|| to.to_string());
                 defaults.push(format!(
                     "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}::{ty}",
@@ -457,6 +474,15 @@ mod tests {
                 "SELECT c FROM s UNION SELECT 'a'::regclass ORDER BY 1",
                 "SELECT \"c\"::regclass AS \"c\" FROM (SELECT c FROM s UNION SELECT 'a'::regclass::oid) AS reg_parts ORDER BY 1",
             ),
+            (
+                "SELECT n FROM (SELECT o::regtype AS n FROM s) q ORDER BY n",
+                "SELECT n::regtype AS \"n\" FROM (SELECT o::regtype::oid AS n FROM s) q ORDER BY n",
+            ),
+            (
+                "WITH q AS (SELECT o::regtype FROM s) SELECT o::text FROM q",
+                "WITH q AS (SELECT o::regtype::oid AS \"o\" FROM s) SELECT __regtype_name(o)::text FROM q",
+            ),
+            ("SELECT n FROM (SELECT o::regtype AS n FROM s GROUP BY o::regtype) q", "as it was"),
             ("SELECT q.c FROM (SELECT c FROM s) q", "SELECT __regclass_name(q.c) AS \"c\" FROM (SELECT c FROM s) q"),
         ] {
             assert_eq!(read(sql), wanted, "{sql}");

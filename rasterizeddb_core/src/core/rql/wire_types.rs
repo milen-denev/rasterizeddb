@@ -226,6 +226,11 @@ pub(crate) fn stored_as(oid: i32) -> Option<usize> {
     typed(oid, STORED)
 }
 
+/// `ty`, one of those, of a value that is the oid.
+pub(crate) fn as_stored(ty: usize) -> Option<usize> {
+    typed(oid(ty), STORED)
+}
+
 /// The type of what `field` holds, a stored oid marked.
 pub(crate) fn stored_of(field: &crate::core::row::schema::SchemaField) -> Option<usize> {
     match super::type_modifier::catalogue_type_of(field) {
@@ -896,6 +901,7 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     (open(&[25, 1009, 1042, 1231, 1700, 1083, 1114, 1184, 1266]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
         || (open(&[20, 25]) && super::type_modifier::has_catalogue_columns())
         || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"xid") || has(b"cid") || has(b"xmin") || has(b"pg_") || !views::names_no_view(database, sql)))
+        || (open(&[20, 23]) && crate::pgwire::names_reg_types() && (has(b"reg") || super::type_modifier::has_reg_columns()))
 }
 
 /// The types of `fields`, what `sql` puts out, that are not the engine's own.
@@ -963,8 +969,9 @@ pub(crate) fn with_length(sql_type: &str, (oid, typmod): (i32, i32)) -> Option<S
         (VARCHAR, "TEXT") if typmod < 0 => "VARCHAR".to_string(),
         (VARCHAR, "TEXT" | "VARCHAR") if length > 0 => format!("VARCHAR({length})"),
         (BPCHAR, "TEXT" | "BPCHAR") if length > 0 => format!("CHAR({length})"),
-        (OID, "BIGINT") => "OID".to_string(),
-        (oid, "BIGINT") if u32::try_from(oid).is_ok_and(|oid| super::type_modifier::reg_name(oid).is_some()) => {
+        // (A constant's number may be a short one.)
+        (OID, "BIGINT" | "INTEGER") => "OID".to_string(),
+        (oid, "BIGINT" | "INTEGER") if u32::try_from(oid).is_ok_and(|oid| super::type_modifier::reg_name(oid).is_some()) => {
             super::type_modifier::reg_name(oid as u32)?.to_ascii_uppercase()
         }
         (NAME, "TEXT") => "NAME".to_string(),
@@ -1007,6 +1014,8 @@ fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
         (25, CHAR | NAME | BPCHAR | VARCHAR) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
         (25, oid) if shows_a_name(oid) => *own != DbType::U8,
+        // A statement of a body is given the oid, and reads whose it is.
+        (20 | 23, oid) if shows_a_name(oid) => *own != DbType::U8 && crate::pgwire::names_reg_types(),
         (20, XID8) | (1016, 271) => true,
         (1009, 1002 | 1003 | 1014 | 1015) | (1007 | 1016, 1028 | 1011 | 1012) => true,
         (1009, array) if names_of(array).is_some() => true,
