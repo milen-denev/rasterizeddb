@@ -2307,6 +2307,61 @@ async fn a_native_statement_is_held_to_its_checks_as_it_opens_a_table() {
     }
 }
 
+/// A view's columns are listed for a role that may read the view and not
+/// what its subqueries read, over either protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_columns_are_listed_whatever_its_subqueries_read() {
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    for sql in [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE listed_t (id INT PRIMARY KEY)",
+        "CREATE TABLE listed_kept (x INT)",
+        "CREATE VIEW listed_v AS SELECT id, (SELECT max(x) FROM listed_kept) AS m FROM listed_t",
+        "GRANT SELECT ON listed_v TO reader",
+    ] {
+        let said = read_simple(
+            &process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                Some(&admin),
+                simple_request(sql),
+            )
+            .await,
+        );
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    for sql in [
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'listed_v'",
+        "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'listed_v'",
+    ] {
+        let mut answers = Vec::new();
+        // On pgwire's path, then on the native one.
+        for native in [false, true] {
+            crate::pgwire::set_native_role_fast_path(native);
+            let answer = process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(&reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await;
+            assert_eq!(answer.first(), Some(&2), "{sql}: {}", text(&answer));
+            let mut listed: Vec<Vec<Vec<u8>>> = crate::core::row::row::vec_into_rows(&answer[1..])
+                .expect("rows")
+                .iter()
+                .map(|r| r.columns.iter().map(|c| c.data.into_slice().to_vec()).collect())
+                .collect();
+            listed.sort();
+            assert_eq!(listed.len(), 2, "{sql}, native: {native}");
+            answers.push(listed);
+        }
+        assert_eq!(answers[0], answers[1], "{sql}");
+    }
+}
+
 /// `ALTER ROLE … SET statement_timeout` reaches a native connection of that
 /// role, as it reaches one over pgwire: a statement waiting on a lock stops
 /// with 57014 once the role's timeout passes, while a role without the

@@ -23,7 +23,8 @@
 //!   ([`Step::Catalogue`]). A client's text that names one opens it only
 //!   where a rewrite put it there (`names_catalogues`).
 //! - **A describe** is held as well ([`Runs::describing`]): what it may not
-//!   open it leaves unread.
+//!   open it leaves unread. The catalogues describe views with no subquery
+//!   answered at all ([`by_text`]).
 //! - **Policies.** A table whose row-level security holds the role is
 //!   refused when the statement's text was not held to it
 //!   ([`Rights::note_held`]).
@@ -377,6 +378,8 @@ tokio::task_local! {
     /// A spawned task has none: only the engine's own work is spawned, and
     /// a scan's workers are given tables already opened.
     static OPENS: Option<Opens>;
+    /// Set while a query is described by its text alone ([`by_text`]).
+    static BY_TEXT: ();
 }
 
 fn armed() -> bool {
@@ -386,9 +389,24 @@ fn armed() -> bool {
 /// Whether a table of the statement described here was refused: a query of
 /// it that failed is taken to have no rows, and is typed by its text.
 pub(crate) fn left_unread() -> bool {
+    if reads_nothing() {
+        return true;
+    }
     OPENS
         .try_with(|opens| opens.as_ref().and_then(|o| o.describing.as_ref()).is_some_and(|unread| unread.load(Ordering::Relaxed)))
         .unwrap_or(false)
+}
+
+/// Runs `fut`, a describe that answers no subquery, whoever asks: each is
+/// typed by its text, as one [`left_unread`] is. For the catalogues, which
+/// tell every role the columns of every view.
+pub(crate) fn by_text<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    BY_TEXT.scope((), fut)
+}
+
+/// Whether what runs here is described by its text alone ([`by_text`]).
+pub(crate) fn reads_nothing() -> bool {
+    BY_TEXT.try_with(|_| ()).is_ok()
 }
 
 /// Runs `fut` as `runs` says. Not an `async fn`, so `fut` is stored once

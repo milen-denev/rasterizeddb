@@ -1608,7 +1608,8 @@ pub(crate) async fn build_model(
         .filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized)
     {
         let select = format!("SELECT * FROM {}", quote_ident(&view.name));
-        let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
+        // (By its text: no subquery of the view's is run.)
+        let fields = match crate::core::rights::by_text(Box::pin(crate::pgwire::describe_query(database, &select))).await {
             Ok(Some((fields, true))) => fields,
             _ => Vec::new(),
         };

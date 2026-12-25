@@ -762,3 +762,60 @@ async fn a_description_tells_nothing_of_rows_the_role_may_not_read() {
     act_as(&mut s, Some("ruled_r"));
     assert_eq!(ok(&db, &mut s, statements[3]).await, 0);
 }
+
+/// The catalogues give a view's columns by its text: the same types whatever
+/// rows its subqueries would read, for its owner, whom policies hold, and for
+/// a superuser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogues_describe_a_view_without_reading_rows() {
+    use super::feature_round_tests::ok as cells;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["viewer"]).await;
+    for sql in [
+        "CREATE TABLE cdv (id INT PRIMARY KEY, n INT, made TIMESTAMP)",
+        "GRANT SELECT ON cdv TO viewer",
+        "GRANT CREATE ON SCHEMA public TO viewer",
+        "ALTER TABLE cdv ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY few ON cdv USING (id < 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("viewer"));
+    ok(
+        &db,
+        &mut s,
+        "CREATE VIEW cdv_o AS SELECT (SELECT CASE WHEN n > 5 THEN 7 END FROM cdv WHERE id = 1) AS x, \
+         (SELECT max(n) FROM cdv) AS y, (SELECT max(made) FROM cdv) AS z",
+    )
+    .await;
+    let mut seen = None;
+    for rows in ["INSERT INTO cdv VALUES (1, 10, '2026-01-02 03:04:05')", "UPDATE cdv SET n = 1", "UPDATE cdv SET n = NULL, made = NULL", "DELETE FROM cdv"] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, rows).await;
+        for role in [Some("viewer"), None] {
+            act_as(&mut s, role);
+            let columns = cells(
+                &db,
+                &mut s,
+                "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'cdv_o' ORDER BY ordinal_position",
+            )
+            .await;
+            let attributes = cells(
+                &db,
+                &mut s,
+                "SELECT a.attname, a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+                 WHERE c.relname = 'cdv_o' ORDER BY a.attnum",
+            )
+            .await;
+            assert_eq!((columns.len(), attributes.len()), (3, 3), "{role:?} after {rows}");
+            assert_eq!(columns[1][1].as_deref(), Some("integer"));
+            assert!(columns[2][1].as_deref().is_some_and(|t| t.starts_with("timestamp")), "{columns:?}");
+            let told = (columns, attributes);
+            match &seen {
+                Some(before) => assert_eq!(*before, told, "{role:?} after {rows}"),
+                None => seen = Some(told),
+            }
+        }
+    }
+}

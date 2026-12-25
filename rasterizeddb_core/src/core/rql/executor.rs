@@ -680,6 +680,55 @@ fn in_select_list(sql: &str, start: usize) -> bool {
         && crate::core::rql::join::find_keyword(sql, "FROM", 0).is_none_or(|from| from > start)
 }
 
+/// Where in `sql` the `SELECT` begins and ends that the subquery at
+/// `start..end` stands in: the statement's own, or a derived table's.
+fn select_around(sql: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let bytes = sql.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // The last SELECT, and how many parentheses are open at it.
+    let mut at = (0usize, 0usize);
+    let mut outer = Vec::new();
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => outer.push(at),
+            b')' => at = outer.pop().unwrap_or(at),
+            b if word(b) => {
+                let from = i;
+                while i < start && word(bytes[i]) {
+                    i += 1;
+                }
+                if bytes[from..i].eq_ignore_ascii_case(b"SELECT") {
+                    at = (from, outer.len());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut depth = outer.len();
+    let mut i = end;
+    while i < bytes.len() {
+        if let Some(past) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth <= at.1 => break,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    at.0..i.min(bytes.len())
+}
+
 /// A scalar subquery's constant in a select list, typed as its value is,
 /// where a bare literal would not carry the type: a temporal value is quoted
 /// text, and a boolean was written `1`/`0`. Numbers and text stand as they
@@ -910,6 +959,9 @@ async fn run_subquery_for(
     tx: TxId,
     need: SubqueryNeed,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
+    if crate::core::rights::reads_nothing() {
+        return Ok(Vec::new());
+    }
     let grouped = match need {
         SubqueryNeed::Membership => Box::pin(values_by_groups(sql, database)).await,
         _ => None,
@@ -3369,7 +3421,15 @@ pub async fn substitute_in_subqueries(
         // search on a fresh install) failed "text = integer".
         // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
-        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
+        // (A describe that left it unread asks of the SELECT it stands in, a
+        // derived table's or a view's: the type is told by nothing else.)
+        let around = match crate::core::rights::left_unread() {
+            true => select_around(&current, found.start, found.end),
+            false => 0..current.len(),
+        };
+        let (at, past) = (found.start - around.start, found.end - around.start);
+        let around = &current[around];
+        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(around, at) {
             let mut ty = crate::core::rql::cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten();
             if ty.is_none() && crate::core::rights::left_unread() {
                 ty = described_type(&found.inner_sql, database).await;
@@ -3422,7 +3482,7 @@ pub async fn substitute_in_subqueries(
         } else {
             literal
         };
-        let literal = match scalar_subquery_label(&current, found.start, found.end, &found.inner_sql) {
+        let literal = match scalar_subquery_label(around, at, past, &found.inner_sql) {
             Some(label) => format!("{} AS \"{}\"", typed(literal), label.replace('"', "\"\"")),
             None if aliased_select_item(&current, found.start, found.end) => typed(literal),
             None => literal,
