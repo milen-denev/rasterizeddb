@@ -1163,13 +1163,21 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
         return goes;
     }
     let written = crate::core::rql::lock_set::relation_references(stmt).into_iter().find(|r| r.is_written()).map(|r| r.name);
+    // (Through a view the rows are those of a table with another name.)
+    let written = written.filter(|name| !database.views.contains(name));
     let asks = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, b"select");
     let (head, list) = crate::core::rql::lexer_ir::returning_split(stmt).unwrap_or((stmt, ""));
     if !asks(list) {
         let (reads, reaches) = calls_a_reader(database, state, list, written.as_deref()).await;
         (goes.returning, goes.by_row) = (reads, reaches);
     }
-    if crate::core::sql_scan::starts_with_keyword(stmt, "INSERT") && !asks(head) {
+    // (The only row of a write sees none before it.)
+    let several = crate::core::rql::join::find_keyword(head, "VALUES", 0).is_some_and(|at| {
+        let tuples = head[at + "VALUES".len()..].trim_start();
+        tuples.starts_with('(')
+            && crate::core::sql_scan::matching_close(tuples, 0).is_some_and(|close| tuples[close + 1..].trim_start().starts_with(','))
+    });
+    if several && crate::core::sql_scan::starts_with_keyword(stmt, "INSERT") && !asks(head) {
         let (reads, reaches) = calls_a_reader(database, state, head, written.as_deref()).await;
         goes.values = reads;
         goes.by_row |= reaches;
