@@ -458,27 +458,26 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
     };
     let all_set = fk.columns.iter().map(|c| format!("c.{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
 
-    if let Some((column, parent_column)) = fk.single() {
-        // The parents found, key-share locked to COMMIT as an immediate check
-        // locks them, against the distinct keys the children hold.
-        let (c, p) = (ident(column), ident(parent_column));
-        let mut locked = Ok(0);
-        for holder in &holders {
-            let held = ident(holder);
-            let found = count(format!(
-                "SELECT {p} FROM {held} WHERE {p} IN (SELECT {c} FROM {child} WHERE {c} IS NOT NULL) FOR KEY SHARE"
-            ))
-            .await;
-            locked = locked.and_then(|before| found.map(|found| before + found));
-        }
-        let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {c} IS NOT NULL")).await;
-        match (locked, wanted) {
-            (Ok(locked), Ok(wanted)) if locked >= wanted => return Ok(()),
-            // Short: the query below names the key.
-            (Ok(_), Ok(_)) => {}
-            (Err(e), _) | (_, Err(e)) => {
-                log::warn!("deferred foreign key \"{}\" checked without locking its parents: {}", fk.name, e);
-            }
+    // The parents found, key-share locked to COMMIT as an immediate check
+    // locks them, against the distinct keys the children hold.
+    let listed = |columns: &[String]| columns.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+    let (c, p) = (listed(&fk.columns), listed(&fk.parent_columns));
+    let set = fk.columns.iter().map(|c| format!("{} IS NOT NULL", ident(c))).collect::<Vec<_>>().join(" AND ");
+    let of = if fk.is_composite() { format!("({p})") } else { p.clone() };
+    let mut locked = Ok(0);
+    for holder in &holders {
+        let held = ident(holder);
+        let found = count(format!("SELECT {p} FROM {held} WHERE {of} IN (SELECT {c} FROM {child} WHERE {set}) FOR KEY SHARE")).await;
+        locked = locked.and_then(|before| found.map(|found| before + found));
+    }
+    let wanted = count(format!("SELECT DISTINCT {c} FROM {child} WHERE {set}")).await;
+    match (locked, wanted) {
+        // (What MATCH FULL asks of a key partly NULL is asked below.)
+        (Ok(locked), Ok(wanted)) if locked >= wanted && !(fk.match_full && fk.is_composite()) => return Ok(()),
+        // Short: the query below names the key.
+        (Ok(_), Ok(_)) => {}
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("deferred foreign key \"{}\" checked without locking its parents: {}", fk.name, e);
         }
     }
 

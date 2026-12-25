@@ -322,6 +322,32 @@ async fn an_error_of_a_row_is_told_alike_in_a_block_and_out_of_one() {
     assert_eq!([code, detail].join("|"), "23503|Key (a)=(5) is not present in table \"mp\".");
 }
 
+/// A key that waited is asked of its parents as an immediate one is: they are
+/// locked to the end of the block. One of two columns too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_parents_of_a_key_that_waited_stay_to_the_end_of_the_block() {
+    let db = db().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    for sql in [
+        "CREATE TABLE lp (a int, b int, PRIMARY KEY (a, b))",
+        "INSERT INTO lp VALUES (1, 1), (1, 2)",
+        "CREATE TABLE lc (id int PRIMARY KEY, a int, b int, \
+         CONSTRAINT lc_k FOREIGN KEY (a, b) REFERENCES lp (a, b) DEFERRABLE INITIALLY DEFERRED)",
+        "BEGIN",
+        "INSERT INTO lc VALUES (1, 1, 1), (2, NULL, 9), (3, 1, 1)",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut other, "SET lock_timeout = '300ms'").await;
+    ok(&db, &mut other, "DELETE FROM lp WHERE b = 2").await;
+    let [code, ..] = fields(&db, &mut other, "DELETE FROM lp WHERE b = 1").await;
+    assert_eq!(code, "55P03");
+    ok(&db, &mut s, "COMMIT").await;
+    let [code, ..] = fields(&db, &mut other, "DELETE FROM lp WHERE b = 1").await;
+    assert_eq!(code, "23503");
+}
+
 /// Every error with words of the engine in it goes through `fail_statement`,
 /// which settles what is told of a key and a row. What is sent past it is a
 /// text of its own: this looks at the source for any other.
