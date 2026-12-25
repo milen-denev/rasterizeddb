@@ -61,6 +61,8 @@ async fn computed_relations_answer_as_postgresql_does() {
         ("SELECT * FROM unnest('{3,4}'::int[]) WITH ORDINALITY AS z(v, i)", &["3|1", "4|2"]),
         ("SELECT * FROM generate_series(1, 3) WITH ORDINALITY", &["1|1", "2|2", "3|3"]),
         ("SELECT generate_series(1, 3)", &["1", "2", "3"]),
+        ("SELECT 1 + generate_series(1, 2)", &["2", "3"]),
+        ("SELECT count(*), max(g) FROM generate_series(1, 2000000) g", &["2000000|2000000"]),
         ("WITH s AS (SELECT g FROM generate_series(1, 3) g) SELECT sum(g) FROM s", &["6"]),
         ("SELECT max(x) FROM (SELECT g * 10 AS x FROM generate_series(1, 4) g) q", &["40"]),
     ];
@@ -74,13 +76,7 @@ async fn computed_relations_answer_as_postgresql_does() {
     // run once per row's value. It was refused (0A000).
     assert_eq!(rows(&c, "SELECT count(*), sum(g) FROM t, generate_series(1, t.n) g").await, ["125|2569"]);
 
-    for (sql, sqlstate) in [
-        ("SELECT * FROM generate_series(1, 5, 0)", "22023"),
-        ("SELECT 1 + generate_series(1, 2)", "0A000"),
-        ("SELECT * FROM generate_series(1, 2000000)", "0A000"),
-    ] {
-        assert_eq!(code(&c, sql).await, sqlstate, "{sql}");
-    }
+    assert_eq!(code(&c, "SELECT * FROM generate_series(1, 5, 0)").await, "22023");
 }
 
 /// Over the extended protocol a computed relation is described from its

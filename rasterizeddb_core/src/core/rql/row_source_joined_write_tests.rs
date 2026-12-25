@@ -483,7 +483,9 @@ async fn an_upserts_values_are_found_by_key_alike() {
         ("n = @.n + EXCLUDED.n, t = @.t || EXCLUDED.t", ""),
         ("d = @.d + EXCLUDED.d", " WHERE @.n % 2 = 0"),
         ("n = EXCLUDED.n", " RETURNING k, n, t"),
+        // (A constant for each row: worked out before the rows are met.)
         ("n = CASE WHEN EXCLUDED.n = 150 THEN NULL ELSE EXCLUDED.n END", ""),
+        ("n = @.n + length(@.t) + EXCLUDED.n", ""),
     ]
     .iter()
     .enumerate()
@@ -491,7 +493,7 @@ async fn an_upserts_values_are_found_by_key_alike() {
         format!("INSERT INTO @ (k, n, t, d) VALUES {} ON CONFLICT (k) DO UPDATE SET {sets}{more}", proposed(at as i64 * 100))
     })
     .collect();
-    let by_key = [true, true, true, true, false];
+    let by_key = [true, true, true, true, true, false];
     let statements: Vec<(&str, bool)> = statements.iter().map(String::as_str).zip(by_key).collect();
     three_ways(
         &db,

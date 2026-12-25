@@ -1199,12 +1199,15 @@ async fn table_storage_options_are_accepted_without_acting() {
     run(&pool, "CREATE TABLE c (k INT NOT NULL, v TEXT)").await.expect("create");
 
     for stmt in [
-        "ALTER TABLE c SET COMPRESSION lz4",
+        "ALTER TABLE c ALTER COLUMN v SET COMPRESSION lz4",
         "ALTER TABLE c SET (autovacuum_enabled = false)",
         "ALTER TABLE c RESET (autovacuum_enabled)",
     ] {
         run(&pool, stmt).await.unwrap_or_else(|e| panic!("{}: {}", stmt, e));
     }
+    // Compression is a column's: PostgreSQL has no such form for a table.
+    let err = run(&pool, "ALTER TABLE c SET COMPRESSION lz4").await.expect_err("no such form");
+    assert!(err.contains("syntax error at or near"), "{}", err);
     // VALIDATE CONSTRAINT acts since foreign keys can be added NOT VALID: a
     // name no constraint has is PostgreSQL's 42704, never a silent success
     // that leaves a NOT VALID key's orphans unflagged.
