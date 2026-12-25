@@ -123,7 +123,7 @@ impl Database {
         if table.is_shell() {
             return Err(format!("table \"{name}\" is already partitioned (not supported)"));
         }
-        let logs = table
+        let mut logs = table
             .io_rows()
             .map(|io| super::super::logs_holding(io, &self.storage, self.location.as_deref()))
             .map_err(|e| e.to_string())?;
@@ -132,8 +132,12 @@ impl Database {
         }
         drop(table);
 
+        // (One gate for the plain table's files and the new ones': asked for
+        // twice, it stands behind a snapshot that waits for the first.)
+        if logs.is_empty() {
+            logs = super::super::logs_holding(&self.db_io_pointers, &self.storage, self.location.as_deref());
+        }
         let _snapshot_gate = super::super::deletion_permit(&logs).await;
-        let _uid_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();
         let changed = super::super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

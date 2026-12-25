@@ -16258,7 +16258,7 @@ impl HeldUpserts {
         let spec = row_data.on_conflict_update.as_ref()?;
         let target = target?;
         let schema = target.schema();
-        if schema.special.is_special() {
+        if schema.special.is_special() || join_write_per_row_only(&schema.name) {
             return None;
         }
         // As `apply_conflict_update` reads it.
@@ -39871,7 +39871,7 @@ async fn execute_with_need_inner(
                                 // were deleted from them.
                                 #[cfg(feature = "columnar")]
                                 if table.schema.special.is_column_only() {
-                                    match Box::pin(crate::core::columnar::store::rewrite::make_whole(&*table)).await {
+                                    match Box::pin(crate::core::columnar::store::rewrite::make_whole(&*table, permit)).await {
                                         Ok(left) if left.rows == 0 && left.closed => _ = crate::core::notice::push(
                                             "NOTICE",
                                             "00000",

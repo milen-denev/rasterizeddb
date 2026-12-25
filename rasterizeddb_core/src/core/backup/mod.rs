@@ -562,6 +562,105 @@ fn pinned_snapshots(config: &BackupConfig) -> std::collections::HashSet<String> 
     pinned.iter().filter(|pin| **pin == Pinned::new(config, &pin.id)).map(|pin| pin.id.clone()).collect()
 }
 
+/// One of the gates below, held shared.
+///
+/// Never waited for by a task that holds the same gate: the gates are fair, so
+/// once a snapshot waits for one, a second request waits behind it, and the
+/// snapshot for the first. `VACUUM FULL` of a column-only table did, and it, the
+/// snapshot and every one after them stood until a restart. A test build ends a
+/// task that asks twice.
+pub struct SharedGate {
+    _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+    #[cfg(test)]
+    _held: asked_twice::Held,
+}
+
+impl SharedGate {
+    async fn wait(gate: &'static RwLock<()>) -> Self {
+        #[cfg(test)]
+        asked_twice::refuse(gate);
+        let guard = gate.read().await;
+        Self::of(gate, guard)
+    }
+
+    fn try_now(gate: &'static RwLock<()>) -> Option<Self> {
+        gate.try_read().ok().map(|guard| Self::of(gate, guard))
+    }
+
+    fn of(gate: &'static RwLock<()>, guard: tokio::sync::RwLockReadGuard<'static, ()>) -> Self {
+        #[cfg(not(test))]
+        let _ = gate;
+        SharedGate {
+            _guard: guard,
+            #[cfg(test)]
+            _held: asked_twice::Held::new(gate),
+        }
+    }
+}
+
+/// Which task holds which gate shared.
+#[cfg(test)]
+mod asked_twice {
+    use tokio::sync::RwLock;
+
+    /// The task, or the thread of a test's own body, which is no task.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Who {
+        Task(tokio::task::Id),
+        Thread(std::thread::ThreadId),
+    }
+
+    type Entry = (usize, Who);
+
+    static HELD: parking_lot::Mutex<Vec<Entry>> = parking_lot::Mutex::new(Vec::new());
+
+    fn entry(gate: &'static RwLock<()>) -> Entry {
+        let who = tokio::task::try_id().map_or_else(|| Who::Thread(std::thread::current().id()), Who::Task);
+        (std::ptr::from_ref(gate) as usize, who)
+    }
+
+    pub(super) struct Held(Entry);
+
+    impl Held {
+        pub(super) fn new(gate: &'static RwLock<()>) -> Self {
+            let entry = entry(gate);
+            HELD.lock().push(entry);
+            Held(entry)
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut held = HELD.lock();
+            if let Some(at) = held.iter().position(|e| *e == self.0) {
+                held.swap_remove(at);
+            }
+        }
+    }
+
+    pub(super) fn refuse(gate: &'static RwLock<()>) {
+        let twice = HELD.lock().contains(&entry(gate));
+        assert!(!twice, "a snapshot gate is waited for by a task that holds it");
+    }
+
+    /// Another task may ask; the one that holds it may not, but where it does
+    /// not wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_that_asks_twice_for_a_gate_is_ended() {
+        let twice = tokio::spawn(async {
+            let _held = super::relocation_permit().await;
+            let _again = super::relocation_permit().await;
+        });
+        assert!(twice.await.unwrap_err().is_panic());
+        let one_after_another = tokio::spawn(async {
+            drop(super::relocation_permit().await);
+            let _held = super::relocation_permit().await;
+            tokio::spawn(async { drop(super::relocation_permit().await) }).await.unwrap();
+        });
+        one_after_another.await.unwrap();
+    }
+}
+
 /// Blocks compaction while a snapshot copies files.
 static COMPACTION_GATE: OnceLock<RwLock<()>> = OnceLock::new();
 
@@ -578,15 +677,15 @@ fn compaction_gate() -> &'static RwLock<()> {
 ///
 /// Never waited for with a table's lock held: the table would be stopped for
 /// the rest of the upload. See [`crate::core::vacuum::CompactionPermit`].
-pub async fn compaction_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
-    compaction_gate().read().await
+pub async fn compaction_permit() -> SharedGate {
+    SharedGate::wait(compaction_gate()).await
 }
 
 /// [`compaction_permit`] without waiting: `None` while a snapshot or a branch
 /// copy copies files, or is about to. For work that can be left for another
 /// time.
-pub fn try_compaction_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
-    compaction_gate().try_read().ok()
+pub fn try_compaction_permit() -> Option<SharedGate> {
+    SharedGate::try_now(compaction_gate())
 }
 
 /// Keeps a log barrier and the deletion it announces on one side of the
@@ -614,8 +713,8 @@ fn deletion_gate() -> &'static RwLock<()> {
 
 /// Held shared from a log barrier through the deletion of the files it
 /// voided; see [`DELETION_GATE`].
-pub async fn deletion_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
-    deletion_gate().read().await
+pub async fn deletion_permit() -> SharedGate {
+    SharedGate::wait(deletion_gate()).await
 }
 
 /// Keeps a rename and a move from running while a snapshot copies files.
@@ -640,8 +739,8 @@ fn relocation_gate() -> &'static RwLock<()> {
 
 /// Held shared by a rename or a move for its whole run; see
 /// [`RELOCATION_GATE`].
-pub async fn relocation_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
-    relocation_gate().read().await
+pub async fn relocation_permit() -> SharedGate {
+    SharedGate::wait(relocation_gate()).await
 }
 
 /// The three gates as a snapshot's copy holds them, for any other copy of a
