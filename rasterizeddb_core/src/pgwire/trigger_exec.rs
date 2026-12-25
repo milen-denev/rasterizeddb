@@ -1157,6 +1157,7 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 /// wrote them, whatever runs the block.
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
     let around = policy_paths::enter_body(state);
+    state.stored_text = around.stored_text;
     let ran = run_do_body(database, state, body).await;
     policy_paths::leave_body(state, around);
     ran

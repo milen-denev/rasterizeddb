@@ -3997,7 +3997,7 @@ async fn refused_elsewhere(database: &Arc<Database>, state: &SessionState, stmt:
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if policy_hooks::check_statement(&ctx, stmt).is_err() {
+        if policy_hooks::check_statement(&ctx, stmt, state.standing()).is_err() {
             return true;
         }
     }

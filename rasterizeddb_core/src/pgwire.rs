@@ -3755,6 +3755,10 @@ struct SessionState {
     /// (a `COPY`'s query, a routine's body): the session's role's rights and
     /// row security hold it. Read through [`Self::role_rights`].
     client_text: bool,
+    /// The statement running is of a stored body (a routine's, a trigger's
+    /// function's or its `WHEN`), not one the client of this session sent.
+    /// Read through [`Self::standing`].
+    stored_text: bool,
     /// A statement `declared_partition_statements` wrote for a partition or
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
@@ -4361,6 +4365,7 @@ impl SessionState {
             statement_sqlstate: None,
             view_internal: false,
             client_text: false,
+            stored_text: false,
             partition_internal: false,
             names_resolved: false,
             own_tables: Vec::new(),
@@ -4407,6 +4412,24 @@ impl SessionState {
     /// engine's own text is not.
     fn role_rights(&self) -> bool {
         !self.view_internal || self.client_text
+    }
+
+    /// How the statement running came to run as `principal`, for a policy
+    /// that lets the operator's own login do more (`core::policy_hooks`).
+    fn standing(&self) -> crate::core::policy_hooks::Standing {
+        use crate::core::policy_hooks::Standing;
+        let itself = self.session_user.as_ref().is_none_or(|login| login.name == self.principal.name);
+        if itself && self.definer_caller.is_none() && !self.stored_text { Standing::Login } else { Standing::Acting }
+    }
+
+    /// Who runs the statement, as a tenancy policy is asked about it.
+    fn policy_context<'a>(&'a self, database: &'a str) -> crate::core::policy_hooks::SessionContext<'a> {
+        crate::core::policy_hooks::SessionContext {
+            role: &self.principal.name,
+            database,
+            protocol: "pgwire",
+            superuser: self.principal.superuser,
+        }
     }
 
     /// Begins the notes of a statement's checks (`core::rights`): none for a
@@ -12712,7 +12735,10 @@ where
     sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
-    let who = (state.principal.name.clone(), state.principal.superuser);
+    // Where customers share the server, a superuser there is the operator's
+    // own login, no role that reached one.
+    let speaks = crate::core::policy_hooks::speaks_for_the_operator(&state.policy_context(&database.name), state.standing());
+    let who = (state.principal.name.clone(), speaks);
     let around = state.begin_rights();
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
@@ -12869,7 +12895,7 @@ where
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt) {
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, stmt, state.standing()) {
             let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
             let code = code.to_string();
             return fail_statement(state, stream, &code, message).await;
@@ -14678,7 +14704,7 @@ where
             protocol: "pgwire",
             superuser: state.principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb) {
+        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb, state.standing()) {
             fail_statement(state, stream, "42501", e.trim_start_matches("42501: ")).await?;
             return Ok(());
         }

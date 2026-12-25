@@ -668,3 +668,35 @@ async fn a_checked_write_to_one_partition_asks_the_parents_privilege() {
     let e = refused(&db, &mut s, "UPDATE trg SET org = (SELECT id FROM secret) WHERE id = 1 AND at = '2026-05-01'").await;
     assert!(e.contains("permission denied for table secret"), "{e}");
 }
+
+/// How a statement came to run as its role: the login's own only for what the
+/// client sent as who it logged in as, a `DO` block's body with it; not after
+/// `SET ROLE`, nor in a routine's body, whose text is its author's.
+#[tokio::test]
+async fn a_statement_knows_whether_the_login_itself_sent_it() {
+    use crate::core::policy_hooks::Standing;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE ra LOGIN PASSWORD 'pw'").await;
+    assert_eq!(s.state.standing(), Standing::Login);
+
+    ok(&db, &mut s, "SET ROLE ra").await;
+    assert_eq!(s.state.standing(), Standing::Acting);
+    ok(&db, &mut s, "RESET ROLE").await;
+    assert_eq!(s.state.standing(), Standing::Login);
+    // As itself is no other role. (The first CREATE ROLE kept its name.)
+    ok(&db, &mut s, "SET ROLE rasterized").await;
+    assert_eq!(s.state.standing(), Standing::Login);
+    ok(&db, &mut s, "RESET ROLE").await;
+
+    let around = policy_paths::enter_body(&mut s.state);
+    assert_eq!(s.state.standing(), Standing::Acting);
+    // A `DO` in that body is a stored text too, and gives back what was.
+    trigger_exec::run_do(&db, &mut s.state, "BEGIN PERFORM 1; END").await.unwrap().unwrap();
+    assert_eq!(s.state.standing(), Standing::Acting);
+    policy_paths::leave_body(&mut s.state, around);
+    assert_eq!(s.state.standing(), Standing::Login);
+
+    // With no tenancy policy a superuser runs a routine as its caller.
+    assert!(!policy_paths::runs_as_owner(&s.state, &db));
+}

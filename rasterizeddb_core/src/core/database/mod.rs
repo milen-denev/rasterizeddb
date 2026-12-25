@@ -8488,7 +8488,7 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query) {
+        if let Err(e) = crate::core::policy_hooks::check_statement(&ctx, &query, crate::core::policy_hooks::Standing::Login) {
             return error_response(&e);
         }
     }
@@ -8518,7 +8518,7 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: true,
         };
-        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb) {
+        if let Err(e) = crate::core::policy_hooks::check_privileged(&ctx, verb, crate::core::policy_hooks::Standing::Login) {
             return error_response(&e);
         }
     }
