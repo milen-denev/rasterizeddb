@@ -2593,16 +2593,35 @@ fn assigned_columns(stmt: &str) -> Vec<String> {
     out
 }
 
+/// Those of `searched` that `loaded` has, as items of a select list.
+fn companions_read<'a>(loaded: &'a Loaded, searched: &'a [String]) -> impl Iterator<Item = String> + 'a {
+    searched.iter().filter_map(|name| {
+        let field = loaded.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))?;
+        let (_, kind) = crate::core::search::companion_of(&field.name)?;
+        Some(crate::core::search::sql::companion_item(None, &field.name, kind))
+    })
+}
+
 /// The partitions' rows as one relation: `partitions` read one after the
 /// other, each filtered by `condition` when the statement's own `WHERE`
 /// can be applied to each (it is applied again outside).
-/// `named` are the columns the statement reads, every one when not known.
-fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>, named: Option<&[&str]>) -> String {
+/// `named` are the columns the statement reads, every one when not known;
+/// `searched` the companions of its `search_text` columns it reads beside
+/// them (`search::sql::named_companions`), which the rows carry too.
+fn union_of(
+    loaded: &Loaded,
+    partitions: &[&Partition],
+    alias: &str,
+    condition: Option<&str>,
+    named: Option<&[&str]>,
+    searched: &[String],
+) -> String {
     let columns = loaded
         .fields
         .iter()
         .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
         .map(|f| quote_ident(&f.name))
+        .chain(companions_read(loaded, searched))
         .collect::<Vec<_>>()
         .join(", ");
     let branches: Vec<String> = partitions
@@ -2623,6 +2642,7 @@ fn union_with_oids(
     alias: &str,
     condition: Option<&str>,
     named: Option<&[&str]>,
+    searched: &[String],
 ) -> String {
     use super::table_oids::{READ_NAME, READ_OID, of_table, values_of};
     let columns = loaded
@@ -2630,6 +2650,7 @@ fn union_with_oids(
         .iter()
         .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
         .map(|f| quote_ident(&f.name))
+        .chain(companions_read(loaded, searched))
         .collect::<Vec<_>>()
         .join(", ");
     let branches: Vec<String> = partitions
@@ -2764,8 +2785,9 @@ pub(super) async fn rewrite(
     source: &mut Option<Visibility>,
 ) -> io::Result<Result<Rewrite, Failure>> {
     let mut text: Option<String> = crate::core::rql::outer_columns::only_of_a_parent(database, stmt);
-    for _ in 0..3 {
-        let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt), tx, source).await? {
+    // Three, and the first may only give a search its partitions' lexicons.
+    for pass in 0..4 {
+        let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt), pass == 0, tx, source).await? {
             Ok(planned) => planned,
             Err(e) => return Ok(Err(e)),
         };
@@ -2817,10 +2839,14 @@ const PLANS: usize = 6;
 /// for whoever drops one, or is making it); then the snapshot is taken, and
 /// the list looked at again. What is new since is read too: a row the
 /// snapshot sees is in a partition committed before it, so listed by then.
+///
+/// The `first` pass gives a search of a parent the lexicons of its
+/// partitions, and leaves the rest to the next.
 async fn rewrite_once(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
+    first: bool,
     tx: &mut OwnedStatementTx<'_>,
     source: &mut Option<Visibility>,
 ) -> io::Result<Result<Rewrite, Failure>> {
@@ -2866,6 +2892,21 @@ async fn rewrite_once(
         }
         if parents.is_empty() {
             return Ok(Ok(Rewrite::Unchanged));
+        }
+        // A search of a parent asks its partitions' lexicons: a parent holds
+        // no row, so no word. No snapshot is taken for the statement yet.
+        if first && before.is_none() {
+            let mut searching: Option<String> = None;
+            for loaded in &parents {
+                let partitions: Vec<&str> = loaded.parent.partitions.iter().map(|p| p.name.as_str()).collect();
+                let text = searching.as_deref().unwrap_or(stmt);
+                if let Some(next) = crate::core::search::sql::with_lexicons_of(database, text, &loaded.parent.name, &partitions) {
+                    searching = Some(next);
+                }
+            }
+            if let Some(text) = searching {
+                return Ok(Ok(Rewrite::Text(text)));
+            }
         }
         let Some(planned) = tri!(plan(database, state, stmt, &refs, &parents)) else {
             let target = refs.iter().find(|r| r.is_written()).expect("an INSERT has a target");
@@ -3053,6 +3094,7 @@ fn plan_into(
     };
     // Whether it asks which partition a row it reads is in.
     let asks_oids = stmt.contains(super::table_oids::READ_OID);
+    let searched = crate::core::search::sql::named_companions(stmt, "");
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in refs {
@@ -3100,7 +3142,7 @@ fn plan_into(
             let condition = narrowed.and_then(|s| query.get(s.condition.clone()?)).map(str::trim).filter(|c| !c.is_empty());
             let condition = if none { Some("FALSE") } else { condition };
             let alias = narrowed.and_then(|s| s.alias.clone()).unwrap_or_else(|| own_alias.clone());
-            let union = union_with_oids(loaded, &read, &alias, condition, named.as_deref());
+            let union = union_with_oids(loaded, &read, &alias, condition, named.as_deref(), &searched);
             edits.push((r.span.clone(), if r.aliased { union } else { format!("{union} AS {own_alias}") }));
             continue;
         }
@@ -3148,8 +3190,8 @@ fn plan_into(
                     super::partition_aggregates::named_columns(query, &loaded.fields, &s.name, &s.name_span, s.alias.as_deref())
                 });
                 let union = match &pushed {
-                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition), named.as_deref()),
-                    None => union_of(loaded, many, &own_alias, None, named.as_deref()),
+                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition), named.as_deref(), &searched),
+                    None => union_of(loaded, many, &own_alias, None, named.as_deref(), &searched),
                 };
                 if r.aliased { union } else { format!("{union} AS {own_alias}") }
             }

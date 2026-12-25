@@ -134,6 +134,11 @@ the two. A search with a quoted phrase, or with a word such as `c++`, reads the
 rows its index proposes, as
 does a statement that counts or has no `LIMIT`.
 
+A page is never short because of another condition. When `price < 100` drops
+so many of the proposed rows that fewer than `k` are left, more are asked
+for, and at last every row that the search finds and the other conditions
+keep is read and scored.
+
 | setting | |
 |---|---|
 | `--search-rank-index on\|off` | `off`: nothing is kept to rank by, and the best rows are found by reading every row that matches. Turning it on again builds the columns' indexes at the next start. |
@@ -198,6 +203,57 @@ and the statement takes as long as the model does.
 | `--semantic-threads N`, `SET CONFIG semantic.threads` | texts embedded at once (default: half the cores) |
 | `--semantic-exact on\|off`, `SET CONFIG semantic.exact` | on: every product of the model in `f32`, as the model was published. Off (the default) the large products are made from eight-bit numbers: nearly twice as fast, and a vector moves by about a thousandth of its length (cosine 0.997 or more to the exact one) |
 | `--semantic-model-dir DIR` | where the model's files are |
+
+### How many rows a search by meaning finds
+
+A row is near enough in meaning when the cosine of its vector and the
+query's is above 0.75. How many of those rows a statement gets depends on
+what stands beside the search:
+
+| the statement | the rows its meaning finds |
+|---|---|
+| `ORDER BY search_score() DESC LIMIT k` | the best `k`, whatever other conditions there are |
+| a search with another condition, a row security policy, a join, or inside another query | every row near enough that the rest of the statement keeps |
+| a search that is the only condition of a statement about one table, with no `LIMIT` or another order: `SELECT id … WHERE search(…)`, `count(*)` | of the near rows, the nearest 100 (with a `LIMIT k`, the nearest `4 * k`, from 100 to 1000) |
+
+So `SELECT count(*) FROM products WHERE search(body, 'warm drinks', mode =>
+'semantic')` counts 100 at most on a large table: it says that there are
+many, not how many. Rows that match by their words (`hybrid`) are counted
+whole. To count every near row, add a condition all rows meet (`AND id IS
+NOT NULL`). A table small enough to be read whole answers with every near
+row in any case.
+
+With another condition the index's nearest rows are not enough: they may all
+belong to another tenant. If an index on the other condition's column leaves
+at most 4,096 rows, those are read and scored. Otherwise the vector index
+compares the query with every vector it holds, in memory, and the near rows
+are read. That grows with the table, so for a search by tenant, index the
+tenant's column.
+
+## Row-level security
+
+A search works under policies as any other condition does: the role finds
+the rows its policies let it see, and `search_highlight()`,
+`search_snippet()` and `search_score()` are of those rows. The search index
+is used when the search is one of the conditions joined by `AND`; under `OR`
+or `NOT` the rows the policies let through are read and searched one by one.
+
+- **Fastest** is a query of the one table whose other conditions compare its
+  columns with constants (`price < 100`, `kind IN ('a', 'b')`). With a
+  function, a cast or a subquery beside the search, or a join, the found
+  rows are first copied, with their vectors. Index the column the policy
+  compares.
+- **Scores count hidden rows a little.** How rare a word is, and how long a
+  text usually is, are figures of the whole table, as are the words that
+  typing errors are corrected to and unfinished words completed with. A
+  role sees no row and no text it may not, but the score of its own rows
+  can move when rows it does not see change. Where that matters, give each
+  tenant a table or a partition of its own.
+- A search is refused, with `0A000`, over rows that come without the
+  column's search data: a `WITH` query, or a view or derived table that
+  joins, groups, makes distinct or renames the column. Put the search inside
+  it. A view or derived table that is the rows of one table can be searched,
+  and so can a partitioned table.
 
 ## Clients
 

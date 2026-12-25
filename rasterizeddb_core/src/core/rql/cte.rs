@@ -5721,6 +5721,13 @@ async fn materialize_derived_inner(
         let inner = crate::core::rql::unread_columns::limited(&inner, "__rdb_item", &reader).unwrap_or(inner);
         // A copy of whole rows carries the hidden columns read by name.
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
+        // And, for a search over its rows, what the search reads beside each
+        // column: its lexemes and its vector. Named by the statement around
+        // it: a search the derived table makes itself needs none out here.
+        let inner = match crate::core::search::sql::named_companions(&current[..start], &current[end..]) {
+            named if named.is_empty() => inner,
+            named => crate::core::search::sql::carrying(&inner, &named, database).unwrap_or(inner),
+        };
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
             let (names, _) = crate::core::rql::count_over_derived::past_column_list(&current[end..]);

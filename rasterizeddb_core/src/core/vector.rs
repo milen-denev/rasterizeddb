@@ -114,6 +114,11 @@ pub struct NearestKeep {
     pub index_top: bool,
     /// How many times `cap` rows the indexes are asked for.
     pub top_factor: usize,
+    /// The search is the clause's only condition.
+    pub alone: bool,
+    /// Every row the search finds is wanted, not the nearest few of its
+    /// meaning side: the last resort of a page left short.
+    pub every: bool,
     /// Set by the read when those slots left out rows that match: an
     /// answer short of `cap` is then asked of the rows.
     pub top_cut: std::sync::atomic::AtomicBool,
@@ -135,6 +140,15 @@ pub fn nearest_scope<F: std::future::Future>(
 /// around.
 pub(crate) fn nearest_in_scope() -> Option<std::sync::Arc<NearestKeep>> {
     NEAREST.try_with(|k| k.clone()).ok().flatten()
+}
+
+/// Whether this read's rows are a page's proposals, or its last resort
+/// ([`NearestKeep::every`]). The query cache then has no part in it: kept
+/// as the clause's answer, the few rows proposed for a page were every
+/// later `count(*)`'s answer too, and the wider reads of a short page were
+/// answered with the same few.
+pub(crate) fn proposed_in_scope() -> bool {
+    NEAREST.try_with(|k| k.as_ref().is_some_and(|k| k.index_top || k.every)).unwrap_or(false)
 }
 
 /// The hint in scope if it is for this read: this clause. The scope is one

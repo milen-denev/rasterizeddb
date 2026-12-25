@@ -785,11 +785,11 @@ fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qua
     Ok(format!("{own} IN (SELECT {} FROM {} WHERE {pred})", read.join(", "), quote(&r.name)))
 }
 
-/// For a query `SELECT … FROM t [alias] … FOR UPDATE`, the tokens `query`
-/// of `stmt`, that reads the relation `r` (at token `at`) and no other: the
-/// name its columns go by, where its `WHERE`'s condition begins, and where
-/// the `WHERE` ends or would. `None` when it reads another beside it.
-fn lone_locked_relation(
+/// For a query `SELECT … FROM t [alias] …`, the tokens `query` of `stmt`,
+/// that reads the relation `r` (at token `at`) and no other: the name its
+/// columns go by, where its `WHERE`'s condition begins, and where the
+/// `WHERE` ends or would. `None` when it reads another beside it.
+fn lone_relation(
     stmt: &str,
     toks: &[crate::core::rql::lock_set::Tok<'_>],
     spans: &[std::ops::Range<usize>],
@@ -798,8 +798,6 @@ fn lone_locked_relation(
     r: &crate::core::rql::lock_set::RelationRef,
 ) -> Option<(String, Option<usize>, usize)> {
     use crate::core::rql::lock_set::{find_at_depth, is_kw, Tok};
-    const ENDS: [&str; 11] =
-        ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
     let from = find_at_depth(toks, query.clone(), |i| {
         is_kw(&toks[i], "FROM") && !(i > 0 && is_kw(&toks[i - 1], "DISTINCT"))
     })?;
@@ -807,7 +805,7 @@ fn lone_locked_relation(
         return None;
     }
     let next = spans.partition_point(|s| s.start < r.span.end);
-    let end = find_at_depth(toks, next..query.end, |i| ENDS.iter().any(|kw| is_kw(&toks[i], kw)))?;
+    let end = find_at_depth(toks, next..query.end, |i| ENDS.iter().any(|kw| is_kw(&toks[i], kw))).unwrap_or(query.end);
     let condition = find_at_depth(toks, next..end, |i| is_kw(&toks[i], "WHERE"));
     let alias = match &toks[next..condition.unwrap_or(end)] {
         [] => crate::core::rql::views::quote_ident(&r.name),
@@ -815,7 +813,85 @@ fn lone_locked_relation(
         [as_kw, Tok::Word { .. }] if is_kw(as_kw, "AS") => stmt[spans[next + 1].clone()].to_string(),
         _ => return None,
     };
-    Some((alias, condition.map(|w| spans[w].end), spans[end].start))
+    // A query to the statement's end, or to the parenthesis around it, ends
+    // with its last token (a comment may follow it).
+    let ends = if end < query.end { spans[end].start } else { spans[end - 1].end };
+    Some((alias, condition.map(|w| spans[w].end), ends))
+}
+
+/// The words that end a query's `WHERE`.
+const ENDS: [&str; 11] =
+    ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+
+/// How the policies of a table that `search(...)` reads are put into its
+/// query ([`held_search`]).
+enum HeldSearch {
+    /// In the query's own `WHERE`, ahead of its conditions: the name the
+    /// table's columns go by, where the conditions begin and end.
+    Beside { alias: String, from: usize, to: usize },
+    /// In a derived table, as for any other read, which this condition of
+    /// the query holds as well.
+    Within(String),
+}
+
+/// How the read of `r` (token `at` of `stmt`), a table with `search_text`
+/// columns held to policies, is written when its query searches it.
+///
+/// A derived table's rows are the visible columns of a table, copied: a
+/// search over them has no index to find rows by, and has to read every row
+/// the policies let through. So the search is asked of the table itself:
+///
+/// - of a query of this table alone whose every other condition is a plain
+///   comparison (`search::sql::held_conditions`), the policies join the
+///   query's own `WHERE`. No condition there can say anything of a hidden
+///   row: the search and the comparisons call nothing of the statement's
+///   and raise nothing, whatever the order they are asked in, and what the
+///   query selects, sorts, groups and marks is worked out for the rows the
+///   whole `WHERE` kept;
+/// - of any other query that makes every row meet the search, the derived
+///   table is held to the policies and to the search, and the query's own
+///   conditions are asked of its rows, as without a search.
+///
+/// `None`: the plain derived table, whose rows are given what a search
+/// reads (`cte::materialize_derived`).
+fn held_search(
+    ctx: &Context,
+    stmt: &str,
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    query: std::ops::Range<usize>,
+    at: usize,
+    r: &crate::core::rql::lock_set::RelationRef,
+    label: &str,
+    inline: bool,
+) -> Option<HeldSearch> {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw};
+    let view = ctx.database.schema_view(&r.name)?;
+    let next = spans.partition_point(|s| s.start < r.span.end);
+    // The one `SELECT` of a `UNION` the read stands in.
+    const COMBINES: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
+    let combines = |i: usize| COMBINES.iter().any(|kw| is_kw(&toks[i], kw));
+    let mut query = query;
+    while let Some(i) = find_at_depth(toks, query.start..at, combines) {
+        query.start = i + 1;
+    }
+    query.end = find_at_depth(toks, at..query.end, combines).unwrap_or(query.end);
+    // The `WHERE` of the read's own `SELECT`: one past another query's
+    // beginning (`UNION`) is not it.
+    let condition = find_at_depth(toks, next..query.end, |i| is_kw(&toks[i], "WHERE") || ENDS.iter().any(|kw| is_kw(&toks[i], kw)))
+        .filter(|&i| is_kw(&toks[i], "WHERE"))?;
+    // `INSERT … SELECT … RETURNING`, `… ON CONFLICT`: what follows makes the
+    // last condition none of those read below, and the plain form is used.
+    let end = find_at_depth(toks, condition + 1..query.end, |i| ENDS.iter().any(|kw| is_kw(&toks[i], kw))).unwrap_or(query.end);
+    let lone = lone_relation(stmt, toks, spans, query.clone(), at, r);
+    let held = crate::core::search::sql::held_conditions(stmt, toks, spans, condition + 1..end, label, lone.is_some(), view.schema());
+    let search = held.search?;
+    // A subquery of the select list may be worked out ahead of the `WHERE`.
+    let one_query = toks[query].iter().filter(|t| is_kw(t, "SELECT")).count() == 1;
+    match lone {
+        Some((alias, Some(from), to)) if inline && one_query && held.plain => Some(HeldSearch::Beside { alias, from, to }),
+        _ => Some(HeldSearch::Within(search)),
+    }
 }
 
 /// Refuses the locking query `query` of `table` where a subquery of its own
@@ -1797,6 +1873,8 @@ fn rewrite_within(
     let mut checks: Vec<RowChecks> = Vec::new();
     // The tables written, which are written again by their bare names.
     let mut targets: Vec<String> = Vec::new();
+    // Written by the rewrite of `search(...)`, before this one.
+    let searches = stmt.contains(crate::core::search::MATCH_FUNCTION);
     // The items a reference to a held table's name reads.
     let mut shadowing: Vec<usize> = Vec::new();
     // What the queries group by besides, where a table became a derived one.
@@ -1845,7 +1923,7 @@ fn rewrite_within(
                         ..r.clone()
                     };
                     let whole_query = query.clone();
-                    let Some((alias, condition, end)) = lone_locked_relation(stmt, &toks, &spans, query, whole.toks.start, &read) else {
+                    let Some((alias, condition, end)) = lone_relation(stmt, &toks, &spans, query, whole.toks.start, &read) else {
                         return Err((
                             "0A000",
                             format!(
@@ -1926,7 +2004,7 @@ fn rewrite_within(
             // not locked, and a lock that takes nothing hands every session
             // the same rows.
             let whole_query = query.clone();
-            let Some((alias, condition, end)) = lone_locked_relation(stmt, &toks, &spans, query, at, r) else {
+            let Some((alias, condition, end)) = lone_relation(stmt, &toks, &spans, query, at, r) else {
                 return Err((
                     "0A000",
                     format!("a locking clause on table {} with row-level security is supported only in a query that reads it alone", r.name),
@@ -1959,7 +2037,23 @@ fn rewrite_within(
                 pred = format!("{pred} AND {}", policy(seat, &governed, &r.name, "UPDATE", false, Only::All)?);
             }
             let quoted = quote_ident(&r.name);
-            let derived = format!("(SELECT * FROM {quoted} WHERE {pred})");
+            let mut held = String::new();
+            if searches {
+                // Inside the query's own `WHERE`, a subquery of the policy
+                // would make it a join of its own.
+                let inline = !was_locked && !crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT");
+                match held_search(ctx, stmt, &toks, &spans, query, at, r, &label, inline) {
+                    Some(HeldSearch::Beside { alias, from, to }) => {
+                        let pred = own_rows(ctx, r, &alias, pred)?;
+                        replaced.push((from..from, format!(" {pred} AND (")));
+                        replaced.push((to..to, ") ".to_string()));
+                        continue;
+                    }
+                    Some(HeldSearch::Within(search)) => held = format!(" AND {search}"),
+                    None => {}
+                }
+            }
+            let derived = format!("(SELECT * FROM {quoted} WHERE {pred}{held})");
             replaced.push((r.span.clone(), if r.aliased { derived } else { format!("{derived} AS {quoted}") }));
             grouped.extend(grouped_whole(ctx, stmt, &toks, &spans, at, next, &r.name));
             continue;

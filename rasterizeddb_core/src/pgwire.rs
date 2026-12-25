@@ -158,6 +158,8 @@ mod column_right_tests;
 mod literal_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
+#[cfg(all(test, feature = "search", not(feature = "enable_long_row")))]
+mod search_held_tests;
 #[cfg(all(test, feature = "vector"))]
 mod vector_recall_tests;
 #[cfg(all(test, feature = "vector"))]

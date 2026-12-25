@@ -42018,21 +42018,22 @@ async fn execute_query_rows_body(
                 .and_then(|limit| usize::try_from(limit.saturating_add(offset)).ok())
                 .filter(|cap| *cap > 0 && *cap <= 100_000)
                 .map(|cap| {
+                    // The indexes propose rows the search finds: every row
+                    // of the answer is one only while the search is a
+                    // condition of the clause that all its rows meet.
+                    let search = if *descending { crate::core::search::sql::search_condition(&query_row.where_clause) } else { None };
                     std::sync::Arc::new(crate::core::vector::NearestKeep {
                         where_clause: query_row.where_clause.as_str().into(),
                         key: key.clone(),
                         schema: slot_schema.to_vec(),
                         cap,
                         ties: !rest.is_empty(),
-                        // The indexes propose rows the search finds: every
-                        // row of the answer is one only while the search is
-                        // a conjunct of the clause, which a clause with no
-                        // `OR` and no `NOT` is known to be.
-                        index_top: *descending
-                            && !crate::core::search::sql::has_or_or_not(&query_row.where_clause),
+                        index_top: search.is_some(),
                         // Another condition turns some of them away:
                         // more are asked for at once.
-                        top_factor: if crate::core::search::sql::has_and(&query_row.where_clause) { 16 } else { 4 },
+                        top_factor: if search == Some(true) { 4 } else { 16 },
+                        alone: search == Some(true),
+                        every: false,
                         top_cut: std::sync::atomic::AtomicBool::new(false),
                     })
                 })
@@ -42121,6 +42122,8 @@ async fn execute_query_rows_body(
                             ties: k.ties,
                             index_top: false,
                             top_factor: 0,
+                            alone: false,
+                            every: false,
                             top_cut: std::sync::atomic::AtomicBool::new(false),
                         })
                     });
@@ -42141,7 +42144,8 @@ async fn execute_query_rows_body(
             {
                 // Twelve times as many first: another condition that keeps
                 // one row in twenty still fills the page from them. Then
-                // the rows.
+                // every row the search finds and the others keep, each
+                // read and scored: a page is short only when no more match.
                 for factor in [48usize, 0] {
                     if factor == 0 {
                         SEARCH_TOP_RESCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -42156,6 +42160,8 @@ async fn execute_query_rows_body(
                         ties: top.ties,
                         index_top: factor != 0,
                         top_factor: factor,
+                        alone: top.alone,
+                        every: factor == 0,
                         top_cut: std::sync::atomic::AtomicBool::new(false),
                     });
                     scanned = crate::core::vector::nearest_scope(Some(keep.clone()), crate::core::row::shaped::scope(shaped_by_scan.clone(), source.query_bytes_reporting(
