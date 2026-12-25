@@ -223,9 +223,8 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
     // and its text has no offset.
     if field.db_type == DbType::DATETIME && !text.eq_ignore_ascii_case("NULL") {
         let bare = crate::core::rql::column_default::strip_redundant_cast(text);
-        let unquoted = bare.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(bare);
         let ty = field.literal_type();
-        if let Some(us) = crate::core::value_codec::encode_literal(&ty, unquoted)
+        if let Some(us) = crate::core::value_codec::encode_written_literal(&ty, bare)
             .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
             .map(i64::from_le_bytes)
         {
