@@ -184,3 +184,26 @@ async fn a_void_function_gives_its_one_value() {
     .await;
 }
 
+/// `pg_prepared_statements`: what the session's `PREPARE`s made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prepared_statements_are_listed() {
+    agree(&[
+        ("create table t (id int primary key, a numeric, b text)", &[]),
+        ("insert into t values (1, 1, 'x')", &[]),
+        ("prepare pp (int, varchar) as select id, a, b from t where id = $1 and b = $2", &[]),
+        ("prepare p2 as select id from t", &[]),
+        ("prepare p3 as delete from t where id = 7", &[]),
+        ("select name, parameter_types, result_types, from_sql from pg_prepared_statements order by name", &["p2,{},{integer},t", "p3,{},NULL,t", "pp,{integer,\"character varying\"},{integer,numeric,text},t"]),
+        ("select name, position('select id, a, b' in statement) > 0 as here from pg_catalog.pg_prepared_statements where name = 'pp'", &["pp,t"]),
+        ("execute p2", &["1"]),
+        ("execute pp (1, 'x')", &["1,1,x"]),
+        ("select name, generic_plans, custom_plans from pg_prepared_statements where from_sql order by name", &["p2,1,0", "p3,0,0", "pp,0,1"]),
+        ("select count(*) from pg_prepared_statements where prepare_time <= clock_timestamp()", &["3"]),
+        ("deallocate pp", &[]),
+        ("select p.name from pg_prepared_statements p order by p.name", &["p2", "p3"]),
+        ("deallocate all", &[]),
+        ("select count(*) from pg_prepared_statements", &["0"]),
+    ])
+    .await;
+}
+

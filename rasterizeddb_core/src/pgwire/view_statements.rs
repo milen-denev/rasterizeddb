@@ -653,7 +653,7 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
-    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
+    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None, made: None };
     if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
         return fail_statement(state, stream, code, &message).await;
     }

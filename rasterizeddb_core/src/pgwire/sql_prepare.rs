@@ -16,6 +16,94 @@ pub(crate) struct Prepared {
     pub body: std::sync::Arc<str>,
     /// Its place among what the session keeps, where that is counted.
     pub _kept: Option<std::sync::Arc<crate::core::kept::Kept>>,
+    /// What `pg_prepared_statements` tells of it; `None` for one no `PREPARE`
+    /// made.
+    pub made: Option<Made>,
+}
+
+/// How and when a `PREPARE` made its statement.
+#[derive(Debug, Clone)]
+pub(crate) struct Made {
+    /// The `PREPARE`'s text before the statement, and after it.
+    around: (Box<str>, Box<str>),
+    at: std::time::SystemTime,
+    pub runs: u64,
+}
+
+impl Made {
+    /// Of `sent`, a `PREPARE` of `body`.
+    pub(super) fn now(sent: &str, body: &str) -> Self {
+        let (before, after) = sent.rfind(body).map_or((sent, ""), |at| (&sent[..at], &sent[at + body.len()..]));
+        Made { around: (before.trim_start().into(), after.trim_end().into()), at: std::time::SystemTime::now(), runs: 0 }
+    }
+}
+
+/// A row of `pg_prepared_statements`.
+#[derive(Debug, Clone)]
+pub(crate) struct Listed {
+    pub name: String,
+    pub statement: String,
+    pub made: std::time::SystemTime,
+    pub parameters: Vec<String>,
+    /// `None` for a statement that gives no rows.
+    pub results: Option<Vec<String>>,
+    pub from_sql: bool,
+    /// The runs of a plan for any values, and of one for the values given.
+    pub plans: (u64, u64),
+}
+
+/// The session's prepared statements: `PREPARE`'s and the protocol's, but for
+/// its unnamed one.
+pub(super) async fn listed(database: &std::sync::Arc<super::Database>, state: &super::SessionState) -> Vec<Listed> {
+    use crate::core::rql::catalog_model::{regtype_name, type_oid_by_name};
+    // (PostgreSQL makes a plan for the values five times first, and none for
+    // a statement without any.)
+    let plans = |parameters: usize, runs: u64| if parameters == 0 { (runs, 0) } else { (runs.saturating_sub(5), runs.min(5)) };
+    let mut found: Vec<(Listed, String)> = Vec::new();
+    for (name, prepared) in &state.sql_prepared {
+        let Some(made) = &prepared.made else { continue };
+        let declared: Vec<i32> = prepared.types.iter().map(|ty| i32::try_from(type_oid_by_name(ty)).unwrap_or(0)).collect();
+        let parameters = super::parameter_types(database, &prepared.body, &declared).into_iter().enumerate().map(|(n, oid)| {
+            // (A type of the database's own by the name it was declared with.)
+            prepared.types.get(n).filter(|_| declared[n] == 0).cloned().unwrap_or_else(|| regtype_name(oid.into()))
+        });
+        let parameters: Vec<String> = parameters.collect();
+        let one = Listed {
+            name: name.clone(),
+            statement: format!("{}{}{}", made.around.0, prepared.body, made.around.1),
+            made: made.at,
+            plans: plans(parameters.len(), made.runs),
+            parameters,
+            results: None,
+            from_sql: true,
+        };
+        found.push((one, prepared.body.to_string()));
+    }
+    for (name, info) in state.statements.iter().filter(|(name, _)| !name.is_empty() && !name.starts_with('\0')) {
+        let oids = match &info.inferred_oids {
+            Some(oids) => oids.clone(),
+            None => super::parameter_types(database, &info.sql, &info.param_oids),
+        };
+        let one = Listed {
+            name: name.clone(),
+            statement: info.sql.to_string(),
+            made: info.made,
+            parameters: oids.into_iter().map(|oid| regtype_name(oid.into())).collect(),
+            results: None,
+            from_sql: false,
+            plans: (0, 0),
+        };
+        found.push((one, info.sql.to_string()));
+    }
+    let mut all = Vec::with_capacity(found.len());
+    for (mut one, body) in found {
+        if let Ok(Some((fields, _))) = Box::pin(super::describe_in_session(database, state, &body)).await {
+            one.results = Some(fields.iter().map(|(_, ty)| regtype_name(ty.pg_oid().into())).collect());
+        }
+        all.push(one);
+    }
+    all.sort_by(|a, b| a.made.cmp(&b.made).then_with(|| a.name.cmp(&b.name)));
+    all
 }
 
 /// What a statement of this family asks for.
@@ -229,6 +317,7 @@ mod tests {
             types: vec!["bigint".into(), "bigint".into(), "bigint".into()],
             body: "SELECT id FROM t WHERE n < $1 ORDER BY id LIMIT $2 OFFSET $3".into(),
             _kept: None,
+            made: None,
         };
         assert_eq!(
             bind("p", &p, &["5".into(), "8".into(), "2".into()]).unwrap(),
@@ -240,7 +329,7 @@ mod tests {
             "SELECT id FROM t WHERE n < CAST(5 AS bigint) ORDER BY id LIMIT CAST('8' AS bigint) OFFSET 2"
         );
         // A column whose name ends in "limit" is not the keyword.
-        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into(), _kept: None };
+        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into(), _kept: None, made: None };
         assert_eq!(after_row_count_keyword("WHERE ratelimit "), false);
         assert_eq!(bind("q", &q, &["3".into()]).unwrap(), "SELECT * FROM t WHERE ratelimit = CAST(3 AS int)");
     }
@@ -301,18 +390,18 @@ mod tests {
 
     #[test]
     fn arguments_go_in_for_their_parameters() {
-        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into(), _kept: None };
+        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into(), _kept: None, made: None };
         assert_eq!(bind("p", &p, &["4".into(), "'x'".into()]).unwrap(), "SELECT CAST(4 AS int) + 1, '$1', 'x'");
         // A string for a text parameter goes in as written, so an operand
         // that reads a literal (a JSON key) takes it; anything else is cast.
-        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into(), _kept: None };
+        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into(), _kept: None, made: None };
         assert_eq!(
             bind("k", &key, &["'0'".into(), "'abc'".into()]).unwrap(),
             "SELECT d -> '0' ->> 'k', CAST('abc' AS varchar(2))"
         );
         assert_eq!(bind("k", &key, &["upper('a')".into(), "'x'".into()]).unwrap(), "SELECT d -> CAST(upper('a') AS text) ->> 'k', CAST('x' AS varchar(2))");
         assert_eq!(bind("p", &p, &["4".into()]).unwrap_err().0, "42601");
-        let untyped = Prepared { types: vec![], body: "SELECT $2".into(), _kept: None };
+        let untyped = Prepared { types: vec![], body: "SELECT $2".into(), _kept: None, made: None };
         assert_eq!(bind("u", &untyped, &["1".into()]).unwrap_err().0, "42P02");
     }
 }

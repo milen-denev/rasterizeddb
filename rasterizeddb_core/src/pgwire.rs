@@ -4578,6 +4578,8 @@ struct SessionState {
     definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
+    /// What the statement that runs reads of `pg_prepared_statements`.
+    prepared_listed: Vec<sql_prepare::Listed>,
     /// Counts the changes to them.
     prepared_changes: u64,
     /// What the gateway of this session was told it holds, where the gateway
@@ -5252,6 +5254,7 @@ impl SessionState {
             settings_undo: None,
             definer_caller: None,
             sql_prepared: HashMap::new(),
+            prepared_listed: Vec::new(),
             prepared_changes: 0,
             #[cfg(feature = "sharding")]
             gateway_told: None,
@@ -5643,6 +5646,8 @@ struct StatementInfo {
     text_slots: Option<(u64, Box<[i32]>)>,
     /// Its place among what the session keeps, where that is counted.
     kept: Option<crate::core::kept::Kept>,
+    /// When it was parsed (`pg_prepared_statements`).
+    made: std::time::SystemTime,
 }
 
 impl StatementInfo {
@@ -5977,6 +5982,7 @@ where
         Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
     };
     let mut info = StatementInfo {
+        made: std::time::SystemTime::now(),
         described: None,
         shape_refused: false,
         undescribed: false,
@@ -16002,7 +16008,7 @@ where
     // `PREPARE`, `EXECUTE`, `DEALLOCATE` (`sql_prepare`): before any
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
-        return run_sql_prepare(database, state, stream, parsed, result_formats, omit_description).await;
+        return run_sql_prepare(database, state, stream, stmt, parsed, result_formats, omit_description).await;
     }
     // `EXPLAIN EXECUTE p(1)` is an `EXPLAIN` of what `p` runs with it.
     if let Some((explain, execute)) = sql_prepare::explained(stmt) {
@@ -16548,6 +16554,9 @@ where
     // session, as literals (`session_values`).
     // The ACL only for a statement that asks about privileges.
     let rights = rights_asked(database, state, stmt).await;
+    if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_prepared_statements") {
+        state.prepared_listed = Box::pin(sql_prepare::listed(database, state)).await;
+    }
     let with_session = match session_rewrite(state, stmt, rights.as_ref(), database) {
         Ok(text) => text,
         Err((code, message)) => {
@@ -16555,6 +16564,7 @@ where
             return Ok(());
         }
     };
+    state.prepared_listed = Vec::new();
     // A privilege answer is baked in as TRUE or FALSE, and a GRANT changes
     // it: no parse of this text is learned for the original's sake.
     if rights.is_some() && with_session.is_some() {
@@ -23869,6 +23879,11 @@ fn set_config_call(stmt: &str) -> Option<(String, String, bool)> {
     Some((name, text(value)?, local))
 }
 
+/// The types of the parameters of `sql`, of which `declared` are told.
+fn parameter_types(database: &Database, sql: &str, declared: &[i32]) -> Vec<i32> {
+    param_infer::infer(database, sql, declared, &[])
+}
+
 /// The statement `EXECUTE name(args)` runs.
 fn bound_statement(state: &SessionState, name: &str, args: &[String]) -> Result<String, (&'static str, String)> {
     match state.sql_prepared.get(name) {
@@ -23882,6 +23897,7 @@ async fn run_sql_prepare<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
+    sent: &str,
     parsed: Result<sql_prepare::SqlPrepare, String>,
     result_formats: &[i16],
     omit_description: bool,
@@ -23901,12 +23917,13 @@ where
             }
             let text = body.len() + types.iter().map(String::len).sum::<usize>();
             let bytes = crate::core::kept::statement_bytes(text, types.len());
+            let made = Some(sql_prepare::Made::now(sent, &body));
             let body = state.kept.text(&state.database_name, &body);
             let kept = match state.kept.keep_statement(&state.database_name, bytes, true, Some(&body)) {
                 Ok(kept) => kept.map(StdArc::new),
                 Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
             };
-            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body, _kept: kept });
+            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body, _kept: kept, made });
             state.prepared_changes += 1;
             send_command_complete(stream, "PREPARE").await
         }
@@ -23943,6 +23960,9 @@ where
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
+            if let Some(made) = state.sql_prepared.get_mut(&name).and_then(|prepared| prepared.made.as_mut()) {
+                made.runs += 1;
+            }
             // A gateway sees the `EXECUTE` alone, and takes it to its home shard.
             #[cfg(feature = "sharding")]
             if let Some((code, message)) = one_shard::refusal(database, state, &text).await {
@@ -24133,6 +24153,10 @@ fn session_rewrite(
         all.extend(cursors::portals_listed(state));
         all
     };
+    let prepared = || {
+        crate::core::rql::prepared::note_rewritten();
+        state.prepared_listed.clone()
+    };
     session_values::rewrite(
         sql,
         &session_values::Session {
@@ -24150,6 +24174,7 @@ fn session_rewrite(
             xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
             cursors: &cursors,
+            prepared: &prepared,
             runs: true,
         },
     )
