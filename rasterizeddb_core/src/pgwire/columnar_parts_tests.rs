@@ -560,6 +560,91 @@ async fn a_continuous_view_is_ready_soon_after_a_start() {
     close(db, s, &path);
 }
 
+/// Two nodes that are sent each other's statements both run the job: a view
+/// has a partition's rows once on each, also those kept of one the retention
+/// drops on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuous_view_counts_once_on_each_of_two_nodes() {
+    use super::declared_partition_statements::analytics::pass_now;
+    use crate::replication::config::{PeerConfig, ReplicationConfig, SyncMode};
+    use std::time::Duration;
+    async fn until(db: &Arc<Database>, sql: &str, want: &str) {
+        let mut got = Err(String::new());
+        for _ in 0..400 {
+            // (The table may not be there yet.)
+            let mut s = session(db);
+            got = send(db, &mut s, sql).await.map(|_| String::new());
+            if got.is_ok() {
+                got = Ok(lines(db, &mut s, sql).await);
+            }
+            if got.as_deref() == Ok(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{sql}: {got:?}, not {want}");
+    }
+    let bound = [crate::replication::test_support::listener(), crate::replication::test_support::listener()];
+    let ports = [bound[0].1, bound[1].1];
+    let mut nodes = Vec::new();
+    for (at, (socket, port)) in bound.into_iter().enumerate() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let config = ReplicationConfig {
+            node_id: at as u64 + 1,
+            listen_port: port,
+            listen_addr: "127.0.0.1".to_string(),
+            sync_mode: SyncMode::Async,
+            reconnect_base: Duration::from_millis(25),
+            reconnect_max: Duration::from_millis(200),
+            peers: vec![PeerConfig::new("other", format!("127.0.0.1:{}", ports[1 - at]))],
+            ..Default::default()
+        };
+        db.replication.set_config(config).unwrap();
+        db.replication.serve_on(socket);
+        Database::start_replication(db.clone()).unwrap();
+        nodes.push(db);
+    }
+    let mut s = session(&nodes[0]);
+    ok(&nodes[0], &mut s, "CREATE ANALYTICS TABLE tw (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')").await;
+    ok(
+        &nodes[0],
+        &mut s,
+        "CREATE MATERIALIZED VIEW tw_v WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, count(*) AS n, sum(v) AS total FROM tw GROUP BY 1",
+    )
+    .await;
+    ok(&nodes[0], &mut s, "INSERT INTO tw VALUES ('2026-01-01 05:00+00', 1), ('2026-01-01 06:00+00', 2), ('2026-01-02 05:00+00', 4)").await;
+    let read = "SELECT d::date, n, total FROM tw_v ORDER BY 1";
+    let right = "2026-01-01|2|3 2026-01-02|1|4";
+    for db in &nodes {
+        until(db, "SELECT count(*) FROM tw", "3").await;
+        until(db, read, right).await;
+    }
+    // Written last on both, so that whatever a job sent has come before it.
+    let mut marks = 0;
+    for retention in [false, true] {
+        if retention {
+            ok(&nodes[0], &mut s, "ALTER TABLE tw SET (retention = '1 day')").await;
+            until(&nodes[1], "SELECT count(*) FROM pg_rdb_analytics_tables WHERE retention IS NOT NULL", "1").await;
+        }
+        for _ in 0..3 {
+            tokio::join!(pass_now(&nodes[0]), pass_now(&nodes[1]));
+        }
+        marks += 1;
+        for (at, db) in nodes.iter().enumerate() {
+            let mut s = session(db);
+            ok(db, &mut s, &format!("CREATE TABLE tw_mark_{marks}_{at} (id INT PRIMARY KEY)")).await;
+        }
+        for (at, db) in nodes.iter().enumerate() {
+            until(db, &format!("SELECT count(*) FROM tw_mark_{marks}_{}", 1 - at), "0").await;
+            until(db, "SELECT count(*) FROM tw", if retention { "0" } else { "3" }).await;
+            until(db, read, right).await;
+        }
+    }
+    for db in &nodes {
+        db.replication.set_active(false);
+    }
+}
+
 /// A column-only partition's rows are in its row groups, not in its row
 /// files: the figures and the automatic interval go by them.
 #[tokio::test(flavor = "multi_thread")]
