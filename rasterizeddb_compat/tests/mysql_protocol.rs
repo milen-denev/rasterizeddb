@@ -2357,12 +2357,13 @@ async fn mysql_point_reads_take_the_express_lane() {
     }
 }
 
-/// Whether the session with this `CONNECTION_ID()` is there, asked over
-/// PostgreSQL. By its id: the list has every session of the process, and so
-/// those of the tests that run beside.
-async fn has_session(pg: &tokio_postgres::Client, id: i64) -> bool {
+/// Whether the session with this `pg_backend_pid()` is there, asked over
+/// PostgreSQL. By its pid: the list has every session of the process, and so
+/// those of the tests that run beside. `CONNECTION_ID()` is another number,
+/// counted for the MySQL sessions alone.
+async fn has_session(pg: &tokio_postgres::Client, pid: i32) -> bool {
     let rows = pg.query("SELECT pid FROM pg_stat_activity", &[]).await.unwrap();
-    rows.iter().any(|r| i64::from(r.get::<_, i32>(0)) == id)
+    rows.iter().any(|r| r.get::<_, i32>(0) == pid)
 }
 
 async fn postgres(s: &Servers) -> tokio_postgres::Client {
@@ -2438,13 +2439,13 @@ async fn mysql_call_ends_with_a_kill_and_with_its_client() {
         c.close().await.unwrap();
 
         let mut c = mysql(&s).await;
-        let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut c).await.unwrap();
         let call = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()")));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(500), call).await.is_err(), "it runs");
-        assert!(has_session(&pg, id).await, "its session is there");
+        assert!(has_session(&pg, pid).await, "its session is there");
         drop(c);
         let since = std::time::Instant::now();
-        while has_session(&pg, id).await {
+        while has_session(&pg, pid).await {
             assert!(since.elapsed() < wait, "{name} runs on without its client");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
