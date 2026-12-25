@@ -141,6 +141,10 @@ pub enum Expr {
         whens: Vec<(Cond, Expr)>,
         otherwise: Option<Box<Expr>>,
     },
+    /// A `CASE` with a branch for each of many keys, all casts to one type,
+    /// found by the key the row holds (`rql::joined_values`). Never parsed
+    /// from a statement's own text.
+    ByKey(std::sync::Arc<crate::core::rql::joined_values::ByKey>),
     /// `expr::type` — a change of type, not of value.
     Cast(Box<Expr>, DbType),
     /// `expr::numeric(p, s)`: the value — a `Cast` to `NUMERIC` — rounded to
@@ -5205,6 +5209,7 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
         Expr::Case { whens, otherwise } => {
             common_timestamp(whens.iter().map(|(_, e)| e).chain(otherwise.iter().map(|b| b.as_ref())))
         }
+        Expr::ByKey(values) => common_timestamp(std::iter::once(values.sample())),
         _ => false,
     }
 }
@@ -5596,6 +5601,13 @@ pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
                     walk(other, out);
                 }
             }
+            Expr::ByKey(values) => {
+                for field in values.reads() {
+                    if !out.iter().any(|f| f.name == field.name) {
+                        out.push(field.clone());
+                    }
+                }
+            }
         }
     }
     let mut out = Vec::new();
@@ -5788,6 +5800,7 @@ pub fn static_type(expr: &Expr) -> DbType {
             )
             .0
         }
+        Expr::ByKey(values) => common_type(std::iter::once(values.sample())).0,
         // Mirrors `arith`: a float on either side makes the result a float,
         // then a NUMERIC on either side a NUMERIC, and everything else is
         // done in i64.
@@ -8644,6 +8657,7 @@ pub(crate) fn pg_numeric(
                 None => Some(None),
             }
         }
+        Expr::ByKey(values) => return pg_numeric(values.of(row, schema)?, row, schema),
         // NULLs ignored, NULL only when every one is. Of equal values the
         // first is kept, scale and all.
         Expr::Least(args) | Expr::Greatest(args) => {
@@ -8891,8 +8905,9 @@ pub(crate) fn take_check_uncertainty() -> Option<String> {
 /// Whether `expr` holds a `NUMERIC` product, quotient or remainder, whose
 /// value the engine's nine places can cut ([`pg_numeric`] computes it
 /// exactly). Decided once per condition ([`Condition::wide`]).
-fn numeric_product_or_quotient(expr: &Expr) -> bool {
+pub(super) fn numeric_product_or_quotient(expr: &Expr) -> bool {
     match expr {
+        Expr::ByKey(values) => values.product,
         Expr::Arith(a, op, b) => {
             (matches!(op, ArithOp::Mul | ArithOp::Div | ArithOp::Rem) && static_type(expr) == DbType::DECIMAL)
                 || numeric_product_or_quotient(a)
@@ -8927,7 +8942,7 @@ fn numeric_product_or_quotient(expr: &Expr) -> bool {
 /// Asked per row (a comparison, an output item), so it walks the tree and
 /// allocates nothing: collecting `columns_of` cloned every field it met,
 /// which cost 2–7% of the instructions of `a * 1.1` over 60k rows.
-fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
+pub(super) fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
     let _ = schema;
     fn wide_cond(cond: &Cond) -> bool {
         crate::core::stack_limit::must();
@@ -8953,6 +8968,7 @@ fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
                 whens.iter().any(|(c, r)| wide_cond(c) || wide(r)) || otherwise.as_deref().is_some_and(wide)
             }
             Expr::Truth(cond) => wide_cond(cond),
+            Expr::ByKey(values) => values.wide,
         }
     }
     wide(expr)
@@ -9057,6 +9073,7 @@ fn exact_numeric(
                 None => Some(None),
             }
         }
+        Expr::ByKey(values) => return exact_numeric(values.of(row, schema)?, row, schema, places),
         // NULLs ignored, NULL only when every one is, as PostgreSQL has it.
         Expr::Least(args) | Expr::Greatest(args) => {
             let greatest = matches!(expr, Expr::Greatest(_));
@@ -10466,7 +10483,7 @@ fn json_text_of_all<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
     any
 }
 
-fn column_value(field: &SchemaField, row: &Row, schema: &[SchemaField]) -> Value {
+pub(super) fn column_value(field: &SchemaField, row: &Row, schema: &[SchemaField]) -> Value {
     // The schema is searched in place. This used to clone it into a SmallVec
     // first — every field and every field's name, once per column reference
     // per row — only to satisfy `flag_field`'s parameter type.
@@ -11773,6 +11790,10 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 None => Value::Null,
             }
         }
+        Expr::ByKey(values) => {
+            let result = values.of(row, schema)?;
+            return to_common_type(expr, in_zone_of(expr, result, eval(result, row, schema)?)?);
+        }
         // A `timestamp` (without time zone) value cast to text is its
         // wall-clock time with no offset (`yields_timestamp`); a
         // `timestamptz` value's has `+00` (`cast`).
@@ -12179,6 +12200,7 @@ fn to_common_type(expr: &Expr, value: Value) -> Result<Value, String> {
                 .map(|(_, e)| e)
                 .chain(otherwise.iter().map(|b| b.as_ref())),
         ),
+        Expr::ByKey(values) => common_type(std::iter::once(values.sample())),
         _ => return Ok(value),
     };
     if target == DbType::JSONTEXT

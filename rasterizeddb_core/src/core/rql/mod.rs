@@ -69,6 +69,8 @@ pub(crate) mod row_version;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
 pub(crate) mod join_write;
+/// The values of a joined write's batch, found by each row's key.
+pub(crate) mod joined_values;
 pub(crate) mod delete_using;
 pub(crate) mod type_names;
 pub(crate) mod grouping_sets;

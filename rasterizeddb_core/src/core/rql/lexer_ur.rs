@@ -673,6 +673,17 @@ fn parse_update_row(
             return None;
         }
         assigned.push(&field.name);
+        // The values of a batch of rows, which its text only names.
+        if let Some(values) = crate::core::rql::joined_values::named_in(value) {
+            expressions.push((field.write_order as u32, values));
+            updates.push(ColumnWritePayload {
+                data: MemoryBlock::default(),
+                write_order: field.write_order as u32,
+                column_type: field.db_type.physical(),
+                size: field.size,
+            });
+            continue;
+        }
         let assigns_null = value.eq_ignore_ascii_case("NULL");
 
         // An unquoted number assigned to a text column is its value's text
