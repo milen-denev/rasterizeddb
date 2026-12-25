@@ -3721,9 +3721,30 @@ impl Session {
                     let me = &*self;
                     me.reading(script.len(), || translate::names_from_script(&script, &Scope { s: me, params: None }))?
                 };
-                for sql in &statements {
-                    self.silent_as(sql, true).await.map_err(|e| self.engine_error(&e))?;
+                // What is recorded of a table is its owner's to write.
+                let tables = translate::recorded_relations(&statements)
+                    .ok_or_else(|| TsqlError::syntax("sp_rdb_record_names could not read what the script records"))?;
+                let mut missing = Vec::new();
+                for table in tables {
+                    let asked = crate::core::rql::routine_rights::front_end(FrontEnd::Table, "tsql", &table);
+                    let tag = self.system_guarded(&asked).await.map_err(|e| self.engine_error(&e))?;
+                    if tag == crate::core::rql::routine_rights::NO_TABLE {
+                        missing.push(table);
+                    }
                 }
+                let mut recorded = Ok(());
+                for sql in &statements {
+                    recorded = self.silent_as(sql, true).await.map(|_| ()).map_err(|e| self.engine_error(&e));
+                    if recorded.is_err() {
+                        break;
+                    }
+                }
+                // A table the script renames or drops is there under no such
+                // name: one made later is not this login's to have named.
+                for table in &missing {
+                    let _ = self.silent_as(&translate::forget_names(table), true).await;
+                }
+                recorded?;
                 self.names.dirty = true;
                 let recorded = statements.iter().filter(|s| s.starts_with("INSERT INTO")).count();
                 self.info_token(0, &format!("Declared names recorded from {recorded} statement(s)."));

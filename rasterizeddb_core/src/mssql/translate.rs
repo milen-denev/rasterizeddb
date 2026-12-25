@@ -8477,6 +8477,58 @@ pub(crate) fn names_from_script(script: &str, env: &dyn Env) -> Result<Vec<Strin
     Ok(out)
 }
 
+/// The statement forgetting every name recorded for `relation`.
+pub(crate) fn forget_names(relation: &str) -> String {
+    format!("DELETE FROM {NAMES_TABLE} WHERE rel = {}", sql_str(relation))
+}
+
+/// The relations whose names `statements`, as [`names_from_script`] gives
+/// them, write; `None` when one is not read.
+pub(crate) fn recorded_relations(statements: &[String]) -> Option<Vec<String>> {
+    // A [`sql_str`] at the head of `text`, and what follows it.
+    fn string(text: &str) -> Option<(String, &str)> {
+        let body = text.strip_prefix('\'')?;
+        let mut from = 0;
+        loop {
+            let at = from + body[from..].find('\'')?;
+            if !body[at + 1..].starts_with('\'') {
+                return Some((body[..at].replace("''", "'"), &body[at + 1..]));
+            }
+            from = at + 2;
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for statement in statements {
+        if statement.starts_with(&format!("CREATE TABLE IF NOT EXISTS {NAMES_TABLE} ")) {
+            continue;
+        }
+        if let Some(rows) = statement.strip_prefix(&format!("INSERT INTO {NAMES_TABLE} (rel, col, shown) VALUES ")) {
+            let mut rest = rows;
+            loop {
+                let (rel, after) = string(rest.strip_prefix('(')?)?;
+                let (_, after) = string(after.strip_prefix(", ")?)?;
+                let (_, after) = string(after.strip_prefix(", ")?)?;
+                out.push(rel);
+                let after = after.strip_prefix(')')?;
+                match after.strip_prefix(", ") {
+                    Some(next) => rest = next,
+                    None if after.starts_with(" ON CONFLICT ") => break,
+                    None => return None,
+                }
+            }
+        } else if let Some(rest) = statement.strip_prefix(&format!("DELETE FROM {NAMES_TABLE} WHERE rel = ")) {
+            out.push(string(rest)?.0);
+        } else {
+            let (new, rest) = string(statement.strip_prefix(&format!("UPDATE {NAMES_TABLE} SET rel = "))?)?;
+            out.push(new);
+            out.push(string(rest.strip_prefix(" WHERE rel = ")?)?.0);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 /// Marks a recorded constraint's or index's name in `NAMES_TABLE`'s `col`.
 pub(crate) const OBJECT_MARK: char = '#';
 
@@ -9795,6 +9847,19 @@ mod tests {
     struct TestEnv {
         database: Arc<Database>,
         databases: Vec<String>,
+    }
+
+    #[test]
+    fn the_relations_recorded_are_read_back() {
+        let mut statements = record_names("O'ne", Some("O'ne"), &["A".to_string(), "b, ('x'".to_string()], &[], true);
+        statements.extend(marked_records(DEFAULT_MARK, "two", "c", Some("df")));
+        statements.extend(marked_records(DEFAULT_MARK, "three", "c", None));
+        statements.extend(rename_records(&["four".to_string()], "Five", ""));
+        assert_eq!(
+            recorded_relations(&statements).unwrap(),
+            ["five", "four", "o'ne", "three", "two"].map(String::from)
+        );
+        assert_eq!(recorded_relations(&["DROP TABLE t".to_string()]), None);
     }
 
     impl Env for TestEnv {

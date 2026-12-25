@@ -17,7 +17,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match front_end_answer(database, state, asked, key).await {
-        Ok(()) => send_command_complete(stream, "RDB ROUTINE").await?,
+        Ok(tag) => send_command_complete(stream, tag).await?,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
             state.error_in_batch = false;
@@ -32,28 +32,37 @@ async fn front_end_answer(
     state: &SessionState,
     asked: crate::core::rql::routine_rights::FrontEnd,
     key: &str,
-) -> Result<(), (&'static str, String)> {
+) -> Result<&'static str, (&'static str, String)> {
     use crate::core::rql::privileges::{self, AclRow};
-    use crate::core::rql::routine_rights::{FrontEnd, may_change_front_ends};
+    use crate::core::rql::routine_rights::{ANSWERED, FrontEnd, NO_TABLE, may_change_front_ends};
     let tx = state.current_tx();
     let me = state.principal.name.as_str();
     let rows_of_it = format!("relation = {}", crate::auth::quote(key));
     match asked {
-        FrontEnd::Make | FrontEnd::Change => {
+        FrontEnd::Make | FrontEnd::Change | FrontEnd::Table => {
             if state.principal.may_administer() {
-                return Ok(());
+                return Ok(ANSWERED);
             }
             let rows = privileges::load_shared(database, tx)
                 .await
                 .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+            if asked == FrontEnd::Table {
+                // (By the name it is kept by.)
+                let table = database.resolve_key(key).unwrap_or_else(|| key.to_string());
+                return match privilege_statements::relation_exists(database, &table, tx).await {
+                    false => Ok(NO_TABLE),
+                    true if privileges::owns(&rows, me, &table) => Ok(ANSWERED),
+                    true => Err(("42501", format!("must be owner of table {table}"))),
+                };
+            }
             if asked == FrontEnd::Make {
                 return match privileges::may_create(&rows, me) {
-                    true => Ok(()),
+                    true => Ok(ANSWERED),
                     false => Err(("42501", "permission denied for schema public".to_string())),
                 };
             }
             match may_change_front_ends(&rows, me, key) {
-                true => Ok(()),
+                true => Ok(ANSWERED),
                 false => Err(("42501", format!("must be owner of procedure {}", key.splitn(3, ':').last().unwrap_or(key)))),
             }
         }
@@ -67,9 +76,9 @@ async fn front_end_answer(
                 grantor: me.to_string(),
                 grantable: false,
             };
-            privileges::put(database, &owner, tx).await.map_err(|e| ("XX000", e))
+            privileges::put(database, &owner, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e))
         }
-        FrontEnd::Forget => privileges::delete_where(database, &rows_of_it, tx).await.map_err(|e| ("XX000", e)),
+        FrontEnd::Forget => privileges::delete_where(database, &rows_of_it, tx).await.map(|_| ANSWERED).map_err(|e| ("XX000", e)),
     }
 }
 

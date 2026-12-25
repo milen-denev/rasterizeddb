@@ -6,7 +6,7 @@ use super::*;
 use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement, Target};
 
 /// Whether `name` is a relation: a table, a view or a sequence.
-async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
+pub(super) async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     database.has_table(name)
         || matches!(crate::core::rql::views::lookup(database, name, tx).await, Ok(Some(_)))
         // A SERIAL or identity column's sequence is a relation too: `pg_class`
