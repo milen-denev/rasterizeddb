@@ -4051,3 +4051,27 @@ async fn a_domains_default_is_one_expression_in_anothers_table() {
     assert_eq!(first_cell(&db, &mut s, "SELECT coalesce(secret, 'none') FROM dt WHERE id = 2").await.as_deref(), Some("none"));
     assert_eq!(first_cell(&db, &mut s, "SELECT x FROM dt WHERE id = 2").await.as_deref(), Some("3"));
 }
+
+/// A trigger's `WHEN` is one condition: it brings no `FROM` into the
+/// statement that asks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_condition_is_a_condition_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE wt (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE wo (n INT)",
+        "INSERT INTO wo VALUES (1)",
+        "CREATE FUNCTION wf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 9; RETURN NEW; END'",
+        "CREATE TRIGGER w1 BEFORE INSERT ON wt FOR EACH ROW WHEN (NEW.id > 1 OR NEW.a IS NULL) EXECUTE FUNCTION wf()",
+        "INSERT INTO wt VALUES (1, 1), (2, 1), (0, NULL)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let set = "SELECT string_agg(id::text || ':' || a::text, ' ' ORDER BY id) FROM wt";
+    assert_eq!(first_cell(&db, &mut s, set).await.as_deref(), Some("0:9 1:1 2:9"));
+    let more = "true THEN true ELSE false END FROM wo WHERE CASE WHEN true";
+    ok(&db, &mut s, "DROP TRIGGER w1 ON wt").await;
+    ok(&db, &mut s, &format!("CREATE TRIGGER w2 BEFORE INSERT ON wt FOR EACH ROW WHEN ({more}) EXECUTE FUNCTION wf()")).await;
+    refused(&db, &mut s, "INSERT INTO wt VALUES (3, 1)").await;
+}

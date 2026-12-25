@@ -1624,7 +1624,8 @@ async fn applies(
     };
     // Its author's text, as the body is, whatever wrote the row.
     let around = policy_paths::enter_body(state);
-    let asked = Box::pin(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END"))).await;
+    // (In parentheses: a condition alone, whatever was kept of one.)
+    let asked = Box::pin(value_of(database, state, &format!("CASE WHEN ({text}) THEN TRUE ELSE FALSE END"))).await;
     policy_paths::leave_body(state, around);
     Ok(match asked? {
         Ok(v) => Ok(v.as_deref() == Some("t")),
