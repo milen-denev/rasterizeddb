@@ -359,7 +359,8 @@ async fn a_partition_made_by_the_statement_is_opened() {
 }
 
 /// A view and a function over a partitioned table lend its partitions too,
-/// whether their owner is a superuser or not.
+/// to read and, by a procedure, to write, whether their owner is a superuser
+/// or not. (Nobody writes through a view.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lent_parent_opens_its_partitions() {
     let db = db().await;
@@ -376,6 +377,9 @@ async fn a_lent_parent_opens_its_partitions() {
             format!("CREATE VIEW {t}_v AS SELECT id, at FROM {t}"),
             format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {t}_v TO app"),
             format!("CREATE FUNCTION {t}_f() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM {t}'"),
+            format!("CREATE PROCEDURE {t}_ins() LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO {t} VALUES (3, ''2025-06-06'')'"),
+            format!("CREATE PROCEDURE {t}_upd() LANGUAGE sql SECURITY DEFINER AS 'UPDATE {t} SET id = 4 WHERE id = 3'"),
+            format!("CREATE PROCEDURE {t}_del() LANGUAGE sql SECURITY DEFINER AS 'DELETE FROM {t} WHERE id = 4'"),
         ] {
             ok(&db, &mut s, &sql).await;
         }
@@ -384,14 +388,29 @@ async fn a_lent_parent_opens_its_partitions() {
             (format!("SELECT * FROM {t}_v"), 2),
             (format!("SELECT id FROM {t}_v WHERE at < '2026-01-01'"), 1),
             (format!("SELECT {t}_f()"), 1),
-            (format!("INSERT INTO {t}_v VALUES (3, '2025-06-06')"), 0),
-            (format!("UPDATE {t}_v SET id = 4 WHERE id = 3"), 0),
-            (format!("DELETE FROM {t}_v WHERE id = 4"), 0),
+            (format!("CALL {t}_ins()"), 0),
+            (format!("SELECT * FROM {t}_v WHERE id = 3"), 1),
+            (format!("CALL {t}_upd()"), 0),
+            (format!("SELECT * FROM {t}_v WHERE id = 4"), 1),
+            (format!("CALL {t}_del()"), 0),
             (format!("SELECT * FROM {t}_v"), 2),
         ] {
             assert_eq!(ok(&db, &mut s, &sql).await, rows, "{sql}");
         }
-        for sql in [format!("SELECT * FROM {t}"), format!("SELECT * FROM {t}_25")] {
+        for sql in [
+            format!("INSERT INTO {t}_v VALUES (3, '2025-06-06')"),
+            format!("UPDATE {t}_v SET id = 4 WHERE id = 1"),
+            format!("DELETE FROM {t}_v WHERE id = 1"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("55000"), "{sql}: {e}");
+        }
+        for sql in [
+            format!("SELECT * FROM {t}"),
+            format!("SELECT * FROM {t}_25"),
+            format!("INSERT INTO {t} VALUES (5, '2025-06-06')"),
+            format!("DELETE FROM {t}_25"),
+        ] {
             let e = refused(&db, &mut s, &sql).await;
             assert!(e.contains("42501"), "{sql}: {e}");
         }
