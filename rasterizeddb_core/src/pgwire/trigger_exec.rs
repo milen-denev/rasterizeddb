@@ -4382,6 +4382,28 @@ async fn fire_write(
                 let assigned = assigned.clone();
                 work.push_back(RowWrite { event, old: Some(old), new, assigned, copies, fired: false, moved: None, beside, one_of });
             }
+            // A join does not say how many equal rows there are, which those
+            // that take the values of one another are written by.
+            if event == Event::Update && !lockable && target.joined.is_some() && !schema.special.is_column_only() {
+                let exchange = !row_triggers(Timing::Before, event).is_empty() || {
+                    let there: std::collections::HashSet<&Values> = work.iter().filter_map(|w| w.old.as_ref()).collect();
+                    work.iter().any(|w| w.new != w.old && w.new.as_ref().is_some_and(|new| there.contains(new)))
+                };
+                for row in work.iter_mut().filter(|_| exchange) {
+                    let Some(old) = &row.old else { continue };
+                    let count = format!("SELECT count(*) FROM {quoted} WHERE {}", key_match(schema, fields, old));
+                    let read = Box::pin(query_resolved(database, state, &count));
+                    let found = match &began {
+                        Some(began) => crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?,
+                        None => fresh(read).await?,
+                    };
+                    let found = match found {
+                        Ok(found) => found.rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten(),
+                        Err(e) => return Ok(Err(failure(e))),
+                    };
+                    row.copies = found.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                }
+            }
         }
     }
 
@@ -4549,9 +4571,15 @@ async fn fire_write(
         }
         // So many of the rows equal to it are written, whichever they are, and
         // none waits for another. (Not where a foreign key may name one of
-        // them: its action is part of the write.)
-        let unnamed = one_of || (schema.unique_keys.iter().all(|k| k.is_deleted) && fields.iter().all(|f| !f.is_unique));
+        // them, by a key that holds no NULL: its action is part of the write.)
+        let null = |column: &str| old.iter().flatten().any(|(name, value)| value.is_none() && name.eq_ignore_ascii_case(column));
+        let unnamed = one_of
+            || (schema.unique_keys.iter().all(|k| k.is_deleted || k.columns.iter().any(|c| null(c)))
+                && fields.iter().all(|f| !f.is_unique || null(&f.name)));
         let limited = copies.filter(|_| !lockable && unnamed && !schema.special.is_column_only());
+        if limited.is_some() && let Some(was) = &old && !unwritten.is_empty() {
+            unwritten.remove(&held(was));
+        }
         if !lockable && limited.is_none() && event == Event::Update && let (Some(was), Some(now)) = (&old, &new) {
             let was = held(was);
             unwritten.remove(&was);
