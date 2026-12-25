@@ -12164,6 +12164,7 @@ where
                             {
                                 in_use = Box::pin(cursors::in_use(database, change)).await;
                             }
+                            let held_before = if ddl.is_some() { database.exclusive_names() } else { Vec::new() };
                             // A DROP TABLE runs at the block's commit, so a
                             // ROLLBACK keeps the table (`deferred_drops`).
                             if ddl.is_some() && !read_only && !state.view_internal {
@@ -12192,6 +12193,7 @@ where
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }
+                                        database.release_absent(&held_before);
                                         transactional = true;
                                         return send_command_complete(stream, "DROP TABLE").await;
                                     }
