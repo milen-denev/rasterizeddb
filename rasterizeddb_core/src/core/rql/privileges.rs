@@ -985,6 +985,26 @@ fn is_masked_read(sql: &str, span: &std::ops::Range<usize>) -> bool {
     (rest.ends_with('(') && after.starts_with(')')) || (rest.is_empty() && after.trim_end_matches(';').trim().is_empty())
 }
 
+/// Whether `sql` reads `rdb_roles`, and by the mask's own query alone.
+pub(crate) fn reads_masked_roles(sql: &str) -> bool {
+    let role = crate::auth::ROLE_TABLE;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, role.as_bytes()) {
+        return false;
+    }
+    let reads: Vec<_> = crate::core::rql::lock_set::relation_references(sql)
+        .into_iter()
+        .filter(|r| r.name.rsplit('.').next().unwrap_or(&r.name).eq_ignore_ascii_case(role))
+        .collect();
+    if reads.is_empty() || !reads.iter().all(|r| is_masked_read(sql, &r.span)) {
+        return false;
+    }
+    let mut rest = sql.to_string();
+    for r in reads.iter().rev() {
+        rest.replace_range(r.span.clone(), "masked");
+    }
+    !crate::core::rql::lock_set::stands_as_a_relation(&rest, &[role.to_string()])
+}
+
 /// `sql` with every read of `rdb_roles` replaced by [`ROLE_CATALOG_MASK`]
 /// as a derived table under the same name (or the alias it had), so no
 /// statement a client wrote, a view expanded or a function inlined reads a
@@ -1148,7 +1168,7 @@ fn run(
     Box::pin(async move {
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
-            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database, tx)).await,
             None => {
                 let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
                 #[cfg(feature = "sharding_raft")]

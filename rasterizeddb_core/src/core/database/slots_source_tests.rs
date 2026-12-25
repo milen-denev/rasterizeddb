@@ -722,6 +722,18 @@ const ENGINE_STEPS: &[(&str, &str, usize)] = &[
     (EXEC, "execute_with_need_inner", 1),
     // A ledger statement's, after its own check.
     (EXEC, "execute_ledger_statement", 2),
+    // The engine's own catalogues, by the statements it wrote.
+    ("core/rql/catalog_model.rs", "roles", 1),
+    ("core/rql/comments.rs", "run", 2),
+    ("core/rql/declared_indexes.rs", "run", 2),
+    ("core/rql/declared_partitions.rs", "run", 1),
+    ("core/rql/functions.rs", "run", 1),
+    ("core/rql/policies.rs", "run", 2),
+    ("core/rql/privileges.rs", "run", 1),
+    ("core/rql/sequence_catalog.rs", "run", 1),
+    ("core/rql/triggers.rs", "run", 1),
+    ("core/rql/user_types.rs", "run", 1),
+    ("core/rql/views.rs", "run", 1),
     // Rows moved into row groups as a columnar table is read.
     ("core/columnar/exec/mod.rs", "answer_taken", 1),
 ];

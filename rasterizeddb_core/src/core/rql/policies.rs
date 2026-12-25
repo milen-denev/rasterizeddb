@@ -296,8 +296,8 @@ async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Ve
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let response = match tx {
-        Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
-        None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+        Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
+        None => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone())).await,
     };
     if response.first() == Some(&3) {
         return Err(String::from_utf8_lossy(&response[1..]).to_string());

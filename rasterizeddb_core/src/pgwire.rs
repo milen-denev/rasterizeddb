@@ -4440,7 +4440,11 @@ impl SessionState {
         for own in &self.own_tables {
             rights.note(own, CHANGE);
         }
-        Runs::Asked(Opens::new(rights, database, self.current_tx(), !self.role_rights(), self.role_rights() && !ddl, stmt))
+        let opens = Opens::new(rights, database, self.current_tx(), !self.role_rights(), self.role_rights() && !ddl, stmt);
+        Runs::Asked(match self.system_catalog || self.system_statement {
+            true => opens.of_the_catalogues(),
+            false => opens,
+        })
     }
 
     /// How long the session's next statement may run, in milliseconds: its

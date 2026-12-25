@@ -124,3 +124,44 @@ fn a_question_that_failed_keeps_its_own_code() {
         assert_eq!(sqlstate_for(&refusal("t", Err(said.to_string()))), code, "{said}");
     }
 }
+
+/// The engine's catalogues are opened by its own steps. A client's text that
+/// names one opens it only where a rewrite put it there.
+#[tokio::test]
+async fn a_catalogue_is_opened_by_the_engine_alone() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let acl = privileges::ACL_TABLE;
+    let roles = crate::auth::ROLE_TABLE;
+    let (read, write) = (TableMode::AccessShare, TableMode::RowExclusive);
+    let of_acl = format!("INSERT INTO {acl} SELECT * FROM {acl}");
+    let of_roles = format!("SELECT * FROM {roles}");
+    let mask = format!("SELECT r.name FROM (SELECT name, can_login, is_superuser FROM {roles}) AS r");
+    let beside = format!("{mask}, {roles} x");
+    let store = format!("SELECT n FROM {}t_1", crate::core::rql::rollups::STORE);
+    let kept = store.rsplit(' ').next().unwrap().to_string();
+    for (text, name, mode, engine_text, opened) in [
+        (of_acl.as_str(), acl, read, false, false),
+        (of_acl.as_str(), acl, write, false, false),
+        (of_acl.as_str(), acl, write, true, true),
+        ("SELECT * FROM t", acl, read, false, true),
+        (of_roles.as_str(), roles, read, false, false),
+        (mask.as_str(), roles, read, false, true),
+        (mask.as_str(), roles, write, false, false),
+        (beside.as_str(), roles, read, false, false),
+        ("SELECT * FROM t", roles, read, false, true),
+        (store.as_str(), kept.as_str(), read, false, true),
+        (store.as_str(), kept.as_str(), write, false, false),
+    ] {
+        let of = || Opens::new(rights(), &db, None, engine_text, true, text);
+        let ask = || async {
+            match opens(&db, name, mode) {
+                Some(asking) => asking.await,
+                None => Ok(()),
+            }
+        };
+        let asked = held(Runs::Asked(of()), ask()).await;
+        assert_eq!(asked.is_ok(), opened, "{name} ({mode:?}) in {text}: {asked:?}");
+        assert!(held(Runs::Asked(of()), engine_step(Step::Catalogue, ask())).await.is_ok(), "{name} by a step");
+        assert!(held(Runs::Asked(of().of_the_catalogues()), ask()).await.is_ok() || mode == write, "{name} by a front end");
+    }
+}

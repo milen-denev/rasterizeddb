@@ -243,6 +243,8 @@ pub(crate) enum Step {
     Ledger,
     /// A JSON column's shadow table, by its parent's rows.
     JsonShadow,
+    /// The engine's reads and writes of its own catalogues.
+    Catalogue,
     /// Rows a columnar table takes in as it is read.
     #[cfg(feature = "columnar")]
     ColumnarUpkeep,
@@ -260,6 +262,9 @@ pub(crate) struct Opens {
     asks_policies: bool,
     /// The table whose rows a write is finding ([`finding_rows_of`]).
     finding: Option<StdArc<str>>,
+    /// The text, when a role is held to it and the name of a catalogue of
+    /// the engine's may be in it.
+    may_name_catalogues: Option<StdArc<str>>,
     #[cfg(any(test, feature = "test_tokens"))]
     statement: StdArc<str>,
 }
@@ -274,6 +279,7 @@ impl Opens {
         asks_policies: bool,
         statement: &str,
     ) -> Opens {
+        let may_name_catalogues = (!engine_text && names_catalogues(&rights, statement)).then(|| statement.into());
         #[cfg(any(test, feature = "test_tokens"))]
         if shadowing() {
             // All its text names is taken as allowed: what is left is what
@@ -291,10 +297,41 @@ impl Opens {
             engine_text,
             asks_policies,
             finding: None,
+            may_name_catalogues,
             #[cfg(any(test, feature = "test_tokens"))]
             statement: statement.into(),
         }
     }
+}
+
+impl Opens {
+    /// For a front end's announced statement, which may name the catalogues.
+    pub(crate) fn of_the_catalogues(self) -> Opens {
+        Opens { may_name_catalogues: None, ..self }
+    }
+}
+
+/// Whether `statement`, which a role is held to, may name a catalogue of the
+/// engine's. Those its rewrites put there are noted: a masked read of the
+/// roles, and what a rollup keeps of its table.
+fn names_catalogues(rights: &Rights, statement: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(statement, b"rdb_") {
+        return false;
+    }
+    let shows = crate::core::sql_scan::starts_with_keyword(statement.trim_start(), "SHOW");
+    if shows || privileges::reads_masked_roles(statement) {
+        rights.note(crate::auth::ROLE_TABLE, READ | FREE);
+    }
+    let store = crate::core::rql::rollups::STORE;
+    if contains_ignore_ascii_case(statement, store.as_bytes()) {
+        for r in crate::core::rql::lock_set::relation_references(statement) {
+            if r.name.starts_with(store) && !r.is_written() {
+                rights.note(&r.name, READ | FREE);
+            }
+        }
+    }
+    true
 }
 
 /// How a part of a statement is handed to the executor.
@@ -470,6 +507,10 @@ impl Opens {
         if !met(bits) {
             return Ok(Some(Why::NotAsked));
         }
+        if privileges::is_protected_catalog(&key) {
+            // The engine's step alone, never the statement's from here on.
+            return Ok(None);
+        }
         rights.note(&key, bits);
         if !key.eq_ignore_ascii_case(name) {
             rights.note(name, bits);
@@ -512,13 +553,14 @@ impl Opens {
         } else if privileges::open_to_all(acl, name) {
             bits = READ | WRITES | LOCK;
         } else if crate::pgwire::privilege_statements::not_asked(acl, name) {
-            // The engine's own names: the catalogue guard keeps clients off
-            // those that are not theirs to read.
-            return ALL | FREE;
+            // The engine's own names. The catalogue guard keeps clients off
+            // those that are not theirs to read, and no text a client wrote
+            // opens one by naming it.
+            return if self.is_named_catalogue(name) { 0 } else { ALL | FREE };
         }
         if name == crate::auth::ROLE_TABLE {
-            // (Guarded and masked in a client's text.)
-            return READ | FREE;
+            // (Masked in a client's text, which is noted.)
+            return if self.is_named_catalogue(name) { 0 } else { READ | FREE };
         }
         for (privilege, bit) in [("SELECT", READ), ("INSERT", INSERT), ("UPDATE", UPDATE | LOCK), ("DELETE", DELETE)] {
             if privileges::allows(acl, role, name, privilege) {
@@ -530,6 +572,16 @@ impl Opens {
             bits |= CHANGE;
         }
         bits
+    }
+
+    /// Whether `name` is a catalogue of the engine's which the statement's
+    /// text has, so that the text may be what opens it.
+    fn is_named_catalogue(&self, name: &str) -> bool {
+        privileges::is_protected_catalog(name)
+            && self
+                .may_name_catalogues
+                .as_deref()
+                .is_some_and(|text| crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes()))
     }
 
     /// Every partition's parent, to look for `name`'s. What an earlier open
