@@ -380,3 +380,55 @@ async fn an_enum_expression_chooses_the_function_of_its_type() {
     ])
     .await;
 }
+
+/// Expressions of the catalogue: with a parenthesis for each operator, and for a person to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_table_computes_is_printed_as_postgresql_prints_it() {
+    agree(&[
+        ("create table pr(a int, b text, v varchar(9), n numeric, ts timestamptz, c int default 1+2, d timestamptz default now()+interval '1 day', e int default (1+2)*3, f numeric default 1e3, h timestamp default '2020-01-02', i interval default '90 minutes', j text default upper('a')||'b', k boolean default 'yes', l int[] default array[1,2], m numeric(10,2) default 5, g int generated always as (a*2) stored, constraint k1 check (a>0), constraint k2 check (a>0 and b<>'x'), constraint k3 check (v in ('p','q')), constraint k4 check ((a>0 or b='x') and (a+1)*2>5), constraint k5 check (n between 0 and 10), constraint k6 check (ts>now()-interval '1 day' or not a in (1,2)))", &[]),
+        ("select column_name, column_default, generation_expression from information_schema.columns where table_name = 'pr' and ordinal_position > 5 order by ordinal_position", &["c,(1 + 2),NULL", "d,(now() + '1 day'::interval),NULL", "e,((1 + 2) * 3),NULL", "f,'1000'::numeric,NULL", "h,'2020-01-02 00:00:00'::timestamp without time zone,NULL", "i,'01:30:00'::interval,NULL", "j,(upper('a'::text) || 'b'::text),NULL", "k,true,NULL", "l,ARRAY[1, 2],NULL", "m,5,NULL", "g,NULL,(a * 2)"]),
+        ("select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'pr'::regclass order by adnum", &["(1 + 2)", "(now() + '1 day'::interval)", "((1 + 2) * 3)", "'1000'::numeric", "'2020-01-02 00:00:00'::timestamp without time zone", "'01:30:00'::interval", "(upper('a'::text) || 'b'::text)", "true", "ARRAY[1, 2]", "5", "(a * 2)"]),
+        ("select pg_get_expr(adbin, adrelid, true) from pg_attrdef where adrelid = 'pr'::regclass order by adnum", &["1 + 2", "now() + '1 day'::interval", "(1 + 2) * 3", "'1000'::numeric", "'2020-01-02 00:00:00'::timestamp without time zone", "'01:30:00'::interval", "upper('a'::text) || 'b'::text", "true", "ARRAY[1, 2]", "5", "a * 2"]),
+        ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'pr'::regclass and contype = 'c' order by conname collate \"C\"", &["k1,CHECK ((a > 0))", "k2,CHECK (((a > 0) AND (b <> 'x'::text)))", "k3,CHECK (((v)::text = ANY ((ARRAY['p'::character varying, 'q'::character varying])::text[])))", "k4,CHECK ((((a > 0) OR (b = 'x'::text)) AND (((a + 1) * 2) > 5)))", "k5,CHECK (((n >= (0)::numeric) AND (n <= (10)::numeric)))", "k6,CHECK (((ts > (now() - '1 day'::interval)) OR (NOT (a = ANY (ARRAY[1, 2])))))"]),
+        ("select conname, pg_get_constraintdef(oid, true) from pg_constraint where conrelid = 'pr'::regclass and contype = 'c' order by conname collate \"C\"", &["k1,CHECK (a > 0)", "k2,CHECK (a > 0 AND b <> 'x'::text)", "k3,CHECK (v::text = ANY (ARRAY['p'::character varying, 'q'::character varying]::text[]))", "k4,CHECK ((a > 0 OR b = 'x'::text) AND ((a + 1) * 2) > 5)", "k5,CHECK (n >= 0::numeric AND n <= 10::numeric)", "k6,CHECK (ts > (now() - '1 day'::interval) OR NOT (a = ANY (ARRAY[1, 2])))"]),
+        ("create index pri on pr(b) where a>0 and b is not null", &[]),
+        ("select indexdef from pg_indexes where indexname = 'pri'", &["CREATE INDEX pri ON public.pr USING btree (b) WHERE ((a > 0) AND (b IS NOT NULL))"]),
+        ("select pg_get_indexdef('pri'::regclass), pg_get_indexdef('pri'::regclass, 0, true)", &["CREATE INDEX pri ON public.pr USING btree (b) WHERE ((a > 0) AND (b IS NOT NULL)),CREATE INDEX pri ON pr USING btree (b) WHERE a > 0 AND b IS NOT NULL"]),
+        ("select pg_get_expr(indpred, indrelid), pg_get_expr(indpred, indrelid, true) from pg_index where indexrelid = 'pri'::regclass", &["((a > 0) AND (b IS NOT NULL)),a > 0 AND b IS NOT NULL"]),
+        ("create temporary table tpr(a int default 1+2 check (a>0))", &[]),
+        ("select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'tpr'::regclass", &["(1 + 2)"]),
+        ("select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'tpr'::regclass and contype = 'c'", &["CHECK ((a > 0))"]),
+        ("create table pq(like pr including all)", &[]),
+        ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'pq'::regclass and contype = 'c' order by conname collate \"C\"", &["k1,CHECK ((a > 0))", "k2,CHECK (((a > 0) AND (b <> 'x'::text)))", "k3,CHECK (((v)::text = ANY ((ARRAY['p'::character varying, 'q'::character varying])::text[])))", "k4,CHECK ((((a > 0) OR (b = 'x'::text)) AND (((a + 1) * 2) > 5)))", "k5,CHECK (((n >= (0)::numeric) AND (n <= (10)::numeric)))", "k6,CHECK (((ts > (now() - '1 day'::interval)) OR (NOT (a = ANY (ARRAY[1, 2])))))"]),
+    ])
+    .await;
+}
+
+/// A default that is computed, in a numeric column and in a text one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numeric_default_keeps_its_places() {
+    agree(&[
+        ("create function f7() returns numeric language sql as 'select 20.0'", &[]),
+        ("create function f9() returns numeric language plpgsql as 'begin return 20.0; end'", &[]),
+        ("create table n7(i int, a numeric default (20.0), c numeric default abs(20.0), d numeric default round(20.004,2), e numeric default 10.0*2, f numeric default f7(), h numeric default f9(), k numeric default '20.0'::numeric+1, l numeric default coalesce(20.0,1), m numeric default 1.50e1, n numeric(10,3) default f7(), o text default 10.0*2)", &[]),
+        ("insert into n7(i) values (1)", &[]),
+        ("select * from n7", &["1,20.0,20.0,20.00,20.0,20.0,20.0,21.0,20.0,15.0,20.000,20.0"]),
+        ("create table n8(i int, a int default case when true then 1 else null end not null, b int default case when false then 1 else null::integer end)", &[]),
+        ("insert into n8(i) values (1)", &[]),
+        ("select * from n8", &["1,1,NULL"]),
+    ])
+    .await;
+}
+
+/// `a=any(array[1,2])`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_of_an_array_in_a_check_needs_no_blank() {
+    agree(&[
+        ("create table ay(a int check (a=any(array[1,2]) and a<>all(array[5,6])), b text check (b=any(array['x','y'])))", &[]),
+        ("insert into ay values (1,'x')", &[]),
+        ("insert into ay values (3,'x')", &["!23514"]),
+        ("insert into ay values (1,'z')", &["!23514"]),
+        ("select * from ay", &["1,x"]),
+    ])
+    .await;
+}

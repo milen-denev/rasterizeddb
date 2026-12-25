@@ -827,6 +827,17 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if database.is_none() {
         return Ok(String::new());
     }
+    // A `NUMERIC` with the places PostgreSQL gives it: `abs(20.0)` is 20.0.
+    if matches!(db_type, DbType::DECIMAL | DbType::STRING | DbType::CHAR)
+        && crate::core::rql::expr::static_type(&expr) == DbType::DECIMAL
+        && let Some(number) = crate::core::rql::expr::pg_numeric(&expr, &crate::core::row::row::Row::default(), &[])?
+    {
+        return Ok(match number.map(|number| number.to_text()) {
+            None => "NULL".to_string(),
+            Some(number) if *db_type == DbType::DECIMAL => number,
+            Some(number) => format!("'{number}'"),
+        });
+    }
     let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
     let crate::core::rql::expr::Value::Data { bytes, db_type: made } = &value else {
         return Ok("NULL".to_string());
@@ -957,6 +968,8 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let mut depth = 0usize;
     let mut quoted = false;
     let mut named = false;
+    // (`CASE … ELSE NULL END`: its words are its own.)
+    let mut cases = 0usize;
     for (i, c) in after.char_indices() {
         match c {
             '\'' if !named => quoted = !quoted,
@@ -965,13 +978,26 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
             '(' if !quoted => depth += 1,
             ')' if !quoted => depth = depth.saturating_sub(1),
             _ if !quoted && depth == 0 => {
+                let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                let is = |w: &str| {
+                    after_upper.as_bytes()[i..].starts_with(w.as_bytes())
+                        && (i == 0 || !word(after.as_bytes()[i - 1]))
+                        && after.as_bytes().get(i + w.len()).is_none_or(|&b| !word(b))
+                };
+                if is("CASE") {
+                    cases += 1;
+                } else if is("END") {
+                    cases = cases.saturating_sub(1);
+                }
+                if cases > 0 {
+                    continue;
+                }
                 if let Some(t) = TERMINATORS
                     .iter()
                     .find(|t| after_upper.as_bytes()[i..].starts_with(t.as_bytes()))
                 {
                     // Only a whole word: `NULLABLE` is not `NULL`, and
                     // neither is the end of a name (`t_a_not_null`).
-                    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
                     let before_ok = i == 0 || !word(after.as_bytes()[i - 1]);
                     let after_ok = after.as_bytes().get(i + t.len()).is_none_or(|&b| !word(b));
                     if before_ok && after_ok {

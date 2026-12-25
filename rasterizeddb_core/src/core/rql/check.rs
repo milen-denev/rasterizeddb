@@ -1814,7 +1814,8 @@ fn lower_any_all(text: &str) -> String {
             else {
                 break;
             };
-            out = format!("{}{} ({}){}", &out[..at], replacement, items, &out[close + 1..]);
+            // (`a=ANY (…)`: the words of it apart.)
+            out = format!("{} {} ({}){}", out[..at].trim_end(), replacement, items, &out[close + 1..]);
         }
     }
     out

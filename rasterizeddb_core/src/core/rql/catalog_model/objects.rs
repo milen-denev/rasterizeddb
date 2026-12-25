@@ -356,6 +356,7 @@ pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Colu
             c.default = Some(shown);
         }
     }
+    crate::core::rql::pg_spelling::print_defaults(&mut columns);
     columns
 }
 

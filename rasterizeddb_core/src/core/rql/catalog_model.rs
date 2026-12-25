@@ -1224,6 +1224,7 @@ impl Model {
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
             // (A serial column's reads the sequence named after the table.)
             columns.iter_mut().filter_map(|c| c.default.as_mut()).for_each(written);
+            crate::core::rql::pg_spelling::print_conditions(&columns, &mut constraints, &mut indexes);
             for index in &mut indexes {
                 written(&mut index.name);
                 written(&mut index.definition);
@@ -1295,9 +1296,9 @@ impl Model {
             .find_map(|r| r.indexes.iter().find(|i| i.oid == oid).map(|i| (r, i)))
     }
 
-    fn constraint(&self, oid: i64) -> Option<&Constraint> {
+    fn constraint(&self, oid: i64) -> Option<(&Rel, &Constraint)> {
         self.listed()
-            .find_map(|r| r.constraints.iter().find(|c| c.oid == oid))
+            .find_map(|r| r.constraints.iter().find(|c| c.oid == oid).map(|c| (r, c)))
     }
 
     /// Each domain's checks: the domain's name and oid, the check's name and
@@ -2804,6 +2805,9 @@ pub(crate) async fn build_model(
                 .collect();
         }
     }
+    for rel in rels.iter_mut() {
+        crate::core::rql::pg_spelling::print_conditions(&rel.columns, &mut rel.constraints, &mut rel.indexes);
+    }
     let owned_sequences = {
         use crate::core::rql::sequence_catalog;
         let column_of = |table: &str, column: &str| -> Option<(i64, i64, bool)> {
@@ -3321,7 +3325,7 @@ pub fn default_grants(kind: &str, owner: &str) -> Option<String> {
 /// `pg_get_indexdef(oid[, column, pretty])`: the index's `CREATE INDEX`, or
 /// with a column number, that key column's name or expression. `None` (NULL)
 /// for an oid that names no index.
-pub fn index_definition(oid: i64, column: i64) -> Option<String> {
+pub fn index_definition(oid: i64, column: i64, plain: bool) -> Option<String> {
     let model = lookup()?;
     let (rel, index) = model.index(oid)?;
     if column > 0 {
@@ -3335,7 +3339,23 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
             .find(|c| c.attnum == attnum)
             .map(|c| quote_ident(&c.name));
     }
-    Some(index.definition.clone())
+    if !plain {
+        return Some(index.definition.clone());
+    }
+    let definition = index.definition.replacen(" ON public.", " ON ", 1);
+    let Some(predicate) = &index.predicate else { return Some(definition) };
+    let shown = crate::core::rql::pg_spelling::plain(predicate, &rel.columns);
+    Some(match definition.strip_suffix(predicate.as_str()) {
+        Some(before) => format!("{before}{shown}"),
+        None => definition,
+    })
+}
+
+/// `pg_get_expr(text, relation, true)`.
+pub fn plain_expression(text: &str, relation: i64) -> String {
+    let model = lookup();
+    let columns = model.as_ref().and_then(|m| m.listed().find(|r| r.oid == relation)).map_or(&[][..], |rel| rel.columns.as_slice());
+    crate::core::rql::pg_spelling::plain(text, columns)
 }
 
 /// The oid of the type of `text`, an index's key over `fields`; that of
@@ -3372,10 +3392,15 @@ fn expression_of(definition: &str, at: usize) -> Option<String> {
     Some(item.to_string())
 }
 
-/// `pg_get_constraintdef(oid)`.
-pub fn constraint_definition(oid: i64) -> Option<String> {
+/// `pg_get_constraintdef(oid[, pretty])`.
+pub fn constraint_definition(oid: i64, plain: bool) -> Option<String> {
     let model = lookup()?;
-    if let Some(c) = model.constraint(oid) {
+    if let Some((rel, c)) = model.constraint(oid) {
+        if let (true, Some(kept)) = (plain, &c.expression)
+            && let Some(rest) = c.definition.strip_prefix(&format!("CHECK ({kept})"))
+        {
+            return Some(format!("CHECK ({}){rest}", crate::core::rql::pg_spelling::plain(kept, &rel.columns)));
+        }
         return Some(c.definition.clone());
     }
     model

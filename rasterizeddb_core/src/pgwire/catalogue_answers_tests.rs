@@ -59,7 +59,7 @@ async fn a_partial_index_follows_a_renamed_column_and_a_block() {
     ok(&db, &mut s, "ALTER TABLE ib RENAME COLUMN q TO n").await;
     let held = [
         "ib_a|CREATE INDEX ib_a ON public.ib USING btree (n) WHERE ((n > 5) AND (id < 3))",
-        "ib_b|CREATE INDEX ib_b ON public.ib USING btree (\"My Col\") WHERE (id IN (1, 2))",
+        "ib_b|CREATE INDEX ib_b ON public.ib USING btree (\"My Col\") WHERE (id = ANY (ARRAY[1, 2]))",
     ];
     assert_eq!(shown(pg_rows(&db, &mut s, listed).await), held);
     // One whose expression or predicate reads a dropped column goes with it.
