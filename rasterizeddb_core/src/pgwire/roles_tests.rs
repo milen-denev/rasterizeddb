@@ -1614,6 +1614,7 @@ async fn grants_on_the_overloads_of_a_function_at_once_keep_its_rights() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["alice", "x1", "x2"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
     act_as(&mut s, Some("alice"));
     for sql in [
         "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
@@ -3764,6 +3765,7 @@ async fn a_sequence_is_asked_about_wherever_the_call_is_written() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["qa", "qb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO qa").await;
     act_as(&mut s, Some("qa"));
     for sql in [
         "CREATE SEQUENCE qs",
@@ -3826,6 +3828,7 @@ async fn a_default_is_asked_about_where_it_is_declared() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["ea", "eb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ea").await;
     ok(&db, &mut s, "CREATE SEQUENCE es").await;
     ok(&db, &mut s, "CREATE TABLE given (id INT, x BIGINT)").await;
     ok(&db, &mut s, "ALTER TABLE given OWNER TO ea").await;
@@ -3921,6 +3924,7 @@ async fn a_default_keeps_no_mark_of_its_declaration() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["kd", "ka", "kb"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO kd, ka").await;
     act_as(&mut s, Some("kd"));
     ok(&db, &mut s, "CREATE SEQUENCE ks").await;
     ok(&db, &mut s, "CREATE FUNCTION knext() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT nextval(''ks'')'").await;
@@ -3954,6 +3958,7 @@ async fn a_definers_sequence_calls_are_its_owners() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["da", "db2"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO da").await;
     act_as(&mut s, Some("da"));
     for sql in [
         "CREATE SEQUENCE ds",
@@ -4263,6 +4268,7 @@ async fn a_domains_default_is_one_expression_in_anothers_table() {
     let db = db().await;
     let mut s = session(&db);
     roles(&db, &mut s, &["da", "dv"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO da, dv").await;
     act_as(&mut s, Some("da"));
     ok(&db, &mut s, "CREATE DOMAIN dd AS int DEFAULT 1").await;
     act_as(&mut s, Some("dv"));
