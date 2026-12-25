@@ -709,7 +709,9 @@ fn is_known(database: &Database, name: &str) -> bool {
 /// Whether the engine answers calls of `name` (as [`ident`] reads it) itself,
 /// or reads the word before a parenthesis as syntax (`IN (…)`, `numeric(…)`).
 /// `engine_function_names.txt` has those the expression evaluator's own lists
-/// do not: aggregates, the session's functions, types and keywords.
+/// do not: aggregates, the session's functions, types and keywords. A word
+/// that is only grammar, and in some places ([`is_grammar`]) or never before a
+/// parenthesis, is not there: a function of the name is every role's.
 pub(crate) fn is_engines(name: &str) -> bool {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| include_str!("engine_function_names.txt").lines().map(str::trim).collect()).contains(name)
@@ -979,6 +981,41 @@ fn lists_columns(before: &str, name: &str) -> bool {
     }
 }
 
+/// `text` before its last word, and the word in capitals: empty where
+/// `text` ends with something else.
+fn last_word(text: &str) -> (&str, String) {
+    let text = text.trim_end();
+    let start = text.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map_or(0, |at| {
+        at + text[at..].chars().next().map_or(1, char::len_utf8)
+    });
+    (&text[..start], text[start..].to_ascii_uppercase())
+}
+
+/// Whether `name`, which stands after `before` and before a parenthesis, is
+/// the grammar's there, though a function may have the name elsewhere:
+/// `FILTER (WHERE …)`, `AT TIME ZONE (…)`, `ON CONFLICT (…)`, `ESCAPE (…)`.
+fn is_grammar(before: &str, name: &str) -> bool {
+    match name {
+        "filter" => before.trim_end().ends_with(')'),
+        "zone" => last_word(before).1 == "TIME",
+        "conflict" => {
+            let (rest, word) = last_word(before);
+            word == "ON" && rest.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("INTO"))
+        }
+        // After the pattern, a value.
+        "escape" => match last_word(before).1.as_str() {
+            "" => before.trim_end().ends_with(['\'', '"', ')', ']']),
+            word => ![
+                "SELECT", "DISTINCT", "ALL", "AND", "OR", "NOT", "WHERE", "HAVING", "WHEN", "THEN", "ELSE", "CASE", "BY", "ON", "IN", "LIKE",
+                "ILIKE", "TO", "FROM", "JOIN", "LATERAL", "BETWEEN", "SYMMETRIC", "RETURNING", "RETURN", "USING", "DEFAULT", "IF", "ELSIF",
+                "WHILE", "UNTIL", "PERFORM", "CALL", "FUNCTION", "LIMIT", "OFFSET", "VALUES", "IS", "AS",
+            ]
+            .contains(&word),
+        },
+        _ => false,
+    }
+}
+
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here).
@@ -1032,6 +1069,9 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                 k += 1;
             }
             if bytes.get(k) != Some(&b'(') || !names(&word) || lists_columns(&sql[..qualified_by.as_ref().map_or(start, |(q, _)| *q)], &word) {
+                continue;
+            }
+            if b != b'"' && qualified_by.is_none() && is_grammar(&sql[..start], &word) {
                 continue;
             }
             let Some(close) = crate::core::sql_scan::matching_close(sql, k) else {
@@ -2063,6 +2103,31 @@ mod tests {
     }
 
     #[test]
+    fn a_word_of_the_grammar_is_no_call_where_it_is_one() {
+        let found = |sql: &str| calls_in(sql, &|n: &str| ["filter", "zone", "conflict", "escape"].contains(&n)).len();
+        for sql in [
+            "SELECT count(*) FILTER (WHERE a > 0) FROM t",
+            "SELECT now() AT TIME ZONE ('UTC')",
+            "INSERT INTO t VALUES (1)ON CONFLICT (id) DO NOTHING",
+            "SELECT a LIKE 'x' ESCAPE ('!'), b LIKE c ESCAPE ('!'), b LIKE $1 ESCAPE ('!'), b LIKE f(c) ESCAPE ('!')",
+        ] {
+            assert_eq!(found(sql), 0, "{sql}");
+        }
+        for sql in [
+            "SELECT filter('q')",
+            "SELECT a, zone('q')",
+            "SELECT * FROM a JOIN b ON conflict(a.x) = b.x",
+            "SELECT 1 WHERE a LIKE 'x' AND escape(b) = 'c'",
+            "SELECT escape(b)",
+            "SELECT a || escape(b)",
+            "SELECT count(*), \"filter\"('q')",
+            "SELECT 'é' , public.escape('q')",
+        ] {
+            assert_eq!(found(sql), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn the_engines_names_are_told_from_others() {
         for name in ["lower", "now", "count", "coalesce", "in", "numeric", "pg_sleep", "generate_series", "rdb_index_check"] {
             assert!(is_engines(name), "{name}");
@@ -2075,7 +2140,7 @@ mod tests {
         ] {
             assert!(is_engines(name), "{name}");
         }
-        for name in ["greet", "initials", "rdb_mine", "Lower", "lower_of_its_writer"] {
+        for name in ["greet", "initials", "rdb_mine", "Lower", "lower_of_its_writer", "search", "filter", "zone", "conflict", "escape", "isnull"] {
             assert!(!is_engines(name), "{name}");
         }
         assert_eq!(unmarked("lower_of_its_writer"), ("lower", true));

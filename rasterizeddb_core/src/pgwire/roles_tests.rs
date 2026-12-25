@@ -4031,6 +4031,8 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         "CREATE FUNCTION lower(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
         "CREATE FUNCTION initials(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'made'::text $$",
         "CREATE FUNCTION localtimestamp(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION search(q text) RETURNS TABLE(id int, t text) LANGUAGE sql AS $$ SELECT 1, q $$",
+        "CREATE FUNCTION filter(q text) RETURNS text LANGUAGE sql AS $$ SELECT 'made'::text $$",
         "CREATE FUNCTION pi() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO hits VALUES (1); RETURN 4; END $$",
         "CREATE FUNCTION eve_owned() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lower('ABC') $$",
         "CREATE VIEW eve_view AS SELECT lower('ABC') AS v",
@@ -4065,6 +4067,9 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         for (sql, answer) in [
             ("SELECT lower('ABC')", own),
             ("SELECT initials('ABC')", "made"),
+            ("SELECT * FROM search('hi')", "1"),
+            ("SELECT filter('q')", "made"),
+            ("SELECT count(*) FILTER (WHERE n > 5) FROM (SELECT 1 AS n) s", "0"),
             ("SELECT upper('abc')", "boss"),
             ("SELECT eve_owned()", "eves"),
             ("SELECT v FROM eve_view", "eves"),

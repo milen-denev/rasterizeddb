@@ -46,7 +46,6 @@ atan2
 atan2d
 atand
 atanh
-authorization
 avg
 between
 binary
@@ -83,11 +82,8 @@ clock_timestamp
 coalesce
 col_description
 collate
-collation
 concat
 concat_ws
-concurrently
-conflict
 constraint
 convert_from
 convert_to
@@ -103,7 +99,6 @@ covar_pop
 covar_samp
 crc32
 crc32c
-cross
 cube
 cume_dist
 current_database
@@ -142,7 +137,6 @@ enum_last
 enum_range
 erf
 erfc
-escape
 every
 except
 exclude
@@ -152,19 +146,15 @@ extract
 factorial
 family
 fetch
-filter
 first
 first_value
 float
 floor
-following
 for
 foreign
 format
 format_type
-freeze
 from
-full
 gcd
 gen_random_uuid
 generate_series
@@ -189,7 +179,6 @@ has_table_privilege
 hashtext
 hashtextextended
 having
-highlight
 hnsw
 host
 hostmask
@@ -200,7 +189,6 @@ inet_merge
 inet_same_family
 initcap
 initially
-inner
 int4range
 int8range
 intersect
@@ -210,7 +198,6 @@ is
 is_free_lock
 is_normalized
 isfinite
-isnull
 ivfflat
 join
 json
@@ -309,14 +296,12 @@ min_by
 min_scale
 mod
 mode
-natural
 nchar
 netmask
 network
 nextval
 normalize
 not
-notnull
 now
 nth_value
 ntile
@@ -329,18 +314,15 @@ numnode
 numrange
 obj_description
 octet_length
-of
 offset
 on
 only
 or
 order
-outer
 over
 overlaps
 overlay
 parse_ident
-partition
 percent_rank
 percentile_cont
 percentile_disc
@@ -419,7 +401,6 @@ point
 position
 pow
 power
-preceding
 precision
 primary
 quantile
@@ -447,7 +428,6 @@ rdb_route_point
 rdb_shard_of
 rdb_verify_database
 rdb_verify_table
-recursive
 references
 regexp_count
 regexp_instr
@@ -482,8 +462,6 @@ row_to_json
 rpad
 rtrim
 scale
-search
-search_score
 select
 session_user
 set
@@ -505,7 +483,6 @@ similar_to_escape
 sin
 sind
 sinh
-snippet
 some
 sparsevec
 spgist
@@ -605,7 +582,4 @@ where
 width_bucket
 window
 with
-within
-without
 xmlagg
-zone
