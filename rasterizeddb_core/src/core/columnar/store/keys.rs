@@ -412,6 +412,8 @@ enum Fate {
     Aborted,
     /// It runs, or has committed and a new snapshot does not see it yet.
     Open,
+    /// It ended, and how was forgotten since the look began.
+    Forgotten,
 }
 
 /// Whether a row holds its key against a writer.
@@ -421,8 +423,8 @@ enum Stand {
     Held,
     /// When this transaction has ended.
     Open(TxId),
-    /// It was deleted since the look began: what replaced it may have been
-    /// missed.
+    /// It was deleted since the look began, and what replaced it may have been
+    /// missed; or what it was then cannot be told any more.
     Again,
 }
 
@@ -431,15 +433,31 @@ struct Judge<'a> {
     /// What had committed when the look began.
     now: Visibility,
     writer: TxId,
+    /// The forgotten horizon before the look began. Whoever a row or a group
+    /// met since names below it did commit ([`super::sweep_only`]).
+    floor: TxId,
 }
 
-impl Judge<'_> {
+impl<'a> Judge<'a> {
+    /// Made before anything is looked at.
+    fn new(manager: &'a TransactionManager, now: Visibility, writer: TxId) -> Judge<'a> {
+        Judge { manager, now, writer, floor: manager.status().forgotten_below() }
+    }
+
+    /// Asked when the state's lock is let go of: a sweep may have taken an
+    /// aborted transaction's group away since and let the outcome be
+    /// forgotten, so it is the recorded one that counts.
     fn fate(&self, tx: TxId) -> Fate {
-        if tx == FROZEN_TX {
+        if tx == NO_TX {
+            return Fate::Aborted;
+        }
+        if tx == FROZEN_TX || tx < self.floor {
             return Fate::Committed;
         }
-        if self.manager.outcome(tx) == TxOutcome::Aborted {
-            return Fate::Aborted;
+        match self.manager.recorded_outcome(tx) {
+            Ok(TxOutcome::Aborted) => return Fate::Aborted,
+            Ok(_) => {}
+            Err(_) => return Fate::Forgotten,
         }
         if self.manager.is_running(tx) || self.manager.is_running(self.manager.top_level(tx)) {
             return Fate::Open;
@@ -447,9 +465,10 @@ impl Judge<'_> {
         // Read after it was found not to run: a commit is recorded before its
         // transaction stops running, so what is still unfinished here was cut
         // off with an earlier process.
-        match self.manager.outcome(tx) {
-            TxOutcome::Committed => Fate::Committed,
-            _ => Fate::Aborted,
+        match self.manager.recorded_outcome(tx) {
+            Ok(TxOutcome::Committed) => Fate::Committed,
+            Ok(_) => Fate::Aborted,
+            Err(_) => Fate::Forgotten,
         }
     }
 
@@ -461,8 +480,10 @@ impl Judge<'_> {
     /// A row `created` added and each of `deleted` deleted.
     fn stand(&self, created: TxId, deleted: impl IntoIterator<Item = TxId>) -> Stand {
         let creator = self.fate(created);
-        if creator == Fate::Aborted {
-            return Stand::Free;
+        match creator {
+            Fate::Aborted => return Stand::Free,
+            Fate::Forgotten => return Stand::Again,
+            Fate::Committed | Fate::Open => {}
         }
         let mut open = None;
         for tx in deleted.into_iter().filter(|tx| *tx != NO_TX) {
@@ -471,6 +492,7 @@ impl Judge<'_> {
             }
             match self.fate(tx) {
                 Fate::Aborted => {}
+                Fate::Forgotten => return Stand::Again,
                 _ if self.mine(tx) => return Stand::Free,
                 Fate::Committed if self.now.sees_delete(tx) => return Stand::Free,
                 Fate::Committed => return Stand::Again,
@@ -722,7 +744,7 @@ pub(crate) async fn find<S: StorageIO>(
     let wanted = Wanted { hashes: &hashes, key: &same, ranges: shape.ranges_of(cells) };
     for _ in 0..MOST_LOOKS {
         // (Before anything is looked at.)
-        let judge = Judge { manager: &manager, now: table.visibility_now_for(writer), writer };
+        let judge = Judge::new(&manager, table.visibility_now_for(writer), writer);
         let mut seen = Seen::default();
         in_row_files(table, shape, &wanted, &judge, table.slots_of_key(shape, cells).await, passed, &mut seen).await?;
         if seen.held.is_none() {
@@ -849,7 +871,7 @@ async fn stand_of<S: StorageIO>(table: &Table<S>, manager: &TransactionManager, 
         let key = |place: usize| keys.key(place);
         let mut found = None;
         for _ in 0..MOST_LOOKS {
-            let judge = Judge { manager, now: table.visibility_now_for(tx), writer: tx };
+            let judge = Judge::new(manager, table.visibility_now_for(tx), tx);
             let wanted = Wanted { hashes: &keys.hashes, key: &key, ranges: keys.ranges() };
             let mut seen = Seen::default();
             in_row_files(table, &keys.shape, &wanted, &judge, Slots::All, &|_| false, &mut seen).await?;
@@ -1041,7 +1063,7 @@ mod tests {
         };
         let (done, undone) = (settled(true), settled(false));
         let (other, me) = (manager.begin(), manager.begin());
-        let judge = Judge { manager: &manager, now: Visibility::for_snapshot(manager.snapshot_now(me), manager.clone()), writer: me };
+        let judge = Judge::new(&manager, Visibility::for_snapshot(manager.snapshot_now(me), manager.clone()), me);
         let savepoint = manager.begin_savepoint(me);
         for (created, deleted, stand) in [
             (done, vec![], Stand::Held),
@@ -1064,5 +1086,37 @@ mod tests {
         // Deleted since the look began: what replaced it may have been missed.
         manager.commit(other);
         assert_eq!(judge.stand(done, [other]), Stand::Again);
+    }
+
+    /// A sweep lets an outcome be forgotten while a look is under way: what
+    /// was undone does not count as done, by the file, and where there is
+    /// none the look is made again.
+    #[test]
+    fn an_outcome_forgotten_during_a_look_is_not_taken_for_a_commit() {
+        use crate::core::mvcc::status::StatusLog;
+        let dir = tempfile::tempdir().unwrap();
+        let on_file = StatusLog::open_with(dir.path().join("status"), true).unwrap();
+        for (log, group, row) in
+            [(on_file, Stand::Free, Stand::Held), (StatusLog::in_memory_with(true), Stand::Again, Stand::Again)]
+        {
+            let manager = Arc::new(TransactionManager::new(log));
+            let (done, undone) = (manager.begin(), manager.begin());
+            manager.commit(done);
+            manager.abort(undone);
+            // (The log settles by thousands, below who runs.)
+            for _ in 0..9_000 {
+                manager.commit(manager.begin());
+            }
+            let me = manager.begin();
+            let look = || Judge::new(&manager, Visibility::for_snapshot(manager.snapshot_now(me), manager.clone()), me);
+            let judge = look();
+            manager.settle_now();
+            manager.status().forget_below(TxId::MAX);
+            assert_eq!(manager.outcome(undone), TxOutcome::Committed, "not forgotten, so nothing is shown");
+            assert_eq!(judge.stand(undone, []), group, "a group it added");
+            assert_eq!(judge.stand(FROZEN_TX, [undone]), row, "a row it deleted");
+            // A look begun since meets only ids that a sweep has left.
+            assert_eq!(look().stand(done, []), Stand::Held);
+        }
     }
 }

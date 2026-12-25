@@ -61,36 +61,44 @@ pub(crate) async fn write_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::R
     let _segment = held(table).await;
     refuse_older_layout(table).await?;
     refuse_undecided(table, &table.visibility_now_for(tx)).await?;
-    let groups: Vec<(std::sync::Arc<GroupMeta>, Option<Marks>)> = {
-        let mut state = table.columnar_changes.state.lock().await;
-        state.load(table).await?;
-        state.live().iter().map(|g| (g.clone(), state.marks.get(&g.addr).cloned())).collect()
-    };
-    let shape = RowShape::of(&table.schema.fields);
-    if let Some(field) = left_out(shape.live.iter().map(|(f, _)| f), groups.iter().map(|(g, _)| g)) {
-        return Err(refuse_left_out(&table.schema.name, field));
-    }
     let horizon = table.version_horizon();
     // What every snapshot there is, or will be, sees done.
     let settled = |by: u64| by == FROZEN_TX || horizon.is_reclaimable(false, FROZEN_TX, by);
+    // Each group some snapshot sees, the stamps its rows are given, and who
+    // deleted some of them. Decided under the state's lock: the rows take
+    // long to write, and a sweep may let the outcomes be forgotten meanwhile.
+    let groups: Vec<_> = {
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(table).await?;
+        let kept = state.live().iter().filter_map(|g| {
+            let dropped = g.dropped_tx.filter(|by| !horizon.aborted(*by));
+            if horizon.aborted(g.created_tx) || dropped.is_some_and(settled) {
+                return None;
+            }
+            let made = if settled(g.created_tx) { FROZEN_TX } else { g.created_tx };
+            let marks = state.marks.get(&g.addr).map(|m| m.without(|by| horizon.aborted(by)));
+            let marks: Vec<_> = marks.iter().flat_map(|m| m.sets()).map(|(by, rows)| (*by, rows.clone(), settled(*by))).collect();
+            Some((g.clone(), made, dropped.unwrap_or(NO_TX), marks))
+        });
+        kept.collect()
+    };
+    let shape = RowShape::of(&table.schema.fields);
+    if let Some(field) = left_out(shape.live.iter().map(|(f, _)| f), groups.iter().map(|(g, ..)| g)) {
+        return Err(refuse_left_out(&table.schema.name, field));
+    }
     let mut cell = Vec::new();
     let mut written = 0u64;
-    for (g, marks) in &groups {
-        let dropped = g.dropped_tx.filter(|by| !horizon.aborted(*by));
-        if horizon.aborted(g.created_tx) || dropped.is_some_and(settled) {
-            continue;
-        }
+    for (g, made, dropped, marks) in &groups {
         // Who deleted each row: a row noted by itself was gone before the
         // group was dropped.
-        let mut deleted = vec![dropped.unwrap_or(NO_TX); g.rows as usize];
+        let mut deleted = vec![*dropped; g.rows as usize];
         let mut gone = vec![false; g.rows as usize];
-        for (by, rows) in marks.iter().flat_map(|m| m.sets()).filter(|(by, _)| !horizon.aborted(*by)) {
+        for (by, rows, settled) in marks {
             for row in rows.iter() {
                 deleted[row as usize] = *by;
-                gone[row as usize] |= settled(*by);
+                gone[row as usize] |= *settled;
             }
         }
-        let made = if settled(g.created_tx) { FROZEN_TX } else { g.created_tx };
         let bytes = read_group(&table.io_schema, g).await?;
         let columns = shape.columns(&bytes, g)?;
         drop(bytes);
@@ -100,7 +108,7 @@ pub(crate) async fn write_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::R
                 crate::core::cancel::step().await.map_err(|e| io::Error::other(e.as_str().to_string()))?;
             }
             let row = shape.row(&columns, i, &mut cell);
-            table.insert_version_of_group(row, made, deleted[i]).await.map_err(|e| io::Error::other(e.to_string()))?;
+            table.insert_version_of_group(row, *made, deleted[i]).await.map_err(|e| io::Error::other(e.to_string()))?;
             written += 1;
         }
     }
