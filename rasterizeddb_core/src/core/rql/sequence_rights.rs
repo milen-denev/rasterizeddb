@@ -10,6 +10,11 @@
 //! It is asked of the session's role. The calls in the body of a `SECURITY
 //! DEFINER` function are its owner's: they carry a mark ([`LENT`]) that names
 //! the owner to the statement that made it, and that no client can know.
+//!
+//! A column's stored default is written by another than takes its values, who
+//! needs no right to a sequence it names. The role that declares it does
+//! ([`Asked::declared`]); a name that is computed is known only when a value
+//! is taken, and is asked of who takes it, as PostgreSQL asks.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -20,7 +25,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::rql::privileges::{self, AclRow};
-use crate::core::rql::{sequence, sequence_catalog};
+use crate::core::rql::{functions, lock_set, sequence, sequence_catalog};
 
 /// What a mark begins with: after a function's name, or as the last argument
 /// of a sequence's function. What follows is [`Asked::lend`]'s.
@@ -143,6 +148,42 @@ impl Asked {
         lender_at(&self.held(), mark).is_some()
     }
 
+    /// The refusal when `text`, a declaration with its functions written out,
+    /// names a sequence in an expression it keeps that the role, or the owner
+    /// of the `SECURITY DEFINER` function the call is in, has no right to.
+    /// What a query in it calls is asked about where that runs, now; a name
+    /// that is not known yet, where the value is taken.
+    pub(crate) fn declared(&self, text: &str) -> Result<(), String> {
+        let queries = lock_set::query_spans(text);
+        let mut seen: Vec<(&'static str, String)> = Vec::new();
+        for (span, func, written, mark) in functions::sequence_calls(text) {
+            let literal = sequence_catalog::literal_name(&written);
+            if queries.iter().any(|q| q.start <= span.start && span.end <= q.end) {
+                seen.extend(literal.map(|name| (func, name)));
+                continue;
+            }
+            if let Some(name) = literal.or_else(|| declared_name(&written)) {
+                self.held_to(func, &name, mark.as_deref())?;
+                seen.push((func, name));
+            }
+        }
+        for (func, name) in sequence_catalog::calls_in(text) {
+            if !seen.iter().any(|(f, n)| *f == func && *n == name) {
+                self.held_to(func, &name, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal when a call is of a sequence that who it is asked of has
+    /// no right to.
+    fn held_to(&self, func: &'static str, name: &str, mark: Option<&str>) -> Result<(), String> {
+        match self.may(func, name, mark)? {
+            true => Ok(()),
+            false => Err(format!("permission denied for sequence {name}")),
+        }
+    }
+
     fn may(&self, func: &'static str, name: &str, mark: Option<&str>) -> Result<bool, String> {
         let mut held = self.held();
         // (A mark of another statement's is the caller's own call.)
@@ -183,18 +224,42 @@ fn lender_at(held: &Held, mark: &str) -> Option<usize> {
     (at < held.lenders.len()).then_some(at)
 }
 
+/// The sequence a declaration's argument `written` comes to when it is no
+/// plain literal: that of a constant (`lower('S')`), or a bare name, which a
+/// default reads as the sequence's own.
+fn declared_name(written: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, quoted_end};
+    // (A call in it would take a value.)
+    if contains_ignore_ascii_case(written, b"val") {
+        return None;
+    }
+    if let Ok(constant) = crate::core::rql::column_default::constant_text(written) {
+        return constant.map(|name| sequence::sequence_name_of(&name));
+    }
+    let name = written.split("::").next().unwrap_or(written).trim();
+    let bare = match name.starts_with('"') {
+        true => quoted_end(name.as_bytes(), 0, b'"') == name.len(),
+        false => !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')),
+    };
+    bare.then(|| sequence::sequence_name_of(name))
+}
+
 thread_local! {
     static STORED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Evaluates a column's stored default with `f`: whoever may write the row
-/// takes its values, as a `DEFAULT nextval('s')` gives them.
-pub(crate) fn stored<T>(f: impl FnOnce() -> T) -> T {
+/// Evaluates a column's stored default `expression` with `f`: whoever may
+/// write the row takes its values, as a `DEFAULT nextval('s')` gives them,
+/// unless it computes a sequence's name.
+pub(crate) fn stored<T>(expression: &str, f: impl FnOnce() -> T) -> T {
     struct Before(bool);
     impl Drop for Before {
         fn drop(&mut self) {
             STORED.with(|s| s.set(self.0));
         }
+    }
+    if sequence_catalog::computes_a_name(expression) {
+        return f();
     }
     let _before = Before(STORED.with(|s| s.replace(true)));
     f()
@@ -204,11 +269,33 @@ pub(crate) fn stored<T>(f: impl FnOnce() -> T) -> T {
 /// that takes it: its sequence calls marked as asked nothing ([`stored`]).
 pub(crate) fn stored_text(expression: &str) -> String {
     match sequence::session::asked() {
-        Some(asked) if crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val") => {
-            crate::core::rql::functions::lent_calls(expression, &asked.lend(None), &|_: &str| false)
+        Some(asked)
+            if crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
+                && !sequence_catalog::computes_a_name(expression) =>
+        {
+            functions::lent_calls(expression, &asked.lend(None), &|_: &str| false)
         }
         _ => expression.to_string(),
     }
+}
+
+/// The refusal when who takes a value of the stored default `expression`, the
+/// `nextval` of sequence `name` alone, may not: asked when that is named by
+/// no literal, which the declaration was asked about.
+pub(crate) fn ask_default(expression: &str, name: &str, database: u64) -> Result<(), String> {
+    let literal = expression
+        .strip_prefix("nextval('")
+        .and_then(|rest| rest.strip_suffix("')"))
+        .is_some_and(|inner| !inner.contains('\''));
+    if literal || sequence::session::asked().is_none() || !sequence_catalog::computes_a_name(expression) {
+        return Ok(());
+    }
+    // (`nextval(lower('S'))` alone counts by a counter of that very name,
+    // which is no other's.)
+    if name.contains(['(', '\'']) && sequence::explicit(database, name).is_none() {
+        return Ok(());
+    }
+    ask("nextval", name, None)
 }
 
 /// The refusal when who runs the statement may not call `func` on sequence
@@ -220,10 +307,7 @@ pub(crate) fn ask(func: &'static str, name: &str, mark: Option<&str>) -> Result<
     let Some(asked) = sequence::session::asked() else {
         return Ok(());
     };
-    match asked.may(func, name, mark)? {
-        true => Ok(()),
-        false => Err(format!("permission denied for sequence {name}")),
-    }
+    asked.held_to(func, name, mark)
 }
 
 #[cfg(test)]

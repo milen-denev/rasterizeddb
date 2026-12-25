@@ -3439,6 +3439,74 @@ async fn a_sequence_is_asked_about_wherever_the_call_is_written() {
     refused(&db, &mut s, "SELECT qset()").await;
 }
 
+/// Who declares a column's default is asked about the sequences it takes
+/// values from, however it names them; who takes the default is asked only
+/// where the name is computed for each row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_asked_about_where_it_is_declared() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ea", "eb"]).await;
+    ok(&db, &mut s, "CREATE SEQUENCE es").await;
+    ok(&db, &mut s, "CREATE TABLE given (id INT, x BIGINT)").await;
+    ok(&db, &mut s, "ALTER TABLE given OWNER TO ea").await;
+    ok(&db, &mut s, "ALTER TABLE given ALTER COLUMN x SET DEFAULT nextval('es')").await;
+    act_as(&mut s, Some("ea"));
+    for sql in [
+        "CREATE SEQUENCE mine",
+        "CREATE FUNCTION eset() RETURNS bigint LANGUAGE sql AS 'SELECT setval(''es'', 5000)'",
+        "CREATE FUNCTION emine() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''mine'')'",
+        "CREATE TABLE plain (id INT, x BIGINT)",
+        "CREATE TABLE parted (id INT, x BIGINT) PARTITION BY RANGE (id)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for default in [
+        "nextval('es')",
+        "nextval  ('es')",
+        "nextval(('es'))",
+        "nextval(lower('ES'))",
+        "nextval(\"es\")",
+        "nextval(es)",
+        "nextval('e'::text || 's')",
+        "setval(lower('ES'), 700)",
+        "nextval('mine') + setval('es', 40)",
+        "eset()",
+        "(1 + eset())",
+    ] {
+        for sql in [
+            format!("CREATE TABLE no (id INT, x BIGINT DEFAULT {default})"),
+            format!("CREATE TEMP TABLE no (id INT, x BIGINT DEFAULT {default})"),
+            format!("CREATE TABLE no (id INT, x BIGINT DEFAULT {default}) PARTITION BY RANGE (id)"),
+            format!("ALTER TABLE plain ALTER COLUMN x SET DEFAULT {default}"),
+            format!("ALTER TABLE parted ALTER COLUMN x SET DEFAULT {default}"),
+            format!("ALTER TABLE plain ADD COLUMN y BIGINT DEFAULT {default}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("permission denied for sequence es"), "{sql}: {e}");
+        }
+    }
+    // Its own, and what a superuser gave its table.
+    for sql in [
+        "CREATE TABLE own (id INT, x BIGINT DEFAULT nextval('mine'), y BIGINT DEFAULT emine())",
+        "CREATE TABLE own_p (id INT, x BIGINT DEFAULT emine()) PARTITION BY RANGE (id)",
+        "CREATE TABLE own_p1 PARTITION OF own_p FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO own_p (id) VALUES (1)",
+        "INSERT INTO given (id) VALUES (1)",
+        "CREATE TABLE later (id INT, x BIGINT DEFAULT (1 + nextval(lower('MINE'))))",
+        "INSERT INTO later (id) VALUES (1)",
+        "GRANT INSERT ON own, later TO eb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("eb"));
+    ok(&db, &mut s, "INSERT INTO own (id) VALUES (1)").await;
+    let e = refused(&db, &mut s, "INSERT INTO later (id) VALUES (2)").await;
+    assert!(e.contains("permission denied for sequence mine"), "{e}");
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('es')").await.as_deref(), Some("2"));
+}
+
 /// The sequences a `SECURITY DEFINER` function's body takes values from are
 /// its owner's to be allowed, in what that body calls too; the caller's own
 /// calls beside it, and in its arguments, are the caller's.

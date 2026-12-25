@@ -214,12 +214,21 @@ pub(super) fn asked_of(database: &Arc<Database>, state: &SessionState) -> Option
 pub(super) async fn read_rights(database: &Arc<Database>, tx: Option<TxId>, asked: Option<&Asked>, stmt: &str) {
     use crate::core::rql::privileges;
     let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
-    if !(has(b"nextval") || has(b"currval") || has(b"setval")) {
-        return;
-    }
     let Some(asked) = asked else {
         return;
     };
+    if !(has(b"nextval") || has(b"currval") || has(b"setval")) {
+        // A column's default may call one all the same. It is judged by the
+        // cached rows (`Asked::may`): read here while there are none, as
+        // after a GRANT of this block.
+        if privileges::cached(database).is_none()
+            && (has(b"INSERT") || has(b"COPY") || has(b"UPDATE") || has(b"MERGE"))
+            && let Ok(rows) = privileges::load_shared(database, tx).await
+        {
+            asked.read(rows, Vec::new());
+        }
+        return;
+    }
     // (None read is every call refused.)
     let Ok(rows) = privileges::load_shared(database, tx).await else {
         return;
@@ -241,6 +250,24 @@ pub(super) async fn read_rights(database: &Arc<Database>, tx: Option<TxId>, aske
         }
     }
     asked.read(rows, serials);
+}
+
+/// The refusal when who makes the declaration `stmt` has no right to a
+/// sequence that a default or another expression it keeps takes values from
+/// (`sequence_rights::Asked::declared`), in the body of a function it calls
+/// too; `None` for any other statement.
+pub(super) async fn declared_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str) -> Option<(&'static str, String)> {
+    use crate::core::rql::{functions, lock_set};
+    let asked = sequence::session::asked()?;
+    // (A `CREATE TABLE … AS` runs its query, and keeps none.)
+    if !lock_set::is_declaration(stmt) || lock_set::declared_queries(stmt).1 {
+        return None;
+    }
+    // (An error of the functions' is the statement's when it writes them out.)
+    let inlined = functions::inline_as_owners(database, stmt, tx, Some(&asked)).await.ok().flatten();
+    let text = inlined.as_deref().unwrap_or(stmt);
+    read_rights(database, tx, Some(&asked), text).await;
+    asked.declared(text).err().map(|e| ("42501", e))
 }
 
 /// The refusal when `role` may not make the sequence calls `stmt` makes
@@ -420,7 +447,9 @@ async fn prepare_calls(
     role: Option<&str>,
 ) -> Result<Option<String>, (&'static str, String)> {
     let lower_has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
-    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence")) {
+    // (`nextval  ('s')`, with more between the two, is a call as well.)
+    let calls = || (lower_has(b"tval") || lower_has(b"currval")) && !sequence_catalog::calls_in(stmt).is_empty();
+    if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence") || calls()) {
         return Ok(None);
     }
     for name in sequence_catalog::named_in(stmt) {

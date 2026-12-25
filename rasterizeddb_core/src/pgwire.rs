@@ -13379,7 +13379,11 @@ where
         let parsed = match parsed {
             Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
                 Some((code, message)) => Err((code, message)),
-                None => Ok(statement),
+                // Its table is made by a step of its own, which asks nothing.
+                None => match Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await {
+                    Some((code, message)) => Err((code, message)),
+                    None => Ok(statement),
+                },
             },
             other => other,
         };
@@ -13576,6 +13580,12 @@ where
             return Ok(());
         }
     };
+    // And the sequences a declaration keeps in its expressions.
+    if sequence_role.is_some()
+        && let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // A call of a `CREATE FUNCTION` function, as its body
     // (`rql::functions`), before views are expanded: a body may read one.
     let inlined_calls;

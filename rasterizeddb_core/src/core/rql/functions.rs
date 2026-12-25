@@ -747,6 +747,24 @@ pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -
     out
 }
 
+/// Each call in `sql` of a function that takes a sequence's name: where it
+/// is, the function, the argument that names the sequence, and the mark it
+/// has ([`lent_calls`]).
+pub(crate) fn sequence_calls(sql: &str) -> Vec<(std::ops::Range<usize>, &'static str, String, Option<String>)> {
+    use crate::core::rql::sequence_rights::LENT;
+    let marked = |arg: &String| -> Option<String> {
+        Some(arg.strip_prefix('\'')?.strip_prefix(LENT)?.strip_suffix('\'')?.to_string())
+    };
+    calls_in(sql, &|n| SEQUENCE_CALLS.contains(&n))
+        .into_iter()
+        .filter_map(|call| {
+            let func = SEQUENCE_CALLS.into_iter().find(|f| *f == call.name)?;
+            let mark = call.args.last().and_then(marked);
+            Some((call.span, func, call.args.into_iter().next()?, mark))
+        })
+        .collect()
+}
+
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here).

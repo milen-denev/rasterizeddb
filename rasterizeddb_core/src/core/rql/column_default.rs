@@ -405,6 +405,8 @@ pub fn evaluate_for_row(expression: &str, db_type: &DbType, database: u64) -> Re
     match evaluate(expression, db_type, database) {
         Ok(literal) => Ok(Some(literal)),
         Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() => Err(e),
+        // Nor one that is refused to who writes the row.
+        Err(e) if e.contains("permission denied for sequence") => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -589,6 +591,7 @@ fn evaluate_in(
     if let Some(name) = crate::core::rql::sequence::parse_nextval(text) {
         return Ok(match database {
             Some(database) => {
+                crate::core::rql::sequence_rights::ask_default(text, &name, database)?;
                 let next = crate::core::rql::sequence::next_checked(database, &name)?;
                 // An explicit sequence's values are its own; an implicit
                 // counter's take the shard id on a shard (B1a.9).
@@ -690,7 +693,7 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if database.is_none() {
         return Ok(String::new());
     }
-    let value = crate::core::rql::sequence_rights::stored(|| {
+    let value = crate::core::rql::sequence_rights::stored(text, || {
         crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])
     })?;
     let crate::core::rql::expr::Value::Data { .. } = &value else {
@@ -704,6 +707,20 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         text
     } else {
         format!("'{}'", text.replace('\'', "''"))
+    })
+}
+
+/// The text of `expression` when it reads no row, `None` for its NULL; an
+/// error when it is no such constant.
+pub(crate) fn constant_text(expression: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::expr::{Value, coerce_to_public, eval, parse};
+    let value = eval(&parse(&cstring_free(expression), &[])?, &crate::core::row::row::Row::default(), &[])?;
+    Ok(match value {
+        Value::Data { .. } => match coerce_to_public(value, &DbType::STRING) {
+            Value::Data { bytes, .. } => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::Null => None,
+        },
+        Value::Null => None,
     })
 }
 

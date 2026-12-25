@@ -746,6 +746,25 @@ pub fn computes_a_name(sql: &str) -> bool {
     calls_and_rest(sql).1
 }
 
+/// The sequence an argument names as a plain literal (`'s'`,
+/// `'public.s'::regclass`); `None` for one that is computed (`'s' || '1'`).
+pub(crate) fn literal_name(arg: &str) -> Option<String> {
+    let arg = arg.trim();
+    if !arg.starts_with('\'') {
+        return None;
+    }
+    let end = crate::core::sql_scan::string_literal_end(arg.as_bytes(), 0, false);
+    let cast = arg[end..].trim();
+    // (To a type that keeps the whole text.)
+    let keeps = |ty: &str| {
+        let ty = ty.trim().to_ascii_lowercase();
+        matches!(ty.strip_prefix("pg_catalog.").unwrap_or(&ty), "regclass" | "text" | "varchar" | "character varying")
+    };
+    let plain = cast.is_empty() || cast.starts_with("::") && cast.split("::").skip(1).all(keeps);
+    (plain && end >= 2 && arg.as_bytes()[end - 1] == b'\'')
+        .then(|| sequence::sequence_name_of(&arg[1..end - 1].replace("''", "'")))
+}
+
 /// [`calls_in`], and [`computes_a_name`].
 fn calls_and_rest(sql: &str) -> (Vec<(&'static str, String)>, bool) {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
@@ -782,11 +801,14 @@ fn calls_and_rest(sql: &str) -> (Vec<(&'static str, String)>, bool) {
             }
             let open = sql.len() - rest.len();
             let inner = &sql[open + 1..];
-            let arg_end = inner.find([',', ')']).unwrap_or(inner.len());
-            let arg = inner[..arg_end].trim();
-            let arg = arg.split("::").next().unwrap_or(arg).trim();
-            if arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2 {
-                let name = sequence::sequence_name_of(&arg[1..arg.len() - 1].replace("''", "'"));
+            // (The literal may hold a comma or a parenthesis.)
+            let lead = inner.len() - inner.trim_start().len();
+            let past = match inner[lead..].starts_with('\'') {
+                true => crate::core::sql_scan::string_literal_end(inner.as_bytes(), lead, false),
+                false => 0,
+            };
+            let arg_end = inner[past..].find([',', ')']).map_or(inner.len(), |end| past + end);
+            if let Some(name) = literal_name(&inner[..arg_end]) {
                 let call = (func, name);
                 if !out.contains(&call) {
                     out.push(call);
@@ -844,5 +866,11 @@ mod tests {
         // A call inside a string, a quoted name or a comment is text.
         assert!(named_in("SELECT 'nextval(''t_id_seq'')' AS d, \"currval('q')\" -- setval('r', 1)\n").is_empty());
         assert_eq!(named_in("SELECT 'x', nextval('s') /* currval('q') */"), vec!["s"]);
+        for plain in ["nextval('s')", "nextval  ( 'public.s'::pg_catalog.regclass )", "setval('a,b)', 1)"] {
+            assert!(!computes_a_name(plain) && !calls_in(plain).is_empty(), "{plain}");
+        }
+        for computed in ["nextval(('s'))", "nextval('s' || '1')", "nextval('s'::text || '1')", "nextval('st'::char)", "nextval(\"s\")"] {
+            assert!(computes_a_name(computed) && calls_in(computed).is_empty(), "{computed}");
+        }
     }
 }
