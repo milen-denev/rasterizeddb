@@ -990,6 +990,14 @@ impl<'a> Places<'a> {
         &sql[start..open]
     }
 
+    /// Whether the `[` at `open` is a subscript's: it comes after a value, not
+    /// after `ARRAY` or in the list of another constructor.
+    fn subscripts(sql: &str, open: usize) -> bool {
+        let before = sql[..open].trim_end();
+        let value = before.bytes().next_back().is_some_and(|b| is_identifier_byte(b) || matches!(b, b'"' | b')' | b']'));
+        value && !Self::word_before(sql, before.len()).eq_ignore_ascii_case("ARRAY")
+    }
+
     /// The function `at` is an argument of: the innermost parenthesis open
     /// comes right after a name that is no keyword taking a list.
     fn call_around(&mut self, at: usize) -> Option<&'a str> {
@@ -1070,8 +1078,8 @@ impl<'a> Places<'a> {
         let of = |name: Option<&str>, names: &[&str]| name.is_some_and(|n| names.iter().any(|f| n.eq_ignore_ascii_case(f)));
         const PERCENTILES: &[&str] = &["percentile_cont", "percentile_disc"];
         if sql.as_bytes()[inner] == b'[' {
-            if !Self::word_before(sql, inner).eq_ignore_ascii_case("ARRAY") {
-                return !before.ends_with(',');
+            if Self::subscripts(sql, inner) {
+                return true;
             }
             return of(self.call_around(at), PERCENTILES);
         }
@@ -2106,6 +2114,11 @@ mod tests {
             ("SELECT lag(n, 1, @) OVER (ORDER BY id) FROM d", "-1.5", "-1.5"),
             ("SELECT sum(n) OVER (ORDER BY id ROWS @ PRECEDING) FROM d", "2", "2"),
             ("SELECT a[@] FROM d", "2", "2"),
+            ("SELECT a [@] FROM d", "2", "2"),
+            ("SELECT a[1][@] FROM d", "2", "2"),
+            ("SELECT \"A\"[1:@] FROM d", "2", "2"),
+            ("SELECT (ARRAY[4, 5])[@]", "2", "2"),
+            ("SELECT percentile_cont(ARRAY [@]) WITHIN GROUP (ORDER BY n) FROM d", "0.5", "0.5"),
         ] {
             let expected = sql.replace('@', expected);
             assert_eq!(one(&sql.replace('@', "$1::float8"), text(0, value)), expected);
@@ -2116,6 +2129,10 @@ mod tests {
             "SELECT id FROM d WHERE f = @ LIMIT 1",
             "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n * @) FROM d",
             "SELECT id FROM d WHERE f = ANY(ARRAY[1, @])",
+            "SELECT ARRAY[@, 1]",
+            "SELECT ARRAY [@, 1]",
+            "SELECT ARRAY[[@, 1], [ @, 1]]",
+            "SELECT ARRAY[[1, 2], [@, @]]",
             "SELECT round(@) FROM d",
             "INSERT INTO d VALUES (1, @)",
         ] {
