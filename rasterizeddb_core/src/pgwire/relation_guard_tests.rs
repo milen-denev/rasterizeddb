@@ -397,3 +397,41 @@ async fn a_lent_parent_opens_its_partitions() {
         }
     }
 }
+
+/// Row-level security on one table leaves the others' reads settled by what
+/// their statement's checks noted: nothing is left to ask as they are opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policies_on_one_table_leave_the_others_settled() {
+    use crate::core::rights::{READ, Rights};
+    use crate::core::rql::policies;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "CREATE TABLE ruled (id INT PRIMARY KEY)",
+        "CREATE TABLE plain (id INT PRIMARY KEY)",
+        "CREATE TABLE ruled_p (id INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE ruled_p1 PARTITION OF ruled_p FOR VALUES FROM (0) TO (10)",
+        "ALTER TABLE ruled ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE ruled_p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY few ON ruled USING (id < 5)",
+        "GRANT SELECT ON ruled, plain, ruled_p TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let actor = policies::Actor { role: "app", superuser: false };
+    for (sql, held) in [
+        ("SELECT id FROM plain WHERE id = 1", false),
+        ("SELECT p.id FROM plain p JOIN ruled r ON r.id = p.id", true),
+        ("SELECT p.id FROM plain p JOIN ruled_p1 r ON r.id = p.id", true),
+    ] {
+        let rights = Rights::of("app", 1);
+        for name in ["ruled", "ruled_p1", "plain"] {
+            rights.note(name, READ);
+        }
+        let context = policies::context_noted(&db, sql, &actor, None, Some(&rights)).await.map_err(|e| e.1).unwrap();
+        assert_eq!(context.is_some(), held, "{sql}");
+        assert!(rights.may_read_now("plain"), "{sql}");
+        assert!(!rights.may_read_now("ruled") && !rights.may_read_now("ruled_p1"), "{sql}");
+    }
+}

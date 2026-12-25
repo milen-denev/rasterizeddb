@@ -163,6 +163,11 @@ impl Rights {
         self.note(name, HELD);
     }
 
+    /// No policy holds the role on `name`.
+    pub(crate) fn note_free(&self, name: &str) {
+        self.note(name, FREE);
+    }
+
     /// No table's policies hold the role.
     pub(crate) fn note_no_policy(&self) {
         self.noted.lock().policies = Policies::NoneHold;

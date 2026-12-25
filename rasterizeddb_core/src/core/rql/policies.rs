@@ -963,7 +963,8 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     context_noted(database, stmt, actor, tx, None).await
 }
 
-/// [`context`], noted in `rights` when no table's policies hold `actor`.
+/// [`context`], with each table `stmt` names whose policies do not hold
+/// `actor` noted in `rights`.
 pub(crate) async fn context_noted(
     database: &Arc<Database>,
     stmt: &str,
@@ -1001,6 +1002,16 @@ pub(crate) async fn context_noted(
                 if !tables.contains(&g) {
                     tables.push(g);
                 }
+            }
+        }
+    }
+    if let Some(rights) = rights {
+        for r in &references {
+            // By every name it may be kept under, as above.
+            let kept = database.resolve_key(&r.name);
+            let names = [Some(r.name.clone()), Some(r.name.to_ascii_lowercase()), kept];
+            if !names.iter().flatten().any(|name| holds(&ctx.rows, &ctx.parents, actor.role, name)) {
+                rights.note_free(&r.name);
             }
         }
     }
