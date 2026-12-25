@@ -6810,10 +6810,30 @@ fn compares_a_computed_character(body: &str, schema: &SmallVec<[SchemaField; 20]
         return false;
     };
     let computed = |e: &Expr| !matches!(e, Expr::Column(_));
+    // Of a column, by a cast or a call: `c::char(5)`.
+    let padded = |e: &Expr| yields_bpchar(e) && computed(e) && !crate::core::rql::expr::columns_of(e).is_empty();
     let rest = body[if keyword { at } else { end }..].trim();
     if keyword {
         let starts = |t: &str, w: &str| crate::core::sql_scan::starts_with_keyword(t, w);
         let list = if starts(rest, "NOT") { rest[3..].trim_start() } else { rest };
+        if yields_varchar(&left) && (starts(list, "IN") || starts(list, "BETWEEN")) && !crate::core::sql_scan::contains_ignore_ascii_case(list, b"select") {
+            let items: Vec<&str> = if starts(list, "IN") {
+                let list = list[2..].trim();
+                match list.strip_prefix('(').and_then(|l| l.strip_suffix(')')) {
+                    Some(items) => crate::core::sql_scan::split_top_level(items, b','),
+                    None => Vec::new(),
+                }
+            } else {
+                let bounds = &list["BETWEEN".len()..];
+                match top_level_words(bounds).into_iter().find(|&(s, e)| bounds[s..e].eq_ignore_ascii_case("AND")) {
+                    Some((s, e)) => vec![&bounds[..s], &bounds[e..]],
+                    None => Vec::new(),
+                }
+            };
+            if items.iter().any(|item| parse(item.trim(), schema).is_ok_and(|e| padded(&e))) {
+                return true;
+            }
+        }
         return constant
             && computed(&left)
             && yields_varchar(&left)
@@ -6829,7 +6849,8 @@ fn compares_a_computed_character(body: &str, schema: &SmallVec<[SchemaField; 20]
     let Ok(right) = parse(rest, schema) else {
         return false;
     };
-    (yields_varchar(&left) && computed(&left) && yields_bpchar(&right)) || (yields_varchar(&right) && computed(&right) && yields_bpchar(&left))
+    let beside = |varying: &Expr, other: &Expr| yields_varchar(varying) && (computed(varying) && yields_bpchar(other) || padded(other));
+    beside(&left, &right) || beside(&right, &left)
 }
 
 /// Whether `body` is `x IS [NOT] DISTINCT FROM y` with something other than
@@ -6857,7 +6878,14 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(') && (side.starts_with('\'') || !side.contains('['));
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
-    !(column_left && simple_right)
+    // Nor does the scan's `=` between two columns read a `character varying`
+    // without its blanks, as one beside a `character(n)` is.
+    let varying_beside_padded = || match (column_text_kind(left, schema), column_text_kind(right, schema)) {
+        (Some(TextSide::Varying), Some(TextSide::Padded)) | (Some(TextSide::Padded), Some(TextSide::Varying)) => true,
+        (Some(TextSide::Varying), None) => contains_padded_literal(right),
+        _ => false,
+    };
+    !(column_left && simple_right) || varying_beside_padded()
 }
 
 /// Whether `text` holds `x [NOT] IN (…)` whose `x` is no bare column — a

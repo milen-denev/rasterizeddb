@@ -4262,6 +4262,11 @@ pub async fn substitute_in_subqueries(
             let mut spec = spec?;
             crate::core::rql::collation_given::exists_on_keys(&current, &mut spec, database);
             let rows = run_subquery(&spec.inner_sql, database, tx).await?;
+            for (at, padded) in crate::core::rql::cte::character_columns(&spec.inner_sql, database).into_iter().enumerate() {
+                if padded && spec.outer_refs.get(at).is_some_and(|r| reads_varying(&current, clause.start, r, database)) {
+                    spec.outer_refs[at] = format!("rtrim({})", spec.outer_refs[at]);
+                }
+            }
             let exact: Vec<bool> = crate::core::rql::cte::blank_padded_columns(&spec.inner_sql, database)
                 .into_iter()
                 .map(|padded| !padded)
@@ -4359,6 +4364,13 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .unwrap_or(false);
+        let mut found = found;
+        if !exact
+            && crate::core::rql::cte::character_columns(&found.inner_sql, database).first() == Some(&true)
+            && reads_varying(&current, found.start, &found.operand, database)
+        {
+            found.operand = format!("rtrim({})", found.operand);
+        }
         let predicate = subquery::quantified_predicate(&found, &rows, document, exact)?;
         current = format!("{}{}{}", &current[..found.start], predicate, &current[found.end..]);
     }
@@ -4777,6 +4789,18 @@ pub async fn substitute_in_subqueries(
                 .into_iter()
                 .map(|padded| !padded)
                 .collect();
+            // Each `character varying` of the row beside a `character(n)`, as
+            // one alone below.
+            let character = crate::core::rql::cte::character_columns(&found.inner_sql, database);
+            let mut trimmed: Vec<(usize, usize)> = Vec::new();
+            if let Some(close) = character.contains(&true).then(|| crate::core::sql_scan::matching_close(&current, open)).flatten() {
+                for (i, item) in crate::core::sql_scan::split_top_level(&current[open + 1..close], b',').into_iter().enumerate() {
+                    if character.get(i) == Some(&true) && reads_varying(&current, found.start, item, database) {
+                        let at = item.as_ptr() as usize - current.as_ptr() as usize;
+                        trimmed.push((at, at + item.len()));
+                    }
+                }
+            }
             current = match subquery::rows_to_row_list(&rows, arity, &documents, &exact)? {
                 Some(list) => format!("{}{}{}", &current[..found.start], list, &current[found.end..]),
                 None => format!(
@@ -4786,6 +4810,11 @@ pub async fn substitute_in_subqueries(
                     &current[found.end..]
                 ),
             };
+            if !rows.is_empty() {
+                for (from, to) in trimmed.into_iter().rev() {
+                    current = format!("{}rtrim({}){}", &current[..from], &current[from..to], &current[to..]);
+                }
+            }
             continue;
         }
         let document = crate::core::rql::cte::document_columns(&found.inner_sql, database)
@@ -4842,7 +4871,6 @@ fn varying_in_operand(
     found: &crate::core::rql::subquery::InSubquery,
     database: &Arc<Database>,
 ) -> Option<(usize, usize)> {
-    use crate::core::rql::type_modifier::TextTypmod;
     let mut head = sql[..found.negated_start.unwrap_or(found.start)].trim_end();
     if found.negated_start.is_none() {
         let cut = head.len().checked_sub(2)?;
@@ -4858,27 +4886,49 @@ fn varying_in_operand(
         .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '.' | '"'))
         .last()
         .map(|(i, _)| i)?;
-    let reference = &head[from..to];
+    reads_varying(sql, found.start, &head[from..to], database).then_some((from, to))
+}
+
+/// Whether `reference`, read in the query of `sql` that holds byte `at`, is a
+/// `character varying` column of one of its relations, by the table's name or
+/// its alias.
+fn reads_varying(sql: &str, at: usize, reference: &str, database: &Arc<Database>) -> bool {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::rql::type_modifier::TextTypmod;
+    let reference = reference.trim();
     let (qualifier, column) = match reference.rsplit_once('.') {
-        Some((q, c)) => (Some(q.trim_matches('"')), c.trim_matches('"')),
+        Some((q, c)) => (Some(q.rsplit('.').next().unwrap_or(q).trim_matches('"')), c.trim_matches('"')),
         None => (None, reference.trim_matches('"')),
     };
-    let names = outer_relation_names(sql);
-    let mut tables: Vec<&String> = names.iter().filter(|n| qualifier.is_none_or(|q| q == n.as_str())).collect();
-    if tables.is_empty() {
-        tables = names.iter().collect();
+    let query = set_op_branch_at(sql, at);
+    let until = |words: &[&str], from: usize| words.iter().filter_map(|w| find_keyword(query, w, from)).min().unwrap_or(query.len());
+    let mut clauses: Vec<&str> = Vec::new();
+    if crate::core::sql_scan::starts_with_keyword(query.trim_start(), "UPDATE") {
+        let start = query.len() - query.trim_start().len() + "UPDATE".len();
+        clauses.push(&query[start..until(&["SET"], start)]);
     }
-    let varying = tables.iter().any(|name| {
-        database.schema_view(name).is_some_and(|view| {
+    if let Some(from) = find_keyword(query, "FROM", 0) {
+        let start = from + "FROM".len();
+        let end = until(&["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "RETURNING"], start);
+        clauses.push(&query[start..end]);
+        // `DELETE FROM t USING u`; a join's `USING (id)` names no relation.
+        if let Some(using) = find_keyword(query, "USING", start).filter(|&u| u < end) {
+            clauses.push(&query[using + "USING".len()..end]);
+        }
+    }
+    clauses.into_iter().flat_map(crate::core::rql::join_write::source_relations).any(|relation| {
+        if qualifier.is_some_and(|q| !relation.label.eq_ignore_ascii_case(q)) {
+            return false;
+        }
+        relation.table.and_then(|name| database.schema_view(&name)).is_some_and(|view| {
             view.schema().fields.iter().any(|f| {
                 !f.is_deleted
-                    && f.name == column
+                    && f.name.eq_ignore_ascii_case(column)
                     && f.db_type == crate::core::db_type::DbType::STRING
                     && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_)))
             })
         })
-    });
-    varying.then_some((from, to))
+    })
 }
 
 /// What a write to a referenced table still has to do for one foreign key,

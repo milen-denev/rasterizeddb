@@ -163,6 +163,7 @@ This release keeps the databases of different customers on one server further ap
 - **`time[]` beside `interval[]` in a `UNION`, `coalesce` or `CASE` is an `interval[]`**, and an `inet[]` cast to `text[]` keeps each address's length (`10.0.0.1/32`), as in PostgreSQL. A `time` beside a `date` or a timestamp reports `42846`, and `unnest(a)::text` is headed `unnest`.
 - **An enum column takes no `text`, and a `time` no `date`, without a cast** (`42804`), as in PostgreSQL: `UPDATE t SET mood = name`, `INSERT INTO t (moods) VALUES (ARRAY['ok'::text])`, `a time DEFAULT current_date`. Constants in quotes are read as the column's type as before.
 - `ON CONFLICT … DO UPDATE SET j = excluded.b` stores a `jsonb` in a `json` or a text column as `jsonb` writes it.
+- The blanks a `varchar` ends in count for nothing beside a `character(n)` in a row comparison, in `IS [NOT] DISTINCT FROM`, and in a subquery that reads the outer row, as they did in `=` already.
 
 ### Functions a table calls
 

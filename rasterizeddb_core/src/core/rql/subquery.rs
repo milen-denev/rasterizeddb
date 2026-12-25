@@ -2633,10 +2633,13 @@ pub fn quantified_predicate(
         return Err(format!("{} {quantifier} (subquery) over a json value is not supported", q.op));
     }
     let x = q.operand.as_str();
-    let bare = crate::core::rql::window_join::is_bare_reference(x);
+    // (A `character varying` beside a `character(n)` is read through `rtrim`,
+    // NULL where the column is.)
+    let column = x.strip_prefix("rtrim(").and_then(|c| c.strip_suffix(')')).unwrap_or(x);
+    let bare = crate::core::rql::window_join::is_bare_reference(column);
     let unknown = || -> Result<String, String> {
         if bare {
-            Ok(format!("{x} IN (NULL)"))
+            Ok(format!("{column} IN (NULL)"))
         } else {
             Err(format!(
                 "{} {quantifier} (subquery) over an expression, when the subquery yields a NULL, is not \

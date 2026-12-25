@@ -263,3 +263,53 @@ async fn an_assignment_makes_no_other_cast() {
     )
     .await;
 }
+
+/// The blanks a `character varying` ends in count for nothing beside a
+/// `character(n)`: in a row, an `IS DISTINCT FROM`, and a subquery that reads
+/// the outer row, by whatever name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_varying_text_beside_a_padded_one() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE TABLE va (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), s TEXT, u INT)",
+        "INSERT INTO va VALUES (1,'ab','ab','ab',1), (2,'ab  ','ab','ab  ',2), (3,'q','zz','z',NULL)",
+        "CREATE TABLE vb (id INT PRIMARY KEY, c CHAR(5), v VARCHAR(8), u INT)",
+        "INSERT INTO vb VALUES (1,'ab','ab ',1), (2,'ab','zz',2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (condition, rows) in [
+        ("(v, id) IN (SELECT c, 2 FROM vb)", &["2"][..]),
+        ("(v, id) NOT IN (SELECT c, 2 FROM vb)", &["1", "3"]),
+        ("(v, id) = ANY (SELECT c, 2 FROM vb)", &["2"]),
+        ("(a.v, a.u) IN (SELECT c, u FROM vb)", &["1", "2"]),
+        ("(v, id) IS NOT DISTINCT FROM (c, id)", &["1", "2"]),
+        ("v IS DISTINCT FROM 'ab'::bpchar", &["3"]),
+        ("v IS NOT DISTINCT FROM c", &["1", "2"]),
+        ("NOT (v IS NOT DISTINCT FROM c)", &["3"]),
+        ("v = c::char(5)", &["1", "2"]),
+        ("v IN (c::char(5), 'zz')", &["1", "2"]),
+        ("v = (SELECT a.c::char(5))", &["1", "2"]),
+        ("a.v IN (SELECT c FROM vb)", &["1", "2"]),
+        ("v IN (SELECT b.c FROM vb b WHERE b.u = a.id)", &["1", "2"]),
+        ("v NOT IN (SELECT b.c FROM vb b WHERE b.u = a.id)", &["3"]),
+        ("v <= ANY (SELECT c FROM vb WHERE id = 1)", &["1", "2"]),
+        ("EXISTS (SELECT 1 FROM vb b WHERE b.id = a.id AND b.c = a.v)", &["1", "2"]),
+        // A text's count.
+        ("a.s IN (SELECT c FROM vb)", &["1"]),
+        ("s IS NOT DISTINCT FROM c", &["1"]),
+    ] {
+        let sql = format!("SELECT id FROM va a WHERE {condition} ORDER BY id");
+        assert_eq!(cells(&db, &mut s, &sql).await, rows, "{sql}");
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT a.id, b.id FROM va a JOIN vb b ON a.v IS NOT DISTINCT FROM b.c ORDER BY 1, 2", &["1,1", "1,2", "2,1", "2,2"]),
+            ("SELECT a.id, b.id FROM va a JOIN vb b ON a.id = b.id WHERE a.v IS DISTINCT FROM b.c", &[]),
+            ("SELECT a.id, (SELECT count(*) FROM vb b WHERE b.c = a.v) FROM va a ORDER BY 1", &["1,2", "2,2", "3,0"]),
+        ],
+    )
+    .await;
+}
