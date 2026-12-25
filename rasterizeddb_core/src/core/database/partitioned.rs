@@ -704,6 +704,25 @@ impl Database {
             .await;
     }
 
+    /// What of [`Database::record_clean_shutdown`] can be done without
+    /// waiting, for a catalogue dropped with no clean stop: the plain tables.
+    /// A partitioned one resumes past its reservation, as after a crash.
+    /// `false` once `until` has passed.
+    pub(super) fn record_at_drop(&self, until: std::time::Instant) -> bool {
+        crate::core::rql::executor::settle_restarts(self);
+        for name in self.relation_names() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            if let Some(super::Relation::Plain(t)) = self.relation(&name)
+                && let Err(e) = t.record_serials_at_drop()
+            {
+                warn!("the exact SERIAL high-water of \"{name}\" was not recorded: {e}");
+            }
+        }
+        true
+    }
+
     /// The scheduler this database's partitions are maintained by (§7.3).
     pub fn partition_maintenance(&self) -> &StdArc<crate::core::partition::maintenance::Scheduler> {
         &self.partition_maintenance

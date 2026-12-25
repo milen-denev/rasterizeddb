@@ -187,9 +187,43 @@ pub struct DatabaseCatalog {
     /// What the salts of roles that do not exist are made with
     /// ([`DatabaseCatalog::stand_in_verifier`]), once one was asked for.
     salt_secret: std::sync::OnceLock<[u8; 32]>,
+    /// Dropped as a killed process leaves it ([`DatabaseCatalog::leave_as_killed`]).
+    killed: AtomicBool,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
+}
+
+/// The longest a dropped catalogue writes its counters for.
+const AT_DROP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A program that embeds the engine may just drop it: its `SERIAL` and
+/// identity counters are then written exactly, so the next open leaves no gap.
+/// After a clean stop (`shutdown::seal_all`) there is nothing to write.
+///
+/// Here and not where a `Database` is dropped: the directory's lock is still
+/// held. A database outlives it while a task or a caller has it, and one that
+/// wrote then could lower the record of whoever opened the directory since,
+/// which would give numbers twice.
+impl Drop for DatabaseCatalog {
+    fn drop(&mut self) {
+        // A write may start a checkpoint, which needs the runtime.
+        if self._lock.is_none()
+            || *self.killed.get_mut()
+            || std::thread::panicking()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        // (Its directory may have been removed before it.)
+        if !self.root_path().is_some_and(|root| root.join(LOCK_FILE).exists()) {
+            return;
+        }
+        let until = std::time::Instant::now() + AT_DROP;
+        if !self.all().iter().all(|database| database.record_at_drop(until)) {
+            warn!("not every SERIAL counter was recorded exactly: some tables' next ids leave a gap");
+        }
+    }
 }
 
 /// Keeps a database attached for as long as a session is using it.
@@ -329,6 +363,7 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -388,6 +423,7 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
             _lock: None,
         })
     }
@@ -410,6 +446,7 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
             _lock: None,
         })
     }
@@ -433,6 +470,13 @@ impl DatabaseCatalog {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// For the tests of a crash: this catalogue's drop writes nothing, as a
+    /// killed process does not.
+    #[doc(hidden)]
+    pub fn leave_as_killed(&self) {
+        self.killed.store(true, Ordering::Release);
     }
 
     /// The name a connection that names no database is given.
