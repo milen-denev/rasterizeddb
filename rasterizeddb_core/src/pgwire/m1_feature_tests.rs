@@ -4,6 +4,7 @@
 use super::feature_round_tests::{db, q};
 use super::k1_function_tests::agree;
 use super::owner_tests::session;
+use super::param_type_tests::described;
 use super::r14_undo_tests::notices;
 
 /// A generated column is computed from the values the row holds, in their
@@ -87,4 +88,62 @@ async fn a_body_is_kept_as_it_is_written() {
     let rows = q(&db, &mut s, sql).await.unwrap();
     let of = |strict: &str, volatile: &str| vec![Some(body.to_string()), Some(strict.to_string()), Some(volatile.to_string())];
     assert_eq!(rows, [of("t", "s"), of("f", "v")]);
+}
+
+/// An alias before a call with an argument left out is not the name of a
+/// `WITH` item: each call has its default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_is_given_to_calls_behind_an_alias() {
+    agree(&[
+        ("create function f(a int, b int default 7) returns int language sql as $$ select a * b $$", &[]),
+        ("create table t (a int)", &[]),
+        ("insert into t values (1), (2)", &[]),
+        ("select f(3) as x union all select f(2) order by x", &["14", "21"]),
+        ("select f(a) as x from t where f(a) > 7 order by f(a)", &["14"]),
+        ("select f(a) as x, count(*) from t group by f(a) order by 1", &["7,1", "14,1"]),
+        ("with f(a) as (select 5) select a from f", &["5"]),
+        ("with f(a) as materialized (select 5) select a from f", &["5"]),
+        ("with f(a) as not materialized (select 5) select a from f", &["5"]),
+    ])
+    .await;
+}
+
+/// A parameter that is an argument of a function is described with the
+/// parameter's type, by its place, its name or as one of a VARIADIC's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_functions_argument_is_described_by_its_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "create table t (id int primary key, a int)",
+        "create function f(a int, b int default 7) returns int language sql as $$ select a * b $$",
+        "create function g(a text, b numeric default 1.5, c date default '2020-02-02') returns text language plpgsql as $$ begin return a || b || c; end $$",
+        "create function o(a int, out p int, out q text) language plpgsql as $$ begin p := a + 1; q := 'q' || a; end $$",
+        "create function v(variadic xs int[]) returns int language sql as $$ select sum(x)::int from unnest(xs) x $$",
+        "create function r(lo int, hi int) returns table(id int) language sql stable as $$ select id from t where id between lo and hi $$",
+        "create function two(a int) returns int language sql as $$ select a $$",
+        "create function two(a text, b date) returns int language sql as $$ select 1 $$",
+        "create procedure pr(a int, inout b text) language plpgsql as $$ begin b := b || a; end $$",
+    ] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, want) in [
+        ("select f($1)", &[23][..]),
+        ("select f($1, $2)", &[23, 23]),
+        ("select f(b => $1, a => $2)", &[23, 23]),
+        ("select f(a := $1)", &[23]),
+        ("select g($1, c => $2)", &[25, 1082]),
+        ("select g($1, $2)", &[25, 1700]),
+        ("select * from o($1)", &[23]),
+        ("select v($1, $2, $3)", &[23, 23, 23]),
+        ("select v(variadic $1)", &[1007]),
+        ("select * from r($1, $2)", &[23, 23]),
+        ("select two($1), two($2, $3)", &[23, 25, 1082]),
+        ("call pr($1, $2)", &[23, 25]),
+        ("insert into t (id, a) values ($1, f($2))", &[23, 23]),
+        ("update t set a = f(a, $1) where id = $2", &[23, 23]),
+        ("select f($1::int)", &[23]),
+    ] {
+        assert_eq!(described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).0, want, "{sql}");
+    }
 }

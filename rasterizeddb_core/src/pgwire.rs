@@ -6560,6 +6560,8 @@ where
         };
         // A write of a view, whose table has the columns' types.
         let through_view = Box::pin(view_writes::described(database, &domain_free)).await;
+        // The functions read, whose parameters are types of the statement's.
+        Box::pin(crate::core::rql::functions::may_call_a_routine(database, read)).await;
         let reported = param_infer::infer(database, through_view.as_deref().unwrap_or(&domain_free), &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {

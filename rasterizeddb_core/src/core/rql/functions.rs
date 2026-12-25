@@ -391,6 +391,9 @@ pub struct FunctionRegistry {
     /// The oids the functions of a name have or had, for `regproc` in the
     /// binary form.
     oids: dashmap::DashMap<String, Vec<i64>>,
+    /// The parameters of the routines of a name, for the types of those a
+    /// client's statement gives as `$n`.
+    parameters: dashmap::DashMap<String, Vec<CallParameters>>,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -400,6 +403,27 @@ pub struct FunctionRegistry {
     pending: std::sync::Mutex<Vec<TxId>>,
 }
 
+/// The parameters a call of a routine gives values for.
+#[derive(Clone)]
+struct CallParameters {
+    /// Each name, "" for one without, and the oid its value is described
+    /// with, 0 for a type that has none here.
+    each: Vec<(String, i64)>,
+    left_out: usize,
+    variadic: bool,
+}
+
+impl CallParameters {
+    fn of(routine: &Routine) -> Self {
+        let oid = |ty: &String| crate::core::rql::catalog_model::type_oid_by_name(&base_type(&routine.types, ty));
+        CallParameters {
+            each: routine.arg_names.iter().cloned().zip(routine.arg_types.iter().map(oid)).collect(),
+            left_out: routine.left_out(),
+            variadic: routine.variadic,
+        }
+    }
+}
+
 impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
         let rows = routine.may_give_rows();
@@ -407,6 +431,12 @@ impl FunctionRegistry {
         if routine.variadic || routine.left_out() > 0 {
             self.uneven.insert(routine.name.clone(), ());
         }
+        // (A routine is its name and the number of its parameters.)
+        let given = CallParameters::of(routine);
+        let mut parameters = self.parameters.entry(routine.name.clone()).or_default();
+        parameters.retain(|p| p.each.len() != given.each.len());
+        parameters.push(given);
+        drop(parameters);
         // (As they are read again from the catalogue, without their lengths.)
         let js = routine.language == crate::core::js::LANGUAGE;
         let types: Vec<String> = routine.arg_types.iter().map(|ty| if js { ty.clone() } else { without_lengths(ty) }).collect();
@@ -421,6 +451,34 @@ impl FunctionRegistry {
     /// than there are where one was dropped since.
     pub(crate) fn oids_of(&self, name: &str) -> Vec<i64> {
         self.oids.get(name).map(|oids| oids.value().clone()).unwrap_or_default()
+    }
+
+    /// The type of one argument of a call of `name` that has `args` of them:
+    /// the one named `label`, or the one at `position`; `array` when it is
+    /// written `VARIADIC`. `None` where the routines of the name, by what was
+    /// read last, do not say one.
+    pub(crate) fn argument_oid(&self, name: &str, args: usize, position: usize, label: Option<&str>, array: bool) -> Option<i64> {
+        let routines = self.parameters.get(name)?;
+        let mut found = None;
+        for p in routines.iter() {
+            let most = p.each.len();
+            if args + p.left_out < most || args > most && !p.variadic {
+                continue;
+            }
+            let oid = match label {
+                Some(label) => p.each.iter().find(|(n, _)| n == label)?.1,
+                None if p.variadic && !array && position + 1 >= most => {
+                    let of = p.each.last()?.1;
+                    crate::pg_params::array_element_oid(i32::try_from(of).ok()?)?.into()
+                }
+                None => p.each.get(position)?.1,
+            };
+            if oid == 0 || found.is_some_and(|f| f != oid) {
+                return None;
+            }
+            found = Some(oid);
+        }
+        found
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
