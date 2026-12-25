@@ -80,6 +80,23 @@ async fn a_body_tells_where_it_was_called() {
     .await;
 }
 
+/// `1/0` in `x + 1/0` is worked out ahead of the row, and `x * 1/0` is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_division_of_constants_tells_its_expression() {
+    agree(&[
+        ("create function ctx(q text) returns text language plpgsql as $$ declare c text; begin\n  execute q; return '-';\nexception when others then get stacked diagnostics c = pg_exception_context; return c; end $$", &[]),
+        ("create function y1(x int) returns int language plpgsql as $$ declare a int; begin a := x + 1/0; return a; end $$", &[]),
+        ("create function y2(x int) returns int language plpgsql as $$ begin if x > 5 then return 1; end if; return x + 1/0; end $$", &[]),
+        ("create function y3(x int) returns int language plpgsql as $$ declare a int; begin a := x * 1/0; return a; end $$", &[]),
+        ("create function y4(x int) returns int language plpgsql as $$ declare a int; begin a := (4 * 2 % 0) - x; return a; end $$", &[]),
+        ("select ctx('select y1(3)')", &["PL/pgSQL assignment \"a := x + 1/0\"\nPL/pgSQL function y1(integer) line 1 at assignment\nSQL statement \"select y1(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("select ctx('select y2(3)')", &["PL/pgSQL expression \"x + 1/0\"\nPL/pgSQL function y2(integer) line 1 at RETURN\nSQL statement \"select y2(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("select ctx('select y3(3)')", &["PL/pgSQL function y3(integer) line 1 at assignment\nSQL statement \"select y3(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("select ctx('select y4(3)')", &["PL/pgSQL assignment \"a := (4 * 2 % 0) - x\"\nPL/pgSQL function y4(integer) line 1 at assignment\nSQL statement \"select y4(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+    ])
+    .await;
+}
+
 /// A body whose last block has no END, or more after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_does_not_end_is_refused_where_it_is_written() {
