@@ -919,9 +919,10 @@ ENFORCED` constraints are refused (0A000).
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
-move it, as a `setval` does: a `ROLLBACK` does not take it back. Its other
-options are refused (0A000): create a sequence with them, and give it to the
-column as its default.
+move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
+leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
+taken, and any other is refused (0A000): create a sequence with them, and give
+it to the column as its default.
 Its name follows the table's and the column's when they are renamed, where
 PostgreSQL keeps the old one.
 

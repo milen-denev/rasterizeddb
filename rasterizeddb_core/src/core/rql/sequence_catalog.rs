@@ -314,6 +314,21 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
     Ok(o)
 }
 
+/// `options` without `RESTART`, `OWNED BY` and those that leave a column's
+/// counter as it is: it starts at 1, steps by 1 and counts in 64 bits. (Django
+/// writes `AS bigint` where a key is widened.)
+pub fn beyond_a_counter(options: &SequenceOptions) -> SequenceOptions {
+    let mut rest = SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    rest.data_type = rest.data_type.filter(|ty| ty != "bigint");
+    rest.increment = rest.increment.filter(|by| *by != 1);
+    rest.min = rest.min.filter(|min| !matches!(min, None | Some(1)));
+    rest.max = rest.max.filter(|max| max.is_some());
+    rest.start = rest.start.filter(|start| *start != 1);
+    rest.cache = rest.cache.filter(|cache| *cache < 1);
+    rest.cycle = rest.cycle.filter(|cycle| *cycle);
+    rest
+}
+
 /// The definition `options` give a new sequence `name`, with PostgreSQL's
 /// defaults and checks (22023).
 pub fn definition_of(name: &str, options: &SequenceOptions) -> Result<SequenceDef, Refusal> {
@@ -1986,6 +2001,16 @@ mod tests {
         assert_eq!(options.restart, Some(Some(7)));
         let SequenceStatement::Alter { options, .. } = create("ALTER SEQUENCE s RESTART") else { panic!() };
         assert_eq!(options.restart, Some(None));
+        for (written, taken) in [
+            ("AS bigint", true),
+            ("AS int8 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 20 NO CYCLE RESTART WITH 5 OWNED BY t.id", true),
+            ("INCREMENT BY 10", false),
+            ("MAXVALUE 100", false),
+            ("AS smallint", false),
+        ] {
+            let SequenceStatement::Alter { options, .. } = create(&format!("ALTER SEQUENCE t_id_seq {written}")) else { panic!() };
+            assert_eq!(beyond_a_counter(&options) == SequenceOptions::default(), taken, "{written}");
+        }
         assert!(parse_sequence_statement("CREATE TABLE s (a INT)").is_none());
     }
 

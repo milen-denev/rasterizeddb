@@ -163,7 +163,7 @@ async fn alter_counter(
     if let Some((code, _)) = Box::pin(owner_refusal(database, state, &[table.to_string()])).await {
         return Ok(Err((code, format!("must be owner of sequence {shown}"))));
     }
-    let rest = sequence_catalog::SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    let rest = sequence_catalog::beyond_a_counter(options);
     let owned = options.owned_by.as_ref().is_none_or(|by| by.replace('"', "").eq_ignore_ascii_case(&format!("{table}.{column}")));
     if renamed || !owned || rest != sequence_catalog::SequenceOptions::default() {
         let message = format!(
