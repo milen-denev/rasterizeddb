@@ -742,6 +742,11 @@ fn enum_name(oid: i32) -> Option<String> {
     ENUMS.with_borrow(|enums| enums.iter().find(|(known, _)| *known == oid).map(|(_, name)| name.clone()))
 }
 
+/// Whether `ty` is an enum of the statement that is read.
+pub(crate) fn is_enum(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && enum_name(oid(ty)).is_some()
+}
+
 /// The type of the enum `name`, whose name is kept.
 fn of_enum(name: &str) -> Option<usize> {
     let of = i32::try_from(user_types::oid_of(name)).ok()?;
@@ -930,7 +935,9 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         // (They take the oid of what a name stands for.)
         "max" | "min" if argument(0).is_some_and(|ty| ty != UNKNOWN && ty & ARRAY == 0 && shows_a_name(oid(ty))) => typed(OID, -1),
         // (Of a table's rows they give a record.)
-        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR | NUMERIC)).map(bare),
+        "max" | "min" => argument(0).filter(|ty| *ty & ARRAY == 0 && matches!(oid(*ty), OID | BPCHAR | NUMERIC) || is_enum(*ty)).map(bare),
+        "enum_first" | "enum_last" => argument(0).filter(|ty| is_enum(*ty)).map(bare),
+        "enum_range" => array_of(argument(0).filter(|ty| is_enum(*ty)).or_else(|| argument(1).filter(|ty| is_enum(*ty))).map(bare)),
         "sum" => argument(0).filter(|ty| *ty & ARRAY == 0 && oid(*ty) == NUMERIC).map(bare),
         "first_value" | "last_value" | "nth_value" | "any_value" => argument(0).map(unmodified),
         "lag" | "lead" if types.len() == 3 => common([argument(0), argument(2)]).map(unmodified),

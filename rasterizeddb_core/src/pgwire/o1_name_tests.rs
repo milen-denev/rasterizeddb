@@ -166,6 +166,101 @@ async fn what_is_kept_calls_the_function_it_was_made_with() {
     .await;
 }
 
+/// Wherever the call stands: in a condition, a sort, a view, an index of some
+/// rows, a policy, a new type's value, over a temporary table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_wherever_it_is_called() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table wt(a int, b text, m mood, v varchar(5))", &[]),
+        ("insert into wt values (1, 'x', 'ok', 'q'), (2, 'y', 'sad', 'r')", &[]),
+        ("create function wf(int) returns text language sql immutable as $$select 'int'$$", &[]),
+        ("create function wf(numeric) returns text language sql immutable as $$select 'numeric'$$", &[]),
+        ("create function wf(text) returns text language sql immutable as $$select 'text'$$", &[]),
+        ("create function wf(mood) returns text language sql immutable as $$select 'mood'$$", &[]),
+        ("create function wg(mood) returns mood language sql immutable as $$select $1$$", &[]),
+        ("select a from wt where wf(m) = 'mood' and wf(v) = 'text' order by wf(m), a", &["1", "2"]),
+        ("select x.a from wt x join wt y on wf(x.m) = 'mood' and x.a = y.a order by 1", &["1", "2"]),
+        ("select wf(m), count(*) from wt group by wf(m) having wf(max(m)) = 'mood'", &["mood,2"]),
+        ("select wf(mode() within group (order by m)), wf(enum_first(null::mood)), wf(coalesce(wg('ok'), 'sad')) from wt", &["mood,mood,mood"]),
+        ("with r as (select wg(m) from wt) select wf(wg) from r", &["mood", "mood"]),
+        ("update wt set b = wf(m) where wf(m) = 'mood' and a = 2", &[]),
+        ("select b from wt where a = 2", &["mood"]),
+        ("create view wv as with c as (select max(m) as z, a + 1.5 as n from wt group by a) select wf(z), wf(n) as n from c", &[]),
+        ("select * from wv", &["mood,numeric", "mood,numeric"]),
+        ("create view ww(p, q) as select wf(m), wf(a) from wt where wf(m) = 'mood'", &[]),
+        ("select * from ww", &["mood,int", "mood,int"]),
+        ("create materialized view wm as select wf(m) as x, wf(a) as y from wt", &[]),
+        ("select * from wm", &["mood,int", "mood,int"]),
+        ("create unique index wi on wt (v) where wf(m) = 'mood' and wf(a) = 'int'", &[]),
+        ("insert into wt values (3, 'x', 'ok', 'q')", &["!23505"]),
+        ("alter table wt alter column b type text using wf(m) || wf(a) || array_to_string(array[wf(b), wf(v)], '-')", &[]),
+        ("select b from wt order by a", &["moodinttext-text", "moodinttext-text"]),
+        ("create temp table wq(id int, m mood)", &[]),
+        ("insert into wq values (1, 'ok')", &[]),
+        ("select wf(x), wf(m) from (select id + 1.5 as x, m from wq) q", &["numeric,mood"]),
+        ("create temp view wtv as select wf(m), wf(id) as i from wq", &[]),
+        ("select * from wtv", &["mood,int"]),
+        ("drop view wtv", &[]),
+        ("drop table wq", &[]),
+        ("create role o1_wr", &[]),
+        ("grant select on wt to o1_wr", &[]),
+        ("alter table wt enable row level security", &[]),
+        ("create policy wp on wt using (wf(a) = 'int' and wf(m) = 'mood' and wf(coalesce(m, 'ok')) = 'mood')", &[]),
+        ("set role o1_wr", &[]),
+        ("select a from wt order by 1", &["1", "2"]),
+        ("reset role", &[]),
+        ("alter policy wp on wt using (wf(a) = 'text')", &[]),
+        ("set role o1_wr", &[]),
+        ("select a from wt order by 1", &[]),
+        ("reset role", &[]),
+        ("drop materialized view wm", &[]),
+        ("drop view ww, wv", &[]),
+        ("drop table wt", &[]),
+        ("drop role o1_wr", &[]),
+    ])
+    .await;
+}
+
+/// In what a write sets, in its condition and in what it gives back, with no
+/// type of a client's in the database and in one with an enum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_in_a_write() {
+    let columnar = if cfg!(feature = "columnar") { " using columnar" } else { "" };
+    let column_only = if cfg!(feature = "columnar") { " using column_only" } else { "" };
+    for with_an_enum in [false, true] {
+        for (t, kind) in [("sh", ""), ("sc", columnar), ("so", column_only), ("sp", " partition by range (a)"), ("st", "")] {
+            let made = format!("create {}table {t}(a int, b text){kind}", if t == "st" { "temp " } else { "" });
+            let sql = |text: &str| text.replace("$t", t);
+            let mut cases: Vec<(String, &[&str])> = Vec::new();
+            if with_an_enum {
+                cases.push(("create type mood as enum ('sad', 'ok')".to_string(), &[]));
+                cases.push(("create function sf(mood) returns text language sql immutable as $$select 'mood'$$".to_string(), &[]));
+            }
+            cases.push(("create function sf(int) returns text language sql immutable as $$select 'int'$$".to_string(), &[]));
+            cases.push(("create function sf(text) returns text language sql immutable as $$select 'text'$$".to_string(), &[]));
+            cases.push((made, &[]));
+            if t == "sp" {
+                cases.push(("create table sp1 partition of sp for values from (0) to (100)".to_string(), &[]));
+            }
+            let rest: &[(&str, &[&str])] = &[
+                ("insert into $t values (1, 'x'), (2, 'y'), (3, 'z')", &[]),
+                ("delete from $t where sf(a) = 'text'", &[]),
+                ("select a, b from $t order by a", &["1,x", "2,y", "3,z"]),
+                ("update $t set b = sf(a) || sf(b) where sf(a) = 'int' and a < 3", &[]),
+                ("select a, b from $t order by a", &["1,inttext", "2,inttext", "3,z"]),
+                ("update $t as r set b = sf(r.a + 1) where sf(r.b) = 'text' and r.a = 3", &[]),
+                ("select a, b from $t order by a", &["1,inttext", "2,inttext", "3,int"]),
+                ("delete from $t where sf(a) = 'int' and a > 1 returning sf(a), sf(b)", &["int,text", "int,text"]),
+                ("select a from $t order by a", &["1"]),
+            ];
+            cases.extend(rest.iter().map(|(text, rows)| (sql(text), *rows)));
+            let cases: Vec<(&str, &[&str])> = cases.iter().map(|(text, rows)| (text.as_str(), *rows)).collect();
+            agree(&cases).await;
+        }
+    }
+}
+
 /// One made with the only function of its name, and another made afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_of_the_only_function_stays_with_it() {
@@ -237,7 +332,10 @@ async fn a_call_kept_by_its_signature_marks_the_directory() {
 /// write asks for the right to the one that is called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_right_is_that_of_the_function_meant() {
-    agree(&[
+    use crate::core::cancel::{VIEWER, Viewer};
+    // (`COMMENT ON` asks the role of a session a client opened.)
+    let login = Viewer { user: "rasterized".to_string(), superuser: true };
+    let cases: &[(&str, &[&str])] = &[
         ("create role o1_ru", &[]),
         ("create function r2(int) returns int language sql immutable as 'select $1'", &[]),
         ("create function r2(text) returns int language sql immutable as 'select 2'", &[]),
@@ -260,12 +358,13 @@ async fn a_right_is_that_of_the_function_meant() {
         ("grant execute on function r2(text) to o1_ru", &["!42501"]),
         ("reset role", &[]),
         ("select obj_description('r2(int)'::regprocedure)", &["mine"]),
+        ("select obj_description('r2(int)'::regprocedure, 'pg_proc'), obj_description('r2(text)'::regprocedure, 'pg_proc')", &["mine,NULL"]),
         ("drop table rt, rs", &[]),
         ("drop function r2(int)", &[]),
         ("drop function r2(text)", &[]),
         ("drop role o1_ru", &[]),
-    ])
-    .await;
+    ];
+    VIEWER.scope(login, Box::pin(agree(cases))).await;
 }
 
 /// A temporary table takes a `NOT ENFORCED` constraint, a partition has its
@@ -280,6 +379,9 @@ async fn a_check_that_is_not_enforced_goes_where_the_table_does() {
         ("alter table nt rename column b to c", &[]),
         ("alter table nt drop constraint nt_a_check", &[]),
         ("select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'nt'::regclass", &["nt_b_check,CHECK ((c > 1)) NOT ENFORCED"]),
+        ("alter table nt rename constraint nt_b_check to nb", &[]),
+        ("alter table nt drop constraint if exists nt_b_check", &[]),
+        ("select conname, conenforced from pg_constraint where conrelid = 'nt'::regclass", &["nb,f"]),
         ("create table np(a int, b int) partition by range (a)", &[]),
         ("create table np1 partition of np for values from (0) to (10)", &[]),
         ("alter table np add constraint p1 check (b > 0) not enforced", &[]),
@@ -362,6 +464,11 @@ async fn what_an_index_includes_goes_with_it() {
         ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key", "j_part"]),
         ("alter table j drop column d", &[]),
         ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key"]),
+        ("create table jn(a int, b int, c int, d text)", &[]),
+        ("create index on jn (b) include (d) where a > 0", &[]),
+        ("create index on jn (b) include (d) where a > 1", &[]),
+        ("create index on jn (b, b) where a > 0", &[]),
+        ("select indexname from pg_indexes where tablename = 'jn' order by indexname collate \"C\"", &["jn_b_b1_idx", "jn_b_d_idx", "jn_b_d_idx1"]),
     ])
     .await;
 }

@@ -536,6 +536,10 @@ fn call_names_unquoted(sql: &str) -> Option<String> {
             && !RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
             && !NAMES_AN_OBJECT.iter().any(|w| before.eq_ignore_ascii_case(w))
             && !(ddl && before.eq_ignore_ascii_case("ON"))
+            // (The routine of `pg_temp` it makes is told by the whole of its name.)
+            && !(ddl
+                && name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+                && ["FUNCTION", "PROCEDURE"].iter().any(|w| before.eq_ignore_ascii_case(w)))
     };
     // Looked for from each quote before a `(`, so that the `INSERT INTO "t"
     // ("a")` an ORM writes for every row is not read word by word.

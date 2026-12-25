@@ -715,6 +715,17 @@ where
         }
     }
 
+    // A call of a name several functions have is kept as that of the one it
+    // means now, by the types of what the query computes.
+    let query = if kind == ViewKind::Rollup {
+        query
+    } else {
+        match Box::pin(crate::core::rql::functions::told_calls(database, &query, tx)).await {
+            Ok(told) => told.unwrap_or(query),
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    };
+
     // Its bare constants are read now, in this session's zone, and not in
     // each reader's. (A `'now'::timestamptz` is a constant already.)
     let query = if crate::core::session_zone::current().is_utc() {

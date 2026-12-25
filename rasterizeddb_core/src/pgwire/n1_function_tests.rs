@@ -790,3 +790,34 @@ async fn a_temporary_tables_counter_begins_again_with_no_other_sequence_there() 
     ])
     .await;
 }
+
+/// The query is one of groups, whatever the function makes of its argument.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_given_to_a_function_folds_the_rows() {
+    agree(&[
+        ("create table ut(a int, g int)", &[]),
+        ("insert into ut values (1, 1), (2, 1), (3, 2)", &[]),
+        ("create function uf(bigint) returns text language sql as $$ select 'n' $$", &[]),
+        ("create function uf(bigint, int) returns text language sql as $$ select 'n' || $2 $$", &[]),
+        ("create function uv(bigint) returns void language sql as $$ select 1 $$", &[]),
+        ("create function up(bigint) returns text language plpgsql as $$ begin return 'p'; end $$", &[]),
+        ("create function us(bigint) returns text language sql strict as $$ select 's' $$", &[]),
+        ("select uf(sum(a)) from ut", &["n"]),
+        ("select uf(sum(a)), uf(sum(a), 3), up(count(*)), us(sum(a)) from ut", &["n,n3,p,s"]),
+        ("select uf(sum(a)), us(sum(a)) from ut where a > 9", &["n,NULL"]),
+        ("select g, uf(sum(a)) from ut group by g order by g", &["1,n", "2,n"]),
+        ("select g from ut group by g having uf(sum(a)) = 'n' order by g", &["1", "2"]),
+        ("select uf(sum(a)) from ut union all select 'z'", &["n", "z"]),
+        ("select coalesce(uf(sum(a)), 'z') || uf(max(a)) from ut", &["nn"]),
+        ("select (select uf(sum(a)) from ut)", &["n"]),
+        ("select count(*) from (select uf(sum(a)) from ut) q", &["1"]),
+        ("select count(*) from (select uv(sum(a)) from ut) q", &["1"]),
+        ("create table un(x text)", &[]),
+        ("insert into un select uf(sum(a)) from ut", &[]),
+        ("select * from un", &["n"]),
+        ("select uf(sum(a) over ()) from ut", &["n", "n", "n"]),
+        ("select uf((select sum(a) from ut)) from ut where a = 1", &["n"]),
+        ("drop table un, ut", &[]),
+    ])
+    .await;
+}

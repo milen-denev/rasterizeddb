@@ -1401,7 +1401,12 @@ fn given_to_a_catalogue_function(sql: &str, start: usize) -> bool {
     let name = before[before.len() - word..].to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "pg_get_functiondef" | "pg_get_function_result" | "pg_get_function_arguments" | "pg_get_function_identity_arguments"
+        "pg_get_functiondef"
+            | "pg_get_function_result"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "obj_description"
+            | "shobj_description"
     )
 }
 

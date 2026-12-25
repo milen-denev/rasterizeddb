@@ -550,6 +550,11 @@ async fn name_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> b
 /// key's column, function or `expr`, and `idx` (`ji_expr_idx`,
 /// `t_lower_b_idx`), a second key of one name numbered (`t_expr_expr1_idx`).
 fn default_name(table: &str, items: &str) -> String {
+    crate::core::rql::unique_key::name_with_label(&format!("{table}_{}", key_names(items).join("_")), "_idx")
+}
+
+/// What each of the keys `items` is called in [`default_name`].
+pub(crate) fn key_names(items: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for item in crate::core::sql_scan::split_top_level(items, b',') {
         let item = item.trim();
@@ -566,7 +571,7 @@ fn default_name(table: &str, items: &str) -> String {
         }
         parts.push(unique);
     }
-    crate::core::rql::unique_key::name_with_label(&format!("{table}_{}", parts.join("_")), "_idx")
+    parts
 }
 
 /// PostgreSQL's refusal of `predicate`, over a row of `table`, where its type

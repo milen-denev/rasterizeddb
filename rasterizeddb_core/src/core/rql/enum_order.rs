@@ -1144,6 +1144,13 @@ impl<'a> Pass<'a> {
         if self.regs && tail < hi && self.is(tail, "order") {
             return self.expressions(tail + 2, self.order_end(tail, hi), scope);
         }
+        if self.noted.is_some() && tail < hi {
+            let end = if self.is(tail, "order") { self.order_end(tail, hi) } else { tail };
+            if end > tail {
+                self.noted_sort(tail + 2, end, scope)?;
+            }
+            return self.expressions(end, hi, scope);
+        }
         if tail >= hi || self.wire {
             return Ok(());
         }
@@ -1174,6 +1181,14 @@ impl<'a> Pass<'a> {
             }
         }
         self.expressions(end, hi, scope)
+    }
+
+    /// Reads what the terms `lo..hi` of an `ORDER BY` sort by, for [`typing`].
+    fn noted_sort(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
+        for (a, b) in self.commas(lo, hi) {
+            self.expressions(a, self.sort_tail(a, b), scope)?;
+        }
+        Ok(())
     }
 
     /// The type of the expression `lo..hi`, which is read.
@@ -1414,6 +1429,9 @@ impl<'a> Pass<'a> {
                     refused(wire_types::not_sorted(self.value_type(a, stop, scope)?))?;
                 }
             }
+        }
+        if self.noted.is_some() {
+            self.noted_sort(lo, hi, scope)?;
         }
         if self.wire {
             return Ok(types);
@@ -1881,9 +1899,13 @@ impl<'a> Pass<'a> {
 
     /// Reads the expressions `lo..hi`, whatever separates them.
     fn expressions(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
-        if lo < hi && (!self.wire || self.checks || self.regs) {
-            let items = self.items(lo, hi, scope)?;
-            self.finish(items);
+        if lo < hi && (!self.wire || self.checks || self.regs || self.noted.is_some()) {
+            match self.items(lo, hi, scope) {
+                Ok(items) => self.finish(items),
+                // (What is noted of the rest is of use all the same.)
+                Err(Stop::Unread) if self.noted.is_some() => {}
+                Err(stop) => return Err(stop),
+            }
         }
         Ok(())
     }
@@ -2524,8 +2546,20 @@ impl<'a> Pass<'a> {
         while i < hi {
             if self.is(i, "within") && self.is(i + 1, "group") && self.punct(i + 2, '(') {
                 let (a, b) = (i + 3, self.close[i + 2]);
-                let picks = !self.domains && (name == "mode" || (name == "percentile_disc" && !array_argument));
-                if picks && self.is(a, "order") {
+                let one = name == "mode" || (name == "percentile_disc" && !array_argument);
+                let picks = !self.domains && one;
+                if self.noted.is_some() && self.is(a, "order") {
+                    let key = match self.value_type(a + 2, self.sort_tail(a + 2, b), scope) {
+                        Ok(key) => key.filter(|ty| wire_types::is_enum(*ty)),
+                        Err(Stop::Unread) => None,
+                        Err(stop) => return Err(stop),
+                    };
+                    match name.as_str() {
+                        _ if one => prim.ty = key.or(prim.ty),
+                        "percentile_disc" => prim.ty = key.map(|ty| ty | ARRAY).or(prim.ty),
+                        _ => {}
+                    }
+                } else if picks && self.is(a, "order") {
                     if let [Some(ty)] = self.sort_items(a + 2, b, scope)?.as_slice() {
                         prim.ty = Some(*ty);
                         prim.fold = true;

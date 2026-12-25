@@ -69,7 +69,7 @@ mod table_oids;
 mod temp_sequences;
 mod temp_tables;
 mod temp_views;
-pub(crate) use temp_tables::{drop_left_routines, permanent_first, with_own_routines};
+pub(crate) use temp_tables::{by_real_names, drop_left_routines, permanent_first, with_own_routines};
 pub(crate) use temp_views::{in_a_body, in_a_default, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
@@ -16727,7 +16727,12 @@ where
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     }
     // The functions an enum type tells apart, while it is still written.
-    let with_told_calls = Box::pin(crate::core::rql::overloads::told_by_enums(database, stmt, state.current_tx())).await;
+    let told_calls = crate::core::rql::overloads::told_by_enums(database, stmt, state.current_tx());
+    let with_told_calls = if resolved || state.temp_tables.is_empty() || !crate::core::rql::functions::may_complete_calls(database, stmt) {
+        Box::pin(told_calls).await
+    } else {
+        Box::pin(crate::core::rql::user_types::with_temporaries(temp_tables::names(&state.temp_tables), told_calls)).await
+    };
     if with_told_calls.is_some() {
         crate::core::rql::prepared::note_rewritten();
     }
@@ -16923,7 +16928,11 @@ where
     }
     // Their constraints, by the names stored.
     let temp_constraints_named;
-    let stmt = match if resolved { None } else { temp_tables::with_constraints(database, &state.temp_tables, stmt) } {
+    let named = match resolved {
+        true => None,
+        false => Box::pin(temp_tables::with_constraints(database, &state.temp_tables, state.current_tx(), stmt)).await,
+    };
+    let stmt = match named {
         Some(text) => {
             temp_constraints_named = text;
             temp_constraints_named.as_str()

@@ -913,7 +913,7 @@ pub(crate) async fn run_view(database: &Arc<Database>, query: &str, tx: Option<T
 }
 
 /// Whether `sql` makes a view of any kind.
-fn defines_view(sql: &str) -> bool {
+pub(super) fn defines_view(sql: &str) -> bool {
     let mut words = crate::core::sql_scan::after_leading_comments(sql).split_ascii_whitespace();
     if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) {
         return false;

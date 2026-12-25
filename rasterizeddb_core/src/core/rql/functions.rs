@@ -3723,8 +3723,9 @@ fn call_text_of(
         Some(body) => body,
         None => body_of(routine)?,
     };
-    let body = substitute(&body, routine, args)?;
     let maybe_null = null_test(routine, args)?;
+    let unread = if in_from { None } else { unread_folds(routine, &body, args, maybe_null.as_deref())? };
+    let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
         let body = from.value.as_ref().and_then(|name| value_named(&body, name, from.own.as_deref())).unwrap_or(body);
@@ -3767,17 +3768,22 @@ fn call_text_of(
     } else {
         first_row_only(body, many)
     };
+    let reading = |value: String| match &unread {
+        Some(read) => format!("(CASE WHEN {read} THEN ({value}) END)"),
+        None => value,
+    };
     if routine.return_type == "void" && routine.language != "plpgsql" {
+        let value = reading(value);
         return Ok(nothing_of(&value));
     }
     if routine.return_type == "void" {
-        let value = format!("(CASE WHEN ({value}) IS NULL THEN CAST('' AS text) ELSE '' END)");
+        let value = format!("(CASE WHEN ({}) IS NULL THEN CAST('' AS text) ELSE '' END)", reading(value));
         return Ok(match maybe_null {
             Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
             None => value,
         });
     }
-    let value = cast_as(routine, &value, &routine.return_type)?;
+    let value = reading(cast_as(routine, &value, &routine.return_type)?);
     Ok(match maybe_null {
         Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
         None => value,
@@ -3811,6 +3817,54 @@ fn first_row_only(body: String, many: bool) -> String {
     };
     let rows = rows || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| at(kw).is_some());
     if many || sorted || rows { format!("{body} LIMIT 1") } else { body }
+}
+
+/// A condition that is always so and reads each of `args` that is an
+/// aggregate's and that neither `body` nor `tested` ([`null_test`]) reads: the
+/// query a call `f(sum(a))` is in gives one row for a group, whatever `f`
+/// makes of the sum. `None` where there is no such argument.
+fn unread_folds(routine: &Routine, body: &str, args: &[String], tested: Option<&str>) -> Result<Option<String>, Refusal> {
+    let folds: Vec<usize> = (0..args.len())
+        .filter(|&n| folds_rows(&args[n]) && !tested.is_some_and(|tested| tested.contains(args[n].as_str())))
+        .collect();
+    if folds.is_empty() {
+        return Ok(None);
+    }
+    let mark = |n: usize| format!("__rdb_given_{n}_");
+    let marks: Vec<String> = (0..args.len()).map(mark).collect();
+    let read = substitute(body, routine, &marks)?;
+    let tests: Vec<String> = folds
+        .into_iter()
+        .filter(|&n| !read.contains(&mark(n)))
+        .map(|n| format!("(({}) IS NULL) IS NOT NULL", args[n]))
+        .collect();
+    Ok((!tests.is_empty()).then(|| tests.join(" AND ")))
+}
+
+/// Whether `arg` calls an aggregate outside its subqueries.
+fn folds_rows(arg: &str) -> bool {
+    use super::distinct_on::may_call_an_aggregate;
+    use super::lock_set::{Tok, is_kw, past_parens, tokens_spanned};
+    if !may_call_an_aggregate(arg) {
+        return false;
+    }
+    let (toks, spans) = tokens_spanned(arg);
+    let mut own = String::with_capacity(arg.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < toks.len() {
+        let query = toks[i] == Tok::Punct('(')
+            && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES"].iter().any(|w| is_kw(t, w)));
+        if !query {
+            i += 1;
+            continue;
+        }
+        let past = past_parens(&toks, i).max(i + 1);
+        own.push_str(&arg[copied..spans[i].start]);
+        copied = spans.get(past - 1).map_or(arg.len(), |s| s.end);
+        i = past;
+    }
+    own.push_str(&arg[copied..]);
+    may_call_an_aggregate(&own)
 }
 
 /// Whether an argument of a strict function's call is NULL, as a condition:
@@ -4188,7 +4242,7 @@ async fn inline_calls_of(
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     let mut cache: std::collections::HashMap<(String, usize), Vec<Routine>> = std::collections::HashMap::new();
     // (Boxed: few statements have one, and all would carry its state.)
-    let named = if may_complete_calls(database, sql) { Box::pin(full_calls(database, sql, tx, true)).await? } else { None };
+    let named = if may_complete_calls(database, sql) { Box::pin(full_calls(database, sql, tx, true, true)).await? } else { None };
     let mut changed = named.is_some();
     let mut text = named.unwrap_or_else(|| sql.to_string());
     // Two calls in a body of a function whose body has two calls …: a short
@@ -4428,7 +4482,7 @@ async fn inline_calls_of(
         changed = true;
         // The calls in the bodies put in.
         if may_complete_calls(database, &text)
-            && let Some(full) = Box::pin(full_calls(database, &text, tx, true)).await?
+            && let Some(full) = Box::pin(full_calls(database, &text, tx, true, true)).await?
         {
             text = full;
         }
@@ -4557,11 +4611,25 @@ fn is_a_relation(sql: &str, call: &Call) -> bool {
 /// What a table keeps has its arguments in order alone: its defaults are put
 /// in where it is evaluated (`stored_calls`), as they are then.
 pub async fn named_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql)).await
+    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql), true).await
 }
 
-/// [`named_calls`]; of the calls that name an argument alone, but for `every`.
-async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every: bool) -> Result<Option<String>, Refusal> {
+/// `sql`, a query that is kept, with the calls that the types they are given
+/// tell apart as those of the functions they mean now (`overloads`), and the
+/// others as they are written. `None` when it has none.
+pub(crate) async fn told_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    full_calls(database, sql, tx, true, false).await
+}
+
+/// [`named_calls`]; of the calls that name an argument alone, but for `every`,
+/// and of those told by types alone, but for `complete`.
+async fn full_calls(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    every: bool,
+    complete: bool,
+) -> Result<Option<String>, Refusal> {
     let alters_a_table = || {
         let mut words = crate::core::sql_scan::after_leading_comments(sql).split_whitespace();
         words.next().is_some_and(|w| w.eq_ignore_ascii_case("ALTER")) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
@@ -4601,7 +4669,8 @@ async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every
             };
             let next = match meant {
                 Some(next) => Some(next),
-                None => completed(now, &call, &found[&call.name])?,
+                None if complete => completed(now, &call, &found[&call.name])?,
+                None => None,
             };
             let Some(next) = next else { continue };
             crate::core::stack_limit::fits_text(crate::core::stack_limit::most_text(sql.len()), next.len())?;
