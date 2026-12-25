@@ -6660,6 +6660,7 @@ impl Session {
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
         let levels = translate::recursion_levels(tokens)?;
+        self.translated(tokens.to_vec(), params, |t, env| translate::refuse_other_database(&t, env))?;
         // The CTEs in front of it that it reads, each a table filled first.
         let (copies, tokens) = if kw(tokens, 0, "WITH") {
             let mut seq = self.temp_seq;
@@ -6912,6 +6913,7 @@ impl Session {
 /// load message carries the rows.
 impl Session {
     fn insert_bulk(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
+        self.translated(tokens.to_vec(), None, |t, env| translate::refuse_other_database(&t, env))?;
         let (name, _) = routines::object_name_at(tokens, 2)
             .ok_or_else(|| TsqlError::syntax("INSERT BULK needs a table"))?;
         let name = if name.starts_with('#') {

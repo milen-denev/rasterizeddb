@@ -188,20 +188,42 @@ impl With {
     }
 }
 
-/// Whether an old-style hint (`t (NOLOCK)`) stands at `at`.
+/// Whether old-style hints (`t (NOLOCK)`) stand at `at`.
 pub(super) fn old_hint(tokens: &[Token], at: usize) -> bool {
     const HINTS: &[&str] = &[
-        "NOLOCK", "READUNCOMMITTED", "ROWLOCK", "UPDLOCK", "HOLDLOCK", "READPAST", "TABLOCK", "TABLOCKX",
+        "NOLOCK", "READUNCOMMITTED", "ROWLOCK", "UPDLOCK", "HOLDLOCK", "READPAST", "TABLOCK", "TABLOCKX", "XLOCK", "PAGLOCK",
+        "NOWAIT", "SERIALIZABLE", "REPEATABLEREAD", "READCOMMITTED", "READCOMMITTEDLOCK",
     ];
-    tokens.get(at).is_some_and(|t| t.is_op("("))
-        && tokens.get(at + 1).is_some_and(|t| HINTS.iter().any(|h| t.is_word(h)))
-        && tokens.get(at + 2).is_some_and(|t| t.is_op(")"))
+    if !tokens.get(at).is_some_and(|t| t.is_op("(")) {
+        return false;
+    }
+    let mut k = at + 1;
+    // `t (UPDLOCK, ROWLOCK)`
+    while tokens.get(k).is_some_and(|t| HINTS.iter().any(|h| t.is_word(h))) {
+        match tokens.get(k + 1) {
+            Some(t) if t.is_op(")") => return true,
+            Some(t) if t.is_op(",") => k += 2,
+            _ => return false,
+        }
+    }
+    false
 }
 
-/// Where `tokens` read a relation by a name standing alone: in a FROM list,
-/// after JOIN and APPLY, and as the USING of a `merge`, at any depth. A
-/// name with a schema is a table's, never a CTE's.
+/// Where `tokens` read a relation by a name standing alone. A name with a
+/// schema is a table's, never a CTE's.
 fn relation_places(tokens: &[Token], merge: bool) -> Vec<usize> {
+    let mut places = relation_starts(tokens, merge);
+    places.retain(|&k| {
+        !tokens.get(k + 1).is_some_and(|n| n.is_op("."))
+            && (!tokens.get(k + 1).is_some_and(|n| n.is_op("(")) || old_hint(tokens, k + 1))
+    });
+    places
+}
+
+/// Where the name of a relation or a function `tokens` read starts: in a
+/// FROM list, after JOIN and APPLY, and as the USING of a `merge`, at any
+/// depth.
+pub(super) fn relation_starts(tokens: &[Token], merge: bool) -> Vec<usize> {
     struct Level {
         /// A query's own level, where FROM begins its relations: not a
         /// call's (`TRIM('x' FROM y)`).
@@ -243,9 +265,7 @@ fn relation_places(tokens: &[Token], merge: bool) -> Vec<usize> {
             if t.is_word("VALUES") {
                 level.list = false;
             }
-            let alone = !tokens.get(k + 1).is_some_and(|n| n.is_op("."))
-                && (!tokens.get(k + 1).is_some_and(|n| n.is_op("(")) || old_hint(tokens, k + 1));
-            if t.ident().is_some() && alone && !is_clause_word(t) {
+            if t.ident().is_some() && !is_clause_word(t) {
                 out.push(k);
             }
             continue;
@@ -335,6 +355,8 @@ impl Write {
         let end_of = |at: usize| {
             [output_at, from_at, filter_at].into_iter().flatten().filter(|&x| x > at).min().unwrap_or(main.len())
         };
+        // They are not among the parts kept.
+        only_a_target(&main[after..if update { start } else { end_of(start.saturating_sub(1)) }])?;
         let part = |at: Option<usize>| at.map(|a| main[a + 1..end_of(a)].to_vec());
         Ok(Write {
             update,
@@ -372,7 +394,7 @@ impl Write {
         let named = |name: &str| definitions.iter().position(|d| d.name == name);
         if let Some(from) = &self.from {
             let related = relations_of(from)?;
-            if let Some(k) = target_of(&related, &name)? {
+            if let Some(k) = target_of(&related, &name, true)? {
                 let r = &related[k];
                 let Some(at) = r.name.as_deref().filter(|_| r.bare).and_then(named) else { return Ok(None) };
                 self.target = vec![quoted(&r.label)];
@@ -764,7 +786,7 @@ fn write_table(with: &mut With, at: usize, write: Write, env: &dyn Env) -> Resul
     if !write.top.is_empty() && related.len() > 1 {
         return Err(TsqlError::unsupported("UPDATE/DELETE TOP over a join"));
     }
-    let place = target_of(&related, &called)?
+    let place = target_of(&related, &called, true)?
         .map(|k| related[k].at)
         .ok_or_else(|| TsqlError::syntax("the write's target is not in its FROM clause"))?;
     let mut reads = Reads::default();
@@ -784,6 +806,7 @@ fn write_table(with: &mut With, at: usize, write: Write, env: &dyn Env) -> Resul
             .last()
             .and_then(|t| t.ident())
             .ok_or_else(|| TsqlError::syntax("a column name was expected"))?;
+        own_column(&part[..eq], &[Some(called.as_str()), Some(with.definitions[at].shown.to_lowercase().as_str())])?;
         let mut value = part[eq + 1..].to_vec();
         if !part[eq].is_op("=") {
             let op = Token::op(if part[eq].is_op("+=") { "+" } else { "-" });

@@ -80,7 +80,10 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
-| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
+| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `SET sql_safe_updates = 1` | an `UPDATE` or `DELETE` with no `LIMIT` whose `WHERE` and `ON` name no column a key starts with is error 1175 |
+| `/*!80036 … */` | its text; a comment when its version is above the server's |
+| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; a `DELETE` over an outer, `NATURAL` or `USING` join, or from a table after the first, by the table's key; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
 | `CREATE TABLE t [AS] SELECT …` | `CREATE TABLE … AS`; a `?` that is a column has the type it was bound with |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
@@ -306,7 +309,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 
 | T-SQL | Sent as |
 |---|---|
-| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.` |
+| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database or server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
 | `CROSS APPLY (…) t`, `OUTER APPLY (…) t` | `CROSS JOIN LATERAL`, `LEFT JOIN LATERAL … ON true` |
 | `TOP (n)`, `OFFSET … FETCH` | `LIMIT … OFFSET …`; `UPDATE/DELETE TOP` by primary key |
 | `a + b` with a string side | `\|\|` |

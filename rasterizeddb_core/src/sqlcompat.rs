@@ -451,6 +451,58 @@ pub(crate) fn next_connection_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The columns telling one row of a table of `schema` from every other: its
+/// primary key, else a unique key of NOT NULL columns. A key with a column
+/// that is `refused` is passed over.
+pub(crate) fn key_columns(
+    schema: &crate::core::row::schema::TableSchema,
+    refused: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    use crate::core::rql::{collation, nullable};
+    let live = |name: &str| schema.fields.iter().any(|f| !f.is_deleted && f.name == name);
+    let usable = |columns: &[String], primary: bool| -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for c in columns {
+            // The key of a case-insensitive column is kept on its companion.
+            let c = collation::companion_of(c).map_or(c.as_str(), |(base, _)| base);
+            if !live(c) || nullable::is_hidden(c) || (!primary && live(&nullable::flag_column_name(c))) || refused(c) {
+                return None;
+            }
+            if !out.iter().any(|o| o == c) {
+                out.push(c.to_string());
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    if let Some(key) = schema.primary_key.as_ref().and_then(|k| usable(std::slice::from_ref(k), true)) {
+        return Some(key);
+    }
+    let keys = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole() && !k.deferral.deferrable());
+    keys().filter(|k| k.primary).chain(keys().filter(|k| !k.primary)).find_map(|k| usable(&k.columns, k.primary))
+}
+
+/// Those columns before an IN: `id`, `(a, b)`.
+pub(crate) fn key_operand(keys: &[String]) -> String {
+    match keys {
+        [key] => ident_sql(key),
+        keys => format!("({})", keys.iter().map(|k| ident_sql(k)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// `label.a, label.b`: the same columns of the relation called `label`.
+pub(crate) fn key_items(label: &str, keys: &[String]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(keys.len() * 4);
+    for (k, key) in keys.iter().enumerate() {
+        if k > 0 {
+            out.push(Token::op(","));
+        }
+        out.push(Token::new(Tok::Quoted(label.to_string())));
+        out.push(Token::op("."));
+        out.push(Token::new(Tok::Quoted(key.clone())));
+    }
+    out
+}
+
 pub(crate) fn kw(tokens: &[Token], i: usize, word: &str) -> bool {
     tokens.get(i).is_some_and(|t| t.is_word(word))
 }
