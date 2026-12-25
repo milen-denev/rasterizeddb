@@ -1019,7 +1019,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 .unwrap_or_default();
             let lacking = crate::core::rql::unenforced::not_attachable(database, &loaded.parent.name, &name, &own, tx);
             if let Some(e) = Box::pin(lacking).await {
-                return Ok(Err(e));
+                return Ok(Err(refuse(e.0, e.1)));
             }
             if step!(load(database, state, &name).await).is_some() {
                 return Ok(Err(refuse("0A000", "attaching a partitioned table as a partition (sub-partitioning) is not supported")));
