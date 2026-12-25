@@ -2906,12 +2906,15 @@ pub(super) fn may_ungrant(database: &Database, stmt: &str) -> bool {
 pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(String, Vec<String>)> {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
     // (What does not parse is the engine's to refuse.)
     let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
     let table = actions.first()?.table_name.clone();
     if state.temp_tables.iter().any(|t| t.name == table) {
         return None;
     }
+    // The name it is kept by: the engine finds a table in another case too.
+    let table = database.resolve_key(&table).unwrap_or(table);
     let dropped: Vec<String> = actions
         .into_iter()
         .filter_map(|a| match a.action {

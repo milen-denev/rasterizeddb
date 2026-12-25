@@ -139,6 +139,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
         return None;
     }
+    let plain = super::uncommented_ddl(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     // A temporary table is not the table whose name it hides.
     let renamed = temp_tables::rewrite(&state.temp_tables, sql);
     let sql = renamed.as_deref().unwrap_or(sql);

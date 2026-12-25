@@ -1362,7 +1362,7 @@ pub async fn grants_without_column(
         let Some((_, column)) = row.privilege.split_once(':') else { continue };
         let Some(view) = database.schema_view(relation) else { continue };
         let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
-        if !has || dropped.iter().any(|d| d == column) {
+        if !has || dropped.iter().any(|d| d.eq_ignore_ascii_case(column)) {
             out.push(row.privilege);
         }
     }
@@ -1383,7 +1383,7 @@ pub async fn forget_grants(database: &Arc<Database>, relation: &str, grants: &[S
 
 /// The grants on column `from` of `relation`, once that is called `to`.
 pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
-    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column.eq_ignore_ascii_case(from));
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
     for row in &rows {
         let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));

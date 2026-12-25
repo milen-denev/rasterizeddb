@@ -1467,6 +1467,55 @@ async fn a_columns_grants_go_with_it() {
     refused(&db, &mut s, "SELECT d FROM gt").await;
 }
 
+/// Whichever way a statement spells the table and the column: with a comment
+/// in it, in another case, quoted, or from a routine's body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_follow_it_however_it_is_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE \"MyT\" (keep INT, gone INT)").await;
+    for drop in [
+        "/* a */ ALTER TABLE \"MyT\" DROP COLUMN gone",
+        "ALTER /* a */ TABLE \"MyT\" DROP COLUMN gone",
+        "ALTER TABLE /* a */ \"MyT\" DROP COLUMN gone",
+        "ALTER TABLE -- a\n \"MyT\" DROP /* b */ COLUMN gone",
+        "ALTER TABLE \"MyT\" DROP COLUMN GONE",
+        "ALTER TABLE myt DROP COLUMN gone",
+        "DO $$ BEGIN ALTER TABLE \"MyT\" DROP COLUMN gone; END $$",
+        "DO $$ BEGIN ALTER TABLE /* a */ \"MyT\" DROP COLUMN gone; END $$",
+    ] {
+        ok(&db, &mut s, "GRANT SELECT (keep, gone) ON \"MyT\" TO dr").await;
+        ok(&db, &mut s, drop).await;
+        ok(&db, &mut s, "ALTER TABLE \"MyT\" ADD COLUMN gone INT").await;
+        act_as(&mut s, Some("dr"));
+        ok(&db, &mut s, "SELECT keep FROM \"MyT\"").await;
+        let e = refused(&db, &mut s, "SELECT gone FROM \"MyT\"").await;
+        assert!(e.contains("42501"), "{drop}: {e}");
+        act_as(&mut s, None);
+    }
+    // A renamed column's go to its new name, and stay with it.
+    for (rename, now) in [
+        ("ALTER TABLE /* a */ \"MyT\" RENAME COLUMN keep TO k1", "k1"),
+        ("ALTER TABLE myt RENAME COLUMN K1 TO k2", "k2"),
+        ("DO $$ BEGIN ALTER TABLE /* a */ \"MyT\" RENAME COLUMN k2 TO k3; END $$", "k3"),
+    ] {
+        ok(&db, &mut s, rename).await;
+        act_as(&mut s, Some("dr"));
+        ok(&db, &mut s, &format!("SELECT {now} FROM \"MyT\"")).await;
+        act_as(&mut s, None);
+    }
+    // A renamed table's too, and a string keeps what is in it.
+    ok(&db, &mut s, "ALTER TABLE /* a */ \"MyT\" RENAME TO \"My Table\"").await;
+    act_as(&mut s, Some("dr"));
+    ok(&db, &mut s, "SELECT k3 FROM \"My Table\"").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE /* a */ \"My Table\" ADD COLUMN note TEXT DEFAULT 'it''s /* kept */ -- here'").await;
+    ok(&db, &mut s, "INSERT INTO \"My Table\" (k3) VALUES (1)").await;
+    let kept = first_cell(&db, &mut s, "SELECT note FROM \"My Table\"").await;
+    assert_eq!(kept.as_deref(), Some("it's /* kept */ -- here"));
+}
+
 /// A client's table whose name begins with two underscores keeps what every
 /// role could do with it in the releases that made it, until its owner takes
 /// that from PUBLIC. One made now is asked about as any, and a grant on all
