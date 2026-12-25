@@ -632,7 +632,10 @@ pub(super) async fn resolved(
 /// them, and its calls are told where it is made.) What a statement gives a
 /// table to compute has its calls told by the table's columns.
 pub(crate) async fn told_by_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<String> {
-    if !functions::may_complete_calls(database, sql) {
+    // (Asked of every statement: most name no type, and declare nothing.)
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    let declares = ["CREATE", "ALTER"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(head, word));
+    if database.types.is_empty() && !declares || !functions::may_complete_calls(database, sql) {
         return None;
     }
     if let Some((table, places)) = over_a_table(sql) {
@@ -1087,6 +1090,7 @@ async fn with_calls_as_values(database: &Arc<Database>, text: &str, target: &std
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let apart = |span: &std::ops::Range<usize>| span.end <= target.start || span.start >= target.end;
     let calls = functions::outermost_or_nested_calls(text, &known);
+    let nested = crate::core::rql::lock_set::names_a_subquery(text);
     for call in calls {
         let inside = |(span, _): &(std::ops::Range<usize>, String)| span.start <= call.span.start && call.span.end <= span.end;
         // (One in the arguments of the call is described with them.)
@@ -1106,8 +1110,12 @@ async fn with_calls_as_values(database: &Arc<Database>, text: &str, target: &std
                 edits.push((call.span.clone(), rows_as_query(&rows.columns, item.aliased, &call.name)));
             }
             None => {
-                let value = format!("CAST(NULL AS {})", functions::told_type(&routine.types, &routine.return_type));
-                edits.push((call.span.clone(), value + &own_alias(text, &call)));
+                let mut value = format!("CAST(NULL AS {})", functions::told_type(&routine.types, &routine.return_type));
+                // A column of a query in the statement is read by its name.
+                if nested && functions::bare_select_item(text, &call.span) {
+                    value.push_str(&format!(" AS {}", crate::core::rql::views::quote_ident(shown(&call.name))));
+                }
+                edits.push((call.span.clone(), value));
             }
         }
     }

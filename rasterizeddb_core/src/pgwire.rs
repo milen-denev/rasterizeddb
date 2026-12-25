@@ -16725,7 +16725,7 @@ where
     }
     // The functions an enum type tells apart, while it is still written.
     let told_calls = crate::core::rql::overloads::told_by_enums(database, stmt, state.current_tx());
-    let with_told_calls = if resolved || state.temp_tables.is_empty() {
+    let with_told_calls = if resolved || state.temp_tables.is_empty() || !crate::core::rql::functions::may_complete_calls(database, stmt) {
         Box::pin(told_calls).await
     } else {
         Box::pin(crate::core::rql::user_types::with_temporaries(temp_tables::names(&state.temp_tables), told_calls)).await
