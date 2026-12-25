@@ -700,6 +700,11 @@ async fn prepare_calls(
         if func != "currval" {
             crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
+        // The statement may commit the value in a row.
+        if func == "nextval" && sequence::is_used_up(database.id, &name) {
+            let reserved = Box::pin(sequence_catalog::reserve_next(database, std::slice::from_ref(&name))).await;
+            reserved.map_err(|e| (sqlstate_for(&e), e))?;
+        }
     }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
     // name it reads is the text's (`sequence::sequence_name_of`).

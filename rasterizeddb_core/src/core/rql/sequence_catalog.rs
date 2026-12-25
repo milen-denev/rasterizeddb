@@ -860,6 +860,9 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
         return Ok(());
     }
     crate::core::rql::executor::settle_restarts(database);
+    // And of the counters without a row that it has started again.
+    #[cfg(feature = "sharding_raft")]
+    Box::pin(crate::core::rql::serial_records::record_with(database, block)).await?;
     let elsewhere = counted_elsewhere(database);
     for (name, s) in sequence::changed_in(database.id, block) {
         let called = s.called.load(Ordering::SeqCst);
@@ -871,6 +874,44 @@ pub async fn reserve_with(database: &Arc<Database>, block: TxId) -> Result<(), S
             let last = s.last.load(Ordering::SeqCst);
             run(database, &value_update(&name, last, called, ""), Some(block)).await?;
             s.reserved.store(if called { last } else { last.saturating_sub(s.increment) }, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+/// Before a statement takes values of the sequences `names` and commits them in
+/// rows: a value whose sequence's row does not cover the next one is written
+/// ahead now. Left to the statement's end ([`flush`]), a crash after the commit
+/// came before that, and the id in the row was given again.
+///
+/// Not one an open transaction has changed: its commit writes that
+/// ([`reserve_with`]).
+pub(crate) async fn reserve_next(database: &Arc<Database>, names: &[String]) -> Result<(), String> {
+    for name in names {
+        if !sequence::is_used_up(database.id, name) {
+            continue;
+        }
+        // (A follower takes none.)
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::raft_apply::hands_out_values().is_err() {
+            return Ok(());
+        }
+        let turn = until_stopped(None, writing(database.id).read_owned()).await?;
+        // Changed or written by another session meanwhile.
+        if sequence::changed_by(database.id, name).is_some() || !sequence::is_used_up(database.id, name) {
+            continue;
+        }
+        let Some(s) = sequence::explicit(database.id, name) else { continue };
+        let target = sequence::reserve_target(&s, s.last.load(Ordering::SeqCst));
+        if let Err(e) = record_ahead(database, name, &s, target, turn).await {
+            if !in_a_led_group() {
+                return Err(e);
+            }
+            log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}");
+            return Err(format!(
+                "57P03: the next value of the sequence \"{name}\" could not be reserved with this shard's Raft group, and the next \
+                 leader would give it again; retry"
+            ));
         }
     }
     Ok(())
@@ -890,15 +931,17 @@ fn as_its_row(s: &ExplicitSequence) -> bool {
 /// or the next leader went on after the reservation.
 ///
 /// Not where other nodes count too: to them the row says how far to go on.
+/// `block`: the session's open one, which is not to have changed any of them.
 async fn record_set(
     database: &Arc<Database>,
     set: std::collections::HashMap<usize, (String, std::sync::Arc<ExplicitSequence>)>,
+    block: Option<TxId>,
 ) -> Result<(), String> {
     for (name, s) in set.into_values() {
         if is_temporary(database.id, &name) {
             continue;
         }
-        wait_until_free(database, &name, None).await?;
+        wait_until_free(database, &name, block).await?;
         let alone = until_stopped(Some(&name), writing(database.id).write_owned()).await?;
         // Altered or dropped since: that one's row is not of this counter.
         if !sequence::explicit(database.id, &name).is_some_and(|now| std::sync::Arc::ptr_eq(&now, &s)) {
@@ -1600,10 +1643,11 @@ pub(super) fn drawn_by(database: u64, tx: TxId) -> Vec<String> {
 ///
 /// `session`: whose statement ended. `Err` when it took values that its Raft
 /// group did not come to know of: the next leader would give them again, so
-/// its client is not to have them.
+/// its client is not to have them. `tx`: that session's open transaction.
 pub async fn flush(
     database: &Arc<Database>,
     session: Option<&std::sync::Mutex<sequence::session::SessionSequences>>,
+    tx: Option<TxId>,
 ) -> Result<(), String> {
     let grouped = sequence::signs() & sequence::ELSEWHERE != 0;
     // This statement's, whatever comes of it (but for a `setval`, only in a
@@ -1619,9 +1663,9 @@ pub async fn flush(
         if sequence::any_changed() {
             crate::core::rql::executor::settle_restarts(database);
         }
-        if !counted.is_empty() || crate::core::rql::serial_records::any_outdated() {
+        if !counted.is_empty() || crate::core::rql::serial_records::any_outdated(database) {
             // Boxed: rare, and part of every statement's future otherwise.
-            Box::pin(crate::core::rql::serial_records::settle(database, counted)).await?;
+            Box::pin(crate::core::rql::serial_records::settle(database, counted, tx.map(|tx| database.transactions.top_level(tx)))).await?;
         }
     }
     #[cfg(not(feature = "sharding_raft"))]
@@ -1630,7 +1674,21 @@ pub async fn flush(
         return Ok(());
     }
     if !set.is_empty() && !counted_elsewhere(database) {
-        Box::pin(record_set(database, set)).await?;
+        let block = tx.map(|tx| database.transactions.top_level(tx));
+        if sequence::any_changed() {
+            crate::core::rql::executor::settle_restarts(database);
+        }
+        // One this session's block has changed since, in a trigger say, is of
+        // before that: waited for, the block waited for itself. It is written
+        // after the block if that rolls back, and is no more if it commits.
+        let (own, set): (std::collections::HashMap<_, _>, std::collections::HashMap<_, _>) =
+            set.into_iter().partition(|(_, (name, _))| sequence::is_own(database.id, name, block) == Some(true));
+        if !own.is_empty()
+            && let Some(session) = session
+        {
+            session.lock().unwrap_or_else(|e| e.into_inner()).put_back(own);
+        }
+        Box::pin(record_set(database, set, block)).await?;
     }
     let (mut short, being_written) = needing_reserve(database);
     if being_written {
@@ -2557,6 +2615,24 @@ mod tests {
         assert!(!covers(&s, -10));
         reserved_to(&s, -10);
         assert!(as_its_row(&s) && covers(&s, -10) && !covers(&s, -12));
+    }
+
+    /// Mutation: `next_is_uncovered` that asks of the last value (a sequence
+    /// just set passes for covered).
+    #[test]
+    fn a_sequence_whose_next_value_has_no_row_is_used_up() {
+        const DB: u64 = u64::MAX - 81;
+        let used_up = |s: ExplicitSequence| {
+            sequence::register_explicit(DB, "s", s);
+            sequence::is_used_up(DB, "s")
+        };
+        assert!(used_up(counter(1, 100, true, 100)) && used_up(counter(1, 1, false, 0)));
+        assert!(!used_up(counter(1, 100, true, 101)) && !used_up(counter(1, 100, false, 100)));
+        assert!(used_up(counter(-2, -10, true, -10)) && !used_up(counter(-2, -10, true, -12)));
+        // It has no next value.
+        assert!(!used_up(ExplicitSequence { max: 100, ..counter(1, 100, true, 100) }));
+        sequence::forget_explicit(DB, "s");
+        assert!(!sequence::is_used_up(DB, "s"));
     }
 
     #[test]

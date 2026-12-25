@@ -5109,6 +5109,7 @@ async fn default_value(
                     Box::pin(crate::core::rql::sequence_catalog::wait_until_free(database, &name, tx)).await?;
                 }
                 Box::pin(crate::core::rql::executor::ready_sequence(database, &name, tx)).await?;
+                Box::pin(crate::core::rql::sequence_catalog::reserve_next(database, std::slice::from_ref(&name))).await?;
             }
             // One that reads a table, in this transaction, for this row.
             let value = if crate::core::rql::table_defaults::reads(database.id, d) {

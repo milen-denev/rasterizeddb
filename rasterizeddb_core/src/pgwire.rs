@@ -15552,7 +15552,7 @@ where
     {
         temp_tables::follow_rename(database, state, &ddl);
     }
-    if let Err(e) = crate::core::rql::sequence_catalog::flush(database, Some(&*state.sequence_values)).await
+    if let Err(e) = crate::core::rql::sequence_catalog::flush(database, Some(&*state.sequence_values), state.current_tx()).await
         && ran.is_ok()
         && !state.statement_failed
     {

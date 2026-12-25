@@ -51,6 +51,8 @@ Leader mode (a shard's Raft group, only the leader serving):
   leader-serial-moved  values a client took with nextval of a SERIAL
                  column's sequence, and setval of one, or of a sequence back
                  to a value that is reserved: the next leader knows of them.
+                 Also in a block that started the counter again, and when the
+                 table was renamed since.
   leader-serial-prepared  a transaction with SERIAL ids is prepared, another
                  member leads and gives ids, and it is committed: no id
                  twice.
@@ -636,6 +638,17 @@ def leader_serial_moved(c):
     old.sql("SELECT setval('hashed_id_seq', 500); SELECT setval('ident_id_seq', 700, false);")
     old.sql("INSERT INTO back (k) SELECT g FROM generate_series(1, 60) g; DELETE FROM back; SELECT setval('back_id_seq', 5);")
     old.sql("SELECT nextval('sq'), nextval('sf') FROM generate_series(1, 9); SELECT setval('sq', 3); SELECT setval('sf', 4, false);")
+    # Taken of a counter the block itself had started again, with no record
+    # of it from before.
+    old.sql("CREATE TABLE again (id BIGSERIAL, k INT); CREATE TABLE again_set (id BIGSERIAL, k INT);"
+            "INSERT INTO again (k) VALUES (1), (2); INSERT INTO again_set (k) VALUES (1), (2);")
+    again = int(old.sql("BEGIN; TRUNCATE again RESTART IDENTITY; SELECT nextval('again_id_seq'); COMMIT;").split()[-1])
+    assert again == 1, f"{again} after the restart"
+    old.sql("BEGIN; TRUNCATE again_set RESTART IDENTITY; SELECT setval('again_set_id_seq', 1000); COMMIT;")
+    old.sql("CREATE TABLE named (id BIGSERIAL, k INT);")
+    named = int(old.sql("SELECT nextval('named_id_seq');" * 40).split()[-1])
+    old.sql("BEGIN; ALTER TABLE named RENAME TO renamed; COMMIT;")
+    c.same("SELECT count(*) FROM renamed;")
     c.same("SELECT count(*) FROM back;")
     old.stop(signal.SIGKILL)
     assert wait_for(lambda: c.leader() is not None, 60), "no new leader"
@@ -652,6 +665,12 @@ def leader_serial_moved(c):
     assert got >= 700, f"id {got} after setval 700, false"
     got = given("back")
     assert 5 < got < 60, f"id {got} after setval 5"
+    got = given("again")
+    assert got > again, f"id {got}, and a client was given {again} since the restart"
+    got = given("again_set")
+    assert got > 1000, f"id {got} after setval 1000 in the block of a restart"
+    got = given("renamed")
+    assert got > named, f"id {got} after the rename, and a client was given {named}"
     got = new.sql("SELECT nextval('sq'); SELECT nextval('sf');").split()
     assert got == ["4", "4"], f"{got} after setval 3, and 4, false"
     # A counter that starts again leaves what was recorded of it.

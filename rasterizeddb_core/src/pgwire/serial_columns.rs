@@ -399,7 +399,7 @@ async fn add(
         }
     }
     // What an earlier column of the name counted.
-    sequence::forget(database.id, std::slice::from_ref(&name));
+    sequence::forget_in(database.id, std::slice::from_ref(&name), tx.map(|tx| database.transactions.top_level(tx)));
     let quoted = quote_ident(&column.column);
     let alter = |action: String| format!("{} {action}", added.head);
     let rest = if column.rest.is_empty() { String::new() } else { format!(" {}", column.rest) };
@@ -453,7 +453,7 @@ async fn add(
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }
     sequence::forget_explicit(database.id, &name);
-    sequence::forget(database.id, std::slice::from_ref(&name));
+    sequence::forget_in(database.id, std::slice::from_ref(&name), tx.map(|tx| database.transactions.top_level(tx)));
     if let Err(e) = run_internal_ddl(database, state, &own).await? {
         return Ok(Err(refuse(sqlstate_for(&e), e)));
     }

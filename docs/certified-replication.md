@@ -203,15 +203,19 @@ each node counts its own class of values and needs nothing of the others'.
 What no row says, a leader records in a table of the engine's own,
 `__rdb_serials`, before the client is answered: how far `nextval` got (32
 values ahead), where `setval` put the counter, and, at `PREPARE TRANSACTION`,
-how far the ids of the prepared transaction reach. The other members receive it
-as rows, so that a 1.2.9 member keeps it, but such a member does not go by it
-when it leads. An insert's own ids cost nothing more: their rows are the
-record.
+how far the ids of the prepared transaction reach. What a block takes or sets
+after a `TRUNCATE … RESTART IDENTITY` of its own is recorded with its `COMMIT`,
+which fails when it cannot be. A table that is renamed has its record under the
+new name before; the old one goes once the rename has committed. The other
+members receive it as rows, so that a 1.2.9 member keeps it, but such a member
+does not go by it when it leads. An insert's own ids cost nothing more: their
+rows are the record.
 
 `setval` of a `CREATE SEQUENCE` sequence is written to its row as it is, also
 to a lower value or one that is reserved already, before the client is answered,
 on a server of its own too. Not in certified mode, nor with statement
-replication, where the other nodes take values at the same time.
+replication, where the other nodes take values at the same time. The first
+value after it is reserved before the row that takes it commits.
 
 The ids an open block has taken are known to nobody before it commits. In
 leader mode a block that took some, and whose node followed another leader

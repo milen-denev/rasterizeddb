@@ -17998,6 +17998,13 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         {
             return ddl_error(&e);
         }
+        // Before the counters are others: a rollback puts back what is read.
+        if crate::core::rql::serial_records::is_unread(database)
+            && !applied_here(database, tx)
+            && let Err(e) = Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await
+        {
+            return ddl_error(&e);
+        }
         let mut restarted = Vec::new();
         for table in &tables {
             let owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
@@ -26871,6 +26878,15 @@ async fn seed_sequences(
         if crate::core::rql::serial_records::is_unread(database) {
             Box::pin(crate::core::rql::serial_records::ensure_loaded(database)).await?;
         }
+        // By name as written, which `named_by` lowercases.
+        let read: Vec<String> = target
+            .schema()
+            .defaults
+            .iter()
+            .filter(|d| !d.is_deleted)
+            .filter_map(|d| crate::core::rql::sequence::parse_nextval(&d.expression))
+            .collect();
+        Box::pin(crate::core::rql::sequence_catalog::reserve_next(database, &read)).await?;
         // That was all there was to do.
         if !has_unseeded_sequence(database, table_name, target.schema(), tx) {
             return Ok(());
@@ -27240,7 +27256,8 @@ async fn free_sequences(
 /// sequence this table has not raised to its floor in this process, or which
 /// another node may have moved since
 /// (`sequence_catalog::is_behind`), or which another
-/// transaction is changing: what [`seed_sequences`] would do anything for. One
+/// transaction is changing, or whose row does not cover the next value
+/// (`sequence::is_used_up`): what [`seed_sequences`] would do anything for. One
 /// pass over the defaults; no allocation for a table without a `nextval`
 /// default, which is nearly every insert, and one load for one that has.
 fn has_unseeded_sequence(
@@ -27277,6 +27294,11 @@ fn has_unseeded_sequence(
                 moved
                     || (!sequence::is_floored(database.id, &name, table_name)
                         && !sequence::restarted_by(database.id, &name, database.transactions.top_level(tx)))
+                    // Its row does not cover the value this insert takes. (One
+                    // changed by its own block is that one's to write.)
+                    || (sequence::is_used_up(database.id, &name)
+                        && sequence::changed_by(database.id, &name).is_none()
+                        && !applied_here(database, tx))
             })
             || unseeded
     })
@@ -31735,6 +31757,11 @@ async fn alter_table_action(
             let mut staying = sequences_named_elsewhere(database, &plan.table_name);
             staying.extend(crate::core::rql::sequence::explicit_all(database.id).into_iter().map(|(name, _)| name));
             let followed = crate::core::rql::sequence::follow_rename(&plan.table_name, &to, &schema.defaults, &staying);
+            if !applied_here(database, tx)
+                && let Err(e) = Box::pin(crate::core::rql::serial_records::carry(database, &followed)).await
+            {
+                return ddl_error(&e);
+            }
             if let Err(e) = database.rename_table(&plan.table_name, &to).await {
                 return ddl_error(&format!(
                     "could not rename {} to {}: {}",
@@ -31803,7 +31830,7 @@ async fn alter_table_action(
                 return reload_failed(failure, "renamed, but its sequences could not follow");
             }
             for (_, from, to) in &followed {
-                crate::core::rql::sequence::rename(database.id, from, to);
+                crate::core::rql::sequence::rename_in(database.id, from, to, Some(database.transactions.top_level(tx)));
             }
             return ddl_ok(0);
         }

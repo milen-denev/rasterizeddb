@@ -305,6 +305,15 @@ async fn a_serial_follows_the_records_of_other_leaders() {
         apply(record(table, last, was_set, since));
         assert_eq!(next_id(&db, table, "k", "0").await, next, "{table}");
     }
+    // Started again in a block, which then took one: what the block recorded
+    // is of the new count. Mutation: `entry_applied` that does not settle the
+    // restart first, and takes the record out again with it.
+    exec(&db, "CREATE TABLE fresh (id BIGSERIAL PRIMARY KEY, k INT NOT NULL, n INT NOT NULL)", None).await.unwrap();
+    assert_eq!(next_id(&db, "fresh", "k", "0").await, 1);
+    let ops = vec![Op::Ddl { sql: "TRUNCATE fresh RESTART IDENTITY".to_string() }, record("fresh", 5, false, 0)];
+    let both = Command { origin_node: 2, origin_tx: 990, database: DATABASE.to_string(), ops, cert: None, clock: 0 };
+    machine.apply(index + 1, &capture::encode(&both)).unwrap();
+    assert_eq!(next_id(&db, "fresh", "k", "0").await, 6);
 }
 
 /// Rows of a table attached as a partition, whose own column reads no
