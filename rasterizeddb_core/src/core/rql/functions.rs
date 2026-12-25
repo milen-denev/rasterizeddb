@@ -2067,6 +2067,14 @@ mod tests {
         for name in ["lower", "now", "count", "coalesce", "in", "numeric", "pg_sleep", "generate_series", "rdb_index_check"] {
             assert!(is_engines(name), "{name}");
         }
+        // Words of the grammar and the engine's additions.
+        for name in [
+            "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "approx_count_distinct", "arg_max", "arg_min",
+            "max_by", "min_by", "count_if", "quantile", "quantile_cont", "quantile_disc", "first", "last", "try_cast",
+            "pg_stat_statements_reset", "get_lock", "release_lock", "is_free_lock", "release_all_locks",
+        ] {
+            assert!(is_engines(name), "{name}");
+        }
         for name in ["greet", "initials", "rdb_mine", "Lower", "lower_of_its_writer"] {
             assert!(!is_engines(name), "{name}");
         }

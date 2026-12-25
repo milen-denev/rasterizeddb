@@ -10,7 +10,10 @@ analyze
 and
 any
 any_value
+approx_count_distinct
 area
+arg_max
+arg_min
 array
 array_agg
 array_append
@@ -95,6 +98,7 @@ cosh
 cot
 cotd
 count
+count_if
 covar_pop
 covar_samp
 crc32
@@ -103,9 +107,12 @@ cross
 cube
 cume_dist
 current_database
+current_date
 current_schema
 current_schemas
 current_setting
+current_time
+current_timestamp
 current_user
 currval
 date
@@ -146,6 +153,7 @@ factorial
 family
 fetch
 filter
+first
 first_value
 float
 floor
@@ -163,6 +171,7 @@ generate_series
 generate_subscripts
 get_bit
 get_byte
+get_lock
 gin
 gist
 grant
@@ -198,6 +207,7 @@ intersect
 interval
 into
 is
+is_free_lock
 is_normalized
 isfinite
 isnull
@@ -264,6 +274,7 @@ jsonb_to_record
 jsonb_to_recordset
 jsonb_typeof
 lag
+last
 last_value
 lastval
 lateral
@@ -276,6 +287,8 @@ length
 like
 limit
 ln
+localtime
+localtimestamp
 log
 log10
 lower
@@ -287,10 +300,12 @@ make_time
 masklen
 materialized
 max
+max_by
 md5
 median
 merge_action
 min
+min_by
 min_scale
 mod
 mode
@@ -383,6 +398,7 @@ pg_size_pretty
 pg_sleep
 pg_sleep_for
 pg_sleep_until
+pg_stat_statements_reset
 pg_table_is_visible
 pg_table_size
 pg_tablespace_location
@@ -406,6 +422,9 @@ power
 preceding
 precision
 primary
+quantile
+quantile_cont
+quantile_disc
 querytree
 quote_ident
 quote_literal
@@ -448,6 +467,8 @@ regr_slope
 regr_sxx
 regr_sxy
 regr_syy
+release_all_locks
+release_lock
 repeat
 replace
 returning
@@ -539,6 +560,7 @@ trim
 trim_array
 trim_scale
 trunc
+try_cast
 ts_delete
 ts_filter
 ts_headline

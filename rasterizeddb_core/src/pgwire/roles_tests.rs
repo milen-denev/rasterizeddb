@@ -4030,6 +4030,7 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         "CREATE TABLE hits (n INT)",
         "CREATE FUNCTION lower(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
         "CREATE FUNCTION initials(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'made'::text $$",
+        "CREATE FUNCTION localtimestamp(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
         "CREATE FUNCTION pi() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO hits VALUES (1); RETURN 4; END $$",
         "CREATE FUNCTION eve_owned() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT lower('ABC') $$",
         "CREATE VIEW eve_view AS SELECT lower('ABC') AS v",
@@ -4076,6 +4077,8 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         }
         let row = format!("SELECT v || d FROM ann_rows WHERE id = {i}");
         assert_eq!(first_cell(&db, &mut s, &row).await.as_deref(), Some("abcabc"), "{role:?}");
+        let time = first_cell(&db, &mut s, "SELECT localtimestamp(0)").await.unwrap();
+        assert_eq!(time == "eves", role == Some("eve"), "{role:?}: {time}");
         let pi = first_cell(&db, &mut s, "SELECT pi()").await.unwrap();
         assert_eq!(pi == "4", role == Some("eve"), "{role:?}: {pi}");
     }
