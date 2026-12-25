@@ -2960,3 +2960,63 @@ async fn mysql_kill_stays_in_its_database() {
     let next = tokio::time::timeout(wait, sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut clerk)).await;
     assert!(next.expect("an answer").is_err(), "its own database's is closed");
 }
+
+/// INSERT … SELECT over rows no table holds: a function, a VALUES list and a
+/// recursive CTE, into a row and a column-only table. `'x' || g` is OR in
+/// MySQL, which the engine reported as a missing column (1105); a missing
+/// column is 1054.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_insert_select_over_computed_rows() {
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    pg.batch_execute("CREATE TABLE gs_row (a INT); CREATE TABLE gs_col (a INT) USING column_only; CREATE TABLE gs_text (a INT, b TEXT)")
+        .await
+        .unwrap();
+    let mut c = mysql(&s).await;
+    for table in ["gs_row", "gs_col"] {
+        for (from, rows, sum) in [
+            ("SELECT g FROM generate_series(1, 3) g", 3u64, 6i64),
+            ("SELECT CAST(u AS SIGNED) FROM unnest(string_to_array('4,5', ',')) u", 2, 9),
+            ("SELECT x FROM (VALUES ROW(1), ROW(2)) v(x)", 2, 3),
+            ("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4) SELECT i FROM n", 4, 10),
+        ] {
+            let sql = format!("INSERT INTO {table} {from}");
+            let done = c.execute(sqlx::AssertSqlSafe(sql.clone())).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(done.rows_affected(), rows, "{sql}");
+            let got: i64 = pg.query_one(&format!("SELECT sum(a) FROM {table}"), &[]).await.unwrap().get(0);
+            assert_eq!(got, sum, "{sql}");
+            pg.batch_execute(&format!("DELETE FROM {table}")).await.unwrap();
+        }
+    }
+    let e = c.execute("INSERT INTO gs_row SELECT nosuch FROM generate_series(1, 3) g").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1054), "{e}");
+    // sqlx sets PIPES_AS_CONCAT as it connects; MySQL's default has it off.
+    c.execute("SET sql_mode = ''").await.unwrap();
+    let e = c.execute("INSERT INTO gs_text SELECT g, 'x' || g FROM generate_series(1, 3) g").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1064), "{e}");
+    assert!(e.to_string().contains("CONCAT"), "{e}");
+    c.execute("INSERT INTO gs_text SELECT g, CONCAT('x', g) FROM generate_series(1, 3) g").await.unwrap();
+    c.execute("SET sql_mode = 'PIPES_AS_CONCAT'").await.unwrap();
+    c.execute("INSERT INTO gs_text SELECT g, 'x' || g FROM generate_series(1, 3) g").await.unwrap();
+    let n: i64 = pg.query_one("SELECT count(*) FROM gs_text WHERE b = 'x2'", &[]).await.unwrap().get(0);
+    assert_eq!(n, 2);
+}
+
+/// A key asked to be deferred is refused, not made without the clause; so is
+/// SET CONSTRAINTS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_deferred_keys_are_refused() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE dk (a INT, b INT)").await.unwrap();
+    for sql in [
+        "CREATE TABLE dk2 (a INT, CONSTRAINT u UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE dk2 (a INT UNIQUE DEFERRABLE)",
+        "ALTER TABLE dk ADD CONSTRAINT u UNIQUE (a) DEFERRABLE",
+        "SET CONSTRAINTS ALL DEFERRED",
+    ] {
+        let e = c.execute(sqlx::raw_sql(sql)).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1064), "{sql}: {e}");
+    }
+    assert!(!s.catalog.get("postgres").unwrap().table_names().iter().any(|t| t == "dk2"));
+}

@@ -1144,7 +1144,14 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
             }
             Tok::Op(o) => match o.as_str() {
                 "<=>" => out.push(Token::raw("IS NOT DISTINCT FROM")),
-                "||" if !cx.env.mode().pipes_as_concat => out.push(Token::word("OR")),
+                "||" if !cx.env.mode().pipes_as_concat => {
+                    if joins_text(&tokens, i) {
+                        return Err(MyError::syntax(
+                            "'||' is OR under this sql_mode; join strings with CONCAT(…), or SET sql_mode = 'PIPES_AS_CONCAT'",
+                        ));
+                    }
+                    out.push(Token::word("OR"))
+                }
                 "&&" => out.push(Token::word("AND")),
                 "!" => out.push(Token::word("NOT")),
                 "/" => {
@@ -2011,6 +2018,44 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
 // ---------------------------------------------------------------------------
 // SELECT
 // ---------------------------------------------------------------------------
+
+/// Whether the `||` at `at` has a string with no number in it for a whole
+/// operand (`'x' || g`): as OR it is false for every row, so what is meant is
+/// PostgreSQL's concatenation. The engine reads no string as a condition, and
+/// its error named a column `'x' OR g`.
+fn joins_text(tokens: &[Token], at: usize) -> bool {
+    let ends = |t: Option<&Token>| t.is_none_or(|t| ["(", ")", ",", "||"].iter().any(|o| t.is_op(o)));
+    let text = |t: Option<&Token>| {
+        matches!(t.map(|t| &t.tok), Some(Tok::Str(s))
+            if crate::core::rql::pg_functions::leading_number_text(&String::from_utf8_lossy(s)).is_empty())
+    };
+    let before = at.checked_sub(1).and_then(|k| tokens.get(k));
+    let two_before = at.checked_sub(2).and_then(|k| tokens.get(k));
+    (text(before) && ends(two_before)) || (text(tokens.get(at + 1)) && ends(tokens.get(at + 2)))
+}
+
+/// `VALUES ROW(1), ROW(2)`, MySQL 8's table of rows, without its `ROW`s: the
+/// engine's rows are plain parentheses.
+fn plain_value_rows(tokens: Vec<Token>) -> Vec<Token> {
+    let mut rows = Vec::new();
+    for at in 0..tokens.len() {
+        let mut k = at + 1;
+        while kw(&tokens, at, "VALUES") && kw(&tokens, k, "ROW") && tokens.get(k + 1).is_some_and(|t| t.is_op("(")) {
+            rows.push(k);
+            let Some(close) = matching_paren(&tokens, k + 1) else { break };
+            if !tokens.get(close + 1).is_some_and(|t| t.is_op(",")) {
+                break;
+            }
+            k = close + 2;
+        }
+    }
+    if rows.is_empty() {
+        return tokens;
+    }
+    // A list inside another's row was read after it.
+    rows.sort_unstable();
+    tokens.into_iter().enumerate().filter(|(k, _)| rows.binary_search(k).is_err()).map(|(_, t)| t).collect()
+}
 
 /// The text a select-list item is named by in MySQL: as written.
 pub(crate) fn written_text(sql: &[u8], item: &[Token]) -> String {
@@ -3816,6 +3861,18 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
                 cx.meta.push(MetaOp::Set(table, name.to_lowercase()));
             }
             "REFERENCES" | "CHECK" | "CONSTRAINT" => {
+                // `CONSTRAINT u UNIQUE DEFERRABLE`: refused as without the
+                // name. After REFERENCES it is a foreign key's, until the
+                // next key or check.
+                let mut from = k;
+                loop {
+                    let foreign = find_top(def, from, &["REFERENCES"]).unwrap_or(def.len());
+                    no_deferral(&def[from..foreign])?;
+                    match find_top(def, foreign, &["PRIMARY", "UNIQUE", "CHECK"]) {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
                 let previous = std::mem::replace(&mut cx.ddl, true);
                 let r = render(&rewrite_expr(def[k..].to_vec(), cx)?);
                 cx.ddl = previous;
@@ -3870,6 +3927,19 @@ fn check_table_options(tokens: &[Token]) -> Result<(), MyError> {
         return Err(MyError::unsupported("CREATE TABLE … SELECT"));
     }
     Ok(())
+}
+
+/// Refuses `[NOT] DEFERRABLE` and `INITIALLY …` among `tokens`, what stands
+/// after a key's columns: MySQL has no such clause (1064), and a key made
+/// without it is checked at once, not when the client asked.
+fn no_deferral(tokens: &[Token]) -> Result<(), MyError> {
+    match find_top(tokens, 0, &["DEFERRABLE", "INITIALLY"]) {
+        Some(at) => Err(MyError::syntax(format!(
+            "unexpected '{}': a key is checked by each statement, never deferred",
+            render(&tokens[at..=at])?
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
@@ -3974,6 +4044,10 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyEr
             .ok_or_else(|| MyError::syntax("a key needs a column list"))?;
         let pclose =
             matching_paren(&part, paren).ok_or_else(|| MyError::syntax("unbalanced key"))?;
+        // A foreign key's is the engine's to read, with its REFERENCES.
+        if matches!(head.as_str(), "PRIMARY" | "UNIQUE" | "KEY" | "INDEX") {
+            no_deferral(&part[pclose + 1..])?;
+        }
         match head.as_str() {
             "PRIMARY" => {
                 defs.push(format!(
@@ -4155,6 +4229,9 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                             .ok_or_else(|| MyError::syntax("a key needs a column list"))?;
                         let pclose = matching_paren(&spec, paren)
                             .ok_or_else(|| MyError::syntax("unbalanced key"))?;
+                        if matches!(what.as_str(), "PRIMARY" | "UNIQUE" | "KEY" | "INDEX") {
+                            no_deferral(&spec[pclose + 1..])?;
+                        }
                         match what.as_str() {
                             "FULLTEXT" => {
                                 let mut q = k + 1;
@@ -4729,6 +4806,7 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyEr
             system: Vec::new(),
         });
     }
+    no_deferral(&tokens[close + 1..])?;
     let cols = index_columns(&tokens[paren + 1..close])?;
     let statement = if unique {
         format!(
@@ -5768,6 +5846,7 @@ pub(crate) fn translate(
         tokens
     };
     let tokens = current_database_unqualified(tokens, env.database_name());
+    let tokens = plain_value_rows(tokens);
     let tokens = having_as_filter(tokens);
     let tokens = aggregate_order_dropped(tokens);
     let tokens = if env.mysql_system_view("tables").is_some() { tokens } else { with_mysql_table_columns(tokens) };
@@ -6464,6 +6543,64 @@ mod tests {
             tr(&e, "DELETE a FROM a JOIN b ON a.id = b.id WHERE b.z = 1"),
             "DELETE FROM a USING b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// A key's DEFERRABLE is refused in every place a key is declared, never
+    /// dropped. Mutation: without `no_deferral` the table forms made a key
+    /// checked at once.
+    #[test]
+    fn a_deferred_key_is_refused() {
+        let e = env();
+        for sql in [
+            "CREATE TABLE k (a INT, CONSTRAINT u UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE k (a INT, UNIQUE KEY u (a) INITIALLY DEFERRED)",
+            "CREATE TABLE k (a INT, CONSTRAINT u UNIQUE (a) NOT DEFERRABLE)",
+            "CREATE TABLE k (a INT, PRIMARY KEY (a) DEFERRABLE)",
+            "CREATE TABLE k (a INT UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a INT CONSTRAINT u UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a INT CHECK (a > 0) CONSTRAINT u UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a INT REFERENCES p (id) UNIQUE DEFERRABLE)",
+            "ALTER TABLE k ADD CONSTRAINT u UNIQUE (a) DEFERRABLE",
+            "ALTER TABLE k ADD PRIMARY KEY (a) DEFERRABLE INITIALLY DEFERRED",
+            "ALTER TABLE k ADD COLUMN b INT UNIQUE DEFERRABLE",
+            "CREATE UNIQUE INDEX u ON k (a) DEFERRABLE",
+        ] {
+            assert_eq!(err(&e, sql).code, 1064, "{sql}");
+        }
+        // MySQL's own key options, a column of that name and a foreign key's.
+        for sql in [
+            "CREATE TABLE k (a INT, UNIQUE KEY u (a) USING BTREE COMMENT 'deferrable')",
+            "CREATE TABLE k (`deferrable` INT, UNIQUE KEY u (`deferrable`))",
+        ] {
+            assert!(tr(&e, sql).contains("UNIQUE ("), "{sql}");
+        }
+        let sql = tr(&e, "CREATE TABLE k (a INT, CONSTRAINT f FOREIGN KEY (a) REFERENCES p (id) DEFERRABLE)");
+        assert!(sql.contains("DEFERRABLE"), "{sql}");
+    }
+
+    /// `||` is OR: with a string for an operand it was sent as `'x' OR g`,
+    /// which the engine reported as a missing column.
+    #[test]
+    fn pipes_beside_a_string_are_explained() {
+        let e = env();
+        for sql in ["SELECT 'x' || g FROM t", "INSERT INTO t SELECT g, 'x' || g FROM generate_series(1, 3) g", "SELECT a || '-' || b FROM t"] {
+            let refused = err(&e, sql);
+            assert_eq!(refused.code, 1064, "{sql}");
+            assert!(refused.message.contains("CONCAT"), "{}", refused.message);
+        }
+        for sql in ["SELECT id FROM t WHERE a = 'x' || b = 'y'", "SELECT id FROM t WHERE a = 1 || b LIKE 'y'"] {
+            assert!(tr(&e, sql).contains(" OR "), "{sql}");
+        }
+    }
+
+    /// Mutation: the derived table's ROWs sent on, which the engine reads no
+    /// tuple in.
+    #[test]
+    fn the_rows_of_a_values_table_are_plain() {
+        let e = env();
+        let sql = tr(&e, "INSERT INTO t SELECT x FROM (VALUES ROW(1), ROW(2)) v(x)");
+        assert!(!sql.contains("ROW"), "{sql}");
+        assert!(tr(&e, "SELECT ROW(1, 2)").contains("ROW"), "only a VALUES list's");
     }
 
     /// Expressions read by their column's type (`typed`). Mutations: BETWEEN's
