@@ -1346,8 +1346,8 @@ fn without_own_casts(body: &str, alias: &str, relation: &str, columns: &[String]
             Some(DbType::I32) => &["integer", "int", "int4", "bigint", "int8"],
             Some(DbType::I64) => &["bigint", "int8"],
             Some(DbType::UUID) => &["uuid"],
-            // (Only a plain text is asked for at once: `is_plain_text`.)
-            Some(DbType::STRING) => &["text"],
+            // A `character(n)` cast to text loses its blanks.
+            Some(DbType::STRING) if is_plain_text(database, relation, column) => &["text"],
             _ => &[],
         }
     })

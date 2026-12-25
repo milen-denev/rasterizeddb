@@ -312,6 +312,28 @@ async fn a_function_is_told_by_the_type_a_cast_names() {
     .await;
 }
 
+/// The columns of a session's temporary table tell a function, not those of
+/// the table it hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_a_temporary_tables_column() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create function f(text) returns text language sql as $$ select 'text ' || $1 $$", &[]),
+        ("create function f(int) returns text language sql as $$ select 'int ' || $1 $$", &[]),
+        ("create function f(mood) returns text language sql as $$ select 'mood ' || $1 $$", &[]),
+        ("create table t(a text, b int)", &[]),
+        ("insert into t values ('p', 7)", &[]),
+        ("create temp table t(a int, b mood)", &[]),
+        ("insert into t values (1, 'ok')", &[]),
+        ("select f(a), f(b), f('sad'::mood) from t", &["int 1,mood ok,mood sad"]),
+        ("select f(x.a), f(x.b), f('sad'::mood) from t x", &["int 1,mood ok,mood sad"]),
+        ("select f(a), f(b), f('sad'::mood) from public.t", &["text p,int 7,mood sad"]),
+        ("drop table pg_temp.t", &[]),
+        ("select f(a), f(b), f('sad'::mood) from t", &["text p,int 7,mood sad"]),
+    ])
+    .await;
+}
+
 /// The enum types and domains that the body of a function names are its own:
 /// their values are ordered by their labels there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -389,6 +411,7 @@ async fn a_text_is_looked_up_for_many_rows() {
         ("select id, (select v from d where d.k = t.w) from t order by id", &["1,1", "2,4", "3,3", "4,5", "5,NULL", "6,NULL", "7,1", "8,2"]),
         ("select id, (select v from d where d.c = t.c) from t order by id", &["1,1", "2,2", "3,3", "4,NULL", "5,NULL", "6,6", "7,1", "8,2"]),
         ("select id, (select v from d where d.k = t.c) from t order by id", &["1,1", "2,NULL", "3,NULL", "4,NULL", "5,NULL", "6,NULL", "7,1", "8,NULL"]),
+        ("select id, (select v from d where d.k = t.c::text) from t order by id", &["1,1", "2,NULL", "3,NULL", "4,NULL", "5,NULL", "6,NULL", "7,1", "8,NULL"]),
         ("insert into t values (9, repeat('z', 300), 'a', 'a')", &[]),
         ("select id, (select v from d where d.k = t.b) from t where id > 6 order by id", &["7,NULL", "8,1", "9,6"]),
         ("create function ft(x text) returns int language sql stable as 'select v from d where k = x'", &[]),

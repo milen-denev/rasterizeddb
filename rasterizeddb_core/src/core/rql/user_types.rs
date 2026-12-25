@@ -1062,6 +1062,12 @@ pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work
     TEMPORARIES.scope(temporaries, work).await
 }
 
+/// The temporary tables of the session whose statement is rewritten, each with
+/// its real name; none once the statement has the real names in it.
+pub(super) fn temporaries() -> Vec<(String, String)> {
+    TEMPORARIES.try_with(Clone::clone).unwrap_or_default()
+}
+
 pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
