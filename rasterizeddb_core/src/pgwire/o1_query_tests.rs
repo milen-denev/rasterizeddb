@@ -323,3 +323,23 @@ async fn a_constant_may_stand_on_the_left_of_a_test() {
     .await;
 }
 
+/// A derived table's unnamed column, read by the name PostgreSQL gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unnamed_column_is_read_in_a_condition() {
+    agree(&[
+        ("create table t (id int primary key, a int)", &[]),
+        ("insert into t values (1, 10), (2, 20), (3, 30)", &[]),
+        ("select s.\"?column?\" from (select 1) s where s.\"?column?\" = 1", &["1"]),
+        ("select * from (select id + 1 from t) s where \"?column?\" > 2 order by 1", &["3", "4"]),
+        ("select s.\"?column?\" from (select id + 1 from t) s where s.\"?column?\" > 2 order by s.\"?column?\" desc", &["4", "3"]),
+        ("select t.id from t join (select id + 1 from t) s on s.\"?column?\" = t.id order by 1", &["2", "3"]),
+        ("select s.\"?column?\", count(*) from (select id % 2 from t) s group by s.\"?column?\" order by 1", &["0,1", "1,2"]),
+        ("with s as (select id + 1, a from t) select \"?column?\", a from s where \"?column?\" > 2 order by 1", &["3,20", "4,30"]),
+        ("select s.\"?column?\" from (select 1 union select 2) s where s.\"?column?\" > 1", &["2"]),
+        ("select s.\"?column?\" from (select 1, 2) s", &["!42702"]),
+        ("select s.\"?column?\" from (values (1)) s", &["!42703"]),
+        ("select x.\"?column?\" from (select 1) s, lateral (select 2) x where x.\"?column?\" = 2", &["2"]),
+    ])
+    .await;
+}
+
