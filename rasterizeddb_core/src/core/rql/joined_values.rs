@@ -14,7 +14,6 @@
 //! `CASE` it had. Off with `RDB_WRITE_RUNS=0`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::db_type::DbType;
 use crate::core::row::identifying_key::IdentifyingKey;
@@ -151,7 +150,6 @@ impl<'a> Batch<'a> {
         key: &IdentifyingKey,
         rows: impl Iterator<Item = &'k [String]>,
     ) -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut keys = Vec::with_capacity(rows.size_hint().0);
         for literals in rows {
             if literals.len() != key.fields.len() {
@@ -168,7 +166,9 @@ impl<'a> Batch<'a> {
             key: key.fields.clone().into(),
             keys,
             qualifiers: sql_scan::relation_qualifiers(table, None),
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            // Drawn, not counted: a client's own text beside the mark must
+            // not be able to hold another column's.
+            id: rand::random::<u64>(),
             values: Values::default(),
         })
     }

@@ -313,8 +313,9 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
             ("SELECT id + 200, id + 201 FROM src ORDER BY id", ALL),
         ]),
         ("(a INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)", &[
+            // (Only a block's COMMIT is waited for: below.)
             ("SELECT id % 20 FROM src ORDER BY id", ALL),
-            ("SELECT id FROM src ORDER BY id", ALL),
+            ("SELECT id FROM src ORDER BY id", 0),
         ]),
         ("(a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, c TEXT, d TEXT GENERATED ALWAYS AS (upper(c)) STORED)", &[
             ("(a, c) SELECT id, s FROM src ORDER BY id", ALL),
@@ -364,7 +365,7 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
             ("(a, b) SELECT id, id FROM src ORDER BY id", 0),
         ]),
     ];
-    let took = || crate::core::rql::insert_lane::TOGETHER.load(Ordering::Relaxed);
+    let took = || crate::core::rql::insert_lane::TOGETHER.lock().unwrap().get(&db.id).copied().unwrap_or(0);
     for (definition, inserts) in shapes {
         let columns = "SELECT * FROM t ORDER BY 1, 2";
         // (A table of one column has no second.)
@@ -385,6 +386,24 @@ async fn the_rows_of_a_values_are_stored_together_alike() {
             assert_eq!(took() - before, *taken, "{definition}: {insert}");
         }
     }
+
+    // A key that waits for COMMIT, met there and not.
+    let statements = owned(&[
+        "DROP TABLE IF EXISTS t",
+        "CREATE TABLE t (a INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)",
+        "BEGIN",
+        "INSERT INTO t SELECT id + 100 FROM src",
+        "UPDATE t SET a = a % 20",
+        "COMMIT",
+        "SELECT a FROM t ORDER BY a",
+        "BEGIN",
+        "INSERT INTO t SELECT id FROM src ORDER BY id",
+        "COMMIT",
+        "SELECT a FROM t ORDER BY a",
+    ]);
+    let before = took();
+    alike(&db, &mut s, &statements).await;
+    assert_eq!(took() - before, 2 * ALL);
 
     // Rows that clash in a part of a hash partitioned table only.
     let statements = owned(&[

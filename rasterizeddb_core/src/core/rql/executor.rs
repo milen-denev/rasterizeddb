@@ -22979,7 +22979,7 @@ fn insert_together<'a>(
                 }
             }
             out.count += written as u64;
-            insert_lane::TOGETHER.fetch_add(written as u64, std::sync::atomic::Ordering::Relaxed);
+            insert_lane::note_together(database.id, written as u64);
             if written < count {
                 take_back_deferred(deferred_at);
                 *apart += 1;

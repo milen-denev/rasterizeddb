@@ -53,8 +53,18 @@ static ON: AtomicU8 = AtomicU8::new(0);
 pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// The rows of `VALUES` lists stored together (`executor::insert_together`),
-/// over the process.
-pub(crate) static TOGETHER: AtomicU64 = AtomicU64::new(0);
+/// by database: a test's proof that they were, and how many, while others run.
+#[cfg(test)]
+pub(crate) static TOGETHER: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn note_together(database: u64, rows: u64) {
+    *TOGETHER.lock().unwrap().entry(database).or_insert(0) += rows;
+}
+
+#[cfg(not(test))]
+pub(crate) fn note_together(_: u64, _: u64) {}
 
 pub(crate) fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
