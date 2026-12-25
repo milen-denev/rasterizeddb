@@ -246,7 +246,7 @@ async fn a_not_null_is_a_constraint_with_a_name() {
         ("CREATE TABLE nu (a int NOT NULL, CONSTRAINT nu_a_not_null CHECK (a > 0))", ""),
         (
             "SELECT string_agg(conname || contype::text, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'nu'::regclass",
-            "nu_a_not_null1n nu_a_not_nullc",
+            "nu_a_not_nullc nu_a_not_null1n",
         ),
         ("CREATE DOMAIN nd AS int NOT NULL", ""),
         ("SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'nd'::regtype", "nd_not_null|n|NOT NULL"),
