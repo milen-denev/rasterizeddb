@@ -669,6 +669,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         }
         let mut elements = Vec::new();
         let mut types: Vec<DbType> = Vec::new();
+        let mut nulls: Vec<DbType> = Vec::new();
         // A bare `'…'` has no type of its own: it takes the others', as in
         // `ARRAY[id, '…']` over a uuid, which was an array of text.
         let mut untyped: Vec<(usize, String)> = Vec::new();
@@ -682,8 +683,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             let bare = e.starts_with('\'') && crate::core::sql_scan::string_literal_end(e.as_bytes(), 0, false) == e.len();
             if bare {
                 untyped.push((elements.len(), crate::core::rql::expr::as_text(&v)));
-            } else if let Some(t) = v.db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(e)) {
-                types.push(t);
+            } else if let Some(t) = v.db_type().filter(|t| **t != DbType::NULL) {
+                types.push(t.clone());
+            } else {
+                nulls.extend(null_type(e));
             }
             if let Value::Data { bytes, db_type: DbType::DECIMAL } = &v {
                 scale = scale.max(crate::core::rql::expr::decimal_value_as_pgnum(bytes)?.s);
@@ -693,7 +696,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
                 _ => Some(literal_of(&v)?),
             });
         }
-        let ty = unify(&types);
+        let ty = unify_with_nulls(types, nulls);
         for (at, text) in untyped {
             if ty == DbType::DECIMAL
                 && let Some((_, digits)) = text.trim().split_once('.')
@@ -841,6 +844,18 @@ fn unify(types: &[DbType]) -> DbType {
         return distinct[0].clone();
     }
     DbType::STRING
+}
+
+/// [`unify`] over the values' types and those the NULLs' casts name. A
+/// NULL's type may widen the values', and gives the type where no value has
+/// one; it never makes them text: `now()` beside `NULL::date` is a timestamp.
+fn unify_with_nulls(mut types: Vec<DbType>, nulls: Vec<DbType>) -> DbType {
+    let of_values = unify(&types);
+    types.extend(nulls);
+    match unify(&types) {
+        DbType::STRING => of_values,
+        ty => ty,
+    }
 }
 
 fn unnest(args: &[String]) -> Result<Computed, String> {
@@ -1165,12 +1180,14 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
         .collect::<Result<_, _>>()?;
     let mut columns = Vec::new();
     for c in 0..width {
-        let types: Vec<DbType> = evaluated
-            .iter()
-            .zip(rows)
-            .filter_map(|(r, written)| r[c].db_type().filter(|t| **t != DbType::NULL).cloned().or_else(|| null_type(&written[c])))
-            .collect();
-        let ty = unify(&types);
+        let (mut types, mut nulls) = (Vec::new(), Vec::new());
+        for (r, written) in evaluated.iter().zip(rows) {
+            match r[c].db_type().filter(|t| **t != DbType::NULL) {
+                Some(t) => types.push(t.clone()),
+                None => nulls.extend(null_type(&written[c])),
+            }
+        }
+        let ty = unify_with_nulls(types, nulls);
         // A `real` beside a `double precision` is widened as a value: read
         // back from its text, 0.1 was 0.1 and not 0.10000000149011612.
         if ty == DbType::F64 {
@@ -1311,5 +1328,22 @@ mod tests {
         assert_eq!(rows("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g"), ["1|1", "2|2", "3|3"]);
         assert!(compute(&next_item("SELECT * FROM generate_series(1, 5, 0) g").unwrap()).is_err());
         assert!(compute(&next_item("SELECT * FROM generate_series(1, t.n) g").unwrap()).unwrap_err().contains("LATERAL"));
+    }
+
+    #[test]
+    fn a_null_of_another_type_does_not_make_the_values_text() {
+        let ty = |from: &str| columns_of(&next_item(&format!("SELECT x FROM {from}")).unwrap()).unwrap().remove(0).1;
+        for (items, want) in [
+            (["now()", "NULL::date"], DbType::DATETIME),
+            (["NULL::date", "now()"], DbType::DATETIME),
+            (["'10.0.0.1'::inet", "NULL::cidr"], DbType::INET),
+            // A NULL's type still widens the values', and stands alone.
+            (["1", "NULL::bigint"], DbType::I64),
+            (["NULL", "NULL::date"], DbType::DATE),
+        ] {
+            let [a, b] = items;
+            assert_eq!(ty(&format!("(VALUES ({a}), ({b})) AS v(x)")), want, "VALUES {a}, {b}");
+            assert_eq!(ty(&format!("unnest(ARRAY[{a}, {b}]) AS x")), want, "ARRAY {a}, {b}");
+        }
     }
 }

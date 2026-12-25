@@ -145,3 +145,13 @@ async fn enum_values_order_by_their_labels() {
     let db = err.as_db_error().expect("db error");
     assert_eq!((db.code().code(), db.message()), ("22P02", "invalid input value for enum feel: \"glad\""));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timestamp_beside_a_null_date_is_compared_as_one() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for from in ["(VALUES (now()), (NULL::date)) AS v(x)", "unnest(ARRAY[now(), NULL::date]) AS x"] {
+        let sql = format!("SELECT x IS NOT NULL FROM {from} WHERE x > now() - interval '1 day'");
+        assert_eq!(rows(&c, &sql).await, ["t"], "{sql}");
+    }
+}
