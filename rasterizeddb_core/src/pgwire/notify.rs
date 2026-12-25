@@ -273,7 +273,14 @@ fn called(sql: &str) -> Option<((&str, &str), String)> {
     let close = crate::core::sql_scan::matching_paren_at(call.as_bytes(), 0)?;
     let name = match call[close + 1..].trim_start() {
         "" => "pg_notify".to_string(),
-        rest => identifier(after(rest, "as").filter(|name| name.starts_with(|c: char| c == '"' || c.is_whitespace()))?)?,
+        rest => {
+            let name = after(rest, "as").filter(|name| name.starts_with(|c: char| c == '"' || c.is_whitespace()))?.trim();
+            // (`AS "a", now() AS "b"` is no one name.)
+            if name.starts_with('"') && crate::core::sql_scan::quoted_end(name.as_bytes(), 0, b'"') != name.len() {
+                return None;
+            }
+            identifier(name)?
+        }
     };
     let parts = crate::core::sql_scan::split_top_level(&call[1..close], b',');
     match parts.as_slice() {
@@ -455,6 +462,9 @@ mod tests {
         assert_eq!(column_name("SELECT pg_notify('a', 'b')").as_deref(), Some("pg_notify"));
         assert_eq!(column_name("SELECT pg_notify('a', 'b') ASN"), None);
         assert_eq!(column_name("SELECT pg_notify('a', 'b') AS n FROM t"), None);
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\"\"y\"").as_deref(), Some("x\"y"));
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\", now() AS \"y\""), None);
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\" FROM t AS \"u\""), None);
         // Arguments to compute are no literals, and only a whole call is one.
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b') || lower('C')").is_none());
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b'::text)").is_none());
