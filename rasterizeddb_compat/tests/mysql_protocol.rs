@@ -3290,6 +3290,17 @@ async fn mysql_a_write_takes_the_rows_mysql_takes() {
     assert_eq!(done.rows_affected(), 1);
     let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
     assert_eq!(v, 41);
+    // The row a key met is assigned so too.
+    for (list, row) in [
+        ("a = a + 1, v = a", (41, 41)),
+        ("a = VALUES(a), v = a + 1", (5, 6)),
+        ("a = 9, v = VALUES(a)", (9, 5)),
+    ] {
+        let sql = format!("INSERT INTO lw (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE {list}");
+        c.execute(sqlx::AssertSqlSafe(sql.clone())).await.unwrap();
+        let got: (i32, i32) = sqlx::query_as("SELECT a, v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(got, row, "{sql}");
+    }
 
     c.execute("CREATE TABLE lj_a (id INT PRIMARY KEY, x INT)").await.unwrap();
     c.execute("CREATE TABLE lj_b (id INT PRIMARY KEY, aid INT, flag INT)").await.unwrap();

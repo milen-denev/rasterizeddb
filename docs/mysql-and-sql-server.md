@@ -80,7 +80,7 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
-| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right; `ON DUPLICATE KEY UPDATE` too. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
 | `SET sql_safe_updates = 1` | an `UPDATE` or `DELETE` with no `LIMIT` whose `WHERE` and `ON` name no column a key starts with is error 1175 |
 | `/*!80036 … */` | its text; a comment when its version is above the server's |
 | multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; a `DELETE` over an outer, `NATURAL` or `USING` join, or from a table after the first, by the table's key; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
