@@ -112,7 +112,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     if let Some(expression) = returned {
         // (Not the form of one `RETURN`, which is put in and never run.)
         let body = format!("BEGIN NULL; RETURN {expression}; END");
-        return Ok(Some(Routine { body, ..routine.clone() }));
+        return Ok(Some(Routine { body, around: Default::default(), ..routine.clone() }));
     }
     // Each statement is run as a text, its parameters by position: a name in
     // it is a column's, and none of PL/pgSQL's own.
@@ -149,7 +149,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     // The outputs are what the last statement gives, and no variables.
     let output = |mode: char| if matches!(mode, 'o' | 'b') { 'r' } else { mode };
     let declared = routine.declared.iter().map(|p| functions::Declared { mode: output(p.mode), ..p.clone() }).collect();
-    Ok(Some(Routine { body, arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
+    Ok(Some(Routine { body, around: Default::default(), arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
 }
 
 /// The PL/pgSQL body that runs `routine` for the rows of a statement that

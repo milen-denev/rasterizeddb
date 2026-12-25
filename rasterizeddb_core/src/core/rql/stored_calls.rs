@@ -917,6 +917,7 @@ mod tests {
             returns_set: false,
             language: "sql".to_string(),
             body: body.to_string(),
+            around: Default::default(),
             strict: false,
             volatility: 'v',
             types: StdArc::default(),

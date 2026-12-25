@@ -750,7 +750,7 @@ pub(super) async fn procs(
                 table_columns,
                 returns_set: r.returns_set || lower.starts_with("table(") && !record,
                 language: r.language.clone(),
-                body: r.body.clone(),
+                body: r.source(),
                 strict: r.strict,
                 volatility: r.volatility,
                 settings: r.settings,

@@ -121,7 +121,10 @@ pub struct Routine {
     pub return_type: String,
     pub returns_set: bool,
     pub language: String,
+    /// Without the spaces and lines around it.
     pub body: String,
+    /// Those before the body and after it, as it was written.
+    pub around: (String, String),
     /// `STRICT` / `RETURNS NULL ON NULL INPUT`.
     pub strict: bool,
     /// `i` immutable, `s` stable, `v` volatile (the default).
@@ -221,9 +224,21 @@ impl Routine {
         self.language != crate::core::js::LANGUAGE && super::routine_settings::tell_in(&self.settings, &self.body)
     }
 
+    /// The body as it was written.
+    pub(crate) fn source(&self) -> String {
+        format!("{}{}{}", self.around.0, self.body, self.around.1)
+    }
+
+    /// The body to be run, the lines counted as they were written.
+    pub(crate) fn parse_to_run(&self) -> Result<super::triggers::PlBlock, Refusal> {
+        let before = self.around.0.bytes().filter(|b| *b == b'\n').count();
+        super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))
+    }
+
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
-    /// default, then after a `#` the parameters' modes, `n` for in, when one
+    /// default, then after a `~` what is around the body ([`spaces_code`]),
+    /// then after a `#` the parameters' modes, `n` for in, when one
     /// is not `IN`. A row written before the attributes were kept reads as a
     /// plain `f` or `p`, and a release from before them reads these as it
     /// read those: by the first letter.
@@ -236,6 +251,10 @@ impl Routine {
             'i' => code.push('i'),
             's' => code.push('t'),
             _ => {}
+        }
+        let (before, after) = &self.around;
+        if !(before.is_empty() && after.is_empty()) && before.len() + after.len() <= MOST_AROUND {
+            code.push_str(&format!("~{}|{}", spaces_code(before), spaces_code(after)));
         }
         if !self.arg_modes.is_empty() {
             code.push('#');
@@ -319,6 +338,35 @@ impl Routine {
     fn id(&self) -> String {
         format!("{}/{}", self.name, self.arg_types.len())
     }
+}
+
+/// The most spaces and lines around a body that are kept.
+const MOST_AROUND: usize = 1024;
+
+/// Blank `text` in capitals: a release that knows no such thing looks for the
+/// small letters of the attributes there.
+fn spaces_code(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('N'),
+            '\r' => Some('R'),
+            '\t' => Some('T'),
+            ' ' => Some('_'),
+            _ => None,
+        })
+        .collect()
+}
+
+fn spaces_of(code: &str) -> String {
+    code.chars()
+        .filter_map(|c| match c {
+            'N' => Some('\n'),
+            'R' => Some('\r'),
+            'T' => Some('\t'),
+            '_' => Some(' '),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A routine statement, parsed.
@@ -1024,6 +1072,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         return_type,
         returns_set,
         language,
+        around: {
+            let from = body.len() - body.trim_start().len();
+            let to = body.trim_end().len().max(from);
+            (body[..from].to_string(), body[to..].to_string())
+        },
         body: body.trim().to_string(),
         strict,
         volatility,
@@ -1138,6 +1191,8 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             // `Routine::kind_code`.
             let code = text(1);
             let (attributes, modes) = code.get(1..).unwrap_or_default().split_once('#').unwrap_or((code.get(1..).unwrap_or_default(), ""));
+            let (attributes, around) = attributes.split_once('~').unwrap_or((attributes, ""));
+            let (before, after) = around.split_once('|').unwrap_or_default();
             // Stored with their lengths up to 1.2.9.
             let mut settings = split_joined(&text(6)).into_iter();
             let language = settings.next().unwrap_or_default();
@@ -1162,6 +1217,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 return_type: declared(text(4)),
                 returns_set: flag(5),
                 body: text(7),
+                around: (spaces_of(before), spaces_of(after)),
                 language,
                 types: std::sync::Arc::default(),
                 settings: settings.collect(),

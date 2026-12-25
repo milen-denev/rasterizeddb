@@ -2724,6 +2724,8 @@ pub(super) async fn run_plpgsql_calls(
         Ok(calls) => calls,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    // What one of them raises is not lost with the next (`notice::hold`).
+    let _notices = crate::core::notice::hold();
     // Run in the order they are written, as PostgreSQL evaluates a select
     // list left to right; replaced from the last, so the earlier spans stay
     // where they are.
@@ -3295,7 +3297,7 @@ async fn triggers_for(
         if routine.language != "plpgsql" {
             return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql or javascript", routine.name)));
         }
-        let mut block = triggers::parse_to_run(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
+        let mut block = routine.parse_to_run().map_err(|(c, m)| (c.to_string(), m))?;
         block.settings = routine.settings;
         out.push((trigger, block));
     }

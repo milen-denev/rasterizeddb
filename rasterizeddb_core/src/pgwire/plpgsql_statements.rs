@@ -734,7 +734,7 @@ pub(in crate::pgwire) fn run_procedure<'a>(
         if too_deep(depth) {
             return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
         }
-        let block = match triggers::parse_to_run(&routine.body) {
+        let block = match routine.parse_to_run() {
             Ok(block) => block,
             Err((code, message)) => return Ok(Err((code.to_string(), message))),
         };
