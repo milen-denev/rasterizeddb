@@ -214,13 +214,14 @@ Before the shards are marked, `backup` waits until every decided transaction
 is finished on every shard, in every database of the backup. A server older
 than 1.2.10 lists one database's at a time, so there the tool connects to each
 with the login it was given. It warns of the databases that do not take the
-login and goes on: a transaction of theirs may then be in the backup on some
+login, or do not let it list them, and goes on: a transaction of theirs may then be in the backup on some
 shards only.
 
 `restore --mark` changes nothing. It checks every archive, writes the map the
 mark was taken under and prints the steps: stop everything, restore each shard
 into a new directory with `--restore-at-mark NAME`, start each with that map
-and a new `--s3-prefix`, run `resolve`, start the gateways.
+and a new `--s3-prefix`, run `resolve` (it works in one database: again with
+`--database NAME` for each other one), start the gateways.
 
 A mark does not keep snapshots: it goes with the last one it can be restored
 from, which `--s3-retain-snapshots` removes in time. `drop-mark` takes it out

@@ -164,7 +164,7 @@ async fn the_prepared_transactions_of_every_database_are_listed() {
     let other = Arc::new(Database::new(&shop).await);
     ok(&other, "CREATE TABLE t (id INT)").await;
     let service = BackupService::connect(config(&s3, 0), &root).await.expect("connect");
-    let none = |name: &str| (name.to_string(), None);
+    let none = |name: &str| -> (String, Option<String>) { (name.to_string(), None) };
     assert_eq!(service.prepared_everywhere().unwrap(), [none("default"), none("shop")]);
     #[cfg(feature = "sharding_2pc")]
     {

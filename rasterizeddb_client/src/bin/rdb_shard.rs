@@ -2466,20 +2466,26 @@ enum Parts<'a> {
 
 impl Parts<'_> {
     /// Each one's global id, and ` in database …` where that is known.
-    async fn prepared(&self) -> Result<Vec<(String, String)>> {
+    /// `hold` is renewed before each statement: a server's databases may be
+    /// many, and each one's answer takes a round trip.
+    async fn prepared(&self, hold: &mut Hold) -> std::result::Result<Vec<(String, String)>, String> {
+        let said = |e: Error| e.to_string();
         let mut out = Vec::new();
         match self {
             Parts::Shard(c) => {
-                for r in c.run("SHOW CLUSTER PREPARED").await?.iter() {
-                    if let Some(gid) = r.get::<Option<String>>(1)? {
-                        out.push((gid, format!(" in database {}", r.get::<String>(0)?)));
+                hold.renew().await?;
+                for r in c.run("SHOW CLUSTER PREPARED").await.map_err(said)?.iter() {
+                    if let Some(gid) = r.get::<Option<String>>(1).map_err(said)? {
+                        out.push((gid, format!(" in database {}", r.get::<String>(0).map_err(said)?)));
                     }
                 }
             }
             Parts::Databases(own, others) => {
                 let others = others.iter().map(|(name, c)| (c, format!(" in database {name}")));
                 for (c, place) in std::iter::once((*own, String::new())).chain(others) {
-                    let prepared: Vec<(String, i64)> = c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await?;
+                    hold.renew().await?;
+                    let prepared: Vec<(String, i64)> =
+                        c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("{e}{place}"))?;
                     out.extend(prepared.into_iter().map(|(gid, _)| (gid, place.clone())));
                 }
             }
@@ -2502,12 +2508,7 @@ async fn parts_of<'a>(map: &ShardMap, shards: &'a [(ShardId, Client)], options: 
         }
         let (others, shut) = match other_databases(c).await {
             Ok(names) => {
-                open_each(names, async |name: String| {
-                    let mut o = options.clone();
-                    o.database = Some(name);
-                    connect(map, *id, &o).await
-                })
-                .await
+                open_each(names, async |name: String| open_database(map, *id, options, name).await).await
             }
             Err(e) => (Vec::new(), vec![format!("every database but the one connected to (SHOW DATABASES: {e})")]),
         };
@@ -2522,6 +2523,17 @@ async fn parts_of<'a>(map: &ShardMap, shards: &'a [(ShardId, Client)], options: 
         out.push((*id, Parts::Databases(c, others)));
     }
     out
+}
+
+/// A connection to database `name` of shard `id`, whose prepared transactions
+/// the login may read there: one it may not is of those that are warned of,
+/// and does not end the backup later.
+async fn open_database(map: &ShardMap, id: ShardId, options: &Options, name: String) -> std::result::Result<Client, String> {
+    let mut o = options.clone();
+    o.database = Some(name);
+    let c = connect(map, id, &o).await?;
+    c.run("SHOW PREPARED TRANSACTIONS").await.map_err(|e| e.to_string())?;
+    Ok(c)
 }
 
 /// The server's databases but the one `c` is connected to.
@@ -2600,8 +2612,7 @@ impl Hold {
         loop {
             let mut in_flight = Vec::new();
             for (id, of) in parts {
-                self.renew().await?;
-                for (gid, place) in of.prepared().await.map_err(|e| format!("shard {id}: {e}"))? {
+                for (gid, place) in of.prepared(self).await.map_err(|e| format!("shard {id}: {e}"))? {
                     let quoted = gid.replace('\'', "''");
                     let decided: Vec<(String,)> = self
                         .anchor
@@ -2831,7 +2842,7 @@ async fn restore_mark(name: &str, args: &Args, options: &Options) -> std::result
     if then.shards().len() < now.shards().len() {
         println!("     Shards added since the mark have no rows in it: leave them stopped, and out of the gateways' map.");
     }
-    println!("  4. Roll back what was prepared and undecided at the mark: rdb-shard resolve --map {out} --home <anchor> --grace 0");
+    println!("  4. Roll back what was prepared and undecided at the mark: rdb-shard resolve --map {out} --home <anchor> --grace 0, and again with --database NAME for each other database");
     println!("  5. Start the gateways, with the same map.");
     Ok(())
 }
@@ -2894,7 +2905,7 @@ async fn cluster_restore(args: &Args, options: &Options) -> std::result::Result<
     }
     println!("  3. Start each shard on its new directory (--location) with a NEW --s3-prefix: the restore is a new");
     println!("     timeline, and the old prefix also holds what came after the point.");
-    println!("  4. Roll back what was prepared and undecided at the cut: rdb-shard resolve --map {map_path} --grace 0");
+    println!("  4. Roll back what was prepared and undecided at the cut: rdb-shard resolve --map {map_path} --grace 0, and again with --database NAME for each other database");
     println!("  5. Start the gateways.");
     Ok(())
 }
