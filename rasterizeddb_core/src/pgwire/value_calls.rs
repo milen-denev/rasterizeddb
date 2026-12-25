@@ -44,6 +44,13 @@ fn too_large() -> Failure {
     ("54000".to_string(), "the values the functions of a statement return take too much memory".to_string())
 }
 
+/// Whether `failure`, a limit of this file, leaves the statement to be done
+/// with its functions put in: they are run only for what they tell the client,
+/// and it is told what they said so far.
+fn left_to_put_in(failure: &Failure, runs: &[RunByValue]) -> bool {
+    failure.0 == "54000" && runs.iter().all(|run| run.may_be_put_in)
+}
+
 /// Whether the function of `call` is run for its value by [`run_by_item`]
 /// alone: how often shows.
 async fn acts(database: &Arc<Database>, run: &RunByValue, tx: Option<crate::core::mvcc::transaction::TxId>) -> bool {
@@ -324,7 +331,11 @@ pub(in crate::pgwire) async fn run_by_item(
     if own_block && !matches!(ran, Ok(Ok(Some(_)))) {
         let _ = Box::pin(crate::pgwire::end_own_block(database, state, false)).await;
     }
-    Ok(ran?.map(|ran| ran.map(|(text, kept)| (text, kept, own_block))))
+    let ran = match ran? {
+        Err(e) if left_to_put_in(&e, &runs) => return Ok(Ok(None)),
+        ran => ran,
+    };
+    Ok(ran.map(|ran| ran.map(|(text, kept)| (text, kept, own_block))))
 }
 
 /// `None` where a column's type cannot be written again.
@@ -570,8 +581,10 @@ pub(in crate::pgwire) async fn run_by_value(
             return Ok(Err(refusal(e)));
         }
     }
-    if let Err(e) = found? {
-        return Ok(Err(e));
+    match found? {
+        Err(e) if left_to_put_in(&e, &runs) => return Ok(Ok(None)),
+        Err(e) => return Ok(Err(e)),
+        Ok(()) => {}
     }
     for one in &mut standing {
         one.kept.again(true);

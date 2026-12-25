@@ -846,6 +846,12 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if counted {
         return Ok(if bytes.first().is_some_and(|b| *b != 0) { "1" } else { "0" }.to_string());
     }
+    // Of a float, the `NUMERIC` a column of that type is given.
+    if *db_type == DbType::DECIMAL
+        && let Some(number) = super::pg_numeric::of_float(&value)
+    {
+        return Ok(number.to_text());
+    }
     let value_type = made.clone();
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
         crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
