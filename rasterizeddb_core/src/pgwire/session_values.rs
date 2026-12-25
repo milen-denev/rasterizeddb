@@ -421,6 +421,19 @@ fn routine_key(acl: &[crate::core::rql::privileges::AclRow], written: &str) -> S
     if !has_rows(&function) && has_rows(&procedure) { procedure } else { function }
 }
 
+/// `public."my f"(int)` with the name as the catalogue keeps it, the types as
+/// they are written.
+fn routine_as_stored(written: &str) -> String {
+    let mut quoted = false;
+    let open = written.bytes().position(|b| {
+        quoted ^= b == b'"';
+        b == b'(' && !quoted
+    });
+    let (name, types) = written.split_at(open.unwrap_or(written.len()));
+    let name = crate::core::rql::sequence::sequence_name_of(name.trim());
+    format!("{}{types}", crate::core::rql::views::quote_ident(&name))
+}
+
 /// A privilege function's answer: `TRUE` or `FALSE` when its object is
 /// named, a test of the expression against the objects the role holds the
 /// privilege on when it is an oid (`has_table_privilege(current_user, c.oid,
@@ -517,7 +530,7 @@ fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
         }
         // (A function is named with its types, which tell it from others.)
         let object = match function {
-            "has_function_privilege" => named.clone(),
+            "has_function_privilege" => routine_as_stored(&named),
             _ => crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim()),
         };
         let yes = wanted.iter().any(|w| holds(&object, w));
@@ -2319,6 +2332,22 @@ mod tests {
             ("pg_has_role", "foo", Some("foo")),
         ] {
             assert_eq!(unknown_privilege(function, words), unknown, "{function} {words}");
+        }
+    }
+
+    /// The rights on a function are kept under its name as it is stored.
+    #[test]
+    fn a_function_is_asked_for_as_it_is_kept() {
+        let key = |written: &str| routine_key(&[], &routine_as_stored(written));
+        for (written, kept) in [
+            ("f(int)", "@function:f(integer)"),
+            ("public.F ( int )", "@function:f(integer)"),
+            ("f", "@function:f"),
+            ("\"MyF\"(text)", "@function:MyF(text)"),
+            ("public.\"my f\"(int)", "@function:my_0x20_f(integer)"),
+            ("\"a.b(c\"()", "@function:a_0x2e_b_0x28_c()"),
+        ] {
+            assert_eq!(key(written), kept, "{written}");
         }
     }
 
