@@ -1444,3 +1444,66 @@ async fn a_refusal_names_what_the_statement_wrote() {
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {P} WHERE n > 0")).await, 2);
 }
+
+/// `worker`, who may make tables, reads `base` through the view `bv` alone,
+/// and `cg`, `pr` (partitioned) by two of their three columns.
+async fn with_narrow_reads() -> (Arc<Database>, Session) {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO worker",
+        "CREATE TABLE base (id INT PRIMARY KEY, a INT, b TEXT)",
+        "INSERT INTO base VALUES (1, 1, 'x'), (2, 2, 'y')",
+        "CREATE VIEW bv AS SELECT id, a FROM base",
+        "GRANT SELECT ON bv TO worker",
+        "CREATE TABLE cg (id INT PRIMARY KEY, a INT, secret TEXT)",
+        "INSERT INTO cg VALUES (1, 1, 's'), (2, 2, 't')",
+        "GRANT SELECT (id, a) ON cg TO worker",
+        "CREATE TABLE pr (id INT, a INT, secret TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE pr1 PARTITION OF pr FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO pr VALUES (1, 1, 's'), (2, 2, 't')",
+        "GRANT SELECT (id, a) ON pr TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    (db, s)
+}
+
+/// A table made from a query by a statement that another one runs reads what
+/// the role may read through a view or by some of the columns, and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_from_a_query_inside_another_statement_reads_what_the_role_may() {
+    let (db, mut s) = with_narrow_reads().await;
+    for (n, query) in ["SELECT * FROM bv", "SELECT id, a FROM cg", "SELECT id, a FROM pr"].iter().enumerate() {
+        for (made, sql) in [
+            (format!("t{n}"), format!("CREATE TEMP TABLE t{n} AS {query}")),
+            (format!("d{n}"), format!("DO $$ BEGIN CREATE TABLE d{n} AS {query}; END $$")),
+            (format!("dt{n}"), format!("DO $$ BEGIN CREATE TEMP TABLE dt{n} AS {query}; END $$")),
+            (format!("e{n}"), format!("EXPLAIN ANALYZE CREATE TABLE e{n} AS {query}")),
+        ] {
+            ok(&db, &mut s, &sql).await;
+            assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {made}")).await, 2, "{sql}");
+        }
+    }
+    ok(&db, &mut s, "SELECT id, a INTO TEMP it FROM cg").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM it").await, 2);
+    ok(&db, &mut s, "CREATE FUNCTION mk() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE TEMP TABLE w AS SELECT * FROM bv; END $$").await;
+    ok(&db, &mut s, "SELECT mk()").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM w").await, 2);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE xx ON COMMIT DROP AS SELECT * FROM bv").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM xx").await, 2);
+    ok(&db, &mut s, "COMMIT").await;
+    for query in ["SELECT * FROM base", "SELECT id, secret FROM cg", "SELECT * FROM cg", "SELECT secret FROM pr"] {
+        for sql in [
+            format!("CREATE TEMP TABLE no AS {query}"),
+            format!("DO $$ BEGIN CREATE TABLE no AS {query}; END $$"),
+            format!("EXPLAIN ANALYZE CREATE TABLE no AS {query}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+}

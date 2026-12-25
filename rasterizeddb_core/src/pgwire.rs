@@ -13642,6 +13642,19 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    // The query of a `CREATE TABLE … AS` another statement runs for the
+    // client (a temporary table's, a routine's body, `EXPLAIN ANALYZE`): it
+    // was asked for with that statement, and what it opens is held to the
+    // notes of this one. (Not the CREATE, which that statement asked for by
+    // the name the client gave. A client's own is `catalog_guards`'.)
+    if state.view_internal
+        && sequence_role.is_some()
+        && !state.partition_internal
+        && let Some(made) = crate::core::rql::ctas::parse(stmt)
+        && let Some((code, message)) = Box::pin(privilege_statements::check(database, state, &made.query)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let checked = stmt;
     // Only whether there is one from here on: what is below takes the
     // session whole.
