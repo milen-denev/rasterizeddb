@@ -15269,15 +15269,15 @@ fn execute_to_its_end(
     tx: TxId,
     scoped: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
-    use crate::core::rql::deferred_constraints::{check_keys, until_its_end};
+    use crate::core::rql::deferred_constraints::{check_keys, left_to_the_whole, until_its_end};
     Box::pin(async move {
         let attempt = execute_with_context_boxed(query, database.clone(), 0, tx);
-        let (response, keys) = if scoped {
+        let (response, mut keys) = if scoped {
             until_its_end(crate::core::rql::statement_snapshot::write_scope(attempt)).await
         } else {
             until_its_end(attempt).await
         };
-        if keys.is_empty() || response.first() == Some(&3) {
+        if keys.is_empty() || response.first() == Some(&3) || left_to_the_whole(&mut keys) {
             return response;
         }
         match check_keys(&database, tx, keys.iter()).await {

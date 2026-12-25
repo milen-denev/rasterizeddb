@@ -846,7 +846,18 @@ where
     let notices = crate::core::notice::hold();
     let mut out = Vec::<u8>::new();
     let result = match Box::pin(with_of(database, state, &merge, &defs)).await? {
-        Ok(with) => Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description)).await?,
+        Ok(with) => {
+            let run = Box::pin(merge_with_triggers(database, state, &mut out, &merge, &with, &schema, into, result_formats, omit_description));
+            // A DEFERRABLE key is asked of all its rows.
+            let (ran, keys) = match crate::core::rql::deferred_constraints::any_key() {
+                true => crate::core::rql::deferred_constraints::written_together(run).await,
+                false => (run.await, Vec::new()),
+            };
+            match ran? {
+                Ok(count) => Box::pin(super::trigger_exec::keys_hold(database, state, keys)).await.map(|()| count),
+                refused => refused,
+            }
+        }
         Err(e) => Err(e),
     };
     let result = result.map(|count| (out, Some(format!("MERGE {count}"))));

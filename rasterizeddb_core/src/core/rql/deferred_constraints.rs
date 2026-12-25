@@ -105,6 +105,35 @@ pub(crate) fn any_key() -> bool {
 tokio::task_local! {
     /// The values the statement that is run is to look up as it ends.
     static AT_END: RefCell<HashSet<KeyValue>>;
+    /// Those of a statement that is run as several writes (a `MERGE`, one
+    /// with row triggers), looked up after the last; `None` in a function's
+    /// body.
+    static TOGETHER: Option<RefCell<HashSet<KeyValue>>>;
+}
+
+/// Runs `writes`, which are one statement of a client's, and gives their
+/// answer with the values the statement is to be asked of now.
+pub(crate) async fn written_together<F: std::future::Future>(writes: F) -> (F::Output, Vec<KeyValue>) {
+    TOGETHER
+        .scope(Some(RefCell::default()), async {
+            let answer = writes.await;
+            let keys = TOGETHER.with(|noted| noted.as_ref().map(|noted| noted.take()).unwrap_or_default());
+            (answer, keys.into_iter().collect())
+        })
+        .await
+}
+
+/// Runs `body`, a function's: its statements are statements of their own.
+pub(crate) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
+    TOGETHER.scope(None, body)
+}
+
+/// Leaves `keys` to the statement the write that met them is a part of;
+/// `false` where it is no part of one.
+pub(crate) fn left_to_the_whole(keys: &mut Vec<KeyValue>) -> bool {
+    TOGETHER
+        .try_with(|noted| noted.as_ref().map(|noted| noted.borrow_mut().extend(keys.drain(..))).is_some())
+        .unwrap_or(false)
 }
 
 /// Whether the statement that is run may yet be refused as it ends.

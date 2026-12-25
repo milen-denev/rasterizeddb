@@ -722,7 +722,10 @@ impl Context<'_> {
         let mut quoted = found.columns;
         match self.conflict {
             Conflict::Error => {
-                if let Some((_, name)) = found.either.first() {
+                // (Of a table that is not known, what the statement assigns.)
+                let assigned = || crate::core::rql::plpgsql_statements::written_names(text).assigned;
+                let unsure = || found.unsure.iter().find(|(_, name)| assigned().contains(name));
+                if let Some((_, name)) = found.either.first().or_else(unsure) {
                     return Err(ambiguous(name));
                 }
             }
@@ -962,9 +965,6 @@ fn substitute(
                             out.push_str(&text[i..j]);
                             i = j;
                             continue;
-                        }
-                        if ctx.conflict == triggers::Conflict::Error && written.assigned.contains(&word) {
-                            return Err(ambiguous(&word));
                         }
                         out.push_str(&variable_literal(ctx.database, ty, value));
                         i = j;
@@ -3588,7 +3588,7 @@ async fn fire_in_block(
     drop(view);
     let fields = visible_fields(&schema);
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
-    let ran = Box::pin(fire_write(
+    let run = Box::pin(fire_write(
         database,
         state,
         out,
@@ -3604,10 +3604,29 @@ async fn fire_in_block(
         with,
         fired,
         source,
-    ))
-    .await;
+    ));
+    // Its rows are written one by one, and a DEFERRABLE key is asked of all.
+    let (ran, keys) = match crate::core::rql::deferred_constraints::any_key() {
+        true => crate::core::rql::deferred_constraints::written_together(run).await,
+        false => (run.await, Vec::new()),
+    };
     state.partition_internal = was_internal;
-    ran
+    Ok(match ran? {
+        Ok(tag) => Box::pin(keys_hold(database, state, keys)).await.map(|()| tag),
+        refused => refused,
+    })
+}
+
+/// Whether no two rows have one of `keys`, which the writes of one statement
+/// met (`deferred_constraints::written_together`).
+pub(super) async fn keys_hold(
+    database: &Arc<Database>,
+    state: &SessionState,
+    mut keys: Vec<crate::core::rql::deferred_constraints::KeyValue>,
+) -> Result<(), Failure> {
+    use crate::core::rql::deferred_constraints::{check_keys, left_to_the_whole};
+    let Some(tx) = state.current_tx().filter(|_| !keys.is_empty() && !left_to_the_whole(&mut keys)) else { return Ok(()) };
+    check_keys(database, tx, keys.iter()).await.map_err(failure)
 }
 
 /// One row of a write, on its way through the triggers to its store.
