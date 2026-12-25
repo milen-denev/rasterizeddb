@@ -2744,7 +2744,12 @@ impl Database {
         let after = crate::core::shard::capture::active() && self.is_prepared(tx);
         #[cfg(not(feature = "sharding_raft"))]
         let after = false;
-        let before = if after { None } else { Some(self.prepare_streams(tx, family)?) };
+        // Of that one replication is asked now, and gives nothing up.
+        #[cfg(feature = "sharding_raft")]
+        if after {
+            self.replication_takes(tx, family)?;
+        }
+        let before = if after { None } else { Some(self.prepare_streams(tx, family, false)?) };
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
         // After the ledger's rows, which travel in the entry, and every
@@ -2780,7 +2785,7 @@ impl Database {
         if let Some(streamed) = before {
             return Ok((streamed, own_entry));
         }
-        match self.prepare_streams(tx, family) {
+        match self.prepare_streams(tx, family, true) {
             Ok(streamed) => Ok((streamed, own_entry)),
             Err(e) => {
                 #[cfg(feature = "sharding_raft")]
@@ -2793,9 +2798,15 @@ impl Database {
     }
 
     /// What statement replication and the change streams keep of `tx`, ahead
-    /// of its commit: on failure the caller aborts it.
-    fn prepare_streams(&self, tx: crate::core::mvcc::TxId, family: &mut TransactionFamily) -> std::io::Result<Streamed> {
-        self.prepare_replication(tx, family)?;
+    /// of its commit: on failure the caller aborts it. `accepted`: a Raft
+    /// group has it already.
+    fn prepare_streams(
+        &self,
+        tx: crate::core::mvcc::TxId,
+        family: &mut TransactionFamily,
+        accepted: bool,
+    ) -> std::io::Result<Streamed> {
+        self.prepare_replication(tx, family, accepted)?;
         // The change stream's place in the commit order, taken before the
         // commit is visible (a later writer of the same rows prepares after
         // it) and released once it is.
@@ -2810,6 +2821,20 @@ impl Database {
             return crate::core::cdc::prepare_for(self, tx, &members);
         }
         Ok(Streamed::default())
+    }
+
+    /// Whether statement replication takes the commit of `tx`: what
+    /// [`Database::prepare_replication`] would refuse of it, for a
+    /// transaction that keeps what was gathered until the group has it.
+    #[cfg(feature = "sharding_raft")]
+    fn replication_takes(&self, tx: crate::core::mvcc::TxId, family: &TransactionFamily) -> std::io::Result<()> {
+        if !self.replication.is_active() {
+            return Ok(());
+        }
+        if self.transactions.wrote_family(tx) {
+            self.replication.admit_write().map_err(std::io::Error::other)?;
+        }
+        self.replication.fits_family(&family.members)
     }
 
     /// Whether `tx` is prepared in two phases here, asked only where
@@ -2873,7 +2898,7 @@ impl Database {
         }
         let mut family = self.family_of(tx);
         #[allow(unused_variables)]
-        let streamed = self.prepare_streams(tx, &mut family).map_err(|e| e.to_string())?;
+        let streamed = self.prepare_streams(tx, &mut family, true).map_err(|e| e.to_string())?;
         for id in self.transactions.family_of(tx) {
             crate::core::shard::capture::discard(self.id, id);
         }
@@ -3018,7 +3043,7 @@ impl Database {
         if let Err(e) = self.ledger_prepare(tx) {
             error!("A transaction committed without its ledger entry ({e}); VERIFY LEDGER will report its rows");
         }
-        if let Err(e) = self.prepare_replication(tx, &mut family) {
+        if let Err(e) = self.prepare_replication(tx, &mut family, false) {
             self.replication.note_capture_failure(format!(
                 "A transaction committed but could not be written to the replication log ({}); \
                  the peers will not receive it",
@@ -3030,11 +3055,12 @@ impl Database {
 
     /// Writes `tx`'s replication record, if it captured anything, and ties it
     /// to `family`. See `Replication::prepare_family` for why this comes
-    /// before the commit.
+    /// before the commit. `accepted`: a Raft group has the transaction.
     fn prepare_replication(
         &self,
         tx: crate::core::mvcc::TxId,
         family: &mut TransactionFamily,
+        accepted: bool,
     ) -> std::io::Result<()> {
         if !self.replication.is_active() {
             return Ok(());
@@ -3042,8 +3068,12 @@ impl Database {
         let wrote = self.transactions.wrote_family(tx);
         // Under strict replication a node that cannot reach enough peers
         // takes no writes. Asked here, before the commit, so a refusal
-        // leaves nothing committed and the caller aborts.
-        if wrote {
+        // leaves nothing committed and the caller aborts. Not of what a Raft
+        // group has accepted, another member's entry or this one's: refused,
+        // it halted this replica, and again after each restart.
+        #[cfg(feature = "sharding_raft")]
+        let accepted = accepted || crate::core::shard::raft_apply::is_applying(self.id, tx);
+        if wrote && !accepted {
             self.replication.admit_write().map_err(std::io::Error::other)?;
         }
         if self

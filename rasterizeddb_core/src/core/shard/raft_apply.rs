@@ -794,8 +794,11 @@ async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
     // there before `has_table` says so, and a plain CREATE halted the
     // replica on "Table already exists" (`leader-failover`), while taking
     // "made it" for "nothing applied" would apply every entry again.
+    // This replica's own, so not sent to its replication peers: under strict
+    // replication the statement waited for one, and failed with no answer.
     if !db.has_table(APPLIED_TABLE) {
-        exec(db, &format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
+        let made = format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)");
+        crate::replication::Replication::local_only(exec(db, &made, None)).await?;
     }
     let out = exec(db, &format!("SELECT MAX(idx) FROM {APPLIED_TABLE}"), None).await?;
     let rows = crate::core::row::row::vec_into_rows(&out[1..]).map_err(|e| e.to_string())?;
@@ -1103,7 +1106,8 @@ impl ShardMachine {
                         }
                     }
                 }
-                exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
+                let noted = format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})");
+                crate::replication::Replication::local_only(exec(&db, &noted, Some(tx))).await?;
                 // The rows go past the executor, which notes a write of the
                 // grants for a statement: they are read again after this one.
                 let tables = c.ops.iter().filter_map(|op| match op {

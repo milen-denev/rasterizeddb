@@ -1301,18 +1301,7 @@ impl Replication {
         // One transaction is one record, and a record travels whole. Refused
         // here, before the commit, it is a transaction that does not happen;
         // let through, it would be one no peer could ever be sent.
-        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
-        if size > super::protocol::MAX_PAYLOAD / 2 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the transaction's statements come to {} bytes, more than the {} a replicated \
-                     transaction may hold; commit it in smaller transactions",
-                    size,
-                    super::protocol::MAX_PAYLOAD / 2
-                ),
-            ));
-        }
+        Self::fits(&statements)?;
 
         let log = self.log.load_full();
         let record = {
@@ -1357,6 +1346,30 @@ impl Replication {
         );
 
         Ok(Some(Prepared { record }))
+    }
+
+    /// Whether `statements` travel as one record.
+    fn fits(statements: &[String]) -> std::io::Result<()> {
+        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
+        if size > super::protocol::MAX_PAYLOAD / 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the transaction's statements come to {} bytes, more than the {} a replicated \
+                     transaction may hold; commit it in smaller transactions",
+                    size,
+                    super::protocol::MAX_PAYLOAD / 2
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The size [`Self::prepare_family`] would refuse, asked while the
+    /// statements stay buffered.
+    #[cfg(feature = "sharding_raft")]
+    pub fn fits_family(&self, members: &[(TxId, bool)]) -> std::io::Result<()> {
+        self.copy_capture(members).map_or(Ok(()), |(statements, _)| Self::fits(&statements))
     }
 
     /// Notes that a statement ran and could not be recorded.

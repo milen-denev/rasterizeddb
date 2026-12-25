@@ -344,6 +344,65 @@ async fn an_entry_waits_for_this_nodes_commit_before_it() {
     assert_eq!(value(&db, 2).await, Some(2));
 }
 
+/// Strict replication with a peer that never answers: this node takes no write
+/// of a client's.
+fn refuse_writes(db: &Arc<Database>) {
+    use crate::replication::config::{PeerConfig, ReplicationConfig, SyncMode};
+    let (socket, port) = crate::replication::test_support::listener();
+    let config = ReplicationConfig {
+        node_id: 1,
+        listen_port: port,
+        listen_addr: "127.0.0.1".to_string(),
+        sync_mode: SyncMode::Quorum(1),
+        ack_timeout: std::time::Duration::from_millis(200),
+        connect_timeout: std::time::Duration::from_millis(200),
+        strict: true,
+        peers: vec![PeerConfig::new("ghost", "127.0.0.1:1".to_string())],
+        ..Default::default()
+    };
+    db.replication.set_config(config).unwrap();
+    db.replication.serve_on(socket);
+    Database::start_replication(db.clone()).unwrap();
+    assert!(db.replication.admit_write().unwrap_err().starts_with("25006"));
+}
+
+/// What the group has accepted is applied whatever this node's replication
+/// peers do; a write of its own is still refused.
+///
+/// Mutation: `prepare_replication` asks `admit_write` of every write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_entry_is_applied_while_replication_peers_are_away() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    #[cfg(feature = "sharding_2pc")]
+    let prepared = {
+        let tx = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (2, 2)", Some(tx)).await.unwrap();
+        db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
+        tx
+    };
+    refuse_writes(&db);
+    let mut machine = ShardMachine::new(catalog.clone(), 8, 0).unwrap();
+    let insert = |id| Op::Insert { table: "t".to_string(), row: row(&db, id, id) };
+    machine.apply(1, &entry_of(2, 900, insert(1))).unwrap();
+    assert_eq!(value(&db, 1).await, Some(1));
+    // This node's own, prepared in two phases, whose answer was lost.
+    #[cfg(feature = "sharding_2pc")]
+    {
+        machine.apply(2, &entry_of(8, prepared, insert(2))).unwrap();
+        assert_eq!(value(&db, 2).await, Some(2));
+        db.finish_prepared("g", None, true, || {}).unwrap();
+    }
+    let refused = exec(&db, "INSERT INTO t (id, n) VALUES (3, 3)", None).await.unwrap_err();
+    assert!(refused.contains("25006"), "{refused}");
+    assert_eq!(value(&db, 3).await, None);
+}
+
 /// A commit whose transaction an entry has decided goes on, though the answer
 /// to its proposal cannot come before it has: an entry between the two waits
 /// for the commit.
@@ -558,15 +617,15 @@ fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
 
 const CHILD_ENV: &str = "RDB_OWN_COMMIT_CHILD";
 
-/// In a process of its own: a group installed is the whole process's.
-#[test]
-fn a_commit_the_group_has_is_not_undone() {
+/// Runs test `child` in a process of its own: a group installed is the whole
+/// process's.
+fn in_a_child(child: &str) {
     if std::env::var(CHILD_ENV).is_ok() {
         return;
     }
     let module = module_path!().split_once("::").unwrap().1;
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("{module}::own_commit_child"), "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("{module}::{child}"), "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, "1")
         .output()
         .unwrap();
@@ -574,7 +633,68 @@ fn a_commit_the_group_has_is_not_undone() {
     assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
 }
 
+#[test]
+fn a_commit_the_group_has_is_not_undone() {
+    in_a_child("own_commit_child");
+}
+
+/// What strict replication refuses of a prepared transaction it refuses before
+/// the group has it: the transaction stays prepared, and the group goes on.
+#[cfg(feature = "sharding_2pc")]
+#[test]
+fn a_prepared_commit_is_refused_before_the_group_has_it() {
+    in_a_child("refused_commit_child");
+}
+
 /// The child half of the test above.
+///
+/// Mutation: `before_commit` does not ask `replication_takes`.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_commit_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(ShardMachine::new(catalog.clone(), 1, 0).unwrap());
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(tx);
+    db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
+    refuse_writes(&db);
+    for _ in 0..2 {
+        let refused = db.finish_prepared("g", None, true, || {}).err().unwrap();
+        assert!(refused.starts_with("25006"), "{refused}");
+        assert_eq!((db.transactions.outcome(tx), group.halted()), (TxOutcome::InProgress, None));
+    }
+    db.replication
+        .update_config(|config| {
+            config.strict = false;
+            Ok(())
+        })
+        .unwrap();
+    db.finish_prepared("g", None, true, || {}).unwrap();
+    assert_eq!((db.transactions.outcome(tx), group.halted()), (TxOutcome::Committed, None));
+}
+
+/// The child half of [`a_commit_the_group_has_is_not_undone`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_commit_child() {
     use super::super::raft_group::{Group, GroupError, Options, Transport};
