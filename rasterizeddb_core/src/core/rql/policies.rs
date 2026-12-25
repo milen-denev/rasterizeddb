@@ -1379,11 +1379,25 @@ pub(crate) fn with_items_renamed(stmt: &str, names: &std::collections::HashSet<S
     }
     let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(stmt);
     let items = crate::core::rql::lock_set::cte_items(&toks);
-    // One that is read as an item later on and is none here.
-    if let Ok(Some((defs, _))) = crate::core::rql::cte::split_with(stmt)
-        && defs.iter().any(|d| names.contains(&d.name.to_lowercase()) && !items.iter().any(|i| i.name.eq_ignore_ascii_case(&d.name)))
-    {
-        return Err(("42601", "syntax error in the WITH clause".to_string()));
+    // One that is read as an item later on and is none here. (A view's query
+    // may be as it was written.)
+    let has = |needle: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, needle);
+    let mut plain = std::borrow::Cow::Borrowed(stmt);
+    if has(b"--") || has(b"/*") {
+        plain = crate::core::rql::lexer_s1::strip_sql_comments(&plain).into();
+    }
+    if has(b"materialized") {
+        plain = crate::core::sql_scan::statement_shorthands(&plain).into_owned().into();
+    }
+    match crate::core::rql::cte::split_with(&plain) {
+        // A name that is none (`WITH pg_catalog.t AS …`) may be made one.
+        Err(problem) => return Err((if problem.contains("not supported") { "0A000" } else { "42601" }, problem)),
+        Ok(Some((defs, _)))
+            if defs.iter().any(|d| names.contains(&d.name.to_lowercase()) && !items.iter().any(|i| i.name.eq_ignore_ascii_case(&d.name))) =>
+        {
+            return Err(("42601", "syntax error in the WITH clause".to_string()));
+        }
+        _ => {}
     }
     if !items.iter().any(|item| names.contains(&item.name.to_ascii_lowercase()) || names.contains(&item.name.to_lowercase())) {
         return Ok(None);

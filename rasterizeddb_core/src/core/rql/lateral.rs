@@ -979,8 +979,13 @@ fn unquote_qualified(sql: &str, mixed: bool) -> String {
         let qualifier_kept = !mixed && bytes[i] == b'"' && !q_unquoted;
         if (q_unquoted || c_unquoted) && !third && !qualifier_kept {
             out.push_str(&sql[copied..i]);
-            out.push_str(&q_text);
-            out.push('.');
+            // (`"pg_catalog".a` is `a`, as `sql_scan::catalog_syntax` has it.
+            // Left bare for the next pass over the text to take off, a name was
+            // read there as another than the one looked up here.)
+            if q_text != "pg_catalog" {
+                out.push_str(&q_text);
+                out.push('.');
+            }
             out.push_str(&c_text);
             copied = c_end;
         }
@@ -3968,6 +3973,8 @@ mod unquote_plain_qualified_tests {
         assert_eq!(u(r#"'"d"."id"' || "d"."id""#), r#"'"d"."id"' || d.id"#);
         assert_eq!(u(r#""s"."t"."c" + "denevcloud․erp․x"."c""#), r#""s"."t"."c" + "denevcloud․erp․x".c"#);
         assert_eq!(u("no quotes at all"), "no quotes at all");
+        // The catalogue's qualifier is left out, as it is without quotes.
+        assert_eq!(u(r#""pg_catalog"."id" + "pg_catalog".v + "pg_catalog"."t"."c""#), r#"id + v + "pg_catalog"."t"."c""#);
     }
 }
 
