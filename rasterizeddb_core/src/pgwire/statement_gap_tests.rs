@@ -354,3 +354,28 @@ async fn a_range_frame_takes_the_offsets_of_its_key() {
     }
     in_order(&steps.iter().map(|(sql, expected)| (sql.as_str(), expected.as_str())).collect::<Vec<_>>()).await;
 }
+
+/// Breaks when a bound of a `tsrange` is no `timestamp` to an operator, or is
+/// shown as a `timestamptz`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bounds_of_a_tsrange_are_timestamps() {
+    in_order(&[
+        ("CREATE TABLE rr (id int, r tsrange)", ""),
+        ("INSERT INTO rr VALUES (1, '[2026-01-01,2026-01-02 06:00)'), (2, 'empty')", ""),
+        ("SELECT id, upper(r) - lower(r) FROM rr ORDER BY 1", "1|1 day 06:00:00 / 2|NULL"),
+        ("SELECT upper(r) + interval '1 day' FROM rr WHERE id = 1", "2026-01-03 06:00:00"),
+        ("SELECT upper(r) - '2026-01-01'::timestamp FROM rr WHERE id = 1", "1 day 06:00:00"),
+        ("SELECT id FROM rr WHERE upper(r) - lower(r) > interval '1 day'", "1"),
+        ("SELECT id FROM rr WHERE upper(r) > '2026-01-02'", "1"),
+        ("SELECT sum(upper(r) - lower(r)) FROM rr", "1 day 06:00:00"),
+        ("SELECT extract(epoch FROM upper(r) - lower(r)) FROM rr WHERE id = 1", "108000.000000"),
+        ("SELECT date_trunc('day', upper(r)), pg_typeof(upper(r)) FROM rr WHERE id = 1", "2026-01-02 00:00:00|timestamp without time zone"),
+        ("SELECT upper(tsrange('2026-01-01', '2026-01-03')) - lower(tsrange('2026-01-01', '2026-01-03'))", "2 days"),
+        ("SELECT id FROM rr ORDER BY upper(r) - lower(r) NULLS FIRST", "2 / 1"),
+        ("SET TIME ZONE 'America/New_York'", ""),
+        ("SELECT upper(r), upper(r)::timestamptz FROM rr WHERE id = 1", "2026-01-02 06:00:00|2026-01-02 06:00:00-05"),
+        ("UPDATE rr SET r = tsrange(lower(r), upper(r) + interval '1 day') WHERE id = 1", ""),
+        ("SELECT upper(r) FROM rr WHERE id = 1", "2026-01-03 06:00:00"),
+    ])
+    .await;
+}

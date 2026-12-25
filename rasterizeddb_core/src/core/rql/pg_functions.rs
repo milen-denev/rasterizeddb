@@ -892,7 +892,12 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         StructOp => DbType::BOOL,
         QuantifiedCmp => DbType::BOOL,
         ArraySubscript => subscript_type(args),
-        RangeLower | RangeUpper => range_bound_type(&first()),
+        // A `timestamp` is worked with as a `DATETIME` (`expr::yields_timestamp`
+        // tells the two apart): as itself it had no operators.
+        RangeLower | RangeUpper => match range_bound_type(&first()) {
+            DbType::TIMESTAMP => DbType::DATETIME,
+            other => other,
+        },
         RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => DbType::BOOL,
         RangeMerge | DomainValue => first(),
         Kept | KeptAgain => args.get(1).map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL),
@@ -1293,7 +1298,7 @@ fn range_call(func: PgFunc, args: &[Value]) -> Option<Result<Value, String>> {
                     _ => {}
                 }
                 let bytes = crate::core::value_codec::encode_literal(&bound, &text).ok_or("malformed range bound")?;
-                data(bytes, bound)
+                data(bytes, if bound == DbType::TIMESTAMP { DbType::DATETIME } else { bound })
             }
             RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => {
                 let (t, bytes) = range_of(&args[0])?;
