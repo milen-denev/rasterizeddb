@@ -716,14 +716,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     crate::core::rql::type_modifier::text_typmod_of(&name, &type_modifiers),
                 );
                 if let Err(reason) =
-                    crate::core::rql::column_default::validate_as_read(
-                        &expression,
-                        &data_type,
-                        data_type == DbType::DECIMAL
-                            && !type_modifiers
-                                .iter()
-                                .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name)),
-                    )
+                    crate::core::rql::column_default::validate_as_read(&expression, &data_type)
                 {
                     rejection.replace(reason);
                     return None;

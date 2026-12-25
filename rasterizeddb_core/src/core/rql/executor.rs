@@ -21947,17 +21947,11 @@ async fn declare_calls(
         {
             return Err(message);
         }
-        let own_scale = column.data_type == crate::core::db_type::DbType::DECIMAL
-            && !create_table
-                .type_modifiers
-                .iter()
-                .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&default.column));
         crate::core::rql::table_defaults::validate(
             database,
             &default.expression,
             default.written.as_deref(),
             &column.data_type,
-            own_scale,
         )?;
     }
     Ok(())
@@ -22619,6 +22613,10 @@ fn recompute_generated_in_update(
             crate::core::rql::generated::expression_for(name, &schema.generated).is_none()
         })
         .map(|(name, value)| {
+            // Computed once, by the write itself (`anew` below).
+            if gives_anew(&value) {
+                return (name, value);
+            }
             let quoted = value.trim().starts_with('\'');
             let null = value.trim().eq_ignore_ascii_case("NULL");
             match schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)) {
@@ -31397,14 +31395,11 @@ async fn alter_table_action(
                 }
             }
             if let Some(expression) = default.as_deref() {
-                let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
-                    && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier);
                 if let Err(e) = crate::core::rql::table_defaults::validate(
                     database,
                     expression,
                     default_written.as_deref(),
                     &db_type,
-                    own_scale,
                 ) {
                     return ddl_error(&e);
                 }
@@ -32760,8 +32755,6 @@ async fn alter_table_action(
                 && expression.is_some()
                 && let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))
             {
-                let own_scale = field.db_type == crate::core::db_type::DbType::DECIMAL
-                    && !schema.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name));
                 if let Err(e) = known_functions(database, &[], &stored) {
                     return ddl_error(&e);
                 }
@@ -32780,7 +32773,7 @@ async fn alter_table_action(
                     return ddl_error(&format!("42804: column \"{name}\" is of type {to} but default expression is of type {from}"));
                 }
                 if let Err(e) =
-                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, own_scale)
+                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type)
                 {
                     return ddl_error(&e);
                 }
