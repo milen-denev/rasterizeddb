@@ -336,8 +336,10 @@ impl<'a> Sites<'a> {
         let Some(lead) = whole.checked_sub(1).filter(|lead| *lead >= self.tokens[first].statement) else { return false };
         self.is_mark(lead, b',')
             || self.is_mark(lead, b'(')
-            || matches!(self.word(lead).as_str(), "from" | "join" | "using" | "only" | "column")
+            || matches!(self.word(lead).as_str(), "from" | "join" | "using" | "only" | "column" | "domain" | "declare")
             || (self.word(lead) == "add" && opening[0] == "alter")
+            // `ADD COLUMN IF NOT EXISTS c vector(3)`.
+            || (self.word(lead) == "exists" && self.before(lead, 1) == "not")
     }
 
     /// Whether the unquoted `word` at `at` is syntax there: words that may
@@ -382,6 +384,22 @@ impl<'a> Sites<'a> {
             // `a LIKE b ESCAPE ('!')`: after the pattern, a value.
             "escape" => self.follows_a_value(at),
             "cube" | "rollup" => self.in_group_by(at),
+            // `GROUP BY (a)`, `PARTITION BY (a)`: no name comes before a call.
+            "by" => matches!(before.as_str(), "group" | "order") || at.checked_sub(1).is_some_and(|last| self.is_name(last)),
+            // `a JOIN (SELECT …)`, `ON a.x = 1 JOIN (…)`, `LEFT JOIN (…)`.
+            "join" => self.follows_a_value(at),
+            // `a LIKE ('x')`, `a NOT LIKE ('x')`; but `NOT like(a)`.
+            "like" | "ilike" | "is" | "overlaps" => match before.as_str() {
+                "not" => self.follows_a_value(at - 1) || at.checked_sub(2).is_some_and(|last| self.is_mark(last, b')')),
+                _ => self.follows_a_value(at),
+            },
+            // `EXPLAIN ANALYZE VERBOSE (SELECT …)`.
+            "verbose" => matches!(before.as_str(), "explain" | "analyze" | "analyse"),
+            // `EXCLUDE (a WITH =)`, a table's constraint.
+            "exclude" => {
+                let close = self.tokens[at + 1].pair.unwrap_or(self.tokens.len());
+                (at + 2..close).any(|t| self.tokens[t].within == Some(at + 1) && self.word(t) == "with")
+            }
             "materialized" => before == "not" && self.before(at, 2) == "as",
             "force_quote" | "force_not_null" | "force_null" => self.opening(at, 1)[0] == "copy",
             // `EXPLAIN (options) SELECT …`, `COPY (query) TO …`, `REINDEX

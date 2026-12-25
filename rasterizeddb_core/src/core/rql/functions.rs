@@ -2421,6 +2421,15 @@ mod tests {
         for name in ["greet", "initials", "rdb_mine", "Lower", "lower_of_its_writer", "search", "filter", "zone", "conflict", "escape", "isnull"] {
             assert!(!is_engines(name), "{name}");
         }
+        // Nor does it answer these: words of the grammar that name a function
+        // elsewhere, methods of an index, types that are not called.
+        for name in [
+            "binary", "brin", "btree", "by", "cube", "exclude", "gin", "gist", "halfvec", "hnsw", "ilike", "include", "is", "ivfflat", "join",
+            "like", "materialized", "over", "overlaps", "rollup", "sets", "similar", "sparsevec", "spgist", "transaction", "vacuum", "vector",
+            "verbose",
+        ] {
+            assert!(!is_engines(name), "{name}");
+        }
         assert_eq!(unmarked("lower_of_its_writer"), ("lower", true));
         assert_eq!(unmarked("lower"), ("lower", false));
         assert_eq!(unmarked(OF_ITS_WRITER), (OF_ITS_WRITER, false));
@@ -2430,6 +2439,51 @@ mod tests {
             with_put_in(sql, put),
             "SELECT lower_of_its_writer(a), public.lower_of_its_writer('lower(b)'), \"lower_of_its_writer\"(c), t.lower(d)"
         );
+    }
+
+    /// The same words where their own syntax is, and where it is not.
+    #[test]
+    fn a_word_that_may_name_a_function_is_syntax_in_its_place() {
+        let names = [
+            "binary", "btree", "by", "cube", "exclude", "gin", "gist", "ilike", "include", "is", "join", "like", "materialized", "over",
+            "overlaps", "rollup", "sets", "vacuum", "vector", "verbose",
+        ];
+        let found = |sql: &str| calls_in(sql, &|n: &str| names.contains(&n)).len();
+        for sql in [
+            "SELECT a FROM t GROUP BY (a) ORDER BY (a)",
+            "SELECT row_number() OVER (PARTITION BY (a) ORDER BY (b)) FROM t",
+            "CREATE TABLE t (a int) PARTITION BY (a)",
+            "SELECT * FROM t JOIN (SELECT 1) q ON true",
+            "SELECT * FROM t x JOIN (SELECT 1) q ON x.a = 1 LEFT JOIN (SELECT 2) r ON true CROSS JOIN (SELECT 3) s",
+            "SELECT * FROM t JOIN u USING (a) JOIN (SELECT 1) q ON (t.a = 2) JOIN (SELECT 1) r ON true",
+            "SELECT 1 FROM t WHERE a LIKE ('x') OR a NOT LIKE ('x') OR (a) NOT ILIKE ('x') OR f(a) LIKE ('y') OR 'b' ILIKE ('x')",
+            "SELECT (a, b) OVERLAPS (c, d) FROM t",
+            "SELECT a FROM t GROUP BY GROUPING SETS ((a), ()), CUBE (a), ROLLUP (a)",
+            "WITH q AS MATERIALIZED (SELECT 1), r AS NOT MATERIALIZED (SELECT 2) SELECT 1",
+            "CREATE INDEX i ON t USING btree (a) INCLUDE (b)",
+            "CREATE TABLE t (a int, EXCLUDE USING gist (a WITH =), EXCLUDE (a WITH =), CONSTRAINT c EXCLUDE (a WITH =))",
+            "VACUUM (ANALYZE) t",
+            "VACUUM VERBOSE t (a)",
+            "EXPLAIN VERBOSE (SELECT 1)",
+            "EXPLAIN ANALYZE VERBOSE (SELECT 1)",
+            "CREATE TABLE t (a int, b vector(3), c binary(16))",
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS b vector(3)",
+            "CREATE DOMAIN d vector(3)",
+            "SELECT '[1]'::vector(1), CAST(a AS vector(3)) FROM t",
+        ] {
+            assert_eq!(found(sql), 0, "{sql}");
+        }
+        for name in names {
+            for sql in [
+                format!("SELECT {name}('q')"),
+                format!("SELECT a, {name}(b) FROM t WHERE {name}(b) = 'c' AND NOT {name}(b)"),
+                format!("SELECT 'a' || {name}(b)  FROM t"),
+                format!("SELECT * FROM a JOIN b ON {name}(a.x) = b.x"),
+            ] {
+                let calls = sql.matches(&format!("{name}(")).count();
+                assert_eq!(found(&sql), calls, "{sql}");
+            }
+        }
     }
 
     /// `IN (…)` and the name before a column list were taken for calls of
