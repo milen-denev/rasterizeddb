@@ -1178,7 +1178,8 @@ fn with_rows_inside<'a>(
         let own = state.own_tables.len();
         state.own_tables.extend(temps.iter().cloned());
         state.names_resolved = resolved;
-        let one_moment = statement_snapshot::is_write_read_at_the_wire(&written) || Box::pin(writes_a_parent_and_reads(database, &written)).await;
+        let one_moment = statement_snapshot::is_write_read_at_the_wire(&written)
+            || Box::pin(writes_a_parent_and_reads(database, &written, state.current_tx())).await;
         let run = Box::pin(merge_exec::run_as_caller(database, state, &written, result_formats, omit_description));
         let ran = if one_moment && !statement_snapshot::in_scope() { statement_snapshot::write_scope(run).await } else { run.await };
         state.names_resolved = false;

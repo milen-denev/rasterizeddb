@@ -1275,6 +1275,15 @@ pub(crate) fn own_to_each_row(value: &str, key: &str) -> Option<String> {
     crate::core::sql_scan::may_answer_anew(&row).then(|| format!("{} WHERE {key} IS NOT NULL)", &value[..value.len() - 1]))
 }
 
+/// `value`, one query, as the only column of a row's query, for
+/// [`own_to_each_row`]; `None` for one that answers the same every time. `nth`
+/// tells it from another that reads alike, which is run by itself.
+fn as_a_row(value: &str, nth: usize) -> Option<String> {
+    let made = crate::core::sql_scan::row_assignments(&format!("UPDATE t SET (c) = {value}")).ok()??;
+    let query = made.trim_end().strip_prefix("UPDATE t SET c = ")?.strip_suffix(" AS __row_values)")?;
+    Some(format!("{query} AS __row_values_c{nth})"))
+}
+
 /// Whether a value of the assignments holds a subquery that reads the row
 /// `alias` of `table`.
 fn correlated_value(assignments: &str, table: &str, alias: &str) -> bool {
@@ -1355,7 +1364,12 @@ fn rewrite_update_over(
                 .is_some()
         {
             key.allows(value)?;
-            let own = own_to_each_row(value, &key.parts(alias)[0]);
+            let row = key.parts(alias).swap_remove(0);
+            let own = own_to_each_row(value, &row).or_else(|| match key {
+                // (The rows of a table with a key are told apart by that.)
+                RowKey::Apart(_) => own_to_each_row(&as_a_row(value, i)?, &row),
+                _ => None,
+            });
             let value = own.as_deref().unwrap_or(value);
             values.push(format!("{value} AS __c{i}"));
             sets.push(format!("{column} = __cu.__c{i}"));
@@ -1396,6 +1410,20 @@ mod tests {
         ] {
             assert_eq!(super::row_body(&whole(query)), None, "{query}");
         }
+    }
+
+    #[test]
+    fn a_query_that_answers_anew_reads_the_whole_of_a_row_without_a_key() {
+        let sql = "UPDATE t SET v = (SELECT nextval('s') FROM u WHERE u.k = t.g), w = (SELECT nextval('s') FROM u WHERE u.k = t.g)";
+        let made = |key: RowKey| rewrite_update(sql, &key).unwrap();
+        let columns = vec!["g".to_string(), "v".to_string()];
+        let apart = made(RowKey::Apart(columns.clone())).unwrap();
+        for n in 0..2 {
+            let own = format!("AS __row_values_c{n} WHERE CAST(__rdb_record('f1', t.g, 'f2', t.v) AS text) IS NOT NULL");
+            assert!(apart.contains(&own), "{apart}");
+        }
+        assert!(!made(RowKey::Columns(vec!["g".to_string()])).unwrap().contains("__row_values"));
+        assert!(made(RowKey::Whole(columns)).is_err());
     }
 
     #[test]

@@ -421,6 +421,11 @@ impl StatementTriggers {
         self.parts.as_ref().map(|p| p.began.clone()).or_else(|| self.returns.clone())
     }
 
+    /// Whether its `RETURNING` sees the rows written before each.
+    pub(super) fn returns_as_it_goes(&self) -> bool {
+        self.returns_now
+    }
+
     /// Those of a statement with several parts that write.
     fn of_several(parts: Parts) -> StatementTriggers {
         StatementTriggers { several: true, parts: Some(std::sync::Arc::new(parts)), ..StatementTriggers::of_statement() }

@@ -14252,7 +14252,7 @@ where
         // the ones before it had written (`UPDATE p SET v = v + (SELECT
         // sum(v) FROM p)`).
         None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt)
-            || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt)).await =>
+            || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt, state.current_tx())).await =>
         {
             let replays = if state.current_tx().is_none() { WIRE_REPLAYS } else { 1 };
             #[cfg(feature = "logical_replication")]

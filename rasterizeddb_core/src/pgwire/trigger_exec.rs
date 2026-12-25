@@ -3785,6 +3785,17 @@ async fn fire_in_block(
     let schema = view.schema().clone();
     drop(view);
     let fields = visible_fields(&schema);
+    // The row's columns that a query names bare: what asks such a query for
+    // one row has to tell them from the query's own.
+    let qualified = match event {
+        Event::Update | Event::Delete if later_calls::asks(stmt) => {
+            let whole = format!("{with}{stmt}");
+            let text = crate::core::rql::outer_columns::qualify_in(database, &whole);
+            text.and_then(|text| text.strip_prefix(with).map(str::to_string))
+        }
+        _ => None,
+    };
+    let stmt = qualified.as_deref().unwrap_or(stmt);
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
     let run = Box::pin(fire_write(
         database,
@@ -3934,30 +3945,24 @@ fn read_set<'a>(
 /// `expr`, a value the `UPDATE` of `target` (which goes by `qualifier`) sets,
 /// as it is run once for each row where it is a column of a row query that
 /// reads the row and may answer otherwise each time; `None` for one that stays
-/// as it is. `Err` where no key names the row: rows alike in what it reads
-/// would share one answer.
+/// as it is. (Where no key names the row it is asked for each by itself.)
 fn of_each_row(
     schema: &crate::core::row::schema::TableSchema,
     target: &str,
     qualifier: &str,
     joined: bool,
     expr: &str,
-) -> Result<Option<String>, ()> {
-    use crate::core::rql::{correlated, generated, replicated_values, subquery};
+) -> Option<String> {
+    use crate::core::rql::{correlated, subquery};
     let value = expr.trim();
     // (Beside a join the query may read the other relation's row, and one
     // query reads one relation's.)
     if joined || correlated::own_to_each_row(value, "1").is_none() {
-        return Ok(None);
+        return None;
     }
-    if subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {target}")).is_none() {
-        return Ok(None);
-    }
-    match key_columns(schema).and_then(|key| key.into_iter().next()) {
-        Some(key) => Ok(correlated::own_to_each_row(value, &format!("{qualifier}.{}", quote_ident(&key)))),
-        None if replicated_values::calls_volatile(value) || generated::moves_a_sequence(value) => Err(()),
-        None => Ok(None),
-    }
+    subquery::find_correlated_scalar_subquery(&format!("SELECT {value} FROM {target}"))?;
+    let key = key_columns(schema)?.into_iter().next()?;
+    correlated::own_to_each_row(value, &format!("{qualifier}.{}", quote_ident(&key)))
 }
 
 /// `value`, which an expression of type `oid` gave, as an assignment to the
@@ -4222,13 +4227,13 @@ async fn fire_write(
                     select.push_str(&format!(", NULL AS __new_{i}"));
                     continue;
                 }
-                let own = match of_each_row(schema, &target.text, &target.qualifier, target.joined.is_some(), expr) {
-                    Ok(own) => own,
-                    Err(()) => {
-                        each.push(later_calls::Own::new(database, state, with, column, expr, false).await);
-                        Some("NULL".to_string())
-                    }
-                };
+                // Rows no key tells apart would share the answer of a query.
+                if key_columns(schema).is_none() && target.joined.is_none() && later_calls::differs_by_row(expr, &target.text) {
+                    each.push(later_calls::Own::new(database, state, with, column, expr, false).await);
+                    select.push_str(&format!(", NULL AS __new_{i}"));
+                    continue;
+                }
+                let own = of_each_row(schema, &target.text, &target.qualifier, target.joined.is_some(), expr);
                 select.push_str(&format!(", ({}) AS __new_{i}", own.as_deref().unwrap_or(expr)));
             }
             let named = beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c)));
@@ -4349,7 +4354,12 @@ async fn fire_write(
             }
             let assigned = list.columns();
             // Equal rows that may become different ones are written one by one.
-            let apart_each = !each.is_empty() || !in_turn.is_empty() || condition.is_some();
+            // (So are those whose RETURNING sees each one written.)
+            let returns_each = returned_as_caller || (returning_list.is_some() && fired.returns_as_it_goes());
+            let apart_each = !each.is_empty()
+                || !in_turn.is_empty()
+                || condition.is_some()
+                || (returns_each && !schema.special.is_column_only());
             let mut one_by_one: Vec<(&Vec<Option<String>>, Option<usize>, bool)> = Vec::with_capacity(rows.len());
             for (row, copies) in &rows {
                 match copies.filter(|n| *n > 1 && apart_each) {
@@ -4370,7 +4380,7 @@ async fn fire_write(
                     continue;
                 }
                 if let Some(condition) = &condition {
-                    match Box::pin(condition.value(database, state, with, &known_as, &old, fields, began.clone())).await? {
+                    match Box::pin(condition.value(database, state, with, &known_as, &old, fields, began.clone(), &mut Vec::new())).await? {
                         Ok((_, met)) if met.as_deref() == Some("t") => {}
                         Ok(_) => continue,
                         Err(e) => return Ok(Err(e)),
@@ -4378,10 +4388,11 @@ async fn fire_write(
                 }
                 let mut new = (event == Event::Update).then(|| old.clone());
                 if let Some(new) = &mut new {
+                    let mut given = later_calls::RowsGiven::new();
                     for (i, (column, _)) in set.iter().enumerate() {
                         let (Some(f), at) = (field(fields, column), fields.len() + i) else { continue };
                         let (oid, value) = match each.iter().find(|own| own.column == *column) {
-                            Some(own) => match Box::pin(own.value(database, state, with, &known_as, &old, fields, began.clone())).await? {
+                            Some(own) => match Box::pin(own.value(database, state, with, &known_as, &old, fields, began.clone(), &mut given)).await? {
                                 Ok(found) => found,
                                 Err(e) => return Ok(Err(e)),
                             },
@@ -4498,9 +4509,10 @@ async fn fire_write(
         };
         let RowWrite { mut event, old, mut new, assigned, mut copies, fired: before_ran, mut moved, beside: joined_row, mut one_of } = next;
         if !before_ran && event == Event::Update && let (Some(old), Some(new)) = (&old, &mut new) {
+            let mut given = later_calls::RowsGiven::new();
             for own in &in_turn {
                 let Some(f) = field(fields, &own.column) else { continue };
-                let (oid, value) = match Box::pin(own.value(database, state, with, &known_as, old, fields, None)).await? {
+                let (oid, value) = match Box::pin(own.value(database, state, with, &known_as, old, fields, None, &mut given)).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(e)),
                 };

@@ -393,11 +393,20 @@ pub(in crate::pgwire) async fn rows_with_calls(
 pub(super) struct Own<'a> {
     /// The column it is for.
     pub(super) column: String,
+    /// What is asked; for one of `SET (a, b) = (SELECT …)` the whole of the
+    /// row's query.
     expression: String,
+    /// Which column of that row it is, the first being 1.
+    of_row: Option<usize>,
     /// The client's text still, held to its rights.
     as_caller: bool,
     read: ReadInReturning<'a>,
 }
+
+/// The rows such queries gave for the row being written, each by its query
+/// with the types of its columns: one is run once, whatever columns take
+/// their values of it.
+pub(super) type RowsGiven = Vec<(String, Vec<u32>, Vec<Option<String>>)>;
 
 impl<'a> Own<'a> {
     pub(super) async fn new(
@@ -408,12 +417,20 @@ impl<'a> Own<'a> {
         expression: &str,
         as_caller: bool,
     ) -> Own<'a> {
-        let read = ReadInReturning::of(database, with, expression, state.current_tx()).await;
-        Own { column: column.to_string(), expression: expression.to_string(), as_caller, read }
+        let expression = expression.trim();
+        let whole = expression.starts_with('(') && crate::core::sql_scan::matching_close(expression, 0) == Some(expression.len() - 1);
+        let row = whole.then(|| crate::core::sql_scan::row_value_at(&expression[1..expression.len() - 1])).flatten();
+        let (of_row, expression) = match row {
+            Some((column, row)) => (Some(column), format!("({row})")),
+            None => (None, expression.to_string()),
+        };
+        let read = ReadInReturning::of(database, with, &expression, state.current_tx()).await;
+        Own { column: column.to_string(), expression, of_row, as_caller, read }
     }
 
     /// Its type and its value for the row `old`, which goes by `known_as`;
-    /// read under `began`, or as of now.
+    /// read under `began`, or as of now. `given` is what this row's others
+    /// have asked.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn value(
         &self,
@@ -424,15 +441,26 @@ impl<'a> Own<'a> {
         old: &Values,
         fields: &[SchemaField],
         began: Option<crate::core::mvcc::Visibility>,
+        given: &mut RowsGiven,
     ) -> io::Result<Result<(u32, Option<String>), Failure>> {
+        let of = |types: &[u32], row: &[Option<String>], column: usize| {
+            (types.get(column - 1).copied().unwrap_or(0), row.get(column - 1).cloned().flatten())
+        };
+        if let Some(column) = self.of_row
+            && let Some((_, types, row)) = given.iter().find(|(asked, ..)| *asked == self.expression)
+        {
+            return Ok(Ok(of(types, row, column)));
+        }
         let row = ReturningRow { target: known_as, event: Event::Update, old: Some(old), new: Some(old), beside: &[] };
         let written = match project(&self.read, &self.expression, &row, fields) {
             Ok(written) => written,
             Err(e) => return Ok(Err(e)),
         };
-        let text = match self.column.is_empty() {
-            true => format!("{with}SELECT CASE WHEN {written} THEN TRUE ELSE FALSE END"),
-            false => format!("{with}SELECT {written}"),
+        let query = written.trim().strip_prefix('(').and_then(|q| q.strip_suffix(')')).filter(|_| self.of_row.is_some());
+        let text = match query {
+            Some(query) => format!("{with}{query}"),
+            None if self.column.is_empty() => format!("{with}SELECT CASE WHEN {written} THEN TRUE ELSE FALSE END"),
+            None => format!("{with}SELECT {written}"),
         };
         let run = async {
             match self.as_caller {
@@ -445,6 +473,15 @@ impl<'a> Own<'a> {
             None => fresh(Box::pin(run)).await?,
         };
         Ok(match found {
+            Ok(found) if query.is_some() => {
+                if found.rows.len() > 1 {
+                    return Ok(Err(failure(crate::core::rql::subquery::MORE_THAN_ONE_ROW.to_string())));
+                }
+                let row = found.rows.into_iter().next().unwrap_or_default();
+                let value = of(&found.types, &row, self.of_row.unwrap_or(1));
+                given.push((self.expression.clone(), found.types, row));
+                Ok(value)
+            }
             Ok(found) => {
                 let value = found.rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten();
                 Ok((found.types.first().copied().unwrap_or(0), value))
@@ -462,14 +499,18 @@ pub(super) fn differs_by_row(text: &str, target: &str) -> bool {
 }
 
 /// Whether the `UPDATE` or `DELETE` `stmt` of a table without a key asks such
-/// a query and two rows of the table are alike: the engine, which names the
-/// rows by all their values, gives both one answer.
+/// a query where the engine, which names the rows by all their values, does
+/// not run it for each: in its condition, within an expression it sets, or
+/// where two rows of the table are alike, which it gives one answer.
 pub(in crate::pgwire) async fn of_rows_alike(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<bool> {
     use crate::core::rql::correlated::RowKey;
     let text = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
     if !["UPDATE", "DELETE"].iter().any(|verb| starts_with_keyword(text, verb)) || !asks(text) || !crate::core::sql_scan::may_answer_anew(text) {
         return Ok(false);
     }
+    // With the row's columns that a query names bare told from its own.
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, text);
+    let text = qualified.as_deref().unwrap_or(text);
     let head = crate::core::rql::lexer_ir::returning_split(text).map_or(text, |(head, _)| head);
     let Some(target) = crate::core::rql::policies::write_target(head) else { return Ok(false) };
     if target.joined.is_some() {
@@ -477,16 +518,25 @@ pub(in crate::pgwire) async fn of_rows_alike(database: &Arc<Database>, state: &m
     }
     let condition = find_keyword(head, "WHERE", 0).map_or("", |at| &head[at + "WHERE".len()..]);
     let set = crate::core::rql::lexer_ur::assignments_of_update(head).unwrap_or_default();
-    if !differs_by_row(condition, &target.text) && !set.iter().any(|(_, value)| differs_by_row(value, &target.text)) {
+    let asked: Vec<&str> = set.iter().map(|(_, value)| value.trim()).filter(|value| differs_by_row(value, &target.text)).collect();
+    let in_condition = differs_by_row(condition, &target.text);
+    if asked.is_empty() && !in_condition {
         return Ok(false);
     }
     let table = crate::core::sql_scan::bare_name(target.text.split_whitespace().next().unwrap_or(""));
-    let (key, fields) = match database.schema_view(&table) {
-        Some(view) if view.schema().special.is_column_only() => return Ok(false),
-        Some(view) => (key_columns(view.schema()), view.schema().fields.clone()),
+    let (key, fields, column_only) = match database.schema_view(&table) {
+        Some(view) => (key_columns(view.schema()), view.schema().fields.clone(), view.schema().special.is_column_only()),
         None => return Ok(false),
     };
     if key.is_some() {
+        return Ok(false);
+    }
+    let whole = |value: &&str| value.starts_with('(') && crate::core::sql_scan::matching_close(value, 0) == Some(value.len() - 1);
+    if in_condition || !asked.iter().all(whole) {
+        return Ok(true);
+    }
+    // (Those of a column-only table are the engine's to refuse.)
+    if column_only {
         return Ok(false);
     }
     let Some(alike) = RowKey::of(&fields, None).alike(&table, text) else { return Ok(false) };

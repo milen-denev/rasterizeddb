@@ -697,10 +697,19 @@ async fn a_row_assignment_runs_its_query_once() {
         ok(&db, &mut s, sql).await;
         assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT x), min(y), max(y) FROM tr").await, ["3,10,10"], "{sql}");
     }
-    // Rows no key tells apart would share an answer.
-    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON n FOR EACH ROW EXECUTE FUNCTION pass()").await;
-    let shared = "UPDATE n SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = n.g)";
-    assert_eq!(refused(&db, &mut s, shared).await.0, "0A000", "{shared}");
+    // So has each of the rows no key tells apart, two of them alike in all.
+    ok(&db, &mut s, "INSERT INTO n SELECT * FROM n WHERE id = 3").await;
+    let own = "UPDATE n SET (x, y) = (SELECT nextval('sq'), src.p FROM src WHERE src.id = n.g)";
+    let answered = "SELECT max(x) - min(x), count(DISTINCT x), string_agg(y::text, ' ' ORDER BY y) FROM n";
+    let bare = own.replace("n.g", "g");
+    for (trigger, sql) in [(false, own), (true, own), (false, bare.as_str())] {
+        if trigger {
+            ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON n FOR EACH ROW EXECUTE FUNCTION pass()").await;
+        }
+        ok(&db, &mut s, "UPDATE n SET x = 0, y = 0").await;
+        ok(&db, &mut s, sql).await;
+        assert_eq!(cells(&db, &mut s, answered).await, ["3,4,10 10 20 20"], "{trigger} {sql}");
+    }
     assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM k WHERE y = x * 10").await, ["3"]);
     for sql in [
         "INSERT INTO k VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET (x, y) = (SELECT s.n, s.n FROM (SELECT nx() AS n) s) RETURNING x = y",
@@ -1028,14 +1037,59 @@ async fn a_correlated_write_without_a_key() {
     let sql = "UPDATE h SET v = (SELECT max(k.a) FROM k WHERE k.a = h.id) WHERE (SELECT count(*) FROM k WHERE k.a = h.id) > 0 AND id < 3 RETURNING id, v";
     assert_eq!(cells(&db, &mut s, sql).await, ["2,2"]);
     assert_eq!(cells(&db, &mut s, "SELECT * FROM h ORDER BY id").await, ["1,10", "2,2", "3,30", "4,40"]);
-    // Each row has an answer of its own; rows alike in every column would
-    // share one, and that is refused.
+    // Each row has an answer of its own, those alike in every column too.
     let volatile = "UPDATE k SET b = (SELECT (random() * 0.4)::int + h.id FROM h WHERE h.id = k.a)";
     ok(&db, &mut s, volatile).await;
     assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3"]);
     ok(&db, &mut s, "INSERT INTO k VALUES (4, 4, 4, 'y'), (4, 4, 4, 'y')").await;
-    let (code, message) = refused(&db, &mut s, volatile).await;
-    assert!(code == "0A000" && message.contains("volatile"), "{message}");
+    ok(&db, &mut s, volatile).await;
+    assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3", "4,4", "4,4"]);
+}
+
+/// So has each row where the query moves a sequence or stands in a condition
+/// or an expression, whatever the row's columns are called by there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_answers_anew_is_run_for_each_row_without_a_key() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE u (k INT, c INT)", None),
+        ("INSERT INTO u VALUES (1, 5), (2, 6), (3, 7)", None),
+    ])
+    .await;
+    for (k, kind) in KINDS.into_iter().filter(|(k, _)| *k != "p") {
+        let t = format!("n{k}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, g INT, v INT){kind}")).await;
+        ok(&db, &mut s, &format!("CREATE SEQUENCE s{k}")).await;
+        // Different rows first, then two alike.
+        for rows in ["(1, 1, 0), (2, 1, 0), (3, 2, 0)", "(1, 1, 0), (1, 1, 0), (3, 2, 0)"] {
+            ok(&db, &mut s, &format!("DELETE FROM {t}")).await;
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {rows}")).await;
+            for set in [
+                "v = (SELECT nextval('$s') FROM u WHERE u.k = $t.g)",
+                "v = (SELECT nextval('$s') FROM u WHERE k = g)",
+                "v = 0 + (SELECT nextval('$s') FROM u WHERE k = g)",
+                "v = (SELECT nextval('$s') FROM u WHERE k = g) WHERE (SELECT c + (random() * 0)::int FROM u WHERE k = g) > 4",
+            ] {
+                ok(&db, &mut s, &format!("ALTER SEQUENCE s{k} RESTART")).await;
+                let sql = format!("UPDATE {t} SET {set}").replace("$s", &format!("s{k}")).replace("$t", &t);
+                ok(&db, &mut s, &sql).await;
+                let answer = cells(&db, &mut s, &format!("SELECT min(v), max(v), count(DISTINCT v) FROM {t}")).await;
+                assert_eq!(answer, ["1,3,3"], "{sql} over {rows}");
+            }
+            let sql = format!("DELETE FROM {t} WHERE (SELECT c + (random() * 0)::int FROM u WHERE k = g) = 5 RETURNING g");
+            assert_eq!(cells(&db, &mut s, &sql).await, ["1", "1"], "{sql}");
+        }
+    }
+    // What a RETURNING calls sees each of the rows alike written.
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE a (x INT)", None),
+        ("INSERT INTO a VALUES (1), (1), (1)", None),
+        ("CREATE FUNCTION ca() RETURNS bigint LANGUAGE sql AS 'SELECT sum(x) FROM a'", None),
+        ("UPDATE a SET x = x + 1 RETURNING ca()", Some(&["4", "5", "6"])),
+        ("DELETE FROM a RETURNING ca()", Some(&["4", "2", "NULL"])),
+    ])
+    .await;
 }
 
 /// The rows of one partition that a foreign key's action on another's takes
