@@ -2208,3 +2208,21 @@ async fn a_quoted_literal_on_the_left_takes_the_others_type() {
                CASE WHEN 'b' = s THEN 'y' ELSE 'n' END FROM ql_t";
     assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("y"), Some("y"), Some("y"), Some("y"), Some("n")])], "{sql}");
 }
+
+/// Arithmetic with an `interval` column in a WHERE clause is an interval's.
+#[tokio::test]
+async fn an_interval_column_is_added_in_a_where() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE iv_t (id INT PRIMARY KEY, ts TIMESTAMP, iv INTERVAL)").await;
+    ok(&db, &mut s, "INSERT INTO iv_t VALUES (1, '2026-01-01 00:00:00', '1 day'), (2, '2026-01-01 00:00:00', '3 days')").await;
+    for (sql, want) in [
+        ("SELECT id FROM iv_t WHERE ts + iv > TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["2"]),
+        ("SELECT id FROM iv_t WHERE ts + iv < TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["1"]),
+        ("SELECT id FROM iv_t WHERE now() - iv < now() ORDER BY id", vec!["1", "2"]),
+        ("SELECT id FROM iv_t WHERE iv > interval '2 days' ORDER BY id", vec!["2"]),
+    ] {
+        let want: Rows = want.into_iter().map(|v| r(&[Some(v)])).collect();
+        assert_eq!(one(&db, &mut s, sql).await, want, "{sql}");
+    }
+}

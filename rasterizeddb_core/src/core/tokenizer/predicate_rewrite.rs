@@ -3577,6 +3577,7 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || date_arithmetic(text, schema)
         || timestamp_columns_arithmetic(text, schema)
         || clock_beside_interval(text)
+        || interval_arithmetic(text, schema)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
@@ -3658,6 +3659,13 @@ fn past_engine_scale_literal(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` is arithmetic over an `interval` column (`now() - iv`, `ts +
+/// iv`): the evaluator's. The scan added the interval's bytes as a number, and
+/// read the clock beside one as a column.
+fn interval_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    arithmetic_over(text, schema, |f| f.db_type == crate::core::db_type::DbType::INTERVAL)
 }
 
 /// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an
