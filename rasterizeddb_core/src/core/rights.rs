@@ -619,6 +619,11 @@ impl Opens {
                     }
                     let whole = if definer { self.is_superusers(acl, &key).await } else { text.whole };
                     for routine in functions::load(database, Some(&called), tx).await? {
+                        // (A body run as statements of its own is asked
+                        // about as its owner's, with notes of its own.)
+                        if !functions::written_out(&routine) {
+                            continue;
+                        }
                         let sql = crate::core::sql_scan::statement_shorthands(&routine.body).into_owned();
                         walk.push(Text { sql, bits: 0, itself: true, whole, depth: text.depth + 1 });
                     }

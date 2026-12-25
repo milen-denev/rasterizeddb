@@ -1142,6 +1142,21 @@ fn qualify_bare(arg: &str, columns: &[String], q: &str) -> String {
     out
 }
 
+/// Whether a call of `routine` can be written out in the statement that makes
+/// it ([`call_text`]), whose own its body's reads then are. Any other body
+/// runs as statements of its own.
+pub(crate) fn written_out(routine: &Routine) -> bool {
+    routine.kind == RoutineKind::Function
+        && match routine.language.as_str() {
+            "sql" => !routine.body.trim().trim_end_matches(';').contains(';'),
+            language if language == crate::core::js::LANGUAGE => false,
+            _ => {
+                plpgsql_return_expression(&routine.body).is_some()
+                    || crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_some()
+            }
+        }
+}
+
 /// What a call of `routine` with `args` is written as in a statement.
 fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     if args.len() != routine.arg_types.len() {

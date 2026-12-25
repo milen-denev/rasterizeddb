@@ -508,3 +508,34 @@ async fn writes_run_with_the_rights_they_need() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM wr").await, 5);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM wr WHERE b = a AND a IN (100, 200)").await, 2);
 }
+
+/// A function whose body runs as statements of its own has its tables opened
+/// as its owner's; the statement that calls it is given none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_functions_own_statements_lend_nothing() {
+    const K: &str = "guard_kept_f";
+    let (db, mut s) = with_kept(K).await;
+    ok(
+        &db,
+        &mut s,
+        &format!(
+            "CREATE FUNCTION trimmed(low int) RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS \
+             $$ BEGIN DELETE FROM {K} WHERE id < low; RETURN low; END $$"
+        ),
+    )
+    .await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "SELECT trimmed(0)").await;
+    for sql in [
+        format!("SELECT trimmed(0), k.n FROM {K} k"),
+        format!("INSERT INTO {K} VALUES (trimmed(0), 1)"),
+        format!("SELECT m.id FROM mine m WHERE m.id > trimmed(0) AND EXISTS (SELECT 1 FROM {K} k WHERE k.id = m.id)"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "SELECT trimmed(2)").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE id = 2")).await, 1);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE id = 1")).await, 0);
+}
