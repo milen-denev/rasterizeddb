@@ -1131,7 +1131,10 @@ async fn bound_arguments<'t>(
             return Some(columns.clone());
         }
         let view = database.schema_view(name)?;
-        let named = view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+        // In the order an alias names them; those of the engine's own last.
+        let mut fields: Vec<_> = view.schema().fields.iter().filter(|f| !f.is_deleted).collect();
+        fields.sort_by_key(|f| (crate::core::rql::nullable::is_hidden(&f.name), f.write_order));
+        let named = fields.into_iter().map(|f| f.name.clone()).collect();
         Some(named)
     };
     let body = Scope::read(&body, &columns);

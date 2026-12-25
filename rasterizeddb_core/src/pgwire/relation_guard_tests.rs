@@ -1529,6 +1529,9 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "SELECT * FROM emp(id)",
         "SELECT * FROM emp(s.id)",
         "SELECT * FROM emp(CASE WHEN secret LIKE 's1%' THEN id END)",
+        "SELECT greet((SELECT max(secret) FROM (SELECT 1 AS secret) q(a)))",
+        "SELECT * FROM emp((SELECT max(id) FROM (SELECT 1 AS id) q(a)))",
+        "WITH q(a) AS (SELECT 1 AS secret) SELECT greet((SELECT max(secret) FROM q))",
     ] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42703") || e.contains("42P01"), "{sql}: {e}");

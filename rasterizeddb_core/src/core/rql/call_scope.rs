@@ -18,12 +18,59 @@ use super::functions::Refusal;
 use super::lock_set::{alias_at, begins_clause, column_key, cte_at, cte_items, is_any, name_at, opens_a_query, tokens_spanned, CteItem, Tok};
 use super::views::quote_ident;
 
-/// The names of a relation's columns, lowercased, and whether it may have
-/// others.
+/// The names of a relation's columns, lowercased and in order, and whether it
+/// may have others.
 #[derive(Clone, Default)]
 struct Outputs {
+    /// "" for a column whose name is not known.
     names: Vec<String>,
+    /// What those may be called.
+    maybe: Vec<String>,
     more: bool,
+}
+
+impl Outputs {
+    fn unknown() -> Outputs {
+        Outputs { more: true, ..Outputs::default() }
+    }
+
+    fn of(names: Vec<String>) -> Outputs {
+        Outputs { names, ..Outputs::default() }
+    }
+
+    /// One more column, called `name`.
+    fn sure(&mut self, name: Option<String>) {
+        self.more |= name.is_none();
+        self.names.push(name.unwrap_or_default());
+    }
+
+    /// One more column, which may be called one of `names`.
+    fn unsure(&mut self, names: impl IntoIterator<Item = String>) {
+        self.names.push(String::new());
+        self.maybe.extend(names);
+    }
+
+    /// The first columns called as an alias lists them: no longer by the
+    /// names they had. (Past a `*` a column is further on than it is written,
+    /// so one kept here is kept.)
+    fn listed(&mut self, list: Vec<String>) {
+        if list.is_empty() {
+            return;
+        }
+        let given = list.len().min(self.names.len());
+        self.names.splice(..given, list);
+        if !self.names.iter().any(String::is_empty) {
+            self.maybe.clear();
+        }
+    }
+
+    fn has(&self, word: &str) -> bool {
+        self.names.iter().any(|c| c == word)
+    }
+
+    fn may_have(&self, word: &str) -> bool {
+        self.maybe.iter().any(|c| c == word)
+    }
 }
 
 /// A relation of a query: an item of its `FROM` list, or what it writes.
@@ -200,6 +247,30 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// The names in the list of columns that opens at `open`, without their
+    /// types.
+    fn listed(&self, open: usize) -> Vec<String> {
+        let end = self.close[open].min(self.toks.len());
+        let mut out = Vec::new();
+        let mut at = open + 1;
+        while at < end {
+            out.extend(self.word(at));
+            while at < end && !self.punct(at, ',') {
+                at = self.past(at);
+            }
+            at += 1;
+        }
+        out
+    }
+
+    /// Where the parenthesis or bracket that closes at `end` opens.
+    fn opener(&self, end: usize) -> Option<usize> {
+        // (`within` of a closing one is that of what it closes.)
+        self.within.get(end)?;
+        let from = self.within[end];
+        (from..end).rev().find(|&i| self.close[i] == end)
+    }
+
     /// Whether the `FROM` at `i` is one of `IS [NOT] DISTINCT FROM`, or a label.
     fn no_list(&self, i: usize) -> bool {
         self.after_dot(i) || self.before(i, 1, &["AS"]) || (self.before(i, 1, &["DISTINCT"]) && self.before(i, 2, &["IS", "NOT"]))
@@ -212,13 +283,15 @@ impl<'a> Text<'a> {
             to = self.close[from];
             from += 1;
         }
-        let unknown = Outputs { names: Vec::new(), more: true };
         let mut at = from;
-        while at < to && !self.any(at, &["SELECT", "VALUES", "RETURNING"]) {
+        // What a write gives is what it returns.
+        let mut writes = false;
+        while at < to && !(self.any(at, &["RETURNING"]) || (!writes && self.any(at, &["SELECT", "VALUES"]))) {
+            writes |= self.any(at, &["INSERT", "UPDATE", "DELETE", "MERGE"]);
             at = self.past(at);
         }
         if at >= to {
-            return unknown;
+            return Outputs::unknown();
         }
         if self.any(at, &["VALUES"]) {
             let end = self.past(at + 1);
@@ -228,7 +301,7 @@ impl<'a> Text<'a> {
                 n += usize::from(self.punct(i, ','));
                 i = self.past(i);
             }
-            return Outputs { names: (1..=n).map(|n| format!("column{n}")).collect(), more: false };
+            return Outputs::of((1..=n).map(|n| format!("column{n}")).collect());
         }
         let mut out = Outputs::default();
         let mut start = at + 1;
@@ -249,8 +322,15 @@ impl<'a> Text<'a> {
         }
     }
 
-    /// Adds the names the select-list item from `from` to `to` may go by.
-    fn output(&self, from: usize, to: usize, out: &mut Outputs) {
+    /// Adds the column the select-list item from `from` to `to` makes, by its
+    /// name where that is certain.
+    fn output(&self, mut from: usize, to: usize, out: &mut Outputs) {
+        if self.any(from, &["DISTINCT", "ALL"]) {
+            from += 1;
+            if self.any(from, &["ON"]) && self.punct(from + 1, '(') {
+                from = self.past(from + 1);
+            }
+        }
         if to <= from {
             return;
         }
@@ -259,20 +339,50 @@ impl<'a> Text<'a> {
             out.more = true;
             return;
         }
-        // The label, the column, or the function; a cast is named after what
-        // it is of.
-        let mut ends = vec![last];
-        ends.extend((from..last).find(|&i| self.punct(i, ':') && self.punct(i + 1, ':')).and_then(|i| i.checked_sub(1)));
-        for end in ends {
-            if self.punct(end, ')') {
-                match (from..end).find(|&i| self.close[i] == end && self.punct(i, '(')) {
-                    Some(open) if open > from && !self.any(open - 1, &["CAST"]) => out.names.extend(self.word(open - 1)),
-                    _ => out.more = true,
-                }
-            } else {
-                out.names.extend(self.word(end));
+        if last > from && self.any(last - 1, &["AS"]) {
+            return out.sure(self.word(last));
+        }
+        // The column or the function it begins with, and where that ends.
+        let mut end = from;
+        if self.word(from).is_some() {
+            end += 1;
+            while self.punct(end, '.') && self.word(end + 1).is_some() {
+                end += 2;
             }
         }
+        let cast = self.any(from, &["CAST"]);
+        let head = if end > from && !cast { self.word(end - 1) } else { None };
+        let written = end;
+        if end > from && self.punct(end, '(') {
+            end = self.past(end);
+        }
+        if head.is_some() {
+            // `t.a`, `f(a)`, and a cast of one to a type of one word, which
+            // goes by the same name.
+            let to_type = self.punct(end, ':') && self.punct(end + 1, ':') && self.word(end + 2).is_some();
+            if end == to || (to_type && end + 3 == to) {
+                return out.sure(head);
+            }
+        }
+        // A label without `AS`, unless the word may be of the item itself: a
+        // type's, an operator's.
+        let label = if last > from { self.word(last) } else { None };
+        if label.is_some() && !self.any(last, RESERVED) {
+            let certain = match &self.toks[last - 1] {
+                Tok::Punct(')') => !self.opener(last - 1).is_some_and(|at| self.before(at, 1, &["OPERATOR"])),
+                Tok::Punct(c) => *c == ']',
+                Tok::Other => !self.any(last, UNITS),
+                Tok::Word { .. } => written == last && !self.any(last - 1, RESERVED),
+            };
+            if certain {
+                return out.sure(label);
+            }
+        }
+        let closes = self.punct(last, ')');
+        let of_call = if closes { self.opener(last).filter(|&at| at > from).and_then(|at| self.word(at - 1)) } else { None };
+        // (`CAST(a AS text)`, `(a)`.)
+        out.more |= closes && head.is_none() && (cast || of_call.is_none());
+        out.unsure([label, head, of_call].into_iter().flatten());
     }
 }
 
@@ -451,7 +561,7 @@ impl Reader<'_, '_> {
         }
         let Some((name, start, next, _)) = name_at(&text.toks, i).filter(|(_, _, next, _)| *next <= hi) else {
             // Written as no name is: what it is cannot be told.
-            return self.add(String::new(), Outputs { names: Vec::new(), more: true }, true, i..i + 1, None, None, hi, own);
+            return self.add(String::new(), Outputs::unknown(), true, i..i + 1, None, None, hi, own);
         };
         self.mark(start..next);
         let name_lower = name.to_lowercase();
@@ -506,8 +616,8 @@ impl Reader<'_, '_> {
         match cte {
             Some(n) => (self.of_item(&text.ctes[n]), false),
             None => match (self.columns)(name) {
-                Some(names) => (Outputs { names: names.iter().map(|n| n.to_lowercase()).collect(), more: false }, false),
-                None => (Outputs { names: Vec::new(), more: true }, true),
+                Some(names) => (Outputs::of(names.iter().map(|n| n.to_lowercase()).collect()), false),
+                None => (Outputs::unknown(), true),
             },
         }
     }
@@ -518,18 +628,17 @@ impl Reader<'_, '_> {
         let mut at = item.name_at + 1;
         let mut listed = Vec::new();
         if text.punct(at, '(') {
-            let past = text.past(at);
-            listed.extend((at + 1..past).filter_map(|i| text.word(i)));
-            at = past;
+            listed = text.listed(at);
+            at = text.past(at);
         }
         while text.any(at, &["AS", "NOT", "MATERIALIZED"]) {
             at += 1;
         }
         let mut outputs = match text.punct(at, '(') {
             true => text.outputs(at + 1, text.close[at]),
-            false => Outputs { names: Vec::new(), more: true },
+            false => Outputs::unknown(),
         };
-        outputs.names.extend(listed);
+        outputs.listed(listed);
         outputs
     }
 
@@ -557,7 +666,7 @@ impl Reader<'_, '_> {
             if text.punct(past, '(') {
                 // Its columns' names, and their types.
                 let end = text.past(past);
-                outputs.names.extend((past + 1..end).filter_map(|i| text.word(i)));
+                outputs.listed(text.listed(past));
                 if function.is_some() {
                     (outputs.more, opaque) = (false, false);
                 }
@@ -620,7 +729,7 @@ impl<'a> Scope<'a> {
     /// The relation the column `word` is of where it is written.
     fn column(&self, word: &str, i: usize) -> Read {
         for group in self.around(i) {
-            let has: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.names.iter().any(|c| c == word)).collect();
+            let has: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.has(word)).collect();
             match has.as_slice() {
                 [n] => return Read::Of(*n, true),
                 [] => {}
@@ -631,7 +740,11 @@ impl<'a> Scope<'a> {
             {
                 return Read::Of(*n, false);
             }
-            let may: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.more).collect();
+            let named: Vec<usize> = group.iter().copied().filter(|&n| self.items[n].outputs.may_have(word)).collect();
+            let may = match named.is_empty() {
+                true => group.iter().copied().filter(|&n| self.items[n].outputs.more).collect(),
+                false => named,
+            };
             match may.as_slice() {
                 [n] => return Read::Of(*n, false),
                 [] => {}
@@ -654,7 +767,7 @@ impl<'a> Scope<'a> {
     /// Whether it is known to have a column or a relation called `word`.
     fn knows(&self, word: &str) -> bool {
         SYSTEM.contains(&word)
-            || self.items.iter().any(|item| item.label.eq_ignore_ascii_case(word) || item.outputs.names.iter().any(|c| c == word))
+            || self.items.iter().any(|item| item.label.eq_ignore_ascii_case(word) || item.outputs.has(word) || item.outputs.may_have(word))
     }
 
     /// Whether a relation in it goes by `label`, or is named so.
@@ -875,7 +988,8 @@ impl<'a> Scope<'a> {
     fn has_column(&self, name: &str) -> bool {
         self.items.iter().any(|item| {
             item.opaque
-                || (item.function.is_none() && item.outputs.names.iter().any(|c| c.eq_ignore_ascii_case(name)))
+                || (item.function.is_none()
+                    && item.outputs.names.iter().chain(&item.outputs.maybe).any(|c| c.eq_ignore_ascii_case(name)))
         })
     }
 }
@@ -1015,6 +1129,13 @@ mod tests {
             ("INSERT INTO mine VALUES (1, f(secret))", "42703"),
             ("INSERT INTO mine AS m (SELECT 1, f(secret))", "42703"),
             ("SELECT f(id) FROM mine JOIN other ON true", "0A000"),
+            // An item whose columns go by other names than they had, and what
+            // is no name of one.
+            ("SELECT f((SELECT max(secret) FROM (SELECT 1 AS secret, 2) sal(a, b)))", "42703"),
+            ("SELECT f((SELECT max(secret) FROM mine, (VALUES (1)) q(a)))", "42703"),
+            ("SELECT f((SELECT max(secret) FROM (SELECT id FROM mine) q(a)))", "42703"),
+            ("WITH q(a) AS (SELECT 1 AS secret) SELECT f((SELECT max(secret) FROM q))", "42703"),
+            ("SELECT f((SELECT max(secret) FROM other secret(a)))", "42703"),
         ] {
             assert_eq!(bound(sql, BODY).err().map(|e| e.0), Some(code), "{sql}");
         }
@@ -1046,6 +1167,31 @@ mod tests {
             assert_eq!(got.args, [arg], "{sql}");
             assert_eq!(got.taken.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), taken, "{sql}");
             assert_eq!(got.lateral, sql.contains("mine, f("), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_item_has_the_columns_its_query_and_its_alias_name() {
+        let cases: &[(&str, &[&str], &[&str], bool)] = &[
+            ("(SELECT 1 AS secret) q(a)", &["a"], &[], false),
+            ("(SELECT 1 AS secret, 2 AS b) q(a)", &["a", "b"], &[], false),
+            ("(SELECT *, id AS b FROM mine) q(a)", &["a"], &[], true),
+            ("mine q(a)", &["a", "v"], &[], false),
+            ("(VALUES (1, 2)) q(a)", &["a", "column2"], &[], false),
+            ("(SELECT DISTINCT ON (v) id, m.v, id x, max(id), id::text FROM mine m) q", &["id", "v", "x", "max", "id"], &[], false),
+            ("(SELECT 'a'::secret) q", &[""], &["secret"], false),
+            ("(SELECT id::double secret) q", &[""], &["secret", "id"], false),
+            ("(SELECT 1 OPERATOR(+) secret) q", &[""], &["secret"], false),
+            ("(SELECT 1 + max(id) FROM mine) q", &[""], &["max"], false),
+            ("(SELECT (id) FROM mine) q", &[""], &[], true),
+        ];
+        for (item, names, maybe, more) in cases {
+            let sql = format!("SELECT 1 FROM {item}");
+            let scope = Scope::read(&sql, &known);
+            let got = &scope.items.iter().find(|i| i.label == "q").unwrap().outputs;
+            assert_eq!(got.names, *names, "{item}");
+            assert_eq!(got.maybe, *maybe, "{item}");
+            assert_eq!(got.more, *more, "{item}");
         }
     }
 
