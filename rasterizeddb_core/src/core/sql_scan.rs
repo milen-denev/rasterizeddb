@@ -10044,8 +10044,11 @@ mod tests {
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
         assert_eq!(computed_reg_casts("SELECT 1 FROM c WHERE oid = (c.n)::regclass").as_deref(), Some("SELECT 1 FROM c WHERE oid = rdb_regclass((c.n))"));
-        for (argument, read) in [("(('t'))", "'t'"), ("(1259)", "1259"), ("(c.oid)", "c.oid")] {
-            let read = format!("SELECT 'n:' || {read}::regclass FROM c");
+        // (A column may hold the name or the oid: which, is told as it runs.)
+        for (argument, read) in
+            [("(('t'))", "'t'::regclass"), ("(1259)", "1259::regclass"), ("(c.oid)", "__regclass_name(rdb_regclass((c.oid), true))")]
+        {
+            let read = format!("SELECT 'n:' || {read} FROM c");
             assert_eq!(computed_reg_casts(&format!("SELECT 'n:' || {argument}::regclass FROM c")), Some(read));
         }
     }

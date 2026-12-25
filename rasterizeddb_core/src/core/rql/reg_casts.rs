@@ -2723,7 +2723,7 @@ mod tests {
         };
         assert_eq!(
             run("SELECT to_regtype('int4'), to_regtype('pg_catalog.int4[]')::text, to_regtype('hstore'), to_regtype(NULL)"),
-            "SELECT 'integer' AS to_regtype, 'integer[]'::text, NULL AS to_regtype, NULL AS to_regtype"
+            "SELECT 'integer' AS to_regtype, 'integer[]'::text AS to_regtype, NULL AS to_regtype, NULL AS to_regtype"
         );
         assert_eq!(run("SELECT to_regtype('int4')::oid"), "SELECT 23 AS to_regtype");
         assert_eq!(run("SELECT 1 FROM pg_type t WHERE t.oid = to_regtype('jsonb') ORDER BY t.oid"), "SELECT 1 FROM pg_type t WHERE t.oid = 3802 ORDER BY t.oid");
