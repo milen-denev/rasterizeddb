@@ -237,7 +237,7 @@ pub(super) async fn wire_resolved_as_caller(
     }
     let client_text = state.role_rights();
     state.names_resolved = true;
-    let ran = wire_held(database, state, sql, result_formats, client_text).await;
+    let ran = wire_held(database, state, sql, result_formats, client_text, false).await;
     state.names_resolved = false;
     ran
 }
@@ -264,7 +264,7 @@ pub(super) async fn wire_resolved(
     result_formats: &[i16],
 ) -> io::Result<Result<Vec<u8>, String>> {
     state.names_resolved = true;
-    let ran = wire_held(database, state, sql, result_formats, false).await;
+    let ran = wire_held(database, state, sql, result_formats, false, false).await;
     state.names_resolved = false;
     ran
 }
@@ -309,7 +309,18 @@ async fn query_held(
     result_formats: &[i16],
     client_text: bool,
 ) -> io::Result<Result<Rows, String>> {
-    Ok(wire_held(database, state, sql, result_formats, client_text).await?.map(|wire| decode(&wire)))
+    Ok(wire_held(database, state, sql, result_formats, client_text, false).await?.map(|wire| decode(&wire)))
+}
+
+/// [`query_as_caller`] of a query whose values a body puts into its variables
+/// or shows: an object identifier has its type beside its oid
+/// (`reg_variables`).
+pub(super) async fn query_for_body(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+        return Ok(Err(message));
+    }
+    let client_text = state.role_rights();
+    Ok(wire_held(database, state, sql, &[], client_text, true).await?.map(|wire| decode(&wire)))
 }
 
 /// What [`query_held`] reads, as it came.
@@ -319,6 +330,7 @@ fn wire_held<'a>(
     sql: &'a str,
     result_formats: &'a [i16],
     client_text: bool,
+    of_body: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<Vec<u8>, String>>> + Send + 'a>> {
     // The type is hidden: a statement within a statement is past the compiler's recursion limit.
     Box::pin(async move {
@@ -331,7 +343,7 @@ fn wire_held<'a>(
     let was_held = reply_begins(state);
     let before = super::told_keys::body_begins(state, sql, client_text);
     let ran =
-        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
+        super::internal_run_of_body(of_body, Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
     super::told_keys::body_ends(state, before);
     reply_came(state, was_held);
     state.native_capture = was_capturing;
@@ -1456,7 +1468,7 @@ async fn run_statements(
                 };
                 // Read whole before the first iteration, so the body may
                 // change what the query read.
-                let found = match Box::pin(query_as_caller(database, state, &sql, &[])).await? {
+                let found = match Box::pin(query_for_body(database, state, &sql)).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failed(state, e))),
                 };
@@ -1619,7 +1631,7 @@ async fn run_statements(
                 if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true).await {
                     return Ok(Err(refusal));
                 }
-                let found = match Box::pin(query_as_caller(database, state, &text, &[])).await? {
+                let found = match Box::pin(query_for_body(database, state, &text)).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure_of(state, e, utility))),
                 };
@@ -1658,7 +1670,7 @@ async fn run_statements(
                     if let Some(refusal) = computed_refusal(database, state, ctx, text).await {
                         return Ok(Err(refusal));
                     }
-                    found = match Box::pin(query_as_caller(database, state, text, &[])).await? {
+                    found = match Box::pin(query_for_body(database, state, text)).await? {
                         Ok(found) => found,
                         Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(text))))),
                     };

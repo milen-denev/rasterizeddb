@@ -101,7 +101,9 @@ fn item<'a>(text: &'a str, catalogue: bool) -> Item<'a> {
     let text = text.trim();
     let (expr, alias) = super::lexer_query::split_alias(text);
     let expr = expr.trim();
-    let cast = cast_of(expr).filter(|cast| !catalogue || !left_to_the_catalogue(cast));
+    // (`catalog_views` reads a column's, and no constant's.)
+    let constant = expr.starts_with('\'') || expr.starts_with(|c: char| c.is_ascii_digit());
+    let cast = cast_of(expr).filter(|cast| !catalogue || constant || !left_to_the_catalogue(cast));
     let aliased = alias.is_some();
     let name = match (alias, cast) {
         // (An alias in quotes is as written.)
@@ -270,8 +272,13 @@ fn wrapped(sql: &str, catalogue: bool) -> Option<String> {
         .iter()
         .enumerate()
         .map(|(k, item)| {
-            let cast = item.cast.map_or(String::new(), |cast| format!("::{cast}"));
-            format!("__s.__k{}{cast} AS {}", k + 1, quote_ident(&item.name))
+            let column = format!("__s.__k{}", k + 1);
+            let shown = match item.cast {
+                Some(cast) if catalogue && left_to_the_catalogue(cast) => format!("__{cast}_name({column})"),
+                Some(cast) => format!("{column}::{cast}"),
+                None => column,
+            };
+            format!("{shown} AS {}", quote_ident(&item.name))
         })
         .collect();
     Some(format!(

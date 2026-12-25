@@ -106,6 +106,11 @@ fn all_views() -> impl Iterator<Item = &'static str> {
     VIEWS.iter().copied().chain(crate::core::rql::catalog_model::tool_relations())
 }
 
+/// The catalogue relation with the oid `oid`, which `pg_class` does not list.
+pub(crate) fn relation_of(oid: i64) -> Option<&'static str> {
+    all_views().find(|view| crate::core::rql::catalog_model::regclass_oid(view) == oid && !needs_qualifier(view))
+}
+
 /// The relations built from [`crate::core::rql::catalog_model::Model`].
 fn from_model(view: &str) -> bool {
     matches!(view, "pg_class" | "pg_index" | "pg_namespace") || crate::core::rql::catalog_model::is_new_view(view)
@@ -1674,6 +1679,23 @@ struct ColumnInfo {
     datetime_precision: Option<u32>,
 }
 
+/// PostgreSQL's keywords that are neither reserved nor plain names: a name
+/// that is one is quoted all the same.
+const QUOTED_TOO: &[&str] = &[
+    "authorization", "bigint", "binary", "bit", "boolean", "char", "character", "coalesce", "collation", "concurrently",
+    "current_schema", "dec", "decimal", "extract", "float", "freeze", "greatest", "grouping", "inout", "int", "integer", "interval",
+    "json", "json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
+    "json_serialize", "json_table", "json_value", "least", "left", "merge_action", "national", "nchar", "none", "normalize",
+    "nullif", "numeric", "out", "overlay", "position", "precision", "real", "right", "row", "setof", "smallint", "substring",
+    "tablesample", "time", "timestamp", "treat", "trim", "values", "varchar", "verbose", "xmlattributes", "xmlconcat",
+    "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
+
+/// Whether `quote_ident` puts quotes around the lower-case word `name`.
+pub(crate) fn is_quoted_word(name: &str) -> bool {
+    crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)) || QUOTED_TOO.contains(&name)
+}
+
 /// How `information_schema.columns` describes `field` of `schema`.
 ///
 /// The type is the one the wire advertises for the column
@@ -1695,7 +1717,7 @@ pub(crate) fn pg_ident(name: &str) -> String {
     let name: &str = &name;
     let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name));
+        && !is_quoted_word(name);
     if bare { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 

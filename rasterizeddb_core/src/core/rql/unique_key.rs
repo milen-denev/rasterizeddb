@@ -240,7 +240,7 @@ fn predicate_as_written(
     {
         return None;
     }
-    let normal = check::normalize_expression(text);
+    let normal = check::normalize_over(text, live);
     if executor::unsupported_check_pattern(&normal).is_some() {
         return None;
     }

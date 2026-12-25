@@ -40,7 +40,7 @@ use crate::core::rql::wire_types;
 
 mod regs;
 
-pub(crate) use regs::{JOINED, with_names};
+pub(crate) use regs::{AROUND, JOINED, with_names};
 
 /// A relation's columns in order, each with its enum type (an index into the
 /// types the pass was given).
@@ -412,6 +412,7 @@ fn is_join_word(word: &str) -> bool {
     matches!(
         word,
         "join" | "left" | "right" | "full" | "inner" | "outer" | "cross" | "natural" | "on" | "using" | "tablesample" | "with" | "set" | "where"
+            | "returning"
     )
 }
 
@@ -709,6 +710,7 @@ impl<'a> Pass<'a> {
                 let columns = match self.find(from, to, "union", None) {
                     Some(union) => {
                         let made = self.edits.len();
+                        self.out = regs::Out::Relation;
                         let outputs = self.statement(from, union, &Scope { ctes: &seen, ..*scope })?;
                         self.edits.truncate(made);
                         rename(outputs.columns(), &renamed)
@@ -717,6 +719,7 @@ impl<'a> Pass<'a> {
                 };
                 seen.push((name.clone(), columns));
             }
+            self.out = regs::Out::Relation;
             let outputs = self.statement(from, to, &Scope { ctes: &seen, ..*scope })?;
             ctes.push((name, rename(outputs.columns(), &renamed)));
             i = to + 1;
@@ -1444,6 +1447,7 @@ impl<'a> Pass<'a> {
                     let columns = if self.is_query(a, b) {
                         let beside = rels.clone();
                         let scope = Scope { rels: if lateral { beside.as_slice() } else { &[] }, outer: Some(outer), ctes: outer.ctes };
+                        self.out = regs::Out::Relation;
                         self.statement(a, b, &scope)?.columns()
                     } else {
                         let mut inner = Vec::new();

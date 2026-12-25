@@ -143,7 +143,7 @@ pub(in crate::pgwire) async fn unknown_type(
 
 /// The value of one expression a client wrote, and the type it has.
 pub(super) async fn typed_value(database: &Arc<Database>, state: &mut SessionState, expr: &str) -> io::Result<Result<(Option<String>, String), Failure>> {
-    Ok(match Box::pin(query_as_caller(database, state, &format!("SELECT {expr}"), &[])).await? {
+    Ok(match Box::pin(query_for_body(database, state, &format!("SELECT {expr}"))).await? {
         Ok(rows) => {
             let ty = rows.types.first().copied().map(type_of_oid).unwrap_or_default();
             Ok((rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(), ty))
@@ -574,7 +574,7 @@ pub(super) async fn row_value(
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
-    let found = match Box::pin(query_as_caller(database, state, &format!("SELECT {text}"), &[])).await? {
+    let found = match Box::pin(query_for_body(database, state, &format!("SELECT {text}"))).await? {
         Ok(found) => found,
         Err(e) => return Ok(Err(failed(state, e))),
     };
@@ -821,7 +821,7 @@ pub(super) async fn dynamic(
             Err(e) => return Ok(Err(e)),
         };
         // Computed whether or not the text reads them.
-        let given = match Box::pin(query_as_caller(database, state, &format!("SELECT {text}"), &[])).await? {
+        let given = match Box::pin(query_for_body(database, state, &format!("SELECT {text}"))).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failed(state, e))),
         };

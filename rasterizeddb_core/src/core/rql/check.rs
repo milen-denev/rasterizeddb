@@ -1619,10 +1619,112 @@ fn replace_outside_quotes(haystack: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// [`normalize_expression`] of a check or predicate over `fields`. A cast to
+/// text of what is no text is no no-op: without it `(n + 1)::text = u`
+/// compares a number with a text.
+pub(crate) fn normalize_over(expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> String {
+    match casts_kept(expression, fields) {
+        Some(kept) => normalize_expression(&kept),
+        None => normalize_expression(expression),
+    }
+}
+
+/// `text` with each `x::text` that gives another value than `x` written
+/// `CAST(x AS text)`, which [`drop_text_casts`] leaves; `None` without one.
+fn casts_kept(text: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<String> {
+    let text_column = |name: &str| {
+        // A name that is no column keeps the reading it had.
+        !fields.iter().any(|f| {
+            !f.is_deleted && f.db_type != crate::core::db_type::DbType::STRING && f.name.eq_ignore_ascii_case(name)
+        })
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut kept = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b':'
+            && bytes.get(i + 1) == Some(&b':')
+            && let Some(name) = textual_type(&text[i + 2..])
+            && !text[i + 2 + name.len()..].trim_start().starts_with(['(', '['])
+            && let Some(start) = cast_operand(&out)
+            && !text_already(&out[start..], &text_column)
+        {
+            let operand = out.split_off(start);
+            out.push_str(&format!("CAST({} AS {name})", operand.trim_end()));
+            kept = true;
+            i += 2 + name.len();
+            continue;
+        }
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    kept.then_some(out)
+}
+
+/// Where what a cast written after `text` applies to starts: `::` binds more
+/// tightly than the `||` that [`operand_before`] reads back over.
+fn cast_operand(text: &str) -> Option<usize> {
+    let end = text.trim_end().len();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let block = text.get(end.saturating_sub(3)..end).is_some_and(|w| w.eq_ignore_ascii_case("END"))
+        && !(end > 3 && part(text.as_bytes()[end - 4]));
+    if block {
+        return case_before(text, end);
+    }
+    let start = operand_before(text, end)?;
+    let last = crate::core::sql_scan::split_top_level(&text[start..end], b'|').pop()?;
+    Some(end - last.len())
+}
+
+/// Whether `operand` is a text as it stands: a literal, an array, a text
+/// column or a value read from a document as text, in any parentheses.
+fn text_already(operand: &str, text_column: &dyn Fn(&str) -> bool) -> bool {
+    let mut bare = operand.trim();
+    while bare.starts_with('(') && crate::core::sql_scan::matching_close(bare, 0) == Some(bare.len() - 1) {
+        bare = bare[1..bare.len() - 1].trim();
+    }
+    if bare.starts_with('\'') {
+        return crate::core::sql_scan::quoted_end(bare.as_bytes(), 0, b'\'') == bare.len();
+    }
+    if bare.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ARRAY")) {
+        return true;
+    }
+    if let Some(at) = bare.rfind("->>").max(bare.rfind("#>>")) {
+        // (`length(j ->> 'k')` is none: the key ends it.)
+        let key = bare[at + 3..].trim();
+        return match key.starts_with('\'') {
+            true => crate::core::sql_scan::quoted_end(key.as_bytes(), 0, b'\'') == key.len(),
+            false => !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()),
+        };
+    }
+    let name = bare.rsplit('.').next().unwrap_or(bare).trim_matches('"');
+    let one_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && bare.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'));
+    one_name && text_column(name)
+}
+
+const TEXTUAL: [&str; 5] = ["character varying", "varchar", "text", "bpchar", "character"];
+
+/// The name of a text type `rest` begins with.
+fn textual_type(rest: &str) -> Option<&'static str> {
+    TEXTUAL.into_iter().find(|name| {
+        rest.get(..name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name))
+            && !rest[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// Drops `::text`-like casts (and an array's `::text[]`) after a string
 /// literal, a bare or parenthesised column, or a parenthesised `ARRAY[…]`.
 fn drop_text_casts(text: &str) -> String {
-    const TEXTUAL: [&str; 5] = ["character varying", "varchar", "text", "bpchar", "character"];
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1634,12 +1736,7 @@ fn drop_text_casts(text: &str) -> String {
             continue;
         }
         if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
-            let rest = &text[i + 2..];
-            let lower = rest.to_ascii_lowercase();
-            if let Some(name) = TEXTUAL.iter().find(|name| {
-                lower.starts_with(*name)
-                    && !lower[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            }) {
+            if let Some(name) = textual_type(&text[i + 2..]) {
                 // What the cast applies to must be text already: a literal,
                 // a name, or a parenthesised one of those or an ARRAY.
                 let before = out.trim_end();
@@ -1868,6 +1965,24 @@ mod tests {
         assert_eq!(c("t.tag = 'x' OR length(tag) > 1 OR tag::text = 'y' OR tagx = 1"), "t.tag::bpchar = 'x' OR length(tag::bpchar) > 1 OR tag::bpchar::text = 'y' OR tagx = 1");
         assert_eq!(c("tag::bpchar = 'x'"), "tag::bpchar = 'x'");
         assert_eq!(c("\"tag\" <> ''"), "\"tag\"::bpchar <> ''");
+    }
+
+    /// PostgreSQL 18 compares the text of each of these; a text's own cast
+    /// is still dropped.
+    #[test]
+    fn a_cast_that_makes_a_text_is_kept() {
+        use crate::core::db_type::DbType;
+        let field = |name: &str, ty: DbType| crate::core::row::schema::SchemaField::new(name.to_string(), ty, 0, 0, 0, false);
+        let fields = [field("n", DbType::I32), field("u", DbType::STRING), field("j", DbType::JSONB)];
+        let c = |text: &str| normalize_over(text, &fields);
+        assert_eq!(c("(n + 1)::text = u"), "CAST((n + 1) AS text) = u");
+        assert_eq!(c("u || n::text = u::text"), "u || CAST(n AS text) = u");
+        assert_eq!(c("length(j ->> 'k')::text = u"), "CAST(length(j ->> 'k') AS text) = u");
+        assert_eq!(c("n::bigint::text <> '5'"), "CAST(n::bigint AS text) <> '5'");
+        assert_eq!(c("(length(u))::character varying = 'n::text'"), "CAST((length(u)) AS character varying) = 'n::text'");
+        for text in ["(u)::text = 'a'::text", "u::text = ANY ((ARRAY['a'::varchar, 'b'::varchar])::text[])", "(j ->> 'k')::text = 'a'", "n::varchar(2) = u"] {
+            assert_eq!(c(text), normalize_expression(text), "{text}");
+        }
     }
 
     #[test]

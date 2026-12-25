@@ -3832,7 +3832,8 @@ fn format_text(args: &[Value]) -> Result<String, String> {
                 }
                 let name = text_of(arg);
                 let bare = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !crate::core::rql::catalog_views::is_quoted_word(&name);
                 if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) }
             }
             _ => {

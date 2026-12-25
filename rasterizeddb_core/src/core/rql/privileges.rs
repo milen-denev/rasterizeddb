@@ -813,6 +813,9 @@ const NOT_CATALOGUES: &[&str] = &[
     "__rdb_search_snippet",
     // A call of a `LANGUAGE javascript` function, as `functions` writes it.
     "__rdb_js",
+    // A call an `ALTER … USING` leaves for its rows (`asked::of_rows`). A
+    // client's own is refused where its text arrives (`stored_calls`).
+    "__rdb_of_rows",
     // `ROWS FROM (…)` and `JSON_TABLE(…)`, as `more_syntax` writes them.
     "__rdb_rows_from",
     "__rdb_json_table",

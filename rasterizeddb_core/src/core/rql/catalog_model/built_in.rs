@@ -992,7 +992,11 @@ pub(crate) fn with_oids(sql: &str) -> Option<String> {
         let token = &all[at];
         let written = if of_a_catalogue(&all, at, column) {
             let cut = token.text.rfind('.').map_or(0, |dot| dot + 1);
-            format!("{}{OID_BESIDE}{column}", &token.text[..cut])
+            // (Alone in a list, or beside a column of the query around its
+            // own, a hidden column is not found.)
+            let inner = std::iter::successors(open, |open| enclosing(&all, *open)).any(|open| all.get(open + 1).is_some_and(|t| t.is("SELECT")));
+            let cast = if inner && next == at + 1 { "::bigint" } else { "" };
+            format!("{}{OID_BESIDE}{column}{cast}", &token.text[..cut])
         } else {
             format!("__regproc_oid({})", token.text)
         };
@@ -1089,7 +1093,11 @@ mod tests {
             ("SELECT 1 FROM pg_operator WHERE oprcode = 65", Some("SELECT 1 FROM pg_operator WHERE __rdb_oid_oprcode = 65")),
             (
                 "SELECT 1 FROM pg_proc WHERE oid IN (SELECT typinput FROM pg_type)",
-                Some("SELECT 1 FROM pg_proc WHERE oid IN (SELECT __rdb_oid_typinput FROM pg_type)"),
+                Some("SELECT 1 FROM pg_proc WHERE oid IN (SELECT __rdb_oid_typinput::bigint AS typinput FROM pg_type)"),
+            ),
+            (
+                "SELECT 1 FROM pg_proc p WHERE EXISTS (SELECT 1 FROM pg_type t WHERE t.typinput = p.oid)",
+                Some("SELECT 1 FROM pg_proc p WHERE EXISTS (SELECT 1 FROM pg_type t WHERE t.__rdb_oid_typinput::bigint = p.oid)"),
             ),
             (
                 "SELECT 1 FROM (SELECT typinput FROM pg_type) q WHERE q.typinput = 42",
