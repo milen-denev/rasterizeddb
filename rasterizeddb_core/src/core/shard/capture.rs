@@ -221,6 +221,11 @@ pub fn take_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
     all.into_iter().map(|(_, op)| op).collect()
 }
 
+/// Whether anything is captured for one of `members`.
+pub fn holds_any(database: u64, members: &[(TxId, bool)]) -> bool {
+    members.iter().any(|(tx, _)| BUFFER.contains_key(&(database, *tx)))
+}
+
 /// Drops what `tx` captured, keeping its snapshot note: a local-only write
 /// inside a transaction that may write replicated rows later.
 pub fn drop_ops(database: u64, tx: TxId) {

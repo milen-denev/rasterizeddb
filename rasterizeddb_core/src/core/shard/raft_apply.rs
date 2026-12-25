@@ -202,6 +202,60 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     }
 }
 
+/// The term this node leads in and has applied everything earlier leaders
+/// committed ([`just_elected`]).
+static CAUGHT_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits while this node leads and still applies what earlier leaders
+/// committed: once for each term it leads in.
+async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    loop {
+        let s = group.status();
+        // Not the leader: the proposal says so.
+        if !s.serves || CAUGHT_UP.load(Ordering::Acquire) == s.term {
+            return Ok(());
+        }
+        // A read point is behind everything committed before this term.
+        let late = match tokio::time::timeout_at(deadline, group.read_index()).await {
+            Ok(Ok(_)) => {
+                if group.status().term == s.term {
+                    CAUGHT_UP.store(s.term, Ordering::Release);
+                }
+                false
+            }
+            Ok(Err(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::time::Instant::now() >= deadline
+            }
+            Err(_) => true,
+        };
+        if late {
+            return Err("57P03: this shard replica was just elected and still applies its log; nothing was committed; retry".to_string());
+        }
+    }
+}
+
+/// An entry the group has committed met `blocker`, a transaction of a
+/// session's: a block left open since this node led. It is rolled back, and
+/// its COMMIT answers 40001: kept, it would halt this replica over a row that
+/// has been written elsewhere. Not one that has proposed its own entry: that
+/// waits for its place in the log.
+fn block_gives_way(db: &Database, node: u64, blocker: TxId) {
+    let root = db.transactions.top_level(blocker);
+    if db.transactions.outcome(root) != crate::core::mvcc::TxOutcome::InProgress || is_applying(db.id, root) {
+        return;
+    }
+    if super::certified::doom_block(db, root, || ORIGINS.contains_key(&(node, db.name.clone(), root))) {
+        log::warn!(
+            "transaction {root} of {} is rolled back: the Raft group committed a write to a row it wrote or locked, under another \
+             leader",
+            db.name
+        );
+    }
+}
+
 /// Whether a halted replica still runs `stmt`: what ends a block or touches
 /// no table. The COMMIT of one that wrote fails by itself. `COMMIT PREPARED`
 /// and `ROLLBACK PREPARED` are not among them: how such a transaction ends
@@ -228,12 +282,32 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     let Some((group, node, catalog)) = RAFT.get() else {
         return Ok(None);
     };
+    // Its rows met an entry of another leader's ([`block_gives_way`]).
+    let root = database.transactions.top_level(tx);
+    let doomed = || super::certified::take_doom(database.id, root);
+    if doomed() {
+        return Err(super::certified::doom_error());
+    }
+    // A block may have written while this node led before: what was committed
+    // since then is applied first, and ends the block where it meets it.
+    // Proposed ahead of that, its entry comes after those in the log, and its
+    // rows here were made without them.
+    if capture::holds_any(database.id, members) {
+        run_block(just_elected(group)).map_err(std::io::Error::other)?;
+        if doomed() {
+            return Err(super::certified::doom_error());
+        }
+    }
     let ops = capture::take_family(database.id, members);
     if ops.is_empty() {
         return Ok(None);
     }
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
     register_origin(*node, &database.name, tx);
+    if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+        unregister_origin(*node, &database.name, tx);
+        return Err(super::certified::doom_error());
+    }
     let proposed = run_block(group.propose(capture::encode(&command)));
     // Applied here means committed by a quorum: the apply claimed the
     // origin, and this commit goes ahead even if the answer that came back
@@ -837,9 +911,12 @@ impl ShardMachine {
         // conflict with a local transaction (one dooming did not find, or
         // one that wrote since) dooms again and retries, rather than halting
         // the replica.
-        // Leader mode: the only local writer an entry can meet is this
-        // node's own transaction whose proposal came back unknown, being
-        // rolled back as the entry applies: worth waiting out, briefly.
+        // Leader mode: the local writers an entry can meet are this node's
+        // own transaction whose proposal came back unknown, being rolled
+        // back as the entry applies: worth waiting out, briefly; and a
+        // session's open block from when this node led, which gives way when
+        // it has not ended by itself in a moment ([`block_gives_way`]).
+        const ENDS_BY_ITSELF: u32 = 50;
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
         let mut attempt = 0;
         let (tx, owner) = loop {
@@ -851,7 +928,9 @@ impl ShardMachine {
             // ever.
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
-            let result = async {
+            // With whom its writes conflicted: not every message names it (a
+            // key being written, a row locked only).
+            let (result, met) = crate::core::rql::conflict_wait::capture(async {
                 for op in &c.ops {
                     match op {
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
@@ -888,7 +967,7 @@ impl ShardMachine {
                     db.sync_own_location().map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
-            }
+            })
             .await;
             let Err(e) = result else {
                 APPLYING.remove(&(db.id, tx));
@@ -914,11 +993,14 @@ impl ShardMachine {
             if attempt % 100 == 1 {
                 log::debug!("certified: entry {index} met a local writer ({e}); dooming it and retrying (attempt {attempt})");
             }
-            if foreign_keys.is_some()
-                && let Some(blocker) = blocking_transaction(&e)
-                && blocker != tx
+            if let Some(blocker) = blocking_transaction(&e).or(met)
+                && db.transactions.top_level(blocker) != tx
             {
-                super::certified::doom_transaction(&db, blocker);
+                if foreign_keys.is_some() {
+                    super::certified::doom_transaction(&db, blocker);
+                } else if attempt >= ENDS_BY_ITSELF {
+                    block_gives_way(&db, self.node, blocker);
+                }
             }
             if let Some(keys) = &foreign_keys {
                 let tables: Vec<&str> = c

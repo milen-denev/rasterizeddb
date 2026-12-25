@@ -2793,7 +2793,7 @@ impl Database {
         }
     }
 
-    /// Certified replication: whether `tx`'s transaction was doomed by a
+    /// In a Raft group: whether `tx`'s transaction was doomed by a
     /// foreign write to its rows (already aborted; its COMMIT must fail with
     /// 40001 whichever path it takes, the read-only one included).
     ///
@@ -2812,7 +2812,7 @@ impl Database {
         }
         #[cfg(feature = "sharding_raft")]
         {
-            crate::core::shard::certified::enabled() && crate::core::shard::certified::take_doom(self.id, root)
+            crate::core::shard::certified::take_doom(self.id, root)
         }
         #[cfg(not(feature = "sharding_raft"))]
         {
