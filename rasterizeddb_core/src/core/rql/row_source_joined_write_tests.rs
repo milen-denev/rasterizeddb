@@ -557,3 +557,81 @@ async fn a_quotient_is_a_float_to_its_last_place() {
     assert_eq!(rows(&db, "SELECT a FROM qf WHERE (a / 3.0)::float8 = f").await.len(), 2);
     close(db, dir.path());
 }
+
+/// `RETURNING` of a batch: the rows, in the order and with the values the
+/// rows one by one return, the source's columns among them, on a plain
+/// target and a partitioned one; and in batches, not a sync a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_returns_what_its_rows_would() {
+    let returned = |out: Vec<u8>, sql: &str| -> Vec<Vec<(String, Vec<u8>)>> {
+        assert_eq!(out.first(), Some(&2u8), "{sql}: {}", String::from_utf8_lossy(&out));
+        crate::core::row::row::vec_into_rows(&out[1..])
+            .unwrap()
+            .iter()
+            .map(|r| r.columns.iter().map(|c| (format!("{:?}", c.column_type), c.data.into_slice().to_vec())).collect())
+            .collect()
+    };
+    for partitioned in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        crate::core::storage_providers::file_sync::held_stamps::hold_under(dir.path());
+        let db = open(dir.path(), "joined_write_returning").await;
+        fill_source(&db).await;
+        let (batched, oracle) = if partitioned { ("rb_part", "ro_part") } else { ("rb_plain", "ro_plain") };
+        join_write_hooks::per_row_only(oracle);
+        fill_target(&db, batched, partitioned).await;
+        fill_target(&db, oracle, partitioned).await;
+        let wal = crate::core::wal::wal_for(&dir.path().to_string_lossy()).expect("the database's log");
+        for (sql, batches) in [
+            ("UPDATE @ SET i = s.i, t = s.t FROM src s WHERE @.k = s.k RETURNING @.k, @.i, @.t", true),
+            ("UPDATE @ SET cnt = @.cnt + 1 FROM src s WHERE @.k = s.k AND s.k % 10 <> 3 RETURNING *", false),
+            (
+                "UPDATE @ SET cnt = 7 FROM src s WHERE @.k = s.k \
+                 RETURNING s.t, s.i + @.cnt AS a, s.b, s.u, s.d, s.ts, s.tsl, s.f8, s.sm, s.big, @.g",
+                true,
+            ),
+            // (Of a type no `CASE` chooses: a statement a row.)
+            ("UPDATE @ SET cnt = 8 FROM src s WHERE @.k = s.k RETURNING @.k, s.n2, s.nu, s.by", false),
+            // (The key itself is written.)
+            ("UPDATE @ SET k = s.k + 1000 FROM src s WHERE @.k = s.k AND s.k > 290 RETURNING @.k, s.k AS was", false),
+            ("DELETE FROM @ USING src s WHERE @.k = s.k AND s.k > 5 RETURNING @.k, @.t, s.t AS st, s.i", true),
+        ] {
+            let before = wal.sync_arrivals_for_tests();
+            let by_batch = returned(exec(&db, &sql.replace('@', batched)).await, sql);
+            let syncs = wal.sync_arrivals_for_tests() - before;
+            let by_row = returned(exec(&db, &sql.replace('@', oracle)).await, sql);
+            assert!(!by_batch.is_empty(), "{sql}");
+            assert_eq!(by_batch, by_row, "partitioned {partitioned}: {sql}");
+            assert_eq!(cells(&db, batched, "k").await, cells(&db, oracle, "k").await, "partitioned {partitioned}: {sql}");
+            if batches && !partitioned {
+                assert!(syncs <= 10, "{sql}: {syncs} syncs for {} rows", by_batch.len());
+            }
+        }
+        close(db, dir.path());
+    }
+}
+
+/// A row whose nullable `UNIQUE` column is NULL is written by a joined
+/// statement, and by one with a correlated subquery, as any other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_with_a_null_key_is_written_by_a_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "joined_null_key").await;
+    for sql in [
+        "CREATE TABLE nks (g INT, d INT)",
+        "INSERT INTO nks VALUES (1, 10), (2, 20)",
+        "CREATE TABLE nk (u INT UNIQUE, g INT, v INT)",
+        "INSERT INTO nk VALUES (1, 1, 0), (NULL, 1, 0), (NULL, 2, 0), (4, 2, 0)",
+    ] {
+        exec_ok(&db, sql).await;
+    }
+    assert_eq!(affected(&exec(&db, "UPDATE nk SET v = nk.v + s.d FROM nks s WHERE s.g = nk.g").await, "update from"), 4);
+    assert_eq!(found(&db, "SELECT g FROM nk WHERE v = g * 10").await, 4);
+    let correlated = "UPDATE nk SET v = (SELECT d + 1 FROM nks s WHERE s.g = nk.g)";
+    assert_eq!(affected(&exec(&db, correlated).await, correlated), 4);
+    assert_eq!(found(&db, "SELECT g FROM nk WHERE v = g * 10 + 1").await, 4);
+    let correlated = "UPDATE nk SET v = 5 WHERE g < (SELECT count(*) FROM nks s WHERE s.g <= nk.g + 1 AND s.d > nk.g)";
+    assert_eq!(affected(&exec(&db, correlated).await, correlated), 2);
+    assert_eq!(affected(&exec(&db, "DELETE FROM nk USING nks s WHERE s.g = nk.g AND s.g = 2").await, "delete using"), 2);
+    assert_eq!(found(&db, "SELECT g FROM nk").await, 2);
+    close(db, dir.path());
+}

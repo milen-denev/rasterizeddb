@@ -4062,7 +4062,10 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let key = match database.schema_view(&target) {
         Some(view) => {
             let schema = view.schema();
-            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+            // (A `UNIQUE` that may be NULL does not find every row.)
+            let named = identifying_key(schema)
+                .filter(|k| k.names_every_row(schema))
+                .map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
             crate::core::rql::correlated::RowKey::of(&schema.fields, named)
         }
         None => return None,
@@ -12444,19 +12447,25 @@ async fn execute_update_from(
         source_text.to_string()
     };
 
-    let result = update_from_join(
-        &table,
-        &target_alias,
-        assignments_text,
-        &source_clause,
-        correlated_values,
-        condition,
-        returning.as_deref(),
-        database,
-        depth,
-        tx,
-    )
-    .await;
+    let join = |by_values: bool| {
+        Box::pin(update_from_join(
+            &table,
+            &target_alias,
+            assignments_text,
+            &source_clause,
+            correlated_values,
+            condition,
+            returning.as_deref(),
+            by_values,
+            database,
+            depth,
+            tx,
+        ))
+    };
+    let mut result = join(false).await;
+    if result.as_ref().is_err_and(|e| crate::core::row::identifying_key::is_null_key(e)) {
+        result = join(true).await;
+    }
 
     crate::core::rql::cte::drop_temps(database, &temps, tx).await;
 
@@ -13113,17 +13122,23 @@ async fn execute_delete_using(
         source_text.to_string()
     };
 
-    let result = delete_using_join(
-        &table,
-        &target_alias,
-        &source_clause,
-        condition,
-        returning.as_deref(),
-        database,
-        depth,
-        tx,
-    )
-    .await;
+    let join = |by_values: bool| {
+        Box::pin(delete_using_join(
+            &table,
+            &target_alias,
+            &source_clause,
+            condition,
+            returning.as_deref(),
+            by_values,
+            database,
+            depth,
+            tx,
+        ))
+    };
+    let mut result = join(false).await;
+    if result.as_ref().is_err_and(|e| crate::core::row::identifying_key::is_null_key(e)) {
+        result = join(true).await;
+    }
 
     crate::core::rql::cte::drop_temps(database, &temps, tx).await;
 
@@ -13144,12 +13159,16 @@ fn join_read_failed(e: String) -> String {
     missing.unwrap_or(e)
 }
 
+/// `by_values`: each row is named by all its values, as on a table without a
+/// key. For one whose nullable key is NULL, which refuses before any write.
+#[allow(clippy::too_many_arguments)]
 async fn delete_using_join(
     table: &str,
     target_alias: &str,
     source_clause: &str,
     condition: &str,
     returning: Option<&str>,
+    by_values: bool,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -13167,14 +13186,16 @@ async fn delete_using_join(
     // through the partitioned `DELETE`, each routed by the key to its one
     // partition (§1b).
     let mut keyed = true;
+    let mut told_by_key = false;
     let key = {
         let table_ref = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = table_ref
             .as_ref()
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
-        let named = identifying_key(&handle.schema);
+        let named = identifying_key(&handle.schema).filter(|_| !by_values);
         keyed &= named.is_some();
+        told_by_key = returning.is_some() && named.as_ref().is_some_and(|key| tells_returned_rows(key, &handle.schema, &[]));
         named.or_else(|| crate::core::row::identifying_key::whole_row_key_by_text(&handle.schema)).ok_or_else(|| {
             format!(
                 "DELETE … USING needs a unique column on '{}' to name each row by",
@@ -13252,6 +13273,7 @@ async fn delete_using_join(
     // row, and it can only be deleted once. Every row is named before any is
     // deleted, so a key that cannot be written back (a NULL) refuses the
     // statement with nothing applied.
+    let mut row_keys: Vec<Vec<u8>> = Vec::new();
     let mut seen: ahash::HashSet<Vec<u8>> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
     let mut named_rows: Vec<(&crate::core::row::row::Row, String, Vec<String>)> = Vec::with_capacity(rows.len());
@@ -13260,8 +13282,13 @@ async fn delete_using_join(
             return Err("the join returned no key".to_string());
         }
         let cells: Vec<&crate::core::row::row::Column> = row.columns[..width].iter().collect();
-        if seen.insert(key.row_key(&cells)?) {
+        let row_key = key.row_key(&cells)?;
+        if !seen.contains(&row_key) {
             named_rows.push((row, key.predicate(&cells)?, key.literals(&cells)?));
+            if told_by_key {
+                row_keys.push(row_key.clone());
+            }
+            seen.insert(row_key);
         }
     }
     let mut prepared: Vec<JoinedWrite> = Vec::with_capacity(named_rows.len());
@@ -13283,7 +13310,7 @@ async fn delete_using_join(
             None => None,
         };
         let returning = match &joined_returning {
-            Some(joined) => Some(joined.text_for(row, returning_at, scales.as_deref(), target_alias)?),
+            Some(joined) => Some(joined.constants_of(row, returning_at, scales.as_deref())?),
             None => None,
         };
         prepared.push(JoinedWrite { named, key_literals, values: Vec::new(), recheck, returning });
@@ -13292,22 +13319,23 @@ async fn delete_using_join(
         Some(r) => format!(" {}", r),
         None => String::new(),
     };
+    let list = ReturnedList { text: &returning_text, joined: joined_returning.as_ref(), target_alias, collect: returning.is_some() };
     let mut deleted = 0u64;
     let mut returned: Vec<u8> = Vec::new();
     // A batch of rows to a statement, as `UPDATE … FROM` writes them and for
     // the same reason: a statement per row paid a log sync per row.
-    let batching = returning.is_none() && !join_write_per_row_only(table);
+    let batching = (returning.is_none() || told_by_key) && !join_write_per_row_only(table);
     // No batch's write is the statement's last (`Database::may_commit_ahead`).
     database.transactions.forbid_in_place(tx);
-    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
-        if !batching || chunk.len() < 2 {
-            deleted +=
-                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx)
-                    .await
-                    .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
+    for (n, chunk) in prepared.chunks(JOIN_WRITE_BATCH).enumerate() {
+        let of_all = if batching && chunk.len() > 1 { list.of_all(chunk, &key) } else { None };
+        let Some(of_all) = of_all else {
+            deleted += delete_each(table, chunk, shared.as_deref(), &list, &mut returned, as_joined, database, depth, tx)
+                .await
+                .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
             continue;
-        }
-        let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk, shared.as_deref()));
+        };
+        let sql = format!("DELETE FROM {} WHERE {}{of_all}", table, batch_key_filter(&key, chunk, shared.as_deref()));
         let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
@@ -13315,8 +13343,13 @@ async fn delete_using_join(
                 return Err(lost_rows_noted(failed, table, keyed && as_joined, &seen, database));
             }
             let mut ignored = Vec::new();
-            delete_each(table, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
+            delete_each(table, chunk, shared.as_deref(), &ReturnedList::NONE, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
+        }
+        if response.first() == Some(&2u8) {
+            let from = n * JOIN_WRITE_BATCH;
+            deleted += returned_in_order(&response[1..], &key, &row_keys[from..from + chunk.len()], &mut returned)?;
+            continue;
         }
         // What the delete removed, not one per key: a row another transaction
         // deleted first, or one that no longer matches, counts nothing.
@@ -13334,6 +13367,8 @@ async fn delete_using_join(
     Ok(result)
 }
 
+/// `by_values`: as [`delete_using_join`]'s.
+#[allow(clippy::too_many_arguments)]
 async fn update_from_join(
     table: &str,
     target_alias: &str,
@@ -13347,6 +13382,7 @@ async fn update_from_join(
     // individually, so the clause is carried onto each write and the results
     // gathered — otherwise a statement that asked for rows would get a count.
     returning: Option<&str>,
+    by_values: bool,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -13363,7 +13399,7 @@ async fn update_from_join(
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         // The guard is a shard read lock; it ends here, before any await.
-        let named = identifying_key(&handle.schema);
+        let named = identifying_key(&handle.schema).filter(|_| !by_values);
         keyed &= named.is_some();
         named.or_else(|| crate::core::row::identifying_key::whole_row_key_by_text(&handle.schema)).ok_or_else(|| {
             format!(
@@ -13444,9 +13480,10 @@ async fn update_from_join(
     // functions, and nothing that computes. The columns such an expression
     // reads are projected instead, and the expression is evaluated per row
     // once they are in hand.
-    let (target_schema, target_modifiers, default_reads_table, by_key): (
+    let (target_schema, target_modifiers, default_reads_table, told_by_key, by_key): (
         Vec<crate::core::row::schema::SchemaField>,
         Vec<crate::core::rql::type_modifier::TypeModifier>,
+        bool,
         bool,
         Option<crate::core::row::schema::TableSchema>,
     ) = {
@@ -13457,8 +13494,9 @@ async fn update_from_join(
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         let default_reads_table = assignments.iter().any(|(_, value)| value.eq_ignore_ascii_case("DEFAULT"))
             && handle.schema.defaults.iter().any(|d| crate::core::rql::table_defaults::reads(database.id, d));
+        let told_by_key = returning.is_some() && keyed && tells_returned_rows(&key, &handle.schema, &assignments);
         let by_key = values_by_key(database, &handle.schema, &key, tx).then(|| handle.schema.clone());
-        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table, by_key)
+        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table, told_by_key, by_key)
     };
 
     let mut projection = key.projection(target_alias);
@@ -13734,13 +13772,19 @@ async fn update_from_join(
     // returned the row twice. Every row is named before any is written, so a
     // key that cannot be written back (a NULL) refuses the statement with
     // nothing applied.
+    let mut row_keys: Vec<Vec<u8>> = Vec::new();
     let mut seen: ahash::HashSet<Vec<u8>> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
     let mut named_rows: Vec<(&crate::core::row::row::Row, String, Vec<String>)> = Vec::with_capacity(rows.len());
     for (row, _) in rows.iter().zip(&keep_row).filter(|(_, keep)| **keep) {
         let cells: Vec<&crate::core::row::row::Column> = row.columns[..width].iter().collect();
-        if seen.insert(key.row_key(&cells)?) {
+        let row_key = key.row_key(&cells)?;
+        if !seen.contains(&row_key) {
             named_rows.push((row, key.predicate(&cells)?, key.literals(&cells)?));
+            if told_by_key {
+                row_keys.push(row_key.clone());
+            }
+            seen.insert(row_key);
         }
     }
 
@@ -13804,7 +13848,7 @@ async fn update_from_join(
             None => None,
         };
         let returning = match &joined_returning {
-            Some(joined) => Some(joined.text_for(row, returning_at, scales.as_deref(), target_alias)?),
+            Some(joined) => Some(joined.constants_of(row, returning_at, scales.as_deref())?),
             None => None,
         };
         prepared.push(JoinedWrite { named, key_literals, values, recheck, returning });
@@ -13815,6 +13859,7 @@ async fn update_from_join(
         Some(r) => format!(" {}", r),
         None => String::new(),
     };
+    let list = ReturnedList { text: &returning_text, joined: joined_returning.as_ref(), target_alias, collect: returning.is_some() };
     let mut written = 0u64;
     let mut returned: Vec<u8> = Vec::new();
     // Each write is a statement of its own, which commits its storage
@@ -13833,20 +13878,25 @@ async fn update_from_join(
     // each by its key, each row's values chosen by a `CASE` on that key and
     // its recheck kept beside it.
     //
-    // `RETURNING` keeps a statement per row, so its rows come back in the
-    // join's order as they always have. So does any batch with a column
-    // `batch_update_sql` cannot type (`batch_cast_type`).
-    // So does a `DEFAULT` that reads a table: it may be another value for
-    // each row.
-    let batching = returning.is_none() && !default_reads_table && !join_write_per_row_only(table);
+    // A batch's `RETURNING` rows are put in the join's order by their keys;
+    // where those do not tell them (`tells_returned_rows`), each row has a
+    // statement. So has any batch with a column `batch_update_sql` cannot
+    // type (`batch_cast_type`), and a `DEFAULT` that reads a table: it may be
+    // another value for each row.
+    let batching = (returning.is_none() || told_by_key) && !default_reads_table && !join_write_per_row_only(table);
     let chunks = if keyed { Vec::new() } else { chunks_apart(&key, &columns, &mut prepared) };
     let chunks: Vec<(&[JoinedWrite], bool)> = if keyed {
         prepared.chunks(JOIN_WRITE_BATCH).map(|chunk| (chunk, false)).collect()
     } else {
         chunks.into_iter().map(|(rows, together)| (&prepared[rows], together)).collect()
     };
+    // (Of a table with a key: where the next chunk's `row_keys` begin.)
+    let mut from = 0usize;
     for (chunk, together) in chunks {
-        let batch = if (batching || together) && chunk.len() > 1 {
+        let begin = from;
+        from += chunk.len();
+        let of_all = if batching && !together && chunk.len() > 1 { list.of_all(chunk, &key) } else { None };
+        let batch = if of_all.is_some() || together && chunk.len() > 1 {
             let by_key = by_key.as_ref().filter(|_| !together);
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers, by_key)
         } else {
@@ -13874,12 +13924,13 @@ async fn update_from_join(
         }
         let Some(sql) = batch else {
             written += update_each(
-                table, &columns, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
+                table, &columns, chunk, shared.as_deref(), &list, &mut returned, as_joined, database, depth, tx,
             )
             .await
             .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
             continue;
         };
+        let sql = format!("{sql}{}", of_all.unwrap_or_default());
         let write = Box::pin(run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx));
         let response = crate::core::rql::joined_values::within(values, write).await?;
         if response.first() == Some(&3u8) {
@@ -13891,8 +13942,12 @@ async fn update_from_join(
                 return Err(lost_rows_noted(failed, table, keyed && as_joined, &seen, database));
             }
             let mut ignored = Vec::new();
-            update_each(table, &columns, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
+            update_each(table, &columns, chunk, shared.as_deref(), &ReturnedList::NONE, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
+        }
+        if response.first() == Some(&2u8) {
+            written += returned_in_order(&response[1..], &key, &row_keys[begin..begin + chunk.len()], &mut returned)?;
+            continue;
         }
         written += affected_by(&response).unwrap_or(0);
     }
@@ -13998,9 +14053,9 @@ struct JoinedWrite {
     values: Vec<String>,
     /// The join condition's recheck with this row's source values in it.
     recheck: Option<String>,
-    /// This row's own ` RETURNING …`, when the list reads the source: each
-    /// source column in it is this row's joined value ([`JoinedReturning`]).
-    returning: Option<String>,
+    /// This row's joined value of each source column the `RETURNING` list
+    /// reads, as a constant ([`JoinedReturning`]).
+    returning: Option<Vec<String>>,
 }
 
 impl JoinedWrite {
@@ -14131,16 +14186,10 @@ impl JoinedReturning {
         self.refs.iter().map(|(reference, _)| reference.clone())
     }
 
-    /// One row's ` RETURNING …`: `row`'s values from `at` on in the list.
-    fn text_for(
-        &self,
-        row: &crate::core::row::row::Row,
-        at: usize,
-        scales: Option<&[u32]>,
-        target_alias: &str,
-    ) -> Result<String, String> {
-        let mut bindings: Vec<(String, String)> = Vec::with_capacity(self.refs.len());
-        for (offset, (reference, sql_type)) in self.refs.iter().enumerate() {
+    /// `row`'s values from `at` on, as typed constants for the list.
+    fn constants_of(&self, row: &crate::core::row::row::Row, at: usize, scales: Option<&[u32]>) -> Result<Vec<String>, String> {
+        let mut constants = Vec::with_capacity(self.refs.len());
+        for (offset, (_, sql_type)) in self.refs.iter().enumerate() {
             let cell = row
                 .columns
                 .get(at + offset)
@@ -14150,10 +14199,116 @@ impl JoinedReturning {
             } else {
                 joined_literal(cell, scales, at + offset).ok_or_else(|| "a joined value cannot be returned".to_string())?
             };
-            bindings.push((reference.clone(), format!("CAST({literal} AS {sql_type})")));
+            constants.push(format!("CAST({literal} AS {sql_type})"));
         }
-        Ok(format!(" RETURNING {}", strip_qualifier(&substitute_outer_refs(&self.list, &bindings), target_alias)))
+        Ok(constants)
     }
+
+    /// The ` RETURNING …` with `values` for its source columns.
+    fn text_with(&self, values: impl Iterator<Item = String>, target_alias: &str) -> String {
+        let bindings: Vec<(String, String)> = self.refs.iter().map(|(reference, _)| reference.clone()).zip(values).collect();
+        format!(" RETURNING {}", strip_qualifier(&substitute_outer_refs(&self.list, &bindings), target_alias))
+    }
+}
+
+/// What the writes of a joined write return.
+struct ReturnedList<'a> {
+    /// ` RETURNING …` where the list reads the target alone, or nothing.
+    text: &'a str,
+    joined: Option<&'a JoinedReturning>,
+    target_alias: &'a str,
+    /// Whether the rows are kept.
+    collect: bool,
+}
+
+impl ReturnedList<'static> {
+    const NONE: ReturnedList<'static> = ReturnedList { text: "", joined: None, target_alias: "", collect: false };
+}
+
+impl ReturnedList<'_> {
+    /// Of the write of one row.
+    fn of_one(&self, write: &JoinedWrite) -> std::borrow::Cow<'_, str> {
+        match (self.joined, &write.returning) {
+            (Some(joined), Some(values)) => joined.text_with(values.iter().cloned(), self.target_alias).into(),
+            _ => self.text.into(),
+        }
+    }
+
+    /// Of one statement that writes the rows of `chunk`, each row's key after
+    /// the list ([`returned_in_order`]); a source column is chosen by the key.
+    /// `None` when a column is of a type that a `CASE` may give in another
+    /// form than the constant has.
+    fn of_all(&self, chunk: &[JoinedWrite], key: &IdentifyingKey) -> Option<String> {
+        if !self.collect {
+            return Some(String::new());
+        }
+        let list = match self.joined {
+            None => self.text.to_string(),
+            Some(joined) => {
+                let mut values = Vec::with_capacity(joined.refs.len());
+                for (at, (_, sql_type)) in joined.refs.iter().enumerate() {
+                    let of = |write: &JoinedWrite| write.returning.as_ref().and_then(|values| values.get(at)).cloned();
+                    let first = of(chunk.first()?)?;
+                    if chunk.iter().all(|write| of(write).as_ref() == Some(&first)) {
+                        values.push(first);
+                        continue;
+                    }
+                    const TYPES: &[&str] =
+                        &["SMALLINT", "INTEGER", "BIGINT", "TEXT", "BOOLEAN", "UUID", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "DOUBLE PRECISION"];
+                    if !TYPES.contains(&sql_type.as_str()) {
+                        return None;
+                    }
+                    let mut choice = String::from("CASE");
+                    for write in chunk {
+                        choice.push_str(&format!(" WHEN ({}) THEN {}", write.named, of(write)?));
+                    }
+                    choice.push_str(" END");
+                    values.push(choice);
+                }
+                joined.text_with(values.into_iter(), self.target_alias)
+            }
+        };
+        Some(format!("{list}, {}", key.names().collect::<Vec<_>>().join(", ")))
+    }
+}
+
+/// Whether the rows one statement writes to a table of `schema` are told
+/// apart by `key` as it returns them: the write leaves the key as the join
+/// read it, and returns it in the same bytes.
+fn tells_returned_rows(key: &IdentifyingKey, schema: &crate::core::row::schema::TableSchema, assigned: &[(String, String)]) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{TextTypmod, catalogue_type_of};
+    !key.whole_row
+        && key.fields.iter().all(|f| {
+            matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID | DbType::STRING)
+                && !f.json_text
+                && !matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_)))
+                && catalogue_type_of(f).is_none()
+                && crate::core::rql::ctas::quote_ident(&f.name) == f.name
+                && crate::core::rql::generated::expression_for(&f.name, &schema.generated).is_none()
+                && !assigned.iter().any(|(column, _)| column.eq_ignore_ascii_case(&f.name))
+        })
+}
+
+/// Adds the rows a batch returned to `returned` in the order of `row_keys`,
+/// without the key each has at its end; how many there are.
+fn returned_in_order(rows: &[u8], key: &IdentifyingKey, row_keys: &[Vec<u8>], returned: &mut Vec<u8>) -> Result<u64, String> {
+    let places: ahash::HashMap<&[u8], usize> = row_keys.iter().enumerate().map(|(at, key)| (key.as_slice(), at)).collect();
+    let mut ordered: Vec<Option<crate::core::row::row::Row>> = Vec::new();
+    ordered.resize_with(row_keys.len(), || None);
+    let mut found = 0u64;
+    for mut row in crate::core::row::row::vec_into_rows(rows).map_err(|e| e.to_string())? {
+        let first = row.columns.len().saturating_sub(key.fields.len());
+        let row_key = key.row_key(&row.columns[first..].iter().collect::<Vec<_>>())?;
+        let Some(place) = places.get(row_key.as_slice()).and_then(|at| ordered.get_mut(*at)) else {
+            return Err("a row a joined write returned could not be told by its key".to_string());
+        };
+        row.columns.truncate(first);
+        *place = Some(row);
+        found += 1;
+    }
+    returned.extend_from_slice(&crate::core::row::row::rows_into_vec(ordered.into_iter().flatten().collect()));
+    Ok(found)
 }
 
 /// `sql`, a joined `UPDATE … FROM` or `DELETE … USING`, with each source
@@ -14331,8 +14486,7 @@ async fn update_each(
     columns: &[String],
     chunk: &[JoinedWrite],
     shared: Option<&str>,
-    returning_text: &str,
-    collect: bool,
+    list: &ReturnedList<'_>,
     returned: &mut Vec<u8>,
     as_joined: bool,
     database: &Arc<Database>,
@@ -14343,7 +14497,7 @@ async fn update_each(
     for write in chunk {
         let sets: Vec<String> =
             columns.iter().zip(&write.values).map(|(column, value)| format!("{} = {}", column, value)).collect();
-        let returning_text = write.returning.as_deref().unwrap_or(returning_text);
+        let returning_text = list.of_one(write);
         let key_only = format!("UPDATE {} SET {} WHERE {}{}", table, sets.join(", "), write.named, returning_text);
         let with_recheck = match write.rechecked(shared) {
             Some(recheck) => format!(
@@ -14362,7 +14516,7 @@ async fn update_each(
         }
         // A `RETURNING` write answers with serialized rows; they are gathered so
         // the statement returns one result set rather than one per row.
-        if collect && response.first() == Some(&2u8) {
+        if list.collect && response.first() == Some(&2u8) {
             returned.extend_from_slice(&response[1..]);
         }
         // What the write changed, not one per key: a row deleted or changed
@@ -14379,8 +14533,7 @@ async fn delete_each(
     table: &str,
     chunk: &[JoinedWrite],
     shared: Option<&str>,
-    returning_text: &str,
-    collect: bool,
+    list: &ReturnedList<'_>,
     returned: &mut Vec<u8>,
     as_joined: bool,
     database: &Arc<Database>,
@@ -14389,7 +14542,7 @@ async fn delete_each(
 ) -> Result<u64, String> {
     let mut deleted = 0u64;
     for write in chunk {
-        let returning_text = write.returning.as_deref().unwrap_or(returning_text);
+        let returning_text = list.of_one(write);
         let key_only = format!("DELETE FROM {} WHERE {}{}", table, write.named, returning_text);
         let with_recheck = match write.rechecked(shared) {
             Some(recheck) => format!("DELETE FROM {} WHERE {} AND ({}){}", table, write.named, recheck, returning_text),
@@ -14399,7 +14552,7 @@ async fn delete_each(
         if response.first() == Some(&3u8) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
         }
-        if collect && response.first() == Some(&2u8) {
+        if list.collect && response.first() == Some(&2u8) {
             returned.extend_from_slice(&response[1..]);
         }
         deleted += affected_by(&response).unwrap_or(0);
@@ -38639,7 +38792,9 @@ async fn execute_with_need_inner(
                     let key = match database.schema_view(&target) {
                         Some(view) => {
                             let schema = view.schema();
-                            let named = identifying_key(schema).map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
+                            let named = identifying_key(schema)
+                                .filter(|k| k.names_every_row(schema))
+                                .map(|k| k.fields.iter().map(|f| f.name.clone()).collect());
                             crate::core::rql::correlated::RowKey::of(&schema.fields, named)
                         }
                         None => return ddl_error(&format!("relation \"{target}\" does not exist")),
