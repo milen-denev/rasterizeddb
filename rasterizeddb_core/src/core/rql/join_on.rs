@@ -111,15 +111,17 @@ pub(crate) fn names_another_item(sql: &str) -> Option<String> {
     None
 }
 
-/// The rewritten statement, or `None` when `sql` has no join operand to
-/// compute or cannot be rewritten faithfully.
-pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+/// [`rewrite_with`] where no column has a collation.
+#[cfg(test)]
+fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     rewrite_with(sql, columns_of, &|_, _| None)
 }
 
-/// [`rewrite_statement`], where a join on a column with a nondeterministic
-/// collation and one compared otherwise is on the keys (or the bytes) of both
-/// (`collation_given::joined_sides`). `strength_of` tells a table's column.
+/// The rewritten statement, or `None` when `sql` has no join operand to
+/// compute or cannot be rewritten faithfully. A join on a column with a
+/// nondeterministic collation and one compared otherwise is on the keys (or
+/// the bytes) of both (`collation_given::joined_sides`). `strength_of` tells a
+/// table's column.
 pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     if !sql.to_ascii_uppercase().contains("JOIN") {
         return None;
@@ -129,6 +131,17 @@ pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: St
         return None;
     }
     rewrite_select(trimmed, columns_of, strength_of)
+}
+
+/// The nondeterministic collation of the column `column` of `table`, if any.
+pub(crate) fn strength_in(
+    database: &crate::core::database::Database,
+    table: &str,
+    column: &str,
+) -> Option<crate::core::rql::collation::Strength> {
+    use crate::core::rql::collation;
+    let view = database.schema_view(table.trim_matches('"'))?;
+    Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -460,13 +473,17 @@ fn may_have_a_value_for_null(side: &str) -> bool {
     })
 }
 
-/// Whether `side` gives an array made of its texts, which compares under
-/// their collation. (An array column has none.)
+/// Whether `side` makes an array of its texts, anywhere in it, and is no
+/// number read from one: it compares under their collation. (An array column
+/// has none.)
 fn makes_an_array(side: &str) -> bool {
-    let side = side.trim_start_matches(['(', ' ']);
-    ["array", "string_to_array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace"]
-        .iter()
-        .any(|word| starts_with_word(side, word))
+    const NUMBERS: [&str; 6] = ["array_length", "array_upper", "array_lower", "array_ndims", "array_position", "cardinality"];
+    const ARRAYS: [&str; 7] =
+        ["array", "string_to_array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace"];
+    !NUMBERS.iter().any(|word| starts_with_word(side, word))
+        && side
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| ARRAYS.iter().any(|w| word.eq_ignore_ascii_case(w)))
 }
 
 /// Whether `side` is an `ARRAY[…]` of columns and constants.
@@ -729,10 +746,17 @@ mod tests {
             "SELECT a.id FROM (SELECT \"id\", \"g\", \"n\", __rdb_ci_keys(ARRAY[a.g, 'x'], '') AS __j0 FROM t a) a \
              JOIN (SELECT \"id\", \"v\", __rdb_ci_keys(ARRAY[b.v, 'X'], '') AS __j1 FROM u b) b ON a.__j0 = b.__j1"
         );
-        for left in ["ARRAY[upper(a.g)] = ARRAY[b.v]", "ARRAY[a.g] || 'x' = ARRAY[b.v]", "string_to_array(a.g, ',') = ARRAY[b.v]"] {
+        for left in [
+            "ARRAY[upper(a.g)] = ARRAY[b.v]",
+            "ARRAY[a.g] || 'x' = ARRAY[b.v]",
+            "a.g || ARRAY[]::text[] = ARRAY[b.v]",
+            "CASE WHEN true THEN ARRAY[a.g] END = ARRAY[b.v]",
+            "string_to_array(a.g, ',') = ARRAY[b.v]",
+        ] {
             assert_eq!(read(left), None, "{left}");
         }
         assert!(read("ARRAY[a.n] = ARRAY[b.id]").unwrap().ends_with("ON a.__j0 = b.__j1"));
+        assert!(read("array_length(ARRAY[a.g], 1) = b.id").unwrap().ends_with("ON a.__j0 = b.id"));
     }
 
     #[test]

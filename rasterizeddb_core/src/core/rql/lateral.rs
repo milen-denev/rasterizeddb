@@ -37,6 +37,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::mvcc::transaction::TxId;
 use crate::core::rql::join::find_keyword;
+use crate::core::rql::join_on;
 
 /// The most distinct outer values an item is run for: each is one run of the
 /// item, so this bounds the statement's work.
@@ -2688,7 +2689,8 @@ pub(crate) async fn materialize(
                 // (With the hidden columns a copy carries: a time column's
                 // 100 ns digit, read by name beside it.)
                 let columns_of = |name: &str| crate::core::rql::cte::relation_labels_carried(name, database);
-                if let Some(joined) = crate::core::rql::join_on::rewrite_statement(&current, &columns_of) {
+                let strength_of = |table: &str, column: &str| join_on::strength_in(database, table, column);
+                if let Some(joined) = join_on::rewrite_with(&current, &columns_of, &strength_of) {
                     current = joined;
                 }
                 // That derived table, materialised now: the next item may
@@ -2864,7 +2866,8 @@ async fn over_several(
     // derived columns (`join_on`), each materialised as the join reads
     // relations only.
     let columns_of = |name: &str| crate::core::rql::cte::relation_labels_carried(name, database);
-    if let Some(joined) = crate::core::rql::join_on::rewrite_statement(&current, &columns_of) {
+    let strength_of = |table: &str, column: &str| join_on::strength_in(database, table, column);
+    if let Some(joined) = join_on::rewrite_with(&current, &columns_of, &strength_of) {
         current = joined;
     }
     for _ in 0..16usize {

@@ -271,6 +271,23 @@ async fn arrays_of_a_case_insensitive_column_are_compared_in_a_where() {
         ("select count(*) from c where array[n] = array['bob']", &["2"]),
         ("select x.id, y.id from c x join c y on x.id = y.id + 2 where array[x.n] = array[y.n] order by 1", &["3,1"]),
         ("select x.id, y.id from c x join c y on array[x.n] = array[y.n] order by 1, 2", &["1,1", "1,3", "2,2", "3,1", "3,3", "4,4"]),
+        ("select x.id, y.id from c x join c y on (array[x.n]) = array[y.n] and x.id < 3 order by 1, 2", &["1,1", "1,3", "2,2"]),
+        ("select x.id, y.id from c x join c y on array[upper(x.n)] = array[y.n] and x.id < 3 order by 1, 2", &["1,1", "1,3", "2,2"]),
+        ("select x.id, y.id from c x join c y on x.n || array[]::text[] = y.n || array[]::text[] and x.id < 3 order by 1, 2", &["1,1", "1,3", "2,2"]),
+        ("select x.id, y.id from c x left join c y on array[x.n, 'a'] = array[y.b, 'A'] order by 1, 2", &["1,1", "1,3", "2,NULL", "3,1", "3,3", "4,4"]),
+        ("with w as (select id, n from c) select x.id, y.id from w x join w y on array[x.n] = array[y.n] and x.id < 3 order by 1, 2", &["1,1", "1,3", "2,2"]),
+        // Beside a `LATERAL` item, which has its own pass over the join.
+        (
+            "select x.id, z.id from c x join lateral (select y.id, y.n as t from c y where y.id = x.id) s on true \
+             join c z on array[s.t] = array[z.b] order by 1, 2",
+            &["1,1", "1,3", "3,1", "3,3", "4,4"],
+        ),
+        (
+            "select x.id, z.id from c x join lateral (select y.id from c y where y.id = x.id) s on true \
+             join c z on array[upper(x.n)] = array[z.n] order by 1, 2",
+            &["1,1", "1,3", "2,2", "3,1", "3,3", "4,4"],
+        ),
+        ("select x.id, (select count(*) from c y join c z on array[y.n] = array[z.n] where z.id = x.id) from c x order by 1", &["1,2", "2,1", "3,2", "4,1"]),
         ("!update c set b = 'hit' where array[n] = array['bob']", &[]),
         ("!delete from c where a @> array[n]", &[]),
         ("select id, b from c order by id", &["3,hit", "4,NULL"]),

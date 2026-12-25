@@ -8667,10 +8667,9 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
 
 /// `join_on` over the tables of `database`.
 pub(crate) fn joined_operands(database: &Database, sql: &str) -> Option<String> {
-    use crate::core::rql::collation;
-    crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
-        let view = database.schema_view(table.trim_matches('"'))?;
-        Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
+    use crate::core::rql::join_on;
+    join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
+        join_on::strength_in(database, table, column)
     })
 }
 
