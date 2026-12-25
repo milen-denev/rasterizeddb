@@ -6541,6 +6541,10 @@ async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
         batch(&mut c, sql).await.unwrap();
         assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), left, "{sql}");
     }
+    // An outer join beside a join in parentheses.
+    batch(&mut c, "INSERT INTO Pl VALUES (2, 1), (2, 2), (3, 1)").await.unwrap();
+    batch(&mut c, "DELETE l FROM (Pl l JOIN Pn ON l.O = Pn.I) LEFT JOIN Pj ON Pj.Id = Pn.I WHERE Pj.Id IS NULL").await.unwrap();
+    assert_eq!(int(&batch(&mut c, "SELECT O * 10 + N FROM Pl ORDER BY 1").await.unwrap()[0]), [11, 31]);
 }
 
 /// A write that names a table of another database is refused: it wrote this
@@ -6577,4 +6581,11 @@ async fn tiberius_a_write_stays_in_its_database() {
     batch(&mut c, "USE [OtherDb]").await.unwrap();
     batch(&mut c, "UPDATE OTHERDB.dbo.Od SET V = 7 WHERE Id = 1").await.unwrap();
     assert_eq!(int(&batch(&mut c, "SELECT V FROM Od ORDER BY Id").await.unwrap()[0]), [7, 2]);
+    // `master` is a database that is there, and a view is no more another's.
+    batch(&mut c, "CREATE VIEW Ov AS SELECT V FROM Od").await.unwrap();
+    for sql in ["UPDATE master.dbo.Od SET V = 1", "ALTER VIEW postgres.dbo.Ov AS SELECT 1 AS V", "DROP VIEW postgres.dbo.Ov"] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(40000), "{sql}: {e}");
+        assert_eq!(int(&batch(&mut c, "SELECT V FROM Ov ORDER BY V").await.unwrap()[0]), [2, 7], "{sql}");
+    }
 }

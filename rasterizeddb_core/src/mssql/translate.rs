@@ -6076,7 +6076,7 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
 /// Refuses a write that names a table of another database (`db.dbo.t`,
 /// `db..t`) or server, as what it writes or what it reads: names are cut to
 /// their last part ([`table_name_at`]), and this database's table of that
-/// name was written. `DROP TABLE` and `ALTER TABLE` too.
+/// name was written. `DROP` and `ALTER` of a table or a view too.
 pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(), TsqlError> {
     let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
     // No name of three parts.
@@ -6106,7 +6106,7 @@ pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(
             targets.push(into + 1);
             sources = with_write::relation_starts(tokens, false);
         }
-        "DROP" | "ALTER" if kw(tokens, 1, "TABLE") || head == "DROP" && kw(tokens, 1, "VIEW") => {
+        "DROP" | "ALTER" if kw(tokens, 1, "TABLE") || kw(tokens, 1, "VIEW") => {
             targets.push(if kw(tokens, 2, "IF") { 4 } else { 2 });
             if head == "DROP" {
                 targets.extend((2..tokens.len()).filter(|&k| tokens[k].is_op(",")).map(|k| k + 1));
@@ -6149,10 +6149,11 @@ pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(
             let server = super::lex::decode_dots(parts[parts.len() - 4]);
             return Err(TsqlError::new(7202, format!("Could not find server '{server}' in sys.servers.")));
         }
-        if resolved(database) == own {
+        let other = resolved(database);
+        if other == own {
             continue;
         }
-        if env.databases().iter().any(|d| fold(d) == fold(database)) {
+        if env.databases().iter().any(|d| fold(d) == other) {
             return Err(TsqlError::unsupported(format!(
                 "a write that names a table of another database ('{0}'): USE {0} first",
                 super::lex::decode_dots(database)
@@ -12652,6 +12653,14 @@ mod tests {
             "DELETE FROM tempdb..#gone WHERE id = 1",
             "INSERT INTO d (id) SELECT object_id FROM other.sys.objects",
             "INSERT INTO d (id) SELECT x.c.value('.', 'int') FROM n CROSS APPLY n.j.nodes('/a') x(c)",
+            // Columns of three parts, and a FROM that names no relation.
+            "UPDATE d SET v = dbo.d.id, w = TRIM('x' FROM dbo.d.w) WHERE dbo.d.v IS DISTINCT FROM dbo.d.id",
+            "INSERT INTO d (id) SELECT dbo.n.i, dbo.n.j FROM dbo.n ORDER BY i, dbo.n.j",
+            // A read writes nothing.
+            "SELECT i FROM other.dbo.n a INNER MERGE JOIN n b ON a.i = b.i",
+            "WITH c AS (SELECT i FROM n) (SELECT i FROM other.dbo.n)",
+            "WITH c AS (SELECT i FROM n) SELECT i FROM other.dbo.n",
+            "DECLARE c CURSOR FOR SELECT s.i FROM n AS s WHERE NOT EXISTS (SELECT 1 FROM other.dbo.d AS t WHERE (t.id = s.i))",
         ] {
             assert!(refuse_other_database(&lex(sql).unwrap(), &e).is_ok(), "{sql}");
         }
@@ -12662,6 +12671,9 @@ mod tests {
             ("UPDATE d SET v = (SELECT MAX(i) FROM other.dbo.n)", 208),
             ("DELETE FROM other.dbo.d", 208),
             ("DELETE other..d WHERE id = 1", 208),
+            ("DELETE TOP (1) PERCENT FROM other..d", 208),
+            ("UPDATE x SET v = 9 FROM n, other.dbo.d AS x WHERE x.id = n.i", 208),
+            ("DELETE x FROM (other.dbo.d x JOIN n ON x.id = n.i)", 208),
             ("DELETE FROM srv.app.dbo.d", 7202),
             ("INSERT INTO other.dbo.d (id) VALUES (1)", 208),
             ("INSERT d (id) SELECT i FROM n, other.dbo.n", 208),
@@ -12672,6 +12684,8 @@ mod tests {
             ("TRUNCATE TABLE other.dbo.d", 208),
             ("DROP TABLE d, other.dbo.d", 208),
             ("ALTER TABLE other.dbo.d ADD w int", 208),
+            ("DROP VIEW other.dbo.v", 208),
+            ("ALTER VIEW other.dbo.v AS SELECT 1 AS x", 208),
         ] {
             assert_eq!(refusal(&e, sql), number, "{sql}");
         }
@@ -12694,6 +12708,10 @@ mod tests {
             (
                 "DELETE a FROM two a LEFT JOIN n ON a.a = n.i WHERE n.v = 1",
                 "deletefromtwowhere(a,b)in(selecta.a,a.bfromtwoaleftjoinnona.a=n.iwheren.v=1)",
+            ),
+            (
+                "DELETE a FROM (d a JOIN n ON a.id = n.i) LEFT JOIN m ON m.a = n.i",
+                "deletefromdwhereidin(selecta.idfrom(dajoinnona.id=n.i)leftjoinmonm.a=n.i)",
             ),
             // Hints and OPTION name no rows.
             ("DELETE FROM d WITH (ROWLOCK) WHERE id = 1", "deletefromdwhere(id=1)"),
