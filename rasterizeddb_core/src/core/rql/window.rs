@@ -954,7 +954,7 @@ fn build(
         if let Some(key) = key.filter(|_| bound.is_number() && dated || bound.is_interval() && !dated) {
             return Err(format!(
                 "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {}",
-                crate::core::value_codec::pg_input_type_name(&key.db_type),
+                key_type_name(key),
                 if bound.is_interval() { "interval" } else { "integer" }
             ));
         }
@@ -982,6 +982,15 @@ fn build(
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
     })
+}
+
+/// The type of a window's key as PostgreSQL names it.
+fn key_type_name(key: &SchemaField) -> String {
+    use crate::core::rql::set_ops::type_display;
+    match key.db_type {
+        DbType::DATETIME if key.without_time_zone => type_display(&DbType::TIMESTAMP),
+        ref ty => type_display(ty),
+    }
 }
 
 /// Parses an expression around one window call — `revenue - LAG(revenue)
@@ -2136,7 +2145,7 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
         ref other => {
             return Err(format!(
                 "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
-                crate::core::value_codec::pg_input_type_name(other)
+                crate::core::rql::set_ops::type_display(other)
             ))
         }
     };
