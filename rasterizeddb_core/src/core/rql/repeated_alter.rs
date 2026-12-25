@@ -320,6 +320,7 @@ pub(crate) async fn holds_a_row(database: &Arc<Database>, table: &str, tx: TxId)
     let said = |e: std::io::Error| e.to_string();
     for holder in database.row_tables_held(table).await.map_err(said)? {
         let _still = holder.compaction_gate.read().await;
+        let _reading = holder.reading().map_err(said)?;
         let seen = holder.visibility_now_for(tx);
         let pointers = holder.io_pointers().map_err(said)?.clone();
         let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(pointers).await.map_err(|e| e.to_string())?;

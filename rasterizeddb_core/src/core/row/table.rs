@@ -3664,8 +3664,8 @@ impl<S: StorageIO> Table<S> {
     }
 
     /// Announces a read of the row file: while the ticket is held, no bytes
-    /// of a version it may have found are given to another row.
-    #[cfg(feature = "columnar")]
+    /// of a version it may have found are given to another row, and the
+    /// outcome of no stamp it may have read is forgotten.
     pub(crate) fn reading(&self) -> std::io::Result<crate::core::vacuum::ReadTicket> {
         Ok(self.data()?.read_guard())
     }
