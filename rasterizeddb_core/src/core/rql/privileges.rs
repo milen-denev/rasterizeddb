@@ -1288,6 +1288,18 @@ pub async fn forget_relation(database: &Arc<Database>, name: &str, tx: Option<Tx
     delete_where(database, &format!("relation = {}", crate::auth::quote(name)), tx).await
 }
 
+/// Held while the rows of a relation called `name` are cleared before it is
+/// made, or its owner is written after: two sessions that make it at once,
+/// each statement by itself, do not take each other's. Not for a statement in
+/// a block, which keeps row locks between the two.
+pub(crate) async fn naming(database: &Database, name: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static NAMING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (database.id, name).hash(&mut hasher);
+    NAMING[(hasher.finish() % 64) as usize].lock().await
+}
+
 /// Sets role attribute `attr` of `role` to `value`, or clears it for
 /// `None` (`auth::ROLE_ATTR_RELATION`).
 pub async fn set_role_attr(database: &Arc<Database>, role: &str, attr: &str, value: Option<String>, tx: Option<TxId>) -> Result<(), String> {

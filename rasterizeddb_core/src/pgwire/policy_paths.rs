@@ -172,14 +172,15 @@ pub(super) async fn run_client_statement(
     }
     // (A superuser's too: a table without an owner is closed to every role it
     // is granted to, or open to all, by its name.)
-    let creating = match state.role_rights() {
+    let mut creating = match state.role_rights() {
         true => Box::pin(privilege_statements::about_to_create(database, state, sql)).await,
         false => None,
     };
     let mut marked = false;
     if let Some(name) = &creating {
         match Box::pin(privilege_statements::before_create(database, state, sql, name)).await {
-            Ok(written) => marked = written,
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
             Err(e) => return Ok(Err(e)),
         }
     }

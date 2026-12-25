@@ -1596,6 +1596,37 @@ async fn a_table_selected_into_a_name_with_a_space_is_its_makers() {
     }
 }
 
+/// A `CREATE` that finds the relation made since it was looked for, or that
+/// a failed block does not run, leaves the catalogue as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_makes_nothing_changes_no_rights() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (a INT)").await;
+    ok(&db, &mut s, "CREATE TABLE __t (a INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO bob").await;
+    let before = privileges::load(&db, None).await.unwrap();
+    act_as(&mut s, Some("bob"));
+    // As if each had been missing a moment ago.
+    for name in ["t", "__t"] {
+        let sql = format!("CREATE TABLE IF NOT EXISTS {name} (a INT)");
+        let done = Box::pin(privilege_statements::before_create(&db, &s.state, &sql, name)).await;
+        assert_eq!(done, Ok(None), "{name}");
+        ok(&db, &mut s, &sql).await;
+    }
+    assert_eq!(privileges::load(&db, None).await.unwrap(), before);
+    ok(&db, &mut s, "BEGIN").await;
+    refused(&db, &mut s, "SELECT a FROM nosuch").await;
+    let e = refused(&db, &mut s, "CREATE TABLE __x (a INT)").await;
+    assert!(e.contains("25P02"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(privileges::load(&db, None).await.unwrap(), before);
+}
+
 /// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
 /// start gives it to the database's owner and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

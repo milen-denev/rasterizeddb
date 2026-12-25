@@ -2870,24 +2870,40 @@ pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionSta
 /// relation gone by now left under the name goes, or its owner and grants
 /// would be the new one's; and a name that takes the marker
 /// (`privileges::mark_asked`) has it before there is a relation to ask about.
-/// Whether the marker was written: [`not_made`] takes it back. An error is
-/// the statement's.
-pub(super) async fn before_create(database: &Arc<Database>, state: &SessionState, stmt: &str, name: &str) -> Result<bool, String> {
-    // The rows under a key are not this relation's.
-    if privileges::is_key(name) {
-        return Ok(false);
+/// Whether the marker was written: [`not_made`] takes it back. `None` when the
+/// statement makes nothing whose owner is to be written. An error is the
+/// statement's.
+pub(super) async fn before_create(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    name: &str,
+) -> Result<Option<bool>, String> {
+    // The rows under a key are not this relation's; and a failed block runs
+    // nothing more.
+    if privileges::is_key(name) || state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(None);
     }
     let read_only = state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only);
     let mark = privileges::takes_mark(name);
     if read_only || !(mark || database.has_table(privileges::ACL_TABLE)) {
-        return Ok(false);
+        return Ok(Some(false));
     }
     // One that is refused changes nothing.
     let into = select_into(stmt);
-    if schema_create_gate(database, state, into.as_deref().unwrap_or(stmt)).await.is_some() {
-        return Ok(false);
+    let made = into.as_deref().unwrap_or(stmt);
+    if refused_elsewhere(database, state, stmt, made).await || schema_create_gate(database, state, made).await.is_some() {
+        return Ok(Some(false));
     }
     let tx = state.current_tx();
+    let _naming = match tx {
+        None => Some(privileges::naming(database, name).await),
+        Some(_) => None,
+    };
+    // Another session may have made it since: the rows are that one's.
+    if relation_exists(database, name, tx).await {
+        return Ok(None);
+    }
     let rows = privileges::load_shared(database, tx).await?;
     // Certified replication: a row may be on this member alone (each derives
     // the first owners for itself), and its DDL never left one.
@@ -2895,21 +2911,52 @@ pub(super) async fn before_create(database: &Arc<Database>, state: &SessionState
     let certified = crate::core::shard::certified::enabled();
     #[cfg(not(feature = "sharding_raft"))]
     let certified = false;
-    if !certified && rows.iter().any(|r| r.relation == name && r.privilege != privileges::ASKED) {
-        let left = format!("relation = {} AND privilege <> {}", crate::auth::quote(name), crate::auth::quote(privileges::ASKED));
+    // (Each by itself: only what was there when the relation was not.)
+    for left in rows.iter().filter(|r| !certified && r.relation == name && r.privilege != privileges::ASKED) {
+        use crate::auth::quote;
+        let left = format!("relation = {} AND grantee = {} AND privilege = {}", quote(name), quote(&left.grantee), quote(&left.privilege));
         privileges::delete_where(database, &left, tx).await?;
     }
     if !mark || rows.iter().any(|r| r.relation == name && r.privilege == privileges::ASKED) {
-        return Ok(false);
+        return Ok(Some(false));
     }
     privileges::mark_asked(database, name, &state.principal.name, tx).await?;
-    Ok(true)
+    Ok(Some(true))
+}
+
+/// Whether the statement path refuses `stmt`, a `CREATE` written out as
+/// `made`, before it asks for privileges: by the operator's deny-list, or on
+/// a follower of the shard's Raft group, whose refusal names the leader.
+async fn refused_elsewhere(database: &Arc<Database>, state: &SessionState, stmt: &str, made: &str) -> bool {
+    use crate::core::policy_hooks;
+    if state.role_rights() && !state.system_catalog && !state.system_statement {
+        let ctx = policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        if policy_hooks::check_statement(&ctx, stmt).is_err() {
+            return true;
+        }
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::statement_barrier(crate::core::sql_scan::after_leading_comments(made)).await.is_err() {
+        return true;
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    let _ = made;
+    false
 }
 
 /// After a `CREATE` of `name` that failed: the marker [`before_create`] wrote
 /// goes. (In a block it goes with the block.)
 pub(super) async fn not_made(database: &Arc<Database>, state: &SessionState, name: &str) {
-    if state.transaction.is_some() || relation_exists(database, name, None).await {
+    if state.transaction.is_some() {
+        return;
+    }
+    let _naming = privileges::naming(database, name).await;
+    if relation_exists(database, name, None).await {
         return;
     }
     let mark = format!("relation = {} AND privilege = {}", crate::auth::quote(name), crate::auth::quote(privileges::ASKED));
@@ -2961,6 +3008,10 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     if privileges::is_key(name) || !relation_exists(database, name, tx).await {
         return;
     }
+    let _naming = match tx {
+        None => Some(privileges::naming(database, name).await),
+        Some(_) => None,
+    };
     let me = state.principal.name.clone();
     let owner = AclRow { relation: name.to_string(), grantee: me.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
     if let Err(e) = privileges::put(database, &owner, tx).await {

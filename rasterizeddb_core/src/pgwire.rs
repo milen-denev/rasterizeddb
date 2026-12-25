@@ -12392,7 +12392,7 @@ where
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
     // A relation this statement creates is owned by its creator.
-    let creating = if state.view_internal {
+    let mut creating = if state.view_internal {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await
@@ -12400,7 +12400,8 @@ where
     let mut marked = false;
     if let Some(name) = &creating {
         match Box::pin(privilege_statements::before_create(database, state, stmt, name)).await {
-            Ok(written) => marked = written,
+            Ok(Some(written)) => marked = written,
+            Ok(None) => creating = None,
             Err(e) => {
                 state.names_resolved = false;
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
