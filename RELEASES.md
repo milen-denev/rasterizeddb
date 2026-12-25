@@ -156,6 +156,14 @@ This release keeps the databases of different customers on one server further ap
 - **Long statements are read in one pass**: a chain of `||`, of `+` and `-` or of `*`, `/` and `%`, a `CASE` with many branches under an aggregate or in an `UPDATE`, a `SELECT` with thousands of parentheses (`VALUES` lists, `OR`s of `AND`s). The time grew with the square of their length. A chain of `||` no longer does so for each row either.
 - `ARRAY[]::int[] || ARRAY[1, 2]::int[]` answered `{}`: the expression was taken for the empty array it begins with.
 
+### Functions, sessions and `DEFERRABLE` keys
+
+- **`CREATE FUNCTION … SET name TO value`, `FROM CURRENT` and `ALTER FUNCTION … SET | RESET`**: a setting holds for the call. `SET search_path = public, pg_temp` keeps a `SECURITY DEFINER` function away from its caller's temporary relations. `pg_proc.proconfig` and `pg_dump` show the settings.
+- **PL/pgSQL has cursors** (`DECLARE c CURSOR (a int) FOR …`, `OPEN`, `FETCH`, `MOVE`, `CLOSE`, `FOR r IN c`, `refcursor` results), labels, `ALIAS FOR`, `#variable_conflict`, parameters written `f.a` and `WHEN query_canceled`. A `LANGUAGE sql` body may be several statements, and DDL.
+- **`DEFERRABLE` works for `UNIQUE` and `PRIMARY KEY`**, with `INITIALLY DEFERRED` and `SET CONSTRAINTS`: `UPDATE t SET id = id + 1` no longer meets its own rows. The word was ignored before. A key declared so by an earlier version stays checked row by row until it is declared again. `ON CONFLICT` and a foreign key cannot name such a key (`55000`), a `CHECK` cannot be `DEFERRABLE` (`0A000`), and a Raft group, hash-partitioned and column-only tables take none (`0A000`).
+- **The sequence of a temporary table's `SERIAL` column has its name**: `nextval('t_id_seq')` and `pg_get_serial_sequence` found none, or the permanent table's of the same name.
+- A function that a `DEFAULT` or a `CHECK` calls reads the session's temporary tables first, as in PostgreSQL. Requests sent at once over one `rastcp/2` connection keep each other's temporary tables.
+
 ### Functions a table calls
 
 - **A `DEFAULT`, a `CHECK`, a generated column and an expression index call their function as it is now.** They kept the body it had when the table was declared, so `CREATE OR REPLACE FUNCTION` changed nothing for them, and a table with a replaced JavaScript function took no writes after a restart. `pg_dump` and the catalogue show the call as you wrote it.

@@ -140,9 +140,8 @@ pub(crate) fn put_off(
     if !deferral.deferrable() {
         return false;
     }
-    if enabled()
-        && let Some(block) = BLOCKS.lock().get_mut(&(database, top))
-        && deferred_in(block, name, deferral)
+    if let Some(block) = BLOCKS.lock().get_mut(&(database, top))
+        && (block.applied || enabled() && deferred_in(block, name, deferral))
     {
         block.pending.keys.insert(value());
         return true;
@@ -158,6 +157,10 @@ struct Block {
     named: HashMap<String, bool>,
     /// Keys noted for COMMIT, each once.
     pending: PutOff,
+    /// It is a transaction of another node that is applied: that node has
+    /// checked its references, and its DEFERRABLE keys are looked at as it
+    /// ends, whenever they were there.
+    applied: bool,
 }
 
 /// Open blocks, by (database, top-level transaction).
@@ -170,6 +173,23 @@ fn key(database: &Database, tx: TxId) -> (u64, TxId) {
 /// A transaction block started: deferred keys may wait for its COMMIT.
 pub fn begin_block(database: &Database, tx: TxId) {
     BLOCKS.lock().entry(key(database, tx)).or_default();
+}
+
+/// `tx` applies a transaction of another node.
+pub(crate) fn begin_applied(database: &Database, tx: TxId) {
+    if any_key() {
+        BLOCKS.lock().insert(key(database, tx), Block { applied: true, ..Default::default() });
+    }
+}
+
+/// Every statement of the transaction `tx` applies was run.
+pub(crate) async fn applied(database: &Arc<Database>, tx: TxId) -> Result<(), String> {
+    if !any_key() {
+        return Ok(());
+    }
+    let put_off = take_pending(database, tx);
+    end_block(database, tx);
+    check_keys(database, tx, put_off.keys.iter()).await
 }
 
 /// The block ended, committed or not: what it noted is forgotten.
@@ -190,7 +210,7 @@ pub fn forget(database_id: u64, tx: TxId) {
 
 /// Whether `fk` waits for COMMIT in `tx` now.
 fn is_deferred(block: &Block, fk: &ForeignKey) -> bool {
-    deferred_in(block, &fk.name, fk.deferral)
+    !block.applied && deferred_in(block, &fk.name, fk.deferral)
 }
 
 fn deferred_in(block: &Block, name: &str, deferral: Deferral) -> bool {

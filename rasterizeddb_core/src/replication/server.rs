@@ -1069,6 +1069,9 @@ async fn apply_one(
         };
         let tx = database.transactions.begin();
         replication.enter_apply(tx, record.origin);
+        if keys_wait {
+            crate::core::rql::deferred_constraints::begin_applied(database, tx);
+        }
         // The apply's lock owner: a named internal owner, its transaction's
         // root, never `FROZEN_TX` (docs/persistent-indexes.md §7 Owner;
         // finding L2). Released after the last durability step, or on any
@@ -1226,6 +1229,13 @@ async fn apply_one(
             }
         }
 
+        if failure.is_none()
+            && let Err(e) = crate::core::rql::deferred_constraints::applied(database, tx).await
+        {
+            transient = lost_a_lock(&e);
+            by_keys = !transient;
+            failure = Some(e);
+        }
         if failure.is_none()
             && let Err(e) = keys_left(database, &mut keys, of_statement, tx).await
         {

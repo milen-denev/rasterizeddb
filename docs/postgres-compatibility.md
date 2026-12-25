@@ -514,7 +514,8 @@ The settings PostgreSQL has for its planner, logging and the like (`work_mem`,
 `enable_seqscan`, `jit`) read as they start there until they are set, and change
 nothing here; `jit` reads `off`.
 `search_path` is reported, not followed: an unqualified name still resolves
-as it always does. A parameter whose value decides how values are read and
+as it always does. (A function's own `SET search_path = public, pg_temp` does
+one thing: temporary relations are read after the permanent ones there.) A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
 `extra_float_digits`, `bytea_output`) reports what this server does, whatever
 a `SET` asked for. `SHOW ALL` lists every setting. At login a client is told
@@ -985,6 +986,23 @@ never an index and never locked. And `CREATE UNIQUE INDEX` is currently swallowe
 with the rest of index DDL, so it establishes **no** constraint: express
 uniqueness as a `UNIQUE` constraint instead. The access path genuinely is
 unnecessary here; the uniqueness is not, and conflating the two is a bug.
+
+## `DEFERRABLE` keys
+
+`UNIQUE` and `PRIMARY KEY` constraints may be `DEFERRABLE [INITIALLY
+DEFERRED]`, and `SET CONSTRAINTS` moves them as it does a foreign key. Such a
+key is checked as the statement ends (`UPDATE t SET id = id + 1` works), or at
+`COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
+`ON CONFLICT` or of a foreign key (55000), and `ALTER TABLE` waits for the end
+of a transaction that has such a check to make (55006). Unlike PostgreSQL,
+`TRUNCATE` and `DROP TABLE` do not wait: the check is of the rows there are at
+`COMMIT`.
+
+Refused (0A000): a `DEFERRABLE` key of a hash-partitioned or a column-only
+table, of a table of a Raft group, and over a case-insensitive column. A key
+that was declared `DEFERRABLE` in 1.2.9 or earlier, where the word was ignored,
+stays checked row by row until it is declared again. An import from PostgreSQL
+makes such keys, and foreign keys, plain ones and says so.
 
 ## Foreign keys
 
@@ -2412,7 +2430,19 @@ source) all run now and are no longer gaps. What is still missing:
   a change to a temporary view.
   - A `SECURITY DEFINER` function does not read a temporary view of its caller
     (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
-    it. Name the permanent relation with its schema in the function.
+    it. Give the function `SET search_path = public, pg_temp`, as PostgreSQL
+    advises, or name the permanent relation with its schema in it.
+  - A function that a policy calls reads the permanent relations, never a
+    temporary one, where PostgreSQL reads the session's: a role could choose
+    the rows it sees by a temporary table of its own. One that a `DEFAULT` or
+    a `CHECK` calls reads the temporary ones first, as in PostgreSQL. It is
+    refused (0A000) where that is a temporary view and the role is no
+    superuser, or where row security holds what it reads.
+  - `nextval`, `currval`, `setval`, `pg_get_serial_sequence` and `SELECT … FROM
+    t_id_seq` find the sequence of a temporary table's `SERIAL` or identity
+    column, before a permanent one of the name. The catalogues do not list it.
+    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change,
+    and `CREATE TEMPORARY SEQUENCE`, is refused (0A000).
   - A temporary table cannot be granted or commented on (`0A000`).
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
@@ -2462,7 +2492,20 @@ source) all run now and are no longer gaps. What is still missing:
   (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
   sends neither with the error),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
-  types the function returns. A function that
+  types the function returns.
+  PL/pgSQL's cursors work as in PostgreSQL: `DECLARE c [NO SCROLL] CURSOR
+  [(a int)] FOR …`, `OPEN` (`FOR EXECUTE … USING` too), `FETCH`, `MOVE`,
+  `CLOSE`, `FOR r IN c(1) LOOP`, `WHERE CURRENT OF c` and a function that
+  returns a `refcursor`. So do labels, `ALIAS FOR`, `#variable_conflict`,
+  parameters written `f.a`, and `WHEN query_canceled`, which takes a statement
+  stopped by its `statement_timeout`, not one stopped by a limit the server
+  holds the session to. Refused (0A000): a cursor over a write with
+  `RETURNING`, a cursor argument that is a row, and an `ALIAS FOR` in a nested
+  block. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
+  `CREATE FUNCTION`, `CREATE PROCEDURE` and `ALTER FUNCTION` take `SET name TO
+  value`, `SET name FROM CURRENT` and `RESET`; the value holds for the call and
+  goes back after it, on an error too. `COST`, `ROWS`, `PARALLEL` and
+  `LEAKPROOF` are taken and change nothing, and are not kept. A function that
   returns a set is called in a `FROM` list, or in a select list, as
   `generate_series` and the engine's others are; one that returns `record`
   needs its column definition list (`f(1) AS r(a int, b text)`). A PL/pgSQL
