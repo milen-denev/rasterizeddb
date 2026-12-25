@@ -153,13 +153,17 @@ fn missing_column(
     }
 }
 
-/// The keys an unnamed index is named after; `None` for one that is only
-/// recorded, which is named where it is (`declared_indexes`).
+/// The keys an unnamed index is named after, those of one that is only
+/// recorded (`declared_indexes`) too.
 fn keys_of(text: &str) -> Option<Vec<String>> {
     if let Some(keys) = crate::core::rql::expression_key::labels(text) {
         return Some(keys);
     }
-    let index = crate::core::index::ddl::parse_create(text)?.ok()?;
+    let Some(index) = crate::core::index::ddl::parse_create(text) else {
+        let recorded = crate::core::rql::declared_indexes::parse_create(text)?;
+        return Some(crate::core::rql::declared_indexes::key_names(&recorded.items));
+    };
+    let index = index.ok()?;
     Some(index.label.map_or(index.columns, |label| vec![label]))
 }
 

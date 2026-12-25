@@ -362,6 +362,11 @@ async fn what_an_index_includes_goes_with_it() {
         ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key", "j_part"]),
         ("alter table j drop column d", &[]),
         ("select indexrelid::regclass from pg_index where indrelid = 'j'::regclass order by indexrelid::regclass::text collate \"C\"", &["j_b_a_key"]),
+        ("create table jn(a int, b int, c int, d text)", &[]),
+        ("create index on jn (b) include (d) where a > 0", &[]),
+        ("create index on jn (b) include (d) where a > 1", &[]),
+        ("create index on jn (b, b) where a > 0", &[]),
+        ("select indexname from pg_indexes where tablename = 'jn' order by indexname collate \"C\"", &["jn_b_b1_idx", "jn_b_d_idx", "jn_b_d_idx1"]),
     ])
     .await;
 }
