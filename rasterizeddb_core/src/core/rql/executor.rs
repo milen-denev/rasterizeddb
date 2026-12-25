@@ -23684,6 +23684,22 @@ fn no_table_notice(name: &str) {
     );
 }
 
+/// Drops `name` when it is a temporary table that a peer's transaction made
+/// here and left as it was given up: the same transaction is tried again, and
+/// no other makes a table of that name.
+fn drop_left_behind<'a>(
+    database: &'a Arc<Database>,
+    name: &'a str,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) && database.has_table(name) {
+            let name = crate::core::rql::views::quote_ident(name);
+            crate::core::rql::cte::drop_temps(database, &[name], tx).await;
+        }
+    })
+}
+
 /// `CREATE TABLE … AS` (`rql::ctas`). The name is checked first, as
 /// PostgreSQL does: an existing one is refused, or with `IF NOT EXISTS` is
 /// success with nothing run. Then `cte::create_table_as` runs the query and
@@ -38269,6 +38285,9 @@ async fn execute_with_need_inner(
                 // locks, memory-backed, reaped at startup).
                 if let Some(reason) = crate::core::rql::cte::reserved_name_refusal(&create_table.table_name) {
                     return ddl_error(&reason);
+                }
+                if database.replication.is_applying(tx) {
+                    drop_left_behind(&database, &create_table.table_name, tx).await;
                 }
                 // ACCESS EXCLUSIVE on the new name and SHARE on each parent it
                 // references, before anything is checked or written (§7; see
