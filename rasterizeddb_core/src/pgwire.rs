@@ -253,6 +253,8 @@ mod transition_table_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod write_answers_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod x1_writes_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_rules_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_paths_tests;

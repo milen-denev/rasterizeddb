@@ -2661,7 +2661,8 @@ source) all run now and are no longer gaps. What is still missing:
   `UPDATE`, a `DELETE` or an `INSERT … SELECT` on a node that replicates by
   statements. Calls nest at most 400 deep (54001).
   A `VOLATILE` function that reads the table its statement writes sees the rows
-  written before its own in `VALUES`, in the list of an `INSERT … SELECT` and in
+  written before its own in `VALUES`, in the list of an `INSERT … SELECT` (of
+  each arm of a `UNION ALL` too, when nothing sorts or cuts the whole) and in
   the `SET` of a write to one table. In a `WHERE`, in `UPDATE … FROM` and in a
   write to a partitioned parent it may see the table as it was when the
   statement began; use a trigger or a loop in PL/pgSQL where that matters.

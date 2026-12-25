@@ -21,8 +21,8 @@ pub(in crate::pgwire) struct LaterCalls {
     /// What an `UPDATE` sets a column to.
     pub(in crate::pgwire) set: Vec<(String, String)>,
     pub(in crate::pgwire) returning: Option<String>,
-    /// Values of an `INSERT`: which tuple of its `VALUES` (0 for a query), and
-    /// which value of that.
+    /// Values of an `INSERT`: which tuple of its `VALUES`, or which arm of its
+    /// query ([`arms_of`]), and which value of that.
     pub(in crate::pgwire) values: Vec<((usize, usize), String)>,
 }
 
@@ -107,12 +107,70 @@ fn plain_query(source: &str) -> Option<(&str, &str, &str)> {
     Some((&source[list_at..from], source[reads_at..end].trim(), &source[from..]))
 }
 
-/// The list of the query that gives the rows of the `INSERT` `head`, where
-/// that is a plain one with no aggregate, which makes one row of all.
-pub(super) fn list_of_insert(head: &str) -> Option<&str> {
+/// The queries whose rows `source`, that of an `INSERT`, gives one after
+/// another: itself, or the arms of its `UNION ALL`s. `None` where all of the
+/// rows are there before the first is given: those of a set operation that
+/// compares them, or of one that is sorted.
+fn arms_of(source: &str) -> Option<Vec<&str>> {
+    let mut source = source.trim();
+    while source.starts_with('(') && crate::core::sql_scan::matching_close(source, 0) == Some(source.len() - 1) {
+        source = source[1..source.len() - 1].trim();
+    }
+    if find_keyword(source, "UNION", 0).is_none() {
+        return Some(vec![source]);
+    }
+    if !(source.starts_with('(') || starts_with_keyword(source, "SELECT"))
+        || ["INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(source, w, 0).is_some())
+    {
+        return None;
+    }
+    let (mut arms, mut rest) = (Vec::new(), source);
+    while let Some(at) = find_keyword(rest, "UNION", 0) {
+        let after = rest[at + "UNION".len()..].trim_start();
+        if !starts_with_keyword(after, "ALL") {
+            return None;
+        }
+        arms.extend(arms_of(&rest[..at])?);
+        rest = &after["ALL".len()..];
+    }
+    // What sorts or cuts the rows of all, behind the last.
+    let last = rest.trim();
+    if ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|w| find_keyword(last, w, 0).is_some()) {
+        return None;
+    }
+    arms.extend(arms_of(last)?);
+    Some(arms)
+}
+
+/// [`plain_query`] of one of `arms`, which beside others may read nothing.
+fn plain_arm<'a>(arm: &'a str, arms: usize) -> Option<(&'a str, &'a str, &'a str)> {
+    if arms < 2 || !starts_with_keyword(arm, "SELECT") || find_keyword(arm, "FROM", 0).is_some() {
+        return plain_query(arm);
+    }
+    let list_at = "SELECT".len();
+    if ["DISTINCT", "ALL"].iter().any(|w| starts_with_keyword(arm[list_at..].trim_start(), w))
+        || ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|w| find_keyword(arm, w, 0).is_some())
+    {
+        return None;
+    }
+    let end = find_keyword(arm, "WHERE", list_at).unwrap_or(arm.len());
+    Some((&arm[list_at..end], "", &arm[end..]))
+}
+
+/// The list of each query that gives rows of the `INSERT` `head`, where those
+/// are plain ones with no aggregate, which makes one row of all.
+pub(super) fn lists_of_insert(head: &str) -> Option<Vec<&str>> {
     let (_, source) = crate::core::rql::lexer_ir::insert_select_source(head)?;
-    let (list, ..) = plain_query(source.trim_start())?;
-    (!split_top_level(list, b',').iter().any(|item| of_one_row(item))).then_some(list)
+    let arms = arms_of(source)?;
+    let mut lists = Vec::with_capacity(arms.len());
+    for &arm in &arms {
+        let (list, ..) = plain_arm(arm, arms.len())?;
+        if split_top_level(list, b',').iter().any(|item| of_one_row(item)) {
+            return None;
+        }
+        lists.push(list);
+    }
+    Some(lists)
 }
 
 /// `item` without the queries it asks, whose aggregates are their own.
@@ -272,7 +330,7 @@ impl LaterCalls {
             }
             // (Each row of `VALUES` is a statement to a partition, where the
             // rest is to read as of this one's start.)
-            if parent && list_of_insert(head).is_none() && (asks(&made) || !functions::called_routines(database, &made).is_empty()) {
+            if parent && lists_of_insert(head).is_none() && (asks(&made) || !functions::called_routines(database, &made).is_empty()) {
                 made = head.trim_end().to_string();
                 later.values.clear();
             }
@@ -340,8 +398,8 @@ impl LaterCalls {
     ) -> String {
         let plain = || head.trim_end().to_string();
         // Where each list of values stands in `head`.
-        let lists: Vec<&str> = match list_of_insert(head) {
-            Some(list) => vec![list],
+        let lists: Vec<&str> = match lists_of_insert(head) {
+            Some(lists) => lists,
             None => {
                 let Some(at) = find_keyword(head, "VALUES", 0) else { return plain() };
                 let mut lists = Vec::new();
@@ -388,15 +446,21 @@ impl LaterCalls {
         if self.values.is_empty() {
             return None;
         }
-        let (list, ..) = plain_query(source)?;
+        let arms = arms_of(source)?;
         let (mut out, mut copied) = (String::new(), 0usize);
-        for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
-            let Some(value) = self.value((0, at)) else { continue };
-            let (null, _) = crate::core::rql::lexer_query::split_alias(item.trim());
-            let start = null.as_ptr() as usize - source.as_ptr() as usize;
-            out.push_str(&source[copied..start]);
-            out.push_str(value);
-            copied = start + null.len();
+        for (number, arm) in arms.iter().enumerate() {
+            if !self.values.iter().any(|((of, _), _)| *of == number) {
+                continue;
+            }
+            let (list, ..) = plain_arm(arm, arms.len())?;
+            for (at, item) in split_top_level(list, b',').into_iter().enumerate() {
+                let Some(value) = self.value((number, at)) else { continue };
+                let (null, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+                let start = null.as_ptr() as usize - source.as_ptr() as usize;
+                out.push_str(&source[copied..start]);
+                out.push_str(value);
+                copied = start + null.len();
+            }
         }
         out.push_str(&source[copied..]);
         Some(out)
@@ -420,16 +484,120 @@ pub(in crate::pgwire) async fn rows_with_calls(
     piece: &(dyn Fn(usize, &Option<String>, u32) -> String + Send + Sync),
 ) -> io::Result<Result<Option<Vec<Vec<String>>>, Failure>> {
     let source = source.trim().trim_end_matches(';').trim_end();
-    let Some((list, joined, rest)) = plain_query(source) else { return Ok(Ok(None)) };
+    let Some(arms) = arms_of(source) else { return Ok(Ok(None)) };
+    let several = arms.len();
+    // (Its clause is read for each of them.)
+    if several > 1 && crate::core::sql_scan::may_answer_anew(with) {
+        return Ok(Ok(None));
+    }
+    let read = Box::pin(async {
+        let mut all: Vec<OfArm> = Vec::with_capacity(several);
+        for (number, arm) in arms.into_iter().enumerate() {
+            match Box::pin(rows_of_arm(database, &mut *state, with, arm, (number, several), later, asked, as_caller, piece)).await? {
+                Ok(Some(rows)) => all.push(rows),
+                Ok(None) => return Ok(Ok(None)),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok::<_, io::Error>(Ok(Some(all)))
+    });
+    // All of them at one moment.
+    use crate::core::rql::statement_snapshot as snapshot;
+    let read = match several > 1 && with.is_empty() && !snapshot::in_scope() {
+        true => snapshot::scope(read).await?,
+        false => read.await?,
+    };
+    let all = match read {
+        Ok(Some(all)) => all,
+        Ok(None) => return Ok(Ok(None)),
+        Err(e) => return Ok(Err(e)),
+    };
+    if several > 1 {
+        // Each is written as its own arm gives it, which is what the query
+        // gives while a column is of one type in all of them, or a whole
+        // number or a decimal in each.
+        let width = all.first().map_or(0, |arm| arm.types.len());
+        let called = all.iter().any(|arm| arm.types.iter().any(Result::is_err));
+        if !called || all.iter().any(|arm| arm.types.len() != width) {
+            return Ok(Ok(None));
+        }
+        for at in 0..width {
+            let of = |arm: &OfArm| arm.types.get(at).and_then(|told| told.as_ref().ok()).copied();
+            let first = all.first().and_then(of);
+            if all.iter().all(|arm| of(arm) == first) {
+                continue;
+            }
+            for arm in &all {
+                let decimal = match arm.types.get(at) {
+                    Some(Ok(oid)) => is_decimal(*oid),
+                    Some(Err(call)) => gives_a_decimal(database, state, with, call).await?,
+                    None => false,
+                };
+                if !decimal {
+                    return Ok(Ok(None));
+                }
+            }
+        }
+    }
+    Ok(Ok(Some(all.into_iter().flat_map(|arm| arm.rows).collect())))
+}
+
+/// The rows of one query of an `INSERT`, and the type of each column, or what
+/// is worked out for it at each row's turn, with the `FROM` it is over.
+struct OfArm {
+    rows: Vec<Vec<String>>,
+    types: Vec<Result<u32, String>>,
+}
+
+fn is_decimal(oid: u32) -> bool {
+    matches!(oid, 20 | 21 | 23 | 1700)
+}
+
+/// Whether `call`, a value with its `FROM`, is a whole number or a decimal.
+/// It is not run to be asked: a function says what it returns.
+async fn gives_a_decimal(database: &Arc<Database>, state: &mut SessionState, with: &str, call: &str) -> io::Result<bool> {
+    use crate::core::rql::functions;
+    let names = functions::called_routines(database, call);
+    if names.is_empty() {
+        let told = Box::pin(query_resolved(database, state, &format!("{with}SELECT {call} WHERE FALSE"))).await?;
+        return Ok(told.is_ok_and(|told| told.types.first().is_some_and(|oid| is_decimal(*oid))));
+    }
+    if call.contains(['\'', '|', ':']) || contains_ignore_ascii_case(call, b"cast") {
+        return Ok(false);
+    }
+    for name in names {
+        let loaded = Box::pin(functions::load(database, Some(&name), state.current_tx())).await.unwrap_or_default();
+        let whole = |of: &str| ["smallint", "integer", "int", "bigint", "numeric", "int2", "int4", "int8"].iter().any(|t| of.trim().eq_ignore_ascii_case(t));
+        if loaded.is_empty() || !loaded.iter().all(|routine| whole(&routine.return_type)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`rows_with_calls`] of `source`, which is the arm `number` of `several`.
+#[allow(clippy::too_many_arguments)]
+async fn rows_of_arm(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    source: &str,
+    (number, several): (usize, usize),
+    later: Option<&LaterCalls>,
+    asked: bool,
+    as_caller: bool,
+    piece: &(dyn Fn(usize, &Option<String>, u32) -> String + Send + Sync),
+) -> io::Result<Result<Option<OfArm>, Failure>> {
+    let Some((list, joined, rest)) = plain_arm(source, several) else { return Ok(Ok(None)) };
     let written: Vec<&str> = split_top_level(list, b',').into_iter().map(str::trim).collect();
     let items: Vec<(&str, Option<String>)> = written.iter().map(|item| crate::core::rql::lexer_query::split_alias(item)).collect();
     let calls: Vec<Option<&str>> = items
         .iter()
         .enumerate()
-        .map(|(at, (item, _))| later.and_then(|l| l.value((0, at))).or_else(|| (asked && asks(item)).then_some(*item)))
+        .map(|(at, (item, _))| later.and_then(|l| l.value((number, at))).or_else(|| (asked && asks(item)).then_some(*item)))
         .collect();
     let stars: Vec<usize> = items.iter().enumerate().filter(|(_, (item, _))| *item == "*" || item.ends_with(".*")).map(|(at, _)| at).collect();
-    if calls.iter().all(Option::is_none)
+    if (several < 2 && calls.iter().all(Option::is_none))
         || stars.len() > 1
         || calls.iter().flatten().any(|call| asks_a_window(call) || of_one_row(call))
         || items.iter().any(|(item, _)| of_one_row(item))
@@ -451,10 +619,13 @@ pub(in crate::pgwire) async fn rows_with_calls(
         }
     }
     let called = calls.iter().flatten().copied().collect::<Vec<_>>().join(", ");
-    let beside = match Box::pin(returned_beside(database, state, with, joined, joined, &called, "", &[])).await? {
-        Ok(Some(beside)) => beside,
-        Ok(None) => return Ok(Ok(None)),
-        Err(e) => return Ok(Err(e)),
+    let beside = match joined.is_empty() || called.is_empty() {
+        true => Vec::new(),
+        false => match Box::pin(returned_beside(database, state, with, joined, joined, &called, "", &[])).await? {
+            Ok(Some(beside)) => beside,
+            Ok(None) => return Ok(Ok(None)),
+            Err(e) => return Ok(Err(e)),
+        },
     };
     // (A column a join has once is not one of either side.)
     if !beside.is_empty() && merged_by(joined) != Merged::None {
@@ -479,6 +650,16 @@ pub(in crate::pgwire) async fn rows_with_calls(
     let beside_at = found.types.len().saturating_sub(beside.iter().map(|b| b.columns.len()).sum::<usize>());
     // How many columns the `*` has.
     let starred = (beside_at + 1).saturating_sub(items.len());
+    let from = if joined.is_empty() { String::new() } else { format!(" FROM {joined}") };
+    let mut types: Vec<Result<u32, String>> = Vec::with_capacity(beside_at);
+    for (item, call) in calls.iter().enumerate() {
+        for _ in 0..if stars.contains(&item) { starred } else { 1 } {
+            types.push(match call {
+                Some(call) => Err(format!("({call}){from}")),
+                None => Ok(found.types.get(types.len()).copied().unwrap_or(0)),
+            });
+        }
+    }
     let mut rows = Vec::with_capacity(found.rows.len());
     for row in found.rows {
         let mut tuple: Vec<String> = Vec::with_capacity(beside_at);
@@ -500,7 +681,7 @@ pub(in crate::pgwire) async fn rows_with_calls(
         }
         rows.push(tuple);
     }
-    Ok(Ok(Some(rows)))
+    Ok(Ok(Some(OfArm { rows, types })))
 }
 
 /// A value of an `UPDATE`'s `SET` list, or its condition, worked out for each

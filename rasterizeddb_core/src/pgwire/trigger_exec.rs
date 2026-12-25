@@ -6655,7 +6655,9 @@ async fn tuples_of_insert(
         let alias = rest["AS".len()..].trim_start();
         rest = alias[past(alias)..].trim_start();
     }
-    let (columns, source) = if rest.starts_with('(') && !crate::core::sql_scan::starts_with_keyword(rest[1..].trim_start(), "SELECT") {
+    // (`((SELECT …) UNION ALL …)` is a query too.)
+    let within = rest.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let (columns, source) = if rest.starts_with('(') && !crate::core::sql_scan::starts_with_keyword(within, "SELECT") {
         let close = crate::core::sql_scan::matching_close(rest, 0).unwrap_or(rest.len() - 1);
         let columns: Vec<String> = crate::core::sql_scan::split_top_level(&rest[1..close], b',')
             .into_iter()
@@ -6774,7 +6776,11 @@ async fn tuples_of_insert(
     };
     if in_turn {
         let cast = |at: usize| columns.get(at).and_then(|c| field(fields, c)).and_then(cast_of);
-        let piece = |at: usize, value: &Option<String>, _: u32| literal(value, cast(at));
+        // (From its own type, whose assignment rounds a fraction.)
+        let piece = |at: usize, value: &Option<String>, oid: u32| match cast(at) {
+            Some("smallint" | "integer" | "bigint") if matches!(oid, 700 | 701 | 1700) => literal(value, cast_of_oid(oid)),
+            cast => literal(value, cast),
+        };
         let read = Box::pin(later_calls::rows_with_calls(database, state, with, source, later, one_by_one, as_caller, &piece));
         match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
             Ok(None) => {}
