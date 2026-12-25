@@ -43,6 +43,7 @@ mod column_origins;
 mod type_resolver;
 mod error_position;
 mod told_keys;
+mod index_statements;
 mod undefined_names;
 mod type_statements;
 mod routine_statements;
@@ -311,6 +312,8 @@ mod r13_forms_tests;
 mod r14_names_tests;
 #[cfg(test)]
 mod r15_tempview_tests;
+#[cfg(test)]
+mod schema_statement_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
 mod fixed_rows;
@@ -15663,8 +15666,16 @@ where
             Ok(parts) => parts,
             Err(message) => return fail_statement(state, stream, "42601", &message).await,
         };
+        let (from, to, temporary) = match Box::pin(index_statements::renamed(database, state, from, to)).await {
+            Ok(names) => names,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        };
         let mut table: Option<String> = None;
         database.each_schema(|name, schema| {
+            // (One of a name the session gives its own tables' too is theirs.)
+            if name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) != temporary {
+                return;
+            }
             // A declared index, a key's, the primary key's, or the one a
             // UNIQUE column carries under its table's and its own name.
             let holds = schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(&from))
@@ -16422,6 +16433,21 @@ where
     {
         return Ok(());
     }
+    // The name an index written without one gets, and what takes no index:
+    // before a parent's is carried to its partitions.
+    let index_named;
+    let stmt = if index_statements::is_create(stmt) {
+        match Box::pin(index_statements::as_meant(database, state, stmt)).await {
+            Ok(Some(text)) => {
+                index_named = text;
+                index_named.as_str()
+            }
+            Ok(None) => stmt,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        stmt
+    };
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
