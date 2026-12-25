@@ -700,6 +700,7 @@ fn read_call(
     toks: &[Tok<'_>],
     spans: &[std::ops::Range<usize>],
     relations: &[String],
+    labels: &[(String, String)],
     several: bool,
     args: &[std::ops::Range<usize>],
 ) -> Result<Call, String> {
@@ -757,7 +758,17 @@ fn read_call(
         }
         let Some(Tok::Word { text: name, quoted }) = toks.get(arg.end - 1) else { unreachable!() };
         let name = lock_set::word_text(name, *quoted);
-        let Some((decl, ids)) = resolve(database, relations, &name) else {
+        // `d.body` is of the relation that goes by `d`, whichever of the
+        // others has a column of the name. One this statement does not name
+        // so (a derived table's label) is looked for among them all.
+        let labelled: Vec<String> = match arg.len().checked_sub(3).map(|_| &toks[arg.end - 3]) {
+            Some(Tok::Word { text, quoted }) => {
+                let label = lock_set::column_key(text, *quoted);
+                labels.iter().filter(|(l, _)| l.eq_ignore_ascii_case(&label)).map(|(_, relation)| relation.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let Some((decl, ids)) = resolve(database, &labelled, &name).or_else(|| resolve(database, relations, &name)) else {
             return Err(format!("search: column \"{name}\" is not a search_text column"));
         };
         columns.push((written.to_string(), decl));
@@ -842,8 +853,14 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     if !super::enabled() {
         return None;
     }
-    let mut relations: Vec<String> =
-        lock_set::relation_references(sql).into_iter().map(|r| crate::core::sql_scan::bare_name(&r.name)).collect();
+    let refs = lock_set::relation_references(sql);
+    let mut relations: Vec<String> = refs.iter().map(|r| crate::core::sql_scan::bare_name(&r.name)).collect();
+    // Each relation by the name its columns go by.
+    let labels: Vec<(String, String)> = refs
+        .iter()
+        .zip(&relations)
+        .map(|(r, name)| (lock_set::label_of(&toks, spans.partition_point(|s| s.start < r.span.end), name), name.clone()))
+        .collect();
     let several = relations.len() > 1;
     relations.dedup();
     // A statement that names no table with a search column is not this
@@ -860,7 +877,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     let searches: Vec<&(usize, usize, Vec<std::ops::Range<usize>>, usize)> = calls.iter().filter(|c| c.0 == 0).collect();
     // The call the argument-less functions speak of: the statement's one.
     let the_call: Result<Call, String> = match searches.as_slice() {
-        [one] => read_call(database, sql, &toks, &spans, &relations, several, &one.2),
+        [one] => read_call(database, sql, &toks, &spans, &relations, &labels, several, &one.2),
         [] => Err("there is no search(...) in the statement for this function to speak of".to_string()),
         _ => Err("a statement with more than one search(...) cannot use search_score(), search_highlight() or search_snippet()".to_string()),
     };
@@ -871,7 +888,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
         let replacement = match function {
             0 => {
                 let call = if searches.len() == 1 { the_call.as_ref().map(|c| c.row_arguments()).map_err(Clone::clone) } else {
-                    read_call(database, sql, &toks, &spans, &relations, several, args).map(|c| c.row_arguments())
+                    read_call(database, sql, &toks, &spans, &relations, &labels, several, args).map(|c| c.row_arguments())
                 };
                 match call {
                     Ok(arguments) => format!("({}({arguments}) = TRUE)", super::MATCH_FUNCTION),
@@ -1474,7 +1491,8 @@ pub(crate) fn unmeasured(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<u
 /// `sql`, a rewritten statement that searches the partitioned table
 /// `parent`, with each search's lexicons those of `partitions`: the parent
 /// holds no row, so its own have no word, and a search asked with them
-/// corrected no typing error and completed no word.
+/// corrected no typing error and completed no word. A column whose lexicons
+/// are not the parent's own is another table's, joined to it, and keeps them.
 pub(crate) fn with_lexicons_of(database: &Database, sql: &str, parent: &str, partitions: &[&str]) -> Option<String> {
     if !sql.contains(super::MATCH_FUNCTION) && !sql.contains(super::SCORE_FUNCTION) {
         return None;
@@ -1502,28 +1520,27 @@ pub(crate) fn with_lexicons_of(database: &Database, sql: &str, parent: &str, par
         }
         let Some(mut options) = unquoted_literal(was).and_then(|o| Options::decode(&o)) else { continue };
         let mut i = 2;
-        let mut own = true;
         for column in &mut options.columns {
             let name = args.get(i).and_then(|arg| match &toks[arg.end - 1] {
                 Tok::Word { text, quoted } => Some(lock_set::word_text(text, *quoted)),
                 _ => None,
             });
-            let Some(decl) = name.and_then(|name| decls.iter().find(|d| d.column.eq_ignore_ascii_case(&name))) else {
-                own = false;
-                break;
-            };
-            column.lexicons = partitions
-                .iter()
-                .filter_map(|p| resolve(database, &[p.to_string()], &decl.column))
-                .flat_map(|(_, ids)| ids)
-                .collect();
+            if let Some(decl) = name.and_then(|name| decls.iter().find(|d| d.column.eq_ignore_ascii_case(&name)))
+                && (column.lexicons.is_empty() || resolve(database, &[parent.to_string()], &decl.column).is_some_and(|(_, own)| own == column.lexicons))
+            {
+                column.lexicons = partitions
+                    .iter()
+                    .filter_map(|p| resolve(database, &[p.to_string()], &decl.column))
+                    .flat_map(|(_, ids)| ids)
+                    .collect();
+            }
             i += if column.semantic { 3 } else { 2 };
         }
-        if own {
-            renamed.push((was.to_string(), crate::core::value_codec::quote_sql(&options.encode())));
+        let is = crate::core::value_codec::quote_sql(&options.encode());
+        if is != was {
+            renamed.push((was.to_string(), is));
         }
     }
-    renamed.retain(|(was, is)| was != is);
     if renamed.is_empty() {
         return None;
     }

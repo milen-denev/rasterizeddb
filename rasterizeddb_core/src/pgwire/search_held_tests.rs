@@ -397,6 +397,39 @@ async fn a_partitioned_table_is_searched() {
     }
 }
 
+/// A search of one of two joined tables corrects and completes its words
+/// with that table's, whichever of the two is partitioned or named first.
+///
+/// Mutation: `with_lexicons_of` not asking whose lexicons a column has;
+/// `labels` left out of `read_call`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_joined_to_a_partitioned_one_is_searched_by_its_own_words() {
+    let db = db().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE docs (id int PRIMARY KEY, body search_text('simple'))",
+            "INSERT INTO docs VALUES (1, 'password reset'), (2, 'nothing')",
+            "CREATE TABLE ev (id int NOT NULL, body search_text('simple'), PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+            "CREATE TABLE ev1 PARTITION OF ev FOR VALUES FROM (0) TO (100)",
+            "INSERT INTO ev VALUES (1, 'other words'), (2, 'an invoice')",
+        ],
+    )
+    .await;
+    for from in ["docs d JOIN ev e ON e.id = d.id", "ev e JOIN docs d ON e.id = d.id"] {
+        for text in ["password", "pasword", "passw"] {
+            let sql = format!("SELECT d.id FROM {from} WHERE search(d.body, '{text}')");
+            assert_eq!(found(&db, &mut s, &sql).await, ["1"], "{sql}");
+        }
+        for text in ["invoice", "invioce", "invo"] {
+            let sql = format!("SELECT e.id FROM {from} WHERE search(e.body, '{text}')");
+            assert_eq!(found(&db, &mut s, &sql).await, ["2"], "{sql}");
+        }
+    }
+}
+
 // -------------------------------------------------------------- by meaning
 
 /// A vector whose cosine to the first axis is `near`, the rest of it along
