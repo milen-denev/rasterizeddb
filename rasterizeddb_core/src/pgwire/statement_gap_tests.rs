@@ -311,3 +311,46 @@ async fn a_star_without_rows_is_counted_in_a_set_operation() {
     ])
     .await;
 }
+
+/// Breaks when a `RANGE` frame's offset with a fraction, or over a time or an
+/// interval, is refused, or reaches other rows than PostgreSQL's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_frame_takes_the_offsets_of_its_key() {
+    let of = |key: &str, frame: &str| format!("SELECT string_agg(c::text, ' ' ORDER BY id) FROM (SELECT id, count(*) OVER (ORDER BY {key} {frame}) AS c FROM fr) q");
+    let refused = |key: &str, by: &str| {
+        format!("!0A000 RANGE with offset PRECEDING/FOLLOWING is not supported for column type {key} and offset type {by}")
+    };
+    let invalid = "!22013 invalid preceding or following size in window function".to_string();
+    let same = |s: &str| s.to_string();
+    let mut steps = vec![
+        (same("CREATE TABLE fr (id int, v numeric, f float8, d date, tt time, iv interval)"), String::new()),
+        (
+            same(
+                "INSERT INTO fr VALUES (1, 1.5, 1.5, '2026-01-01', '10:00', '1 day'), (2, 2.5, 2.25, '2026-01-02', '11:00', '2 day'), \
+                 (3, 3.75, 4, '2026-01-05', '14:00', '5 day'), (4, 4, 4.5, '2026-01-06', '15:30', '6 day')",
+            ),
+            String::new(),
+        ),
+    ];
+    for (key, frame, expected) in [
+        ("v", "RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW", same("1 2 2 3")),
+        ("v", "RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING", same("1 1 2 2")),
+        ("v DESC", "RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW", same("2 3 2 1")),
+        ("v", "RANGE BETWEEN 1 + 0.5 PRECEDING AND CURRENT ROW", same("1 2 2 3")),
+        ("v", "RANGE BETWEEN 1.5::numeric PRECEDING AND CURRENT ROW", same("1 2 2 3")),
+        ("v", "ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW", same("1 2 3 3")),
+        ("v", "GROUPS BETWEEN 1.5 PRECEDING AND CURRENT ROW", same("1 2 3 3")),
+        ("f", "RANGE BETWEEN 1 PRECEDING AND 0.75 FOLLOWING", same("2 2 2 2")),
+        ("f", "RANGE BETWEEN '1.5' PRECEDING AND CURRENT ROW", same("1 2 1 2")),
+        ("tt", "RANGE BETWEEN interval '1 hour' PRECEDING AND CURRENT ROW", same("1 2 1 1")),
+        ("iv", "RANGE BETWEEN interval '1 day' PRECEDING AND CURRENT ROW", same("1 2 1 2")),
+        ("v", "RANGE BETWEEN -1.5 PRECEDING AND CURRENT ROW", invalid),
+        ("v", "RANGE BETWEEN NULL PRECEDING AND CURRENT ROW", same("!22004 frame starting offset must not be null")),
+        ("id", "RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW", refused("integer", "numeric")),
+        ("v", "RANGE BETWEEN 1.5::float8 PRECEDING AND CURRENT ROW", refused("numeric", "double precision")),
+        ("d", "RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", refused("date", "integer")),
+    ] {
+        steps.push((of(key, frame), expected));
+    }
+    in_order(&steps.iter().map(|(sql, expected)| (sql.as_str(), expected.as_str())).collect::<Vec<_>>()).await;
+}
