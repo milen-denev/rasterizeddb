@@ -469,9 +469,44 @@ fn renamed_view_column(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: 
     }
 }
 
+/// `query`, which shows the columns `shown`, with `names` as the aliases of
+/// its own list; `None` where it is anything but one plain `SELECT … FROM …
+/// WHERE …`. PostgreSQL writes through such a view and through none over a
+/// query in its `FROM`: the dump of one `WITH CHECK OPTION` was refused there.
+pub fn named_in_place(query: &str, shown: &[String], names: &[String]) -> Option<String> {
+    use super::whole_rows::{Kind, Text};
+    const OTHERS: &[&str] =
+        &["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO"];
+    let text = Text::new(query)?;
+    let end = text.t.len();
+    if !text.is(0, "SELECT") || text.is_any(1, &["DISTINCT", "ALL"]) || text.find(1, end, OTHERS).is_some() {
+        return None;
+    }
+    let from = text.find(1, end, &["FROM"])?;
+    let items = text.split(1, from);
+    if items.len() != shown.len() || items.len() != names.len() {
+        return None;
+    }
+    let mut list = Vec::with_capacity(items.len());
+    for ((lo, hi), (old, new)) in items.into_iter().zip(shown.iter().zip(names)) {
+        if lo >= hi || text.kind(hi - 1) == Some(Kind::Star) {
+            return None;
+        }
+        let (item, alias) = super::lexer_query::split_alias(text.span(lo, hi));
+        // (Read otherwise than the query itself was: left whole.)
+        let called = alias.unwrap_or_else(|| super::join::pg_column_name(item));
+        if !crate::core::sql_scan::shown_capitals(&called).eq_ignore_ascii_case(super::cte::unnumbered(old)) {
+            return None;
+        }
+        list.push(format!("{} AS {}", item.trim(), quote_ident(new)));
+    }
+    Some(format!("SELECT {} {}", list.join(", "), text.span(from, end)))
+}
+
 /// `definition`, a view's query with the columns `shown`, with its columns
-/// called `names`: an outer select over it, as `CREATE VIEW v (names)` writes
-/// one, or the names of the one it has already.
+/// called `names`: in its own list ([`named_in_place`]), or by an outer select
+/// over it, as `CREATE VIEW v (names)` writes one, or the names of the one it
+/// has already.
 pub fn with_columns_named(definition: &str, shown: &[String], names: &[String]) -> String {
     let written = || -> Option<String> {
         const HEAD: &str = "SELECT __v.";
@@ -495,7 +530,7 @@ pub fn with_columns_named(definition: &str, shown: &[String], names: &[String]) 
             .collect();
         Some(format!("SELECT {} FROM ({query}", items?.join(", ")))
     };
-    written().unwrap_or_else(|| {
+    written().or_else(|| named_in_place(definition, shown, names)).unwrap_or_else(|| {
         let items: Vec<String> =
             shown.iter().zip(names).map(|(old, new)| format!("__v.{} AS {}", quote_ident(old), quote_ident(new))).collect();
         super::item_names::with_unnamed(format!("SELECT {} FROM ({definition}) AS __v", items.join(", ")))
@@ -2243,11 +2278,30 @@ mod tests {
         assert_eq!(parse_view_statement("ALTER VIEW v RENAME COLUMN a").unwrap().unwrap_err().0, "42601");
         let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let once = with_columns_named("SELECT a, 1 AS b FROM t", &columns(&["a", "b"]), &columns(&["a", "c"]));
-        assert_eq!(once, "SELECT __v.\"a\" AS \"a\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v");
+        assert_eq!(once, "SELECT a AS \"a\", 1 AS \"c\" FROM t");
+        let again = with_columns_named(&once, &columns(&["a", "c"]), &columns(&["d", "c"]));
+        assert_eq!(again, "SELECT a AS \"d\", 1 AS \"c\" FROM t");
+        // One of another form is read by an outer select.
+        let once = with_columns_named("SELECT a, 1 AS b FROM t LIMIT 1", &columns(&["a", "b"]), &columns(&["a", "c"]));
+        assert_eq!(once, "SELECT __v.\"a\" AS \"a\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t LIMIT 1) AS __v");
         assert_eq!(
             with_columns_named(&once, &columns(&["a", "c"]), &columns(&["d", "c"])),
-            "SELECT __v.\"a\" AS \"d\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v"
+            "SELECT __v.\"a\" AS \"d\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t LIMIT 1) AS __v"
         );
+        let two = columns(&["x", "y"]);
+        for (query, shown, want) in [
+            ("SELECT t.id, count(*) OVER () n FROM t WHERE a > 1", ["id", "n"], Some("SELECT t.id AS \"x\", count(*) OVER () AS \"y\" FROM t WHERE a > 1")),
+            ("SELECT a.id, b.id FROM a JOIN b ON a.id IS DISTINCT FROM b.id", ["id", "id"], Some("SELECT a.id AS \"x\", b.id AS \"y\" FROM a JOIN b ON a.id IS DISTINCT FROM b.id")),
+            ("SELECT a, b FROM t", ["a", "c"], None),
+            ("SELECT DISTINCT a, b FROM t", ["a", "b"], None),
+            ("SELECT * FROM t", ["a", "b"], None),
+            ("SELECT t.*, 1 AS b FROM t", ["a", "b"], None),
+            ("SELECT a, b FROM t UNION SELECT 1, 2", ["a", "b"], None),
+            ("SELECT 1, 2", ["?column?", "?column?1"], None),
+            ("WITH q AS (SELECT 1 AS a, 2 AS b) SELECT a, b FROM q", ["a", "b"], None),
+        ] {
+            assert_eq!(named_in_place(query, &columns(&shown), &two).as_deref(), want, "{query}");
+        }
         assert!(parse_view_statement("CREATE TABLE t (a INT)").is_none());
         assert!(parse_view_statement("DROP TABLE v").is_none());
         for (sql, check) in [

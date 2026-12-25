@@ -401,3 +401,29 @@ async fn a_text_is_looked_up_for_many_rows() {
     ])
     .await;
 }
+
+/// A view's names are written into its query's own list, as in PostgreSQL,
+/// which takes `WITH CHECK OPTION` for no view over a query in its `FROM`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_names_are_of_its_own_list() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text)", &[]),
+        ("insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')", &[]),
+        ("create view v(k, n) as select id, a from t where a > 10 with check option", &[]),
+        ("select pg_get_viewdef('v'::regclass) like '%(%select%'", &["f"]),
+        ("select * from v order by k", &["2,20", "3,30"]),
+        ("insert into v values (4, 40)", &[]),
+        ("insert into v values (5, 5)", &["!44000"]),
+        ("update v set n = n + 1 where k = 2", &[]),
+        ("alter view v rename column n to m", &[]),
+        ("delete from v where m = 30", &[]),
+        ("select k, m from v order by m desc", &["4,40", "2,21"]),
+        ("create view j(x, y, z) as select p.id, q.id, upper(q.b) || '!' from t p join t q on p.id < q.id where q.a > 20", &[]),
+        ("select * from j order by x, y", &["1,2,Y!", "1,4,NULL", "2,4,NULL"]),
+        ("create view g(b, n) as select b, count(*) from t group by b order by b limit 1", &[]),
+        ("select * from g", &["x,1"]),
+        ("create view s(a, id) as select id, a from t", &[]),
+        ("select id, a from s where a = 1", &["10,1"]),
+    ])
+    .await;
+}
