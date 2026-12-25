@@ -947,7 +947,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         // described with): no elements, of the type the cast names. As text
         // the item's columns were described text, and its real rows'
         // integers then compared as text with an integer column.
-        Value::Null => (None, null_array_element(trimmed).unwrap_or(DbType::STRING)),
+        Value::Null => (None, cast_array_element(trimmed).unwrap_or(DbType::STRING)),
         // An array with no elements carries no element type: the cast names
         // it (`'{}'::inet[]`). As text, `unnest('{}'::inet[]) AS x WHERE x <<=
         // net` was refused ("operator <<= does not apply to a STRING value"),
@@ -976,9 +976,9 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
 }
 
 /// The element type the cast an array value ends with names: `'{}'::inet[]`,
-/// `CAST('{}' AS bigint[])`. `None` for any other text.
+/// `CAST('{}' AS bigint[])`, `(NULL::int[])`. `None` for any other text.
 fn cast_array_element(text: &str) -> Option<DbType> {
-    let text = text.trim();
+    let text = crate::core::sql_scan::without_outer_parentheses(text);
     let target = match text.rfind("::") {
         Some(at) if text.ends_with("[]") && !text[at..].contains(['\'', ')']) => &text[at + 2..],
         _ => {
@@ -990,34 +990,6 @@ fn cast_array_element(text: &str) -> Option<DbType> {
             let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
             &inner[at + 2..]
         }
-    };
-    let element = target.trim().strip_suffix("[]")?;
-    let tokens: Vec<&str> = element.split_whitespace().collect();
-    match crate::core::rql::lexer_alter::parse_column_type(&tokens).ok()? {
-        (ty, used) if used == tokens.len() && !matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_)) => Some(ty),
-        _ => None,
-    }
-}
-
-/// The element type a NULL array cast names: `CAST(NULL AS int2[])`,
-/// `NULL::bigint[]`. `None` for any other text.
-fn null_array_element(text: &str) -> Option<DbType> {
-    let text = text.trim();
-    let target = if let Some(rest) = text.strip_prefix("NULL::").or_else(|| text.strip_prefix("null::")) {
-        rest
-    } else {
-        let inner = text
-            .get(..4)
-            .filter(|w| w.eq_ignore_ascii_case("CAST"))
-            .and_then(|_| text[4..].trim_start().strip_prefix('('))?
-            .strip_suffix(')')?;
-        let (null, target) = inner.trim().split_once(char::is_whitespace)?;
-        if !null.eq_ignore_ascii_case("NULL") {
-            return None;
-        }
-        let target = target.trim_start();
-        target.get(..2).filter(|w| w.eq_ignore_ascii_case("AS"))?;
-        &target[2..]
     };
     let element = target.trim().strip_suffix("[]")?;
     let tokens: Vec<&str> = element.split_whitespace().collect();

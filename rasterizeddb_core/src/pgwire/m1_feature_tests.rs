@@ -104,6 +104,10 @@ async fn a_default_is_given_to_calls_behind_an_alias() {
         ("with f(a) as (select 5) select a from f", &["5"]),
         ("with f(a) as materialized (select 5) select a from f", &["5"]),
         ("with f(a) as not materialized (select 5) select a from f", &["5"]),
+        // An argument that is an array with no elements has the parameter's type.
+        ("create function v(variadic xs int[]) returns int language sql as $$ select sum(x)::int from unnest(xs) x $$", &[]),
+        ("select v(variadic null), v(variadic '{}'), v(variadic null::int[]) is null, v(1, 2)", &["NULL,NULL,t,3"]),
+        ("select sum(x) from unnest(('{}'::int[])) x", &["NULL"]),
     ])
     .await;
 }
