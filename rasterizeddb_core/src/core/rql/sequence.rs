@@ -1742,6 +1742,10 @@ fn identity_options(options: &str) -> Result<(), String> {
             // only how many PostgreSQL reserves at once.
             "CACHE" if number(words.get(i + 1)).is_some_and(|n| n >= 1) => i += 2,
             "MAXVALUE" if number(words.get(i + 1)).is_some() => i += 2,
+            // (Which it is: the column's own.)
+            "OWNED" if words[i + 1..].starts_with(&["BY".to_string(), "NONE".to_string()]) => i += 3,
+            // Its type is the column's.
+            "AS" => return Err("conflicting or redundant options".to_string()),
             other => return refuse(other),
         }
     }

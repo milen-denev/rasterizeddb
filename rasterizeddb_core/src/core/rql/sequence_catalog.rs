@@ -420,11 +420,11 @@ pub fn apply(def: &mut SequenceDef, options: &SequenceOptions, create: bool) -> 
     }
     if let Some(restart) = options.restart {
         let value = restart.unwrap_or(def.start);
-        if value < def.min || value > def.max {
-            return Err((
-                "22023",
-                format!("RESTART value ({value}) cannot be outside MINVALUE ({}) and MAXVALUE ({})", def.min, def.max),
-            ));
+        if value < def.min {
+            return Err(("22023", format!("RESTART value ({value}) cannot be less than MINVALUE ({})", def.min)));
+        }
+        if value > def.max {
+            return Err(("22023", format!("RESTART value ({value}) cannot be greater than MAXVALUE ({})", def.max)));
         }
         def.last_value = value;
         def.is_called = false;

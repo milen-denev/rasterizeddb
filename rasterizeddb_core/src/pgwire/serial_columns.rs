@@ -139,7 +139,7 @@ fn numbered(action: &str, table: &str) -> Result<Option<Numbered>, Failure> {
     let definition = &action[end_of(action, name)..];
     let of = || format!("for column \"{column}\" of table \"{table}\"");
 
-    let (definition, identity) = sequence::split_identity_clause(definition).map_err(|e| refuse("0A000", e))?;
+    let (definition, identity) = sequence::split_identity_clause(definition).map_err(|e| refuse(sqlstate_for(&e), e))?;
     let words = words_of(&definition);
     let Some(first) = words.first() else { return Ok(None) };
     let serial = sequence::serial_type(first);
