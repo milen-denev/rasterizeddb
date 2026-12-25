@@ -100,7 +100,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
         _ => return Ok(None),
     };
     let put_in = returned.is_some() || is_one_query(&routine.body);
-    if put_in && !routine.runs_under_settings() && !calls_one_that_is_run(database, routine, tx).await? {
+    if put_in && !routine.runs_under_settings() && !calls_past_temporaries(database, routine) && !calls_one_that_is_run(database, routine, tx).await? {
         return Ok(None);
     }
     if let Some(refusal) = mismatch(routine) {
@@ -144,6 +144,16 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     body.push_str("END");
     let arg_names = vec![String::new(); routine.arg_types.len()];
     Ok(Some(Routine { body, arg_names, language: "plpgsql".to_string(), ..routine.clone() }))
+}
+
+/// Whether `routine`, whose `search_path` has the permanent relations first,
+/// calls a function while the session has a temporary one of a permanent's
+/// name: what it calls looks where it does, and put in it would not.
+fn calls_past_temporaries(database: &Database, routine: &Routine) -> bool {
+    routine.temporaries_last()
+        && crate::core::rql::own_temporaries::all()
+            .is_some_and(|own| own.iter().any(|(name, _)| database.schema_view(name).is_some() || database.views.contains(name)))
+        && !functions::called_routines(database, &routine.body).is_empty()
 }
 
 /// Whether what `routine` calls, however deep, has one that cannot be put in.

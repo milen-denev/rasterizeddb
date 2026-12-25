@@ -230,15 +230,16 @@ fn names(list: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the `search_path` among `settings` names `pg_temp` after `public`:
-/// a permanent relation goes before a temporary one of its name then. Not
-/// named, `pg_temp` is searched first.
+/// Whether the `search_path` among `settings` names `pg_temp` after a schema
+/// of the database's own: a permanent relation goes before a temporary one of
+/// its name then. Not named, `pg_temp` is searched first. (Every schema but
+/// the system's is the one that `public` is.)
 pub(crate) fn temporaries_last(settings: &[String]) -> bool {
     let Some(entry) = settings.iter().find(|entry| is_of(entry, "search_path")) else { return false };
     let path = names(parts(entry).1);
-    let at = |schema: &dyn Fn(&str) -> bool| path.iter().position(|name| schema(name));
-    let own = at(&|name| name == "pg_temp" || name == crate::core::rql::own_temporaries::SCHEMA);
-    matches!((at(&|name| name == "public"), own), (Some(public), Some(own)) if public < own)
+    let temporary = |name: &String| name == "pg_temp" || name == crate::core::rql::own_temporaries::SCHEMA;
+    let Some(own) = path.iter().position(temporary) else { return false };
+    path[..own].iter().any(|name| !matches!(name.as_str(), "" | "pg_catalog" | "information_schema" | "$user"))
 }
 
 /// Whether what a body answers may differ by `settings`: put into the
@@ -323,7 +324,8 @@ mod tests {
         let last = |path: &str| temporaries_last(&[format!("search_path={path}")]);
         assert!(last("public, pg_temp"));
         assert!(last("pg_catalog, public, pg_temp"));
-        for path in ["public", "pg_temp, public", "pg_catalog, pg_temp", "\"\""] {
+        assert!(last("admin, pg_temp"));
+        for path in ["public", "pg_temp, public", "pg_catalog, pg_temp", "\"$user\", pg_temp", "\"\""] {
             assert!(!last(path), "{path}");
         }
         assert!(!tell_in(&["search_path=public".to_string()], "SELECT 1"));

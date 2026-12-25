@@ -87,15 +87,16 @@ pub(super) fn leave(state: &mut SessionState, before: Option<Before>) {
     let Some(before) = before else { return };
     put_temporaries_back(state, before.hidden);
     let kept = state.settings_kept().cloned();
-    // Nothing the body set outlives it: no trace is left for the statement
-    // around it, which would be a write's.
-    let untouched = before.unset && kept.as_ref().is_none_or(|kept| kept.same_as(&before.kept));
     let mut to = Settings::of(state);
     for name in &before.names {
         if kept.as_ref().is_none_or(|kept| kept.agrees(&before.kept, name)) {
             to.take(before.settings.clone(), name);
         }
     }
+    // Nothing the body set outlives it: no trace is left for the statement
+    // around it, which would be a write's. (A `SET LOCAL` of another setting
+    // does, until the block ends.)
+    let untouched = before.unset && kept.as_ref().is_none_or(|kept| kept.same_as(&before.kept)) && to.same_as(&before.settings);
     state.put_back_settings(to);
     if untouched {
         match state.transaction.as_mut() {
