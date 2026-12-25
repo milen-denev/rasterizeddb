@@ -664,8 +664,11 @@ What differs from PostgreSQL:
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
   (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
   `53400`). A plain read of one table, or of its partitions, goes there while it
-  is scanned, and the rows of a join as they are made: the tables
-  joined are held in memory. `ORDER BY`, `SELECT DISTINCT` and `UNION` over
+  is scanned, and the rows of a join as they are made. The largest table of a
+  join is read and joined some MB at a time and the others are held in memory;
+  all are held where the largest is the side a `LEFT`, `RIGHT` or `FULL` join
+  fills with NULLs, and under an aggregate, a `LIMIT` or an `ORDER BY` that is
+  done in memory. `ORDER BY`, `SELECT DISTINCT` and `UNION` over
   tables of 20,000 rows or 4 MB and more are done over that file, a few MB at a
   time. They are done in memory where a column they compare is a `char(n)`, a
   document, an array, an interval or of another rare type, where a table has an
@@ -674,8 +677,11 @@ What differs from PostgreSQL:
   made with `CREATE FUNCTION`. A query
   that is gathered whole before it is sent (see "Large results are sent while
   they are read") is gathered whole here too, and is held to
-  `statement_memory`. Over the native protocol, and for an `Execute` with a row
-  limit, one `FETCH` is built whole: fetch in parts.
+  `statement_memory`, as is what a join holds. What an `Execute`
+  with a row limit leaves for the next one (JDBC's `setFetchSize`) waits in a
+  temporary file too, past its first MB. Over the native protocol, and for a
+  `FETCH` run by an `Execute` with a row limit, one `FETCH` is built whole:
+  fetch in parts.
 - **A cursor can go backwards unless it is declared `NO SCROLL`** or its query
   locks rows. PostgreSQL also refuses it (`55000`) for some plans when `SCROLL`
   is not given.

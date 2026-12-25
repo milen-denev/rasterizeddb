@@ -26,8 +26,8 @@ const RUN_ROWS: usize = 32 << 10;
 /// Runs merged at once: a block of each is in memory.
 const FAN: usize = 64;
 
-/// The tables of a query sorted here hold as many rows, or as many bytes:
-/// below it the executor's own sort is small.
+/// The tables of a query sorted here hold, or joined may give, as many rows,
+/// or hold as many bytes: below it the executor's own sort is small.
 const FROM_ROWS: u64 = 20_000;
 const FROM_BYTES: u64 = 4 << 20;
 /// Queries sorted here. For tests.
@@ -362,6 +362,8 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
     let tx = state.current_tx();
     let mut texts = vec![query.to_string()];
     let mut read: Vec<String> = Vec::new();
+    // Tables read a second time: joined to themselves, it may be.
+    let mut again: Vec<String> = Vec::new();
     while let Some(text) = texts.pop() {
         // An enum's values are in the order of its labels.
         if !database.types.mentioned_in(&text).is_empty()
@@ -385,6 +387,7 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
         for relation in relations {
             let name = real_name(database, state, &relation);
             if read.contains(&name) {
+                again.push(name);
                 continue;
             }
             read.push(name.clone());
@@ -398,6 +401,9 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
         }
     }
     let (mut rows, mut bytes) = (0u64, 0u64);
+    // A join of small tables may give many rows: at most so many.
+    let mut joined = 1u64;
+    let named = read.len();
     let mut at = 0;
     while at < read.len() {
         let name = read[at].clone();
@@ -413,8 +419,14 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
         }
         let Ok(totals) = view.stats().totals().await else { return false };
         bytes = bytes.saturating_add(totals.bytes);
-        rows = rows.saturating_add(totals.slots.saturating_sub(totals.deleted_since_open));
-        rows = rows.saturating_add(catalog_views::grouped_rows(database, &name).await.max(0) as u64);
+        let own = totals.slots.saturating_sub(totals.deleted_since_open);
+        let own = own.saturating_add(catalog_views::grouped_rows(database, &name).await.max(0) as u64);
+        rows = rows.saturating_add(own);
+        if at <= named {
+            for _ in 0..=again.iter().filter(|again| **again == name).count() {
+                joined = joined.saturating_mul(own.max(1));
+            }
+        }
         // A partitioned table's rows are its partitions'.
         for partition in declared_partitions::partition_names(database, &name, tx).await.unwrap_or_default() {
             if !read.contains(&partition) {
@@ -422,7 +434,7 @@ async fn large(database: &Arc<Database>, state: &mut SessionState, query: &str) 
             }
         }
     }
-    (rows >= FROM_ROWS || bytes >= FROM_BYTES) && !user_types::enum_columns(database).iter().any(|(table, ..)| read.contains(table))
+    (rows.max(joined) >= FROM_ROWS || bytes >= FROM_BYTES) && !user_types::enum_columns(database).iter().any(|(table, ..)| read.contains(table))
 }
 
 // ---------------------------------------------------------------- the rows

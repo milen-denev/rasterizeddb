@@ -309,6 +309,8 @@ mod r13_forms_tests;
 mod r14_names_tests;
 #[cfg(test)]
 mod r15_tempview_tests;
+#[cfg(test)]
+mod r15_joinfile_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -336,6 +338,7 @@ pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
     proxied::set_upstream(gateway)
 }
 mod result_stream;
+mod portal_rest;
 pub(crate) mod result_rest;
 pub(crate) mod held_wire;
 mod wire_out;
@@ -5665,7 +5668,7 @@ impl DescribeCacheEntry {
 /// statement would cost more memory than the describe costs time.
 const DESCRIBE_CACHE_MAX_TEXT: usize = 16 * 1024;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct PortalInfo {
     stmt_name: String,
     result_formats: Vec<i16>,
@@ -5676,8 +5679,8 @@ struct PortalInfo {
     /// `state` without copying every value.
     params: StdArc<[BoundParam]>,
     /// The rest of a result an `Execute` with a row limit stopped part-way
-    /// through. See [`SuspendedResult`].
-    suspended: Option<Box<SuspendedResult>>,
+    /// through ([`portal_rest`]).
+    suspended: Option<portal_rest::Suspended>,
     /// The memory the values were given, when they are large: held as long
     /// as they are.
     room: Option<StdArc<crate::core::large_memory::Room>>,
@@ -5696,63 +5699,9 @@ struct PortalInfo {
     over: bool,
 }
 
-/// What is left of a portal's result after an `Execute` with a nonzero
-/// `max_rows` sent `PortalSuspended`: the messages the statement produced, as
-/// the wire bytes they will be sent as, and how far into them the client has
-/// been sent. The next `Execute` on the portal resumes from `at` instead of
-/// running the statement again.
-///
-/// Held as encoded messages rather than rows so it is independent of how the
-/// result was produced: whatever the statement wrote to the wire is what is
-/// paged, in order, untouched — a fresh `RowDescription`, the `DataRow`s, the
-/// `CommandComplete` at the end.
-#[derive(Clone, Debug, Default)]
-struct SuspendedResult {
-    bytes: Vec<u8>,
-    at: usize,
-    /// The error the rows end at, with its code (`row::late_error`): it is
-    /// the reply of the `Execute` that asks past them.
-    failure: Option<(&'static str, String)>,
-    /// The room `bytes` take while the portal keeps them.
-    room: Option<StdArc<crate::core::large_memory::Growth>>,
-}
-
-impl SuspendedResult {
-    /// What is left once a paged result has been sent in full: the portal is
-    /// exhausted, and executing it again answers `CommandComplete` with no rows
-    /// — as PostgreSQL does — rather than running the statement afresh. A
-    /// client paging until it gets an empty page relies on exactly that; it
-    /// was otherwise handed the first page again, forever.
-    fn exhausted(sent: &[u8]) -> Self {
-        // The `CommandComplete` the statement sent, its count replaced by 0.
-        let mut tag = None;
-        let mut i = 0usize;
-        while i + 5 <= sent.len() {
-            let len = i32::from_be_bytes([sent[i + 1], sent[i + 2], sent[i + 3], sent[i + 4]]);
-            let end = (i + 1 + len.max(4) as usize).min(sent.len());
-            if sent[i] == b'C' {
-                let body = &sent[i + 5..end];
-                let text = String::from_utf8_lossy(body.split(|b| *b == 0).next().unwrap_or(&[]));
-                let verb = text.split_whitespace().next().unwrap_or("SELECT").to_string();
-                tag = Some(if verb == "INSERT" { "INSERT 0 0".to_string() } else { format!("{} 0", verb) });
-            }
-            i = end;
-        }
-        let tag = tag.unwrap_or_else(|| "SELECT 0".to_string());
-        let mut bytes = Vec::with_capacity(tag.len() + 6);
-        bytes.push(b'C');
-        bytes.extend_from_slice(&((tag.len() + 5) as i32).to_be_bytes());
-        bytes.extend_from_slice(tag.as_bytes());
-        bytes.push(0);
-        // `at` is left at 0 and never advanced past this one message: every
-        // later Execute replays it.
-        SuspendedResult { bytes, at: usize::MAX, failure: None, room: None }
-    }
-}
-
 /// A stream that keeps what is written to it instead of sending it, and reads
-/// from the real stream. Lets `Execute` run a statement exactly as it always
-/// does and page the result afterwards.
+/// from the real stream: for a statement whose reply is looked at before it
+/// is sent.
 struct CaptureWrites<'a, S> {
     inner: &'a mut S,
     out: Vec<u8>,
@@ -5807,47 +5756,6 @@ impl<S: Unpin> AsyncWrite for CaptureWrites<'_, S> {
     }
 }
 
-/// Sends the messages of `result` from `result.at` on, stopping before the
-/// `DataRow` that would exceed `max_rows` (0: no limit). Returns `true` when it
-/// stopped early — `PortalSuspended` has then been sent and `result.at` points
-/// at the first row still owed.
-async fn send_result_window<S>(
-    stream: &mut S,
-    result: &mut SuspendedResult,
-    max_rows: i32,
-) -> io::Result<bool>
-where
-    S: AsyncWrite + Unpin,
-{
-    let bytes = &result.bytes;
-    let start = result.at;
-    let mut i = start;
-    let mut rows = 0i32;
-    while i + 5 <= bytes.len() {
-        let tag = bytes[i];
-        let len = i32::from_be_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
-        if tag == b'D' {
-            if max_rows > 0 && rows == max_rows {
-                stream.write_all(&bytes[start..i]).await?;
-                result.at = i;
-                // PortalSuspended.
-                send_message(stream, b's', &[]).await?;
-                return Ok(true);
-            }
-            rows += 1;
-        }
-        i += 1 + (len.max(4) as usize);
-    }
-    stream.write_all(&bytes[start..]).await?;
-    result.at = bytes.len();
-    // As many as were asked for: the error after them is not met yet.
-    if result.failure.is_some() && max_rows > 0 && rows == max_rows {
-        send_message(stream, b's', &[]).await?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// Sends the next `max_rows` rows of `portal`'s result, or none if `hold`,
 /// and keeps what is left of it with the portal. A result that ends at an
 /// error fails when its rows are sent, and the portal cannot be run again.
@@ -5855,19 +5763,25 @@ async fn send_portal_page<S>(
     state: &mut SessionState,
     stream: &mut S,
     portal: &str,
-    mut result: Box<SuspendedResult>,
+    mut result: Box<portal_rest::SuspendedResult>,
     max_rows: i32,
     hold: bool,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    let mut failure = None;
-    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
-        Some(result)
-    } else {
-        failure = result.failure.take();
-        failure.is_none().then(|| Box::new(SuspendedResult::exhausted(&result.bytes)))
+    use portal_rest::{Page, Suspended};
+    let page = match hold {
+        true => Page::Suspended,
+        false => portal_rest::send_page(stream, &mut result, max_rows).await?,
+    };
+    let (next, failure) = match page {
+        Page::Suspended => (Some(Suspended::Rest(result)), None),
+        Page::Ended => match result.failure.take() {
+            None => (Some(Suspended::Ended(result.ended())), None),
+            failure => (None, failure),
+        },
+        Page::Failed(message) => (None, Some((cursors::code_of(&message), message))),
     };
     if let Some(info) = state.portals.get_mut(portal) {
         info.spent |= next.is_none();
@@ -7790,12 +7704,15 @@ where
         .get_mut(&portal)
         .and_then(|info| info.suspended.take())
     {
-        if pending.at != usize::MAX {
-            return send_portal_page(state, stream, &portal, pending, max_rows, false).await;
-        }
-        stream.write_all(&pending.bytes).await?;
+        let ended = match pending {
+            portal_rest::Suspended::Rest(rest) => {
+                return send_portal_page(state, stream, &portal, rest, max_rows, false).await;
+            }
+            portal_rest::Suspended::Ended(ended) => ended,
+        };
+        stream.write_all(&ended).await?;
         if let Some(info) = state.portals.get_mut(&portal) {
-            info.suspended = Some(pending);
+            info.suspended = Some(portal_rest::Suspended::Ended(ended));
         }
         return Ok(());
     }
@@ -7991,16 +7908,11 @@ where
         return result;
     }
 
-    // A row limit: the statement runs exactly as above, into a buffer, and
-    // the result is sent `max_rows` DataRows at a time. The engine builds the
-    // whole result before sending any of it either way, so holding the encoded
-    // rest costs what the rows already cost.
-    let mut capture = CaptureWrites {
-        inner: &mut *stream,
-        out: Vec::new(),
-        room: Default::default(),
-        full: None,
-    };
+    // A row limit: the statement runs exactly as above, its reply kept, in a
+    // file past its first bytes, and sent `max_rows` DataRows at a time.
+    let may_write = !crate::core::rql::statement_snapshot::is_read_only(&query)
+        || Box::pin(policy_paths::calls_a_routine(database, &query)).await;
+    let mut capture = portal_rest::Capture::new(database, &mut *stream, may_write);
     let (ran, late) = Box::pin(crate::core::row::late_error::watching(with_shape_check(
         check.clone(),
         crate::core::value_codec::with_untyped_params(
@@ -8011,24 +7923,11 @@ where
     .await;
     finish_shape_check(state, &stmt_name, check.as_deref());
     ran?;
-    let CaptureWrites { out, room, full, .. } = capture;
-    if let Some(why) = full {
-        drop(room);
-        return fail_statement(state, stream, sqlstate_for(&why), &why).await;
-    }
-    let mut result = Box::new(SuspendedResult {
-        bytes: out,
-        at: 0,
-        failure: None,
-        room: Some(StdArc::new(room)),
-    });
-    if let Some(message) = late {
-        // The error takes the place of the `CommandComplete`.
-        if let Some(end) = cursors::complete_at(&result.bytes) {
-            result.bytes.truncate(end);
-        }
-        result.failure = Some((sqlstate_in(&message, &query), message));
-    }
+    let late = late.map(|message| (sqlstate_in(&message, &query), message));
+    let result = match capture.finish(late) {
+        Ok(result) => result,
+        Err(message) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+    };
     send_portal_page(state, stream, &portal, result, max_rows, hold).await
 }
 
