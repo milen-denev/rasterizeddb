@@ -858,12 +858,15 @@ async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
         ended.push(tx);
     }
     db.transactions.forget_all_so_far();
-    // The sidecar with the horizon, for the next start.
+    // The outcomes into the log, as every COMMIT puts its own (`log_committed`),
+    // and the sidecar with the horizon, for the next start.
     db.transactions.status().set_persist_step(1);
+    db.transactions.flush_deferred().expect("outcomes");
     db.sync_durable().expect("sync");
     shut(db, dir.path());
 
     let db = Arc::new(open(dir.path()).await);
+    assert_eq!(db.transactions.outcome(ended[0]), crate::core::mvcc::TxOutcome::Committed, "not forgotten, so nothing is shown");
     assert_eq!((db.has_table("undone"), db.has_table("done")), (false, true));
     for tx in ended {
         assert!(!block_ddl::intent_path(&root, tx, 0).exists(), "the journal of {tx} is settled");
