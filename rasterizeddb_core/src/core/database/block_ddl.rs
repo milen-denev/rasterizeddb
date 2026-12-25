@@ -491,13 +491,17 @@ impl Database {
     /// temporary table's when one has an index of the name, whatever its
     /// kind, and never another session's temporary table's. For any other
     /// statement, a member's of a group among them: a temporary table's only
-    /// when no other table has one.
+    /// when no other table has one. A table the statement's block has dropped
+    /// has none for the rest of it ([`Database::dropped_by_this_block`]).
     pub(crate) fn index_table(&self, name: &str, has: impl Fn(&TableSchema) -> bool) -> Option<String> {
+        let gone = self.dropped_by_this_block();
         let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
         let mine = own.as_ref().and_then(|own| self.own_index_table(name, |table| own.iter().any(|o| o == table)));
         let temporaries = own.is_none() && {
             let mut held = false;
-            self.each_schema(|table, schema| held |= !is_temporary(table) && declares_index(schema, name));
+            self.each_schema(|table, schema| {
+                held |= !is_temporary(table) && !gone.iter().any(|g| g == table) && declares_index(schema, name);
+            });
             !held
         };
         let mut found: Option<String> = None;
@@ -506,7 +510,7 @@ impl Database {
                 Some(mine) => table == mine,
                 None => temporaries || !is_temporary(table),
             };
-            if found.is_none() && asked && has(schema) {
+            if found.is_none() && asked && !gone.iter().any(|g| g == table) && has(schema) {
                 found = Some(table.to_string());
             }
         });
@@ -553,10 +557,12 @@ impl Database {
 
     /// The temporary table with an index `name` that is `own`.
     pub(crate) fn own_index_table(&self, name: &str, own: impl Fn(&str) -> bool) -> Option<String> {
+        let gone = self.dropped_by_this_block();
         let mut mine: Option<String> = None;
         self.each_schema(|table, schema| {
             if is_temporary(table)
                 && own(table)
+                && !gone.iter().any(|g| g == table)
                 && declares_index(schema, name)
                 && mine.as_deref().is_none_or(|held| table < held)
             {
@@ -891,6 +897,17 @@ impl Database {
                 })
                 .collect()
         })
+    }
+
+    /// [`Database::block_drops_pending`] of the block the running statement is
+    /// in; none outside one. By the names the tables are kept by.
+    pub(crate) fn dropped_by_this_block(&self) -> Vec<String> {
+        if self.block_ddl.is_empty() {
+            return Vec::new();
+        }
+        let Some(owner) = crate::core::mvcc::owner::current() else { return Vec::new() };
+        let pending = self.block_drops_pending(self.transactions.top_level(owner.owner.id()));
+        pending.into_iter().map(|table| self.resolve_key(&table).unwrap_or(table)).collect()
     }
 
     /// Block `root`'s deferred drops, taken out to run (`None`: every one;

@@ -24736,13 +24736,15 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 /// Whether an index of this name exists anywhere in the database. Index
 /// names are database-wide, as in PostgreSQL.
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
+    let gone = database.dropped_by_this_block();
     let mut taken = None;
     database.each_schema(|table, schema| {
         // A table a block dropped and set aside for a new one of its name
         // (`block_ddl::set_aside`) takes its indexes with it at COMMIT, or
         // back at ROLLBACK, when the new table's are gone: its names are
         // free for the new table (n8n's "re-create a table" migrations).
-        if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) {
+        // So does one it dropped and made no other of.
+        if table.starts_with(crate::core::database::block_ddl::ASIDE_PREFIX) || gone.iter().any(|g| g == table) {
             return;
         }
         if taken.is_none()
@@ -25023,9 +25025,10 @@ async fn execute_drop_path_index(sql: &str, database: &Arc<Database>) -> Vec<u8>
         // dropping it silently did nothing, so the key it backs stayed
         // enforced while the client was told it was gone. The constraint is
         // what goes, by `ALTER TABLE … DROP CONSTRAINT`.
+        let gone = database.dropped_by_this_block();
         let mut owner: Option<String> = None;
         database.each_schema(|table, schema| {
-            if owner.is_none() && constraint_index(schema, table, &name) {
+            if owner.is_none() && !gone.iter().any(|g| g == table) && constraint_index(schema, table, &name) {
                 owner = Some(table.to_string());
             }
         });

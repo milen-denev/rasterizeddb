@@ -2758,6 +2758,34 @@ async fn a_block_drops_what_its_dropped_table_had() {
         }
     }
     refused(&db, &mut s, "SELECT id FROM t").await;
+    // Each kind of index, and the one of the table that takes its place.
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT)").await;
+    for sql in ["CREATE INDEX t_v ON t (v)", "CREATE UNIQUE INDEX t_w ON t (w)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "INSERT INTO t (id, v, w) VALUES (1, 1, 1)").await;
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "DROP INDEX IF EXISTS t_v",
+        "DROP INDEX IF EXISTS t_w",
+        "DROP INDEX IF EXISTS t_pkey",
+        "SAVEPOINT one",
+        "DROP INDEX IF EXISTS t_v",
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON u (v)",
+        "DROP INDEX t_v",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON t (v)",
+        "DROP INDEX t_v",
+        "ROLLBACK",
+        "INSERT INTO t (id, v, w) VALUES (2, 1, 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "INSERT INTO t (id, v, w) VALUES (3, 1, 1)").await;
+    assert!(e.contains("23505"), "{e}");
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
 }
 
 /// A column in an array's elements is a column, whatever relation has its
