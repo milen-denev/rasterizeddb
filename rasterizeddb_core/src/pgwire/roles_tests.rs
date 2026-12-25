@@ -2547,6 +2547,32 @@ async fn a_domain_reads_with_the_rights_of_its_owner() {
     refused(&db, &mut s, "CREATE TABLE a2 (id INT PRIMARY KEY, c first_v)").await;
 }
 
+/// A type or a domain is its owner's to change, whoever's tables have a
+/// column of it: PostgreSQL asks for no right to those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_is_changed_in_the_tables_of_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "user_role"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, user_role").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    act_as(&mut s, Some("user_role"));
+    ok(&db, &mut s, "CREATE TABLE theirs (id INT PRIMARY KEY, m mood, n small)").await;
+    ok(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (1, 'sad', 5)").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'").await;
+    let e = refused(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_least CHECK (VALUE > 9)").await;
+    assert!(e.contains("23514"), "{e}");
+    ok(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_most CHECK (VALUE < 9)").await;
+    ok(&db, &mut s, "ALTER DOMAIN small SET NOT NULL").await;
+    refused(&db, &mut s, "SELECT m FROM theirs").await;
+    act_as(&mut s, Some("user_role"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT m FROM theirs WHERE id = 1").await.as_deref(), Some("low"));
+    refused(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (2, 'ok', 10)").await;
+}
+
 /// A read of one table's `xmin` is described as it runs, beside a table the
 /// role reads by its columns alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
