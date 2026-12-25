@@ -16552,7 +16552,7 @@ fn default_update_statement(
                     (Some(e), Some(field)) if !per_row(e) => {
                         crate::core::rql::column_default::evaluate(e, &field.db_type, database).unwrap_or_else(|_| e.to_string())
                     }
-                    (Some(e), _) => e.to_string(),
+                    (Some(e), _) => crate::core::rql::sequence_rights::stored_text(e),
                 };
                 format!("{} = {}", written, default)
             } else {

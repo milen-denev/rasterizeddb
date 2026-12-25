@@ -703,6 +703,50 @@ pub(crate) fn called_one(routines: &[Routine], args: usize) -> Option<&Routine> 
     functions.clone().find(|r| r.arg_types.len() == args).or_else(|| functions.next())
 }
 
+/// The functions that take a sequence's name (`sequence_rights`).
+const SEQUENCE_CALLS: [&str; 3] = ["nextval", "currval", "setval"];
+
+/// `body`, that of a function whose sequence calls are another's than the
+/// caller's, with `mark` (`sequence_rights::Asked::lend`) on each: after its
+/// arguments, and after the name of each routine called (`names`), whose own
+/// body [`inline_calls`] marks in turn.
+pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -> String {
+    use crate::core::rql::sequence_rights::LENT;
+    let bytes = body.as_bytes();
+    let mut put: Vec<(usize, String)> = Vec::new();
+    for call in calls_in(body, &|n| SEQUENCE_CALLS.contains(&n)) {
+        let called = match (call.name.as_str(), call.args.len()) {
+            ("nextval" | "currval", 1) | ("setval", 3) => "",
+            ("setval", 2) => ", true",
+            _ => continue,
+        };
+        put.push((call.span.end - 1, format!("{called}, '{LENT}{mark}'")));
+    }
+    for call in calls_in(body, &|n| !SEQUENCE_CALLS.contains(&n) && names(n)) {
+        let word = |mut at: usize| {
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] == b'$') {
+                at += 1;
+            }
+            at
+        };
+        let mut start = call.span.start;
+        if bytes[start] != b'"' && bytes.get(word(start)) == Some(&b'.') {
+            start = word(start) + 1;
+        }
+        let end = match bytes.get(start) {
+            Some(b'"') => crate::core::sql_scan::quoted_end(bytes, start, b'"') - 1,
+            _ => word(start),
+        };
+        put.push((end, format!("{LENT}{mark}")));
+    }
+    put.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut out = body.to_string();
+    for (at, text) in put {
+        out.insert_str(at, &text);
+    }
+    out
+}
+
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here).
@@ -745,7 +789,10 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                     }
                     (q, sql[q..p].to_ascii_lowercase())
                 });
-            if qualified_by.as_ref().is_some_and(|(_, q)| q != "public") {
+            if qualified_by
+                .as_ref()
+                .is_some_and(|(_, q)| q != "public" && !(q == "pg_catalog" && SEQUENCE_CALLS.contains(&word.as_str())))
+            {
                 continue;
             }
             let mut k = end;
@@ -1452,6 +1499,30 @@ pub async fn inline_calls(
     role: Option<&str>,
     invokers_only: bool,
 ) -> Result<Option<String>, Refusal> {
+    inline_marked(database, sql, tx, role, invokers_only, None).await
+}
+
+/// [`inline_calls`] of every function a statement calls, for running it: the
+/// sequences a `SECURITY DEFINER` function's body takes values from are its
+/// owner's to ask about (`asked`, the statement's).
+pub(crate) async fn inline_as_owners(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    asked: Option<&crate::core::rql::sequence_rights::Asked>,
+) -> Result<Option<String>, Refusal> {
+    inline_marked(database, sql, tx, None, false, asked).await
+}
+
+async fn inline_marked(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    role: Option<&str>,
+    invokers_only: bool,
+    asked: Option<&crate::core::rql::sequence_rights::Asked>,
+) -> Result<Option<String>, Refusal> {
+    use crate::core::rql::sequence_rights::LENT;
     if !may_call_a_routine(database, sql).await {
         return Ok(None);
     }
@@ -1460,14 +1531,24 @@ pub async fn inline_calls(
     let mut text = sql.to_string();
     let mut changed = false;
     for _ in 0..MAX_DEPTH {
-        let known = |n: &str| database.functions.names.contains_key(n);
+        // A name with a mark on it is the function's, called in a body whose
+        // calls are another's ([`lent_calls`]).
+        let marked = |n: &str| -> Option<(String, String)> {
+            let (name, mark) = n.rsplit_once(LENT)?;
+            asked?.lent(mark).then(|| (name.to_string(), mark.to_string()))
+        };
+        let plain = |n: &str| database.functions.names.contains_key(n);
+        let known = |n: &str| plain(n) || marked(n).is_some();
         let found = calls_in(&text, &known);
         // The outermost calls this pass: one inside another's arguments is
         // put into that body and inlined by the next.
-        let calls: Vec<Call> = found
+        let calls: Vec<(Call, Option<String>)> = found
             .iter()
             .filter(|c| !found.iter().any(|o| o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end))
-            .map(|c| Call { span: c.span.clone(), name: c.name.clone(), args: c.args.clone() })
+            .map(|c| {
+                let (name, mark) = marked(&c.name).map_or_else(|| (c.name.clone(), None), |(name, mark)| (name, Some(mark)));
+                (Call { span: c.span.clone(), name, args: c.args.clone() }, mark)
+            })
             .collect();
         if calls.is_empty() {
             return Ok(changed.then_some(text));
@@ -1478,14 +1559,14 @@ pub async fn inline_calls(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        for call in &calls {
+        for (call, mark) in &calls {
             if !cache.contains_key(&call.name) {
                 let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
                 cache.insert(call.name.clone(), found);
             }
             let routines = &cache[&call.name];
             let Some(routine) = called_one(routines, call.args.len()) else { continue };
-            if role.is_some() || invokers_only {
+            if role.is_some() || invokers_only || asked.is_some() {
                 if acl.is_none() {
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
                 }
@@ -1500,6 +1581,28 @@ pub async fn inline_calls(
                     return Err(("42501", format!("permission denied for function {}", routine.name)));
                 }
             }
+            // Its body's calls are its owner's, or those of who the body that
+            // calls it runs as.
+            let mark = match asked {
+                Some(asked) if crate::core::rql::privileges::is_definer(rows, &key) => {
+                    let owner = crate::core::rql::privileges::owner_of(rows, &key);
+                    let asked_of = match owner {
+                        Some(owner) => (!crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser)).then_some(owner),
+                        None => None,
+                    };
+                    Some(asked.lend(asked_of))
+                }
+                _ => mark.clone(),
+            };
+            let lent;
+            let routine = match mark {
+                Some(mark) if routine.language != crate::core::js::LANGUAGE => {
+                    let body = lent_calls(&routine.body, &mark, &plain);
+                    lent = Routine { body, ..routine.clone() };
+                    &lent
+                }
+                _ => routine,
+            };
             let from = from_items.iter().find(|(start, _)| *start == call.span.start);
             let text_for = match from {
                 Some((_, aliased)) => {
@@ -1654,6 +1757,17 @@ mod tests {
         assert!(call_text(&r, &[], false, "", &FromCall::default()).is_ok());
         r.return_type = "text) || (text".to_string();
         assert_eq!(call_text(&r, &[], false, "", &FromCall::default()).unwrap_err().0, "42601");
+    }
+
+    #[test]
+    fn the_calls_of_a_body_are_marked() {
+        let marked = |body: &str| lent_calls(body, "m0", &|n: &str| n == "g");
+        assert_eq!(
+            marked("SELECT nextval('s'), pg_catalog.currval(lower('S')), setval('s', g(1)), setval('s', 2, false), 'nextval(1)'"),
+            "SELECT nextval('s', '_lent_by_m0'), pg_catalog.currval(lower('S'), '_lent_by_m0'), \
+             setval('s', g_lent_by_m0(1), true, '_lent_by_m0'), setval('s', 2, false, '_lent_by_m0'), 'nextval(1)'"
+        );
+        assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1), \"g_lent_by_m0\"(2), t.g(3), h(4)");
     }
 
     #[test]

@@ -3376,3 +3376,103 @@ async fn a_view_is_made_over_one_whose_functions_its_owner_may_not_run() {
     act_as(&mut s, Some("viewer"));
     assert_eq!(first_cell(&db, &mut s, "SELECT q FROM over_v").await.as_deref(), Some("o"));
 }
+
+/// A sequence is asked about where its value is taken, however the call names
+/// it and whatever text it came in: a function's body, a view's query, a name
+/// that is computed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_asked_about_wherever_the_call_is_written() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["qa", "qb"]).await;
+    act_as(&mut s, Some("qa"));
+    for sql in [
+        "CREATE SEQUENCE qs",
+        "CREATE TABLE qt (id SERIAL PRIMARY KEY, a INT)",
+        "CREATE TABLE qn (n TEXT)",
+        "INSERT INTO qn VALUES ('qs')",
+        "CREATE TABLE qd (n TEXT DEFAULT ('n' || nextval('qs')), a INT)",
+        "CREATE TABLE qe (n BIGINT DEFAULT nextval('qs'), a INT)",
+        "CREATE VIEW qv AS SELECT nextval('qs') AS n",
+        "CREATE FUNCTION qf() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''qs'')'",
+        "CREATE FUNCTION qset() RETURNS bigint LANGUAGE sql AS 'SELECT setval(''qs'', 900)'",
+        "GRANT SELECT ON qn, qv TO qb",
+        "GRANT SELECT, INSERT, UPDATE ON qd, qe TO qb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("qb"));
+    for sql in [
+        "SELECT nextval('qs')",
+        "SELECT nextval  ('qs')",
+        "SELECT nextval(lower('QS'))",
+        "SELECT nextval(('qs'))",
+        "SELECT nextval((SELECT n FROM qn))",
+        "SELECT nextval(n) FROM qn",
+        "SELECT setval(lower('QS'), 900)",
+        "SELECT currval(lower('QS'))",
+        "SELECT qf()",
+        "SELECT qset()",
+        "SELECT * FROM qv",
+        "INSERT INTO qe (n) VALUES (nextval(lower('QS')))",
+        "SELECT nextval(lower('QT_ID_SEQ'))",
+        "SELECT setval(lower('QT_ID_SEQ'), 900)",
+        // Nobody else's mark is one.
+        "SELECT nextval(lower('QS'), '_lent_by_0')",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence"), "{sql}: {e}");
+    }
+    // A column's default is taken by who may write the row.
+    ok(&db, &mut s, "INSERT INTO qd (a) VALUES (1)").await;
+    ok(&db, &mut s, "INSERT INTO qe (a) VALUES (1)").await;
+    ok(&db, &mut s, "UPDATE qe SET n = DEFAULT WHERE a = 1").await;
+    act_as(&mut s, Some("qa"));
+    ok(&db, &mut s, "SELECT nextval(lower('QS'))").await;
+    ok(&db, &mut s, "SELECT nextval(pg_get_serial_sequence('qt', 'id'))").await;
+    ok(&db, &mut s, "SELECT nextval(n) FROM qn").await;
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE qs TO qb").await;
+    act_as(&mut s, Some("qb"));
+    for sql in ["SELECT nextval(lower('QS'))", "SELECT qf()", "SELECT * FROM qv", "SELECT nextval(n) FROM qn"] {
+        ok(&db, &mut s, sql).await;
+    }
+    refused(&db, &mut s, "SELECT qset()").await;
+}
+
+/// The sequences a `SECURITY DEFINER` function's body takes values from are
+/// its owner's to be allowed, in what that body calls too; the caller's own
+/// calls beside it, and in its arguments, are the caller's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definers_sequence_calls_are_its_owners() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["da", "db2"]).await;
+    act_as(&mut s, Some("da"));
+    for sql in [
+        "CREATE SEQUENCE ds",
+        "CREATE SEQUENCE dt",
+        "CREATE FUNCTION dplain(n text) RETURNS bigint LANGUAGE sql AS 'SELECT nextval(n)'",
+        "CREATE FUNCTION dnext() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT nextval(''ds'')'",
+        "CREATE FUNCTION dset(v bigint) RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT setval(lower(''DS''), v)'",
+        "CREATE FUNCTION dover() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT dplain(''ds'')'",
+        "CREATE VIEW dv AS SELECT dnext() AS n",
+        "GRANT SELECT ON dv TO db2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("db2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT dnext()").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT dset(10)").await.as_deref(), Some("10"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT dover()").await.as_deref(), Some("11"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT n FROM dv").await.as_deref(), Some("12"));
+    for sql in [
+        "SELECT dplain('ds')",
+        "SELECT dnext(), nextval(lower('DS'))",
+        "SELECT dnext(), setval(lower('DS'), 900)",
+        "SELECT dset(nextval(lower('DT')))",
+        "SELECT dset(dplain('dt'))",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence"), "{sql}: {e}");
+    }
+}

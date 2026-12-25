@@ -690,7 +690,9 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     if database.is_none() {
         return Ok(String::new());
     }
-    let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
+    let value = crate::core::rql::sequence_rights::stored(|| {
+        crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])
+    })?;
     let crate::core::rql::expr::Value::Data { .. } = &value else {
         return Ok("NULL".to_string());
     };

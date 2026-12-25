@@ -737,6 +737,17 @@ pub fn named_in(sql: &str) -> Vec<String> {
 /// Each `nextval`/`currval`/`setval` call a statement makes, as (the
 /// function, the sequence), once per pair.
 pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
+    calls_and_rest(sql).0
+}
+
+/// Whether `sql` may call one of them on a sequence it does not name as a
+/// plain literal.
+pub fn computes_a_name(sql: &str) -> bool {
+    calls_and_rest(sql).1
+}
+
+/// [`calls_in`], and [`computes_a_name`].
+fn calls_and_rest(sql: &str) -> (Vec<(&'static str, String)>, bool) {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     let lower = sql.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -756,12 +767,16 @@ pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
         }
     }
     let mut out = Vec::new();
+    let mut rest_too = false;
     for func in ["nextval", "currval", "setval"] {
         let mut from = 0;
         while let Some(at) = lower[from..].find(func).map(|a| a + from) {
             from = at + func.len();
             let before_ok = at == 0 || !(lower.as_bytes()[at - 1].is_ascii_alphanumeric() || lower.as_bytes()[at - 1] == b'_');
             let rest = lower[from..].trim_start();
+            // (A quoted name is one, too.)
+            let before = rest_too;
+            rest_too |= before_ok && (code[at] || at > 0 && bytes[at - 1] == b'"');
             if !before_ok || !code[at] || !rest.starts_with('(') {
                 continue;
             }
@@ -776,10 +791,11 @@ pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
                 if !out.contains(&call) {
                     out.push(call);
                 }
+                rest_too = before;
             }
         }
     }
-    out
+    (out, rest_too)
 }
 
 #[cfg(test)]

@@ -1224,6 +1224,11 @@ pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<s
     Ok(std::sync::Arc::new(rows))
 }
 
+/// The committed rows, when they are cached: for what cannot wait for them.
+pub(crate) fn cached(database: &Arc<Database>) -> Option<std::sync::Arc<Vec<AclRow>>> {
+    cache::get(database)
+}
+
 /// [`load_shared`] for what is asked again and again in one transaction (a
 /// trigger's function, for each row): while no transaction is writing the
 /// rows, the committed ones, cached, are what `tx` sees too.

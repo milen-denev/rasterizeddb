@@ -1790,6 +1790,9 @@ impl NativeSession {
         crate::core::rql::sequence::session::Scope {
             database: self.database.id,
             values: self.sequence_values.clone(),
+            // (A statement that calls a sequence's function is not run on
+            // this path; a column's default is asked nothing.)
+            asked: None,
         }
     }
 

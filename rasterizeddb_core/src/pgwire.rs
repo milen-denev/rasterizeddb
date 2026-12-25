@@ -12691,7 +12691,9 @@ where
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
+        asked: sequence_statements::asked_of(database, state),
     };
+    sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
@@ -13659,10 +13661,13 @@ where
             fail_statement(state, stream, code, &message).await?;
             return Ok(());
         }
-        match crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), None, false).await {
+        let asked = crate::core::rql::sequence::session::asked();
+        match crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref()).await {
             Ok(None) => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
                 Ok(again) => {
+                    // (The marks in it are this statement's alone.)
+                    crate::core::rql::prepared::note_rewritten();
                     inlined_definers = again.into_owned();
                     inlined_definers.as_str()
                 }
@@ -13711,7 +13716,8 @@ where
                 // when the statement's own were put in. EXECUTE on them, and
                 // what their bodies read, was asked for with the view
                 // (`privilege_statements::check`).
-                let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                let asked = crate::core::rql::sequence::session::asked();
+                let text = match crate::core::rql::functions::inline_as_owners(database, &text, state.current_tx(), asked.as_deref()).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -13765,6 +13771,9 @@ where
     // Read here: the role's name is borrowed from the session, which the
     // partition rewrite below takes whole.
     let role_scoped = sequence_role.is_some();
+    // The sequence calls in it are asked about where they run.
+    let asked = crate::core::rql::sequence::session::asked();
+    sequence_statements::read_rights(database, state.current_tx(), asked.as_deref(), stmt).await;
     // A partitioned parent (`rql::declared_partitions`), after the views: a
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.
