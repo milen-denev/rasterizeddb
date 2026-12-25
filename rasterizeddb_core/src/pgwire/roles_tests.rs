@@ -711,3 +711,90 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
     let e = refused(&db, &mut s, "SELECT * FROM secret").await;
     assert!(e.contains("42501"), "{e}");
 }
+
+/// Every spelling of a write asks for the right to it: a verb is a whole
+/// word, a WITH holds queries and changes of rows alone, and a TRUNCATE is
+/// read as it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_asked_for_however_it_is_spelled() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["nobody_r", "reader_r", "writer_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO sec VALUES (1, 10), (2, 20)",
+        "CREATE TABLE oth (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE par (id INT PRIMARY KEY)",
+        "CREATE TABLE chi (id INT PRIMARY KEY, p INT REFERENCES par (id))",
+        "INSERT INTO par VALUES (1)",
+        "INSERT INTO chi VALUES (1, 1)",
+        "GRANT SELECT ON sec TO reader_r",
+        "GRANT ALL ON oth TO nobody_r",
+        "GRANT ALL ON oth TO reader_r",
+        "GRANT ALL ON par TO nobody_r",
+        "GRANT ALL ON par TO reader_r",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON sec TO writer_r",
+        "GRANT TRUNCATE ON oth TO writer_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["nobody_r", "reader_r"] {
+        for sql in [
+            "UPDATEX sec SET v = 0",
+            "UPDATEX sec SET v = v RETURNING *",
+            "DELETE FROMX sec",
+            "INSERT INTOX sec VALUES (3, 3)",
+            "DROP TABLEX sec",
+            "ALTER TABLEX sec ADD COLUMN z INT",
+            "EXPLAIN ANALYZE UPDATEX sec SET v = 0",
+            "WITH q AS (UPDATEX sec SET v = 0) SELECT 1",
+            "WITH q AS (TRUNCATE sec) SELECT 1",
+            "WITH q AS (TRUNCATE TABLE sec) SELECT 1",
+            "WITH q AS (DROP TABLE sec) SELECT 1",
+            "WITH q AS (ALTER TABLE sec ADD COLUMN z INT) SELECT 1",
+            "WITH q AS (SELECT 1) TRUNCATE sec",
+            "WITH q AS (SELECT 1) DROP TABLE sec",
+            "EXPLAIN ANALYZE WITH q AS (TRUNCATE sec) SELECT 1",
+            "WITH q AS (DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS ( DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS (UPDATE sec SET v = 0 RETURNING id) SELECT * FROM q",
+            "WITH q AS (INSERT INTO sec VALUES (9, 9) RETURNING id) SELECT * FROM q",
+            "EXPLAIN ANALYZE WITH q AS (DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS (SELECT 1)DELETE FROM sec",
+            "WITH q AS (SELECT 1)UPDATE sec SET v = 0",
+            "WITH q AS (SELECT 1)INSERT INTO sec VALUES (9, 9)",
+            "TRUNCATE sec",
+            "TRUNCATE oth,sec",
+            "TRUNCATE sec,oth",
+            "TRUNCATE TABLE sec*",
+            "TRUNCATE ONLY sec",
+            "TRUNCATE par CASCADE",
+        ] {
+            act_as(&mut s, Some(role));
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501") || e.contains("42601"), "{role}: {sql}: {e}");
+            act_as(&mut s, None);
+            let kept = first_cell(&db, &mut s, "SELECT count(*) || ':' || sum(v) FROM sec").await;
+            assert_eq!(kept.as_deref(), Some("2:30"), "{role}: {sql}");
+            assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM chi").await.as_deref(), Some("1"), "{role}: {sql}");
+        }
+    }
+    // With the rights, the same forms run.
+    act_as(&mut s, Some("writer_r"));
+    for sql in [
+        "WITH q AS (UPDATE sec SET v = 11 WHERE id = 1 RETURNING id) SELECT * FROM q",
+        "WITH q AS (SELECT 1)UPDATE sec SET v = 12 WHERE id = 1",
+        "WITH q AS (DELETE FROM sec WHERE id = 2 RETURNING id) SELECT * FROM q",
+        "WITH q AS (SELECT 1)DELETE FROM sec WHERE id = 1",
+        "WITH q AS (INSERT INTO sec VALUES (5, 5) RETURNING id) SELECT * FROM q",
+        "TRUNCATE oth,sec",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM sec").await.as_deref(), Some("0"));
+    // A CREATE TABLE AS keeps its WITH, and asks for CREATE as any does.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO writer_r").await;
+    act_as(&mut s, Some("writer_r"));
+    ok(&db, &mut s, "CREATE TABLE made AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+}

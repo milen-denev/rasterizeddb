@@ -88,6 +88,37 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The first word of `text`, past parentheses and comments.
+fn opening_word(text: &str) -> &str {
+    let mut text = crate::core::sql_scan::after_leading_comments(text);
+    while let Some(inner) = text.strip_prefix('(') {
+        text = crate::core::sql_scan::after_leading_comments(inner);
+    }
+    let end = text
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// PostgreSQL's 42601 for a part of a `WITH`, or the statement after it,
+/// that is neither a query nor a change of rows. Both are run as statements,
+/// so any other would run too.
+fn refuse_other_statements(text: &str) -> Result<(), String> {
+    const ALLOWED: [&str; 8] = ["SELECT", "VALUES", "TABLE", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"];
+    let word = opening_word(text);
+    if ALLOWED.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        return Ok(());
+    }
+    if word.is_empty() {
+        let next = text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()).chars().next();
+        return Err(match next {
+            Some(c) => format!("syntax error at or near \"{c}\""),
+            None => "syntax error at end of input".to_string(),
+        });
+    }
+    Err(format!("syntax error at or near \"{word}\""))
+}
+
 /// Splits `WITH a AS (…), b AS (…) <rest>` into its definitions and the rest.
 ///
 /// `Ok(None)` when the statement has no `WITH` at all. `Err` when it has one
@@ -150,6 +181,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if body.is_empty() {
             return Err(format!("the WITH clause '{}' has an empty body", name));
         }
+        refuse_other_statements(&body)?;
         // `WITH m(o, n) AS (VALUES ('x', 'y'))`: the SELECT it means, its
         // columns `column1`… until the column list renames them. Every
         // reader of a body takes a query; a bare `VALUES` was run as a
@@ -168,6 +200,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if let Some(next) = after_body.strip_prefix(',') {
             rest = next.trim_start();
             continue;
+        }
+        // A `CREATE TABLE … AS` whose own `WITH` was moved to the front
+        // (`hoist_insert_with`) stands here too. Nothing at all is reported
+        // by who runs the statement.
+        if !after_body.trim().is_empty() && crate::core::rql::ctas::parse(after_body).is_none() {
+            refuse_other_statements(after_body)?;
         }
         return Ok(Some((defs, after_body.to_string())));
     }
@@ -3636,6 +3674,34 @@ mod tests {
         let (defs, _) = split_with("WITH a (x, \"y\") AS (SELECT 1, 2) SELECT x FROM a").expect("split").expect("a WITH");
         assert_eq!(defs[0].columns.as_deref(), Some(&["x".to_string(), "y".to_string()][..]));
         assert!(split_with("WITH a (x, ) AS (SELECT 1, 2) SELECT x FROM a").is_err());
+    }
+
+    #[test]
+    fn a_with_holds_queries_and_changes_of_rows_alone() {
+        for sql in [
+            "WITH q AS (SELECT 1) SELECT 1",
+            "WITH q AS ((SELECT 1) UNION (SELECT 2)) (SELECT 1)",
+            "WITH q AS (VALUES (1)) VALUES (2)",
+            "WITH q AS (/* n */ SELECT 1) SELECT 1",
+            "WITH q AS (WITH r AS (SELECT 1) SELECT * FROM r) SELECT 1",
+            "WITH q AS (DELETE FROM t RETURNING id) INSERT INTO u SELECT id FROM q",
+            "WITH q AS (SELECT 1) UPDATE t SET a = 1",
+            "WITH q AS (SELECT 1 AS a) CREATE TABLE n AS SELECT a FROM q",
+        ] {
+            assert!(split_with(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).is_some(), "{sql}");
+        }
+        for (sql, near) in [
+            ("WITH q AS (TRUNCATE t) SELECT 1", "TRUNCATE"),
+            ("WITH q AS ((DROP TABLE t)) SELECT 1", "DROP"),
+            ("WITH q AS (/* n */ ALTER TABLE t ADD z INT) SELECT 1", "ALTER"),
+            ("WITH q AS (UPDATEX t SET a = 1) SELECT 1", "UPDATEX"),
+            ("WITH q AS (SELECT 1) TRUNCATE t", "TRUNCATE"),
+            ("WITH q AS (SELECT 1) DROP TABLE t", "DROP"),
+            ("WITH q AS (SELECT 1), r AS (GRANT SELECT ON t TO u) SELECT 1", "GRANT"),
+            ("WITH q AS (SELECT 1) CREATE TABLE n (a INT)", "CREATE"),
+        ] {
+            assert_eq!(split_with(sql).unwrap_err(), format!("syntax error at or near \"{near}\""), "{sql}");
+        }
         // Fewer names than columns rename the first ones; more is 42P10.
         assert_eq!(renamed(vec!["?column?".into(), "b".into()], &defs[0]).unwrap(), ["x", "y"]);
         let one = CteDef { name: "t".into(), body: String::new(), columns: Some(vec!["k".into()]), recursive: false };

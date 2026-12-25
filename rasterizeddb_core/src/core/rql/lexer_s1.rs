@@ -696,10 +696,19 @@ fn opening_keywords_spaced(query: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `query` (in capitals) opens with the words `verb`, the last of
+/// them whole: `UPDATEX t` is no `UPDATE`. A name's quote, a parenthesis or
+/// a `*` may follow at once.
+fn opens_with(query: &[u8], verb: &[u8]) -> bool {
+    simd_compare_strings(query, verb, &ComparerOperation::StartsWith)
+        && query
+            .get(verb.len())
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii()))
+}
+
 fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<QueryPurpose> {
-    use ComparerOperation::StartsWith;
     use QueryPurpose::*;
-    if simd_compare_strings(query_bytes, b"VACUUM", &StartsWith) {
+    if opens_with(query_bytes, b"VACUUM") {
         // `VACUUM`, `VACUUM FULL`, `VACUUM t`, `VACUUM FULL t`. Postgres also
         // accepts a parenthesised option list and a column list; neither adds
         // anything this engine can act on, so both are ignored rather than
@@ -744,22 +753,22 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         }
 
         Some(Vacuum(VacuumRequest { table_name, full, recompress }))
-    } else if simd_compare_strings(query_bytes, b"CREATE INDEX", &StartsWith)
+    } else if opens_with(query_bytes, b"CREATE INDEX")
         && (crate::core::rql::path_index::parse_create(query_trimmed).is_some()
             || crate::core::index::ddl::parse_create(query_trimmed).is_some())
     {
         Some(CreateIndex(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"DROP INDEX", &StartsWith) {
+    } else if opens_with(query_bytes, b"DROP INDEX") {
         Some(DropIndex(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"CREATE TABLE", &StartsWith)
+    } else if opens_with(query_bytes, b"CREATE TABLE")
         || crate::core::rql::ledger_ddl::split(query_trimmed).is_some()
     {
         // `CREATE LEDGER TABLE` and `CREATE VAULT` too: the executor turns
         // them into the plain create they stand for (`ledger_ddl`).
         Some(CreateTable(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"DROP TABLE", &StartsWith) {
+    } else if opens_with(query_bytes, b"DROP TABLE") {
         Some(DropTable(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"ALTER TABLE", &StartsWith) {
+    } else if opens_with(query_bytes, b"ALTER TABLE") {
         let upper = query_trimmed.to_ascii_uppercase();
         // Every `ALTER TABLE` is routed to the one handler, which decides what
         // the statement asks for. Matching on `ADD COLUMN` and friends left
@@ -772,16 +781,16 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         } else {
             Some(AddColumn(query_trimmed.to_string()))
         }
-    } else if simd_compare_strings(query_bytes, b"TRUNCATE", &StartsWith)
+    } else if opens_with(query_bytes, b"TRUNCATE")
         && query_bytes.get(b"TRUNCATE".len()).is_none_or(|b| b.is_ascii_whitespace())
     {
         Some(Truncate(query_trimmed.to_string()))
-    } else if simd_compare_strings(query_bytes, b"LOCK", &StartsWith) {
+    } else if opens_with(query_bytes, b"LOCK") {
         match crate::core::rql::row_lock::parse_lock_table(query_trimmed) {
             Some(outcome) => Some(LockTable(outcome)),
             None => None,
         }
-    } else if simd_compare_strings(query_bytes, b"INSERT INTO", &StartsWith) {
+    } else if opens_with(query_bytes, b"INSERT INTO") {
         if let Some(table_name_extract) = query_trimmed.split_whitespace().nth(2) {
             let (query, on_conflict_do_nothing, on_conflict_update, on_conflict_target) =
                 split_on_conflict(query_trimmed);
@@ -795,11 +804,11 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         } else {
             None
         }
-    } else if simd_compare_strings(query_bytes, b"UPDATE", &StartsWith) {
+    } else if opens_with(query_bytes, b"UPDATE") {
         Some(UpdateRow(unqualify_write_target(query_trimmed, 1)))
-    } else if simd_compare_strings(query_bytes, b"DELETE FROM", &StartsWith) {
+    } else if opens_with(query_bytes, b"DELETE FROM") {
         Some(DeleteRow(unqualify_write_target(query_trimmed, 2)))
-    } else if simd_compare_strings(query_bytes, b"SELECT", &StartsWith) {
+    } else if opens_with(query_bytes, b"SELECT") {
         // Extract table name after the statement's own "FROM".
         //
         // Depth-aware, because a select item may contain one: `EXTRACT(EPOCH
