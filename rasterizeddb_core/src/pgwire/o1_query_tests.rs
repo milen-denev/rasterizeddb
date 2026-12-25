@@ -456,6 +456,7 @@ async fn a_row_is_compared_with_a_subquerys() {
         ("select id from t where (id, a) = (select id, a from t)", &["!21000"]),
         ("select id from t where (id, a) = (select 1, 1 where false)", &[]),
         ("select id from t where (id, a) = (select 1)", &["!42601"]),
+        ("select id, (id, a) = (select 1, 2, 3) from t", &["!42601"]),
         ("select (1, 2) = (select 1, 2)", &["t"]),
         ("update t set a = 9 where row(id, a) = (select 2, 2) returning id", &["2"]),
         ("create table c (c0 int, c1 int)", &[]),
