@@ -557,6 +557,19 @@ fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> boo
         _ => None,
     };
     let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
+    // `NOT c IS NULL`, `NOT (… c IS NULL …)`: no NULL passes it.
+    let negated = |at: usize| {
+        let mut depth = 0usize;
+        (conditions.start..at).rev().any(|i| {
+            match toks[i] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') if depth > 0 => depth -= 1,
+                Tok::Punct('(') => return i > conditions.start && is(i - 1, "NOT"),
+                _ => return i + 1 == at && is(i, "NOT"),
+            }
+            false
+        })
+    };
     conditions.clone().any(|i| {
         let Some(name) = word(i) else { return false };
         if lock_set::reserved(&toks[i]) || OF_A_CONDITION.iter().any(|w| is(i, w)) || toks.get(i + 1) == Some(&Tok::Punct('(')) {
@@ -568,7 +581,7 @@ fn may_be_joined(toks: &[Tok<'_>], conditions: Range<usize>, label: &str) -> boo
             return false;
         }
         let after = if qualified { i + 3 } else { i + 1 };
-        !(is(after, "IS") && is(after + 1, "NULL") || is(after, "ISNULL"))
+        !(is(after, "IS") && is(after + 1, "NULL") || is(after, "ISNULL")) || negated(i)
     })
 }
 
