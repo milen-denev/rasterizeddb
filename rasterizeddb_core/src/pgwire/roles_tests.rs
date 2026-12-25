@@ -2064,6 +2064,10 @@ async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() 
     for word in ["where", "set", "for", "values", "order", "union", "limit"] {
         refused(&db, &mut s, &format!("SELECT * FROM mine AS {word}, theirs")).await;
     }
+    for from in ["mine AS join JOIN {}", "mine AS JOIN {}", "(SELECT 1 AS a) AS JOIN {}", "generate_series(1, 1) AS JOIN {}"] {
+        let sql = format!("SELECT s.v FROM {} s ON true", from.replace("{}", "theirs"));
+        refused(&db, &mut s, &sql).await;
+    }
     // A policy holds the same statements.
     act_as(&mut s, None);
     ok(&db, &mut s, "ALTER TABLE mine ENABLE ROW LEVEL SECURITY").await;

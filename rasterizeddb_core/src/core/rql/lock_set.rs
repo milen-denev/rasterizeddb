@@ -298,6 +298,9 @@ fn alias_at(toks: &[Tok<'_>], next: usize) -> Option<usize> {
     if is_kw(t, "FROM") && from_opens(toks, at) {
         return None;
     }
+    if given && !joins_nothing(toks, at) {
+        return None;
+    }
     let alias = *quoted
         || !reserved(t)
         // After `AS` any word is one; a query is what `CREATE TABLE t AS`
@@ -306,6 +309,19 @@ fn alias_at(toks: &[Tok<'_>], next: usize) -> Option<usize> {
         // (`UPDATE t SET offset = 1`: the word is the clause.)
         || ((given || is_any(toks, at, PLAIN_ALIAS)) && follows_relation(toks, at + 1) && toks.get(at + 2) != Some(&Tok::Punct('=')));
     alias.then_some(at)
+}
+
+/// Whether the word at `i`, after a relation's `AS`, is not the `JOIN` or the
+/// `USING` that brings the next relation: the join parser splits at those
+/// words, so one is an alias only where no relation comes after it.
+fn joins_nothing(toks: &[Tok<'_>], i: usize) -> bool {
+    if is_any(toks, i, &["JOIN"]) {
+        return ends_item(toks, i + 1) || is_any(toks, i + 1, &["JOIN"]);
+    }
+    if is_any(toks, i, &["USING"]) {
+        return follows_relation(toks, i + 1) && (ends_item(toks, i + 1) || begins_clause(toks, i + 1));
+    }
+    true
 }
 
 /// Whether the `FROM` at `i` opens a relation list, and is not a label
@@ -1596,7 +1612,7 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
         // is.)
         if is_kw(t, "AS") && !in_call && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && !is_any(toks, i + 1, &["FROM"]) {
             let depth = depth!();
-            if depth.labels || depth.list.is_some() {
+            if depth.labels || (depth.list.is_some() && joins_nothing(toks, i + 1)) {
                 i += 2;
                 continue;
             }
@@ -2185,6 +2201,14 @@ mod tests {
             "SELECT v AS from FROM t UNION ALL SELECT v FROM u",
             "SELECT 1 AS from, v FROM t WHERE v IN (SELECT v AS using FROM u)",
             "SELECT * FROM t JOIN (u) ON true",
+            "SELECT * FROM t AS JOIN u ON true",
+            "SELECT * FROM t AS JOIN (u) ON true",
+            "SELECT * FROM t AS JOIN (SELECT * FROM u) s ON true",
+            "SELECT * FROM (SELECT 1 FROM t) AS JOIN u ON true",
+            "SELECT * FROM generate_series(1, 1) AS JOIN u ON true, t",
+            "SELECT * FROM t AS using, u",
+            "SELECT * FROM t AS using JOIN u USING (id)",
+            "SELECT * FROM t JOIN u AS using USING (id)",
         ] {
             assert_eq!(set(sql), s(&[("t", AS), ("u", AS)]), "{sql}");
         }
@@ -2197,6 +2221,8 @@ mod tests {
         assert_eq!(set("UPDATE order SET a = 1, b = 2"), s(&[("order", RX)]));
         assert_eq!(set("DELETE FROM order"), s(&[("order", RX)]));
         assert_eq!(set("INSERT INTO order VALUES (1)"), s(&[("order", RX)]));
+        assert_eq!(set("DELETE FROM t AS USING u s WHERE true"), s(&[("t", RX), ("u", AS)]));
+        assert_eq!(set("DELETE FROM t AS USING (SELECT * FROM u) s WHERE true"), s(&[("t", RX), ("u", AS)]));
         assert_eq!(set("DROP TABLE order"), s(&[("order", AE)]));
         assert_eq!(set("UPDATE t SET offset = 1, b = 2"), s(&[("t", RX)]));
         assert_eq!(set("DELETE FROM t RETURNING 1 AS using, v"), s(&[("t", RX)]));
