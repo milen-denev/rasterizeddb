@@ -1419,6 +1419,66 @@ async fn mysql_upsert_from_a_derived_select() {
     assert_eq!(rows, [("u1".to_string(), 5, "F1b".to_string())]);
 }
 
+/// `ON DUPLICATE KEY UPDATE` asks an account for INSERT and UPDATE, as in
+/// MySQL, and for SELECT only on the columns whose stored values it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_upsert_by_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute("CREATE TABLE up (id INT AUTO_INCREMENT PRIMARY KEY, n INT)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON up TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    for sql in [
+        "INSERT INTO up (id, n) VALUES (1, 5) ON DUPLICATE KEY UPDATE n = VALUES(n)",
+        "INSERT INTO up (id, n) VALUES (1, 6) ON DUPLICATE KEY UPDATE n = VALUES(n)",
+    ] {
+        let done = clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        // The id may be that of a row that was there: not told.
+        assert_eq!((done.rows_affected() > 0, done.last_insert_id()), (true, 0), "{sql}");
+    }
+    let bound = "INSERT INTO up (id, n) VALUES (?, ?) ON DUPLICATE KEY UPDATE n = VALUES(n)";
+    for (id, n) in [(1, 7), (2, 8)] {
+        sqlx::query(bound).bind(id).bind(n).execute(&mut clerk).await.unwrap();
+    }
+    for sql in ["INSERT INTO up (id, n) VALUES (1, 1) ON DUPLICATE KEY UPDATE n = up.n + 1", "SELECT n FROM up"] {
+        assert!(clerk.execute(sql).await.is_err(), "{sql}");
+    }
+    let rows: Vec<(i32, i32)> = sqlx::query_as("SELECT id, n FROM up ORDER BY id").fetch_all(&mut root).await.unwrap();
+    assert_eq!(rows, [(1, 7), (2, 8)]);
+    // An account that may read the column is told the id.
+    let told = root.execute("INSERT INTO up (id, n) VALUES (3, 9) ON DUPLICATE KEY UPDATE n = VALUES(n)").await.unwrap();
+    assert_eq!(told.last_insert_id(), 3);
+}
+
+/// The counter moves past the ids a statement gave, though its account may not
+/// read them: the next id drawn is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_the_counter_passes_the_ids_of_an_account_that_may_not_read() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute("CREATE TABLE up (id INT AUTO_INCREMENT PRIMARY KEY, n INT)").await.unwrap();
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    postgres(&s).await.batch_execute("GRANT INSERT, UPDATE ON up TO clerk").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    let mut last = 0;
+    for (sql, given) in [
+        ("INSERT INTO up (id, n) VALUES (1, 5) ON DUPLICATE KEY UPDATE n = VALUES(n)", 1),
+        ("INSERT INTO up (id, n) VALUES (10, 5)", 10),
+        ("REPLACE INTO up (id, n) VALUES (20, 5)", 20),
+    ] {
+        clerk.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let drawn = root.execute("INSERT INTO up (n) VALUES (9)").await.unwrap_or_else(|e| panic!("after {sql}: {e}")).last_insert_id();
+        assert!(drawn > given && drawn > last, "after {sql}: {drawn}");
+        last = drawn;
+    }
+    assert!(clerk.execute("SELECT max(id) FROM up").await.is_err());
+}
+
 /// information_schema.columns in MySQL's words (Doctrine's MySQL schema
 /// reader, Nextcloud's install): COLUMN_TYPE, COLUMN_KEY, EXTRA, MySQL type
 /// names and unquoted defaults.

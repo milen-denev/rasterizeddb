@@ -825,6 +825,12 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
+    // What another front end reads for itself, never a client's text: what it
+    // moves an AUTO_INCREMENT counter past is not told to a login that may
+    // not read the column.
+    if state.system_statement && crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "SELECT") {
+        return None;
+    }
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
