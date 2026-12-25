@@ -2586,6 +2586,9 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let where_at = find_top(&tokens, set_at, &["WHERE"]);
     let tail_at = find_top(&tokens, set_at, &["ORDER", "LIMIT"]);
     let assign_end = where_at.or(tail_at).unwrap_or(tokens.len());
+    if split_commas(target).len() > 1 || find_top(target, 0, &["STRAIGHT_JOIN"]).is_some() {
+        return Err(MyError::unsupported("this form of multi-table UPDATE"));
+    }
 
     // `UPDATE a LEFT JOIN b ON c SET … WHERE w` (Grafana's star migration):
     // the rows with a match as the inner join updates them, and those
@@ -2629,6 +2632,8 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         (table, None, None)
     };
     out.push(Token::word("SET"));
+    // Of joined tables the first is written, and no other.
+    let written = join_at.and_then(|_| relations_of(target).into_iter().next()).map(|(_, label)| label);
     let mut assigned = Vec::new();
     for (n, part) in split_commas(&tokens[set_at + 1..assign_end])
         .into_iter()
@@ -2642,6 +2647,12 @@ fn rewrite_update(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
             .last()
             .and_then(|t| t.ident())
             .ok_or_else(|| MyError::syntax("a column name was expected"))?;
+        let of = (eq >= 3 && part[eq - 2].is_op(".")).then(|| part[eq - 3].ident()).flatten();
+        if let (Some(of), Some(label)) = (of, &written) {
+            if of.to_lowercase() != *label {
+                return Err(MyError::unsupported("a multi-table UPDATE that assigns a column of another table than its first"));
+            }
+        }
         if n > 0 {
             out.push(Token::op(","));
         }
@@ -2805,6 +2816,41 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     Ok(forward)
 }
 
+/// Each table of a FROM list, or of an UPDATE's: (table, the label it is read
+/// by).
+fn relations_of(sources: &[Token]) -> Vec<(String, String)> {
+    let mut starts = vec![0usize];
+    let mut depth = 0usize;
+    for (k, t) in sources.iter().enumerate() {
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (t.is_op(",") || t.is_word("JOIN") || t.is_word("STRAIGHT_JOIN")) {
+            starts.push(k + 1);
+        }
+    }
+    const NOT_A_LABEL: &[&str] = &[
+        "ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN", "OUTER", "USE", "FORCE", "IGNORE",
+        "PARTITION",
+    ];
+    let mut relations: Vec<(String, String)> = Vec::new();
+    for start in starts {
+        let Some((table, mut after)) = table_name_at(sources, start) else { continue };
+        if kw(sources, after, "AS") {
+            after += 1;
+        }
+        let label = sources
+            .get(after)
+            .filter(|t| !NOT_A_LABEL.iter().any(|w| t.is_word(w)))
+            .and_then(|t| t.ident())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| table.clone());
+        relations.push((table, label));
+    }
+    relations
+}
+
 /// Numbers the key tables of [`delete_several`], unique in the process.
 static MULTI_DELETE_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2825,33 +2871,7 @@ fn delete_several(tokens: &[Token], targets: &[Vec<Token>], from_at: usize, cx: 
         return Err(MyError::unsupported("a prepared DELETE from more than one table"));
     }
     let sources = &tokens[from_at + 1..where_at.unwrap_or(tokens.len())];
-    // Each relation of the FROM list: (table, the label it is read by).
-    let mut starts = vec![0usize];
-    let mut depth = 0usize;
-    for (k, t) in sources.iter().enumerate() {
-        if t.is_op("(") {
-            depth += 1;
-        } else if t.is_op(")") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && (t.is_op(",") || t.is_word("JOIN") || t.is_word("STRAIGHT_JOIN")) {
-            starts.push(k + 1);
-        }
-    }
-    const NOT_A_LABEL: &[&str] = &["ON", "USING", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN", "OUTER"];
-    let mut relations: Vec<(String, String)> = Vec::new();
-    for start in starts {
-        let Some((table, mut after)) = table_name_at(sources, start) else { continue };
-        if kw(sources, after, "AS") {
-            after += 1;
-        }
-        let label = sources
-            .get(after)
-            .filter(|t| !NOT_A_LABEL.iter().any(|w| t.is_word(w)))
-            .and_then(|t| t.ident())
-            .map(str::to_lowercase)
-            .unwrap_or_else(|| table.clone());
-        relations.push((table, label));
-    }
+    let relations = relations_of(sources);
     let database = cx.env.database().clone();
     let mut picked: Vec<(String, String, String)> = Vec::new();
     for target in targets {
@@ -2943,6 +2963,16 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
         }
         let join_at = find_top(sources, 0, &["JOIN", "INNER"])
             .ok_or_else(|| MyError::unsupported("this form of multi-table DELETE"))?;
+        // An outer or a NATURAL join, a USING: no condition of the DELETE
+        // says what they join. The rows by the keys the join answers.
+        if find_top(&sources[..join_at], 0, &["LEFT", "RIGHT", "CROSS", "NATURAL", "STRAIGHT_JOIN"]).is_some()
+            || find_top(sources, join_at, &["NATURAL", "USING"]).is_some()
+        {
+            return delete_several(&tokens, &targets, from_at, cx);
+        }
+        if split_commas(sources).len() > 1 {
+            return Err(MyError::unsupported("this form of multi-table DELETE"));
+        }
         // Each inner join after the first table: its relation and its ON (a
         // JOIN without ON is a cross join, its condition in the WHERE:
         // Hibernate 6's form, `delete cc from a cc join b uc join c u where
@@ -3029,6 +3059,22 @@ fn rewrite_delete(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyError> {
     let where_at = find_top(&tokens, after, &["WHERE"]);
     let tail_at = find_top(&tokens, after, &["ORDER", "LIMIT"]);
     let head_end = where_at.or(tail_at).unwrap_or(tokens.len());
+    // `DELETE FROM a USING t a JOIN u …` is `DELETE a FROM t a JOIN u …`. A
+    // USING that does not name the target is the engine's own.
+    if let Some(u) = find_top(&tokens[..head_end], after, &["USING"]) {
+        let targets = split_commas(&tokens[i + 1..u]);
+        let relations = relations_of(&tokens[u + 1..head_end]);
+        if targets.len() > 1 || relations.iter().any(|(_, label)| *label == table) {
+            let mut other = vec![tokens[0].clone()];
+            other.extend(tokens[i + 1..u].iter().cloned());
+            other.push(Token::word("FROM"));
+            other.extend(tokens[u + 1..].iter().cloned());
+            return rewrite_delete(other, cx);
+        }
+        if relations.iter().any(|(name, _)| *name == table) {
+            return Err(MyError::new(1109, "42S02", format!("Unknown table '{table}' in MULTI DELETE")));
+        }
+    }
     out.extend(rewrite_expr(tokens[i..head_end].to_vec(), cx)?);
     if let Some(t) = tail_at {
         out.push(Token::word("WHERE"));
@@ -5627,6 +5673,51 @@ mod tests {
             tr(&e, "DELETE a FROM a JOIN b ON a.id = b.id WHERE b.z = 1"),
             "DELETE FROM a USING b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// Every join of a multi-table write is a condition of it.
+    ///
+    /// Mutation: `rewrite_delete` reads LEFT as an alias and passes USING by;
+    /// the first becomes the inner join, the second takes every row.
+    #[test]
+    fn a_joined_write_keeps_its_conditions() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for sql in ["CREATE TABLE a (id INT PRIMARY KEY, x INT)", "CREATE TABLE b (id INT PRIMARY KEY, x INT)"] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+            let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+            assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        }
+        for from in [
+            "a LEFT JOIN b ON a.id = b.id WHERE b.id IS NULL",
+            "a RIGHT JOIN b ON a.id = b.id",
+            "a CROSS JOIN b WHERE a.id = b.id",
+            "a NATURAL JOIN b",
+            "a JOIN b USING (id)",
+        ] {
+            for sql in [format!("DELETE a FROM {from}"), format!("DELETE FROM a USING {from}")] {
+                let got = tr(&e, &sql);
+                assert!(got.starts_with("CREATE TEMP TABLE rdb_multi_delete_"), "{sql}: {got}");
+                assert!(got.contains("DELETE FROM a WHERE id IN (SELECT k0 FROM rdb_multi_delete_"), "{sql}: {got}");
+            }
+        }
+        for (sql, expected) in [
+            ("DELETE FROM a USING a JOIN b ON a.id = b.id", "DELETE FROM a USING b WHERE (a.id = b.id)"),
+            ("UPDATE a z JOIN b ON z.id = b.id SET z.x = b.x", "UPDATE a z SET x = b.x FROM b WHERE (z.id = b.id)"),
+        ] {
+            assert_eq!(tr(&e, sql), expected, "{sql}");
+        }
+        for (sql, code) in [
+            ("UPDATE a JOIN b ON a.id = b.id SET b.x = 1", 1235),
+            ("UPDATE a LEFT JOIN b ON a.id = b.id SET b.x = 1", 1235),
+            ("UPDATE a STRAIGHT_JOIN b ON a.id = b.id SET a.x = 1", 1235),
+            ("UPDATE a, b SET a.x = 1 WHERE a.id = b.id", 1235),
+            ("DELETE a FROM a, b JOIN c ON b.id = c.id WHERE a.id = b.id", 1235),
+            ("DELETE a FROM a LEFT JOIN b ON a.id = b.id WHERE a.x = ?", 1235),
+            ("DELETE FROM a USING a z JOIN b ON z.id = b.id", 1109),
+        ] {
+            assert_eq!(err(&e, sql).code, code, "{sql}");
+        }
     }
 
     #[test]

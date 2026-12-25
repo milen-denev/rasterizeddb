@@ -2405,3 +2405,38 @@ async fn mysql_handler_does_not_handle_itself() {
     let after: i64 = sqlx::query_scalar("SELECT @after").fetch_one(&mut c).await.unwrap();
     assert_eq!(after, 1);
 }
+
+/// UPDATE and DELETE over joined tables write the joined rows of the table
+/// named, however the join is written; what cannot be is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE jw_a (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    c.execute("CREATE TABLE jw_b (id BIGINT PRIMARY KEY, y BIGINT, x BIGINT)").await.unwrap();
+    c.execute("INSERT INTO jw_a VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)").await.unwrap();
+    c.execute("INSERT INTO jw_b VALUES (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)").await.unwrap();
+    for sql in [
+        "UPDATE jw_a JOIN jw_b ON jw_a.id = jw_b.id SET jw_b.x = 9",
+        "UPDATE jw_a LEFT JOIN jw_b ON jw_a.id = jw_b.id SET jw_b.x = 9",
+        "UPDATE jw_a STRAIGHT_JOIN jw_b ON jw_a.id = jw_b.id SET jw_a.x = 9",
+        "UPDATE jw_a, jw_b SET jw_a.x = 9 WHERE jw_a.id = jw_b.id",
+    ] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT x FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [1, 2, 3, 4, 5, 6]);
+    for (sql, left) in [
+        ("DELETE jw_a FROM jw_a LEFT JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.id IS NULL AND jw_a.id > 1", vec![1, 2, 3, 4, 5]),
+        ("DELETE jw_a FROM jw_a CROSS JOIN jw_b WHERE jw_a.id = jw_b.id AND jw_b.y = 5", vec![1, 2, 3, 4]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id) WHERE jw_b.y = 4", vec![1, 2, 3]),
+        ("DELETE FROM jw_a USING jw_a JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.y = 3", vec![1, 2]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id)", vec![1]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), 1, "{sql}");
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(ids, left, "{sql}");
+    }
+}
