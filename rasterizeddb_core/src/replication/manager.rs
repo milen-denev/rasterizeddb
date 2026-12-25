@@ -249,6 +249,20 @@ pub(super) fn plain_row_write(sql: &str) -> bool {
         || word.eq_ignore_ascii_case("DELETE")
 }
 
+/// Whether `sql` writes rows of a table alone, a `TRUNCATE` among them, and
+/// not rows of the engine's catalogues, which go with a schema change (whose
+/// the table is).
+pub(super) fn writes_table_rows(sql: &str) -> bool {
+    const BEFORE_THE_NAME: [&str; 8] = ["INSERT", "INTO", "DELETE", "FROM", "UPDATE", "ONLY", "TRUNCATE", "TABLE"];
+    let mut words = sql.split(|c: char| c.is_whitespace() || matches!(c, '(' | '"' | ';')).filter(|word| !word.is_empty());
+    (plain_row_write(sql) || crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "TRUNCATE"))
+        && words.find(|word| !BEFORE_THE_NAME.iter().any(|w| word.eq_ignore_ascii_case(w))).is_some_and(|name| !of_the_engine(name))
+}
+
+fn of_the_engine(table: &str) -> bool {
+    table.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("__rdb_"))
+}
+
 /// Of a record's statements: the statement temporaries (a `WITH`'s, a
 /// catalogue view's) it makes and drops again. `None` when it leaves more than
 /// rows behind, a schema change of any other kind.
@@ -1121,7 +1135,8 @@ impl Replication {
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
     /// carries information, so it applies. So does one with a schema change,
-    /// which no later row stands for. (Where a serial counter was put is none:
+    /// which no later row stands for ([`Self::carries_older_rows`]: without
+    /// its rows). (Where a serial counter was put is none:
     /// a block that truncated, loaded its table again and set the counter
     /// emptied the peer of newer rows.)
     ///
@@ -1135,7 +1150,25 @@ impl Replication {
     /// each keeping its own write.
     pub fn is_superseded(&self, record: &TxnRecord) -> bool {
         let Some(own) = rows_alone(&record.statements) else { return false };
-        let mut written = record.tables.iter().filter(|table| !own.contains(&table.as_str())).peekable();
+        self.all_written_later(record, |table| own.contains(&table))
+    }
+
+    /// Whether `record` has a schema change and beside it writes that
+    /// [`Self::is_superseded`] would drop: the change is made, and of its
+    /// statements those that write rows are passed over
+    /// ([`writes_table_rows`]). Run with it, they went over newer rows, which
+    /// the node that made them has.
+    pub fn carries_older_rows(&self, record: &TxnRecord) -> bool {
+        use crate::core::rql::{catalog_views, cte};
+        let of_a_statement = |table: &str| table.starts_with(cte::TEMP_TABLE_PREFIX) || table.starts_with(catalog_views::TEMP_PREFIX);
+        rows_alone(&record.statements).is_none()
+            && self.all_written_later(record, |table| of_the_engine(table) || of_a_statement(table))
+    }
+
+    /// Whether every table of `record` that is not `apart` was written here
+    /// later than it, and there is one.
+    fn all_written_later(&self, record: &TxnRecord, apart: impl Fn(&str) -> bool) -> bool {
+        let mut written = record.tables.iter().filter(|table| !apart(table)).peekable();
         written.peek().is_some()
             && written.all(|table| match self.table_stamp(table) {
                 None => false,
@@ -2388,6 +2421,43 @@ mod tests {
         // A read's alone: no table is written.
         let read = [fed[0], fed[1], fed[3]];
         assert!(!replication.is_superseded(&of(&read, &tables[..1], 4_000)));
+    }
+
+    /// A block's old row write does not run for the schema change beside it:
+    /// run, it went over a newer row here, and the node that made it had the
+    /// newer one. The change is made.
+    #[test]
+    fn a_schema_change_does_not_carry_an_old_write_over_a_newer_one() {
+        let replication = configured();
+        for table in ["t", "__rdb_acl"] {
+            replication.stamp_tables(&[table.to_string()], 5_000, 1);
+        }
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let both = ["UPDATE t SET n = 1 WHERE id = 1", "CREATE INDEX i ON t (n)"];
+        assert!(replication.carries_older_rows(&of(&both, &["t"], 4_000)));
+        assert!(replication.carries_older_rows(&of(&both, &["t", "__cte_w_0_ab"], 4_000)));
+        assert!(!replication.is_superseded(&of(&both, &["t"], 4_000)), "the index is made");
+        assert!(!replication.carries_older_rows(&of(&both, &["t"], 6_000)), "the remote write is later");
+        let made = ["CREATE TABLE u (id INT)", "INSERT INTO u (id) VALUES (1)", both[0]];
+        assert!(!replication.carries_older_rows(&of(&made, &["u", "t"], 4_000)), "u has no later write");
+        assert!(!replication.carries_older_rows(&of(&both[1..], &[], 4_000)));
+        assert!(!replication.carries_older_rows(&of(&both[..1], &["t"], 4_000)), "rows alone are dropped whole");
+        let owned = ["CREATE TABLE u (id INT)", "INSERT INTO __rdb_acl (relation) VALUES ('u')"];
+        assert!(!replication.carries_older_rows(&of(&owned, &["__rdb_acl"], 4_000)), "whose u is goes with it");
+
+        for sql in ["INSERT INTO t VALUES (1)", " update \"t\" SET n = 1", "DELETE FROM ONLY t", "TRUNCATE TABLE t"] {
+            assert!(writes_table_rows(sql), "{sql}");
+        }
+        for sql in ["INSERT INTO __rdb_acl (relation) VALUES ('t')", "DELETE FROM \"__rdb_acl\"", both[1], "CREATE TABLE x AS SELECT 1"] {
+            assert!(!writes_table_rows(sql), "{sql}");
+        }
     }
 
     #[test]

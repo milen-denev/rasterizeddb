@@ -996,6 +996,15 @@ async fn apply_one(
         return;
     }
 
+    // One with a schema change is made without such rows.
+    let without_rows = policy == ConflictPolicy::LastWriterWins && replication.carries_older_rows(&record);
+    if without_rows {
+        info!(
+            "The rows of transaction {}:{} are superseded by later local writes; its schema change is made without them",
+            record.origin, record.seq
+        );
+    }
+
     // A statement that is not a plain row write (a schema change) takes locks
     // that the records waiting in the group may hold their side of, and its
     // undo ends with a sync of its own. It runs with nothing waiting, and is
@@ -1112,6 +1121,9 @@ async fn apply_one(
             // Where a `setval` put the counter of a serial column there: it is
             // put there once the record is applied (`statements_applied`).
             if crate::core::rql::sequence_catalog::is_a_counters(statement) {
+                continue;
+            }
+            if without_rows && super::manager::writes_table_rows(statement) {
                 continue;
             }
             // A catalogue change, on the default stream: made in this node's
@@ -3038,6 +3050,28 @@ mod tests {
             1,
             "a superseded record still advances the stream"
         );
+    }
+
+    /// Beside a schema change the older rows alone are dropped.
+    #[tokio::test]
+    async fn last_writer_wins_makes_a_schema_change_without_the_older_rows_beside_it() {
+        let database = database().await;
+        create_table(&database).await;
+        let replication = database.replication.clone();
+        replication
+            .update_config(|config| {
+                config.conflict = ConflictPolicy::LastWriterWins;
+                Ok(())
+            })
+            .unwrap();
+        replication.stamp_tables(&["repl_t".to_string()], 10_000_000, 1);
+
+        let statements = vec!["INSERT INTO repl_t (id, name) VALUES (1, 'ada')", "CREATE TABLE repl_u (id INT)"];
+        let outcome = apply_record(&database, &replication, record(2, 1, statements), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert_eq!(row_count(&database).await, 0);
+        assert!(database.has_table("repl_u"));
+        assert_eq!(replication.applied().high_water(2), 1);
     }
 
     #[tokio::test]

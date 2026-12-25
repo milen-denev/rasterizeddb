@@ -473,7 +473,9 @@ local write to *every* table it touches is dropped; one that is newer for any of
 them still carries information and applies. Ties are broken by node id so both
 ends of a link reach the same verdict. Schema changes are never dropped this way
 — a `CREATE TABLE` discarded as superseded would leave everything after it with
-nowhere to go. A `TRUNCATE` is a row write here, and a transaction with a
+nowhere to go. Of a transaction that has row writes beside a schema change, the
+change is made and the superseded row writes are passed over (1.2.10 and older
+drop such a transaction whole). A `TRUNCATE` is a row write here, and a transaction with a
 `setval` in it is dropped with its rows.
 The temporary relation that a `WITH` feeds a write
 from travels with it, and is neither a table it writes nor a schema change.
@@ -785,6 +787,14 @@ and saying why it might drift. Compute the value in the client and send a
 literal.
 
 Values the *engine* generates internally are not affected — see §3.1.
+
+Each peer evaluates a statement by its own release's rules, so where a release
+corrects how a value is read, peers of the older one store the older value.
+1.2.10 and later read `'20240131'` written for a `timestamp` column as that day;
+1.2.9 reads it as microseconds after 1970. Bring all peers to one release soon
+after each other, and while they differ write dates as `'2024-01-31'`, which
+every release reads alike. A Raft group ships rows, not statements, and is not
+affected.
 
 **Sequences are counted by each node.** What a node has not received it does not
 count past, so two nodes that take a number from one sequence at the same moment
