@@ -212,8 +212,12 @@ it: a node that comes back takes its peers' records first and is counted by them
 as soon as it does. (Before 1.2.10 such a node refused them, and restarting a
 strict cluster node by node could end with every node refusing writes.)
 
-Start a new, empty node once without `--replication-strict`: at its first start
-it writes its role catalogue, which a strict node with no peer refuses.
+What a server writes for itself as it starts, before it serves anyone (its role
+catalogue, its first role, the owners of its relations), is not asked whether
+peers are there, and waits for none: a new strict cluster comes up in any order.
+A client's writes are refused until enough peers stream. (A 1.2.9 node exits at
+its first start with `25006`: start such a node once without
+`--replication-strict`.)
 
 The price is write availability: under `sync` with one peer, losing either node
 stops writes on the other. Use `majority` to keep writing through the loss of a

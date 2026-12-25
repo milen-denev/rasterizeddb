@@ -279,6 +279,9 @@ tokio::task_local! {
     /// Set around work that is this node's own business: see
     /// [`Replication::local_only`].
     static LOCAL_ONLY: ();
+    /// Set around what the server writes for itself as it starts: see
+    /// [`Replication::at_start`].
+    static AT_START: ();
 }
 
 /// A node's replication state.
@@ -1081,6 +1084,22 @@ impl Replication {
         LOCAL_ONLY.try_with(|_| ()).is_ok()
     }
 
+    /// Runs `work`, the server's own writes before it serves anyone: its role
+    /// catalogue, its first role, and who owns what. No strict replication is
+    /// asked for them and no peer waited for: a fresh node has none yet, whose
+    /// own start may be waiting for this one, and it stopped at its first role
+    /// (25006). They are the same rows on every node, or its own alone
+    /// ([`Self::local_only`]). Never around what a client asks for, which is
+    /// why it is not the same as that one.
+    pub(crate) async fn at_start<F: std::future::Future>(work: F) -> F::Output {
+        AT_START.scope((), work).await
+    }
+
+    /// Whether the current task runs under [`Self::at_start`].
+    pub(crate) fn is_at_start() -> bool {
+        AT_START.try_with(|_| ()).is_ok()
+    }
+
     /// A write statement succeeded inside `tx`.
     ///
     /// Costs one relaxed load when replication is off, which is the point: this
@@ -1522,6 +1541,9 @@ impl Replication {
         let Some(seq) = self.release(root) else {
             return Ok(());
         };
+        if Self::is_at_start() {
+            return Ok(());
+        }
         self.wait_for_peers(seq).await
     }
 
@@ -1532,7 +1554,7 @@ impl Replication {
     /// driver's failover logic reads as "not a writable node".
     pub fn admit_write(&self) -> Result<(), String> {
         let config = self.config.load();
-        if !config.strict {
+        if !config.strict || Self::is_at_start() {
             return Ok(());
         }
         let peers = self.peers();

@@ -866,7 +866,7 @@ async fn prepare_socket(
     // Peer needs the role catalogue even when the TCP side runs under trust
     // and so never made one.
     for database in catalog.all() {
-        if let Err(e) = seed_roles(&database, &socket_auth).await {
+        if let Err(e) = crate::replication::Replication::at_start(seed_roles(&database, &socket_auth)).await {
             return Err(io::Error::new(io::ErrorKind::Other, e));
         }
     }
@@ -1087,7 +1087,7 @@ pub async fn seed_catalogue_roles(
             let (database, auth) = (databases.get(&name), auth.clone());
             Box::pin(async move {
                 match database {
-                    Some(database) => seed_roles(&database, &auth).await,
+                    Some(database) => crate::replication::Replication::at_start(seed_roles(&database, &auth)).await,
                     // Dropped, or closed by its customer, meanwhile.
                     None => Ok(()),
                 }
