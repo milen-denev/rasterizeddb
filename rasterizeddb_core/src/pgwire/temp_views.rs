@@ -305,7 +305,7 @@ fn refusal(temps: &[TempTable], stmt: &str) -> Option<Refusal> {
     if altered {
         let at = if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 };
         let (_, first, next) = lock_set::relation_span_at(&toks, at)?;
-        let one = of(&(spans.get(first)?.start..spans.get(next - 1)?.end))?;
+        of(&(spans.get(first)?.start..spans.get(next - 1)?.end))?;
         if kw(next, "SET") && kw(next + 1, "SCHEMA") {
             return Some(("0A000", "cannot move objects into or out of temporary schemas".to_string()));
         }

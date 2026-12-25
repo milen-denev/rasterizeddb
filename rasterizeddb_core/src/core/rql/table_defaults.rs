@@ -599,7 +599,7 @@ async fn may_use(database: &Arc<Database>, default: &ColumnDefault, tx: TxId) ->
     {
         return Err(said(refusal));
     }
-    if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text, read_as::Temporaries::Unseen).await {
+    if let Some(refusal) = privilege_statements::definer_refusal_of(database, asked, tx, &text, crate::core::rql::read_as::Temporaries::Unseen).await {
         return Err(said(refusal));
     }
     match held_text(database, Who { role: role.clone(), superuser }, &text, tx).await? {

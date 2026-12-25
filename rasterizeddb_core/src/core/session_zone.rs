@@ -565,7 +565,7 @@ mod tests {
         }
         // A client's comment is not taken for one.
         let written = "SELECT 1 /*rdb:zone=Asia/Tokyo*/";
-        assert_eq!(unmarked(&marked(written)), (written, SessionZone::Utc));
+        assert_eq!(unmarked(&marked(written)), (written, SessionZone::Utc, false));
         let commented = "SELECT 1 /* a note */";
         assert_eq!(unmarked(commented), (commented, SessionZone::Utc, false));
     }

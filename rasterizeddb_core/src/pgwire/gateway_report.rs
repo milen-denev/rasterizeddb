@@ -38,7 +38,7 @@ pub(super) struct Told {
 /// The session's own settings: each that is not what a new session of the
 /// same login has, as the value of a `SET`.
 fn settings_of(state: &SessionState) -> BTreeMap<String, String> {
-    let (statement_timeout, lock_timeout, shape_change, memory, _) = state.startup_settings;
+    let (statement_timeout, lock_timeout, shape_change, memory, _, login) = state.startup_settings;
     let mut out: BTreeMap<String, String> = state.settings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let on_off = |on: bool| if on { "on" } else { "off" }.to_string();
     let mut put = |changed: bool, name: &str, value: String| {
@@ -60,15 +60,15 @@ fn settings_of(state: &SessionState) -> BTreeMap<String, String> {
     }
     put(state.partition_trace, "partition_trace", "on".to_string());
     if let Some(on) = state.synchronous_commit {
-        put(true, "synchronous_commit", on_off(on));
+        put(state.synchronous_commit != login.synchronous_commit, "synchronous_commit", on_off(on));
     }
     put(
-        state.idle_in_transaction_timeout != state.limits.idle_in_transaction_session_timeout,
+        state.idle_in_transaction_timeout != login.idle_in_transaction.unwrap_or(state.limits.idle_in_transaction_session_timeout),
         "idle_in_transaction_session_timeout",
         format!("{}ms", state.idle_in_transaction_timeout.as_millis()),
     );
     put(
-        state.idle_session_timeout != state.limits.idle_session_timeout,
+        state.idle_session_timeout != login.idle_session.unwrap_or(state.limits.idle_session_timeout),
         "idle_session_timeout",
         format!("{}ms", state.idle_session_timeout.as_millis()),
     );
