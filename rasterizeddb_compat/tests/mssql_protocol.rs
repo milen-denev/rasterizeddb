@@ -5735,14 +5735,19 @@ async fn tiberius_a_recursion_stops_at_its_limit() {
         let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
         assert_eq!(number(&e), Some(530), "{e}");
     }
-    let merge = "MERGE INTO rec_row AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
-                 WHEN MATCHED THEN UPDATE SET a = t.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.i)";
+    // (A MERGE sets no column its ON reads: another one.)
+    batch(&mut c, "CREATE TABLE rec_merge (a INT, b INT); INSERT INTO rec_merge VALUES (1, 0), (2, 0)").await.unwrap();
+    let merge = "MERGE INTO rec_merge AS t USING (SELECT i FROM rec_view) AS s ON t.a = s.i \
+                 WHEN MATCHED THEN UPDATE SET b = s.i WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.i, 0)";
     let e = batch(&mut c, &format!("{merge};")).await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
-    let count = "SELECT count(*) FROM rec_row";
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 2);
+    // Its rows, and what it set of the two that were there.
+    let held = "SELECT count(*), sum(b) FROM rec_merge";
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (2, 0));
     batch(&mut c, &format!("{merge} OPTION (MAXRECURSION 149);")).await.unwrap();
-    assert_eq!(pg.query_one(count, &[]).await.unwrap().get::<_, i64>(0), 150);
+    let got = pg.query_one(held, &[]).await.unwrap();
+    assert_eq!((got.get::<_, i64>(0), got.get::<_, i64>(1)), (150, 3));
     let e = batch(&mut c, "SELECT COUNT(*) FROM rec_view").await.unwrap_err();
     assert_eq!(number(&e), Some(530), "{e}");
 
