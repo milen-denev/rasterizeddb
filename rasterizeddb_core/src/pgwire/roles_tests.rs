@@ -1436,3 +1436,44 @@ async fn a_table_with_two_underscores_is_granted_with_all_tables() {
     ok(&db, &mut s, "SELECT id FROM \"__EFMigrationsHistory\"").await;
     ok(&db, &mut s, "SELECT id FROM \"__newer\"").await;
 }
+
+/// The sequence `ADD COLUMN … SERIAL` makes is its table's, before the next
+/// start gives it to the database's owner and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sequence_of_an_added_serial_column_is_its_tables() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE t (id INT)").await;
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN s SERIAL").await;
+    privileges::mark_current(&db, "rasterized").await.unwrap();
+    for restarted in [false, true] {
+        if restarted {
+            privileges::assign_owners(&db, "rasterized").await.unwrap();
+            let rows = privileges::load(&db, None).await.unwrap();
+            assert_eq!(privileges::owner_of(&rows, "t_s_seq"), Some("rasterized"));
+        }
+        act_as(&mut s, Some("bob"));
+        for sql in ["SELECT last_value FROM t_s_seq", "ALTER SEQUENCE t_s_seq RESTART WITH 100"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, "SELECT last_value FROM t_s_seq").await;
+        ok(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 100").await;
+    }
+    // One that was made another role's is that role's.
+    let given = privileges::AclRow {
+        relation: "t_s_seq".to_string(),
+        grantee: "bob".to_string(),
+        privilege: "OWNER".to_string(),
+        grantor: "rasterized".to_string(),
+        grantable: false,
+    };
+    privileges::delete_where(&db, "relation = 't_s_seq'", None).await.unwrap();
+    privileges::put(&db, &given, None).await.unwrap();
+    refused(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 1").await;
+}

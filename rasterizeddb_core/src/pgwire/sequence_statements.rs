@@ -225,6 +225,29 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
     None
 }
 
+/// The table whose column `ADD COLUMN … SERIAL` made sequence `name` for:
+/// the column reads it, and it has the name such a one is given. It is a
+/// sequence of its own in the catalogue, with no owner, and at the next start
+/// the database's owner is given it as any relation without one
+/// (`privileges::assign_owners`). `None` for one that is another role's.
+pub(super) async fn table_of_serial(
+    database: &Arc<Database>,
+    rows: &[crate::core::rql::privileges::AclRow],
+    name: &str,
+    tx: Option<TxId>,
+) -> Option<String> {
+    use crate::core::rql::privileges::owner_of;
+    let (_, table, _) = sequence_catalog::implicit_sequences(database)
+        .into_iter()
+        .find(|(s, table, column)| s == name && sequence::sequence_name(table, column) == *name)?;
+    let given = match owner_of(rows, name) {
+        None => true,
+        Some(owner) if owner_of(rows, &table) == Some(owner) => true,
+        Some(owner) => crate::auth::lookup_role_in(database, owner, tx).await.is_none_or(|role| role.is_superuser),
+    };
+    given.then_some(table)
+}
+
 /// The refusal when `role` may not read a sequence `stmt` reads as a
 /// relation: SELECT on it, or on its table for a column's.
 async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: Option<&str>) -> Option<(&'static str, String)> {
@@ -243,6 +266,13 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
             continue;
         }
         let relation = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {
+            // (One `ADD COLUMN … SERIAL` made is a column's too.)
+            if table_of_serial(database, &rows, &r.name, tx)
+                .await
+                .is_some_and(|table| privileges::allows(&rows, role, &table, "SELECT"))
+            {
+                continue;
+            }
             &r.name
         } else if let Some((_, table, _)) = implicit.iter().find(|(s, _, _)| *s == r.name) {
             table

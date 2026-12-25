@@ -2506,6 +2506,8 @@ pub(super) async fn sequence_refusal(
             tables.extend(sequence_catalog::implicit_sequences(database).into_iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| t));
             let kept = sequence_catalog::load(database, Some(std::slice::from_ref(name)), tx).await.unwrap_or_default();
             tables.extend(kept.iter().filter_map(|d| d.owned_by.rsplit_once('.')).map(|(t, _)| t.to_string()));
+        } else {
+            tables.extend(sequence_statements::table_of_serial(database, &rows, name, tx).await);
         }
         if tables.is_empty() || !tables.iter().all(|t| privileges::owns(&rows, me, t)) {
             return Some(("42501", format!("must be owner of sequence {name}")));
