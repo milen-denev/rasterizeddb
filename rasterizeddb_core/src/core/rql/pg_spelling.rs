@@ -373,9 +373,20 @@ fn negated(value: &Node) -> Node {
     Node { text: format!("(NOT {})", value.text), plain, shape: Shape::Not, ..node(String::new(), BOOLEAN) }
 }
 
+/// Whether PostgreSQL casts `from` to `to` by a function, which is a call to
+/// the parentheses around it; another cast is what its value is.
+fn casts_by_call(from: &str, to: &str) -> bool {
+    let number = |ty: &str| integer(ty).is_some() || matches!(ty, BOOLEAN | NUMERIC | DOUBLE | "real");
+    let time = |ty: &str| is_moment(ty) || matches!(ty, TIME | "interval");
+    number(from) && number(to)
+        || time(from) && time(to)
+        || matches!(from, BOOLEAN | "name" | "bpchar") && matches!(to, TEXT | VARCHAR | "name" | "bpchar")
+}
+
 /// `(value)::to`.
 fn cast(value: &Node, to: &str) -> Node {
-    let shape = if value.needs_none(Within::Other) { Shape::Simple } else { Shape::Apart };
+    let simple = value.needs_none(Within::Other) || casts_by_call(&value.ty, to);
+    let shape = if simple { Shape::Simple } else { Shape::Apart };
     let plain = format!("{}::{to}", value.plain_in(Within::Other));
     Node { text: format!("({})::{to}", value.text), plain, shape, ..node(String::new(), to) }
 }
@@ -904,6 +915,12 @@ impl Parser<'_> {
     }
 
     fn signed(&mut self) -> Option<Node> {
+        if self.sign("+") {
+            let value = self.cast()?;
+            let number = integer(&value.ty).is_some() || matches!(value.ty.as_str(), NUMERIC | DOUBLE | "real");
+            let plain = format!("+ {}", value.plain_in(Within::Other));
+            return number.then(|| Node { plain, shape: Shape::Operator, ..node(format!("(+ {})", value.text), &value.ty) });
+        }
         if !self.sign("-") {
             return self.cast();
         }
@@ -926,7 +943,8 @@ impl Parser<'_> {
                     return None;
                 }
                 let of = value.ty.strip_suffix("[]")?.to_string();
-                value = node(format!("{}[{}]", value.text, index.text), &of);
+                let plain = format!("{}[{}]", value.plain, index.plain);
+                value = Node { plain, ..node(format!("{}[{}]", value.text, index.text), &of) };
             } else if self.sign("::") {
                 let ty = self.type_name()?;
                 value = cast_to(value, &ty)?;
@@ -1078,6 +1096,8 @@ impl Parser<'_> {
     /// `COALESCE` and its like, of values of one type.
     fn of_one_type(&self, word: &str, list: Vec<Node>) -> Option<Node> {
         let ty = common(&list)?;
+        // (It compares its values, and `character varying` has no `=` of its own.)
+        let ty = if word == "nullif" && ty == VARCHAR { TEXT.to_string() } else { ty };
         let list = list.into_iter().map(|value| as_type(value, &ty)).collect::<Option<Vec<_>>>()?;
         let read = !list.is_empty() && (word != "nullif" || list.len() == 2);
         read.then(|| call(&format!("{}(", word.to_ascii_uppercase()), &list, ")", &ty))
@@ -1184,7 +1204,14 @@ fn computed(op: &str, left: Node, right: Node) -> Option<Node> {
 /// `value::ty`, as it is written.
 fn cast_to(value: Node, ty: &str) -> Option<Node> {
     if value.ty == ty {
-        return Some(value);
+        // (A column may have a length or a scale, which such a cast takes off.)
+        let of_a_column = value.text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '"')) && !value.text.contains('(');
+        if of_a_column && matches!(ty, VARCHAR | "bpchar" | NUMERIC) {
+            return None;
+        }
+        // (`-5::int` is the minus of a cast, not the number -5.)
+        let kind = if matches!(value.kind, Kind::Number(_)) { Kind::Other } else { value.kind };
+        return Some(Node { kind, ..value });
     }
     match &value.kind {
         Kind::Unknown(text) => return literal(text, ty),
@@ -1315,6 +1342,11 @@ mod tests {
             ("left(b,1)='x'", "(\"left\"(b, 1) = 'x'::text)", "\"left\"(b, 1) = 'x'::text"),
             ("b||'x'='yx'", "((b || 'x'::text) = 'yx'::text)", "(b || 'x'::text) = 'yx'::text"),
             ("v||'x'='yx'", "(((v)::text || 'x'::text) = 'yx'::text)", "(v::text || 'x'::text) = 'yx'::text"),
+            ("a = -5::int", "(a = (- 5))", "a = (- 5)"),
+            ("a = +5", "(a = (+ 5))", "a = (+ 5)"),
+            ("(a > 0)::int = 1", "(((a > 0))::integer = 1)", "(a > 0)::integer = 1"),
+            ("ar[a+1] = 1", "(ar[(a + 1)] = 1)", "ar[a + 1] = 1"),
+            ("nullif(v, 'x') = 'y'", "(NULLIF((v)::text, 'x'::text) = 'y'::text)", "NULLIF(v::text, 'x'::text) = 'y'::text"),
             ("(a+1)::text = '2'", "(((a + 1))::text = '2'::text)", "((a + 1)::text) = '2'::text"),
             ("abs(n)>1", "(abs(n) > (1)::numeric)", "abs(n) > 1::numeric"),
             ("a>5000000000", "(a > '5000000000'::bigint)", "a > '5000000000'::bigint"),
@@ -1354,12 +1386,13 @@ mod tests {
             let both = Some((shown.to_string(), plain.to_string()));
             assert_eq!(expression(written, &columns), both, "{written}");
             // Printed, it is read again as the same; an array's cast goes to its
-            // elements then, in PostgreSQL too.
-            if !shown.contains("])::text[]") {
+            // elements then, a list of `AND` is one with that it stands in, and
+            // `(- 5)` is a number, in PostgreSQL too.
+            if !["])::text[]", ")) AND bo)", "(- 5)"].iter().any(|part| shown.contains(part)) {
                 assert_eq!(expression(shown, &columns), both, "{written}");
             }
         }
-        for left in ["f(a) > 0", "b ->> 'a' = 'x'", "(a, b) = (1, 'x')", "a = 1 --", "j @> '{}'", "b = E'x'", "(a > 0", "coalesce(a, 1.5) > 0", "c > 1", "length(a) > 1"] {
+        for left in ["f(a) > 0", "b ->> 'a' = 'x'", "(a, b) = (1, 'x')", "a = 1 --", "j @> '{}'", "b = E'x'", "(a > 0", "coalesce(a, 1.5) > 0", "c > 1", "length(a) > 1", "v::varchar = b"] {
             assert_eq!(expression(left, &columns), None, "{left}");
         }
     }
@@ -1369,6 +1402,7 @@ mod tests {
         for (ty, written, shown) in [
             ("integer", "1+2", "(1 + 2)"),
             ("integer", "-5", "'-5'::integer"),
+            ("integer", "+5", "(+ 5)"),
             ("numeric", "1e3", "'1000'::numeric"),
             ("numeric", "20.0", "20.0"),
             ("text", "'x'", "'x'::text"),
