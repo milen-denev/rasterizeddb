@@ -4949,7 +4949,7 @@ impl<S: StorageIO> Table<S> {
             let stale = own.as_deref().map(|o| &o.updated);
             #[cfg(feature = "columnar")]
             let found = if self.schema.special.is_column_only() {
-                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, written_by)).await?
+                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, visibility, written_by)).await?
             } else {
                 self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?
             };
@@ -5084,7 +5084,7 @@ impl<S: StorageIO> Table<S> {
             let stale = own.as_deref().map(|o| &o.updated);
             #[cfg(feature = "columnar")]
             let found = if self.schema.special.is_column_only() {
-                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
+                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, visibility, written_by)).await?
             } else {
                 self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?
             };

@@ -510,17 +510,17 @@ impl<'a> Judge<'a> {
 /// What a look found of the keys wanted.
 #[derive(Default)]
 struct Seen {
-    /// The place of one that is held.
-    held: Option<usize>,
+    /// The place of one that is held, and who wrote its row.
+    held: Option<(usize, TxId)>,
     open: Option<TxId>,
     again: bool,
 }
 
 impl Seen {
-    fn note(&mut self, wanted: usize, stand: Stand) {
+    fn note(&mut self, wanted: usize, created: TxId, stand: Stand) {
         match stand {
             Stand::Free => {}
-            Stand::Held => _ = self.held.get_or_insert(wanted),
+            Stand::Held => _ = self.held.get_or_insert((wanted, created)),
             Stand::Open(tx) => self.open = Some(tx),
             Stand::Again => self.again = true,
         }
@@ -601,7 +601,7 @@ async fn in_row_files<S: StorageIO>(
             let Some(cells) = shape.cells_of(&row, &flags) else { continue };
             let key = shape.key(&cells);
             if let Some(at) = wanted.places(hash_of(&key), &key) {
-                seen.note(at, stand);
+                seen.note(at, p.xmin, stand);
             }
         }
         if let Some(reason) = crate::core::cancel::tripped() {
@@ -697,7 +697,7 @@ async fn in_groups<S: StorageIO>(
             for place in keys.places(wanted.hashes[at], &(wanted.key)(at)) {
                 let row = keys.rows[place];
                 let marked = marks.iter().flat_map(|m| m.sets()).filter(|(_, rows)| rows.contains(row)).map(|(tx, _)| *tx);
-                seen.note(at, judge.stand(g.created_tx, marked.chain(g.dropped_tx)));
+                seen.note(at, g.created_tx, judge.stand(g.created_tx, marked.chain(g.dropped_tx)));
             }
         }
         if seen.held.is_some() {
@@ -713,8 +713,8 @@ async fn in_groups<S: StorageIO>(
 /// How one key, or the keys of a load, stand.
 pub(crate) enum Found {
     Free,
-    /// The one at this place is held.
-    Held(usize),
+    /// The one at this place is held, by a row of this transaction.
+    Held(usize, TxId),
     /// Not known before this transaction ends.
     Open(TxId),
 }
@@ -759,7 +759,7 @@ pub(crate) async fn find<S: StorageIO>(
 
 fn verdict(seen: &Seen) -> Option<Found> {
     match seen {
-        Seen { held: Some(at), .. } => Some(Found::Held(*at)),
+        Seen { held: Some((at, by)), .. } => Some(Found::Held(*at, *by)),
         Seen { open: Some(tx), .. } => Some(Found::Open(*tx)),
         Seen { again: true, .. } => None,
         _ => Some(Found::Free),
@@ -850,7 +850,7 @@ pub(super) async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>,
                         rows += add_held(table, g.take().into_iter().collect(), tx, false).await?;
                         None
                     }
-                    (at, Found::Held(place)) => {
+                    (at, Found::Held(place, _)) => {
                         let cells = all[at].cells(place).unwrap_or_default();
                         return Err(table.loaded_twice(at, &cells));
                     }
