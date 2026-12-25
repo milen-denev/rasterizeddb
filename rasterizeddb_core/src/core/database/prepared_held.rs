@@ -68,20 +68,44 @@ pub(super) fn write(dir: &Path, tx: TxId, kept: &Kept) -> io::Result<()> {
 /// Writes down, durable on return, that the Raft group ended `tx`, whose
 /// line stays until it is asked how: its outcome by its id is forgotten in
 /// time. In a file of another name first: until it is there, what it keeps is.
-#[cfg(feature = "sharding_raft")]
 pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()> {
-    let path = path(dir, tx);
+    let _replacing = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
     // (Of one whose file does not read, a superuser's to end.)
     let by = prepared_by(dir, tx).ok().flatten().unwrap_or_default();
+    replace(dir, tx, &ended_as(committed, &by))
+}
+
+/// Held over a read and replacement of a file that is there: the group may
+/// end a transaction while its role is renamed.
+static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ended_as(committed: bool, by: &str) -> Vec<u8> {
+    [ENDED.as_slice(), &[u8::from(committed)], by.as_bytes()].concat()
+}
+
+/// Puts `bytes` in the place of `tx`'s file, durable on return.
+fn replace(dir: &Path, tx: TxId, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{PREFIX}{tx}.tmp"));
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(ENDED)?;
-    file.write_all(&[u8::from(committed)])?;
-    file.write_all(by.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path(dir, tx))?;
     crate::core::sync_path::sync_dir(dir).map(|_| ())
+}
+
+/// Where role `from` prepared `tx`, it is `to`'s now, or nobody's (`None`).
+pub(super) fn role_changed(dir: &Path, tx: TxId, from: &str, to: Option<&str>) -> io::Result<()> {
+    let _replacing = REPLACING.lock().unwrap_or_else(|e| e.into_inner());
+    if prepared_by(dir, tx)?.as_deref() != Some(from) {
+        return Ok(());
+    }
+    if let Some(committed) = ended(dir, tx) {
+        return replace(dir, tx, &ended_as(committed, to.unwrap_or_default()));
+    }
+    let Some(mut kept) = read(dir, tx)? else { return Ok(()) };
+    kept.by = to.map(str::to_string);
+    replace(dir, tx, &encode(&kept))
 }
 
 /// How the Raft group ended `tx` ([`note_ended`]): whether it is committed.

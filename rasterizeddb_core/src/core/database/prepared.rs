@@ -22,6 +22,11 @@
 //! **Whose it is.** The role that prepared it ends it, or a superuser, as in
 //! PostgreSQL ([`Database::end_prepared_as`]). The name is kept with its
 //! locks. One that an older server prepared has none, and is a superuser's.
+//! A role renamed or dropped on this server is there too
+//! ([`Database::prepared_role_changed`]).
+//!
+//! What 1.2.10 kept in files of its own is brought over as the database
+//! opens (`prepared_older`).
 //!
 //! **Locks** (`prepared_held`). Its table, row and referenced-key locks stay
 //! its own to the outcome, and are written down for the next run, which takes
@@ -69,6 +74,7 @@ use crate::core::mvcc::{TxId, TxOutcome};
 
 use super::{Database, TransactionFamily};
 use super::prepared_held::{self as held, Kept};
+use super::prepared_older as older;
 pub(crate) use super::prepared_held::for_a_mark as prepared_held_for_a_mark;
 
 const FILE: &str = "rdb_prepared";
@@ -243,7 +249,7 @@ pub(crate) fn prepared_in(dir: &Path) -> Result<BTreeMap<String, Prepared>, Stri
 }
 
 /// Replaces `dir`'s file by one of `all`, durable when it returns.
-fn save_in(dir: &Path, all: &BTreeMap<String, Prepared>) -> Result<(), String> {
+pub(super) fn save_in(dir: &Path, all: &BTreeMap<String, Prepared>) -> Result<(), String> {
     use std::io::Write;
     let path = dir.join(FILE);
     let tmp = path.with_extension("tmp");
@@ -337,6 +343,21 @@ impl Database {
 
     fn save_prepared(&self, all: &BTreeMap<String, Prepared>) -> Result<(), String> {
         save_in(&self.prepared_dir()?, all)
+    }
+
+    /// Role `from` is called `to` now, or is gone (`None`): the transactions
+    /// it prepared are the renamed role's, or a superuser's alone. A role
+    /// made later under the name did not prepare them.
+    pub(crate) fn prepared_role_changed(&self, from: &str, to: Option<&str>) -> Result<(), String> {
+        if self.location.is_none() {
+            return Ok(());
+        }
+        let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.prepared_dir()?;
+        for t in self.prepared_whole()?.into_values() {
+            held::role_changed(&dir, t.tx, from, to).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Before block `tx` is prepared: its statements for the peers end with
@@ -601,7 +622,10 @@ impl Database {
             return Ok(());
         }
         let lost = in_set(&UNKNOWN, |u| u.contains(&(self.id, tx)));
-        match what_to_wait_for(certified::enabled(), raft_settled(), commit, lost, tx < self.transactions.opened_at()) {
+        // One that may be committed with no entry ([`Self::changes_ready`])
+        // waits for the log, whose certification cannot refuse it.
+        let certified = certified::enabled() && !(commit && !crate::core::shard::raft_apply::others_hold_data());
+        match what_to_wait_for(certified, raft_settled(), commit, lost, tx < self.transactions.opened_at()) {
             Wait::Nothing => Ok(()),
             Wait::Lost => Err(unknown(gid, "it was proposed before")),
             Wait::Log => {
@@ -625,6 +649,14 @@ impl Database {
         }
         match held::read(&self.prepared_dir()?, t.tx).map_err(|e| e.to_string())?.and_then(|kept| kept.changes) {
             Some(changes) => self.put_changes_back(t.tx, &changes),
+            // Nobody lacks them: as the server that prepared it commits it.
+            None if !crate::core::shard::raft_apply::others_hold_data() => {
+                log::warn!(
+                    "prepared transaction \"{gid}\" was prepared by a server older than 1.2.10, or before this one was in a group: \
+                     it is committed without an entry in the group's log"
+                );
+                Ok(())
+            }
             None => Err(format!(
                 "55000: prepared transaction \"{gid}\" cannot be committed in this Raft group: its changes for the other \
                  members were not kept (it was prepared by a server older than 1.2.10, or before this one was in a group); \
@@ -639,9 +671,14 @@ impl Database {
     /// all its changes, and its COMMIT PREPARED finds it committed.
     #[cfg(feature = "sharding_raft")]
     pub(crate) fn prepared_went_through(&self, tx: TxId) {
-        if self.transactions.outcome(tx) != TxOutcome::InProgress
-            || !self.prepared().is_ok_and(|all| all.values().any(|t| *t == tx))
-        {
+        if !self.prepared().is_ok_and(|all| all.values().any(|t| *t == tx)) {
+            return;
+        }
+        // Rolled back here before its entry came (it gave way to another, or
+        // a start found that it had not kept all its rows): the group has it
+        // all the same.
+        let given_up = || self.prepared_dir().is_ok_and(|dir| held::ended(&dir, tx) == Some(false));
+        if self.transactions.outcome(tx) != TxOutcome::InProgress && !given_up() {
             return;
         }
         in_set(&COMMITTED, |c| c.insert((self.id, tx)));
@@ -658,7 +695,9 @@ impl Database {
         if let Err(e) = noted {
             log::error!("prepared transaction {tx} of {}: how its Raft group ended it could not be kept over a restart: {e}", self.name);
         }
-        self.abort_transaction(tx);
+        if self.transactions.outcome(tx) == TxOutcome::InProgress {
+            self.abort_transaction(tx);
+        }
         crate::core::shard::clock::note_undone(self.id, tx);
         self.release_prepared(tx);
         crate::pgwire::prepared_advisory_ended(self, tx);
@@ -781,6 +820,12 @@ impl Database {
                             prepared the transaction.)"
                     .to_string());
             }
+        }
+        if older::is_left(&self.prepared_dir()?, tx) {
+            return Err(format!(
+                "55000: prepared transaction \"{gid}\" cannot be ended: what an earlier release kept of it could not be brought \
+                 over when the server started; restart it"
+            ));
         }
         // Whether its outcome is in the log already.
         let mut logged = false;

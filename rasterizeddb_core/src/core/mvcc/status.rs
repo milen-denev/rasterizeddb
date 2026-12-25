@@ -674,6 +674,19 @@ impl StatusLog {
         }
     }
 
+    /// Records `savepoints` of a transaction found prepared at open prepared
+    /// with it, which an earlier release wrote down beside the log alone.
+    /// Before the manager is made. The caller flushes.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn adopt_savepoints(&mut self, savepoints: &[TxId]) {
+        self.record_prepared_family(savepoints, &[]);
+        for id in savepoints {
+            if !self.prepared_at_open.contains(id) {
+                self.prepared_at_open.push(*id);
+            }
+        }
+    }
+
     /// The transactions found prepared at open.
     #[cfg(feature = "sharding_2pc")]
     pub fn prepared_at_open(&self) -> &[TxId] {

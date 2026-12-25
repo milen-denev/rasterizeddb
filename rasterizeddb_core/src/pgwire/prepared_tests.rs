@@ -246,3 +246,54 @@ async fn a_prepared_transaction_is_ended_by_its_own_role() {
     act_as(&mut s, None);
     ok(&db, &mut s, "ROLLBACK PREPARED 'old'").await;
 }
+
+/// The role of a prepared transaction follows `ALTER ROLE … RENAME` and
+/// `DROP ROLE`, in a block once it commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_transaction_follows_its_role() {
+    use super::roles_tests::{act_as, refused, roles};
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_role_name").await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ada", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE a (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "GRANT INSERT ON a TO ada, bob").await;
+    for (id, role, gid) in [(1, "ada", "one"), (2, "ada", "two"), (3, "ada", "three"), (4, "bob", "four")] {
+        act_as(&mut s, Some(role));
+        for sql in ["BEGIN".to_string(), format!("INSERT INTO a VALUES ({id}, {id})"), format!("PREPARE TRANSACTION '{gid}'")] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    // Each step, then the role `one`, `two` and `three` are of by it.
+    let steps: [(&[&str], &str, &str); 4] = [
+        (&["BEGIN", "ALTER ROLE ada RENAME TO eve", "ROLLBACK"], "ada", ""),
+        (&["ALTER ROLE ada RENAME TO eve", "CREATE ROLE ada LOGIN"], "eve", "one"),
+        (&["BEGIN", "ALTER ROLE eve RENAME TO kim", "COMMIT", "CREATE ROLE eve LOGIN"], "kim", "two"),
+        (&["BEGIN", "SAVEPOINT p", "ALTER ROLE kim RENAME TO lee", "ROLLBACK TO p", "COMMIT"], "kim", "three"),
+    ];
+    for (sqls, role, ended) in steps {
+        act_as(&mut s, None);
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        for other in ["ada", "eve", "lee", "bob"].into_iter().filter(|o| *o != role) {
+            act_as(&mut s, Some(other));
+            let e = refused(&db, &mut s, "COMMIT PREPARED 'three'").await;
+            assert!(e.contains("42501"), "{sqls:?} {other}: {e}");
+        }
+        if !ended.is_empty() {
+            act_as(&mut s, Some(role));
+            ok(&db, &mut s, &format!("COMMIT PREPARED '{ended}'")).await;
+        }
+    }
+    act_as(&mut s, None);
+    for sql in ["REVOKE INSERT ON a FROM bob", "DROP ROLE bob", "CREATE ROLE bob LOGIN"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    let e = refused(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert_eq!(sums(&db, &mut s, "a").await, "3|6");
+}

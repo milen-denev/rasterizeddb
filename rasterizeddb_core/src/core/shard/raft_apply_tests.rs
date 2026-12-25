@@ -846,6 +846,19 @@ async fn own_commit_child() {
     assert_eq!((db.transactions.outcome(alone), group.reads().halted()), (TxOutcome::Aborted, None));
     accepted().expect("the group goes on");
 
+    // One prepared by 1.2.9, which kept no changes of it: this group has no
+    // other member that would lack them.
+    #[cfg(feature = "sharding_2pc")]
+    {
+        let old = db.transactions.begin();
+        db.transactions.mark_wrote(old);
+        db.prepare_transaction(old, "old", || Ok(())).unwrap();
+        std::fs::remove_file(std::path::Path::new(db.location.as_deref().unwrap()).join(format!("rdb_prepared.{old}"))).unwrap();
+        assert!(!others_hold_data());
+        db.finish_prepared("old", true, None, || {}).unwrap();
+        assert_eq!(db.transactions.outcome(old), TxOutcome::Committed);
+    }
+
     // A block an entry of another leader's has ended is not proposed.
     let ended = db.transactions.begin();
     capture::record(db.id, ended, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
@@ -871,4 +884,122 @@ async fn own_commit_child() {
     assert_eq!(db.transactions.outcome(given_up), TxOutcome::Committed);
     assert_eq!(db.transactions.outcome(ddl), TxOutcome::Aborted);
     assert!(accepted().unwrap_err().to_string().contains("57P03"));
+}
+
+/// One prepared before a restart that did not keep its savepoints (1.2.9 kept
+/// nothing of them) has not all the entry's rows: the entry is written, and
+/// its COMMIT PREPARED says that it was committed.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_that_lacks_rows_gives_way_to_its_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+        let tx = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (3, 10)", Some(tx)).await.unwrap();
+        // As an UPDATE of several rows runs in a block.
+        let savepoint = db.transactions.begin_savepoint(tx);
+        exec(&db, "UPDATE t SET n = 10", Some(savepoint)).await.unwrap();
+        db.transactions.release_savepoint(savepoint);
+        db.prepare_transaction(tx, "g", || Ok(())).unwrap();
+        let mut ops: Vec<Op> =
+            [1, 2].map(|id| Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, 10) }).into();
+        ops.push(Op::Insert { table: "t".to_string(), row: row(&db, 3, 10) });
+        let entry = capture::encode(&Command { origin_node: 7, origin_tx: tx, database: DATABASE.to_string(), ops, cert: None, clock: 0 });
+        let location = db.location.clone().unwrap();
+        let kept = std::path::Path::new(&location).join(format!("rdb_prepared.{tx}"));
+        if damaged {
+            std::fs::write(&kept, b"not whole").unwrap();
+        } else {
+            std::fs::remove_file(&kept).unwrap();
+            std::fs::write(kept.with_file_name("rdb_prepared"), format!("g {tx}\n")).unwrap();
+        }
+        db.sync_durable().unwrap();
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::InProgress);
+        // Twice, as after another restart: nothing is written again.
+        for _ in 0..2 {
+            let mut machine = ShardMachine::new(catalog.clone(), 7, 0).unwrap();
+            machine.apply(1, &entry).unwrap();
+            for id in [1, 2, 3] {
+                assert_eq!(value(&db, id).await, Some(10), "damaged {damaged}: row {id}");
+            }
+            let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+            assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 3, "damaged {damaged}");
+        }
+        assert!(db.finish_prepared("g", false, None, || {}).err().unwrap().starts_with("55000"));
+        db.finish_prepared("g", true, None, || {}).unwrap();
+        assert!(!kept.exists());
+        assert!(db.finish_prepared("g", true, None, || {}).err().unwrap().starts_with("42704"));
+        assert_eq!(value(&db, 3).await, Some(10));
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+    }
+}
+
+/// A new leader's commit waits for its backlog for as long as the apply moves,
+/// and is refused only when that stands still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waits_for_a_backlog_that_is_being_applied() {
+    use super::super::raft_group::{Group, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Takes as many milliseconds for an entry as it says.
+    struct Slow;
+    impl StateMachine for Slow {
+        fn apply(&mut self, _: Index, command: &[u8]) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from_le_bytes(command.try_into().unwrap())));
+            Ok(())
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            (0, Vec::new())
+        }
+        fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+        fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group =
+        Group::start(1, store, restored, alone, Default::default(), Box::new(Slow), std::sync::Arc::new(Nobody), Options::default());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let backlog = async |each: std::time::Duration, entries: u64| {
+        let committed = group.status().committed + entries;
+        for _ in 0..entries {
+            let group = group.clone();
+            let command = (each.as_millis() as u64).to_le_bytes().to_vec();
+            tokio::spawn(async move { group.propose(command).await });
+        }
+        while group.status().committed < committed {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let started = std::time::Instant::now();
+        let waited = while_applying(|| group.status().applied, || group.status().applied >= committed).await;
+        (waited, started.elapsed())
+    };
+    let (waited, took) = backlog(APPLY_STALL / 2, 3).await;
+    waited.unwrap();
+    assert!(took > APPLY_STALL, "nothing was shown: {took:?}");
+    let refused = backlog(APPLY_STALL * 2, 1).await.0.unwrap_err();
+    assert!(refused.starts_with("57P03") && refused.contains("nothing was committed"), "{refused}");
 }

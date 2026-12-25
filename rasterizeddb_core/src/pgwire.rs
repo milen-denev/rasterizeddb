@@ -4980,6 +4980,11 @@ struct SessionTransaction {
     /// (`broker_outbox`).
     #[cfg(feature = "broker")]
     outbox: broker_outbox::Outbox,
+    /// The roles this block renamed (to the second name) or dropped, each
+    /// with the transaction or savepoint that did: what they prepared
+    /// follows once the block has committed (`auth::prepared_role_changed`).
+    #[cfg(feature = "sharding_2pc")]
+    role_changes: Vec<(TxId, String, Option<String>)>,
     /// What the statements of an implicit block read of replication slots,
     /// confirmed when it commits (`rql::slot_changes`).
     #[cfg(feature = "logical_replication")]
@@ -18898,12 +18903,24 @@ where
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
                 let tx = state.current_tx();
+                #[cfg(feature = "sharding_2pc")]
+                let changed: Vec<(String, Option<String>)> = match &statement {
+                    crate::auth::RoleStatement::Rename { name, to } => vec![(name.clone(), Some(to.clone()))],
+                    crate::auth::RoleStatement::Drop { names, .. } => names.iter().map(|name| (name.clone(), None)).collect(),
+                    _ => Vec::new(),
+                };
                 let session_user = state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone();
                 let kept = crate::auth::keep_session_user_on_first_role(database, &statement, &session_user, state.auth.method, tx).await;
                 let done = match kept {
                     Ok(()) => crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx).await,
                     Err(e) => Err(e),
                 };
+                #[cfg(feature = "sharding_2pc")]
+                if done.is_ok()
+                    && let (Some(id), Some(t)) = (tx, state.transaction.as_mut())
+                {
+                    t.role_changes.extend(changed.into_iter().map(|(from, to)| (id, from, to)));
+                }
                 match done
                 {
                     Ok(()) => send_command_complete(stream, tag).await?,
@@ -21857,6 +21874,8 @@ fn open_block(
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
         outbox: broker_outbox::Outbox::default(),
+        #[cfg(feature = "sharding_2pc")]
+        role_changes: Vec::new(),
         #[cfg(feature = "logical_replication")]
         slot_reads: None,
         #[cfg(feature = "columnar")]
@@ -22020,6 +22039,11 @@ async fn commit_block(
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
     let outbox = std::mem::take(&mut t.outbox);
+    // (Without those a savepoint took back, which only now can be told.)
+    #[cfg(feature = "sharding_2pc")]
+    let mut role_changes = std::mem::take(&mut t.role_changes);
+    #[cfg(feature = "sharding_2pc")]
+    role_changes.retain(|(id, ..)| database.transactions.outcome(*id) != crate::core::mvcc::TxOutcome::Aborted);
     #[cfg(feature = "logical_replication")]
     let slot_reads = t.slot_reads.take();
     #[cfg(feature = "columnar")]
@@ -22055,6 +22079,10 @@ async fn commit_block(
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
         state.cursors.committed(block);
+        #[cfg(feature = "sharding_2pc")]
+        for (_, from, to) in &role_changes {
+            crate::auth::prepared_role_changed(database, from, to.as_deref());
+        }
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }

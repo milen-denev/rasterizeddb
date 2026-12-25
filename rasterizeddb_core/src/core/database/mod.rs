@@ -11,6 +11,8 @@ mod opening_tests;
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
 mod prepared_held;
+#[cfg(feature = "sharding_2pc")]
+mod prepared_older;
 pub mod ledger_moment;
 #[cfg(feature = "sharding_2pc")]
 pub(crate) use prepared::{prepared_gate, prepared_held_for_a_mark, prepared_in, prepared_line};
@@ -2162,11 +2164,20 @@ impl Database {
         if !backups.is_empty() {
             status.copy_to(&backups);
         }
+        // What 1.2.10 kept of its prepared transactions, before the savepoints
+        // it names are taken for a crash's.
+        #[cfg(feature = "sharding_2pc")]
+        let (status, brought_over) = {
+            let mut status = status;
+            let on_disk = !in_memory && status.path().is_some();
+            let brought_over = !on_disk || prepared_older::take_over(std::path::Path::new(location), &mut status);
+            (status, brought_over)
+        };
         let transactions = StdArc::new(TransactionManager::new(status));
         // Prepared transactions whole again, with their savepoints, before
         // anything asks how an id ended.
         #[cfg(feature = "sharding_2pc")]
-        if !in_memory {
+        if !in_memory && brought_over {
             prepared::settle_at_open(location, &transactions);
         }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
@@ -2345,6 +2356,7 @@ impl Database {
                 continue;
             }
 
+            let files_in = seed.index_store_dir();
             let mut table = Table::new(&table_name, seed, vec![]).await;
             // Its schema did not load, so every column is missing. Left out of
             // the live map for the same reason an unopenable backend is: a
@@ -2364,7 +2376,11 @@ impl Database {
                     "table '{}' is left unopened: its schema could not be read: {}",
                     table_name, why
                 );
-                not_open.hold(&table_name, &transactions, &partition_maintenance);
+                if unopened::may_hold_rows(location, files_in.as_deref(), &table_name) {
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
+                } else {
+                    not_open.without_rows(&table_name);
+                }
                 continue;
             }
             // A ledger table or vault this process cannot guard stays closed:
@@ -2817,6 +2833,10 @@ impl Database {
         began_here: bool,
     ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            crate::core::shard::raft_apply::before_commit(self, tx)?;
+        }
         self.sync_other_locations()?;
         // Kept until the commit is visible: one that found no slot before it
         // was proposed is in no stream, and a slot made while the group is

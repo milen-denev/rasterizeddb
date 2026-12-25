@@ -470,15 +470,9 @@ pub async fn may_commit_prepared() -> Result<(), String> {
     if super::certified::enabled() {
         return Ok(());
     }
-    let deadline = tokio::time::Instant::now() + READ_BARRIER;
-    while group.reads().serves() {
-        if group.reads().caught_up() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    just_elected(group).await?;
+    if group.reads().caught_up() {
+        return Ok(());
     }
     Err(format!(
         "25006: cannot run COMMIT PREPARED on a follower of this shard's Raft group (leader: {}); it stays prepared here",
@@ -529,17 +523,65 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     confirm_read(group).await
 }
 
+/// How long [`just_elected`] waits for an apply that does not move. What it
+/// is at may wait for a lock of the very transaction that waits here.
+#[cfg(not(test))]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Waits while this node leads and still applies what earlier leaders
-/// committed.
+/// committed, for as long as that takes. A member that restarts with a long
+/// log leads, and takes sessions, well before it is through.
 async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + READ_BARRIER;
-    while group.reads().serves() && !group.reads().caught_up() {
-        if tokio::time::Instant::now() >= deadline {
-            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+    let view = group.reads();
+    while_applying(|| group.status().applied, || !view.serves() || view.caught_up()).await
+}
+
+/// Waits until `through` says so, for as long as `applied` moves.
+async fn while_applying(applied: impl Fn() -> Index, through: impl Fn() -> bool) -> Result<(), String> {
+    if through() {
+        return Ok(());
+    }
+    let mut at = applied();
+    let mut moved = tokio::time::Instant::now();
+    while !through() {
+        let now = applied();
+        if now != at {
+            at = now;
+            moved = tokio::time::Instant::now();
+        } else if moved.elapsed() >= APPLY_STALL {
+            return Err(format!(
+                "57P03: this shard replica was just elected and still applies its log, which has stood at entry {at} for {} s; \
+                 nothing was committed; retry",
+                APPLY_STALL.as_secs()
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     Ok(())
+}
+
+/// Before anything of the commit of `tx`: the wait of [`propose_commit`],
+/// which may be long, while the commit holds nothing yet.
+pub fn before_commit(database: &Database, tx: TxId) -> std::io::Result<()> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    if super::certified::enabled() || group.reads().caught_up() {
+        return Ok(());
+    }
+    let members: Vec<(TxId, bool)> = database.transactions.family_of(tx).into_iter().map(|id| (id, true)).collect();
+    // (An apply's transaction has nothing captured, and must not wait.)
+    if !capture::holds_any(database.id, &members) {
+        return Ok(());
+    }
+    run_block(just_elected(group)).map_err(std::io::Error::other)
+}
+
+/// Whether another member of this replica's group keeps the data: a witness
+/// keeps the log alone.
+#[cfg(feature = "sharding_2pc")]
+pub fn others_hold_data() -> bool {
+    RAFT.get().is_some_and(|(group, _, _)| group.status().others_hold_data)
 }
 
 /// Why a statement of block `tx` does not run, if an entry of another
