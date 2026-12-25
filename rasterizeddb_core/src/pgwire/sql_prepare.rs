@@ -97,7 +97,10 @@ pub(super) async fn listed(database: &rclite::Arc<super::Database>, state: &supe
     }
     let mut all = Vec::with_capacity(found.len());
     for (mut one, body) in found {
-        if let Ok(Some((fields, _))) = Box::pin(super::describe_in_session(database, state, &body)).await {
+        // (A write that returns nothing is described as no columns.)
+        if let Ok(Some((fields, reads))) = Box::pin(super::describe_in_session(database, state, &body)).await
+            && (reads || !fields.is_empty())
+        {
             one.results = Some(fields.iter().map(|(_, ty)| regtype_name(ty.pg_oid().into())).collect());
         }
         all.push(one);

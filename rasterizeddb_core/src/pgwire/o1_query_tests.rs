@@ -386,6 +386,35 @@ async fn an_aggregate_needs_no_from() {
     .await;
 }
 
+/// An aggregate of the outer query's columns, in a subquery with no FROM, is
+/// the outer query's; of a function's arguments, it is the function's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_is_of_the_query_whose_columns_it_reads() {
+    agree(&[
+        ("create table af (id int primary key, g int, v int)", &[]),
+        ("insert into af values (1,1,10),(2,1,20),(3,2,30),(4,2,null)", &[]),
+        ("create function af_sum(x int) returns bigint language sql as 'select sum(x)'", &[]),
+        ("create function af_own(x int) returns bigint language sql begin atomic select (select sum(x)) from af limit 1; end", &[]),
+        ("select af_own(5)", &["5"]),
+        ("select (select sum(af.v)) from af", &["60"]),
+        ("select g, (select sum(af.v)) from af group by g order by 1", &["1,30", "2,30"]),
+        ("select g, (select sum(v) + 1 as s) from af group by g order by 1", &["1,31", "2,31"]),
+        ("select g, (select count(*) + sum(af.v)) from af group by g order by 1", &["1,31", "2,31"]),
+        ("select g from af group by g having (select sum(af.v)) >= 30 order by (select max(af.v)) desc", &["2", "1"]),
+        ("select (select count(*) filter (where af.v > 10)) from af", &["2"]),
+        ("select (select sum(af.v) where af.g = 1) from af group by g order by 1", &["30", "NULL"]),
+        ("select (select sum(1)) from af", &["1", "1", "1", "1"]),
+        ("select exists (select sum(af.v)) from af", &["t"]),
+        ("select array(select max(af.v)) from af", &["{30}"]),
+        ("select x.s from (select (select max(af.v)) as s from af) x", &["30"]),
+        ("select id, af_sum(v) from af order by id", &["1,10", "2,20", "3,30", "4,NULL"]),
+        ("select af_sum(v) + 1 from af where id < 3 order by 1", &["11", "21"]),
+        ("select id from af where id = (select max(af.id))", &["!42803"]),
+        ("select v, (select sum(af.id)) from af", &["!42803"]),
+    ])
+    .await;
+}
+
 /// A constant's cast on the left of IN.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_constants_cast_may_stand_before_a_list() {
@@ -456,6 +485,7 @@ async fn a_row_is_compared_with_a_subquerys() {
         ("select id from t where (id, a) = (select id, a from t)", &["!21000"]),
         ("select id from t where (id, a) = (select 1, 1 where false)", &[]),
         ("select id from t where (id, a) = (select 1)", &["!42601"]),
+        ("select id, (id, a) = (select 1, 2, 3) from t", &["!42601"]),
         ("select (1, 2) = (select 1, 2)", &["t"]),
         ("update t set a = 9 where row(id, a) = (select 2, 2) returning id", &["2"]),
         ("create table c (c0 int, c1 int)", &[]),

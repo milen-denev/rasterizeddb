@@ -12619,6 +12619,8 @@ mod tool_spelling_tests {
         assert_eq!(seen("SELECT * FROM upper('a') AS u(x)"), "SELECT * FROM (SELECT upper('a') AS x) u");
         assert_eq!(seen("SELECT * FROM lower('A')"), "SELECT * FROM (SELECT lower('A') AS lower) lower");
         assert_eq!(seen("SELECT x FROM t, nextval('s') x WHERE a"), "SELECT x FROM t, (SELECT nextval('s') AS x) x WHERE a");
+        // (A column of the query around it, where it stands first.)
+        assert_eq!(seen("SELECT * FROM upper(t.a) u"), "SELECT * FROM (SELECT upper(t.a) AS u) u");
         assert_eq!(seen("SELECT x FROM t, upper(t.a) AS x"), "SELECT x FROM t, LATERAL (SELECT upper(t.a) AS x) x");
         assert_eq!(
             seen("SELECT * FROM nextval('s') WITH ORDINALITY AS s(v, n)"),
@@ -12633,7 +12635,6 @@ mod tool_spelling_tests {
             "SELECT * FROM unnest(ARRAY[1]) u",
             "SELECT extract(epoch FROM age(a)) FROM t",
             "SELECT trim(both FROM lower(a)) FROM t",
-            "SELECT * FROM upper(t.a) u",
             "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass) FROM t",
         ] {
             assert_eq!(seen(kept), kept);

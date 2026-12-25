@@ -2653,7 +2653,9 @@ async fn words_that_belong_to_nothing_are_refused_over_native() {
     ok(&c, "INSERT INTO dw (id, v) VALUES (1, 1), (2, 2)").await;
     for sql in ["ALTER TABLE dw DROP COLUMN v garbage", "TRUNCATE dw,", "DROP TABLE dw garbage", "ALTER TABLE dw RENAME TO dx garbage"] {
         let said = refused(&c, sql).await;
-        assert!(said.contains("syntax error at or near") && said.contains("42601"), "{sql}: {said}");
+        // (Nothing follows the comma: PostgreSQL's words for the end of the text.)
+        let place = if sql.ends_with(',') { "syntax error at end of input" } else { "syntax error at or near" };
+        assert!(said.contains(place) && said.contains("42601"), "{sql}: {said}");
         assert_eq!(rows(&c, "SELECT v FROM dw").await.len(), 2, "after {sql}");
     }
     ok(&c, "ALTER TABLE dw DROP COLUMN v CASCADE").await;

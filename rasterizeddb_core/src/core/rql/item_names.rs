@@ -147,7 +147,7 @@ pub(crate) fn read_as_stored(sql: &str) -> Option<String> {
         let to = text.find(from, text.t[up].mate, LIST_ENDS).unwrap_or(text.t[up].mate);
         for (l, h) in text.split(from, to) {
             let star = h > l && text.t[h - 1].kind == Kind::Star;
-            if h > l && !star && crate::core::rql::cte::item_label(text.span(l, h)).is_none() {
+            if h > l && !star && has_no_name(&text, l, h) {
                 let at = text.t[h - 1].end;
                 edits.push((at, at, format!(" AS {STORED}")));
             }
@@ -162,6 +162,15 @@ pub(crate) fn read_as_stored(sql: &str) -> Option<String> {
         edits.push((text.t[i].start, text.t[i].end, STORED.to_string()));
     }
     Some(with_edits(sql, edits))
+}
+
+/// Whether the item in `l..h` has no name. A constant's text is what the
+/// engine calls it (`1`, `null`), and no name to PostgreSQL.
+fn has_no_name(text: &Text<'_>, l: usize, h: usize) -> bool {
+    let Some(label) = crate::core::rql::cte::item_label(text.span(l, h)) else { return true };
+    let given = text.kind(h - 1) == Some(Kind::Quoted) || h > l + 1 && text.is(h - 2, "AS");
+    let constant = label.starts_with(|c: char| c.is_ascii_digit()) || ["null", "true", "false"].iter().any(|w| label.eq_ignore_ascii_case(w));
+    !given && constant
 }
 
 /// The name of a column that has none.
@@ -542,6 +551,19 @@ mod tests {
             "SELECT s.\"?column?\" + 1 FROM (SELECT id + 1 AS \"?column?\", 2 AS b FROM a UNION SELECT 1, 2) s",
         );
         check("SELECT s.x AS \"?column?\" FROM (SELECT id + 1, 2 AS x FROM a) s", "(as written)");
+    }
+
+    #[test]
+    fn a_constant_is_read_in_a_condition_by_the_name_it_shows() {
+        const STORED: &str = "\"_0x3f_column_0x3f_\"";
+        for (item, rest) in [("1", ""), ("null", ""), ("1", " UNION SELECT 2"), ("id + 1", " FROM a")] {
+            assert_eq!(
+                super::read_as_stored(&format!("SELECT 1 FROM (SELECT {item}{rest}) s WHERE s.\"?column?\" = 1")),
+                Some(format!("SELECT 1 FROM (SELECT {item} AS {STORED}{rest}) s WHERE s.{STORED} = 1")),
+                "{item}"
+            );
+        }
+        assert_eq!(super::read_as_stored("SELECT 1 FROM (SELECT 1 AS \"null\", id, 2 x FROM a) s WHERE s.\"?column?\" = 1"), None);
     }
 
     #[test]

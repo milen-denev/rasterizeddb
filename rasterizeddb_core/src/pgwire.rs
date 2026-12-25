@@ -8849,6 +8849,9 @@ async fn describe_query_text(
         false => None,
     };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
+    // `(SELECT sum(t.a))` over `t` (`rql::outer_aggregates`), as it runs.
+    let of_groups = crate::core::rql::outer_aggregates::rewrite_in(database, stmt, &|_| None).ok().flatten();
+    let stmt = of_groups.as_deref().unwrap_or(stmt);
     // `CALL p(…)`: the row of its `OUT` and `INOUT` parameters, if any.
     if let Some(text) = crate::core::rql::functions::described_call(database, stmt).await {
         return Box::pin(describe_query(database, &text)).await;
@@ -8885,7 +8888,7 @@ async fn describe_query_text(
     let flat = crate::core::rql::at_local::rewrite(&flat).unwrap_or(flat);
     let flat = crate::core::rql::output_names::sort_operators(&flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::with_ties::rewrite(&flat).ok().flatten().unwrap_or(flat);
-    let flat = crate::core::rql::row_values::rewrite(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::row_values::rewrite(&flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::literal_spellings::cast_calls(&flat).unwrap_or(flat);
     let flat = crate::core::rql::literal_spellings::constant_tests(&flat).unwrap_or(flat);
     let flat = crate::core::rql::item_names::read_as_stored(&flat).unwrap_or(flat);
@@ -14715,7 +14718,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::rql::with_ties::rewrite(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
-    if let Some(text) = crate::core::rql::row_values::rewrite(&stmt) {
+    if let Some(text) = crate::core::rql::row_values::rewrite(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
     if !crate::core::statement_clock::front_end()
