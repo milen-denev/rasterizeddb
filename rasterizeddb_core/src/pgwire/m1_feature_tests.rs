@@ -68,6 +68,8 @@ async fn what_a_function_raises_is_told_for_each_run() {
         "create function says(i int) returns int language plpgsql as $$ begin raise notice 's%', i; return i; end $$",
         "create function writes(i int) returns int language plpgsql as $$ begin raise notice 'w%', i; insert into lg values (i); return i; end $$",
         "create function gives(i int) returns setof int language plpgsql as $$ begin raise notice 'g%', i; return next i; end $$",
+        "create function around(i int) returns int language sql as $$ select says(i) + 1 $$",
+        "create function outer_one(i int) returns int language plpgsql as $$ begin return says(i) + 1; end $$",
     ] {
         q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -76,6 +78,8 @@ async fn what_a_function_raises_is_told_for_each_run() {
         ("select says(1) + says(2)", ["s1", "s2"]),
         ("select says(id) from t", ["s1", "s2"]),
         ("select id from t where says(id) > 0", ["s1", "s2"]),
+        ("select around(id) from t", ["s1", "s2"]),
+        ("select outer_one(id) from t", ["s1", "s2"]),
         ("select writes(1), writes(2)", ["w1", "w2"]),
         ("select id, writes(id) from t order by id", ["w1", "w2"]),
         ("select t.id, g from t, gives(t.id) g", ["g1", "g2"]),
