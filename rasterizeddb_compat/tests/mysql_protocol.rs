@@ -2701,6 +2701,12 @@ async fn mysql_procedures_have_an_owner() {
     assert!(maker.execute("DROP PROCEDURE mine").await.is_err());
     other.execute("DROP PROCEDURE IF EXISTS nothere").await.unwrap();
     root.execute("DROP PROCEDURE mine").await.unwrap();
+    // So are the names and the ON UPDATE columns of a table, whoever's table
+    // was the first to have some.
+    root.execute("CREATE TABLE Kept (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("CREATE TABLE Own2 (Id INT, Up TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP)").await.unwrap();
+    maker.execute("RENAME TABLE Own2 TO Own3").await.unwrap();
+    maker.execute("DROP TABLE Own3").await.unwrap();
     // CREATE on the schema is asked for, as of a function.
     postgres(&s).await.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC, other").await.unwrap();
     assert!(other.execute("CREATE PROCEDURE late() SELECT 4 AS n").await.is_err());
