@@ -281,7 +281,7 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
             Ok(Some(text)) => text.into(),
             Ok(None) => resolved,
             Err(e) if e == crate::core::rql::asked::NOT_IMMUTABLE => {
-                return Err(format!("functions in index expression must be marked IMMUTABLE: {expression}"));
+                return Err("functions in index expression must be marked IMMUTABLE".to_string());
             }
             Err(e) => return Err(e.replace("a generated column", "a unique index")),
         };
@@ -289,7 +289,7 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
             crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
         };
         if volatile(expression) || volatile(&resolved) {
-            return Err(format!("functions in index expression must be marked IMMUTABLE: {expression}"));
+            return Err("functions in index expression must be marked IMMUTABLE".to_string());
         }
         let parsed = crate::core::rql::generated::parse_expression(&resolved, &fields)
             .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;

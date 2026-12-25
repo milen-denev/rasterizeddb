@@ -1039,8 +1039,8 @@ mod tests {
     fn a_value_takes_the_place_of_what_was_assigned() {
         let values = vec![("g".to_string(), "20".to_string())];
         let sent = |sql: &str| with_assigned(sql, &values).unwrap();
-        assert_eq!(sent("UPDATE t SET a = 1, g = g WHERE id = 3"), "UPDATE t SET a = 1, g = 20 WHERE id = 3");
-        assert_eq!(sent("UPDATE t SET a = f(1, 2) WHERE id = 3 RETURNING *"), "UPDATE t SET a = f(1, 2), g = 20 WHERE id = 3 RETURNING *");
+        assert_eq!(sent("UPDATE t SET a = 1, g = g WHERE id = 3"), "UPDATE t SET a = 1, \"g\" = 20 WHERE id = 3");
+        assert_eq!(sent("UPDATE t SET a = f(1, 2) WHERE id = 3 RETURNING *"), "UPDATE t SET a = f(1, 2), \"g\" = 20 WHERE id = 3 RETURNING *");
     }
 
     #[test]

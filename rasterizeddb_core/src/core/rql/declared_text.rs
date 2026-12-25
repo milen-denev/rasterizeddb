@@ -71,7 +71,8 @@ pub(crate) fn is_index(sql: &str) -> bool {
 
 /// The refusal of the client's index `sql` whose keys or predicate call a
 /// function of its own that is not `IMMUTABLE` and asks the clock, the
-/// session or chance: the answer of the moment was kept for every row after.
+/// session, chance or a table: the answer of the moment was kept for every
+/// row after.
 pub(crate) async fn changing_function(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<Refusal> {
     for (place, text) in expressions(after_leading_comments(sql).trim_start()) {
         let mut called = functions::called_routines(database, text);
@@ -80,7 +81,8 @@ pub(crate) async fn changing_function(database: &Arc<Database>, sql: &str, tx: O
             // (One that cannot be read fails the statement where it is put in.)
             let routines = Box::pin(functions::load(database, Some(&called[at]), tx)).await.unwrap_or_default();
             for routine in routines.iter().filter(|r| r.volatility != 'i') {
-                if super::generated::is_volatile(&routine.body) {
+                let reads = routine.language != crate::core::js::LANGUAGE && !super::lock_set::relation_references(&routine.body).is_empty();
+                if reads || super::generated::is_volatile(&routine.body) {
                     return Some(("42P17", format!("functions in {} must be marked IMMUTABLE", place.noun())));
                 }
                 for name in functions::called_routines(database, &routine.body) {
