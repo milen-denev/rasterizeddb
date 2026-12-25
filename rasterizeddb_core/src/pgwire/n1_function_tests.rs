@@ -394,3 +394,40 @@ async fn what_an_identity_column_refuses() {
     ])
     .await;
 }
+
+/// What PostgreSQL works out before it runs an expression is told with the
+/// expression; an SQL function tells the number of its statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_tells_the_expression_or_the_statement_it_was_in() {
+    agree(&[
+        ("create table t(id int primary key, a int)", &[]),
+        ("create function ctx(q text) returns text language plpgsql as $$ declare c text; begin\n  execute q; return '-';\nexception when others then get stacked diagnostics c = pg_exception_context; return c; end $$", &[]),
+        ("create function p1() returns int language plpgsql as $$ declare n int; begin\n  n := (select count(*) from t) / 0;\n  return n; end $$", &[]),
+        ("select ctx('select p1()')", &["PL/pgSQL assignment \"n := (select count(*) from t) / 0\"\nPL/pgSQL function p1() line 2 at assignment\nSQL statement \"select p1()\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function p2(x int) returns int language plpgsql as $$ declare n int; begin\n  n := x / 0;\n  return n; end $$", &[]),
+        ("select ctx('select p2(3)')", &["PL/pgSQL function p2(integer) line 2 at assignment\nSQL statement \"select p2(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function p6(x int) returns int language plpgsql as $$ declare n int; begin\n  n := x;\n  return 'abc'; end $$", &[]),
+        ("select ctx('select p6(3)')", &["PL/pgSQL function p6(integer) while casting return value to function's return type\nSQL statement \"select p6(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function p8(x int) returns int language plpgsql as $$ declare n int; begin\n  n := x;\n  return 1 / 0; end $$", &[]),
+        ("select ctx('select p8(3)')", &["PL/pgSQL expression \"1 / 0\"\nPL/pgSQL function p8(integer) line 3 at RETURN\nSQL statement \"select p8(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function p9(x int) returns int language plpgsql as $$ declare n int; begin\n  n := p8(1);\n  return 1 / 0; end $$", &[]),
+        ("select ctx('select p9(3)')", &["PL/pgSQL expression \"1 / 0\"\nPL/pgSQL function p8(integer) line 3 at RETURN\nPL/pgSQL function p9(integer) line 2 at assignment\nSQL statement \"select p9(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q0(x int) returns int language plpgsql as $$\ndeclare\n  m int;\n  k int := 1/0;\nbegin\n  return 1; end $$", &[]),
+        ("select ctx('select q0(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q0(integer) line 4 during statement block local variable initialization\nSQL statement \"select q0(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q1(x int) returns int language plpgsql as $$ declare n int; begin\n  declare m int; k int := 1/0; begin n := m; end;\n  return 1; end $$", &[]),
+        ("select ctx('select q1(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q1(integer) line 2 during statement block local variable initialization\nSQL statement \"select q1(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q2(x int) returns int language plpgsql as $$ declare n int;\n begin\n  while 1/0 = 1 loop n := 1; end loop;\n  return 1; end $$", &[]),
+        ("select ctx('select q2(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q2(integer) line 3 at WHILE\nSQL statement \"select q2(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q3(x int) returns int language plpgsql as $$ declare n int;\n begin\n  for i in 1..1/0 loop n := 1; end loop;\n  return 1; end $$", &[]),
+        ("select ctx('select q3(3)')", &["PL/pgSQL expression \"1/0\"\nPL/pgSQL function q3(integer) line 3 at FOR with integer loop variable\nSQL statement \"select q3(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function q12(x int) returns int language plpgsql as $$ declare n int; begin\n  if x = 2 then n := 1; elsif 1/0 = 1 then n := 2; end if;\n  return 1; end $$", &[]),
+        ("select ctx('select q12(3)')", &["PL/pgSQL expression \"1/0 = 1\"\nPL/pgSQL function q12(integer) line 2 at IF\nSQL statement \"select q12(3)\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function s1() returns int language sql as 'insert into t values (1,1); select 1/0'", &[]),
+        ("select ctx('select s1()')", &["SQL function \"s1\" statement 2\nSQL statement \"select s1()\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create function s2() returns int language sql as 'insert into t values (1,1); insert into t values (1,1); select 1'", &[]),
+        ("select ctx('select s2()')", &["SQL function \"s2\" statement 2\nSQL statement \"select s2()\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+        ("create procedure s3() language sql as 'insert into t values (1,1); insert into t values (1,1)'", &[]),
+        ("select ctx('call s3()')", &["SQL function \"s3\" statement 2\nSQL statement \"call s3()\"\nPL/pgSQL function ctx(text) line 2 at EXECUTE"]),
+    ])
+    .await;
+}

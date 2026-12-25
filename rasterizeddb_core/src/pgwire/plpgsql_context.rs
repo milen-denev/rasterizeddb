@@ -35,6 +35,67 @@ pub(super) fn of_body(state: &mut SessionState, ctx: &Context<'_>, doing: &str) 
     }
 }
 
+/// Whether the body is that of an SQL function (`rql::run_form`), whose
+/// CONTEXT tells the number of its statement.
+pub(super) fn is_sql(ctx: &Context<'_>) -> bool {
+    ctx.routine.is_some_and(|routine| routine.around.1 == crate::core::rql::run_form::OF_SQL)
+}
+
+/// Adds the declaration of a block that failed: its first value, and the
+/// line it is on.
+pub(super) fn of_declaration(
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    declared: &(String, String, Option<String>),
+    code: &str,
+    vars: &[(String, String, Option<String>)],
+) {
+    if ctx.placed.load(Ordering::Relaxed) {
+        return;
+    }
+    let (name, _, first) = declared;
+    if let Some(first) = first {
+        of_expression(state, ctx, code, first, None, vars);
+    }
+    let line = ctx.routine.and_then(|routine| crate::core::rql::triggers::line_of_declaration(&routine.source(), name));
+    of_body(state, ctx, &line.map(|line| format!(" line {line}{DECLARING}")).unwrap_or_else(|| DECLARING.to_string()));
+}
+
+/// Whether PostgreSQL finds an error of `text` before the expression is
+/// worked out as one alone: it holds a query, or no variable and no function
+/// that is run. Only then has the error a line that tells the expression.
+fn is_planned(ctx: &Context<'_>, text: &str, vars: &[(String, String, Option<String>)]) -> bool {
+    let (toks, _) = crate::core::rql::lock_set::tokens_spanned(text);
+    if toks.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "SELECT")) {
+        return true;
+    }
+    let is_variable = |word: &str| {
+        ["new", "old"].iter().any(|row| word.eq_ignore_ascii_case(row)) || vars.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(word))
+    };
+    let reads = toks.iter().any(|t| matches!(t, crate::core::rql::lock_set::Tok::Word { text, .. } if is_variable(text)));
+    !reads && !text.contains('$') && crate::core::rql::functions::called_routines(ctx.database, text).is_empty()
+}
+
+/// Adds the expression `text`, or the assignment `whole`, that failed with
+/// `code` where [`is_planned`] says so. One that could not be read, a constant
+/// its type does not take among them, has no such line.
+fn of_expression(
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    code: &str,
+    text: &str,
+    whole: Option<String>,
+    vars: &[(String, String, Option<String>)],
+) {
+    if code.starts_with("42") || matches!(code, "0A000" | "20000" | "22004" | "22P02" | "22007" | "22008" | "57014") || !is_planned(ctx, text, vars) {
+        return;
+    }
+    state.raised_in.push(match whole {
+        Some(whole) => format!("PL/pgSQL assignment \"{whole}\""),
+        None => format!("PL/pgSQL expression \"{}\"", text.trim()),
+    });
+}
+
 /// Adds the place of `stmts[at]`, which failed with `code`. Not of one that
 /// has no line: an `EXECUTE` runs what it computed, and that one has it.
 pub(super) fn of_statement(
@@ -48,6 +109,35 @@ pub(super) fn of_statement(
     let Some(stmt) = stmts.get(at) else { return };
     if ctx.placed.load(Ordering::Relaxed) {
         return;
+    }
+    if is_sql(ctx) {
+        // (A `NULL` is before them.)
+        let nth = stmts[..=at].iter().filter(|s| !matches!(s, PlStmt::Line(..) | PlStmt::Null)).count();
+        // (What an `EXECUTE` computed is run apart, and is its statement's.)
+        if !matches!(stmt, PlStmt::Computed(_)) && !ctx.placed.swap(true, Ordering::Relaxed) {
+            state.raised_in.push(format!("SQL function \"{}\" statement {nth}", ctx.routine.map_or("", |r| r.name.as_str())));
+        }
+        return;
+    }
+    let first_of = |texts: &[&String]| texts.iter().find(|text| is_planned(ctx, text, vars)).map(|text| text.to_string());
+    let expression = match stmt {
+        PlStmt::Assign { expr, .. } => Some(expr.clone()),
+        PlStmt::Return(Some(expr)) | PlStmt::ReturnNext(Some(expr)) => Some(expr.clone()),
+        PlStmt::While { cond: Some(cond), .. } => Some(cond.clone()),
+        PlStmt::Leave { when: Some(when), .. } => Some(when.clone()),
+        PlStmt::Case { operand, .. } => Some(operand.clone()),
+        PlStmt::If { branches, .. } => first_of(&branches.iter().map(|(cond, _)| cond).collect::<Vec<_>>()),
+        PlStmt::ForRange { from, to, step, .. } => first_of(&[from, to].into_iter().chain(step).collect::<Vec<_>>()),
+        // (The error it raises is its own.)
+        PlStmt::Raise { args, .. } if code == "22012" => first_of(&args.iter().collect::<Vec<_>>()),
+        _ => None,
+    };
+    if let Some(expression) = expression {
+        let whole = match stmt {
+            PlStmt::Assign { target, expr } => Some(format!("{target} := {expr}")),
+            _ => None,
+        };
+        of_expression(state, ctx, code, &expression, whole, vars);
     }
     match stmt {
         PlStmt::Sql(text) if dynamic_execute(text).is_some() || transaction_end(text).is_some() => {}

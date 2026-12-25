@@ -503,6 +503,7 @@ async fn run_sql_procedure(
     let last = statements.len();
     let mut ran = Ok(Ok(Vec::new()));
     let mut refused: Option<super::trigger_exec::Failure> = None;
+    let mut failed = 0;
     // Each of its statements reads a replication slot for itself.
     #[cfg(feature = "logical_replication")]
     let slots = crate::core::rql::slot_changes::Body::begin();
@@ -523,9 +524,11 @@ async fn run_sql_procedure(
             Box::pin(policy_paths::run_client_statement(database, state, sql)).await.map(|ran| ran.map(|_| Vec::new()))
         };
         if !matches!(ran, Ok(Ok(_))) {
+            failed = n + 1;
             break;
         }
     }
+    let mut raised_in = std::mem::take(&mut state.raised_in);
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
@@ -535,6 +538,10 @@ async fn run_sql_procedure(
         if done && let Err(e) = ended {
             return Ok(Err(owned(e)));
         }
+    }
+    if failed > 0 && routine.language == "sql" {
+        raised_in.push(format!("SQL function \"{}\" statement {failed}", routine.name));
+        state.raised_in = raised_in;
     }
     // (A refusal made before a statement ran has failed no block yet.)
     Ok(match ran? {

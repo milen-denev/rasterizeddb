@@ -1537,7 +1537,11 @@ async fn run_each(
                 // As the function's type holds it: 3.7 of an `integer` one is 4.
                 let returns = vars.iter().find(|(name, _, _)| name == plpgsql_statements::RETURNS).map(|(_, ty, _)| ty.clone());
                 let returns = returns.filter(|ty| !ty.eq_ignore_ascii_case("void")).unwrap_or_default();
-                return Ok(Box::pin(trigger_records::fit(database, state, &returns, &from, value)).await?.map(|v| Some(Returned::Value(v))));
+                let fitted = Box::pin(trigger_records::fit(database, state, &returns, &from, value)).await?;
+                if fitted.is_err() {
+                    plpgsql_context::of_body(state, ctx, " while casting return value to function's return type");
+                }
+                return Ok(fitted.map(|v| Some(Returned::Value(v))));
             }
             PlStmt::Return(expr) => {
                 let returned = match expr.as_deref().map(|e| e.trim().to_ascii_uppercase()) {
@@ -1907,7 +1911,9 @@ async fn run_each(
                         Ok(found) => found,
                         Err(e) => {
                             let failure = failure_of(state, e, triggers::is_utility(first_word(text)));
-                            plpgsql_context::of_text(state, &failure.0, text);
+                            if !plpgsql_context::is_sql(ctx) {
+                                plpgsql_context::of_text(state, &failure.0, text);
+                            }
                             return Ok(Err(failure));
                         }
                     };

@@ -13,6 +13,10 @@ use rclite::Arc;
 
 type Refusal = (&'static str, String);
 
+/// What the body made of an SQL function's has for the spaces after it, by
+/// which an error in it is told as one of that function.
+pub(crate) const OF_SQL: &str = " -- sql";
+
 /// How many functions are read for what a body calls.
 const MOST_READ: usize = 64;
 
@@ -179,7 +183,10 @@ fn as_run(database: &Database, routine: &Routine, returned: Option<String>) -> R
     if let Some(expression) = returned {
         // (Not the form of one `RETURN`, which is put in and never run.)
         let body = format!("BEGIN NULL; RETURN {expression}; END");
-        return Ok(Routine { body, around: Default::default(), ..routine.clone() });
+        // (An error tells the line its `RETURN` was written on.)
+        let source = routine.source();
+        let before = crate::core::rql::join::find_keyword(&source, "RETURN", 0).map_or(0, |at| source[..at].matches('\n').count());
+        return Ok(Routine { body, around: ("\n".repeat(before), String::new()), ..routine.clone() });
     }
     // Each statement is run as a text, its parameters by position: a name in
     // it is a column's, and none of PL/pgSQL's own.
@@ -216,7 +223,7 @@ fn as_run(database: &Database, routine: &Routine, returned: Option<String>) -> R
     // The outputs are what the last statement gives, and no variables.
     let output = |mode: char| if matches!(mode, 'o' | 'b') { 'r' } else { mode };
     let declared = routine.declared.iter().map(|p| functions::Declared { mode: output(p.mode), ..p.clone() }).collect();
-    Ok(Routine { body, around: Default::default(), arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() })
+    Ok(Routine { body, around: (String::new(), OF_SQL.to_string()), arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() })
 }
 
 /// The PL/pgSQL body that runs `routine`, an SQL function of one query with a

@@ -216,7 +216,10 @@ pub(super) async fn declare(
 ) -> io::Result<Result<(), Failure>> {
     let mut made = 0;
     let done = declare_each(database, state, ctx, declarations, rows, vars, &mut made).await?;
-    if done.is_err() {
+    if let Err((code, _)) = &done {
+        if let Some(declared) = declarations.get(made) {
+            super::plpgsql_context::of_declaration(state, ctx, declared, code, vars);
+        }
         undeclare(vars, &declarations[..made]);
     }
     Ok(done)
