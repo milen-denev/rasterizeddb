@@ -23,6 +23,7 @@ RESET QUERY STATS            -- forget both
 
 SHOW DATABASE QUOTA          -- what the database holds, and its limit if it has one
 SHOW CLUSTER MARKS           -- named points in the backup archive
+SHOW CLUSTER PREPARED        -- prepared transactions of every database in the backup
 SHOW SHARD CLOCK             -- a shard's commit timestamps
 SHOW SHARD MEMBERS           -- a shard's Raft group
 SHOW SHARD SPLIT             -- a clone split under way

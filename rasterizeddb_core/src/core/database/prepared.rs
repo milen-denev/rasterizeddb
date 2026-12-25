@@ -76,9 +76,19 @@ const FILE: &str = "rdb_prepared";
 /// database: it is held for a small file's write, never for the rows' sync.
 static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Held (shared) by each prepare and finish from the outcome it records to
-/// the file's line, and taken whole by a backup mark, which reads both at
-/// one instant (`backup::marks`).
+/// Held (shared) by a prepare from the outcomes it records to the file's
+/// line, and by a finish while it takes the line out, after its outcome; and
+/// taken whole by a backup mark, which reads the log's sequence and the file
+/// at one instant (`backup::marks`). So a mark that has no line for a
+/// transaction has its outcome. One whose line is still there may have its
+/// outcome too, as after a crash between the two, and the next open takes the
+/// line out ([`settle_at_open`]).
+///
+/// Never held over a wait for anything but this disk. Whoever finds a mark
+/// waiting parks its thread, a worker of the runtime: a COMMIT PREPARED that
+/// kept the gate while it waited for its Raft group kept the mark waiting,
+/// the mark every other session's, and with all workers parked the group had
+/// none left to answer with.
 static GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
 pub(crate) fn prepared_gate() -> &'static parking_lot::RwLock<()> {
@@ -733,7 +743,6 @@ impl Database {
             self.prepared_whole()?.remove(gid).ok_or_else(missing)?
         };
         let tx = t.tx;
-        let _gate = GATE.read();
         // Whether its outcome is in the log already.
         let mut logged = false;
         // Its record for the peers, let go once the commit is durable.
@@ -826,6 +835,8 @@ impl Database {
         named.retain(|table: &String| !self.has_table(table));
         let gone = |t: &String| format!("DROP TABLE IF EXISTS {} CASCADE", crate::core::rql::views::quote_ident(t));
         self.tell_peers(&named.iter().map(gone).collect::<Vec<_>>());
+        // The outcome is in the log: from here on a mark has it, or the line.
+        let _gate = GATE.read();
         // The line is taken out of the file as it is now, not as it was
         // before the syncs above: other sessions wrote it meanwhile.
         let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

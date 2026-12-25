@@ -308,6 +308,7 @@ BACKUP WAL;                       -- point-in-time barrier: archive everything s
 CLUSTER BACKUP MARK 'name';       -- name this point, and archive up to it (§8.1)
 CLUSTER BACKUP DROP MARK 'name';  -- forget it; retention may then remove what it needed
 SHOW CLUSTER MARKS;               -- one row per mark
+SHOW CLUSTER PREPARED;            -- prepared transactions of every database in the backup
 BACKUP PRUNE;                     -- apply the retention policy now
 BACKUP COPY;                      -- bring the second copy up to date now (§10.19)
 BACKUP ROTATE KEY;                -- seal under a new data key from now on (§10.18)

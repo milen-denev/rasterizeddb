@@ -13,9 +13,10 @@
 //! What a restore at a mark does beyond stopping each log at its own
 //! sequence, for the state files that are in no log (`apply`): the prepared
 //! transactions are those of the mark, not of whenever the snapshot copied
-//! the file, so each one is there to be rolled back (`rdb-shard resolve`)
-//! and none that ended is; the coordinator's decisions are dropped, since a
-//! mark is taken with every decided commit finished on every shard; and a
+//! the file, so each one is there to be rolled back (`rdb-shard resolve`),
+//! and one that ended just then is found ended by its outcome in the log;
+//! the coordinator's decisions are dropped, since a mark is taken with every
+//! decided commit finished on every shard; and a
 //! shard serves the cluster map of the mark, whose ranges are the ones its
 //! rows were written under, and refuses to start under one that gives it
 //! others ([`check_first_map`]).
@@ -53,7 +54,9 @@ pub struct BackupMark {
     /// then.
     #[serde(default)]
     pub segment_sequence: u64,
-    /// The transactions prepared and undecided at the mark.
+    /// The transactions prepared and undecided at the mark; and those whose
+    /// outcome the log has and which were still listed, which the restored
+    /// database takes out when it opens (`database::prepared`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prepared: Vec<PreparedAt>,
     /// On a shard: which, and the map it served.
@@ -289,6 +292,26 @@ impl BackupService {
         Ok(found || archived)
     }
 
+    /// Every prepared transaction of every database that is backed up, by the
+    /// database's name (`default` for the root one, as in
+    /// [`BackupMark::points`]) and its global id. A database without one has a
+    /// row all the same, with none: who asks sees which databases were read.
+    pub fn prepared_everywhere(&self) -> io::Result<Vec<(String, Option<String>)>> {
+        // What keeps a storage location from being named concerns its tables,
+        // not the databases.
+        let (streams, _) = self.log_streams_checked();
+        let mut out = Vec::new();
+        for (key, _) in streams.iter().filter(|(k, _)| !k.starts_with(LOCATION_KEY_PREFIX)) {
+            let name = if key.is_empty() { "default" } else { key };
+            let gids = prepared_gids(&self.database_dir_of(key))?;
+            if gids.is_empty() {
+                out.push((name.to_string(), None));
+            }
+            out.extend(gids.into_iter().map(|gid| (name.to_string(), Some(gid))));
+        }
+        Ok(out)
+    }
+
     /// Every mark, oldest first: archived ones, and whether a snapshot in
     /// the catalogue can still be restored to each; then those waiting.
     pub async fn marks(&self) -> io::Result<Vec<(BackupMark, bool, bool)>> {
@@ -305,7 +328,8 @@ impl BackupService {
     }
 }
 
-/// Runs `f` while no transaction is being prepared or finished.
+/// Runs `f` while no transaction gets its line among the prepared ones, or
+/// loses it.
 fn with_prepares_held<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "sharding_2pc")]
     let _held = crate::core::database::prepared_gate().write();
@@ -335,6 +359,16 @@ fn prepared_in(dir: &Path) -> io::Result<Vec<Undecided>> {
             Ok((gid, t.tx, t.savepoints, held))
         })
         .collect()
+}
+
+#[cfg(feature = "sharding_2pc")]
+fn prepared_gids(dir: &Path) -> io::Result<Vec<String>> {
+    Ok(crate::core::database::prepared_in(dir).map_err(io::Error::other)?.into_keys().collect())
+}
+
+#[cfg(not(feature = "sharding_2pc"))]
+fn prepared_gids(_dir: &Path) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 /// `p`'s line in the restored `rdb_prepared`.
