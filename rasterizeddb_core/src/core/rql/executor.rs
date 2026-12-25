@@ -13179,6 +13179,7 @@ async fn delete_using_join(
     let (terms, shared, as_joined) =
         shared_terms(recheck_terms(condition, target_alias, &target_columns), keyed, table, target_alias, source_clause);
     let recheck = terms
+        .map(|terms| without_key_terms(terms, &key, target_alias))
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
@@ -13523,6 +13524,7 @@ async fn update_from_join(
         shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), keyed, table, target_alias, source_clause);
     as_joined |= unchecked;
     let recheck = terms
+        .map(|terms| without_key_terms(terms, &key, target_alias))
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
@@ -14790,6 +14792,75 @@ fn recheck_terms(
             .filter(|term| reads_the_target(term, target_alias, target_columns))
             .collect(),
     )
+}
+
+/// `terms` without each `t.id = s.x` on a column of the target's key: a write
+/// names its row by the key the join read, so the row it finds still has that
+/// value, and the join compared it. Asked again it doubled the time of each
+/// batch, an `OR` of a term a row. Plain names and the types with one form
+/// for each value; any other term stays.
+fn without_key_terms(mut terms: Vec<String>, key: &IdentifyingKey, target_alias: &str) -> Vec<String> {
+    use crate::core::db_type::DbType;
+    if key.whole_row {
+        return terms;
+    }
+    fn plain(side: &str) -> Option<(&str, &str)> {
+        let name = |part: &str| {
+            part.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+        side.trim().split_once('.').filter(|(qualifier, column)| name(qualifier) && name(column))
+    }
+    terms.retain(|term| {
+        let term = crate::core::rql::join::strip_enclosing_parens(term);
+        let Some((at, 1)) = find_comparison(term) else { return true };
+        if !term[at..].starts_with('=') {
+            return true;
+        }
+        let (Some(left), Some(right)) = (plain(&term[..at]), plain(&term[at + 1..])) else { return true };
+        let column = match (left.0 == target_alias, right.0 == target_alias) {
+            (true, false) => left.1,
+            (false, true) => right.1,
+            _ => return true,
+        };
+        !key.fields.iter().any(|f| {
+            f.name == column && matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::UUID | DbType::DATE)
+        })
+    });
+    terms
+}
+
+#[cfg(test)]
+mod without_key_terms_tests {
+    use super::*;
+
+    /// Only the comparison of a key column with a source's, in plain names,
+    /// goes; a key that names a row by all its values keeps every term.
+    #[test]
+    fn a_recheck_leaves_out_the_key_alone() {
+        use crate::core::db_type::DbType;
+        let field = |name: &str, db_type: DbType| {
+            crate::core::row::schema::SchemaField::new(name.to_string(), db_type, 0, 0, 0, true)
+        };
+        let mut key = IdentifyingKey {
+            fields: vec![field("id", DbType::I32), field("code", DbType::STRING)],
+            scales: vec![0, 0],
+            whole_row: false,
+            spelled: Vec::new(),
+        };
+        let left = |key: &IdentifyingKey, term: &str| !without_key_terms(vec![term.to_string()], key, "t").is_empty();
+        for term in ["t.id = s.k", "s.k = t.id", "(t.id=s.k)"] {
+            assert!(!left(&key, term), "{term}");
+        }
+        for term in [
+            "t.id <> s.k", "t.id >= s.k", "t.v = s.k", "id = s.k", "t.id = t.v", "t.id = 5", "t.id = s.k + 1",
+            "t.id = s.k OR t.v = 1", "t.\"id\" = s.k", "t.ID = s.k", "t.code = s.k", "t.id = s.a.k",
+        ] {
+            assert!(left(&key, term), "{term}");
+        }
+        key.whole_row = true;
+        assert!(left(&key, "t.id = s.k"));
+    }
 }
 
 /// The relation the parts [`source_parts`] takes out are written as columns of.
