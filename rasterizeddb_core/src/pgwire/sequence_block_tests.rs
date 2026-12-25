@@ -348,3 +348,46 @@ async fn a_sequence_is_owned_by_a_column_that_is_there() {
     ok(&db, &mut a, "CREATE TEMP TABLE own (n INT)").await;
     ok(&db, &mut a, "CREATE SEQUENCE of_own OWNED BY own.n").await;
 }
+
+/// The first read of the sequences after a start, while another database of
+/// the process makes and drops some of its own.
+///
+/// Mutation: `read_rows` that takes the database for read though it stopped
+/// at a change (`nextval` gives 1 again), or changes counted for all
+/// databases together (the read goes on for as long as the other changes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequences_are_read_whole_while_another_database_changes_its_own() {
+    let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    {
+        let db = on_disk(dir.path(), "seq_first_read").await;
+        let mut a = session(&db);
+        for i in 0..8 {
+            ok(&db, &mut a, &format!("CREATE SEQUENCE s{i}")).await;
+            assert_eq!(one(&db, &mut a, &format!("SELECT nextval('s{i}') FROM generate_series(1, 5)")).await, "1,2,3,4,5");
+        }
+        // No clean stop.
+    }
+    let other = on_disk(other_dir.path(), "seq_first_read_other").await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let changing = tokio::spawn({
+        let (other, stop) = (other.clone(), stop.clone());
+        async move {
+            let mut b = session(&other);
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                ok(&other, &mut b, "CREATE SEQUENCE x").await;
+                ok(&other, &mut b, "DROP SEQUENCE x").await;
+            }
+        }
+    });
+    for round in 1..=6i64 {
+        let db = on_disk(dir.path(), "seq_first_read").await;
+        let mut a = session(&db);
+        for i in 0..8 {
+            let next = tokio::time::timeout(SOON, one(&db, &mut a, &format!("SELECT nextval('s{i}')"))).await;
+            let next: i64 = next.expect("the read never ended").parse().unwrap();
+            assert!(next > 5, "s{i}, start {round}: {next} was given before the crash");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    changing.await.unwrap();
+}

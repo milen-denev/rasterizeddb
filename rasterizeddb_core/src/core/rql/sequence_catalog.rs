@@ -1235,7 +1235,7 @@ fn is_read(database: &Database) -> bool {
     }
     arrived != 0
         && READ_BUT.get(&database.id).is_some_and(|read| {
-            read.at >= arrived && read.changes == sequence::changes() && read.open.iter().all(|tx| database.transactions.unfinished(*tx))
+            read.at >= arrived && read.changes == sequence::changes(database.id) && read.open.iter().all(|tx| database.transactions.unfinished(*tx))
         })
 }
 
@@ -1262,8 +1262,16 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
 }
 
 async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
-    // Again when a statement here changed one meanwhile.
-    for _ in 0..3 {
+    // Again when a statement here changed one meanwhile. Not given up while
+    // rows are unread: a sequence without its counter would begin again at 1,
+    // and hand out what is in rows already.
+    let mut tries = 0u32;
+    loop {
+        if tries >= 3 {
+            given_up(None, tokio::time::Instant::now())?;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        tries += 1;
         // Before the rows, as what is in memory: a change that comes while
         // they are read is read again, and a reservation written meanwhile
         // only makes a row further than it was.
@@ -1271,7 +1279,7 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
         // A counter that a rollback puts back is of before what is read here:
         // put back after it, it was the one of this node's last lead.
         crate::core::rql::executor::settle_restarts(database);
-        let changes = sequence::changes();
+        let changes = sequence::changes(database.id);
         // One a block here has made, altered or dropped and not committed is
         // that block's until it ends.
         let mut open = Vec::new();
@@ -1306,15 +1314,15 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
                 continue;
             }
             // (Dropped since: the row is of before that.)
-            if changes != sequence::changes() {
+            if changes != sequence::changes(database.id) {
                 whole = false;
                 break;
             }
             whole &= sequence::put_explicit(database.id, &row.name, None, Some(counter_of(row)));
         }
         // (One dropped, or its drop committed, while the rows were read.)
-        whole &= changes == sequence::changes();
-        let done = at == 0 || (whole && open.is_empty());
+        whole &= changes == sequence::changes(database.id);
+        let done = whole && (at == 0 || open.is_empty());
         #[cfg(feature = "sharding_2pc")]
         if (done || whole) && !LOADED.contains_key(&database.id) {
             changed_by_prepared(database).await?;
@@ -1335,7 +1343,6 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
             return Ok(());
         }
     }
-    Ok(())
 }
 
 /// Finds again, after a restart of the server, what transactions still

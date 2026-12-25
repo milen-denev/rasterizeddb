@@ -469,13 +469,17 @@ enum Before {
 /// not taken over (`sequence_catalog::ensure_loaded`).
 static RESTARTED: std::sync::LazyLock<DashMap<String, Vec<Restarted>>> = std::sync::LazyLock::new(DashMap::new);
 
-/// How many times a change of a sequence was made or settled: what
-/// `sequence_catalog::ensure_loaded` read is of the counters as they were at
-/// one such number.
-static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many times a change of a sequence was made or settled, by database id:
+/// what `sequence_catalog::ensure_loaded` read is of the counters as they were
+/// at one such number.
+static CHANGES: std::sync::LazyLock<DashMap<u64, u64>> = std::sync::LazyLock::new(DashMap::new);
 
-pub(crate) fn changes() -> u64 {
-    CHANGES.load(Ordering::SeqCst)
+pub(crate) fn changes(database: u64) -> u64 {
+    CHANGES.get(&database).map_or(0, |n| *n)
+}
+
+fn count_change(database: u64) {
+    *CHANGES.entry(database).or_insert(0) += 1;
 }
 
 /// Puts `changes` after those there are at `at` ([`key`]).
@@ -544,7 +548,7 @@ pub fn restart(database: u64, name: &str, tx: u64, block: u64) {
     // Noted before the counter is another ([`take`]), and with what was in it
     // once nobody takes a value of that any more.
     add_changes(at.clone(), [Restarted { tx, block, owner: asking(), before: Before::Counter(0), gone: false, moved: false, recorded: None }]);
-    CHANGES.fetch_add(1, Ordering::SeqCst);
+    count_change(database);
     let before = SEQUENCES.insert(at.clone(), AtomicI64::new(0)).map_or(0, AtomicI64::into_inner);
     if let Some(mut changes) = RESTARTED.get_mut(&at)
         && let Some(change) = changes.last_mut()
@@ -588,7 +592,7 @@ pub fn change_explicit(database: u64, name: &str, tx: u64, block: u64, sequence:
         Some(sequence) => register_explicit(database, name, sequence),
         None => forget_explicit(database, name),
     }
-    CHANGES.fetch_add(1, Ordering::SeqCst);
+    count_change(database);
 }
 
 /// Notes that `tx`, `block`'s own or one of its savepoints, is about to put
@@ -601,11 +605,11 @@ pub fn note_change(database: u64, name: &str, tx: u64, block: u64) {
 fn note(database: u64, name: &str, tx: u64, block: u64, gone: bool) {
     // Counted before it looks, too: a statement that reads the rows again
     // meanwhile may put another in the place of the one found here.
-    CHANGES.fetch_add(1, Ordering::SeqCst);
+    count_change(database);
     let before = Before::Row(explicit(database, name));
     add_changes(key(database, name), [Restarted { tx, block, owner: asking(), before, gone, moved: false, recorded: None }]);
     forget_floors(database, name);
-    CHANGES.fetch_add(1, Ordering::SeqCst);
+    count_change(database);
 }
 
 /// Whether an open transaction has changed any sequence, as far as is known.
@@ -764,7 +768,7 @@ pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
             crate::core::rql::serial_records::recorded(database, at, last);
         }
         if settled {
-            CHANGES.fetch_add(1, Ordering::SeqCst);
+            count_change(database);
         }
         !changes.is_empty()
     });
