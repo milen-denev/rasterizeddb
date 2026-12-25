@@ -78,6 +78,15 @@ impl Column {
         Column { name: name.to_string(), key: key.to_string(), not_null, json: false, ty: None, row: None }
     }
 
+    /// The same column under the name `name`, or with PostgreSQL's name `key`.
+    pub(super) fn named(self, name: String) -> Self {
+        Column { name, ..self }
+    }
+
+    pub(super) fn keyed(self, key: &str) -> Self {
+        Column { key: key.to_string(), ..self }
+    }
+
     /// The column of `relation`, a name as a statement writes it.
     fn of(&self, relation: &str) -> String {
         format!("{relation}.{}{}", identifier(&self.name), if self.json { "::json" } else { "" })

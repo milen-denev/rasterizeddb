@@ -171,7 +171,7 @@ fn arrays_of(r: &Reader<'_>, x: &Relation) -> Option<Vec<Column>> {
     let mut columns: Vec<Column> = (0..arrays)
         .map(|n| match n {
             0 => Column::new("unnest", false),
-            n => Column { key: "unnest".to_string(), ..Column::new(&format!("unnest_{n}"), false) },
+            n => Column::new(&format!("unnest_{n}"), false).keyed("unnest"),
         })
         .collect();
     i = mate + 1;
@@ -271,7 +271,7 @@ fn one_query(r: &Reader<'_>, scopes: &[Scope], query: (usize, usize), found: &Re
         } else {
             c.name.clone()
         };
-        called.push(Column { name, ..c.clone() });
+        called.push(c.clone().named(name));
     }
     let mut known = Known::new();
     for x in scopes.iter().flat_map(|s| &s.relations).filter(|x| own(x)) {
@@ -310,6 +310,8 @@ fn inside(r: &Reader<'_>, (mut lo, mut hi): (usize, usize), columns: &[Column], 
     };
     let mut edits = Vec::new();
     let mut n = 0;
+    // What each column reads.
+    let mut reads: Vec<String> = Vec::with_capacity(columns.len());
     for (l, h) in r.split(from, to) {
         if l >= h {
             return Err(Stop::Unsure);
@@ -334,17 +336,19 @@ fn inside(r: &Reader<'_>, (mut lo, mut hi): (usize, usize), columns: &[Column], 
                 edits.push((r.t[l].start, r.t[h - 1].end, items.join(", ")));
             }
             n += shown.len();
+            reads.extend(shown.into_iter().map(|(text, _)| text));
             continue;
         }
         let (old, new) = (columns.get(n).ok_or(Stop::Unsure)?, &called[n]);
+        let last = h - 1;
+        let ends_a_value = |i: usize| match r.kind(i) {
+            Some(Kind::Word | Kind::Quoted | Kind::Close) => true,
+            Some(Kind::Other) => r.text(i).starts_with(|c: char| c == '\'' || c == '$' || c.is_ascii_digit()),
+            _ => false,
+        };
+        let alias = last > l && r.name(last).as_deref() == Some(old.name.as_str()) && ends_a_value(last - 1);
+        reads.push(r.span(l, if !alias { h } else if r.is(last - 1, "AS") { last - 1 } else { last }).to_string());
         if old.name != new.name {
-            let last = h - 1;
-            let ends_a_value = |i: usize| match r.kind(i) {
-                Some(Kind::Word | Kind::Quoted | Kind::Close) => true,
-                Some(Kind::Other) => r.text(i).starts_with(|c: char| c == '\'' || c == '$' || c.is_ascii_digit()),
-                _ => false,
-            };
-            let alias = last > l && r.name(last).as_deref() == Some(old.name.as_str()) && ends_a_value(last - 1);
             match alias {
                 true => edits.push((r.t[last].start, r.t[last].end, identifier(&new.name))),
                 false => edits.push((r.t[last].end, r.t[last].end, format!(" AS {}", identifier(&new.name)))),
@@ -352,7 +356,32 @@ fn inside(r: &Reader<'_>, (mut lo, mut hi): (usize, usize), columns: &[Column], 
         }
         n += 1;
     }
-    if n == columns.len() { Ok(edits) } else { Err(Stop::Unsure) }
+    if n != columns.len() {
+        return Err(Stop::Unsure);
+    }
+    if let Some(name) = sorted_by_either(r, main, hi, columns, &reads) {
+        return Err(Stop::Refused("42702", format!("ORDER BY \"{name}\" is ambiguous")));
+    }
+    Ok(edits)
+}
+
+/// The name of two of `columns`, which are what `reads` says, that the query
+/// at `main` is sorted by: renamed, the first would be taken.
+fn sorted_by_either(r: &Reader<'_>, main: usize, hi: usize, columns: &[Column], reads: &[String]) -> Option<String> {
+    let order = r.find(main, hi, &["ORDER"]).filter(|&at| r.is(at + 1, "BY"))?;
+    let end = r.find(order + 2, hi, &["LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(hi);
+    // (`id` may be the same column as `a.id`, which is not told here.)
+    let differ = |a: &str, b: &str| match (a.rsplit_once('.'), b.rsplit_once('.')) {
+        (Some(_), Some(_)) => a != b,
+        (_, _) => a.rsplit('.').next() != b.rsplit('.').next(),
+    };
+    r.split(order + 2, end).into_iter().find_map(|(l, h)| {
+        let alone = h == l + 1 || r.is_any(l + 1, &["ASC", "DESC", "NULLS"]);
+        let name = r.name(l).filter(|_| alone)?;
+        let mut of_it = columns.iter().zip(reads).filter(|(c, _)| c.name == name).map(|(_, read)| read);
+        let first = of_it.next()?;
+        of_it.any(|read| differ(first, read)).then_some(name)
+    })
 }
 
 pub(super) fn is_star(r: &Reader<'_>, l: usize, h: usize) -> bool {
@@ -731,10 +760,13 @@ mod tests {
         refused("SELECT 1 FROM (SELECT a.id, b.id, b.v FROM a, b) q WHERE v = '1' AND id = 1", id);
         refused("SELECT 1 FROM (SELECT a.id, b.id FROM a, b) q WHERE EXISTS (SELECT 1 FROM r WHERE x = id)", id);
         refused("SELECT * FROM (SELECT a.id, b.id FROM a, b) q ORDER BY id", "ORDER BY \"id\" is ambiguous");
+        refused("SELECT 1 FROM (SELECT a.id, b.id FROM a, b ORDER BY id LIMIT 1) q", "ORDER BY \"id\" is ambiguous");
+        refused("SELECT 1 FROM (SELECT a.v AS n, b.v n FROM a, b ORDER BY 1, n DESC) q", "ORDER BY \"n\" is ambiguous");
         refused("SELECT * FROM (SELECT a.id, b.id FROM a, b) q JOIN a USING (id)", "common column name \"id\" appears more than once in left table");
         refused("SELECT * FROM a NATURAL JOIN (SELECT a.id, b.id FROM a, b) q", "common column name \"id\" appears more than once in right table");
         // Another thing of the name.
         for (sql, expected) in [
+            ("SELECT 1 FROM (SELECT a.id, a.id FROM a ORDER BY id) q", "SELECT 1 FROM (SELECT a.id, a.id AS id__again2 FROM a ORDER BY id) q"),
             ("SELECT 1 AS id FROM (SELECT a.id, b.id FROM a, b) q ORDER BY id", "SELECT 1 AS id FROM (SELECT a.id, b.id AS id__again2 FROM a, b) q ORDER BY id"),
             (
                 "SELECT 1 FROM (SELECT a.id, b.id FROM a, b) q WHERE EXISTS (SELECT id FROM a)",
