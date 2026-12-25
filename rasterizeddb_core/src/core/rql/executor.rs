@@ -11837,6 +11837,9 @@ async fn execute_union_inner(
         Some(Err(e)) => return ddl_error(&e),
         None => return ddl_error("not a UNION"),
     };
+    if let Err(e) = crate::core::rql::set_ops::refuse_unlike_counts(&parts) {
+        return ddl_error(&e);
+    }
     // A string constant beside a typed column, as that type
     // (`set_ops::type_string_constants`).
     let open = match crate::core::rql::set_ops::type_string_constants(&mut parts, database) {

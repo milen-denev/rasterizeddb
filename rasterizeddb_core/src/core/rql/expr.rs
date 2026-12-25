@@ -6262,6 +6262,18 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             });
         }
 
+        // Beside a number there is no such operator: the number was taken
+        // for microseconds.
+        let number = |v: &Value| match v {
+            Value::Data { db_type: t @ (DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL), .. } => {
+                Some(crate::core::value_codec::pg_input_type_name(t))
+            }
+            _ => None,
+        };
+        if (number(a).is_some() || number(b).is_some()) && !crate::core::statement_clock::front_end() {
+            const OF: &str = "timestamp without time zone";
+            return Err(format!("operator does not exist: {} {} {}", number(a).unwrap_or(OF), op.symbol(), number(b).unwrap_or(OF)));
+        }
         let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) else {
             return Err("a timestamp can only be offset by an interval".to_string());
         };
