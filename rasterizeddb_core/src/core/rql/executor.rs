@@ -21163,10 +21163,14 @@ pub(crate) fn insert_arity_refusal(
 /// - `OVERRIDING USER VALUE` drops what was written for every identity
 ///   column, so each takes the next value of its sequence.
 ///
+/// `repeated`: the row was written at a peer, which refused what it had to. A
+/// 1.2.9 one leaves the clause out of what it sends.
+///
 /// Per tuple, after a multi-row `VALUES` is split, with its column list.
 fn identity_insert_rewrite(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     schema: Option<&crate::core::row::schema::TableSchema>,
+    repeated: bool,
 ) -> Option<Result<crate::core::rql::lexer_s1::InsertRowData, String>> {
     use crate::core::rql::column_default::{identity_of, IdentityKind};
     let (text, overriding) = match crate::core::rql::lexer_ir::split_overriding(&row_data.query) {
@@ -21191,7 +21195,7 @@ fn identity_insert_rewrite(
             match overriding {
                 Some(crate::core::rql::lexer_ir::Overriding::User) => ignored.push(name.clone()),
                 Some(crate::core::rql::lexer_ir::Overriding::System) => {}
-                None if kind == IdentityKind::Always => {
+                None if kind == IdentityKind::Always && !repeated => {
                     return Some(Err(format!(
                         "cannot insert a non-DEFAULT value into column \"{}\": it is an identity column \
                          defined as GENERATED ALWAYS (use OVERRIDING SYSTEM VALUE to override)",
@@ -22887,7 +22891,7 @@ async fn row_to_store(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Option<()> {
-    let identity = match identity_insert_rewrite(row_data, Some(schema)) {
+    let identity = match identity_insert_rewrite(row_data, Some(schema), database.replication.is_applying(tx)) {
         Some(rewritten) => Some(rewritten.ok()?),
         None => None,
     };
@@ -37200,7 +37204,7 @@ async fn insert_row_resolved(
     // still reported success.
     // `OVERRIDING { SYSTEM | USER } VALUE` and identity columns, before
     // anything reads the column list: see `identity_insert_rewrite`.
-    let identity_rewrite = match identity_insert_rewrite(row_data, target.as_ref().map(|t| t.schema())) {
+    let identity_rewrite = match identity_insert_rewrite(row_data, target.as_ref().map(|t| t.schema()), database.replication.is_applying(tx)) {
         Some(Ok(data)) => Some(QueryPurpose::InsertRow(data)),
         Some(Err(e)) => return ddl_error(&e),
         None => None,
