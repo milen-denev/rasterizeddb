@@ -4666,6 +4666,8 @@ fn named_with_table(written: &str, name: &str) -> String {
     };
     let quoted = last_dot(written).is_some_and(|dot| written[..dot].trim_end().ends_with('"'));
     let table = if quoted { table } else { table.to_ascii_lowercase() };
+    // A copy the statement made of it (a column-only table's rows).
+    let table = crate::core::rql::cte::name_in_statement(&table).unwrap_or(&table);
     format!("{table}.{name}")
 }
 
@@ -12001,7 +12003,7 @@ mod column_name_tests {
 
     #[test]
     fn a_refused_column_is_named_after_its_table_in_lower_case() {
-        for (written, told) in [("X", "x"), ("A.X", "a.x"), ("A.\"x\"", "a.x"), ("\"Q r\".X", "Q r.x"), ("public.A.X", "a.x")] {
+        for (written, told) in [("X", "x"), ("A.X", "a.x"), ("A.\"x\"", "a.x"), ("\"Q r\".X", "Q r.x"), ("public.A.X", "a.x"), ("__cte_a_0_6b93394e905b8a9d.X", "a.x")] {
             assert_eq!(super::named_with_table(written, "x"), told, "{written}");
         }
     }

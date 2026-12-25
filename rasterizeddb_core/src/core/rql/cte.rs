@@ -2042,6 +2042,16 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
     format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
 }
 
+/// The name the statement gives the relation that [`temp_name`] named `temp`;
+/// `None` for any other name.
+pub(crate) fn name_in_statement(temp: &str) -> Option<&str> {
+    let rest = temp.strip_prefix(TEMP_TABLE_PREFIX)?;
+    let mut parts = rest.strip_suffix(IN_ORDER).unwrap_or(rest).rsplitn(3, '_');
+    let (hash, index, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let made = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    (made && !name.is_empty()).then_some(name)
+}
+
 /// How the name of a temporary whose rows stand in an order ends: a series',
 /// or a query's with an `ORDER BY`. It is read in that order
 /// ([`keeps_order`]), as PostgreSQL reads one, where a scan otherwise gives a
@@ -5314,6 +5324,18 @@ mod tests {
         // with "Table not found".
         let one = "WITH roles AS (SELECT 1) SELECT 1";
         assert_ne!(temp_name("roles", one, 0), temp_name("roles", one, 0));
+    }
+
+    #[test]
+    fn a_made_relation_is_told_by_the_name_it_was_given() {
+        for name in ["a", "order_items", "a_1_b"] {
+            let made = temp_name(name, "SELECT 1", 12);
+            assert_eq!(name_in_statement(&made), Some(name));
+            assert_eq!(name_in_statement(&(made + IN_ORDER)), Some(name));
+        }
+        for other in ["a", "orders_0_ab", "__cte_a", "__cte__0_ab"] {
+            assert_eq!(name_in_statement(other), None, "{other}");
+        }
     }
 
     #[test]

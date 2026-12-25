@@ -1638,7 +1638,7 @@ impl Database {
         let key = old.key_columns().map_err(|e| e.to_string())?;
         let partitions = old.declared_for_rewrite().ok_or("the partition count is unknown")?;
         let root = self.partition_root().map_err(|e| e.to_string())?;
-        let _snapshot_gate = self.uid_deletion_permit().await;
+        let snapshot_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();
         let changed = super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1780,6 +1780,8 @@ impl Database {
         info!("Rewrote partitioned table {name}: uid {old_uid:016x} -> {new_uid:016x}");
         // The old uid's files are gone: a block's copies of them can no
         // longer go back (`block_ddl_table_moved`), and its client is told.
+        // (Their deletion takes the gate: not asked for with it held.)
+        drop(snapshot_gate);
         Box::pin(self.block_ddl_table_moved(name)).await;
         Ok(wrote_family)
     }

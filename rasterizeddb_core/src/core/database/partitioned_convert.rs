@@ -137,7 +137,7 @@ impl Database {
         if logs.is_empty() {
             logs = super::super::logs_holding(&self.db_io_pointers, &self.storage, self.location.as_deref());
         }
-        let _snapshot_gate = super::super::deletion_permit(&logs).await;
+        let snapshot_gate = super::super::deletion_permit(&logs).await;
         let _forget_pause = self.transactions.forget_pause();
         let changed = super::super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -241,6 +241,8 @@ impl Database {
         info!("Converted {name} to a partitioned table ({new_uid:016x}), {partitions} partitions");
         // Its files are a uid's now: a block's copies of the plain table can
         // no longer go back (`block_ddl_table_moved`).
+        // Those files' own deletion takes the gate: not asked for with it held.
+        drop(snapshot_gate);
         Box::pin(self.block_ddl_table_moved(name)).await;
         Ok(wrote_family)
     }

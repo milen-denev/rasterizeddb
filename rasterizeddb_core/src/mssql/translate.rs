@@ -12122,8 +12122,8 @@ mod tests {
         );
         assert!(typed("SELECT @finer AS d", false).unwrap_err().message.contains("seventh digit"));
         assert!(typed("SELECT a FROM t WHERE d = @finer", false).is_ok());
-        assert_eq!(tr(&e, "SELECT @p0 AS k INTO made"), "CREATE TABLE made AS SELECT CAST($1 AS integer) AS k");
-        assert_eq!(tr(&e, "SELECT @p0 AS k"), "SELECT $1 AS k");
+        assert_eq!(tr(&e, "SELECT @p0 AS k INTO made"), "CREATE TABLE made AS SELECT CAST($1 AS integer) AS \"k\"");
+        assert_eq!(tr(&e, "SELECT @p0 AS k"), "SELECT $1 AS \"k\"");
     }
 
     /// The statements before the declared names are recorded.

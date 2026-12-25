@@ -7824,7 +7824,7 @@ mod inline_tests {
             text("Е'\\"),
             (0, None, 0),
             (1, Some(vec![0x00, 0xff, b'\'']), 17),
-            text("10"),
+            (0, Some(b"10".to_vec()), 23),
         ];
         let got = inline_params(sql, &params).unwrap();
         assert_eq!(
