@@ -764,6 +764,21 @@ pub struct Role {
 }
 
 impl Role {
+    /// A digest of the role's credentials and attributes, never 0; `None`
+    /// without a SCRAM verifier. Each verifier has a random salt of its own,
+    /// so a role of a dropped database is told from the role of the same name
+    /// in the database that has the name now, while one in a branch that was
+    /// reset or promoted is the same. For this process only.
+    pub(crate) fn login_identity(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let Some(Verifier::Scram { iterations, salt, stored_key, server_key }) = &self.verifier else {
+            return None;
+        };
+        let mut digest = std::hash::DefaultHasher::new();
+        (iterations, salt, stored_key, server_key, self.can_login, self.is_superuser).hash(&mut digest);
+        Some(digest.finish().max(1))
+    }
+
     /// The `INSERT` that stores this role.
     pub fn insert_statement(&self) -> String {
         format!(

@@ -47,6 +47,10 @@ pub struct PasswordAuthenticator {
     /// network path. A client carrying a password therefore insists on using
     /// it.
     require_scram: bool,
+    database: Option<String>,
+    /// Told when the server waits for the proof, which is sent once the
+    /// second is.
+    held: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl fmt::Debug for PasswordAuthenticator {
@@ -66,7 +70,20 @@ impl PasswordAuthenticator {
             user: user.into(),
             password: password.into(),
             require_scram: true,
+            database: None,
+            held: None,
         }
+    }
+
+    /// Logs in to `database`, not the listener's own.
+    pub fn in_database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    pub fn held(mut self, by: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>) -> Self {
+        self.held = Some(by);
+        self
     }
 
     /// Accept a server that waves the connection through without a challenge.
@@ -80,7 +97,13 @@ impl PasswordAuthenticator {
     }
 
     async fn run(&self, channel: &mut AuthChannel<'_>) -> Result<(), RastcpError> {
-        channel.send(&hello_message(&self.user)?).await?;
+        let mut hello = hello_message(&self.user)?;
+        if let Some(database) = &self.database {
+            hello[1] = 2;
+            hello.extend_from_slice(&(database.len() as u16).to_le_bytes());
+            hello.extend_from_slice(database.as_bytes());
+        }
+        channel.send(&hello).await?;
 
         match server_reply(channel).await? {
             (S_OK, _) if !self.require_scram => return Ok(()),
@@ -110,6 +133,10 @@ impl PasswordAuthenticator {
         let client_final = scram
             .respond(&server_first)
             .map_err(RastcpError::AuthenticationError)?;
+        if let Some(held) = &self.held {
+            held.0.notify_one();
+            held.1.notified().await;
+        }
         let mut message = vec![C_SASL_FINAL];
         message.extend_from_slice(client_final.as_bytes());
         channel.send(&message).await?;

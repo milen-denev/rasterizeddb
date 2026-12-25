@@ -598,10 +598,20 @@ pub(crate) fn ended_answer(request: &[u8]) -> Vec<u8> {
 /// again once the session was ended ([`NativeSession::in_slot`]).
 pub(crate) type SessionSlot = StdArc<arc_swap::ArcSwapOption<NativeSession>>;
 
+/// A connection's places under its role's CONNECTION LIMIT and its
+/// database's, given back when it closes or its session is ended.
+pub(crate) type Admitted = StdArc<std::sync::Mutex<Option<(crate::auth::RoleSlot, crate::core::tenant_limits::Place)>>>;
+
+/// Marks the connection with this mode as one whose session was ended.
+pub(crate) fn end(mode: &AtomicU8) {
+    mode.fetch_or(ENDED, Ordering::AcqRel);
+}
+
 /// One native-protocol connection's session.
 pub(crate) struct NativeSession {
     /// The slot it is kept in, which its end empties.
     slot: std::sync::Weak<arc_swap::ArcSwapOption<NativeSession>>,
+    admitted: Admitted,
     database: Arc<Database>,
     /// Who is connected, as pgwire's gates read it.
     user: String,
@@ -729,6 +739,7 @@ impl NativeSession {
     ) -> Self {
         Self {
             slot: std::sync::Weak::new(),
+            admitted: Admitted::default(),
             database,
             user: user.to_string(),
             superuser,
@@ -768,9 +779,11 @@ impl NativeSession {
         self
     }
 
-    /// Kept in `slot`, which is emptied when the session is ended.
-    pub(crate) fn in_slot(mut self, slot: &SessionSlot) -> Self {
+    /// Kept in `slot`, which is emptied when the session is ended, as
+    /// `admitted` is.
+    pub(crate) fn in_slot(mut self, slot: &SessionSlot, admitted: &Admitted) -> Self {
         self.slot = StdArc::downgrade(slot);
+        self.admitted = admitted.clone();
         self
     }
 
@@ -1897,7 +1910,7 @@ impl NativeSession {
             return;
         };
         let (mode, state, database) = (self.mode.clone(), self.state.clone(), self.database.clone());
-        let (attached, slot) = (self.attached.clone(), self.slot.clone());
+        let (attached, slot, admitted) = (self.attached.clone(), self.slot.clone(), self.admitted.clone());
         connection.when_terminated(Box::new(move || {
             mode.fetch_or(ENDED, Ordering::AcqRel);
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1917,6 +1930,7 @@ impl NativeSession {
                 if let Some(slot) = slot.upgrade() {
                     slot.store(None);
                 }
+                drop(admitted.lock().unwrap_or_else(|e| e.into_inner()).take());
                 drop(attached.lock().unwrap_or_else(|e| e.into_inner()).take());
             });
         }));

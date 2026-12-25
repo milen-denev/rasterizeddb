@@ -1085,7 +1085,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
         return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
     }
     let (context, connection) =
-        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed, pinned);
+        crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r, multiplexed, pinned);
     // The gateway opens it as its client logs in: that is when it is told.
     if let Err((code, message)) = crate::core::database::admit_gateway_native(&connection, guard.database()).await {
         return refuse(sqlstate(code), true, message);

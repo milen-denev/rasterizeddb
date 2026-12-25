@@ -217,6 +217,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         force_quote_all: false,
         crdb: None,
     };
+    let mut escape = None;
     let rest = sql[4..].trim_start();
     // `COPY (query) TO …`.
     let after_target = if rest.starts_with('(') {
@@ -359,7 +360,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     copy.null = string_value(first)?;
                 }
                 "QUOTE" => copy.quote = single_byte(&string_value(first)?, "quote")?,
-                "ESCAPE" => copy.escape = single_byte(&string_value(first)?, "escape")?,
+                "ESCAPE" => escape = Some(single_byte(&string_value(first)?, "escape")?),
                 "ENCODING" => {
                     let encoding = string_value(first)?
                         .to_ascii_uppercase()
@@ -423,7 +424,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                             copy.null = value;
                         }
                         "QUOTE" => copy.quote = single_byte(&value, "quote")?,
-                        _ => copy.escape = single_byte(&value, "escape")?,
+                        _ => escape = Some(single_byte(&value, "escape")?),
                     }
                 }
                 "FORCE" => {
@@ -466,6 +467,8 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         ));
     }
     let _ = format_set;
+    // As PostgreSQL: the quote itself, whichever it is, where none is given.
+    copy.escape = escape.unwrap_or(copy.quote);
     if let Some(options) = &mut copy.crdb {
         if copy.query.is_some() {
             return Err(refuse(

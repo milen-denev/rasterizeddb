@@ -182,3 +182,23 @@ async fn rows_of_a_partitioned_table_go_to_their_partitions() {
     assert_eq!(code(copy(&c, "COPY p (id, k, n) FROM STDIN", past).await).as_deref(), Some("23514"));
     assert_eq!(rows(&c, "SELECT count(*) FROM p").await, ["20000"]);
 }
+
+/// The escape is the quote, whichever it is, where none is given: `ESCAPE`
+/// defaulted to `"`, so a doubled `~` was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csv_escape_is_the_quote_unless_given() {
+    let (_server, c) = started().await;
+    c.batch_execute("CREATE TABLE q (id INT PRIMARY KEY, v TEXT)").await.expect("create");
+    let lines = || ["1,~a~~b~", "2,~a\"~", "3,~c~"].into_iter().map(String::from);
+    for sql in ["COPY q FROM STDIN (FORMAT csv, QUOTE '~')", "COPY q FROM STDIN WITH CSV QUOTE '~'"] {
+        c.batch_execute("DELETE FROM q").await.expect("empty");
+        assert_eq!(copy(&c, sql, lines()).await.expect("copy"), 3);
+        assert_eq!(rows(&c, "SELECT v FROM q ORDER BY id").await, ["a~b", "a\"", "c"]);
+    }
+    let out = c.copy_out("COPY q TO STDOUT (FORMAT csv, QUOTE '~')").await.expect("copy out");
+    let out: Vec<Bytes> = futures_util::TryStreamExt::try_collect(out).await.expect("rows");
+    assert_eq!(String::from_utf8(out.concat()).unwrap(), "1,~a~~b~\n2,a\"\n3,c\n");
+    c.batch_execute("DELETE FROM q").await.expect("empty");
+    copy(&c, "COPY q FROM STDIN (FORMAT csv, QUOTE '~', ESCAPE '\\')", ["1,~a\\~b~".to_string()].into_iter()).await.expect("copy");
+    assert_eq!(rows(&c, "SELECT v FROM q").await, ["a~b"]);
+}

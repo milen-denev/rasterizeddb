@@ -7659,7 +7659,9 @@ pub(crate) struct NativeConnection {
     /// admit (T7) with one of the database's connections, as a pgwire login
     /// is admitted. A refusal is kept and answers every request, except of a
     /// full database.
-    admission: tokio::sync::OnceCell<Result<(crate::auth::RoleSlot, crate::core::tenant_limits::Place), String>>,
+    admission: tokio::sync::OnceCell<Result<(), String>>,
+    /// The places it was admitted to, which the session's end gives back.
+    admitted: crate::pgwire::NativeAdmitted,
     /// Its row in `pg_stat_activity`, registered with its session, as a
     /// pgwire session's is; dropped (and the row gone) with the connection.
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
@@ -7683,8 +7685,22 @@ pub(crate) struct NativeConnection {
 /// The database a native connection was opened in ([`NativeConnection::home`]).
 struct Home {
     name: Box<str>,
-    /// `None` where the login fixes no database, or it was not to be had yet.
-    id: Option<u64>,
+    /// 0 where the login fixes no database.
+    id: std::sync::atomic::AtomicU64,
+    /// The role's `login_identity` there; 0 for a login by other means.
+    identity: u64,
+}
+
+impl Home {
+    fn new(name: &str, (id, identity): (u64, u64)) -> Self {
+        Self { name: name.into(), id: id.into(), identity }
+    }
+
+    /// Whether `database`, which has the name now, is another one.
+    fn is_not(&self, database: &Database) -> bool {
+        let id = self.id.load(std::sync::atomic::Ordering::Acquire);
+        id != 0 && id != database.id
+    }
 }
 
 /// Why a native connection has no place at its port, and what ends it.
@@ -7809,7 +7825,7 @@ impl NativeConnection {
         if let Err(message) = crate::auth::trust_login(&target, role, None).await {
             return refuse("28000", &message, b'I');
         }
-        let principal = rastcp::session::Principal { user: role.to_string(), superuser: false, database: None };
+        let principal = rastcp::session::Principal { user: role.to_string(), superuser: false, database: None, proven: None };
         if self.trust_principal.set(StdArc::new(principal)).is_err() {
             return refuse("08P01", "a connection names its role once", b'I');
         }
@@ -7849,16 +7865,49 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        if self.home.id.is_some_and(|id| id != database.id) && name == self.login_database() {
-            // Dropped since the login, and the name given to another.
+        if name == self.login_database() && self.home.is_not(&database) {
+            // Since `keeps_home` looked: the next request looks again.
             return Err(ended());
         }
         let made = native_session_in(&self.context, database, self.principal(), self.multiplexed)
             .with_mode(self.mode.clone())
-            .in_slot(&self.session);
+            .in_slot(&self.session, &self.admitted);
         self.session.compare_and_swap(std::ptr::null::<crate::pgwire::NativeSession>(), Some(StdArc::new(made)));
         // None: ended by now.
         self.session.load_full().ok_or_else(ended)
+    }
+
+    /// Whether the database that has the name of its login is the one it
+    /// logged in to, asked until the connection has a session. A branch that
+    /// was reset or promoted is another database with the same roles: the
+    /// login holds there if the role has the same credentials. Otherwise the
+    /// name was given to another database since, and the connection is ended.
+    async fn keeps_home(&self) -> bool {
+        if self.session.load().is_some() || self.ended() {
+            return true;
+        }
+        // One that is not there, or not ready, is refused by `session_in`.
+        let Ok(database) = resolve_native_database(self.context.catalog.as_deref(), &self.context.database, self.login_database()) else {
+            return true;
+        };
+        if !self.home.is_not(&database) {
+            return true;
+        }
+        let role = crate::auth::lookup_role(&database, &self.principal.user).await;
+        if self.home.identity != 0 && role.and_then(|r| r.login_identity()) == Some(self.home.identity) {
+            self.home.id.store(database.id, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        crate::pgwire::native_end(&self.mode);
+        false
+    }
+
+    /// Closes the connection once it has answered, where it has a socket:
+    /// its client then opens another.
+    fn close(&self) {
+        if let Some(listed) = &self.listed {
+            listed.close();
+        }
     }
 
     /// Whether its session was ended (`pg_terminate_backend`, a forced DROP).
@@ -7950,13 +7999,12 @@ impl NativeConnection {
 pub(crate) fn gateway_native_connection(
     catalog: &Arc<catalog::DatabaseCatalog>,
     database: Arc<Database>,
-    role: &str,
-    superuser: bool,
+    role: &crate::auth::Role,
     multiplexed: bool,
     pinned: bool,
 ) -> (NativeContext, StdArc<NativeConnection>) {
-    let home = Home { name: database.name.as_str().into(), id: Some(database.id) };
-    let principal = StdArc::new(rastcp::session::Principal::new(role, superuser).in_database(database.name.clone()));
+    let home = Home::new(&database.name, (database.id, role.login_identity().unwrap_or(0)));
+    let principal = StdArc::new(rastcp::session::Principal::new(&role.name, role.is_superuser).in_database(database.name.clone()));
     let context = NativeContext {
         // Not the session's own: a client that stays connected would keep it
         // open once dropped.
@@ -7974,6 +8022,7 @@ pub(crate) fn gateway_native_connection(
         session: crate::pgwire::SessionSlot::default(),
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
+        admitted: Default::default(),
         activity: std::sync::OnceLock::new(),
         peer: None,
         mode: StdArc::default(),
@@ -7995,7 +8044,8 @@ pub(crate) async fn admit_gateway_native(connection: &NativeConnection, database
     let place = crate::core::tenant_limits::place_soon(database, connection.principal.superuser)
         .await
         .map_err(|refused| (refused.code, refused.message))?;
-    let _ = connection.admission.set(Ok((slot, place)));
+    *connection.admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot, place));
+    let _ = connection.admission.set(Ok(()));
     Ok(())
 }
 
@@ -8036,18 +8086,18 @@ impl DirectEndpoint {
     /// `named`: the caller chose the database, which stays the one it is.
     async fn connect_in(&self, login: Option<&str>, database: &Arc<Database>, named: bool) -> NativeDirect {
         let context = self.context.clone();
+        let mut identity = 0;
         let principal = match login {
             Some(user) if context.authentication_required => {
-                let superuser = crate::auth::lookup_role(database, user)
-                    .await
-                    .is_some_and(|r| r.is_superuser);
-                rastcp::session::Principal::new(user, superuser)
+                let role = crate::auth::lookup_role(database, user).await;
+                identity = role.as_ref().and_then(|r| r.login_identity()).unwrap_or(0);
+                rastcp::session::Principal::new(user, role.is_some_and(|r| r.is_superuser))
             }
             _ => rastcp::session::Principal::anonymous(),
         };
-        let id = (named || context.authentication_required).then_some(database.id);
+        let id = if named || context.authentication_required { database.id } else { 0 };
         let connection = StdArc::new(NativeConnection {
-            home: Home { name: database.name.as_str().into(), id },
+            home: Home::new(&database.name, (id, identity)),
             context: context.clone(),
             principal: StdArc::new(principal),
             trust_principal: std::sync::OnceLock::new(),
@@ -8057,6 +8107,7 @@ impl DirectEndpoint {
             session: crate::pgwire::SessionSlot::default(),
             notices: std::sync::atomic::AtomicBool::new(false),
             admission: tokio::sync::OnceCell::new(),
+        admitted: Default::default(),
             activity: std::sync::OnceLock::new(),
             peer: None,
             mode: StdArc::default(),
@@ -8142,11 +8193,13 @@ fn open_native_session(
     let mut context = context.clone();
     context.authentication_required &= !principal.is_anonymous();
     let name = principal.database.as_deref().unwrap_or(&context.database.name);
-    let id = (principal.database.is_some() || context.authentication_required)
-        .then(|| resolve_native_database(context.catalog.as_deref(), &context.database, name).ok())
-        .flatten()
-        .map(|database| database.id);
-    let home = Home { name: name.into(), id };
+    let proven = principal.proven.or_else(|| {
+        (principal.database.is_some() || context.authentication_required)
+            .then(|| resolve_native_database(context.catalog.as_deref(), &context.database, name).ok())
+            .flatten()
+            .map(|database| (database.id, 0))
+    });
+    let home = Home::new(name, proven.unwrap_or_default());
     NativeConnection {
         home,
         context,
@@ -8156,6 +8209,7 @@ fn open_native_session(
         session: crate::pgwire::SessionSlot::default(),
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
+        admitted: Default::default(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
         mode: StdArc::default(),
@@ -8209,6 +8263,14 @@ impl NativeConnections {
 struct ListedConnection {
     list: StdArc<NativeConnections>,
     id: u64,
+}
+
+impl ListedConnection {
+    fn close(&self) {
+        if let Some((_, closer)) = self.list.open.lock().get(&self.id) {
+            closer.close();
+        }
+    }
 }
 
 impl Drop for ListedConnection {
@@ -8318,6 +8380,10 @@ async fn serve_native_request(
     if let Some(answer) = express_native_request(&connection, &request_vec) {
         return answer;
     }
+    if !connection.keeps_home().await {
+        connection.close();
+        return crate::pgwire::native_ended_answer(&request_vec);
+    }
     if let Some(rest) = request_vec.strip_prefix(crate::pgwire::NATIVE_ROLE_PREFIX) {
         return connection.name_role(rest).await;
     }
@@ -8344,7 +8410,12 @@ async fn serve_native_request(
     }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,
-        Err(("57P01", _)) => return crate::pgwire::native_ended_answer(&request_vec),
+        Err(("57P01", _)) => {
+            if connection.ended() {
+                connection.close();
+            }
+            return crate::pgwire::native_ended_answer(&request_vec);
+        }
         Err((_, message)) => return error_response(&message),
     };
     let admitted = connection
@@ -8358,11 +8429,20 @@ async fn serve_native_request(
             let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
                 .await
                 .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
-            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)).map_err(|(_, message)| message))
+            let slot = match admit_native(&context, database, &principal).await {
+                Ok(slot) => slot,
+                Err((_, message)) => return Ok(Err(message)),
+            };
+            *connection.admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot, place));
+            if connection.ended() {
+                // Its end may have looked for them before they were there.
+                connection.admitted.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            Ok::<_, String>(Ok(()))
         })
         .await;
     match admitted {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(message)) => return error_response(message),
         Err(message) => return error_response(&message),
     }

@@ -517,3 +517,74 @@ async fn a_table_created_behind_a_comment_is_its_creators() {
     })
     .await;
 }
+
+/// A login is to the database it was made to, not to its name: one that has
+/// run nothing, or was not finished, when the database is dropped does not
+/// come into the one made under that name since. A branch that is reset is
+/// the same customer's: a login to it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_does_not_follow_a_name_to_another_database() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.password("rasterized", PASSWORD, None).await.unwrap();
+        let bob = "CREATE ROLE bob LOGIN PASSWORD 'bobs-password'";
+        let make = async || {
+            let inside = server.password("rasterized", PASSWORD, Some("kopa")).await.unwrap();
+            inside.simple_query(&format!("{bob}; CREATE TABLE v (id INT PRIMARY KEY); GRANT SELECT ON v TO bob")).await.unwrap();
+        };
+        make().await;
+
+        admin.simple_query("CREATE BRANCH dev FROM kopa").await.unwrap();
+        let idle = server.password("bob", "bobs-password", Some("dev")).await.unwrap();
+        admin.simple_query("RESET BRANCH dev").await.unwrap();
+        assert_eq!(count(&idle, "v").await.expect("the same roles"), 0);
+        drop(idle);
+        admin.simple_query("DROP DATABASE dev WITH (FORCE)").await.unwrap();
+
+        let idle = server.password("bob", "bobs-password", Some("kopa")).await.unwrap();
+        let held = StdArc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let login = PasswordAuthenticator::new("bob", "bobs-password").in_database("kopa").held(held.clone());
+        let tcp = server.tcp.clone();
+        let late = tokio::spawn(async move {
+            let mut client = rastcp::client::TcpClientBuilder::new(&tcp)
+                .timeout(Duration::from_secs(30))
+                .authenticator(StdArc::new(login))
+                .build()
+                .await
+                .unwrap();
+            client.connect().await.expect("the password is that of the database it began with");
+            client.send(b"\x01SIMPLE;SELECT count(*) FROM v".to_vec()).await.unwrap()
+        });
+        held.0.notified().await;
+        admin.simple_query("DROP DATABASE kopa WITH (FORCE)").await.unwrap();
+        admin.simple_query("CREATE DATABASE kopa").await.unwrap();
+        make().await;
+        held.1.notify_one();
+        let late = simple_text(&late.await.unwrap());
+        assert!(late.contains("57P01"), "{late}");
+        let e = count(&idle, "v").await.expect_err("another database").to_string();
+        assert!(e.contains("57P01"), "{e}");
+    })
+    .await;
+}
+
+/// A session that was ended gives its places back though its client stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_session_gives_back_its_place_under_the_limit() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.password("rasterized", PASSWORD, None).await.unwrap();
+        admin.simple_query("CREATE ROLE one LOGIN PASSWORD 'ones-password' CONNECTION LIMIT 1").await.unwrap();
+        let held = server.password("one", "ones-password", None).await.unwrap();
+        let pid: i32 = held.fetch_scalar("SELECT pg_backend_pid()", &[]).await.unwrap();
+        let next = server.password("one", "ones-password", None).await.unwrap();
+        let e = next.fetch_scalar::<i32>("SELECT 1", &[]).await.expect_err("one at a time").to_string();
+        assert!(e.contains("too many connections"), "{e}");
+        admin.simple_query(&format!("SELECT pg_terminate_backend({pid})")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let next = server.password("one", "ones-password", None).await.unwrap();
+        assert_eq!(next.fetch_scalar::<i32>("SELECT 1", &[]).await.expect("the place is free"), 1);
+        drop(held);
+    })
+    .await;
+}

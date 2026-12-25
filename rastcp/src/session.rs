@@ -82,6 +82,11 @@ pub struct Principal {
     /// whose roles belong to a database must not let a later request move
     /// the connection to another database's.
     pub database: Option<String>,
+    /// What the authenticator checked the caller against, as two numbers of
+    /// its own choosing that nothing here reads: a server whose databases can
+    /// be dropped and made again under one name tells by it, at the first
+    /// request, that the login was to the one that is gone.
+    pub proven: Option<(u64, u64)>,
 }
 
 impl Principal {
@@ -90,12 +95,19 @@ impl Principal {
             user: user.into(),
             superuser,
             database: None,
+            proven: None,
         }
     }
 
     /// This principal, as having logged in to `database`.
     pub fn in_database(mut self, database: impl Into<String>) -> Self {
         self.database = Some(database.into());
+        self
+    }
+
+    /// This principal, as checked against `what` ([`Self::proven`]).
+    pub fn proven_against(mut self, what: (u64, u64)) -> Self {
+        self.proven = Some(what);
         self
     }
 
@@ -108,6 +120,7 @@ impl Principal {
             user: String::new(),
             superuser: false,
             database: None,
+            proven: None,
         }
     }
 

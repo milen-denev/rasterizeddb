@@ -337,6 +337,13 @@ impl RoleAuthenticator {
             Some(database) => crate::auth::lookup_role(database, &user).await,
             None => None,
         };
+        // Whose keys these are: the exchange takes as long as its client
+        // likes, and the name may be another customer's database by its end.
+        let proven = database.as_ref().map(|d| (d.id, role.as_ref().and_then(|r| r.login_identity()).unwrap_or(0)));
+        let principal = |user: String, superuser: bool| match proven {
+            Some(proven) => principal(user, superuser).proven_against(proven),
+            None => principal(user, superuser),
+        };
         let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
         let superuser = role.as_ref().map(|r| r.is_superuser).unwrap_or(false);
 
