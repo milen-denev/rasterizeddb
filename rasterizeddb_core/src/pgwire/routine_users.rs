@@ -125,6 +125,12 @@ async fn clear(
     done
 }
 
+/// [`drop_unused`], where `routine` changes: an index made later over the same
+/// call takes the column that is there, with the values it had.
+pub(super) fn drop_left<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, routine: &'a Routine, last: bool) -> Running<'a> {
+    Box::pin(drop_unused(database, state, routine, last))
+}
+
 /// Drops the columns that indexes over a call of `routine` left when they were
 /// dropped: computed for every row, they would call it on.
 async fn drop_unused(
@@ -146,7 +152,8 @@ async fn drop_unused(
         Err(e) => return failed(e),
     };
     for (table, column) in unused {
-        let sql = format!("ALTER TABLE {} DROP COLUMN {}", quote_ident(&table), quote_ident(&column));
+        // (`IF EXISTS`: a member of 1.2.9 is sent it, and keeps the column.)
+        let sql = format!("ALTER TABLE {} DROP COLUMN IF EXISTS {}", quote_ident(&table), quote_ident(&column));
         let run = view_statements::run_resolved_ddl(database, state, &sql);
         if let Err(e) = Box::pin(crate::core::rql::executor::dropping_a_hidden_column(run)).await? {
             return failed(e);

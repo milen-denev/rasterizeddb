@@ -19,6 +19,7 @@ use super::*;
 use crate::core::rql::functions::{self, RoutineKind};
 use crate::core::rql::privileges::{self, AclRow, PrivilegeStatement};
 use crate::core::rql::routine_settings;
+use crate::core::rql::stored_calls::User;
 use crate::core::rql::triggers::{self, name_of, words};
 
 type Failure = (&'static str, String);
@@ -448,9 +449,14 @@ async fn with_attributes(
     if routine.kind == RoutineKind::Function && routine.runs_under_settings() {
         let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
         let arity = routine.arg_types.len();
-        if let Some(user) = crate::core::rql::stored_calls::users_of(database, &routine.name, &|n| n == arity, &going).first() {
+        let users = crate::core::rql::stored_calls::users_of(database, &routine.name, &|n| n == arity, &going);
+        if let Some(user) = users.iter().find(|user| !matches!(user, User::Unused { .. })) {
             let user = user.told();
             return Err(("0A000", format!("cannot give function {} settings of its own (SET): {user} calls it", routine.name)));
+        }
+        if !users.is_empty() {
+            let gone = super::routine_users::drop_left(database, state, &routine, false).await;
+            gone.map_err(|e| internal(e.to_string()))?.map_err(|(code, message)| (code_of(&code, &message), message))?;
         }
     }
     Ok((routine, definer))
@@ -527,8 +533,15 @@ async fn alter_routine(
     let others = named.iter().filter(|r| r.kind == routine.kind).count() > 1;
     let called = |args: usize| !others || args == routine.arg_types.len();
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    if let Some(user) = crate::core::rql::stored_calls::users_of(database, name, &called, &going).first() {
+    let users = crate::core::rql::stored_calls::users_of(database, name, &called, &going);
+    if let Some(user) = users.iter().find(|user| !matches!(user, User::Unused { .. })) {
         return Err(("0A000", format!("cannot rename function {name}: {} calls it by name", user.told())));
+    }
+    // What a dropped index left goes, or an index over a later function of
+    // the old name would be made of this one's values.
+    if !users.is_empty() && routine.kind == RoutineKind::Function {
+        let gone = super::routine_users::drop_left(database, state, &routine, !others).await;
+        gone.map_err(|e| internal(e.to_string()))?.map_err(|(code, message)| (code_of(&code, &message), message))?;
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;
     let renamed = functions::Routine { name: to.clone(), ..routine.clone() };

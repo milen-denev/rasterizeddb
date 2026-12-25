@@ -31017,8 +31017,11 @@ async fn alter_table_action(
                 .find(|f| f.name.eq_ignore_ascii_case(&name) && !f.is_deleted)
             {
                 Some(field)
+                    // (Another node's statement drops what it dropped there.)
                     if !nullable::is_hidden(&name)
-                        || (DROPPING_COMPANION.try_with(|_| ()).is_ok()
+                        || ((DROPPING_COMPANION.try_with(|_| ()).is_ok()
+                            || repeated::applies_an_entry(database, tx)
+                            || database.replication.is_applying(tx))
                             && (crate::core::rql::collation::is_companion(&name)
                                 || crate::core::search::is_companion(&name)
                                 || crate::core::rql::expression_key::is_column(&name))) =>

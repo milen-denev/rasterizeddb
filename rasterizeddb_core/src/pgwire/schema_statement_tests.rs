@@ -355,6 +355,15 @@ async fn a_function_is_dropped_with_what_calls_it() {
         ("A drop policy p on t", ""),
         ("A drop function f(int)", ""),
         ("A insert into t (a) values (2) returning a, b", "2|NULL"),
+        // An index made after its function changed is of what that gives now.
+        ("A create function f(int) returns int language sql immutable as 'select $1 % 1'", ""),
+        ("A create unique index u on t (f(a))", "!23505 could not create unique index \"u\""),
+        ("A create or replace function f(int) returns int language sql immutable as 'select $1 + 1'", ""),
+        ("A create unique index u on t (f(a))", ""),
+        ("A insert into t (a) values (1)", "!23505 duplicate key value violates unique constraint \"u\""),
+        ("A drop index u", ""),
+        ("A alter function f(int) rename to f2", ""),
+        ("A drop function f2(int)", ""),
         // And a type the functions that are declared with it.
         ("A create type en as enum ('x', 'y')", ""),
         ("A create function fe(en) returns int language sql as 'select 1'", ""),
