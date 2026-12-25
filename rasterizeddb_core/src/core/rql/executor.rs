@@ -7414,7 +7414,8 @@ async fn check_foreign_keys_for_update(
                 .collect();
             let volatile = assignments
                 .iter()
-                .any(|(column, text)| fk.has_column(column) && crate::core::rql::generated::is_volatile(text));
+                .any(|(column, text)| fk.has_column(column) && crate::core::rql::generated::is_volatile(text))
+                || plan.expressions.iter().any(|(w, e)| orders.contains(w) && crate::core::rql::expr::of_new_row(e).is_some());
             // (Nor are a column-only table's rows read here: each tuple it
             // writes is looked for, as `by_column` below.)
             if !rewritten.is_empty()
@@ -7548,8 +7549,10 @@ async fn check_foreign_keys_for_update(
     // table's, whose rows are read by the write and not here.
     let by_column = target.schema().special.is_column_only();
     let mut after_write: Vec<crate::core::row::schema::SchemaField> = Vec::new();
-    by_expression.retain(|(column, field, _)| {
+    by_expression.retain(|(column, field, expr)| {
+        // (One made of such a value too: here it would read the old row.)
         let volatile = by_column
+            || crate::core::rql::expr::of_new_row(expr).is_some()
             || assignments
                 .iter()
                 .any(|(name, text)| name.eq_ignore_ascii_case(column) && crate::core::rql::generated::is_volatile(text));

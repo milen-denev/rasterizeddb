@@ -34,6 +34,14 @@ async fn a_generated_column_is_made_of_the_value_stored() {
         ("update y3 set q = nextval('sq'), r = random(), u = gen_random_uuid() where id is not null", &[]),
         ("select count(*), sum(q), sum(g), bool_and(h = r * 2), bool_and(i = left(u::text, 8)) from y3 where id is not null", &["4,30,34,t,t"]),
         ("update y3 set r = null, q = nextval('sq') + q where id = 1 returning g - q, h is null", &["1,t"]),
+        // A foreign key's column made of such a value is held to its parent.
+        ("create table y4(id int primary key)", &[]),
+        ("insert into y4 values (1), (1000)", &[]),
+        ("create table y5(q bigint, k bigint generated always as (q) stored references y4(id))", &[]),
+        ("insert into y5(q) values (1)", &[]),
+        ("update y5 set q = nextval('sq') + 500", &["!23503"]),
+        ("create sequence sk start 1000", &[]),
+        ("update y5 set q = nextval('sk') returning k", &["1000"]),
         ("insert into y3(id, q) values (9, nextval('sq')) on conflict do nothing returning g - q", &["1"]),
     ])
     .await;
