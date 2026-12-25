@@ -319,6 +319,8 @@ mod r14_names_tests;
 #[cfg(test)]
 mod j3_query_tests;
 #[cfg(test)]
+mod j4_sql_tests;
+#[cfg(test)]
 mod r15_tempview_tests;
 #[cfg(test)]
 mod schema_statement_tests;
