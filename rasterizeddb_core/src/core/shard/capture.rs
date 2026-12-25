@@ -221,6 +221,35 @@ pub fn take_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
     all.into_iter().map(|(_, op)| op).collect()
 }
 
+/// [`take_family`] without taking: the ops stay for the commit.
+#[cfg(feature = "sharding_2pc")]
+pub fn copy_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
+    let mut all: Vec<(u64, Op)> = Vec::new();
+    for &(tx, _) in members.iter().filter(|(_, survived)| *survived) {
+        if let Some(ops) = BUFFER.get(&(database, tx)) {
+            all.extend(ops.iter().cloned());
+        }
+    }
+    all.sort_by_key(|(seq, _)| *seq);
+    all.into_iter().map(|(_, op)| op).collect()
+}
+
+/// Gives prepared transaction `tx` the ops [`copy_family`] read from its
+/// family, in their order, instead of what it has.
+#[cfg(feature = "sharding_2pc")]
+pub fn put_back(database: u64, tx: TxId, ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let ops = ops.into_iter().map(|op| (SEQ.fetch_add(1, Ordering::Relaxed), op)).collect();
+    BUFFER.insert((database, tx), ops);
+}
+
+/// Whether anything is captured for one of `members`.
+pub fn holds_any(database: u64, members: &[(TxId, bool)]) -> bool {
+    members.iter().any(|(tx, _)| BUFFER.contains_key(&(database, *tx)))
+}
+
 /// Drops what `tx` captured, keeping its snapshot note: a local-only write
 /// inside a transaction that may write replicated rows later.
 pub fn drop_ops(database: u64, tx: TxId) {

@@ -433,16 +433,20 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
         || now.saturating_sub(loaded_at) >= 2_000
             && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        if let Ok(all) = load(database, None, None).await {
-            for trigger in all {
-                registry.tables.insert(trigger.table, ());
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            registry.loaded_at.store(now, Ordering::Release);
         }
     }
     registry.tables.contains_key(table)
+}
+
+/// Adds the tables with triggers `tx` sees to those writes are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for trigger in load(database, None, tx).await? {
+        database.triggers.tables.insert(trigger.table, ());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -14005,7 +14005,7 @@ where
                         )));
                     }
                 };
-                if let Err(e) = database.transactions.flush_deferred() {
+                if let Err(e) = database.log_committed(tx, &family) {
                     log::error!("Could not record the transaction outcome: {}", e);
                     database.abort_transaction(tx);
                     return Err(io::Error::other(format!(
@@ -17060,7 +17060,7 @@ async fn commit_block_inner(
     // debris. Reporting success would be reporting a write that silently is
     // not there, so this fails and rolls back — which is what the restart
     // would have concluded anyway.
-    if let Err(e) = database.transactions.flush_deferred() {
+    if let Err(e) = database.log_committed(t.id, &family) {
         log::error!("Could not record the transaction outcome: {}", e);
         database.block_ddl_abort(t.id).await;
         database.abort_transaction(t.id);
@@ -17505,14 +17505,23 @@ where
     let by = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
     let finished = database.finish_prepared(&gid, by, kind == 1, || held = prepared_notes::take(database, &gid));
     match finished {
-        Ok(tx) => {
-            advisory::prepared::release(database, tx);
+        Ok(ended) => {
+            advisory::prepared::release(database, ended.tx);
             if kind == 1
                 && let Some((pid, notes)) = held
             {
                 for (channel, payload) in &notes {
                     notify::publish(database.id, pid, channel, payload);
                 }
+            }
+            // Last, its locks let go: the peers may take their time, as after
+            // a COMMIT. One they missed (08007) is committed here.
+            if let Some(family) = ended.family
+                && let Err(e) = Box::pin(database.publish_transaction(family)).await
+            {
+                let (code, msg) = fail(e);
+                fail_statement(state, stream, &code, &msg).await?;
+                return Ok(Some(true));
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }

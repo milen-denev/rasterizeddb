@@ -249,6 +249,37 @@ pub(super) fn plain_row_write(sql: &str) -> bool {
         || word.eq_ignore_ascii_case("DELETE")
 }
 
+/// Of a record's statements: the statement temporaries (a `WITH`'s, a
+/// catalogue view's) it makes and drops again. `None` when it leaves a table
+/// made, changed or dropped behind.
+fn rows_alone(statements: &[String]) -> Option<Vec<&str>> {
+    use crate::core::rql::{catalog_views, cte};
+    use crate::core::sql_scan::starts_with_keyword;
+    // (The engine's own text: its words in capitals, the name bare.)
+    let temporary = |sql: &str, verb: &str| -> Option<usize> {
+        let name = sql.strip_prefix(verb)?;
+        let of_a_statement = name.starts_with(cte::TEMP_TABLE_PREFIX) || name.starts_with(catalog_views::TEMP_PREFIX);
+        of_a_statement.then(|| name.find([' ', '(', ';']).unwrap_or(name.len()))
+    };
+    let (mut own, mut there): (Vec<&str>, Vec<&str>) = Default::default();
+    for sql in statements {
+        let sql = sql.trim_start();
+        if !["CREATE", "ALTER", "DROP"].iter().any(|verb| starts_with_keyword(sql, verb)) {
+            continue;
+        }
+        if let Some(len) = temporary(sql, "CREATE TABLE ") {
+            let name = &sql["CREATE TABLE ".len()..][..len];
+            own.push(name);
+            there.push(name);
+            continue;
+        }
+        let name = &sql["DROP TABLE ".len()..][..temporary(sql, "DROP TABLE ")?];
+        // (One it did not make is another's.)
+        there.swap_remove(there.iter().position(|made| *made == name)?);
+    }
+    there.is_empty().then_some(own)
+}
+
 /// Raw effect bytes a key/value record is cut at. A burst coalesces into
 /// records of about this size, a few hundred kilobytes of base64 each, rather
 /// than one per command; a single larger effect gets a record of its own.
@@ -725,7 +756,7 @@ impl Replication {
     /// no write-ahead log, and nobody to ask how a transaction ended. For an
     /// in-memory database, and for tests of the pieces.
     pub fn open_storage(&self, dir: Option<&std::path::Path>) -> std::io::Result<()> {
-        self.open_storage_logged(dir, None, &|_| false)
+        self.open_storage_logged(dir, None, &|_| Ok(false))
     }
 
     /// Opens the log and the applied-position state, and settles what a crash
@@ -739,8 +770,10 @@ impl Replication {
     /// written ahead of the commit they describe (see [`ReplicationLog`] and
     /// [`AppliedState`]), so each may end in an entry whose transaction never
     /// committed. They are decided here, once, at the first open after the
-    /// crash: an aborted transaction's id is eventually forgotten and reads as
-    /// committed from then on.
+    /// crash. `committed` answers by what is on disk
+    /// (`TransactionManager::recorded_outcome`): in memory an aborted
+    /// transaction's id is eventually forgotten and reads as committed. Its
+    /// error is this open's.
     ///
     /// Opening twice is opening once: a `REPLICATION ENABLE` after the server
     /// start finds the storage as the start left it.
@@ -748,7 +781,7 @@ impl Replication {
         &self,
         dir: Option<&std::path::Path>,
         wal: Option<Arc<crate::core::wal::Wal>>,
-        committed: &dyn Fn(TxId) -> bool,
+        committed: &dyn Fn(TxId) -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
         let mut storage = self.storage.lock();
         let wanted = dir.map(std::path::Path::to_path_buf);
@@ -777,8 +810,14 @@ impl Replication {
             self.stamp_tables(&[table], hlc, node);
         }
         let mut voided = 0usize;
-        for (origin, seq, tx) in log.take_undecided() {
-            if committed(tx) {
+        // All asked before any is voided: an error leaves the log as it was.
+        let undecided = log
+            .take_undecided()
+            .into_iter()
+            .map(|(origin, seq, tx)| Ok((origin, seq, committed(tx)?)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for (origin, seq, committed) in undecided {
+            if committed {
                 log.confirm(seq);
             } else {
                 voided += 1;
@@ -968,6 +1007,11 @@ impl Replication {
     /// Records that `node` wrote `tables` at `hlc`, for last-writer-wins.
     pub fn stamp_tables(&self, tables: &[String], hlc: Hlc, node: NodeId) {
         for table in tables {
+            // A statement's own relation, under a name no other will have: a
+            // stamp for each stayed for good.
+            if table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+                continue;
+            }
             self.table_stamps
                 .entry(table.clone())
                 .and_modify(|stamp| {
@@ -988,19 +1032,24 @@ impl Replication {
     ///
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
-    /// carries information, so it applies.
+    /// carries information, so it applies. Nor is one of schema changes alone,
+    /// which writes no table. One that has both goes by the tables of its
+    /// writes: applied for the change's sake, its old rows went over newer
+    /// ones, and a node on 1.2.9 decides so too.
+    ///
+    /// What a `WITH` feeds a write with is no table it writes: the relations
+    /// made and dropped in the record ([`rows_alone`]). No node has a stamp
+    /// for one, so such a record was never superseded, and an old write went
+    /// over newer rows.
     ///
     /// The tie — two nodes committing at the same hybrid timestamp — is broken
     /// by node id, so both ends of a link reach the same verdict rather than
     /// each keeping its own write.
     pub fn is_superseded(&self, record: &TxnRecord) -> bool {
-        if record.tables.is_empty() {
-            return false;
-        }
-        record
-            .tables
-            .iter()
-            .all(|table| match self.table_stamp(table) {
+        let own = rows_alone(&record.statements).unwrap_or_default();
+        let mut written = record.tables.iter().filter(|table| !own.contains(&table.as_str())).peekable();
+        written.peek().is_some()
+            && written.all(|table| match self.table_stamp(table) {
                 None => false,
                 Some(stamp) => {
                     stamp.hlc > record.commit_hlc
@@ -1091,6 +1140,41 @@ impl Replication {
                 marker
             );
         }
+    }
+
+    /// What a transaction being prepared has buffered, for its commit after a
+    /// restart: the statements that survived, in the order they ran, and their
+    /// tables. `None` where nothing is buffered of anyone, as replication is
+    /// off.
+    pub fn copy_capture(&self, members: &[(TxId, bool)]) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.is_active() {
+            return None;
+        }
+        let (mut statements, mut tables) = (Vec::new(), Vec::new());
+        for (id, _) in members.iter().filter(|(_, survived)| *survived) {
+            let Some(capture) = self.capture.get(id) else { continue };
+            statements.extend(capture.statements.iter().cloned());
+            for table in &capture.tables {
+                if !tables.contains(table) {
+                    tables.push(table.clone());
+                }
+            }
+        }
+        statements.sort_unstable_by_key(|(order, _)| *order);
+        Some((statements.into_iter().map(|(_, sql)| sql).collect(), tables))
+    }
+
+    /// Gives prepared transaction `tx`, whose family is `members`, what
+    /// [`Self::copy_capture`] read, unless something of it is still buffered.
+    pub fn put_capture_back(&self, tx: TxId, members: &[(TxId, bool)], (statements, tables): (Vec<String>, Vec<String>)) {
+        if statements.is_empty() || members.iter().any(|(id, _)| self.capture.contains_key(id)) {
+            return;
+        }
+        let ordered = |sql| (self.capture_order.fetch_add(1, Ordering::Relaxed), sql);
+        let capture = Capture { statements: statements.into_iter().map(ordered).collect(), tables };
+        // Before the entry, as in `note_statement`.
+        self.ever_captured.store(true, Ordering::Release);
+        self.capture.insert(tx, capture);
     }
 
     /// Drops what `tx` had buffered. A rolled-back transaction ships nothing.
@@ -1774,6 +1858,30 @@ mod tests {
         assert_eq!(record.seq, 1);
     }
 
+    /// A savepoint rolled back stays out, the rest keeps its order, and what
+    /// is still buffered is not put there twice.
+    #[test]
+    fn a_prepared_transactions_statements_are_put_back_whole() {
+        let replication = configured();
+        for (tx, sql, table) in [(7, "a", "t"), (8, "b", "u"), (9, "undone", "v"), (7, "c", "t")] {
+            replication.note_statement(tx, sql, Some(table));
+        }
+        let members = [(7, true), (8, true), (9, false)];
+        let kept = replication.copy_capture(&members).unwrap();
+        assert_eq!(replication.open_captures(), 3, "a copy");
+        replication.put_capture_back(7, &members, kept.clone());
+
+        let next = configured();
+        next.put_capture_back(7, &members, kept.clone());
+        next.put_capture_back(7, &members, kept);
+        for replication in [replication, next] {
+            let record = replication.commit_record_family(&members).unwrap();
+            assert_eq!((record.statements.join(" "), record.tables.join(" ")), ("a b c".to_string(), "t u".to_string()));
+            assert_eq!(replication.open_captures(), 0);
+        }
+        assert_eq!(Replication::new().copy_capture(&members), None);
+    }
+
     #[test]
     fn a_rolled_back_transaction_ships_nothing() {
         let replication = configured();
@@ -2053,6 +2161,70 @@ mod tests {
         };
 
         assert!(!replication.is_superseded(&record));
+    }
+
+    /// A write fed by a `WITH` comes with the relation that fed it, which is
+    /// no table of this node: an old one went over newer rows. One that does
+    /// not go with its record, or was there before it, is a schema change.
+    ///
+    /// Mutations: `is_superseded` over every table of the record; `rows_alone`
+    /// without `there`.
+    #[test]
+    fn what_fed_a_write_is_no_table_it_writes() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string(), "__cte_w_0_ab".to_string()], 5_000, 1);
+        assert!(replication.table_stamp("__cte_w_0_ab").is_none(), "a stamp nothing will ask for");
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let fed = [
+            "CREATE TABLE __cte_w_0_ab (\"id\" INTEGER)",
+            "INSERT INTO __cte_w_0_ab (\"id\") VALUES (1)",
+            "INSERT INTO t (id) SELECT id FROM __cte_w_0_ab",
+            "DROP TABLE __cte_w_0_ab",
+        ];
+        let tables = ["__cte_w_0_ab", "t"];
+        assert!(replication.is_superseded(&of(&fed, &tables, 4_000)));
+        assert!(!replication.is_superseded(&of(&fed, &tables, 6_000)), "the remote write is later");
+        assert!(!replication.is_superseded(&of(&fed, &["__cte_w_0_ab", "t", "u"], 4_000)), "u has no later write");
+        assert!(!replication.is_superseded(&of(&fed[..2], &tables[..1], 4_000)), "it stays behind the record");
+        assert!(!replication.is_superseded(&of(&fed[2..], &tables, 4_000)), "it was there before the record");
+        let with_another = [&fed[..], &["ALTER TABLE t ADD COLUMN c INTEGER"]].concat();
+        assert!(!replication.is_superseded(&of(&with_another, &tables, 4_000)), "as 1.2.9 has it");
+        // A read's alone: no table is written.
+        let read = [fed[0], fed[1], fed[3]];
+        assert!(!replication.is_superseded(&of(&read, &tables[..1], 4_000)));
+    }
+
+    /// A block's old row write is dropped whatever schema change stands beside
+    /// it, as every version does it: applied, it went over a newer row here,
+    /// and the node that made it had the newer one. A schema change alone
+    /// writes no table and is never dropped.
+    ///
+    /// Mutation: a record with a schema change is never superseded.
+    #[test]
+    fn a_schema_change_does_not_carry_an_old_write_over_a_newer_one() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string()], 5_000, 1);
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let both = ["UPDATE t SET n = 1 WHERE id = 1", "CREATE INDEX i ON t (n)"];
+        assert!(replication.is_superseded(&of(&both, &["t"], 4_000)));
+        assert!(!replication.is_superseded(&of(&both, &["t"], 6_000)), "the remote write is later");
+        let made = ["CREATE TABLE u (id INT)", "INSERT INTO u (id) VALUES (1)", both[0]];
+        assert!(!replication.is_superseded(&of(&made, &["u", "t"], 4_000)), "u has no later write");
+        assert!(!replication.is_superseded(&of(&both[1..], &[], 4_000)));
     }
 
     #[test]

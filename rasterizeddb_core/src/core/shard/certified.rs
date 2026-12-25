@@ -151,6 +151,24 @@ fn snapshot_of(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
         .min()
 }
 
+/// [`snapshot_of`] without forgetting it: what a prepared transaction keeps
+/// for a commit after a restart.
+#[cfg(feature = "sharding_2pc")]
+pub fn noted(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
+    members
+        .iter()
+        .flat_map(|(tx, _)| [FIRST.get(&(database.id, *tx)).map(|s| *s), database.transactions.cert_point(*tx)])
+        .flatten()
+        .min()
+}
+
+/// Notes `snapshot`, which an earlier run or attempt read ([`noted`]), as
+/// `tx`'s.
+#[cfg(feature = "sharding_2pc")]
+pub fn note_again(db: u64, tx: TxId, snapshot: u64) {
+    FIRST.insert((db, tx), snapshot);
+}
+
 /// Forgets what was noted for an aborted transaction. Not its doom: that
 /// is consumed by the commit check that refuses it ([`take_doom`]); cleared
 /// by the doom's own abort, it left a window in which the session's COMMIT
@@ -168,6 +186,24 @@ pub fn take_doom(db: u64, tx: TxId) -> bool {
 /// Whether `tx` was doomed by a foreign entry.
 pub fn is_doomed(db: u64, tx: TxId) -> bool {
     !DOOMED.is_empty() && DOOMED.contains(&(db, tx))
+}
+
+/// Dooms block `root` of `db` in a group with one leader, which `proposed`
+/// says has no entry on its way: whether it was. The mark first, as the
+/// commit looks for it once its entry is registered
+/// (`raft_apply::propose_commit`): one of the two sees the other.
+pub fn doom_block(db: &Database, root: TxId, proposed: impl FnOnce() -> bool) -> bool {
+    if !DOOMED.insert((db.id, root)) {
+        return false;
+    }
+    if proposed() {
+        DOOMED.remove(&(db.id, root));
+        return false;
+    }
+    db.abort_transaction(root);
+    // As in [`doom_conflicting`]: its COMMIT reaches the doom check.
+    db.transactions.mark_wrote(root);
+    true
 }
 
 pub fn doom_error() -> std::io::Error {
@@ -285,7 +321,7 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
 }
 
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
-/// (the caller commits, then calls [`own_settled`]); `Ok(None)` when the
+/// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
 /// family wrote nothing to replicate.
 pub fn propose_commit(
     database: &Database,
@@ -361,6 +397,9 @@ pub fn propose_commit(
                 "40001: the replication group has no leader to order this commit (last known: {leader:?}); \
                  nothing was committed; retry"
             )))
+        }
+        (Err(super::raft_group::GroupError::Refused(why)), None) => {
+            Err(std::io::Error::other(format!("57P03: this replica halted: {why}; nothing was committed")))
         }
         (Err(e), None) => {
             // The entry may still commit under a new leader. Unregistered,

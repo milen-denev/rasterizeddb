@@ -97,7 +97,10 @@ pub enum GroupError {
     /// Replaced by another leader's entry, or lost on step-down: it may or
     /// may not apply; the caller treats the outcome as unknown.
     Lost,
+    /// This replica halted while the caller waited: unknown, as `Lost`.
     Halted(String),
+    /// This replica had halted already: nothing was appended.
+    Refused(String),
     Other(String),
 }
 
@@ -121,6 +124,8 @@ pub struct Status {
     /// This node leads and takes proposals and reads (a witness leading
     /// only to hand over does not).
     pub serves: bool,
+    /// Another member holds data: a voter that is no witness, or a learner.
+    pub others_hold_data: bool,
 }
 
 /// Who may keep leadership (`RaftNode::set_leadership`): every member must
@@ -160,6 +165,9 @@ enum Event {
 pub struct Group {
     events: mpsc::Sender<Event>,
     status: Arc<std::sync::Mutex<Status>>,
+    /// Why this replica halted. Set before the group's loop takes its next
+    /// turn ([`Group::halt`]).
+    halted: Arc<std::sync::OnceLock<String>>,
 }
 
 /// How many queued events one turn of the loop takes in before driving.
@@ -229,6 +237,7 @@ impl Group {
             });
         }
         let status = Arc::new(std::sync::Mutex::new(Status { id, ..Default::default() }));
+        let halted = Arc::new(std::sync::OnceLock::new());
         let runner = Runner {
             node,
             store: Some(store),
@@ -243,6 +252,7 @@ impl Group {
             next_forward: 1,
             ticks: 0,
             status: status.clone(),
+            asked_to_halt: halted.clone(),
             halted: resumed.err().map(|e| format!("could not resume from the raft snapshot: {e}")),
             witnesses: leadership.witnesses.clone(),
             options,
@@ -254,6 +264,9 @@ impl Group {
             fetching: None,
             compacting: false,
         };
+        if let Some(why) = &runner.halted {
+            let _ = halted.set(why.clone());
+        }
         log::info!(
             "raft group {id}: starting with voters {:?}{}{}",
             runner.node.config().voters,
@@ -261,7 +274,7 @@ impl Group {
             leadership.preferred.map_or(String::new(), |p| format!(", preferred leader {p}"))
         );
         tokio::spawn(runner.run(rx, tx.clone()));
-        Group { events: tx, status }
+        Group { events: tx, status, halted }
     }
 
     /// A peer's message.
@@ -269,10 +282,27 @@ impl Group {
         let _ = self.events.send(Event::Message(m)).await;
     }
 
+    /// Halts this replica: from this call on it takes no proposal, and the
+    /// group's loop gives up its part in the group at its next turn, a tick
+    /// away at most, so that another member leads. Until a restart.
+    pub fn halt(&self, why: String) {
+        let _ = self.halted.set(why);
+    }
+
+    /// Why this replica halted, if it did.
+    pub fn halted(&self) -> Option<&str> {
+        self.halted.get().map(String::as_str)
+    }
+
+    fn admits(&self) -> Result<(), GroupError> {
+        self.halted().map_or(Ok(()), |why| Err(GroupError::Refused(why.to_string())))
+    }
+
     /// Proposes `command`; resolves once it is applied here.
     pub async fn propose(&self, command: Vec<u8>) -> Result<Index, GroupError> {
+        self.admits()?;
         let (tx, rx) = oneshot::channel();
-        self.events.send(Event::Propose(command, tx)).await.map_err(|_| GroupError::Halted("the group stopped".into()))?;
+        self.events.send(Event::Propose(command, tx)).await.map_err(|_| GroupError::Refused("the group stopped".into()))?;
         rx.await.map_err(|_| GroupError::Lost)?
     }
 
@@ -281,8 +311,9 @@ impl Group {
     /// entry is applied here, like [`Self::propose`]. `Lost` means the
     /// outcome is unknown: the entry may still commit and apply.
     pub async fn propose_any(&self, command: Vec<u8>) -> Result<Index, GroupError> {
+        self.admits()?;
         let (tx, rx) = oneshot::channel();
-        self.events.send(Event::ProposeAny(command, tx)).await.map_err(|_| GroupError::Halted("the group stopped".into()))?;
+        self.events.send(Event::ProposeAny(command, tx)).await.map_err(|_| GroupError::Refused("the group stopped".into()))?;
         rx.await.map_err(|_| GroupError::Lost)?
     }
 
@@ -332,6 +363,8 @@ struct Runner {
     next_forward: u64,
     ticks: u64,
     status: Arc<std::sync::Mutex<Status>>,
+    /// Shared with [`Group::halt`].
+    asked_to_halt: Arc<std::sync::OnceLock<String>>,
     halted: Option<String>,
     /// Members that hold no data: a snapshot for one is its position only.
     witnesses: Vec<NodeId>,
@@ -374,6 +407,7 @@ impl Runner {
         });
         drop(tx);
         while let Some(event) = rx.recv().await {
+            self.halt_if_asked();
             if let Some(why) = &self.halted {
                 self.refuse(event, why.clone());
                 continue;
@@ -385,28 +419,51 @@ impl Runner {
             // commits from many sessions ran one after another.
             for _ in 0..BATCH_EVENTS {
                 let Ok(more) = rx.try_recv() else { break };
+                self.halt_if_asked();
                 if let Some(why) = &self.halted {
                     self.refuse(more, why.clone());
                     continue;
                 }
                 self.on_event(more);
             }
-            if let Err(e) = self.drive().await {
-                log::error!("raft group {} halted: {e}", self.node.id());
-                self.halted = Some(e.clone());
-                for (_, (_, w)) in std::mem::take(&mut self.waiting) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
-                for (_, (_, w)) in std::mem::take(&mut self.reads) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
+            if self.halted.is_none()
+                && let Err(e) = self.drive().await
+            {
+                self.halt(e);
             }
             self.publish_status();
         }
     }
 
+    fn halt_if_asked(&mut self) {
+        if self.halted.is_none()
+            && let Some(why) = self.asked_to_halt.get().cloned()
+        {
+            self.halt(why);
+        }
+    }
+
+    /// Stops this replica's part in the group until a restart, and answers
+    /// everyone who waits.
+    fn halt(&mut self, why: String) {
+        log::error!("raft group {} halted: {why}", self.node.id());
+        self.halted = Some(why.clone());
+        let _ = self.asked_to_halt.set(why.clone());
+        self.publish_status();
+        for (_, (_, w)) in std::mem::take(&mut self.waiting) {
+            let _ = w.send(Err(GroupError::Halted(why.clone())));
+        }
+        // No tick gives these up any more.
+        for (_, (_, w)) in std::mem::take(&mut self.forwarded) {
+            let _ = w.send(Err(GroupError::Halted(why.clone())));
+        }
+        for (_, (_, w)) in std::mem::take(&mut self.reads) {
+            let _ = w.send(Err(GroupError::Halted(why.clone())));
+        }
+    }
+
     fn refuse(&self, event: Event, why: String) {
-        let e = GroupError::Halted(why);
+        let e = GroupError::Refused(why);
         match event {
             Event::Propose(_, w) | Event::ProposeAny(_, w) | Event::Read(w) | Event::ChangeConfig(_, w) => {
                 let _ = w.send(Err(e));
@@ -421,16 +478,7 @@ impl Runner {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Applied(index, term) => self.applied(index, term),
-            Event::ApplyFailed(e) => {
-                log::error!("raft group {} halted: {e}", self.node.id());
-                self.halted = Some(e.clone());
-                for (_, (_, w)) in std::mem::take(&mut self.waiting) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
-                for (_, (_, w)) in std::mem::take(&mut self.reads) {
-                    let _ = w.send(Err(GroupError::Halted(e.clone())));
-                }
-            }
+            Event::ApplyFailed(e) => self.halt(e),
             Event::Tick => {
                 self.node.tick();
                 self.ticks += 1;
@@ -495,8 +543,7 @@ impl Runner {
                 if let Some((index, point)) = point
                     && let Err(e) = self.compact(index, point)
                 {
-                    log::error!("raft group {} halted: compacting its log: {e}", self.node.id());
-                    self.halted = Some(e);
+                    self.halt(format!("compacting its log: {e}"));
                 }
             }
             Event::Message(Message::Snapshot { term, from, meta, data })
@@ -845,6 +892,9 @@ impl Runner {
         s.learners = self.node.config().learners.iter().copied().collect();
         s.halted = self.halted.clone();
         s.witness = self.node.is_witness();
-        s.serves = self.node.serves();
+        s.serves = self.halted.is_none() && self.node.serves();
+        let config = self.node.config();
+        let mut others = config.voters.iter().chain(&config.learners).filter(|id| **id != self.node.id());
+        s.others_hold_data = others.any(|id| !self.witnesses.contains(id));
     }
 }

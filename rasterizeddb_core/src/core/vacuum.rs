@@ -399,15 +399,14 @@ struct Appends {
 /// An append's place in [`Appends`], from before it writes until its pointer
 /// is written (or it gives up). Dropping it marks the pointer written.
 pub struct AppendTicket<'a> {
-    free_space: Option<&'a FreeSpace>,
+    free_space: &'a FreeSpace,
     ticket: u64,
 }
 
 impl AppendTicket<'_> {
     /// The append put its row at `start`, `len` bytes: shielded from here.
     pub fn landed(&mut self, start: u64, len: u64) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if len > 0 {
             appends.ranges.insert(self.ticket, (Extent { start, len }, false));
@@ -417,8 +416,7 @@ impl AppendTicket<'_> {
 
 impl Drop for AppendTicket<'_> {
     fn drop(&mut self) {
-        let Some(free_space) = self.free_space else { return };
-        let mut appends = free_space.appends.lock();
+        let mut appends = self.free_space.appends.lock();
         appends.writing.remove(&self.ticket);
         if appends.sweeping > 0 {
             if let Some(range) = appends.ranges.get_mut(&self.ticket) {
@@ -463,17 +461,15 @@ impl FreeSpace {
         }
     }
 
-    /// Before an append to the rows file: see [`Appends`]. Inert while
-    /// reclamation is off, as reader tickets are.
+    /// Before an append to the rows file: see [`Appends`]. Taken while
+    /// reclamation is off too: it may be switched on, and sweep, before this
+    /// append has written its pointer.
     pub fn begin_append(&self) -> AppendTicket<'_> {
-        if !self.is_enabled() {
-            return AppendTicket { free_space: None, ticket: 0 };
-        }
         let mut appends = self.appends.lock();
         let ticket = appends.next;
         appends.next += 1;
         appends.writing.insert(ticket);
-        AppendTicket { free_space: Some(self), ticket }
+        AppendTicket { free_space: self, ticket }
     }
 
     /// A sweep starts: before it reads the rows file's length.
@@ -1272,6 +1268,13 @@ pub struct LiveRecord {
 /// by walking rows in position order, which cannot be done incrementally.
 ///
 /// Refused when a row that has to be kept is not whole inside the rows file.
+///
+/// A record with no creator (`xmin` 0) is one of those only in name: no
+/// writer leaves that behind, a write cut short by a power loss does, before
+/// its transaction committed. No snapshot sees it ([`crate::core::mvcc`]).
+/// One that names bytes outside the file, or bytes another row has, is dead
+/// and is dropped with a warning; kept, it refused every compaction of the
+/// table for good. One whose bytes are its own is carried along as it is.
 pub async fn collect_live<S: StorageIO>(
     io_pointers: &S,
     rows_len: u64,
@@ -1281,6 +1284,10 @@ pub async fn collect_live<S: StorageIO>(
     let mut slot = 0u64;
     let mut dead = 0u64;
     let mut outside = None;
+    // Records without a creator: those outside the file, and how many of
+    // `live` are such.
+    let mut torn: Vec<u64> = Vec::new();
+    let mut unclaimed = 0u64;
 
     sweep_pointers(io_pointers, |pointer| {
         // Compaction *discards* what it does not collect, so a version still
@@ -1294,10 +1301,19 @@ pub async fn collect_live<S: StorageIO>(
             // Names no bytes, so nothing is lost with it.
             dead += 1;
         } else {
+            let past = pointer.position.checked_add(pointer.length as u64).is_none_or(|end| end > rows_len);
+            let no_creator = horizon.is_versioned() && pointer.xmin == NO_TX;
+            if past && no_creator {
+                dead += 1;
+                torn.push(slot);
+                slot += 1;
+                return;
+            }
+            unclaimed += u64::from(no_creator);
             // A row that is kept and whose bytes are not all in the file is
             // damage, or a length this process has wrong. Dropping its pointer
             // would make the loss permanent, so nothing is compacted.
-            if pointer.position.checked_add(pointer.length as u64).is_none_or(|end| end > rows_len) {
+            if past {
                 outside.get_or_insert((slot, pointer.position, pointer.length));
             }
             live.push(LiveRecord {
@@ -1316,8 +1332,41 @@ pub async fn collect_live<S: StorageIO>(
             ),
         ));
     }
+    if unclaimed > 0 {
+        let sharing = without_creator_on_others_bytes(&live);
+        dead += sharing.len() as u64;
+        live.retain(|r| sharing.binary_search(&r.slot).is_err());
+        torn.extend(sharing);
+    }
+    if let Some(first) = torn.iter().min() {
+        log::warn!(
+            "Compaction of {}: {} pointer record(s) without a creating transaction, the first in slot {first}, name bytes \
+             that are not theirs: writes that were cut short and never committed. Dropped",
+            io_pointers.get_location().unwrap_or_default(),
+            torn.len()
+        );
+    }
 
     Ok((live, dead))
+}
+
+/// The slots, in order, of the records in `live` that have no creator and
+/// name bytes another record names too.
+fn without_creator_on_others_bytes(live: &[LiveRecord]) -> Vec<u64> {
+    let mut order: Vec<&LiveRecord> = live.iter().collect();
+    order.sort_unstable_by_key(|r| r.pointer.position);
+    let mut out = Vec::new();
+    let mut taken = 0u64;
+    for (i, record) in order.iter().enumerate() {
+        let end = record.pointer.position + record.pointer.length as u64;
+        let shares = record.pointer.position < taken || order.get(i + 1).is_some_and(|next| next.pointer.position < end);
+        if record.pointer.xmin == NO_TX && shares {
+            out.push(record.slot);
+        }
+        taken = taken.max(end);
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Plans where each row's bytes go, packed from offset zero in position order.
@@ -3924,6 +3973,28 @@ mod tests {
         assert!(fs.appends_landed_before(barrier), "an append begun after the barrier held it up");
     }
 
+    /// An append under way when reclamation is switched on is shielded as
+    /// one that began afterwards: the first sweep waits for its range and
+    /// leaves its bytes out.
+    ///
+    /// Mutation: a ticket that does nothing while reclamation is off fails
+    /// the first assert.
+    #[test]
+    fn an_append_from_before_reclamation_was_switched_on_is_shielded() {
+        let fs = FreeSpace::new(false);
+        let mut append = fs.begin_append();
+        fs.set_enabled(true);
+        let sweep = fs.begin_sweep();
+        assert!(!fs.appends_landed_before(fs.append_barrier()), "the sweep did not see the append under way");
+        append.landed(1000, 100);
+        assert!(fs.appends_landed_before(fs.append_barrier()));
+        fs.publish(vec![e(900, 300)]);
+        assert_eq!(fs.free_bytes(), 200, "an appended row's bytes were published");
+        drop(append);
+        drop(sweep);
+        assert!(fs.unseen_appends().is_empty());
+    }
+
     /// A quarantined batch leaves out appended rows whose pointer the sweep
     /// may have missed, as it leaves out the list and the loans.
     ///
@@ -4679,6 +4750,28 @@ mod tests {
         assert!(plan_row_moves(&[record(0, 0, 10), record(1, 9, 10)]).is_err());
         // Also with free space before them, where each would still move down.
         assert!(plan_row_moves(&[record(0, 100, 10), record(1, 109, 10)]).is_err());
+    }
+
+    /// Only records without a creator, and only where their bytes are another
+    /// record's too.
+    #[test]
+    fn a_record_without_a_creator_on_anothers_bytes_is_found() {
+        let record = |slot: u64, xmin: TxId, position: u64, length: u32| {
+            let mut pointer = RowPointer::from_slice_unknown(&vec![0u8; ROW_POINTER_RECORD_LEN]);
+            pointer.position = position;
+            pointer.length = length.into();
+            pointer.xmin = xmin;
+            LiveRecord { slot, pointer }
+        };
+        let live = [
+            record(0, 7, 0, 10),
+            record(1, NO_TX, 5, 10), // begins inside slot 0's row
+            record(2, NO_TX, 20, 10), // its own bytes
+            record(3, NO_TX, 38, 10), // runs into slot 4's row
+            record(4, 7, 40, 10),
+            record(5, 7, 45, 10), // damage, not ours to drop
+        ];
+        assert_eq!(without_creator_on_others_bytes(&live), vec![1, 3]);
     }
 
     #[test]

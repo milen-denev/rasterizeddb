@@ -289,12 +289,13 @@ pub struct LedgerRequest<'a> {
     /// verifier): what a vault's change is audited at the commit of, and
     /// forgotten at the abort of (`LedgerHooks::prepare_commit`, `discard`).
     pub tx: TxId,
-    /// Whether a transaction is known to have aborted (`None` where no
-    /// outcome log is at hand, the offline verifier). A chain entry is
-    /// written before its commit, which can still fail (the replication
-    /// record, a crash before the outcome is durable): VERIFY passes over
-    /// such an entry rather than report its rows "missing".
-    pub aborted: Option<&'a (dyn Fn(TxId) -> bool + Sync)>,
+    /// Whether a transaction the chain names aborted
+    /// (`Database::chained_tx_aborted`), or why that cannot be read; `None`
+    /// where no outcome log is at hand. A chain entry is written before its
+    /// commit, which can still fail (the replication record, a crash before
+    /// the outcome is durable): VERIFY passes over such an entry rather than
+    /// report its rows "missing".
+    pub aborted: Option<&'a (dyn Fn(TxId) -> Result<bool, String> + Sync)>,
 }
 
 /// What a ledger statement returns.

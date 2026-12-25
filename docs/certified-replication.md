@@ -238,6 +238,17 @@ node that takes writes. `/metrics` reports `rdb_raft_leader`,
 `rdb_raft_term`, `rdb_raft_commit_index`, `rdb_raft_applied_index`,
 `rdb_raft_snapshot_index` and `rdb_raft_halted`.
 
+**When a commit fails on its own node** (both modes). What may refuse a
+commit there (strict statement replication, a slot's file on a full disk) is
+asked before the entry is proposed, so a refusal is one on every member. The
+log not taking the outcome of a commit the group has accepted is tried again
+for 30 s: make room on the disk. After that, or when a sync of the log
+fails, the member halts (`57P03`) and another member leads. A restart applies
+the entry from the group's log. The client is told `08007` where the failure
+is found in the commit itself: every member gets the write, so it must not be
+run again. A shard of one member has no other to lead; it needs room and a
+restart.
+
 ## 8. Configuration
 
 ```

@@ -122,16 +122,20 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
         || now.saturating_sub(loaded_at) >= RELOAD_AFTER_MS
             && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        if let Ok(names) = parent_names(database, None).await {
-            for name in names {
-                registry.note(&name);
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            registry.loaded_at.store(now, Ordering::Release);
         }
     }
     registry.mentioned_in(sql)
+}
+
+/// Adds the parents `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for name in parent_names(database, tx).await? {
+        database.declared_partitions.note(&name);
+    }
+    Ok(())
 }
 
 /// [`may_name_a_parent`] for a caller that cannot read the catalogue or

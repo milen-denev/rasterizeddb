@@ -18,6 +18,12 @@
 //!   Each database found under it is checked against the chain of the same
 //!   database under `--store`.
 //!
+//! An entry is chained before its transaction commits. One that did not commit,
+//! by the outcomes recorded under `--data`, has no rows to look for: a WARNING
+//! names its transaction. Make the copy after the chain's last entry: rows
+//! chained later are UNKNOWN, and the last few before the copy may be passed
+//! over as not committed.
+//!
 //! Exits 0 when everything checked is intact, 1 when something is not, 2 on
 //! a usage error.
 
@@ -150,6 +156,21 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
             if held.is_empty() {
                 continue;
             }
+            // As `VERIFY LEDGER` asks, and here noted: the copy is all that
+            // says these did not commit.
+            let passed_over = std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let aborted = |tx: u64| -> Result<bool, String> {
+                // Rows committed after the copy was made are not in it, which
+                // must not read as never committed.
+                if tx >= db.transactions.next_id() {
+                    return Err(format!("{data} is older than the chain and never had it"));
+                }
+                let aborted = db.chained_tx_aborted(tx)?;
+                if aborted {
+                    passed_over.lock().unwrap().insert(tx);
+                }
+                Ok(aborted)
+            };
             let request = LedgerRequest {
                 sql: "VERIFY LEDGER",
                 tables: held.iter().map(|(t, rows)| (&t.schema, rows.clone())).collect(),
@@ -157,7 +178,7 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
                 role: "rdb-ledger-verify",
                 superuser: true,
                 tx: 0,
-                aborted: None,
+                aborted: Some(&aborted),
             };
             match rasterizeddb_core::core::ledger_hooks::statement(&served, request) {
                 Ok(reply) => {
@@ -181,6 +202,17 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
                     bad = true;
                     println!("UNKNOWN   {name}: {e}");
                 }
+            }
+            let passed_over = passed_over.into_inner().unwrap();
+            if !passed_over.is_empty() {
+                let some: Vec<String> = passed_over.iter().take(20).map(|tx| tx.to_string()).collect();
+                println!(
+                    "WARNING   {name}: the chain has {} transaction(s) that did not commit by the record in {data}; their rows \
+                     were not looked for. A crash leaves such entries, and so can a copy made before the chain's last entry: {}{}",
+                    passed_over.len(),
+                    some.join(", "),
+                    if passed_over.len() > some.len() { ", …" } else { "" }
+                );
             }
         }
         bad

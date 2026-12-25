@@ -123,13 +123,27 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
         }
         // Every row the chain says was inserted, and whether it was deleted.
         let mut chained: HashMap<i64, (u32, store::Hash, bool)> = HashMap::new();
+        // The rows of entries whose transaction's end cannot be read: neither
+        // right nor wrong, and said so.
+        let mut undecided: HashSet<i64> = HashSet::new();
+        let mut unread: Option<(u64, String)> = None;
         for e in &read.entries {
-            // An entry whose transaction aborted after it was written: its
-            // rows never committed.
-            if req.aborted.is_some_and(|aborted| aborted(e.txid)) {
+            let mut items = e.items.iter().filter(|i| i.ledger == policy.id).peekable();
+            if items.peek().is_none() {
                 continue;
             }
-            for i in e.items.iter().filter(|i| i.ledger == policy.id) {
+            // An entry whose transaction aborted after it was written: its
+            // rows never committed.
+            match req.aborted.map_or(Ok(false), |aborted| aborted(e.txid)) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(why) => {
+                    undecided.extend(items.map(|i| i.row_ts));
+                    unread.get_or_insert((e.txid, why));
+                    continue;
+                }
+            }
+            for i in items {
                 match i.op {
                     OP_INSERT => {
                         chained.insert(i.row_ts, (i.width, i.leaf, false));
@@ -173,6 +187,9 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
                 problems.push(format!("row stamped {ts} appears more than once: a copy written past the guard"));
                 continue;
             }
+            if undecided.contains(ts) {
+                continue;
+            }
             let refs: Vec<(u32, &[u8])> = cells.iter().map(|(o, b)| (*o, b.as_slice())).collect();
             match chained.get(ts) {
                 None => problems.push(format!("row stamped {ts} is not in the chain: written past the guard")),
@@ -187,9 +204,16 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             }
         }
         for (ts, (_, _, deleted)) in &chained {
-            if !deleted && !seen.contains(ts) {
+            if !deleted && !seen.contains(ts) && !undecided.contains(ts) {
                 problems.push(format!("row stamped {ts} is missing, and the chain records no deletion of it"));
             }
+        }
+        if let Some((tx, why)) = unread {
+            lines.push(format!(
+                "UNKNOWN   {}: {} row(s) in the chain not checked: how transaction {tx} ended could not be read: {why}",
+                table.name,
+                undecided.len()
+            ));
         }
         if problems.is_empty() {
             lines.push(format!("OK        {}: {matched} row(s) match the chain", table.name));

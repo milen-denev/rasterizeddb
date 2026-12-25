@@ -24,6 +24,7 @@ use log::{debug, error, info, warn};
 use rclite::Arc;
 
 use crate::core::database::Database;
+use crate::core::rql::applied_names;
 use crate::core::rql::executor::execute_in_txn;
 use crate::core::rql::lexer_s1::recognize_query_purpose;
 
@@ -1117,6 +1118,33 @@ async fn apply_one(
             }
         }
 
+        // The partitioned tables, views, routines and triggers it made are
+        // known to this node's statements before its commit shows them.
+        let mut written: Vec<&'static str> = Vec::new();
+        for statement in &record.statements {
+            if let Some(table) = applied_names::written_by(statement)
+                && !written.contains(&table)
+            {
+                written.push(table);
+            }
+        }
+        if failure.is_none() && !written.is_empty() {
+            let added = crate::core::mvcc::owner::under(
+                &database.transactions,
+                tx,
+                crate::core::mvcc::owner::OwnerKind::Replication,
+                applied_names::add(database, &written, tx),
+            );
+            if let Err(e) = added.await {
+                if lost_a_lock(&e) {
+                    transient = true;
+                    failure = Some(e);
+                } else {
+                    // (They are read again within two seconds.)
+                    warn!("The names transaction {}:{} made could not be read: {}", record.origin, record.seq, e);
+                }
+            }
+        }
         replication.leave_apply(tx);
 
         let Some(message) = failure else {

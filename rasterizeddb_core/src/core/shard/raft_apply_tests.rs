@@ -1,0 +1,531 @@
+//! Which entries of the group's log are taken for applied already, and what
+//! an entry does to the transactions of this node. No group runs: the machine
+//! is handed the entries, as a follower's is.
+
+use super::*;
+use crate::core::mvcc::TxOutcome;
+
+const DATABASE: &str = "postgres";
+
+/// `(id, n)` of `t` as an entry carries it.
+fn row(db: &Arc<Database>, id: i32, n: i32) -> Image {
+    let relation = db.relation("t").unwrap();
+    let cell = |name: &str| if name == "id" { id } else { n };
+    let fields = relation.schema().fields.iter().filter(|f| ["id", "n"].contains(&f.name.as_str()));
+    fields.map(|f| (f.write_order as u32, f.db_type.to_byte(), cell(&f.name).to_le_bytes().to_vec())).collect()
+}
+
+fn entry_of(origin_node: u64, origin_tx: u64, op: Op) -> Vec<u8> {
+    capture::encode(&Command { origin_node, origin_tx, database: DATABASE.to_string(), ops: vec![op], cert: None })
+}
+
+async fn value(db: &Arc<Database>, id: i32) -> Option<i32> {
+    let out = exec(db, &format!("SELECT n FROM t WHERE id = {id}"), None).await.unwrap();
+    let rows = crate::core::row::row::vec_into_rows(&out[1..]).unwrap();
+    rows.first().map(|r| i32::from_le_bytes(r.columns[0].data.into_slice().try_into().unwrap()))
+}
+
+/// An entry of another leader meets a session's open block here, which has
+/// nobody else to end it: the block gives way. One whose own entry is on its
+/// way to the group is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_block_here_gives_way_to_another_leaders_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (4, 0), (5, 0)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 5, 0).unwrap();
+
+    let wrote = db.transactions.begin();
+    exec(&db, "UPDATE t SET n = 10 WHERE id = 1", Some(wrote)).await.unwrap();
+    let key = db.transactions.begin();
+    exec(&db, "INSERT INTO t (id, n) VALUES (3, 10)", Some(key)).await.unwrap();
+    // Behind a savepoint, as a row it wrote after one.
+    let outer = db.transactions.begin();
+    let inner = db.transactions.begin_savepoint(outer);
+    exec(&db, "UPDATE t SET n = 10 WHERE id = 5", Some(inner)).await.unwrap();
+    let apart = db.transactions.begin();
+    exec(&db, "UPDATE t SET n = 10 WHERE id = 4", Some(apart)).await.unwrap();
+
+    let table = || "t".to_string();
+    let update = |id| Op::Update { table: table(), old: row(&db, id, 0), new: row(&db, id, 20) };
+    machine.apply(1, &entry_of(2, 900, update(1))).unwrap();
+    machine.apply(2, &entry_of(2, 902, Op::Insert { table: table(), row: row(&db, 3, 20) })).unwrap();
+    machine.apply(3, &entry_of(2, 903, update(5))).unwrap();
+    for tx in [wrote, key, outer] {
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::Aborted);
+        assert!(db.transactions.wrote_family(tx), "its COMMIT is not a read's");
+    }
+    assert_eq!(db.transactions.outcome(apart), TxOutcome::InProgress, "nothing met it");
+    register_origin(5, DATABASE, apart);
+    block_gives_way(&db, 5, apart);
+    unregister_origin(5, DATABASE, apart);
+    assert_eq!(db.transactions.outcome(apart), TxOutcome::InProgress, "its own entry decides");
+    assert!(!db.certified_doomed(apart));
+    db.commit_written_transaction(apart).unwrap();
+    for (id, n) in [(1, 20), (3, 20), (4, 10), (5, 20)] {
+        assert_eq!(value(&db, id).await, Some(n), "row {id}");
+    }
+    // A COMMIT long after: vacuum has let the outcomes be forgotten, and a
+    // forgotten one reads as committed.
+    db.transactions.forget_all_so_far();
+    for tx in [wrote, key, outer] {
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::Committed, "not forgotten, so nothing is shown");
+        assert!(db.certified_doomed(tx));
+    }
+}
+
+/// The entry of a transaction prepared here, whose COMMIT PREPARED had no
+/// answer: it has the rows, and commits with the entry. One that has given
+/// way to another entry is rolled back, and says so.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_ends_as_the_group_has_it() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 6, 0).unwrap();
+    let prepare = async |gid: &str, id: i32| {
+        let tx = db.transactions.begin();
+        exec(&db, &format!("UPDATE t SET n = 10 WHERE id = {id}"), Some(tx)).await.unwrap();
+        db.prepare_transaction(tx, gid, "u", || Ok(())).unwrap();
+        tx
+    };
+    let (own, other) = (prepare("own", 1).await, prepare("other", 2).await);
+    let update = |id, n| Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, n) };
+    machine.apply(1, &entry_of(6, own, update(1, 10))).unwrap();
+    machine.apply(2, &entry_of(2, 900, update(2, 20))).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(10), Some(20)));
+    assert_eq!(db.transactions.outcome(other), TxOutcome::Aborted);
+    assert!(db.finish_prepared("own", None, false, || {}).err().unwrap().starts_with("55000"));
+    assert!(db.finish_prepared("other", None, true, || {}).err().unwrap().starts_with("40001"));
+    db.finish_prepared("own", None, true, || {}).unwrap();
+    db.finish_prepared("other", None, false, || {}).unwrap();
+    // Again, as after a restart: nothing is written twice.
+    machine.apply(3, &entry_of(6, own, update(1, 10))).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(10), Some(20)));
+}
+
+/// One prepared before a restart that did not keep its savepoints (1.2.9 kept
+/// nothing of them) has not all the entry's rows: the entry is written, and
+/// its COMMIT PREPARED says that it was committed.
+///
+/// Mutation: `prepared_is_whole` always true.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_that_lacks_rows_gives_way_to_its_entry() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for damaged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+        let tx = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (3, 10)", Some(tx)).await.unwrap();
+        // As an UPDATE of several rows runs in a block.
+        let savepoint = db.transactions.begin_savepoint(tx);
+        exec(&db, "UPDATE t SET n = 10", Some(savepoint)).await.unwrap();
+        db.transactions.release_savepoint(savepoint);
+        db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
+        let mut ops: Vec<Op> =
+            [1, 2].map(|id| Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, 10) }).into();
+        ops.push(Op::Insert { table: "t".to_string(), row: row(&db, 3, 10) });
+        let entry = capture::encode(&Command { origin_node: 7, origin_tx: tx, database: DATABASE.to_string(), ops, cert: None });
+        let location = db.location.clone().unwrap();
+        let kept = std::path::Path::new(&location).join(format!("rdb_prepared_kept.{tx}"));
+        if damaged {
+            std::fs::write(&kept, b"not whole").unwrap();
+        } else {
+            std::fs::remove_file(&kept).unwrap();
+        }
+        db.sync_durable().unwrap();
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        assert_eq!(db.transactions.outcome(tx), TxOutcome::InProgress);
+        // Twice, as after another restart: nothing is written again.
+        for _ in 0..2 {
+            let mut machine = ShardMachine::new(catalog.clone(), 7, 0).unwrap();
+            machine.apply(1, &entry).unwrap();
+            for id in [1, 2, 3] {
+                assert_eq!(value(&db, id).await, Some(10), "damaged {damaged}: row {id}");
+            }
+            let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+            assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 3, "damaged {damaged}");
+        }
+        assert!(db.finish_prepared("g", None, false, || {}).err().unwrap().starts_with("55000"));
+        db.finish_prepared("g", None, true, || {}).unwrap();
+        assert!(!kept.exists());
+        assert!(db.finish_prepared("g", None, true, || {}).err().unwrap().starts_with("42704"));
+        assert_eq!(value(&db, 3).await, Some(10));
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+    }
+}
+
+/// An entry whose transaction did not commit here is applied however long it
+/// took to come: vacuum has let the outcome be forgotten, and a forgotten one
+/// reads as committed. One whose transaction did commit is not applied twice.
+/// Both for this node's own (a crash inside its commit, then no quorum) and
+/// for those of the member a snapshot came from, which still uses ids below
+/// the snapshot's horizon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_is_not_taken_for_applied_because_its_outcome_is_forgotten() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    for origin in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        // The rows of the first are not here; the second's are.
+        let lost = db.transactions.begin();
+        db.transactions.abort(lost);
+        let here = db.transactions.begin();
+        exec(&db, "INSERT INTO t (id, n) VALUES (2, 2)", Some(here)).await.unwrap();
+        db.commit_written_transaction(here).unwrap();
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        if origin == 2 {
+            machine.installed = Some(super::super::raft_snapshot::Installed {
+                source: 2,
+                index: 0,
+                horizons: [(DATABASE.to_string(), here + 1)].into(),
+            });
+        }
+        db.transactions.forget_all_so_far();
+        assert_eq!(db.transactions.outcome(lost), TxOutcome::Committed, "not forgotten, so nothing is shown");
+
+        let insert = |id| Op::Insert { table: "t".to_string(), row: row(&db, id, id) };
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        machine.apply(2, &entry_of(origin, here, insert(2))).unwrap();
+        for id in [1, 2] {
+            assert_eq!(value(&db, id).await, Some(id), "origin {origin}: row {id}");
+        }
+        // Again, as after a restart: nothing is written twice.
+        let mut machine = ShardMachine::new(catalog.clone(), 1, 0).unwrap();
+        machine.apply(1, &entry_of(origin, lost, insert(1))).unwrap();
+        let out = exec(&db, "SELECT id FROM t", None).await.unwrap();
+        assert_eq!(crate::core::row::row::vec_into_rows(&out[1..]).unwrap().len(), 2, "origin {origin}");
+    }
+}
+
+/// Another leader's entry waits for this node's own before it, whose commit
+/// has begun: its index, durable first, would have the own one skipped after
+/// a crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_waits_for_this_nodes_commit_before_it() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 3, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(3, DATABASE, own);
+    // A node and indexes no other test uses: both lists are the process's.
+    let (first, second) = (1_000_000, 1_000_001);
+    machine.apply(first, &entry_of(3, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) })).unwrap();
+    let other = entry_of(2, 900, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waited = !applied.is_finished() && value(&db, 2).await.is_none();
+    unregister_origin(3, DATABASE, own);
+    db.transactions.abort(own);
+    own_settled(first);
+    applied.await.unwrap().unwrap();
+    assert!(waited, "it did not wait");
+    assert_eq!(value(&db, 2).await, Some(2));
+}
+
+/// This node's own entry whose commit failed after the group had accepted it
+/// is not waited for: the next entry of another leader is refused, which
+/// halts the replica and says why. Waited for, it kept the machine locked
+/// for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_after_this_nodes_failed_commit_is_refused() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    let own = db.transactions.begin();
+    register_origin(4, DATABASE, own);
+    // Past every index another test uses: none meets the failed one.
+    let (first, second) = (2_000_000, 2_000_001);
+    let mine = entry_of(4, own, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
+    machine.apply(first, &mine).unwrap();
+    let commit = OwnCommit::of(first);
+    let other = entry_of(2, 901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) });
+    let applied = tokio::spawn(async move { machine.apply(second, &other) });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waited = !applied.is_finished();
+    // As when the log takes nothing more: the caller gives it up.
+    drop(commit);
+    db.transactions.abort(own);
+    unregister_origin(4, DATABASE, own);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(30), applied).await;
+    // Both lists are the process's.
+    OwnCommit::of(first).landed();
+    let refused = refused.expect("it still waits").unwrap().unwrap_err();
+    assert!(waited, "it did not wait for a commit under way");
+    assert!(refused.contains("entry 2000000") && refused.contains("restart"), "{refused}");
+    assert_eq!(value(&db, 2).await, None);
+    // The restart: both, in the log's order.
+    let mut machine = ShardMachine::new(catalog.clone(), 4, 0).unwrap();
+    machine.apply(first, &mine).unwrap();
+    machine.apply(second, &entry_of(2, 901, Op::Insert { table: "t".to_string(), row: row(&db, 2, 2) })).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(1), Some(2)));
+}
+
+/// A commit the group has accepted waits for a log that takes nothing for a
+/// while; it is given up when the log is lost or the wait is over, and the
+/// client is not told of a plain failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_commit_waits_for_room_in_the_log() {
+    let full = || Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    // Past every index another test uses.
+    let (waits, lost, never) = (3_000_000, 3_000_001, 3_000_002);
+    let tries = std::cell::Cell::new(0);
+    let write = || {
+        tries.set(tries.get() + 1);
+        if tries.get() < 3 { full() } else { Ok(()) }
+    };
+    OwnCommit::of(waits).log(write, || false).unwrap();
+    assert_eq!((tries.get(), own_failed(waits).filter(|i| *i == waits)), (3, None));
+
+    let started = std::time::Instant::now();
+    for (index, log_is_lost) in [(lost, true), (never, false)] {
+        let e = OwnCommit::of(index).log(full, || log_is_lost).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        let said = format!("could not commit: the rows written could not be made durable ({e})");
+        assert_eq!(crate::pgwire::sqlstate_for(&said), "08007", "{said}");
+        assert!(said.contains("do not run it again") && FAILED.lock().unwrap().contains(&index), "{said}");
+        assert_eq!(started.elapsed() >= LOG_WAIT, index == never);
+        // The list is the process's.
+        OwnCommit::of(index).landed();
+    }
+}
+
+/// A new leader's commit waits for its backlog for as long as the apply moves,
+/// and is refused only when that stands still.
+///
+/// Mutation: `moved` is not set again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_waits_for_a_backlog_that_is_being_applied() {
+    use super::super::raft_group::{Group, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Takes as many milliseconds for an entry as it says.
+    struct Slow;
+    impl StateMachine for Slow {
+        fn apply(&mut self, _: Index, command: &[u8]) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from_le_bytes(command.try_into().unwrap())));
+            Ok(())
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            (0, Vec::new())
+        }
+        fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+        fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group =
+        Group::start(1, store, restored, alone, Default::default(), Box::new(Slow), std::sync::Arc::new(Nobody), Options::default());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let backlog = async |each: std::time::Duration, entries: u64| {
+        let committed = group.status().committed + entries;
+        for _ in 0..entries {
+            let group = group.clone();
+            let command = (each.as_millis() as u64).to_le_bytes().to_vec();
+            tokio::spawn(async move { group.propose(command).await });
+        }
+        while group.status().committed < committed {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // As at the start of a term. No other test in this process waits.
+        CAUGHT_UP.store(0, std::sync::atomic::Ordering::Release);
+        let started = std::time::Instant::now();
+        (just_elected(&group).await, started.elapsed())
+    };
+    let (waited, took) = backlog(APPLY_STALL / 2, 3).await;
+    waited.unwrap();
+    assert!(took > APPLY_STALL, "nothing was shown: {took:?}");
+    let refused = backlog(APPLY_STALL * 2, 1).await.0.unwrap_err();
+    assert!(refused.starts_with("57P03") && refused.contains("nothing was committed"), "{refused}");
+}
+
+#[test]
+fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
+    for sql in ["COMMIT", "rollback;", "END", "SHOW shard_map", "SET x = 1", "ROLLBACK TO SAVEPOINT s", ""] {
+        assert!(harmless(sql), "{sql}");
+    }
+    for sql in ["SELECT 1", "/* c */ SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a", "UPDATE t SET a = 1", "COMMIT PREPARED 'g'", "rollback  prepared 'g'"] {
+        assert!(!harmless(sql), "{sql}");
+    }
+}
+
+const CHILD_ENV: &str = "RDB_OWN_COMMIT_CHILD";
+
+/// In a process of its own: a group installed is the whole process's.
+#[test]
+fn a_commit_the_group_has_is_not_undone() {
+    if std::env::var(CHILD_ENV).is_ok() {
+        return;
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::own_commit_child"), "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
+}
+
+/// The child half of the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_commit_child() {
+    use super::super::raft_group::{Group, GroupError, Options, Transport};
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(ShardMachine::new(catalog.clone(), 1, 0).unwrap());
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // One the group accepts. This node has its rows, so what they are does
+    // not matter here.
+    let accepted = || {
+        let tx = db.transactions.begin();
+        capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+        db.transactions.mark_wrote(tx);
+        db.commit_written_transaction(tx).map(|_| tx)
+    };
+
+    // Its outcome is logged. Another transaction's is not, for a moment, and
+    // the first one's caller, who writes them all again, undoes its own.
+    let first = accepted().unwrap();
+    db.transactions.commit(db.transactions.begin());
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.transactions.flush_deferred().unwrap_err();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.abort_transaction(first);
+    assert_eq!(db.transactions.outcome(first), TxOutcome::Committed);
+    assert_eq!(group.halted(), None);
+    // Asked for its own alone, it is there already.
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(tx);
+    let family = db.commit_written_transaction(tx).unwrap();
+    db.transactions.commit(db.transactions.begin());
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(tx, &family).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(None));
+
+    // One that is no entry (temporary tables only) has nobody else to keep
+    // it: its failure is told, and then it is undone.
+    let alone = db.transactions.begin();
+    db.transactions.mark_wrote(alone);
+    let family = db.commit_written_transaction(alone).unwrap();
+    crate::core::wal::test_hooks::SHORT_WAL_WRITE.with(|h| h.set(Some(2)));
+    db.log_committed(alone, &family).unwrap_err();
+    db.abort_transaction(alone);
+    drop(family);
+    assert_eq!((db.transactions.outcome(alone), group.halted()), (TxOutcome::Aborted, None));
+    accepted().expect("the group goes on");
+
+    // One prepared by 1.2.9, which kept no changes of it: this group has no
+    // other member that would lack them.
+    #[cfg(feature = "sharding_2pc")]
+    {
+        let old = db.transactions.begin();
+        db.transactions.mark_wrote(old);
+        db.prepare_transaction(old, "old", "u", || Ok(())).unwrap();
+        let kept = format!("rdb_prepared_kept.{old}");
+        std::fs::remove_file(std::path::Path::new(db.location.as_deref().unwrap()).join(kept)).unwrap();
+        assert!(!others_hold_data());
+        db.finish_prepared("old", None, true, || {}).unwrap();
+        assert_eq!(db.transactions.outcome(old), TxOutcome::Committed);
+    }
+
+    // A block an entry of another leader's has ended is not proposed.
+    let ended = db.transactions.begin();
+    capture::record(db.id, ended, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+    db.transactions.mark_wrote(ended);
+    let before = group.status().last_index;
+    block_gives_way(&db, 1, ended);
+    let refused = db.commit_written_transaction(ended).unwrap_err().to_string();
+    assert!(refused.starts_with("40001"), "{refused}");
+    assert_eq!(group.status().last_index, before);
+
+    // One that did not commit is undone as ever.
+    let open = db.transactions.begin();
+    db.abort_transaction(open);
+    assert_eq!((db.transactions.outcome(open), group.halted()), (TxOutcome::Aborted, None));
+
+    // Given up, it stays: a later commit may stand on its rows. Not a block
+    // whose tables have gone back already.
+    let (given_up, ddl) = (accepted().unwrap(), accepted().unwrap());
+    note_ddl_block(db.id, ddl);
+    group.halt("the log takes nothing".to_string());
+    db.abort_transaction(given_up);
+    db.abort_transaction(ddl);
+    assert_eq!(db.transactions.outcome(given_up), TxOutcome::Committed);
+    assert_eq!(db.transactions.outcome(ddl), TxOutcome::Aborted);
+    // Halted, it takes nothing more, and does not lead.
+    assert!(accepted().unwrap_err().to_string().contains("57P03"));
+    assert_eq!(group.propose(Vec::new()).await, Err(GroupError::Refused("the log takes nothing".to_string())));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while group.status().serves || group.status().halted.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its status says so");
+}

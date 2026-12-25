@@ -325,7 +325,7 @@ Written on `wip/ledger`, `cargo check` pending, **no tests run yet**:
 - per secret: reveal (explicit, cleared on reload), versions, set, disable/enable, delete/recover, purge;
 - vault-wide: key rotation, audit, keys (create, encrypt, decrypt, sign, verify, public key).
 
-**Offline verifier.** `rdb-ledger-verify --store <served path> --data <copy>` also opens a copy of the data directory and checks every ledger table's rows against the chain.
+**Offline verifier.** `rdb-ledger-verify --store <served path> --data <copy>` also opens a copy of the data directory and checks every ledger table's rows against the chain. An entry is chained before its commit, so one a crash cut off has no rows: by the outcomes in the copy it is passed over, as `VERIFY LEDGER` does, and a `WARNING` names its transaction. Make the copy after the chain's last entry; what the chain has beyond it is `UNKNOWN`.
 
 **VERSIONED ledger tables.** `CREATE LEDGER TABLE … VERSIONED NO DELETE UNTIL …`:
 - UPDATE is allowed. Each update chains the new version's digest (op 4). The hidden `__ledger_ts` is the row's identity and is never assigned.

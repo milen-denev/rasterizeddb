@@ -606,4 +606,50 @@ mod tests {
         assert_eq!(read.entries[0].items.len(), 1);
         assert!(!g.has_pending(&[10, 11]));
     }
+
+    /// An entry whose transaction aborted has no rows to look for; one whose
+    /// end cannot be read is neither good nor bad, and what is wrong with the
+    /// other rows is still found.
+    #[test]
+    fn verify_passes_over_what_aborted_and_says_what_it_cannot_tell() {
+        let g = LedgerGuard::new();
+        let t = ledger(1);
+        let store = "memory:unit-verify";
+        for (tx, ts, cell) in [(10, 100, b"a"), (11, 101, b"b"), (12, 102, b"c")] {
+            g.on_insert(&t, tx, ts, &[(0, cell)]);
+            g.prepare_commit(store, &[(tx, true)]).unwrap();
+        }
+        let row = |ts: i64, cell: &[u8]| (ts, vec![(0u32, cell.to_vec())]);
+        let verify = |rows: &[(i64, Vec<(u32, Vec<u8>)>)], aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
+            let request = LedgerRequest {
+                sql: "VERIFY LEDGER payments",
+                tables: vec![(&t, rows.to_vec())],
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                aborted: Some(aborted),
+            };
+            let lines = g.statement(store, request).unwrap().lines;
+            lines.into_iter().filter(|l| l.contains("payments") || l.starts_with(' ')).collect::<Vec<_>>()
+        };
+        // 11's rows never committed.
+        let rows = [row(100, b"a"), row(102, b"c")];
+        assert_eq!(verify(&rows, &|tx| Ok(tx == 11)), ["OK        payments: 2 row(s) match the chain"]);
+        let lines = verify(&rows, &|_| Ok(false));
+        assert!(lines[0].starts_with("TAMPERED  payments: 1 problem(s)") && lines[1].contains("101 is missing"), "{lines:?}");
+        // How 11 ended cannot be read, whether its row is there or not.
+        let unread = |tx| if tx == 11 { Err("no file has it".to_string()) } else { Ok(false) };
+        for with_it in [false, true] {
+            let mut rows = rows.to_vec();
+            if with_it {
+                rows.push(row(101, b"b"));
+            }
+            let lines = verify(&rows, &unread);
+            assert!(lines[0].starts_with("UNKNOWN   payments: 1 row(s)") && lines[0].contains("transaction 11"), "{lines:?}");
+            assert_eq!(lines[1..], ["OK        payments: 2 row(s) match the chain"]);
+        }
+        let lines = verify(&[row(100, b"x"), row(102, b"c")], &unread);
+        assert!(lines[1].starts_with("TAMPERED") && lines[2].contains("100 differs"), "{lines:?}");
+    }
 }

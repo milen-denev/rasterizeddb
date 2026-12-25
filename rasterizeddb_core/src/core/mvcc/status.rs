@@ -640,14 +640,32 @@ impl StatusLog {
         &self.prepared_at_open
     }
 
-    fn record_bits(&self, tx: TxId, bits: u8) {
+    /// Records a transaction with savepoints committed: `live` (itself and
+    /// every savepoint still in it) committed, its savepoints in
+    /// `rolled_back` aborted. Under one hold of the lock: a flush by another
+    /// session in between would put the commit on disk without its
+    /// savepoints', and a crash then would leave the transaction without the
+    /// rows they wrote.
+    pub fn record_committed_family(&self, live: &[TxId], rolled_back: &[TxId]) {
+        let mut inner = self.inner.lock();
+        for tx in live {
+            self.record_locked(&mut inner, *tx, BITS_COMMITTED);
+        }
+        for tx in rolled_back {
+            self.record_locked(&mut inner, *tx, BITS_ABORTED);
+        }
+    }
 
+    fn record_bits(&self, tx: TxId, bits: u8) {
+        self.record_locked(&mut self.inner.lock(), tx, bits);
+    }
+
+    fn record_locked(&self, inner: &mut Inner, tx: TxId, bits: u8) {
         // The lock still serializes writers: four transactions share a byte, so
         // the read-modify-write below is only atomic because nobody else is in
         // it. Readers need no lock — see [`Bitmap`]. It also serializes writers
         // against a settle, which swaps the generation under the same lock, so
         // the generation loaded here is the one this write lands in.
-        let mut inner = self.inner.lock();
         let view = self.view.load();
         // Every settled id is below every running transaction — a settle never
         // moves past `oldest_active` — so its outcome is final and nothing
@@ -738,6 +756,52 @@ impl StatusLog {
             // is indistinguishable from aborted and must be treated as such.
             _ => TxOutcome::InProgress,
         }
+    }
+
+    /// How `tx` ended by the record on disk, for an id below the forgotten
+    /// horizon too, where [`StatusLog::outcome`] says "committed" of every id.
+    ///
+    /// For whoever holds an id that is on no row, and may bring it long after
+    /// the sweep that let it be forgotten: a Raft entry, a change stream
+    /// record, an intent beside the data. Forgetting drops the answer from
+    /// memory only. The file still has it, or what waits to be written there.
+    ///
+    /// An error is not an answer: the file could not be read, or there is none
+    /// (a log in memory, for an id it has forgotten).
+    pub fn recorded_outcome(&self, tx: TxId) -> io::Result<TxOutcome> {
+        let mut inner = self.inner.lock();
+        // Under the lock, so nothing is forgotten or written meanwhile.
+        let view = self.view.load();
+        if view.settled.as_ref().is_none_or(|s| tx >= s.forgotten) {
+            return Ok(Self::outcome_in(&view, tx));
+        }
+        let index = (tx / ENTRIES_PER_BYTE) as usize;
+        let at = |start: usize, bytes: &[u8]| index.checked_sub(start).and_then(|i| bytes.get(i).copied());
+        // Newest first: not logged yet, logged and not in the file yet, the file.
+        let waiting = inner.captured.as_ref().and_then(|(start, held)| at(*start, held)).or_else(|| {
+            let holds = inner.staged.iter().filter(|s| at(s.low, &s.bytes).is_some());
+            holds.max_by_key(|s| s.seq).and_then(|s| at(s.low, &s.bytes))
+        });
+        let byte = match waiting {
+            Some(byte) => byte,
+            None => {
+                let Some(file) = inner.file.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("how transaction {tx} ended is forgotten, and no file has it"),
+                    ));
+                };
+                let mut byte = [0u8; 1];
+                file.seek(SeekFrom::Start(index as u64))?;
+                match file.read_exact(&mut byte) {
+                    Ok(()) => byte[0],
+                    // Past the end: never recorded, so not committed.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        Ok(settled_outcome(tx, byte >> ((tx % ENTRIES_PER_BYTE) * 2)))
     }
 
     /// Runs `f` on the current generation, from this thread's cache when the
@@ -1773,7 +1837,10 @@ impl Settled {
     #[inline]
     fn outcome(&self, tx: TxId) -> TxOutcome {
         if tx < self.forgotten {
-            return TxOutcome::Committed;
+            // Id 0 is no transaction. Forgotten with the rest, it read as
+            // committed, and a record torn before its creator was written
+            // became a row.
+            return if tx == 0 { TxOutcome::InProgress } else { TxOutcome::Committed };
         }
         let b = (tx >> SETTLED_BLOCK_SHIFT) as usize;
         let chunk = &self.chunks[b / CHUNK_BLOCKS - self.first_chunk];
@@ -3497,6 +3564,19 @@ mod tests {
         // slack — and the settled set is a few bytes per abort and per block.
         assert!(peak < 512 * 1024, "peak {} bytes", peak);
         assert!(settled * 4 < plain, "settled {} vs plain {}", settled, plain);
+    }
+
+    /// Id 0 is no transaction, and does not become a committed one with the
+    /// ids forgotten around it.
+    #[test]
+    fn no_transaction_never_reads_as_committed() {
+        let mut settled = Settled::empty();
+        settled.push_sparse(&[(0, 0), (5, BITS_ABORTED)]);
+        assert_eq!(settled.outcome(0), TxOutcome::InProgress);
+        assert_eq!(settled.outcome(5), TxOutcome::Aborted);
+        let forgot = settled.forgetting(BLOCK_IDS);
+        assert_eq!(forgot.outcome(0), TxOutcome::InProgress);
+        assert_eq!(forgot.outcome(5), TxOutcome::Committed);
     }
 
     /// One transaction in ten aborting: without forgetting, the settled
