@@ -966,3 +966,75 @@ async fn a_change_does_not_depend_on_the_writers_session() {
     ]);
     ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_zoned')").await;
 }
+
+/// A `RENAME` in a block that is still open is another session's: the change is
+/// told by the name the table has for everybody else, which a ROLLBACK keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_that_has_not_committed_changes_no_name() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    for sql in [
+        "CREATE TABLE rr (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX by_v ON rr (v)",
+        "CREATE TABLE regs (id INT PRIMARY KEY, c REGCLASS, t REGTYPE)",
+        "SELECT pg_create_logical_replication_slot('sf_open', 'test_decoding')",
+        "INSERT INTO regs VALUES (1, 'rr', 'rr'), (2, 'rr_pkey', NULL), (3, 'by_v', NULL)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let want = [
+        "table public.regs: INSERT: id[integer]:1 c[regclass]:'rr' t[regtype]:'rr'",
+        "table public.regs: INSERT: id[integer]:2 c[regclass]:'rr_pkey' t[regtype]:null",
+        "table public.regs: INSERT: id[integer]:3 c[regclass]:'by_v' t[regtype]:null",
+    ];
+    let peek = "SELECT * FROM pg_logical_slot_peek_changes('sf_open', NULL, NULL)";
+    for sql in ["BEGIN", "ALTER TABLE rr RENAME TO rs", "SAVEPOINT a", "ALTER TABLE rs RENAME TO rt", "ROLLBACK TO a", "ROLLBACK"] {
+        ok(&db, &mut other, sql).await;
+        assert_eq!(changes(&ok(&db, &mut s, peek).await), want, "after {sql}");
+    }
+    ok(&db, &mut s, "SELECT pg_drop_replication_slot('sf_open')").await;
+}
+
+/// The catalogue is read again only for an object whose name is not known yet,
+/// however new the transaction is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_once_read_is_not_read_again() {
+    use crate::core::cdc::{Change, Column, Names, RelationDesc, text_change};
+    use crate::core::rql::catalog_model::regclass_oid;
+    let of = |type_oid: u32, oid: i64| {
+        let columns = vec![Column { name: "c".into(), type_oid, typmod: -1, key: false }];
+        let rel = std::sync::Arc::new(RelationDesc { id: 7, name: "t".into(), columns, keyed: false });
+        [Change::Insert { rel, new: vec![Some(oid.to_string())] }]
+    };
+    let told = |names: &Names, change: &[Change; 1]| text_change(&change[0], names).rsplit(':').next().unwrap_or_default().to_string();
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE kept (id INT)").await;
+
+    let mut names = Names::default();
+    for (type_oid, oid, name) in [(2206, 23, "'integer'"), (2205, 0, "'-'"), (2205, 1259, "'pg_class'"), (4096, 0, "'-'"), (4089, 2200, "'public'")] {
+        let change = of(type_oid, oid);
+        assert!(!names.lacks(u64::MAX, &change), "{name} is the same in every database");
+        assert_eq!(told(&names, &change), name);
+    }
+    let (kept, later, never) = (of(2205, regclass_oid("kept")), of(2205, regclass_oid("later")), of(2205, regclass_oid("never")));
+    assert!(names.lacks(1, &kept));
+    names.read(&db, 1).await.unwrap();
+    assert!(!names.lacks(u64::MAX, &kept), "its oid is made of its name");
+    assert_eq!(told(&names, &kept), "'kept'");
+
+    ok(&db, &mut s, "CREATE TABLE later (id INT)").await;
+    ok(&db, &mut s, "DROP TABLE kept").await;
+    assert!(names.lacks(u64::MAX, &later));
+    names.read(&db, u64::MAX).await.unwrap();
+    for (change, name) in [(&later, "'later'".to_string()), (&kept, "'kept'".to_string()), (&never, format!("'{}'", regclass_oid("never")))] {
+        assert!(!names.lacks(u64::MAX, change), "{name}");
+        assert_eq!(told(&names, change), name);
+    }
+
+    // The first superuser's oid stays when the role is renamed.
+    let first = of(4096, 10);
+    assert!(names.lacks(1, &first));
+    names.read(&db, 1).await.unwrap();
+    assert!(!names.lacks(1, &first) && names.lacks(u64::MAX, &first));
+}

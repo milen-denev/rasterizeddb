@@ -660,8 +660,8 @@ async fn gather(
                     add(vec![call.begin_line(&t)])?;
                     begun = true;
                 }
-                if some.iter().any(|change| names.lacks(t.lsn, change)) {
-                    names = cdc::Names::read(database, t.lsn).await.map_err(|e| ("XX000", e))?;
+                if names.lacks(t.lsn, some) {
+                    names.read(database, t.lsn).await.map_err(|e| ("XX000", e))?;
                 }
                 add(some.iter().map(|change| cdc::text_change(change, &names)).collect())?;
             }

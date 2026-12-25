@@ -591,11 +591,10 @@ where
                     walk.given += slot_lines(stream, picked, &lsn, &xid, &begin).await?;
                     begun = true;
                 }
-                if some.iter().any(|change| shown.lacks(t.lsn, change)) {
-                    shown = match cdc::Names::read(database, t.lsn).await {
-                        Ok(names) => names,
-                        Err(e) => return Ok(Err(("XX000", e))),
-                    };
+                if shown.lacks(t.lsn, some)
+                    && let Err(e) = shown.read(database, t.lsn).await
+                {
+                    return Ok(Err(("XX000", e)));
                 }
                 let lines: Vec<String> = some.iter().map(|change| cdc::text_change(change, &shown)).collect();
                 walk.given += slot_lines(stream, picked, &lsn, &xid, &lines).await?;
@@ -854,11 +853,10 @@ where
                         if binary && !published.iter().any(|p| p.carries(&rel.name)) {
                             continue;
                         }
-                        if names.lacks(t.lsn, change) {
-                            names = match cdc::Names::read(database, t.lsn).await {
-                                Ok(names) => names,
-                                Err(e) => return Ok(Err(("XX000", e))),
-                            };
+                        if names.lacks(t.lsn, std::slice::from_ref(change))
+                            && let Err(e) = names.read(database, t.lsn).await
+                        {
+                            return Ok(Err(("XX000", e)));
                         }
                         if !binary {
                             send_wal(stream, t.lsn, end, cdc::text_change(change, &names).as_bytes()).await?;

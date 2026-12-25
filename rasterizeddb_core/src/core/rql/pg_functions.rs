@@ -3614,7 +3614,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             for oid in list.split([' ', ',']).filter(|oid| !oid.is_empty()) {
                 names.push(match oid.parse::<i64>() {
                     Ok(oid) => {
-                        let name = crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string());
+                        let name = crate::core::rql::catalog_model::regtype_name(oid);
                         format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
                     }
                     Err(_) if oid.eq_ignore_ascii_case("NULL") => "NULL".to_string(),

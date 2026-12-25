@@ -1472,44 +1472,149 @@ impl Drop for Prepared {
 /// What the oids in the columns of `regclass` and its kin are called, for who
 /// sends changes. Read from the slot's database when a change is sent, not
 /// when it was made: reading it takes statements, which a commit cannot run.
+///
+/// An oid is made of its object's name, so one found keeps its name, and the
+/// catalogue is read again only for an oid it did not have.
 #[derive(Default)]
 pub struct Names {
+    /// Each name found, by the type and the oid.
+    found: std::collections::HashMap<(&'static str, i64), String>,
     /// The catalogue, and the position up to which every transaction had
     /// committed when it was read.
     read: Option<(u64, Arc<crate::core::rql::catalog_model::Model>)>,
+    /// The roles, likewise: read without the rest, as the first superuser has
+    /// one oid under every name.
+    roles: Option<(u64, Vec<(i64, String)>)>,
+    /// Which of the two [`Names::lacks`] found wanting.
+    want_model: bool,
+    want_roles: bool,
 }
 
+/// The objects of a database have oids from here; what is below is
+/// PostgreSQL's own, the same in each. (But for the first superuser.)
+const FIRST_OWN_OID: i64 = 16_384;
+
+/// How many names are held before they are looked up anew.
+const MOST_NAMES: usize = 65_536;
+
 impl Names {
-    /// Whether they are to be read (again) for `change`, of the transaction at
-    /// `lsn`: it has such a column, and what it names may be newer.
-    pub fn lacks(&self, lsn: u64, change: &Change) -> bool {
-        self.read.as_ref().is_none_or(|(upto, _)| *upto < lsn)
-            && change.rel().columns.iter().any(|c| crate::core::rql::type_modifier::reg_name(c.type_oid).is_some())
+    /// Whether the catalogue is to be read (again) for `changes`, of the
+    /// transaction at `lsn`: they have an oid whose name is not known, and
+    /// what it names may be newer than the last reading.
+    pub fn lacks(&mut self, lsn: u64, changes: &[Change]) -> bool {
+        use crate::core::rql::type_modifier::reg_name;
+        if self.found.len() > MOST_NAMES {
+            self.found.clear();
+        }
+        (self.want_model, self.want_roles) = (false, false);
+        for change in changes {
+            let rel = change.rel();
+            for (i, column) in rel.columns.iter().enumerate() {
+                let Some(ty) = reg_name(column.type_oid) else { continue };
+                // (Of an old row under a key, the key alone is sent.)
+                let (new, old) = match change {
+                    Change::Insert { new, .. } => (Some(new), None),
+                    Change::Update { old, new, .. } => (Some(new), Some(old)),
+                    Change::Delete { old, .. } => (None, Some(old)),
+                };
+                let old = old.filter(|_| column.key || !rel.keyed);
+                for text in [new, old].into_iter().flatten().filter_map(|t| t.get(i)?.as_deref()) {
+                    let Ok(oid) = text.parse::<i64>() else { continue };
+                    if self.knows(ty, oid, lsn) {
+                        continue;
+                    }
+                    match ty {
+                        "regrole" => self.want_roles = true,
+                        _ => self.want_model = true,
+                    }
+                }
+            }
+        }
+        self.want_model || self.want_roles
     }
 
-    /// Those of `database` now, for the transactions up to the one at `lsn`,
-    /// which has committed, at least. The type is hidden: the catalogue is read
-    /// by statements, and one of them may read a slot.
+    /// Whether the name of `oid`, or that it has none, is known for the
+    /// transaction at `lsn`.
+    fn knows(&mut self, ty: &'static str, oid: i64, lsn: u64) -> bool {
+        if self.found.contains_key(&(ty, oid)) {
+            return true;
+        }
+        let of_a_role = ty == "regrole";
+        if !of_a_role || oid == 0 || oid >= FIRST_OWN_OID {
+            if let Some(name) = self.look_up(ty, oid) {
+                self.found.insert((ty, oid), name);
+                return true;
+            }
+            // Nothing of the database's could have it.
+            if !of_a_role && (oid < FIRST_OWN_OID || ty == "regnamespace") {
+                return true;
+            }
+        }
+        let upto = if of_a_role { self.roles.as_ref().map(|r| r.0) } else { self.read.as_ref().map(|r| r.0) };
+        upto.is_some_and(|upto| upto >= lsn)
+    }
+
+    /// The name of `oid` by what was read last; `None` where it has none.
+    fn look_up(&self, ty: &'static str, oid: i64) -> Option<String> {
+        use crate::core::rql::{catalog_model, own_temporaries};
+        if ty == "regrole" {
+            let name = self.roles.as_ref().and_then(|(_, roles)| roles.iter().find(|r| r.0 == oid)).map(|r| r.1.clone());
+            return (oid == 0 || name.is_some()).then(|| catalog_model::role_text(oid, name));
+        }
+        let shown = if oid < FIRST_OWN_OID || ty == "regnamespace" {
+            catalog_model::reg_shown(ty, oid)
+        } else {
+            let (_, model) = self.read.as_ref()?;
+            own_temporaries::reading_now(model.clone(), || catalog_model::reg_shown(ty, oid))
+        };
+        // (A name of digits alone is shown in quotes.)
+        shown.ok().filter(|name| *name != oid.to_string())
+    }
+
+    /// Reads what [`Names::lacks`] found wanting from `database`, for the
+    /// transactions up to the one at `lsn`, which has committed, at least. The
+    /// type is hidden: the catalogue is read by statements, and one of them may
+    /// read a slot.
     #[allow(clippy::type_complexity)]
-    pub fn read(
-        database: &rclite::Arc<crate::core::database::Database>,
+    pub fn read<'a>(
+        &'a mut self,
+        database: &'a rclite::Arc<crate::core::database::Database>,
         lsn: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Names, String>> + Send + '_>> {
-        use crate::core::rql::{catalog_views, statement_snapshot};
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        use crate::core::mvcc::transaction::FROZEN_TX;
+        use crate::core::rql::{catalog_model, catalog_views, statement_snapshot};
         Box::pin(async move {
             let upto = released(database.id).max(lsn);
-            let model = statement_snapshot::apart(catalog_views::model_for(database, crate::core::mvcc::transaction::FROZEN_TX)).await?;
-            Ok(Names { read: Some((upto, Arc::new(model))) })
+            if self.want_roles {
+                self.roles = Some((upto, statement_snapshot::apart(catalog_model::role_oids(database)).await));
+            }
+            if self.want_model {
+                // A block's RENAME is seen before it commits, and it may roll
+                // back: until it ends the table has its old name too. One
+                // undone while the catalogue was read is found by the tables
+                // there are after it.
+                let mut renamed = database.renames_in_blocks();
+                let model = statement_snapshot::apart(catalog_views::model_for(database, FROZEN_TX)).await?;
+                renamed.extend(database.renames_in_blocks());
+                for (from, to) in &renamed {
+                    self.found.extend(model.names_before(from, to));
+                }
+                self.found.extend(model.names_since(&database.relation_names()));
+                self.read = Some((upto, Arc::new(model)));
+            }
+            Ok(())
         })
     }
 
-    /// A value of a column of the type `type_oid` as a `SELECT` shows it.
+    /// A value of a column of the type `type_oid` as a `SELECT` shows it, once
+    /// [`Names::lacks`] was asked for its change.
     fn shown<'t>(&self, type_oid: u32, text: &'t str) -> std::borrow::Cow<'t, str> {
-        use crate::core::rql::{catalog_model, own_temporaries, type_modifier};
-        let Some(ty) = type_modifier::reg_name(type_oid) else { return text.into() };
-        let (Some((_, model)), Ok(oid)) = (&self.read, text.parse::<i64>()) else { return text.into() };
-        // (It fails without a model alone.)
-        own_temporaries::reading_now(model.clone(), || catalog_model::reg_shown(ty, oid)).map_or_else(|_| text.into(), Into::into)
+        let Some(ty) = crate::core::rql::type_modifier::reg_name(type_oid) else { return text.into() };
+        let Ok(oid) = text.parse::<i64>() else { return text.into() };
+        match self.found.get(&(ty, oid)) {
+            Some(name) => name.clone().into(),
+            None => self.look_up(ty, oid).map_or_else(|| text.into(), Into::into),
+        }
     }
 }
 

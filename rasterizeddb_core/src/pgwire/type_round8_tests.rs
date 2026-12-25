@@ -117,6 +117,7 @@ async fn casts_to_the_types_of_the_catalogues() {
         ("SELECT '{rt}'::regclass[]::oid[] = ARRAY['rt'::regclass::oid]", "t"),
         ("SELECT ARRAY['rt'::regclass]::oid[] = ARRAY['rt'::regclass::oid], ARRAY['rt'::regclass]::text[]", "t|{rt}"),
         ("SELECT '{23,25}'::oid[]::regtype[]", "{integer,text}"),
+        ("SELECT '{0,23,4000000}'::oid[]::regtype[]", "{-,integer,4000000}"),
         ("SELECT '5'::xid = '5'::xid, '{4294967295}'::xid[], '-1'::xid", "t|{4294967295}|4294967295"),
         ("SELECT b::oid FROM rt WHERE id = 5", "!22003 OID out of range"),
         ("SELECT (id + 5000000000)::oid FROM rt", "!22003 OID out of range"),
