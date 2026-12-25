@@ -311,6 +311,8 @@ mod query_shape_tests;
 #[cfg(test)]
 mod statement_forms_tests;
 #[cfg(test)]
+mod whole_clauses_tests;
+#[cfg(test)]
 mod right_answers_tests;
 #[cfg(test)]
 mod r11_query_tests;
@@ -8843,6 +8845,8 @@ async fn describe_query_text(
     // The text-only passes `rewrite_statement_text` opens with, so what is
     // described is the statement that runs: a statement laid out over lines,
     // catalogue syntax, `ARRAY(SELECT …)` and the shorthands.
+    let joined = crate::core::rql::whole_clauses::strings_over_lines(stmt);
+    let stmt = joined.as_deref().unwrap_or(stmt);
     let uncommented = if stmt.contains("--") || stmt.contains("/*") {
         std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(stmt))
     } else {
@@ -14625,6 +14629,12 @@ pub(crate) fn rewrite_statement_text<'a>(
         }
     }
 
+    // `'a'` and `'b'` on the next line are one string to PostgreSQL. On one
+    // line, as the passes below write them, they are two.
+    let joined = crate::core::rql::whole_clauses::strings_over_lines(stmt);
+    if joined.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
     // Comments are whitespace to PostgreSQL, and every parser downstream has
     // to see them that way or it reads prose as SQL. A production statement
     // carried a comment block explaining a rewrite, one line of which quoted
@@ -14634,11 +14644,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // every statement passes through, rather than in each parser that scans
     // for a keyword. `recognize_query_purpose` already stripped comments to
     // *classify* a statement, but the text it carried onward kept them.
-    let mut stmt: Cow<'a, str> = if stmt.contains("--") || stmt.contains("/*") {
-        Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(stmt))
-    } else {
-        Cow::Borrowed(stmt)
-    };
+    let mut stmt: Cow<'a, str> = joined.map_or(Cow::Borrowed(stmt), Cow::Owned);
+    if stmt.contains("--") || stmt.contains("/*") {
+        stmt = Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(&stmt));
+    }
     // Line breaks and tabs outside quotes made spaces, once, here
     // (`sql_scan::flatten_whitespace`): parsers downstream test for a keyword
     // followed by a space, and a statement laid out over lines (every
@@ -16011,6 +16020,17 @@ where
         && let Some((_, kind, text)) = state.learned_write.take()
     {
         return run_learned_write(database, state, stream, stmt, kind, text, result_formats, omit_description).await;
+    }
+    // Words no part of a write takes (`whole_clauses`), as written: before a
+    // view, a trigger or a `WITH` makes other statements of it.
+    if state.role_rights()
+        && !state.system_catalog
+        && !state.system_statement
+        && !state.partition_internal
+        && let Some((code, message)) =
+            crate::core::rql::whole_clauses::refusal(stmt, crate::core::statement_clock::front_end())
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     if let Some(capture) = state.write_capture.as_mut() {
         capture.entered(stmt);
@@ -21613,7 +21633,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // The last is the row-lock parser's: "'FOR UPDATE NOWAIT SKIP
         // LOCKED' is not a supported locking clause", which was XX000.
         "0A000"
-    } else if has("syntax error") || has("unexpected") || has("expected ") {
+    } else if has("syntax error")
+        || has("unexpected")
+        || has("expected ")
+        || has("requires inference specification")
+    {
         "42601"
     } else {
         "XX000"

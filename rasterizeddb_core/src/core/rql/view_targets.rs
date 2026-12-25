@@ -216,9 +216,16 @@ pub(crate) struct Target {
     pub relation: String,
     pub outputs: Vec<Output>,
     pub condition: Option<Template>,
+    /// It reads `ONLY` the relation, and none of its partitions.
+    pub only: bool,
 }
 
 impl Target {
+    /// Holds a write of it to no row: a partitioned table has none of its own.
+    pub(crate) fn without_rows(&mut self) {
+        self.condition = Some(Template { pieces: vec![Piece::Text("false".to_string())], ..Default::default() });
+    }
+
     /// Every expression of it.
     pub(crate) fn templates_mut(&mut self) -> impl Iterator<Item = &mut Template> {
         self.outputs.iter_mut().filter_map(|o| o.value.as_mut()).chain(&mut self.condition)
@@ -477,7 +484,8 @@ pub(crate) fn target_of(query: &str, names: &[String], columns_of: ColumnsOf<'_>
     let list = from + 1;
     let end = text.find(list, hi, &["WHERE", "WINDOW", "ORDER", "FOR"]).unwrap_or(hi);
     let mut i = list;
-    if text.is(i, "ONLY") {
+    let only = text.is(i, "ONLY");
+    if only {
         i += 1;
     }
     if text.paren(i) {
@@ -556,7 +564,7 @@ pub(crate) fn target_of(query: &str, names: &[String], columns_of: ColumnsOf<'_>
         }
         None => None,
     };
-    Ok(Target { relation: relation.clone(), outputs, condition })
+    Ok(Target { relation: relation.clone(), outputs, condition, only })
 }
 
 /// Why a view whose query was written with a `WITH` is not written through,

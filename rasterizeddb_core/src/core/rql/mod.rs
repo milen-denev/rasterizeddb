@@ -201,6 +201,7 @@ pub mod views;
 pub mod view_marks;
 pub mod view_settings;
 pub(crate) mod view_targets;
+pub(crate) mod whole_clauses;
 pub(crate) mod read_as;
 pub mod vector_sql;
 pub mod analytics;

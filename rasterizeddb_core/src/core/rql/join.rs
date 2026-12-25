@@ -3962,7 +3962,43 @@ fn split_relation_alias(text: &str) -> Result<(String, String), String> {
     };
 
     let label = alias.map(str::to_string).unwrap_or_else(|| table.clone());
-    Ok((table, label))
+    match word_past_alias(text) {
+        Some(word) => Err(format!("syntax error at or near \"{word}\"")),
+        None => Ok((table, label)),
+    }
+}
+
+/// The word behind a relation's name and alias when it begins no clause: in
+/// `FROM a, b WHER a.id = b.id` the condition was dropped with it, and every
+/// pair answered.
+fn word_past_alias(text: &str) -> Option<&str> {
+    use crate::core::rql::lock_set::{Tok, is_kw, reserved, tokens_spanned};
+    // (A name and an alias are at most three words.)
+    text.split_whitespace().nth(2)?;
+    let (toks, spans) = tokens_spanned(text);
+    let word = |i: usize| matches!(toks.get(i), Some(Tok::Word { .. }));
+    let clause = |i: usize| {
+        toks.get(i)
+            .is_some_and(|t| reserved(t) || ["INTO", "FROM", "TO", "OF", "AT", "SEMI", "ANTI"].iter().any(|w| is_kw(t, w)))
+    };
+    if !word(0) || clause(0) {
+        return None;
+    }
+    let mut i = 1;
+    while toks.get(i) == Some(&Tok::Punct('.')) && word(i + 1) {
+        i += 2;
+    }
+    if toks.get(i) == Some(&Tok::Punct('*')) {
+        i += 1;
+    }
+    let named = toks.get(i).is_some_and(|t| is_kw(t, "AS"));
+    if named {
+        i += 1;
+    }
+    if !word(i) || (!named && clause(i)) {
+        return None;
+    }
+    (word(i + 1) && !clause(i + 1)).then(|| &text[spans[i + 1].clone()])
 }
 
 /// Each `ON` clause with its bare column names qualified by the one relation
