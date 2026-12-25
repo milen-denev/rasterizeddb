@@ -2870,7 +2870,7 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     if kw(joined, a, "AS") {
         a += 1;
     }
-    let label = joined.get(a).and_then(|t| t.ident()).map(str::to_string).unwrap_or(joined_table);
+    let label = joined.get(a).and_then(|t| t.ident()).map(str::to_lowercase).unwrap_or(joined_table);
     let where_at = find_top(tokens, set_at, &["WHERE"]);
     if find_top(tokens, set_at, &["ORDER", "LIMIT"]).is_some() {
         return Err(MyError::unsupported("ORDER BY or LIMIT on a multi-table UPDATE"));
@@ -2882,26 +2882,6 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
             return Err(MyError::unsupported("a LEFT JOIN UPDATE that assigns a column its ON condition reads"));
         }
     }
-    // The joined relation's columns, as NULL.
-    let nulled = |part: &[Token]| -> Vec<Token> {
-        let mut out = Vec::with_capacity(part.len());
-        let mut j = 0;
-        while j < part.len() {
-            if part[j].ident().is_some_and(|w| w.eq_ignore_ascii_case(&label))
-                && part.get(j + 1).is_some_and(|d| d.is_op("."))
-                && part.get(j + 2).is_some_and(|c| c.ident().is_some())
-            {
-                let mut null = Token::word("NULL");
-                null.space = part[j].space;
-                out.push(null);
-                j += 3;
-                continue;
-            }
-            out.push(part[j].clone());
-            j += 1;
-        }
-        out
-    };
     // The rows with a match: the same statement as an inner join.
     let mut inner: Vec<Token> = tokens[..i + left].to_vec();
     inner.push(Token::word("JOIN"));
@@ -2911,7 +2891,7 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     let mut alone: Vec<Token> = tokens[..i].to_vec();
     alone.extend(main.iter().cloned());
     alone.push(Token::word("SET"));
-    alone.extend(nulled(assignments));
+    alone.extend(without_its_row(assignments, &label)?);
     alone.push(Token::word("WHERE"));
     alone.push(Token::word("NOT"));
     alone.push(Token::word("EXISTS"));
@@ -2926,13 +2906,69 @@ fn update_left_join(tokens: &[Token], i: usize, set_at: usize, left: usize, cx: 
     if let Some(w) = where_at {
         alone.push(Token::word("AND"));
         alone.push(Token::op("("));
-        alone.extend(nulled(&tokens[w + 1..]));
+        alone.extend(without_its_row(&tokens[w + 1..], &label)?);
         alone.push(Token::op(")"));
     }
     let unmatched = rewrite_update(alone, cx)?;
     let mut forward = matched;
     forward.statements.extend(unmatched.statements);
     Ok(forward)
+}
+
+/// `part` with every column of the joined relation called `label` as NULL. A
+/// subquery that reads a relation of that name reads its own.
+fn without_its_row(part: &[Token], label: &str) -> Result<Vec<Token>, MyError> {
+    crate::core::stack_limit::must();
+    let mut out = Vec::with_capacity(part.len());
+    let mut j = 0;
+    while j < part.len() {
+        if part[j].is_op("(")
+            && (kw(part, j + 1, "SELECT") || kw(part, j + 1, "WITH"))
+            && let Some(close) = matching_paren(part, j)
+        {
+            out.push(part[j].clone());
+            // Each SELECT of a UNION has a FROM of its own.
+            let query = &part[j + 1..close];
+            let mut start = 0;
+            while start < query.len() {
+                let end = find_top(query, start + 1, &["UNION", "EXCEPT", "INTERSECT"]).unwrap_or(query.len());
+                let select = &query[start..end];
+                let relations = find_top(select, 0, &["FROM"]).map(|f| from_relations(select, f)).unwrap_or_default();
+                if relations.iter().any(|(l, _)| l == label) {
+                    out.extend(select.iter().cloned());
+                } else if relations.iter().any(|(l, _)| l.is_empty()) && names_columns_of(select, label) {
+                    return Err(MyError::unsupported("a LEFT JOIN UPDATE with a subquery over a join in parentheses"));
+                } else {
+                    out.extend(without_its_row(select, label)?);
+                }
+                start = end;
+            }
+            out.push(part[close].clone());
+            j = close + 1;
+            continue;
+        }
+        if names_column_of(part, j, label) {
+            let mut null = Token::word("NULL");
+            null.space = part[j].space;
+            out.push(null);
+            j += 3;
+            continue;
+        }
+        out.push(part[j].clone());
+        j += 1;
+    }
+    Ok(out)
+}
+
+/// Whether `label.c` stands at `j`.
+fn names_column_of(tokens: &[Token], j: usize, label: &str) -> bool {
+    tokens.get(j).and_then(|t| t.ident()).is_some_and(|w| w.to_lowercase() == label)
+        && tokens.get(j + 1).is_some_and(|d| d.is_op("."))
+        && tokens.get(j + 2).is_some_and(|c| c.ident().is_some())
+}
+
+fn names_columns_of(tokens: &[Token], label: &str) -> bool {
+    (0..tokens.len()).any(|j| names_column_of(tokens, j, label))
 }
 
 /// Each table of a FROM list, or of an UPDATE's: (table, the label it is read
@@ -5626,6 +5662,36 @@ mod tests {
     fn err(env: &TestEnv, sql: &str) -> MyError {
         let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
         translate(sql.as_bytes(), tokens, env, true).unwrap_err()
+    }
+
+    /// Mutation: every `b.` of a subquery over its own `b` as NULL, which
+    /// passed over the rows without a match.
+    #[test]
+    fn the_rows_without_a_match_keep_their_subqueries() {
+        let e = env();
+        let second = |rest: &str| {
+            let all = tr(&e, &format!("UPDATE a LEFT JOIN b ON a.id = b.aid SET {rest}"));
+            all.split_once("; ").unwrap().1.to_string()
+        };
+        for (rest, kept) in [
+            ("a.x = 1 WHERE EXISTS (SELECT 1 FROM b WHERE b.flag = 1)", "b.flag = 1"),
+            ("a.x = 1 WHERE a.id < (SELECT MAX(b.aid) FROM b)", "MAX(b.aid)"),
+            ("a.x = (SELECT MAX(b.id) FROM b)", "MAX(b.id)"),
+            ("a.x = 1 WHERE a.id IN (SELECT c.id FROM c UNION SELECT b.id FROM b)", "SELECT b.id"),
+        ] {
+            let got = second(rest);
+            assert!(got.contains(kept) && !got.contains("NULL"), "{rest}: {got}");
+        }
+        for (rest, gone) in [
+            ("a.x = b.v WHERE b.flag IS NULL", "b.v"),
+            ("a.x = 1 WHERE EXISTS (SELECT 1 FROM c WHERE c.id = b.id)", "b.id"),
+            ("a.x = 1 WHERE a.id IN (SELECT b.id FROM b UNION SELECT c.id FROM c WHERE c.v = b.v)", "b.v"),
+        ] {
+            let got = second(rest);
+            assert!(!got.contains(gone) && got.contains("NULL"), "{rest}: {got}");
+        }
+        let hidden = "UPDATE a LEFT JOIN b ON a.id = b.aid SET a.x = 1 WHERE EXISTS (SELECT 1 FROM (b JOIN c ON b.id = c.id) WHERE b.v = 1)";
+        assert_eq!(err(&e, hidden).code, 1235);
     }
 
     /// DIV takes its own operand and leaves the rest of the list to be read

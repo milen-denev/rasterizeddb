@@ -2493,3 +2493,27 @@ async fn mysql_a_limited_write_under_an_alias_takes_its_rows() {
         assert_eq!(v, values, "{sql}");
     }
 }
+
+/// An UPDATE over a LEFT JOIN with a subquery that reads the joined table:
+/// the subquery keeps its columns for the rows without a match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_left_join_update_keeps_its_subqueries() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = sqlx::MySqlConnection::connect(&mysql_url(&s, "postgres", "required")).await.unwrap();
+    c.execute("CREATE TABLE lj_a (id INT PRIMARY KEY, x INT)").await.unwrap();
+    c.execute("CREATE TABLE lj_b (id INT PRIMARY KEY, aid INT, flag INT)").await.unwrap();
+    c.execute("INSERT INTO lj_b VALUES (10, 1, 1), (11, 9, 1)").await.unwrap();
+    for (sql, values) in [
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [1, 1, 1]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE NOT EXISTS (SELECT 1 FROM lj_b b WHERE b.flag = 1)", [0, 0, 0]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = (SELECT MAX(b.id) FROM lj_b b)", [11, 11, 11]),
+        ("UPDATE lj_a a LEFT JOIN lj_b b ON a.id = b.aid SET a.x = 1 WHERE b.id IS NULL", [0, 1, 1]),
+    ] {
+        c.execute("DELETE FROM lj_a").await.unwrap();
+        c.execute("INSERT INTO lj_a VALUES (1, 0), (2, 0), (3, 0)").await.unwrap();
+        c.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let x: Vec<i32> = sqlx::query_scalar("SELECT x FROM lj_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(x, values, "{sql}");
+    }
+}
