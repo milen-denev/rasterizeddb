@@ -5602,7 +5602,7 @@ impl Database {
         }
 
         let mut table =
-            Table::new_with_constraints_sized(table_name, seed, columns, &create_table.unique_columns, &own_scale)
+            Table::new_with_constraints_sized(table_name, seed, columns, &create_table.unique_columns, &own_scale, true)
                 .await;
         // Its schema or a field record could not be written: nothing is
         // catalogued, and the files go.
