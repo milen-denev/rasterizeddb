@@ -6076,7 +6076,8 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
 /// Refuses a write that names a table of another database (`db.dbo.t`,
 /// `db..t`) or server, as what it writes or what it reads: names are cut to
 /// their last part ([`table_name_at`]), and this database's table of that
-/// name was written. `DROP` and `ALTER` of a table or a view too.
+/// name was written. `DROP` and `ALTER` of a table or a view, and `CREATE
+/// TABLE`, too.
 pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(), TsqlError> {
     let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
     // No name of three parts.
@@ -6112,6 +6113,7 @@ pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(
                 targets.extend((2..tokens.len()).filter(|&k| tokens[k].is_op(",")).map(|k| k + 1));
             }
         }
+        "CREATE" if kw(tokens, 1, "TABLE") => targets.push(2),
         _ => return Ok(()),
     }
     let fold = |name: &str| super::lex::decode_dots(name).to_lowercase();
@@ -12709,6 +12711,7 @@ mod tests {
             ("TRUNCATE TABLE other.dbo.d", 208),
             ("DROP TABLE d, other.dbo.d", 208),
             ("ALTER TABLE other.dbo.d ADD w int", 208),
+            ("CREATE TABLE other.dbo.d (id int)", 208),
             ("DROP VIEW other.dbo.v", 208),
             ("ALTER VIEW other.dbo.v AS SELECT 1 AS x", 208),
         ] {
