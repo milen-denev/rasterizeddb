@@ -84,6 +84,13 @@ use crate::core::mvcc::TxId;
 use crate::core::mvcc::transaction::ForgetPause;
 use crate::core::storage_providers::traits::StorageIO;
 
+/// Whether `name`, held among the tables that are not open, is no table but
+/// the files a later start puts back over one: a block's copy, a rewrite's
+/// backup, the files a partitioned table had. Nobody may drop them.
+pub(crate) fn is_kept_aside(name: &str) -> bool {
+    [COPY_PREFIX, super::rewrite::BACKUP_PREFIX, super::PARTITION_FILE_PREFIX].iter().any(|prefix| name.starts_with(prefix))
+}
+
 const INTENT_PREFIX: &str = "__txddl_";
 const INTENT_EXTENSION: &str = "intent";
 /// Copies of a block's tables are named `__txb_<tx>_<seq>_<table>`.

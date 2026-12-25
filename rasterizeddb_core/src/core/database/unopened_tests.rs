@@ -269,6 +269,26 @@ async fn a_table_that_is_not_open_is_dropped_with_force() {
     close(&[&dir], db);
 }
 
+/// Files that the next start puts back over a table hold the horizon as a
+/// table that is not open does, but are none: dropped, there would be nothing
+/// to put back.
+///
+/// Mutation: `unopened_key` without its look at `is_kept_aside`.
+#[tokio::test]
+async fn files_kept_for_the_next_start_are_not_dropped_with_force() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = open(&dir).await;
+    for name in ["__txb_5_0_t", "__rwb_t", "__pt_0000000000000009"] {
+        db.left_unopened(name);
+        assert!(!db.is_unopened(name), "{name}");
+        assert!(!db.drop_unopened(name, true).await.unwrap(), "{name}");
+        assert!(held(&db).contains(&name.to_string()), "{name}");
+    }
+    assert!(!super::block_ddl::is_kept_aside("t"));
+    close(&[&dir], db);
+}
+
 /// A table whose files say it is a ledger's is not dropped while its policy
 /// cannot be asked.
 ///

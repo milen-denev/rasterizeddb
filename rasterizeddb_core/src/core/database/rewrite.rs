@@ -554,6 +554,8 @@ impl Database {
                         if let Some(table) = opened.take() {
                             table.retire().await;
                         }
+                        // Swept by nobody until then.
+                        self.left_unopened(&backup_name(table_name));
                         return Err(format!(
                             "the rewrite of \"{table_name}\" finished but its intent could not be removed: {e}"
                         ));

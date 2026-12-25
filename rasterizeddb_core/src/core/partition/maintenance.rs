@@ -538,6 +538,13 @@ impl Scheduler {
         if !broken.is_empty() && last_warned.is_none_or(|t| t.elapsed() >= BROKEN_WARNING_EVERY) {
             *last_warned = Some(std::time::Instant::now());
             for name in broken {
+                if crate::core::database::block_ddl::is_kept_aside(&name) {
+                    ::log::warn!(
+                        "the files \"{name}\" wait to be put back at the next start and hold the database's forgotten horizon: \
+                         the transaction status log grows until then"
+                    );
+                    continue;
+                }
                 ::log::warn!(
                     "table \"{name}\" cannot be opened, so it holds the database's forgotten \
                      horizon where it was refused: the transaction status log grows until it opens or is dropped (DROP TABLE, with \
