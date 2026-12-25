@@ -9355,7 +9355,9 @@ fn rewrite_payload(
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows
                     // wrote sixteen bytes into it and failed every time.
                     if crate::core::value_codec::keeps_own_scale(field) {
-                        return crate::core::value_codec::own_scale_cell_any(literal.trim_matches('\''));
+                        // (Declared `NUMERIC(40, 5)`, at five places.)
+                        let cell = crate::core::value_codec::own_scale_cell_any(literal.trim_matches('\''))?;
+                        return crate::core::value_codec::hold_declared_numeric(cell, field.scale, None).ok();
                     }
                     // A NUMERIC(p, s) column stores its values at its own
                     // scale; the plain encoder writes the engine's.
@@ -20708,6 +20710,18 @@ pub(crate) fn constant_default(default: &crate::core::rql::column_default::Colum
     default.written.is_none() && default_is_constant(&default.expression)
 }
 
+/// PostgreSQL's refusal of a constant default that a `NUMERIC(p, s)` column
+/// declared so cannot hold.
+fn past_its_precision(expression: &str, (precision, scale): (u16, u16), database: u64) -> Option<String> {
+    use crate::core::value_codec::{hold_declared_numeric, own_scale_cell_any};
+    if !default_is_constant(expression) {
+        return None;
+    }
+    let literal = crate::core::rql::column_default::evaluate(expression, &crate::core::db_type::DbType::DECIMAL, database).ok()?;
+    let cell = own_scale_cell_any(literal.trim_matches('\''))?;
+    hold_declared_numeric(cell, Some(scale.into()), Some(precision.into())).err()
+}
+
 /// Whether a column default is a constant: a literal, or one under a cast.
 fn default_is_constant(expression: &str) -> bool {
     fn constant(e: &crate::core::rql::expr::Expr) -> bool {
@@ -31383,7 +31397,8 @@ async fn alter_table_action(
                 if default.is_some() {
                     let refusal = crate::core::rql::table_defaults::mistyped(kept, &name, &db_type)
                         // Its value is every row's, those there are to come too.
-                        .or_else(|| crate::core::rql::column_default::out_of_range(kept, &db_type));
+                        .or_else(|| crate::core::rql::column_default::out_of_range(kept, &db_type))
+                        .or_else(|| past_its_precision(kept, modifier?, database.id));
                     if let Some(message) = refusal {
                         return ddl_error(&message);
                     }
