@@ -3174,19 +3174,40 @@ fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Res
     if !selects {
         return Ok(body);
     }
+    let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+    // What `OUT` parameters give has their types, whatever the query's are.
+    let casts = !routine.declared.is_empty() && routine.language == "sql";
+    let cast = |n: usize, value: &str| match crate::core::rql::expr::cast_target(&base_type(&routine.types, &columns[n].1)) {
+        Some(_) => cast_as(routine, value, &columns[n].1),
+        None => Ok(value.to_string()),
+    };
+    // (A domain's cast reads its value more than once, and a set is one only
+    // as a whole item.)
+    if casts && routine.types.is_empty() && !super::select_sets::gives_a_set(&body) {
+        let cast = |n: usize, value: &str| cast(n, value).unwrap_or_else(|_| value.to_string());
+        if let Some(body) = super::body_names::cast_in_place(&body, &names, &cast) {
+            return Ok(body);
+        }
+    }
     if !args.iter().all(|a| is_constant(a)) {
-        let names: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
         return Ok(super::body_names::in_place(&body, &names).unwrap_or(body));
     }
     let own = call_scope::output_columns(&body, &|_: &str| None);
-    if own.is_some_and(|own| own.iter().eq(columns.iter().map(|(name, _)| name))) {
+    if !casts && own.is_some_and(|own| own.iter().eq(columns.iter().map(|(name, _)| name))) {
         return Ok(body);
     }
-    let names: Vec<String> = columns.iter().map(|(name, _)| crate::core::rql::views::quote_ident(name)).collect();
+    let names: Vec<String> = names.iter().map(|name| crate::core::rql::views::quote_ident(name)).collect();
+    let read = match casts {
+        true => {
+            let items = names.iter().enumerate().map(|(n, name)| Ok::<String, Refusal>(format!("{} AS {name}", cast(n, name)?)));
+            items.collect::<Result<Vec<String>, Refusal>>()?.join(", ")
+        }
+        false => names.join(", "),
+    };
     // Each by its name: a list after the call (`AS f(a, b)`) renames them, and
     // is not read over a `*`.
     let names = names.join(", ");
-    Ok(format!("SELECT {names} FROM ({body}) AS __rows({names})"))
+    Ok(format!("SELECT {read} FROM ({body}) AS __rows({names})"))
 }
 
 /// `body`, the query of a function that returns single values, with its column
@@ -3815,7 +3836,7 @@ pub fn may_complete_calls(database: &Database, sql: &str) -> bool {
 fn is_a_relation(sql: &str, call: &Call) -> bool {
     let creates = || crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "CREATE");
     super::row_calls::is_a_name(sql, call)
-        || follows_word(sql, call.span.start, "REFERENCES")
+        || ["REFERENCES", "VIEW", "EXISTS", "ANALYZE", "VACUUM", "COPY"].iter().any(|word| follows_word(sql, call.span.start, word))
         || follows_word(sql, call.span.start, "ON") && creates()
 }
 

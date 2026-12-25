@@ -40,6 +40,17 @@ fn item(text: &str) -> Option<(String, String)> {
 /// `None` where they are not as many, one is a `*`, or what follows the list
 /// reads a name that would then mean something else.
 pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
+    written_in_place(body, names, None)
+}
+
+/// [`in_place`], each item being what `cast` makes of it. `None` too where the
+/// query sorts, groups or compares its rows: that would then be by the value
+/// cast.
+pub(super) fn cast_in_place(body: &str, names: &[String], cast: &dyn Fn(usize, &str) -> String) -> Option<String> {
+    written_in_place(body, names, Some(cast))
+}
+
+fn written_in_place(body: &str, names: &[String], cast: Option<&dyn Fn(usize, &str) -> String>) -> Option<String> {
     if !starts_with_keyword(body, "SELECT") {
         return None;
     }
@@ -55,7 +66,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
     }
     let list = crate::core::rql::cte::without_set_quantifier(whole);
     let quantifier = whole[..whole.len() - list.len()].trim_end();
-    if quantifier.contains('(') {
+    if quantifier.contains('(') || cast.is_some() && (sorts < body.len() || !quantifier.trim().is_empty()) {
         return None;
     }
     let items = split_top_level(list, b',');
@@ -64,7 +75,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
     }
     let after = &body[sorts..];
     let mut written = Vec::with_capacity(items.len());
-    for (text, name) in items.iter().zip(names) {
+    for (n, (text, name)) in items.iter().zip(names).enumerate() {
         let (own, expression) = item(text.trim())?;
         // `ORDER BY v` over `SELECT v` is the column whatever the list calls
         // it; over `v::int`, or after a `UNION`, it is the list's.
@@ -72,6 +83,7 @@ pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
         if own != *name && (has_word(after, name) || (!column || sets < body.len()) && has_word(after, &own)) {
             return None;
         }
+        let expression = cast.map_or_else(|| expression.clone(), |cast| cast(n, &expression));
         written.push(format!("{expression} AS {}", quote_ident(name)));
     }
     Some(format!("SELECT{quantifier} {} {}", written.join(", "), &body[end..]).trim_end().to_string())
@@ -128,6 +140,16 @@ mod tests {
         assert_eq!(placed("SELECT v FROM t UNION SELECT w FROM t ORDER BY v", &["x"]), None);
         assert_eq!(placed("SELECT * FROM t", &["x"]), None);
         assert_eq!(placed("SELECT a, b FROM t", &["x"]), None);
+    }
+
+    #[test]
+    fn the_items_are_cast() {
+        let names = ["x".to_string(), "y".to_string()];
+        let cast = |body: &str| cast_in_place(body, &names, &|n, item| format!("CAST(({item}) AS t{n})"));
+        assert_eq!(cast("SELECT v, 1 AS n FROM t").unwrap(), "SELECT CAST((v) AS t0) AS \"x\", CAST((1) AS t1) AS \"y\" FROM t");
+        assert_eq!(cast("SELECT v, w FROM t ORDER BY v"), None);
+        assert_eq!(cast("SELECT DISTINCT v, w FROM t"), None);
+        assert_eq!(cast("SELECT 1, 2 UNION SELECT 3, 4"), None);
     }
 
     #[test]

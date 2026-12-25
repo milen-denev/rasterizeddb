@@ -106,6 +106,22 @@ async fn output_parameters_are_the_columns_of_the_result() {
         ("select id, o8(v) from ot order by id", &["1,11", "2,21"]),
         ("select proargmodes, proargnames, pronargs from pg_proc where proname = 'o4'", &["{i,o,o},{a,s,p},1"]),
         ("select pg_get_function_arguments(oid) || '|' || pg_get_function_identity_arguments(oid) || '|' || pg_get_function_result(oid) from pg_proc where proname = 'o4'", &["a integer, OUT s integer, OUT p integer|a integer, OUT s integer, OUT p integer|record"]),
+        // Each has the type it is declared with, not the query's.
+        ("create function o9(a int, out f float8, out n bigint, out t text) language sql as $$ select 1.10, a, a $$", &[]),
+        ("select *, pg_typeof(f), pg_typeof(n), pg_typeof(t) from o9(4)", &["1.1,4,4,double precision,bigint,text"]),
+        ("select id, o9(v) from ot order by id", &["1,(1.1,10,10)", "2,(1.1,20,20)"]),
+        ("create function o10(a int, out x int, out y text) returns setof record language sql as $$ select g, g from generate_series(1,a) g order by 1 desc $$", &[]),
+        ("select * from o10(3)", &["3,3", "2,2", "1,1"]),
+        ("create function o11(out x int, out y int) language sql as $$ select 1, 2, 3 $$", &["!42P13"]),
+        ("select (o9(1)).zz", &["!42703"]),
+        // A table's or a view's columns after its name are no call's arguments.
+        ("create function o12(a int, b int default 5) returns int language sql as 'select a + b'", &[]),
+        ("create view o12(a) as select 1 as x", &[]),
+        ("select * from o12", &["1"]),
+        ("drop view o12", &[]),
+        ("create table if not exists o12(a int)", &[]),
+        ("select count(*) from o12", &["0"]),
+        ("drop table o12", &[]),
         ("comment on function o4(int) is 'two'", &[]),
         ("drop function o4(int)", &[]),
     ])

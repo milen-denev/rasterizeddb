@@ -58,8 +58,11 @@ pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
     if routine.language != "sql" || routine.kind != RoutineKind::Function || routine.return_type.eq_ignore_ascii_case("void") {
         return None;
     }
-    if statements(&routine.body).last().is_some_and(|last| gives_rows(last)) {
-        return None;
+    if let Some(last) = statements(&routine.body).last().filter(|last| gives_rows(last)) {
+        // One value may be the whole row.
+        let given = crate::core::rql::call_scope::output_columns(last, &|_: &str| None).map(|own| own.len()).filter(|given| *given != 1)?;
+        let outputs = routine.out_columns().len();
+        return (outputs > 1 && given != outputs).then(|| ("42P13", "return type mismatch in function declared to return record".to_string()));
     }
     Some((
         "42P13",

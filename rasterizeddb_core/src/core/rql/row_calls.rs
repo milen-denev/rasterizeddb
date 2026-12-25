@@ -194,7 +194,11 @@ async fn in_expressions(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -
                 }
                 Some((span, field)) => {
                     if !rows.columns.iter().any(|(c, _)| *c == field) {
-                        return Err(("42703", format!("column \"{field}\" not found in data type {}", routine.return_type)));
+                        let message = match routine.returns() {
+                            "record" => format!("could not identify column \"{field}\" in record data type"),
+                            ty => format!("column \"{field}\" not found in data type {ty}"),
+                        };
+                        return Err(("42703", message));
                     }
                     (span, one(&field), Some(field))
                 }
