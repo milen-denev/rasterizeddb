@@ -50,7 +50,7 @@ fn item(text: &str) -> Option<(String, String)> {
     }
 }
 
-/// `body`, a plain `SELECT`, with the items of its list called `names`;
+/// `body`, a plain `SELECT` or a `WITH` of one, with the items of its list called `names`;
 /// `None` where they are not as many, one is a `*`, or what follows the list
 /// reads a name that would then mean something else.
 pub(super) fn in_place(body: &str, names: &[String]) -> Option<String> {
@@ -65,6 +65,15 @@ pub(super) fn cast_in_place(body: &str, names: &[String], cast: &dyn Fn(usize, &
 }
 
 fn written_in_place(body: &str, names: &[String], cast: Option<&dyn Fn(usize, &str) -> String>) -> Option<String> {
+    // Of a `WITH` in its last query, where a row beside the call is read too.
+    if starts_with_keyword(body, "WITH") && find_keyword(body, "INSERT", 0).is_none() {
+        let at = find_keyword(body, "SELECT", 0)?;
+        // (`WITH q AS (…) (SELECT …) UNION SELECT …`: the first names them.)
+        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(&body[..at], word, 0).is_some()) {
+            return None;
+        }
+        return written_in_place(&body[at..], names, cast).map(|named| format!("{}{named}", &body[..at]));
+    }
     if !starts_with_keyword(body, "SELECT") {
         return None;
     }
@@ -141,13 +150,10 @@ pub(super) fn one_value(body: &str, name: &str, own: Option<&[String]>) -> Optio
 /// own gets one of the engine's first. (No `__rdb_…`: a statement that says
 /// one is refused.)
 pub(super) fn unnamed(body: &str, name: &str) -> Option<String> {
-    // Of a `WITH` in its last query, where a row beside the call is read too.
     if starts_with_keyword(body, "WITH")
-        && find_keyword(body, "INSERT", 0).is_none()
-        && let Some(at) = find_keyword(body, "SELECT", 0)
-        && let Some(named) = in_place(&body[at..], std::slice::from_ref(&name.to_string()))
+        && let Some(named) = in_place(body, std::slice::from_ref(&name.to_string()))
     {
-        return Some(format!("{}{named}", &body[..at]));
+        return Some(named);
     }
     let name = quote_ident(name);
     if !starts_with_keyword(body, "SELECT") {
@@ -184,6 +190,10 @@ mod tests {
         assert_eq!(placed("SELECT v FROM t UNION SELECT w FROM t ORDER BY v", &["x"]), None);
         assert_eq!(placed("SELECT * FROM t", &["x"]), None);
         assert_eq!(placed("SELECT a, b FROM t", &["x"]), None);
+        let with = "WITH q AS (SELECT 1 UNION SELECT 2)";
+        assert_eq!(placed(&format!("{with} SELECT v FROM q"), &["x"]).unwrap(), format!("{with} SELECT v AS \"x\" FROM q"));
+        // The first query names the columns.
+        assert_eq!(placed(&format!("{with} (SELECT v FROM q) UNION SELECT w FROM q"), &["x"]), None);
     }
 
     #[test]

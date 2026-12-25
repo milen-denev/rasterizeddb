@@ -121,7 +121,10 @@ pub struct Routine {
     pub return_type: String,
     pub returns_set: bool,
     pub language: String,
+    /// Without the spaces and lines around it.
     pub body: String,
+    /// Those before the body and after it, as it was written.
+    pub around: (String, String),
     /// `STRICT` / `RETURNS NULL ON NULL INPUT`.
     pub strict: bool,
     /// `i` immutable, `s` stable, `v` volatile (the default).
@@ -221,9 +224,21 @@ impl Routine {
         self.language != crate::core::js::LANGUAGE && super::routine_settings::tell_in(&self.settings, &self.body)
     }
 
+    /// The body as it was written.
+    pub(crate) fn source(&self) -> String {
+        format!("{}{}{}", self.around.0, self.body, self.around.1)
+    }
+
+    /// The body to be run, the lines counted as they were written.
+    pub(crate) fn parse_to_run(&self) -> Result<super::triggers::PlBlock, Refusal> {
+        let before = self.around.0.bytes().filter(|b| *b == b'\n').count();
+        super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))
+    }
+
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
-    /// default, then after a `#` the parameters' modes, `n` for in, when one
+    /// default, then after a `~` what is around the body ([`spaces_code`]),
+    /// then after a `#` the parameters' modes, `n` for in, when one
     /// is not `IN`. A row written before the attributes were kept reads as a
     /// plain `f` or `p`, and a release from before them reads these as it
     /// read those: by the first letter.
@@ -236,6 +251,10 @@ impl Routine {
             'i' => code.push('i'),
             's' => code.push('t'),
             _ => {}
+        }
+        let (before, after) = &self.around;
+        if !(before.is_empty() && after.is_empty()) && before.len() + after.len() <= MOST_AROUND {
+            code.push_str(&format!("~{}|{}", spaces_code(before), spaces_code(after)));
         }
         if !self.arg_modes.is_empty() {
             code.push('#');
@@ -321,6 +340,35 @@ impl Routine {
     }
 }
 
+/// The most spaces and lines around a body that are kept.
+const MOST_AROUND: usize = 1024;
+
+/// Blank `text` in capitals: a release that knows no such thing looks for the
+/// small letters of the attributes there.
+fn spaces_code(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('N'),
+            '\r' => Some('R'),
+            '\t' => Some('T'),
+            ' ' => Some('_'),
+            _ => None,
+        })
+        .collect()
+}
+
+fn spaces_of(code: &str) -> String {
+    code.chars()
+        .filter_map(|c| match c {
+            'N' => Some('\n'),
+            'R' => Some('\r'),
+            'T' => Some('\t'),
+            '_' => Some(' '),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A routine statement, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutineStatement {
@@ -343,6 +391,9 @@ pub struct FunctionRegistry {
     /// The oids the functions of a name have or had, for `regproc` in the
     /// binary form.
     oids: dashmap::DashMap<String, Vec<i64>>,
+    /// The parameters of the routines of a name, for the types of those a
+    /// client's statement gives as `$n`.
+    parameters: dashmap::DashMap<String, Vec<CallParameters>>,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -352,6 +403,27 @@ pub struct FunctionRegistry {
     pending: std::sync::Mutex<Vec<TxId>>,
 }
 
+/// The parameters a call of a routine gives values for.
+#[derive(Clone)]
+struct CallParameters {
+    /// Each name, "" for one without, and the oid its value is described
+    /// with, 0 for a type that has none here.
+    each: Vec<(String, i64)>,
+    left_out: usize,
+    variadic: bool,
+}
+
+impl CallParameters {
+    fn of(routine: &Routine) -> Self {
+        let oid = |ty: &String| crate::core::rql::catalog_model::type_oid_by_name(&base_type(&routine.types, ty));
+        CallParameters {
+            each: routine.arg_names.iter().cloned().zip(routine.arg_types.iter().map(oid)).collect(),
+            left_out: routine.left_out(),
+            variadic: routine.variadic,
+        }
+    }
+}
+
 impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
         let rows = routine.may_give_rows();
@@ -359,6 +431,12 @@ impl FunctionRegistry {
         if routine.variadic || routine.left_out() > 0 {
             self.uneven.insert(routine.name.clone(), ());
         }
+        // (A routine is its name and the number of its parameters.)
+        let given = CallParameters::of(routine);
+        let mut parameters = self.parameters.entry(routine.name.clone()).or_default();
+        parameters.retain(|p| p.each.len() != given.each.len());
+        parameters.push(given);
+        drop(parameters);
         // (As they are read again from the catalogue, without their lengths.)
         let js = routine.language == crate::core::js::LANGUAGE;
         let types: Vec<String> = routine.arg_types.iter().map(|ty| if js { ty.clone() } else { without_lengths(ty) }).collect();
@@ -373,6 +451,37 @@ impl FunctionRegistry {
     /// than there are where one was dropped since.
     pub(crate) fn oids_of(&self, name: &str) -> Vec<i64> {
         self.oids.get(name).map(|oids| oids.value().clone()).unwrap_or_default()
+    }
+
+    /// The type of one argument of a call of `name` that has `args` of them:
+    /// the one named `label`, or the one at `position`; `array` when it is
+    /// written `VARIADIC`. `None` where the routines of the name, by what was
+    /// read last, do not say one.
+    pub(crate) fn argument_oid(&self, name: &str, args: usize, position: usize, label: Option<&str>, array: bool) -> Option<i64> {
+        let routines = self.parameters.get(name)?;
+        let mut found = None;
+        for p in routines.iter() {
+            let most = p.each.len();
+            if args + p.left_out < most || args > most && !p.variadic {
+                continue;
+            }
+            let oid = match label {
+                Some(label) => match p.each.iter().find(|(n, _)| n == label) {
+                    Some((_, oid)) => *oid,
+                    None => continue,
+                },
+                None if p.variadic && !array && position + 1 >= most => {
+                    let of = p.each.last()?.1;
+                    crate::pg_params::array_element_oid(i32::try_from(of).ok()?)?.into()
+                }
+                None => p.each.get(position)?.1,
+            };
+            if oid == 0 || found.is_some_and(|f| f != oid) {
+                return None;
+            }
+            found = Some(oid);
+        }
+        found
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
@@ -933,7 +1042,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
             }
             "BEGIN" if upper.starts_with("BEGIN ATOMIC") => {
                 let inner = tail["BEGIN ATOMIC".len()..].trim();
-                let inner = inner.strip_suffix("END").or_else(|| inner.strip_suffix("end")).unwrap_or(inner);
+                let end = inner.len().checked_sub(3).filter(|&at| inner.get(at..).is_some_and(|word| word.eq_ignore_ascii_case("END")));
+                let inner = &inner[..end.unwrap_or(inner.len())];
                 body = Some(inner.trim().to_string());
                 language.get_or_insert_with(|| "sql".to_string());
                 tail = "";
@@ -1012,8 +1122,6 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         let mut given = list.modes.iter().map(|mode| *mode != 'o');
         arg_types.retain(|_| given.next().unwrap_or(true));
     }
-    // (A PL/pgSQL body keeps its first line end: an error tells its line.)
-    let body = if language == "plpgsql" { body } else { body.trim().to_string() };
     let routine = Routine {
         name,
         kind,
@@ -1026,7 +1134,12 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         return_type,
         returns_set,
         language,
-        body,
+        around: {
+            let from = body.len() - body.trim_start().len();
+            let to = body.trim_end().len().max(from);
+            (body[..from].to_string(), body[to..].to_string())
+        },
+        body: body.trim().to_string(),
         strict,
         volatility,
         types: std::sync::Arc::default(),
@@ -1140,6 +1253,8 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             // `Routine::kind_code`.
             let code = text(1);
             let (attributes, modes) = code.get(1..).unwrap_or_default().split_once('#').unwrap_or((code.get(1..).unwrap_or_default(), ""));
+            let (attributes, around) = attributes.split_once('~').unwrap_or((attributes, ""));
+            let (before, after) = around.split_once('|').unwrap_or_default();
             // Stored with their lengths up to 1.2.9.
             let mut settings = split_joined(&text(6)).into_iter();
             let language = settings.next().unwrap_or_default();
@@ -1164,6 +1279,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 return_type: declared(text(4)),
                 returns_set: flag(5),
                 body: text(7),
+                around: (spaces_of(before), spaces_of(after)),
                 language,
                 types: std::sync::Arc::default(),
                 settings: settings.collect(),
@@ -1468,12 +1584,15 @@ async fn refresh(database: &Arc<Database>, within: Option<TxId>) {
         return;
     }
     // Those of the names there are, without the ones dropped since.
-    let mut oids: std::collections::HashMap<&str, Vec<i64>> = Default::default();
+    let mut there: std::collections::HashMap<&str, (Vec<i64>, Vec<CallParameters>)> = Default::default();
     for routine in &all {
-        oids.entry(&routine.name).or_default().push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+        let (oids, parameters) = there.entry(&routine.name).or_default();
+        oids.push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+        parameters.push(CallParameters::of(routine));
     }
-    for (name, oids) in oids {
+    for (name, (oids, parameters)) in there {
         registry.oids.insert(name.to_string(), oids);
+        registry.parameters.insert(name.to_string(), parameters);
     }
     super::stored_calls::install(database, all);
     if first {
@@ -1605,8 +1724,13 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
             Some(e) => format!("BEGIN RETURN {e}; END"),
             None => return,
         },
-        // (On the body's first line: an error tells the line it is on.)
-        _ if qualified || shared => format!("#variable_conflict error {}", routine.body),
+        _ if qualified || shared => {
+            // (Its line is one of those before the body: an error counts them.)
+            if let Some(line) = routine.around.0.find('\n') {
+                routine.around.0.remove(line);
+            }
+            format!("#variable_conflict error\n{}", routine.body)
+        }
         _ => return,
     };
 }
@@ -2030,7 +2154,7 @@ impl RunCall {
         let mut list = Vec::with_capacity(rows.columns.len());
         for (n, (name, ty)) in rows.columns.iter().enumerate() {
             let value = match json {
-                Some(_) if read => format!("e.value #>> '{{c{n}}}'"),
+                Some(_) if read => format!("__e.value #>> '{{c{n}}}'"),
                 Some(Some(value)) => crate::auth::quote(value),
                 _ => "NULL".to_string(),
             };
@@ -2042,12 +2166,13 @@ impl RunCall {
             list.push(format!("{value} AS {}", quote_ident(name)));
         }
         if self.ordinality {
-            list.push(if read { "e.n AS ordinality" } else { "CAST(NULL AS bigint) AS ordinality" }.to_string());
+            list.push(if read { "__e.n AS ordinality" } else { "CAST(NULL AS bigint) AS ordinality" }.to_string());
         }
+        // (`__e`: an argument in `kept` reads the statement's own `e`.)
         let from = match json {
             Some(json) if read => {
                 let json = kept.map_or_else(|| crate::auth::quote(json.as_deref().unwrap_or("[]")), str::to_string);
-                let named = if self.ordinality { "WITH ORDINALITY AS e(value, n)" } else { "AS e(value)" };
+                let named = if self.ordinality { "WITH ORDINALITY AS __e(value, n)" } else { "AS __e(value)" };
                 format!(" FROM jsonb_array_elements(CAST(({json}) AS jsonb)) {named}")
             }
             _ => String::new(),
@@ -2232,11 +2357,14 @@ pub(crate) async fn runs_by_value(
     let known = |n: &str| database.functions.names.contains_key(n);
     let mut asked: Vec<(String, usize)> = Vec::new();
     let mut out = Vec::new();
-    for call in calls_in(sql, &known) {
-        let of = (call.name, call.args.len());
+    let calls = calls_in(sql, &known);
+    for call in &calls {
+        let of = (call.name.clone(), call.args.len());
         if asked.contains(&of) {
             continue;
         }
+        let by_column =
+            calls.iter().any(|c| c.name == of.0 && c.args.len() == of.1 && !c.args.iter().all(|a| is_constant(a)));
         let found = load_to_call(database, &of.0, tx).await.map_err(|e| ("XX000", e))?;
         let routine = found.into_iter().find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == of.1);
         asked.push(of);
@@ -2248,7 +2376,11 @@ pub(crate) async fn runs_by_value(
         if gives_rows || routine.return_type == "trigger" {
             continue;
         }
-        let Some(run) = Box::pin(super::run_form::for_rows(database, &routine, tx)).await? else { continue };
+        let run = match Box::pin(super::run_form::for_rows(database, &routine, tx)).await? {
+            None if by_column => super::run_form::of_a_with(database, &routine, false)?,
+            run => run,
+        };
+        let Some(run) = run else { continue };
         if let Some(role) = role {
             let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
             if !crate::core::rql::privileges::may_execute(acl.as_slice(), role, &format!("@function:{}", routine.name)) {
@@ -2497,9 +2629,15 @@ fn shown_arguments(routine: &Routine, args: &[String]) -> Result<Vec<String>, Re
         .collect()
 }
 
-/// The first call in `sql` of a PL/pgSQL function that gives rows, in a
-/// `FROM` list and with an argument that reads a column. `role` is asked for
-/// EXECUTE when given.
+/// Whether the byte `at` of `sql` is within parentheses.
+fn is_inside(sql: &str, at: usize) -> bool {
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(sql);
+    crate::core::rql::lock_set::depth_at(&toks, spans.partition_point(|span| span.start < at)) > 0
+}
+
+/// The first call in `sql` of a PL/pgSQL function that gives rows, or of an
+/// SQL one that is run as such, in a `FROM` list and with an argument that
+/// reads a column. `role` is asked for EXECUTE when given.
 pub async fn call_by_row(
     database: &Arc<Database>,
     sql: &str,
@@ -2522,13 +2660,20 @@ pub async fn call_by_row(
         let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(routine) = routines
             .into_iter()
-            .find(|r| r.kind == RoutineKind::Function && r.language == "plpgsql" && r.arg_types.len() == call.args.len())
+            .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
         else {
             continue;
         };
         if !routine.may_give_rows() {
             continue;
         }
+        let routine = match routine.language.as_str() {
+            "plpgsql" => routine,
+            _ => match super::run_form::of_a_with(database, &routine, is_inside(&plain, call.span.start))? {
+                Some(run) => run,
+                None => continue,
+            },
+        };
         let Some((rows, list)) = rows_and_list(database, &routine, &plain, &call, item.aliased)? else { continue };
         // (A single value is not kept with the rows of others.)
         if rows.shape == RowsShape::Value {
@@ -3183,7 +3328,7 @@ fn null_test(routine: &Routine, args: &[String]) -> Result<Option<String>, Refus
 /// stand.
 fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Result<String, Refusal> {
     let Some(columns) = routine.table_columns()? else { return Ok(body) };
-    let selects = ["SELECT", "VALUES"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
+    let selects = ["SELECT", "VALUES", "WITH"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
     if !selects {
         return Ok(body);
     }
@@ -3348,7 +3493,7 @@ fn js_value(routine: &Routine, args: &[String]) -> Result<String, Refusal> {
 /// A call of a `LANGUAGE javascript` function. As a value: the call, cast
 /// to the return type. In a `FROM` list: one row of that value, or for a
 /// set the elements of the array it returns,
-/// `(SELECT … FROM jsonb_array_elements(…) AS e(value))`: a `RETURNS TABLE
+/// `(SELECT … FROM jsonb_array_elements(…) AS __e(value))`: a `RETURNS TABLE
 /// (…)` or `SETOF <table>` row read from an object by its columns' names, a
 /// `SETOF <type>` row the element itself.
 fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
@@ -3393,18 +3538,18 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
                     let path = crate::auth::quote(&format!("{{{}}}", name.replace('\\', "\\\\").replace('"', "\\\"")));
                     // A document column keeps its document; any other is
                     // read from the member's text.
-                    let member = format!("e.value {} {path}", if is_document(ty) { "#>" } else { "#>>" });
+                    let member = format!("__e.value {} {path}", if is_document(ty) { "#>" } else { "#>>" });
                     Ok(format!("{} AS {}", cast(&member, ty)?, quote_ident(name)))
                 })
                 .collect::<Result<_, Refusal>>()?;
-            format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))", list.join(", "))
+            format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS __e(value))", list.join(", "))
         }
         None => {
             let elements =
                 if is_document(&routine.return_type) { "jsonb_array_elements" } else { "jsonb_array_elements_text" };
             format!(
-                "(SELECT {} AS {column} FROM {elements}(CAST(({call}) AS jsonb)) AS e(value))",
-                cast("e.value", &routine.return_type)?
+                "(SELECT {} AS {column} FROM {elements}(CAST(({call}) AS jsonb)) AS __e(value))",
+                cast("__e.value", &routine.return_type)?
             )
         }
     };

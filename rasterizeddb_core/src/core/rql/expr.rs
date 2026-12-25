@@ -5513,6 +5513,24 @@ pub(crate) fn under_utc(expr: Expr) -> Expr {
     }
 }
 
+/// `expr`, an `UPDATE`'s, evaluated over the row as the statement leaves it
+/// and not as it was.
+pub(crate) fn over_new_row(expr: Expr) -> Expr {
+    match crate::core::rql::pg_functions::more::find("__RDB_OF_NEW_ROW", 1) {
+        Some(Ok(index)) => Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), vec![expr]),
+        _ => expr,
+    }
+}
+
+/// What [`over_new_row`] was given; `None` for any other expression.
+pub(crate) fn of_new_row(expr: &Expr) -> Option<&Expr> {
+    let Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) = expr else { return None };
+    if !crate::core::rql::pg_functions::more::is_of_new_row(*index) {
+        return None;
+    }
+    args.first()
+}
+
 /// The column and the list of `__rdb_in_keys(column, n)`
 /// (`rql::key_set`), while the list is held; `None` for anything else.
 pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<crate::core::rql::key_set::KeySet>)> {

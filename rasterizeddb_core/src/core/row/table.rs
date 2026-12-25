@@ -9563,6 +9563,34 @@ impl<S: StorageIO> Table<S> {
         image
     }
 
+    /// `row` with what `row_write` has of its columns `assigned`.
+    fn as_assigned(&self, row: &Row, row_write: &RowWrite, assigned: impl Iterator<Item = u32>) -> Row {
+        let mut image = row.clone();
+        let mut put = |c: &ColumnWritePayload, column_type: DbType| {
+            match image.columns.iter_mut().find(|cell| cell.schema_id == c.write_order) {
+                Some(cell) => {
+                    cell.data = c.data.clone();
+                    cell.column_type = column_type;
+                }
+                None => image.columns.push(crate::core::row::row::Column { schema_id: c.write_order, data: c.data.clone(), column_type }),
+            }
+        };
+        let written = |of: u64| row_write.columns_writing_data.iter().find(|c| u64::from(c.write_order) == of);
+        for write_order in assigned {
+            let Some(payload) = written(u64::from(write_order)) else { continue };
+            let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.write_order as u32 == write_order);
+            let flag = field
+                .and_then(|f| crate::core::rql::nullable::flag_field(&f.name, &self.schema.fields))
+                .and_then(|flag| written(flag.write_order));
+            let is_null = flag.is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()));
+            put(payload, if is_null { DbType::NULL } else { payload.column_type.clone() });
+            if let Some(flag) = flag {
+                put(flag, flag.column_type.clone());
+            }
+        }
+        image
+    }
+
     /// Whether an `UPDATE` as `tx` that assigns this column-only table
     /// `updates` and `expressions` may change the rows of its row groups from
     /// group to group (`store::regroup`): where nobody is to be told of each
@@ -9656,6 +9684,17 @@ impl<S: StorageIO> Table<S> {
             // the stored value, as PostgreSQL's assignment does: `numeric
             // field overflow`.
             let fields = self.schema.fields.as_slice();
+            // A generated column that reads what `nextval` or `random()` gave
+            // for this row: computed from the value stored, they gave it once.
+            let after;
+            let (expression, row) = match crate::core::rql::expr::of_new_row(expression) {
+                Some(inner) => {
+                    let plain = expressions.iter().filter(|(_, e)| crate::core::rql::expr::of_new_row(e).is_none()).map(|(wo, _)| *wo);
+                    after = self.as_assigned(row, row_write, updates.iter().map(|u| u.write_order).chain(plain));
+                    (inner, &after)
+                }
+                None => (expression, row),
+            };
             // An unwind out of the expression is its error too: past this
             // loop nothing would give the storage transaction up, and the
             // log could not be checkpointed again.

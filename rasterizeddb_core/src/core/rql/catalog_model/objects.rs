@@ -154,6 +154,19 @@ impl UserTypes {
         }
     }
 
+    /// The default `written` of a column or parameter of the type `oid`, when
+    /// it is a label cast to the text an enum's is kept as (`'ok'::text`), as
+    /// it was given: PostgreSQL refuses a text for one, in a dump too.
+    fn labelled(&self, written: &str, oid: i64) -> Option<String> {
+        let e = self.enums.iter().find(|e| e.oid() == oid || e.oid() + 1 == oid)?;
+        let array = if e.oid() == oid { "" } else { "[]" };
+        let end = crate::core::sql_scan::string_literal_end(written.as_bytes(), 0, false);
+        let mut casts = written.starts_with('\'').then(|| written[end..].split("::"))?;
+        let text = |cast: &str| matches!(cast.trim().to_ascii_lowercase().as_str(), "text" | "text[]");
+        (casts.next()?.trim().is_empty() && casts.next().is_some_and(text) && casts.all(text))
+            .then(|| format!("{}::{}{array}", &written[..end], user_types::display_name(&e.name)))
+    }
+
     /// Gives each of a table's columns that is of an enum or a domain that
     /// type, off the check that keeps it to it.
     pub(crate) fn apply(&self, schema: &TableSchema, columns: &mut [Column]) {
@@ -168,6 +181,9 @@ impl UserTypes {
                 c.type_oid = e.oid() + i64::from(array);
                 c.typmod = -1;
                 (c.len, c.collation) = self.storage(c.type_oid);
+                if let Some(label) = c.default.as_deref().filter(|_| c.generated.is_empty()).and_then(|d| self.labelled(d, c.type_oid)) {
+                    c.default = Some(label);
+                }
                 continue;
             }
             let Some(rest) = check.name.strip_prefix(domains::CONSTRAINT_PREFIX) else { continue };
@@ -664,7 +680,7 @@ pub(super) async fn procs(
             };
             let first = r.arg_types.len().saturating_sub(r.arg_defaults.len());
             let shown: Vec<String> =
-                r.arg_defaults.iter().zip(r.arg_types.iter().skip(first)).map(|(d, ty)| shown_default(d, &types.printed(ty))).collect();
+                r.arg_defaults.iter().zip(r.arg_types.iter().skip(first)).map(|(d, ty)| types.labelled(d, types.oid_named(ty)).unwrap_or_else(|| shown_default(d, &types.printed(ty)))).collect();
             let list = |with_defaults: bool| {
                 let mut given = 0;
                 let mut out = Vec::with_capacity(every.len());
@@ -750,7 +766,7 @@ pub(super) async fn procs(
                 table_columns,
                 returns_set: r.returns_set || lower.starts_with("table(") && !record,
                 language: r.language.clone(),
-                body: r.body.clone(),
+                body: r.source(),
                 strict: r.strict,
                 volatility: r.volatility,
                 settings: r.settings,

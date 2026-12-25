@@ -119,13 +119,19 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     if put_in && !routine.runs_under_settings() && !calls_past_temporaries(database, routine) && !calls_one_that_is_run(database, routine, tx).await? {
         return Ok(None);
     }
+    as_run(database, routine, returned).map(Some)
+}
+
+/// The PL/pgSQL body that does what `routine` does; `returned` what the one
+/// `RETURN` of a PL/pgSQL body gives.
+fn as_run(database: &Database, routine: &Routine, returned: Option<String>) -> Result<Routine, Refusal> {
     if let Some(refusal) = mismatch(routine) {
         return Err(refusal);
     }
     if let Some(expression) = returned {
         // (Not the form of one `RETURN`, which is put in and never run.)
         let body = format!("BEGIN NULL; RETURN {expression}; END");
-        return Ok(Some(Routine { body, ..routine.clone() }));
+        return Ok(Routine { body, around: Default::default(), ..routine.clone() });
     }
     // Each statement is run as a text, its parameters by position: a name in
     // it is a column's, and none of PL/pgSQL's own.
@@ -162,7 +168,26 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     // The outputs are what the last statement gives, and no variables.
     let output = |mode: char| if matches!(mode, 'o' | 'b') { 'r' } else { mode };
     let declared = routine.declared.iter().map(|p| functions::Declared { mode: output(p.mode), ..p.clone() }).collect();
-    Ok(Some(Routine { body, arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
+    Ok(Routine { body, around: Default::default(), arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() })
+}
+
+/// The PL/pgSQL body that runs `routine`, an SQL function of one query with a
+/// `WITH`, where an argument of its call reads a column: put into the
+/// statement, its items would read a row they cannot see. `None` for any
+/// other, for one whose items read no parameter, and for one with no `WITH
+/// RECURSIVE` where the call is not `inside` a query of the statement's: a
+/// `LATERAL` item reads that.
+pub(super) fn of_a_with(database: &Database, routine: &Routine, inside: bool) -> Result<Option<Routine>, Refusal> {
+    let body = after_leading_comments(&routine.body).trim_start();
+    if routine.language != "sql" || !starts_with_keyword(body, "WITH") || !is_one_query(body) {
+        return Ok(None);
+    }
+    let items = &body[..crate::core::rql::join::find_keyword(body, "SELECT", 0).unwrap_or(body.len())];
+    if functions::substitute(items, routine, &vec!["NULL".to_string(); routine.arg_types.len()])? == items {
+        return Ok(None);
+    }
+    let recursive = starts_with_keyword(body["WITH".len()..].trim_start(), "RECURSIVE");
+    if recursive || inside { as_run(database, routine, None).map(Some) } else { Ok(None) }
 }
 
 /// The PL/pgSQL body that runs `routine` for the rows of a statement that

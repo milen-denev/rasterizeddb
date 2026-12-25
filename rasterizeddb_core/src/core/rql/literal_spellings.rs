@@ -1,7 +1,8 @@
 //! Constants PostgreSQL's lexer takes in more than one spelling, written in
 //! the one the readers here know: `0x1F`, `0o17`, `0b101` and `1_000` as
-//! decimal numbers, `U&'\0041'` as `'A'`, and a string directly before a
-//! word (`string_agg(b, ','ORDER BY id)`) with a space between the two.
+//! decimal numbers, `U&'\0041'` as `'A'`, and a string or a closing
+//! parenthesis directly before a word (`string_agg(b, ','ORDER BY id)`,
+//! `id = (SELECT 1)ORDER BY id`) with a space between the two.
 
 use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_quoted};
 use crate::core::value_codec::quote_sql;
@@ -10,11 +11,16 @@ use crate::core::value_codec::quote_sql;
 fn may_have_one(sql: &str) -> bool {
     let b = sql.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(b' ');
-    strings_glued(b)
+    memchr::memchr_iter(b')', b).any(|i| starts_word(at(i + 1)))
+        || strings_glued(b)
         || memchr::memchr_iter(b'&', b).any(|i| matches!(at(i + 1), b'"' | b'\'') && i > 0 && matches!(b[i - 1], b'u' | b'U'))
         || memchr::memchr_iter(b'_', b).any(|i| at(i + 1).is_ascii_digit() && i > 0 && b[i - 1].is_ascii_digit())
         || memchr::memchr_iter(b'0', b)
             .any(|i| matches!(at(i + 1), b'x' | b'X' | b'o' | b'O' | b'b' | b'B') && (i == 0 || !is_identifier_byte(b[i - 1])))
+}
+
+fn starts_word(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
 }
 
 /// Whether a string may have a word directly after it. Where a string may
@@ -66,6 +72,9 @@ pub fn rewrite(sql: &str) -> Result<Option<String>, String> {
         }
         if !is_identifier_byte(b[i]) {
             i += 1;
+            if b[i - 1] == b')' && b.get(i).is_some_and(|&next| starts_word(next)) {
+                put(i, i, " ");
+            }
             continue;
         }
         // One word, or a number with its point and exponent's sign.
@@ -187,6 +196,7 @@ mod tests {
     #[test]
     fn other_spellings_of_a_constant_are_written_plainly() {
         for (sql, want) in [
+            ("SELECT (1)as a, count(*)FROM t WHERE ')x' = (SELECT 1)order by 1", "SELECT (1) as a, count(*) FROM t WHERE ')x' = (SELECT 1) order by 1"),
             ("SELECT 0x1F, 0b101, 0o17, 1_000, 0X_ff", "SELECT 31, 5, 15, 1000, 255"),
             ("SELECT 1_0.2_5, 1_0e2", "SELECT 10.25, 10e2"),
             ("SELECT U&'\\0041b', U&'!0041' UESCAPE '!' x", "SELECT 'Ab', 'A' x"),

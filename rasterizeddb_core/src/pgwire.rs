@@ -333,6 +333,8 @@ mod j3_routine_tests;
 #[cfg(test)]
 mod k1_function_tests;
 #[cfg(test)]
+mod m1_feature_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
@@ -6566,6 +6568,8 @@ where
         };
         // A write of a view, whose table has the columns' types.
         let through_view = Box::pin(view_writes::described(database, &domain_free)).await;
+        // The functions read, whose parameters are types of the statement's.
+        Box::pin(crate::core::rql::functions::may_call_a_routine(database, read)).await;
         let reported = param_infer::infer(database, through_view.as_deref().unwrap_or(&domain_free), &param_oids, &scratch);
         // The domains' catalogue may have gone unread for it.
         if let Some(reason) = crate::core::cancel::tripped() {
@@ -21457,13 +21461,19 @@ where
 ///
 /// A `;` inside a string literal, a quoted identifier, or a comment is text,
 /// not a separator. Fragments that hold nothing but comments or whitespace are
-/// dropped rather than sent on to be rejected.
+/// dropped rather than sent on to be rejected. So is one of the body `BEGIN
+/// ATOMIC …; END` of a `CREATE FUNCTION`: apart, its `END` ended the
+/// session's transaction.
 pub(crate) fn split_statements(query: &str) -> Vec<String> {
     let bytes = query.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let atomic = crate::core::sql_scan::contains_ignore_ascii_case(query, b"atomic");
+    // The word before, where a body is looked for, and how many `END`s one is
+    // from its own.
+    let (mut before, mut open) = ("", 0usize);
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -21491,16 +21501,30 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                 }
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+                i = crate::core::sql_scan::block_comment_end(bytes, i);
             }
-            b';' => {
+            b';' if open == 0 => {
                 out.push(query[start..i].to_string());
                 i += 1;
                 start = i;
+                before = "";
+            }
+            _ if atomic && crate::core::sql_scan::is_identifier_byte(c) => {
+                let word = i;
+                while i < bytes.len() && crate::core::sql_scan::is_identifier_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = &query[word..i];
+                let is = |other: &str| word.eq_ignore_ascii_case(other);
+                if open > 0 {
+                    open = if is("CASE") { open + 1 } else if is("END") { open - 1 } else { open };
+                } else if is("ATOMIC")
+                    && before.eq_ignore_ascii_case("BEGIN")
+                    && crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(&query[start..]).trim_start(), "CREATE")
+                {
+                    open = 1;
+                }
+                before = word;
             }
             _ => i += 1,
         }

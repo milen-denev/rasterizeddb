@@ -1026,6 +1026,13 @@ fn pg_default(expression: &str) -> String {
     out
 }
 
+/// [`pg_default`], with the database's own types under their schema.
+fn typed_default(dm: &DumpModel, expression: &str) -> String {
+    let enums = &dm.model.types.enums;
+    let text = pg_default(expression);
+    if enums.is_empty() { text } else { crate::core::rql::user_types::qualify_types(&text, enums) }
+}
+
 /// A foreign key's definition with its referenced table schema-qualified.
 fn qualified_references(definition: &str, table: &str) -> String {
     let upper = definition.to_ascii_uppercase();
@@ -1179,7 +1186,7 @@ fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow, with_defaults: 
         let mut one = format!("{}{name}{ty}", catalog_model::mode_word(*mode, procedure));
         if given(*mode) {
             if let Some(default) = at.checked_sub(first).and_then(|n| p.defaults.get(n)).filter(|_| with_defaults) {
-                one.push_str(&format!(" DEFAULT {}", qualify_routines(&pg_default(default), &functions)));
+                one.push_str(&format!(" DEFAULT {}", qualify_routines(&typed_default(dm, default), &functions)));
             }
             at += 1;
         }
@@ -1346,14 +1353,14 @@ fn attrdef_oid(rel: &Rel, column: &str) -> i64 {
 }
 
 /// The defaults `pg_attrdef` holds for `rel`: (attnum, column name, text).
-fn defaults_of(rel: &Rel) -> Vec<(i64, &str, String)> {
+fn defaults_of<'a>(dm: &DumpModel, rel: &'a Rel) -> Vec<(i64, &'a str, String)> {
     if !matches!(rel.kind, "r" | "p" | "v") {
         return Vec::new();
     }
     rel.columns
         .iter()
         .filter(|c| c.identity.is_empty())
-        .filter_map(|c| c.default.as_ref().map(|d| (c.attnum, c.name.as_str(), pg_default(d))))
+        .filter_map(|c| c.default.as_ref().map(|d| (c.attnum, c.name.as_str(), typed_default(dm, d))))
         .collect()
 }
 
@@ -1760,7 +1767,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
         }
         Kind::Defaults => {
             for rel in listed(dm, &listed_oids(sql)) {
-                for (attnum, column, text) in defaults_of(rel) {
+                for (attnum, column, text) in defaults_of(dm, rel) {
                     rows.push(vec![
                         ("tableoid", s(PG_ATTRDEF)),
                         ("oid", s(attrdef_oid(rel, column))),
@@ -1867,7 +1874,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 }
             }
             for rel in &dm.model.rels {
-                for (_, column, text) in defaults_of(rel) {
+                for (_, column, text) in defaults_of(dm, rel) {
                     for name in crate::core::rql::sequence_catalog::named_in(&text) {
                         if let Some(seq) = dm.rel_named(&unqualified(&name)).filter(|r| r.kind == "S") {
                             deps.push((PG_ATTRDEF, attrdef_oid(rel, column), PG_CLASS, seq.oid, "n"));

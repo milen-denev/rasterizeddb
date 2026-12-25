@@ -3499,6 +3499,19 @@ mod tests {
         assert_eq!(create, "CREATE TABLE x (xmin BIGINT)");
     }
 
+    /// The `VALUES` is a `SELECT` by the time the casts are read
+    /// (`set_branches::values_as_selects`): `psql`'s `\d t` needs both.
+    #[test]
+    fn the_ancestors_of_a_table_are_the_table_in_either_spelling() {
+        let psql = "SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('16384')\n                      UNION ALL VALUES ('16384'::regclass)) AND contype = 'f'";
+        let read = crate::core::rql::set_branches::values_as_selects(psql).unwrap();
+        for sql in [psql, &read] {
+            let out = rewrite_reg_casts(sql);
+            assert!(out.contains("confrelid IN (") && out.contains("16384"), "{out}");
+            assert!(!out.contains("pg_partition_ancestors") && !out.contains("SELECT 16384"), "{out}");
+        }
+    }
+
     /// Catches the label `__regclass_name` a client reading by name misses.
     #[test]
     fn a_regclass_item_keeps_its_columns_name() {
