@@ -835,11 +835,11 @@ async fn forget_owner(db: &Arc<Database>, relation: &str) {
     crate::core::rql::privileges::delete_where(db, &which, None).await.unwrap();
 }
 
-/// The retention job goes on for a view whose owner may no longer read what
-/// its query does, and keeps the rows the view has.
+/// The retention job leaves a partition whose rows a view has not taken,
+/// while the view's owner may not read what its query does.
 #[cfg(feature = "columnar")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retention_goes_on_for_a_view_its_owner_may_not_fill() {
+async fn retention_waits_for_a_view_its_owner_may_not_fill() {
     let (db, mut s) = unguarded().await;
     act_as(&mut s, Some("ra"));
     ok(&db, &mut s, "CREATE FUNCTION weight() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
@@ -854,11 +854,14 @@ async fn retention_goes_on_for_a_view_its_owner_may_not_fill() {
     ok(&db, &mut s, "INSERT INTO hits VALUES ('2026-01-05 11:00:00+00', 2), (now(), 5)").await;
     ok(&db, &mut s, "ALTER TABLE hits SET (retention = '1 day')").await;
     super::declared_partition_statements::analytics::pass_now(&db).await;
-    assert_eq!(column(&db, &mut s, "SELECT n FROM hits").await, ["5"], "the old partition is dropped");
+    assert_eq!(column(&db, &mut s, "SELECT n FROM hits ORDER BY n").await, ["1", "2", "5"], "the old partition waits");
     act_as(&mut s, Some("ra"));
     ok(&db, &mut s, "CREATE OR REPLACE FUNCTION weight() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
     ok(&db, &mut s, "REFRESH MATERIALIZED VIEW mine").await;
-    assert_eq!(column(&db, &mut s, "SELECT c FROM mine ORDER BY d").await, ["1", "5"], "what was kept, and nothing of the other table");
+    act_as(&mut s, None);
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM hits").await, ["5"], "the old partition is dropped");
+    assert_eq!(column(&db, &mut s, "SELECT c FROM mine ORDER BY d").await, ["2", "5"], "all of it was taken, and nothing of the other table");
 }
 
 /// A partition the analytics job makes for a row takes its DEFAULTs and its

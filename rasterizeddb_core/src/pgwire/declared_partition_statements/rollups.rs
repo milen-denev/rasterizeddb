@@ -210,14 +210,6 @@ async fn ask(database: &Arc<Database>, state: &mut SessionState, rollup: &Rollup
     }
 }
 
-/// Whether the owner of `view` may read what `rollup` does.
-async fn may_fill(database: &Arc<Database>, own: &mut Own, view: &str, rollup: &Rollup) -> Result<(), Failure> {
-    let was = policy_paths::enter_view_owner(database, &mut own.state, view).await.map_err(refused)?;
-    let asked = ask(database, &mut own.state, rollup).await;
-    policy_paths::leave_owner(&mut own.state, was);
-    asked.map(|_| ())
-}
-
 /// Aggregates partition `name` into the store of `view` ([`insert`]): read
 /// with the rights of the view's owner, asked now, and written as the
 /// engine's.
@@ -264,21 +256,15 @@ pub(super) async fn keep(
     own.run("BEGIN").await?;
     own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
     for (view, r, held) in rollups {
-        // Not read again for an owner its policies hold (`refresh`), or who
-        // may not read it: what the store has of it stays as it is.
-        let why = match *held {
-            true => Some("row-level security holds its owner".to_string()),
-            false => match may_fill(database, own, view, r).await {
-                Ok(()) => None,
-                Err((code, message)) if code == "42501" && !message.contains("could not be read") => Some(message),
-                Err(e) => return Err(e),
-            },
-        };
-        if let Some(why) = why {
-            log::warn!("analytics: \"{view}\" was not brought up to date with {name} before its retention: {why}");
+        // Not read again for an owner its policies hold (`refresh`): what
+        // the store has of it stays as it is.
+        if *held {
+            log::warn!("analytics: \"{view}\" was not brought up to date with {name} before its retention: row-level security holds its owner");
             own.run(&format!("UPDATE {} SET kept = true WHERE part = {from} AND NOT kept", quote_ident(&r.store))).await?;
             continue;
         }
+        // (An owner who may no longer read it ends this: the partition is
+        // not dropped with rows the view has not taken.)
         own.run(&forget(r, from)).await?;
         fill(database, own, view, r, name, from, true).await?;
     }
