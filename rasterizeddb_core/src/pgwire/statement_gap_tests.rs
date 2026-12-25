@@ -379,3 +379,18 @@ async fn the_bounds_of_a_tsrange_are_timestamps() {
     ])
     .await;
 }
+
+/// Breaks when a `to_reg…` of an oid is NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_to_reg_of_a_number_is_what_has_the_oid() {
+    in_order(&[
+        ("SELECT to_regclass('1259'), to_regproc('1299'), to_regprocedure('1299'), to_regtype('23')", "pg_class|now|now()|integer"),
+        ("SELECT to_regclass('999999'), to_regproc('88888888'), to_regprocedure('88888888')", "999999|88888888|88888888"),
+        ("SELECT to_regclass('-'), to_regproc('-'), to_regprocedure('-'), to_regtype('-')", "-|-|-|-"),
+        ("SELECT to_regclass('1259')::oid, to_regclass('-')::oid, to_regproc('1299')::oid, to_regprocedure('-')::oid", "1259|0|1299|0"),
+        ("SELECT to_regclass('99999999999'), to_regproc('99999999999')", "NULL|NULL"),
+        ("SELECT pg_blocking_pids(NULL), pg_blocking_pids(0)", "NULL|{}"),
+        ("SELECT pg_safe_snapshot_blocking_pids(NULL), pg_safe_snapshot_blocking_pids(0)", "NULL|{}"),
+    ])
+    .await;
+}

@@ -2453,7 +2453,7 @@ sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 alias (`FROM t AS x(a, b)`), a `WITH` query's or a function's, `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
-and `to_regtype`, `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
+and `to_regtype` (an oid is given back as the name it has, `-` as itself), `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
 query, `pg_get_viewdef`, and a set operation whose branches are in
 parentheses (with correlated subqueries or `EXISTS` in them, as a group
 `(a UNION b) INTERSECT c`, as a CTE's body, a derived table or an `INSERT`'s
