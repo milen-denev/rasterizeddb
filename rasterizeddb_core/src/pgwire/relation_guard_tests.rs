@@ -677,12 +677,26 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
     ok(&db, &mut holder, &format!("LOCK TABLE {K}, {K}_child IN ACCESS EXCLUSIVE MODE")).await;
     act_as(&mut s, Some("worker"));
     ok(&db, &mut s, "SET lock_timeout = 2000").await;
+    ok(&db, &mut s, &format!("PREPARE again AS SELECT id FROM mine WHERE id IN (SELECT id FROM {K})")).await;
     // (A wait for the holder would end as 55P03.)
     for sql in [
         format!("LOCK TABLE {K} IN SHARE MODE"),
         format!("LOCK TABLE {K} IN ACCESS SHARE MODE NOWAIT"),
         format!("SELECT m.id FROM mine m JOIN {K} k ON k.id = m.id"),
         format!("SELECT id FROM mine WHERE id IN (SELECT id FROM {K})"),
+        format!("SELECT (SELECT max(n) FROM {K})"),
+        format!("WITH w AS (SELECT id FROM {K}) SELECT * FROM w"),
+        format!("SELECT * FROM (SELECT id FROM {K}) d"),
+        format!("SELECT id FROM mine UNION ALL SELECT id FROM {K}"),
+        format!("EXPLAIN ANALYZE SELECT id FROM mine WHERE id IN (SELECT id FROM {K})"),
+        "EXECUTE again".to_string(),
+        format!("INSERT INTO {K} VALUES (3, 30)"),
+        format!("INSERT INTO mine SELECT id + 100, n FROM {K}"),
+        format!("UPDATE {K} SET n = 11 WHERE id = 1"),
+        format!("UPDATE mine SET n = h.n FROM {K} h WHERE h.id = mine.id"),
+        format!("UPDATE mine SET n = 0 WHERE id IN (SELECT id FROM {K})"),
+        format!("DELETE FROM mine USING {K} h WHERE h.id = mine.id"),
+        format!("DELETE FROM mine WHERE id IN (SELECT id FROM {K})"),
     ] {
         ok(&db, &mut s, "BEGIN").await;
         let e = refused(&db, &mut s, &sql).await;
