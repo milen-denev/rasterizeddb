@@ -164,6 +164,66 @@ impl UserTypes {
             .then(|| format!("{}::{}{array}", &written[..end], user_types::display_name(&e.name)))
     }
 
+    /// A domain's default, as [`Self::constant_shown`] prints one.
+    pub(crate) fn domain_default(&self, d: &Domain) -> Option<String> {
+        let written = d.default.as_ref()?;
+        Some(self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone()))
+    }
+
+    /// The default `written` of a column of the type `oid` as PostgreSQL's
+    /// deparser prints a constant: a string with the column's type, which a
+    /// dump and an ORM's scaffolding read it by. `None` for any other
+    /// expression, which is shown as it was written.
+    pub(crate) fn constant_shown(&self, written: &str, oid: i64) -> Option<String> {
+        let text = crate::core::rql::column_default::peel_enclosing_parens(written);
+        let oid = self.domain(oid).map_or(oid, |d| self.base_of(d).0);
+        if crate::core::rql::expr::is_one_literal(text) {
+            let inner = &text[1..text.len() - 1];
+            if matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700)
+                && inner.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && inner.parse::<f64>().is_ok()
+            {
+                return Some(inner.to_string());
+            }
+            if oid == 16 {
+                match inner.trim().to_ascii_lowercase().as_str() {
+                    "t" | "true" => return Some("true".to_string()),
+                    "f" | "false" => return Some("false".to_string()),
+                    _ => {}
+                }
+            }
+            let ty = match oid {
+                // `character` and `bit` alone are of one character or bit.
+                1042 => "bpchar".to_string(),
+                1560 => "\"bit\"".to_string(),
+                _ => self.display(oid).or_else(|| type_display(oid))?,
+            };
+            return Some(format!("{text}::{ty}"));
+        }
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.starts_with(|c: char| c.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            let negative = digits.len() < text.len();
+            let whole = !digits.contains('.');
+            // A leading zero is dropped, as the number is what is kept.
+            let number = if whole { text.parse::<i128>().ok()?.to_string() } else { text.to_string() };
+            let ty = match number.parse::<i64>() {
+                _ if !whole => "numeric",
+                Ok(n) if i32::try_from(n).is_ok() => "integer",
+                Ok(_) => "bigint",
+                Err(_) => "numeric",
+            };
+            let bare = !negative && (ty == "integer" || !whole);
+            return Some(if bare { number } else { format!("'{number}'::{ty}") });
+        }
+        let word = text.to_ascii_uppercase();
+        match word.as_str() {
+            "TRUE" | "FALSE" => Some(word.to_ascii_lowercase()),
+            "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_USER" | "SESSION_USER"
+            | "CURRENT_ROLE" => Some(word),
+            _ => None,
+        }
+    }
+
     /// Gives each of a table's columns that is of an enum or a domain that
     /// type, off the check that keeps it to it.
     pub(crate) fn apply(&self, schema: &TableSchema, columns: &mut [Column]) {
@@ -281,6 +341,11 @@ impl UserTypes {
 pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Column> {
     let mut columns = table_columns(schema);
     types.apply(schema, &mut columns);
+    for c in columns.iter_mut().filter(|c| c.generated.is_empty()) {
+        if let Some(shown) = c.default.as_deref().and_then(|d| types.constant_shown(d, c.type_oid)) {
+            c.default = Some(shown);
+        }
+    }
     columns
 }
 
@@ -342,7 +407,7 @@ pub(crate) async fn view_columns_in(
                     typmod: ty.pg_typmod() as i64,
                     len,
                     not_null: false,
-                    default: default.map(|(_, value)| value.clone()),
+                    default: default.map(|(_, value)| types.constant_shown(value, oid).unwrap_or_else(|| value.clone())),
                     identity: "",
                     generated: "",
                     collation,

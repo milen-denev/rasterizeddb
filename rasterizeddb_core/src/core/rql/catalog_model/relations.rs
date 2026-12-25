@@ -714,7 +714,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     ("domain_catalog", database()),
                     ("domain_schema", public()),
                     ("domain_name", t(&d.name)),
-                    ("domain_default", d.default.as_ref().map_or(V::N, t)),
+                    ("domain_default", model.types.domain_default(d).map_or(V::N, V::T)),
                     ("udt_catalog", database()),
                     ("dtd_identifier", t("1")),
                 ]);
