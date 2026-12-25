@@ -948,15 +948,16 @@ where
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
+            // (Its own name: a temporary table may hide it.)
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
         if let Some(rollup) = &view.rollup {
             let was = std::mem::replace(&mut state.system_catalog, true);
-            let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
+            let dropped = run_resolved_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
@@ -1054,7 +1055,11 @@ where
     };
     let mut ran = Ok(Ok(String::new()));
     for sql in statements.iter().filter(|_| failure.is_none()) {
+        // Its names are the permanent relations', whatever temporary table of
+        // the session has one of them.
+        state.names_resolved = true;
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }
@@ -1127,7 +1132,7 @@ where
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }

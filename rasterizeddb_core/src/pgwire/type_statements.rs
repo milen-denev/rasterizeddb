@@ -674,7 +674,7 @@ async fn rows_hold(
     for (table, column) in held {
         let test = crate::core::rql::domains::value_as(expr, &quote_ident(column));
         let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
-        match view_statements::run_internal(database, state, &probe).await? {
+        match view_statements::run_resolved(database, state, &probe).await? {
             Ok(tag) if tag != "SELECT 0" => {
                 return Ok(Err((
                     "23514",
@@ -872,7 +872,7 @@ async fn alter_domain(
             }
             for (table, column) in &held {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
-                match view_statements::run_internal(database, state, &probe).await? {
+                match view_statements::run_resolved(database, state, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
                         return Ok(Err(("23502", format!("column \"{column}\" of table \"{table}\" contains null values"))));
                     }

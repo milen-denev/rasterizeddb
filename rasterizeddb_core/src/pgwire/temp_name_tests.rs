@@ -135,6 +135,39 @@ async fn a_types_change_finds_the_temporary_table() {
     ok(&db, &mut a, "DROP TYPE mood CASCADE").await;
     assert!(send(&db, &mut a, "SELECT m FROM t").await.is_err(), "the column outlived its type");
     assert_eq!(pg_rows(&db, &mut a, "SELECT x FROM public.t").await[0][0].as_deref(), Some("kept"));
+    // The rows a new check is held to are the domain's own, not those of the
+    // temporary table that hides them.
+    ok(&db, &mut a, "CREATE TABLE h (id INT, s small)").await;
+    ok(&db, &mut a, "INSERT INTO h VALUES (1, NULL), (2, 9)").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE h (id INT, s INT)").await;
+    ok(&db, &mut a, "INSERT INTO h VALUES (1, 1)").await;
+    ok(&db, &mut a, "ALTER DOMAIN small ADD CONSTRAINT low CHECK (VALUE < 5) NOT VALID").await;
+    for (sql, code) in [("ALTER DOMAIN small VALIDATE CONSTRAINT low", "C23514"), ("ALTER DOMAIN small SET NOT NULL", "C23502")] {
+        let refused = send(&db, &mut a, sql).await.expect_err(sql);
+        assert!(refused.contains(code), "{sql}: {refused}");
+    }
+}
+
+/// `REFRESH` read and wrote the session's temporary tables of the names, and
+/// a `CASCADE` dropped one in the materialized view's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_materialized_view_is_not_the_temporary_table_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "temp_materialized").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TABLE b (id INT)").await;
+    ok(&db, &mut a, "INSERT INTO b VALUES (1)").await;
+    ok(&db, &mut a, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM b").await;
+    ok(&db, &mut a, "INSERT INTO b VALUES (2)").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE b (id INT)").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE mv (id INT)").await;
+    ok(&db, &mut a, "INSERT INTO mv VALUES (7)").await;
+    ok(&db, &mut a, "REFRESH MATERIALIZED VIEW public.mv").await;
+    assert_eq!(count(&db, &mut a, "public.mv").await, "2");
+    assert_eq!(count(&db, &mut a, "mv").await, "1");
+    ok(&db, &mut a, "DROP TABLE public.b CASCADE").await;
+    assert_eq!(count(&db, &mut a, "mv").await, "1");
+    assert!(send(&db, &mut a, "SELECT id FROM public.mv").await.is_err(), "the materialized view is still there");
 }
 
 /// `mood[]`, a column's type, was taken for a quoted name with punctuation.
