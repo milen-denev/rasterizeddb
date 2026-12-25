@@ -2201,7 +2201,8 @@ pub(crate) fn row_value_at(inner: &str) -> Option<(usize, String)> {
 /// a subquery) has a clause of its own, which names nothing outside it.
 ///
 /// `Ok(None)` when there is none; 42704's message for an `OVER` naming a
-/// window the clause does not define.
+/// window the clause does not define, and a 42P20 (which it leads with) for
+/// one defined twice or extended with what it has.
 pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
     if !contains_ignore_ascii_case(sql, b"over") {
         return Ok(None);
@@ -2303,8 +2304,10 @@ fn outer_named_windows(sql: &str, most: usize) -> Result<Option<String>, String>
         }
         let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows, most.saturating_sub(held))?;
         held += spec.len();
-        // The first of a name counts.
-        windows.entry(name).or_insert(spec);
+        if windows.contains_key(&name) {
+            return Err(format!("42P20: window \"{name}\" is already defined"));
+        }
+        windows.insert(name, spec);
     }
     let body = if at == sql.len() {
         sql.to_string()
@@ -2382,7 +2385,19 @@ fn expand_window_spec(spec: &str, windows: &HashMap<String, String>, room: usize
         Some(base) => {
             crate::core::cancel::text_read(base.len());
             crate::core::stack_limit::must_fit_text(room, base.len() + spec.len());
-            Ok(format!("{} {}", base, spec[name_len..].trim()).trim().to_string())
+            let more = spec[name_len..].trim();
+            let has = |text: &str, word: &str| crate::core::rql::join::find_keyword(text, word, 0).is_some();
+            if has(more, "PARTITION") {
+                return Err(format!("42P20: cannot override PARTITION BY clause of window \"{first}\""));
+            }
+            if has(more, "ORDER") && has(base, "ORDER") {
+                return Err(format!("42P20: cannot override ORDER BY clause of window \"{first}\""));
+            }
+            if ["ROWS", "RANGE", "GROUPS"].iter().any(|w| has(base, w)) && ["PRECEDING", "FOLLOWING", "CURRENT"].iter().any(|w| has(base, w)) {
+                let hint = if more.is_empty() { " (HINT: Omit the parentheses in this OVER clause.)" } else { "" };
+                return Err(format!("42P20: cannot copy window \"{first}\" because it has a frame clause{hint}"));
+            }
+            Ok(format!("{base} {more}").trim().to_string())
         }
         None => Err(format!("window \"{first}\" does not exist")),
     }
@@ -11848,9 +11863,25 @@ mod spaced_identifier_tests {
         assert_eq!(constant_order_terms("SELECT 1 AS x, a AS x, b FROM t ORDER BY x, b").as_deref(), Some("SELECT 1 AS x, a AS x, b FROM t ORDER BY b"));
         assert_eq!(constant_order_terms("SELECT a AS x, 1 AS x, b FROM t ORDER BY x, b"), None);
         assert_eq!(constant_order_terms("SELECT a, 1, b FROM t ORDER BY 2, b").as_deref(), Some("SELECT a, 1, b FROM t ORDER BY b"));
+    }
+
+    #[test]
+    fn a_window_is_defined_once_and_extended_by_what_it_has_not() {
+        for (over, defined, refusal) in [
+            ("OVER w", "w AS (ORDER BY b), w AS (ORDER BY c)", "42P20: window \"w\" is already defined"),
+            ("OVER (w PARTITION BY a)", "w AS (ORDER BY b)", "42P20: cannot override PARTITION BY clause of window \"w\""),
+            ("OVER (w ORDER BY a)", "w AS (ORDER BY b)", "42P20: cannot override ORDER BY clause of window \"w\""),
+            (
+                "OVER (w)",
+                "w AS (ORDER BY b ROWS 1 PRECEDING)",
+                "42P20: cannot copy window \"w\" because it has a frame clause (HINT: Omit the parentheses in this OVER clause.)",
+            ),
+        ] {
+            assert_eq!(named_windows(&format!("SELECT sum(a) {over} FROM t WINDOW {defined}")).unwrap_err(), refusal);
+        }
         assert_eq!(
-            named_windows("SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY b), w AS (ORDER BY c)").unwrap().as_deref(),
-            Some("SELECT sum(a) OVER (ORDER BY b) FROM t ")
+            named_windows("SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY b ROWS 1 PRECEDING)").unwrap().as_deref(),
+            Some("SELECT sum(a) OVER (ORDER BY b ROWS 1 PRECEDING) FROM t ")
         );
     }
 }

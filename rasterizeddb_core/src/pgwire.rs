@@ -10923,7 +10923,18 @@ where
     let subject = undefined_names::subject(message).or_else(|| undefined_names::subject(whole));
     let diagnosed = subject.filter(|_| !raised).and_then(|function| {
         let database = state.catalog.get(&state.database_name)?;
-        undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
+        undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table)).or_else(|| {
+            // A statement it does not read (a `WITH`, an `EXECUTE`).
+            let function = function.filter(|f| !f.builtin && !database.functions.may_hold(&f.name))?;
+            undefined_names::undefined_call(&state.error_text, &function.name, false)
+        })
+    });
+    // `FROM f(1)`, read as a relation `f`.
+    let diagnosed = diagnosed.or_else(|| {
+        let name = message.strip_prefix("relation \"")?.strip_suffix("\" does not exist")?;
+        let database = state.catalog.get(&state.database_name).filter(|_| !raised && sqlstate == "42P01")?;
+        let none = !undefined_names::is_postgres_function(name) && !database.functions.may_hold(name);
+        none.then(|| undefined_names::undefined_call(&state.error_text, name, true)).flatten()
     });
     // An aggregate or a window function where none may stand.
     let diagnosed = diagnosed.or_else(|| {
@@ -10939,6 +10950,18 @@ where
         None => (sqlstate, message),
     };
     let message = error_position::plain_words(message);
+    // A procedure called as a function is: 42809.
+    let procedure = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "42883" && !raised && crate::core::rql::functions::has_functions(&database) => {
+            let tx = state.current_tx();
+            Box::pin(crate::core::rql::functions::procedure_as_function(&database, message, tx)).await
+        }
+        _ => None,
+    };
+    let (sqlstate, message) = match &procedure {
+        Some(worded) => ("42809", worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = (!raised && matches!(sqlstate, "42703" | "42601"))
         .then(|| cursors::no_cursor(state, &state.error_text))
@@ -11051,6 +11074,8 @@ where
 pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'a str {
     if sqlstate != "42601" {
         sqlstate
+    } else if let Some(own) = leading_code(message) {
+        own
     } else if crate::core::rql::expr::is_input_error(message) {
         // A constant that is not a value of the type it meets (`n = 'q'`):
         // 22P02, or 22003 past the type's range, as PostgreSQL's input.
@@ -14884,7 +14909,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // A `WINDOW` clause's names written into each `OVER`
     // (`sql_scan::named_windows`).
-    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42704", e))? {
+    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| (if e.starts_with("42P20: ") { "42P20" } else { "42704" }, e))? {
         stmt = Cow::Owned(text);
     }
     // Unquoted names folded to lowercase, as PostgreSQL's lexer folds them,
@@ -20307,6 +20332,32 @@ pub(crate) fn without_code<'m>(message: &'m str, sqlstate: &str) -> &'m str {
     }
 }
 
+/// The code a message leads with (`42P20: …`), one this server gives.
+fn leading_code(message: &str) -> Option<&'static str> {
+    // Without regard to case: `sqlstate_in` hands this its message
+    // lowercased (`blank_client_texts`), and a code with a letter in it
+    // (`0A000`, `XX001`, `RDB02`) matched nothing then, so every encrypted
+    // column refusal, tampered chain and stale shard map reached the client
+    // as XX000. The vaults' own codes are here too (an unknown key 42704, an
+    // existing one 42710, a bad argument 22023, …), which matched no phrase.
+    for code in [
+        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "22004", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
+        "22016", "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",
+    ] {
+        // (Said first by the statement a subquery runs as.)
+        let message = message.trim_start_matches("subquery failed: ");
+        if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
+            && message[code.len()..].starts_with(':')
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
 pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let raw = message.to_ascii_lowercase();
     // Matched outside quoted text: a message quotes the value or statement
@@ -20344,26 +20395,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // Ledger tables and vaults (`ledger_hooks`) lead with theirs too: a
     // retention lock or hold (55000), a policy that does not verify (XX001),
     // a clause that does not parse (42601).
-    // Without regard to case: `sqlstate_in` hands this its message
-    // lowercased (`blank_client_texts`), and a code with a letter in it
-    // (`0A000`, `XX001`, `RDB02`) matched nothing then, so every encrypted
-    // column refusal, tampered chain and stale shard map reached the client
-    // as XX000. The vaults' own codes are here too (an unknown key 42704, an
-    // existing one 42710, a bad argument 22023, …), which matched no phrase.
-    for code in [
-        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "22004", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
-        "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
-        "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",
-    ] {
-        // (Said first by the statement a subquery runs as.)
-        let message = message.trim_start_matches("subquery failed: ");
-        if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
-            && message[code.len()..].starts_with(':')
-        {
-            return code;
-        }
+    if let Some(code) = leading_code(message) {
+        return code;
     }
     #[cfg(feature = "sharding")]
     if one_shard::is_refusal(message) {
@@ -21177,7 +21210,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "55000"
     } else if has("setval: value") && has("is out of bounds for sequence") {
         "22003"
-    } else if has("both default and identity specified") || has("drop identity instead") {
+    } else if has("both default and identity specified") || has("both identity and generation expression") || has("drop identity instead") {
         // PostgreSQL's codes for an identity declaration it refuses.
         "42601"
     } else if has("identity column type must be") {

@@ -623,6 +623,8 @@ fn counted_by(name: &str, group: &str) -> Result<Option<String>, Failure> {
     let sql = format!("ALTER SEQUENCE {} {}", quote_ident(name), options.join(" "));
     match parse_sequence_statement(&sql) {
         Some(Ok(SequenceStatement::Alter { options, .. })) if beyond_a_counter(&options) != SequenceOptions::default() => {
+            // Refused before the table is made.
+            crate::core::rql::sequence_catalog::definition_of(name, &options)?;
             // What a new sequence has where nothing is said, which an
             // `ALTER` would leave as it was.
             let down = options.increment.is_some_and(|by| by < 0);

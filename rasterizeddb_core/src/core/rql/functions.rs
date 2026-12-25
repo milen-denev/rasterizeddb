@@ -4389,8 +4389,24 @@ fn called(kind: RoutineKind, name: &str, found: &[Routine], args: &[String], var
     match fits.pop() {
         Some(fit) if fits.is_empty() => Ok((fit.routine.clone(), fit.args)),
         Some(_) => Err(("42725", format!("{} {name}({}) is not unique", kind.noun(), types()))),
-        None => Err(("42883", format!("{} {name}({}) does not exist", kind.noun(), types()))),
+        None => {
+            let other = found.iter().filter(|r| r.kind != kind).any(|r| matches!(fitted(r, &by_place, &by_name, variadic), Ok(Some(_))));
+            Err(match (other, kind) {
+                (true, RoutineKind::Procedure) => ("42809", format!("{name}({}) is not a procedure (HINT: To call a function, use SELECT.)", types())),
+                _ => ("42883", format!("{} {name}({}) does not exist", kind.noun(), types())),
+            })
+        }
     }
+}
+
+/// PostgreSQL's refusal (42809) in place of `message`, that a function called
+/// does not exist, where it is a procedure of the name.
+pub async fn procedure_as_function(database: &Arc<Database>, message: &str, tx: Option<TxId>) -> Option<String> {
+    let call = message.strip_prefix("function ")?.strip_suffix(" does not exist").filter(|call| call.ends_with(')'))?;
+    let name = call.split('(').next()?;
+    let found = load(database, Some(name), tx).await.ok()?;
+    (!found.is_empty() && found.iter().all(|r| r.kind == RoutineKind::Procedure))
+        .then(|| format!("{call} is a procedure (HINT: To call a procedure, use CALL.)"))
 }
 
 /// The query a `CALL` of a procedure with `OUT` or `INOUT` parameters is

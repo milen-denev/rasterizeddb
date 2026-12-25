@@ -249,6 +249,16 @@ pub(super) fn subject(message: &str) -> Option<Option<NamedFunction>> {
     if let Some(name) = message.strip_prefix("function '").and_then(|r| r.strip_suffix("' is not supported yet")) {
         return named(name, None).filter(|f| f.as_ref().is_some_and(|f| !f.builtin));
     }
+    // (After what its reader said: `ORDER BY term 'f(a)' … could not be read as
+    // an expression: function 'f' is not supported yet`, `trailing text after
+    // 'f(1)'`.)
+    let last = message.strip_suffix("' is not supported yet").and_then(|m| m.rsplit_once(": function '")).map(|(_, name)| name);
+    let before = message.strip_prefix("trailing text after '").and_then(|m| m.split_once('(')).map(|(name, _)| name);
+    if let Some(name) = last.or(before).filter(|name| !name.is_empty() && name.bytes().all(is_identifier_byte))
+        && !is_postgres_function(&name.to_ascii_lowercase())
+    {
+        return named(name, None);
+    }
     if let Some((name, rest)) = message.split_once(" takes exactly ") {
         let arity = match rest {
             "one argument" => 1,
@@ -354,6 +364,26 @@ pub(super) fn diagnose(
     }
 }
 
+/// PostgreSQL's refusal of the first call of `name`, a function there is none
+/// of, in a statement [`diagnose`] does not read; `in_from`: of one that stands
+/// where a relation does. An argument that is a column has no type here, and
+/// the message names the function alone.
+pub(super) fn undefined_call(sql: &str, name: &str, in_from: bool) -> Option<(&'static str, String)> {
+    let toks = tokens(sql)?;
+    let open = (1..toks.len()).find(|&i| {
+        toks[i].text == "("
+            && matches!(toks[i - 1].kind, Kind::Word | Kind::Quoted)
+            && toks[i - 1].text == name
+            && (!in_from || i.checked_sub(2).is_some_and(|k| ["from", "join", "lateral"].iter().any(|w| toks[k].is_word(w))))
+    })?;
+    let reader = Reader { toks: &toks, report: true, function: None, columns_of: &|_: &str| None };
+    let close = reader.close_of(open)?;
+    match reader.undefined_function(name, open, close, &[]) {
+        Stop::Undefined(code, message) => Some((code, message)),
+        Stop::Unsure => None,
+    }
+}
+
 /// What [`foresee`] asks of the database.
 pub(super) struct Known<'a> {
     /// A table's columns, as [`diagnose`] takes them.
@@ -400,6 +430,16 @@ pub(super) fn foresee(sql: &str, known: &Known<'_>) -> Option<(&'static str, Str
         }
         if !(known.relation)(&reference.name) {
             return Some(("42P01", format!("relation \"{}\" does not exist", reference.name)));
+        }
+    }
+    // A function in `FROM`, of no name there is.
+    if !writes {
+        let missing = toks.windows(3).find_map(|t| {
+            let called = t[1].is_name() && t[2].text == "(" && ["from", "join", "lateral"].iter().any(|w| t[0].is_word(w));
+            (called && !is_postgres_function(&t[1].text) && !(known.function)(&t[1].text)).then_some(t[1].text.as_str())
+        });
+        if let Some(name) = missing.filter(|name| !(known.relation)(name)) {
+            return undefined_call(sql, name, true);
         }
     }
     if writes && let Some(missing) = unknown_target_column(&toks, verb, known.columns_of) {
@@ -1227,6 +1267,7 @@ mod tests {
             ("UPDATE fx f SET a = 1, nosuch = 2 WHERE id = 1", "42703 column \"nosuch\" of relation \"fx\" does not exist"),
             ("DELETE FROM fx WHERE fx.nosuch = 1", "42703 column fx.nosuch does not exist"),
             ("SELECT nofn(id) FROM fx", "42883 function nofn(integer) does not exist"),
+            ("SELECT * FROM nofn(1, 'x')", "42883 function nofn(integer, unknown) does not exist"),
         ] {
             assert_eq!(seen(sql).as_deref(), Some(want), "{sql}");
         }
