@@ -172,6 +172,11 @@ async fn an_upsert_of_documents() {
         ),
         ("select id, t, b, n from j where id in (1, 2, 4) order by id", &["1,{\"c\":  1},{\"a\": 1, \"c\": 1},6", "2,NULL,{\"a\": 2},8", "4,[4],[4],8"]),
         ("select t, b, n from j where id = 3", &["3,[{}, 3],10"]),
+        (
+            "!insert into j values (1,'{\"q\": 7}','{\"q\": 7}',0),(2,null,null,0) on conflict (id) do update set b = excluded.b - 'q', n = coalesce((excluded.b ->> 'q')::int, -1) where excluded.t is null or excluded.t ->> 'q' = '7'",
+            &[],
+        ),
+        ("select id, b, n from j where id < 3 order by id", &["1,{},7", "2,NULL,-1"]),
     ])
     .await;
 }

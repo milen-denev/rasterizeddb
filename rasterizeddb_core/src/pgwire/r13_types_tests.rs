@@ -67,6 +67,8 @@ async fn a_query_s_character_is_compared_as_one() {
         "insert into t1 values (1,'ab','ab','ab'),(2,'ab ','q','ab '),(3,'ab   ','ab','ab   '),(4,null,null,null),(5,'q','q','q')",
     ], &[
         ("select id from t1 where v = (select 'ab '::char(5)) order by id", "1 / 2 / 3"),
+        ("select id from t1 where v in (select 'ab '::char(5)) order by id", "1 / 2 / 3"),
+        ("select id from t1 where v in (select v from t1 where id = 2) order by id", "2"),
         ("select id from t1 where v = (select c from t1 where id = 1) order by id", "1 / 2 / 3"),
         ("select id from t1 where t = (select c from t1 where id = 1) order by id", "1"),
         ("select id from t1 where (select max(c) from t1 where id < 2) = v order by id", "1 / 2 / 3"),
@@ -264,7 +266,9 @@ async fn a_partition_of_every_key_type_has_a_default() {
         ("create table qn (k numeric, v int) partition by range (k)", ""),
         ("create table qn1 partition of qn for values from (1) to (2.50)", ""),
         ("create table qnd partition of qn default", ""),
-        ("insert into qn values (1.0, 1), (2.49, 2), (2.5, 3), (null, 4), ('nan', 5), (-7, 6)", ""),
+        // (Above every number in PostgreSQL; no numeric here holds it.)
+        ("insert into qn values ('nan', 5)", "!0A000 numeric NaN and infinity are not supported"),
+        ("insert into qn values (1.0, 1), (2.49, 2), (2.5, 3), (null, 4), (99, 5), (-7, 6)", ""),
         ("select tableoid::regclass, v from qn order by v", "qn1|1 / qn1|2 / qnd|3 / qnd|4 / qnd|5 / qnd|6"),
         ("select v from qn where k = 2.500", "3"),
         ("select v from qn where k > 2 order by v", "2 / 3 / 5"),

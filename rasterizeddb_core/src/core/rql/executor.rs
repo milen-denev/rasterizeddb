@@ -994,6 +994,7 @@ fn character_scalar<'a>(
             return None;
         }
         let declared = crate::core::rql::cte::declared_item_fields_among(inner, database, &[]).into_iter().next().flatten();
+        let written = || crate::core::rql::set_ops::branch_bpchar_widths(inner, database).into_iter().next().flatten();
         let length = match (&cell.column_type, declared) {
             (DbType::BPCHAR(n), _) => u32::from(*n),
             (_, Some(field)) => match field.text_typmod() {
@@ -1005,15 +1006,22 @@ fn character_scalar<'a>(
                 .iter()
                 .any(|word| contains_ignore_ascii_case(inner, word)) =>
             {
-                match described_columns(inner, database).await.first() {
-                    Some((_, DbType::BPCHAR(n))) => u32::from(*n),
-                    _ => return None,
+                match written() {
+                    Some(n) => n,
+                    None => match described_columns(inner, database).await.first() {
+                        Some((_, DbType::BPCHAR(n))) => u32::from(*n),
+                        _ => return None,
+                    },
                 }
             }
             _ => return None,
         };
         let text = std::str::from_utf8(cell.data.into_slice()).ok()?;
-        let text = crate::core::value_codec::quote_sql(text.trim_end_matches(' '));
+        let text = text.trim_end_matches(' ');
+        // (One of no length by its own: an `IS DISTINCT FROM` counts the
+        // blanks beside a bare `bpchar`.)
+        let length = if length == 0 { text.chars().count() } else { length as usize };
+        let text = crate::core::value_codec::quote_sql(text);
         Some(if length == 0 { format!("{text}::bpchar") } else { format!("{text}::char({length})") })
     })
 }
@@ -4806,7 +4814,9 @@ pub async fn substitute_in_subqueries(
         // operand blank-padded, as PostgreSQL's `varchar = bpchar` resolves:
         // its trailing spaces are not part of it. As untyped literals they
         // were compared with it exactly, and `b IN (SELECT k …)` missed 'ab  '.
-        let operand = if exact { None } else { varying_in_operand(&current, &found, database) };
+        // (Those of a `character varying` keep theirs.)
+        let character = !exact && crate::core::rql::cte::character_columns(&found.inner_sql, database).first() == Some(&true);
+        let operand = if character { varying_in_operand(&current, &found, database) } else { None };
         current = format!(
             "{}{}{}",
             &current[..start],
@@ -16439,8 +16449,14 @@ async fn apply_conflict_update(
     // value when computed again here (a sequence's next number), so a
     // reference to one is refused by name.
     let mut inserted = inserted;
+    let mut documents: Vec<(String, &'static str)> = Vec::new();
     if let Some(table) = target.as_ref().clone() {
         let schema = &table.schema;
+        documents.extend(schema.fields.iter().filter(|f| !f.is_deleted).filter_map(|f| match f.literal_type() {
+            crate::core::db_type::DbType::JSONB | crate::core::db_type::DbType::JSON => Some((f.name.to_string(), "jsonb")),
+            crate::core::db_type::DbType::JSONTEXT => Some((f.name.to_string(), "json")),
+            _ => None,
+        }));
         for field in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
             if inserted.iter().any(|(name, _)| name.eq_ignore_ascii_case(&field.name)) {
                 continue;
@@ -16539,7 +16555,7 @@ async fn apply_conflict_update(
     let resolve = |text: &str| -> Result<String, String> {
         let text = crate::core::sql_scan::resolve_qualifiers(text, &allowed, "excluded", "EXCLUDED", &known)
             .map_err(|q| crate::core::sql_scan::missing_from_entry(&q))?;
-        let text = substitute_excluded(&text, &inserted)?;
+        let text = substitute_excluded(&text, &inserted, &documents)?;
         // A subquery is the UPDATE's to flatten, inside its attempt, as a
         // written UPDATE's is: folded here, `(SELECT max(n) FROM t) + 1`
         // lost its parentheses and read as a name ("is neither a column nor
@@ -16727,7 +16743,7 @@ fn conflict_update_refusal(
     let resolve = |text: &str| -> Result<String, Option<String>> {
         let text = crate::core::sql_scan::resolve_qualifiers(text, &allowed, "excluded", "EXCLUDED", &known)
             .map_err(|q| Some(crate::core::sql_scan::missing_from_entry(&q)))?;
-        substitute_excluded(&text, &inserted).map_err(|e| undefined(&e).then_some(e))
+        substitute_excluded(&text, &inserted, &[]).map_err(|e| undefined(&e).then_some(e))
     };
     let assignments = match resolve(&spec.assignments) {
         Ok(a) => a,
@@ -20226,7 +20242,11 @@ fn find_excluded_marker(text: &str) -> Option<usize> {
     None
 }
 
-fn substitute_excluded(text: &str, inserted: &[(String, String)]) -> Result<String, String> {
+/// `text` with each `EXCLUDED.<column>` as its value in `inserted`. One of
+/// `documents`, the columns of a document's type, is cast to it where more
+/// than a whole assignment reads it: as its bare text, `b || excluded.b` and
+/// `excluded.b ->> 'q'` were of a text.
+fn substitute_excluded(text: &str, inserted: &[(String, String)], documents: &[(String, &'static str)]) -> Result<String, String> {
     const MARKER: &str = "EXCLUDED.";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -20282,7 +20302,11 @@ fn substitute_excluded(text: &str, inserted: &[(String, String)]) -> Result<Stri
             rest = cut;
             continue;
         }
-        out.push_str(literal);
+        let whole = out.trim_end().ends_with('=') && (rest.trim_start().is_empty() || rest.trim_start().starts_with(','));
+        match documents.iter().find(|(name, _)| !whole && name.eq_ignore_ascii_case(column)) {
+            Some((_, ty)) => out.push_str(&format!("({})::{ty}", literal.trim())),
+            None => out.push_str(literal),
+        }
     }
 }
 

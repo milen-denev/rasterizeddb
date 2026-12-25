@@ -178,15 +178,37 @@ pub(super) fn is_about_functions(text: &str) -> bool {
         .any(|w| crate::core::sql_scan::starts_with_keyword(text, w))
 }
 
-/// `message` without the words of the reader that met the error, where what is
-/// left is PostgreSQL's whole message.
+/// `message` without the words of the reader that met the error, or the column
+/// a value was refused for, where what is left is PostgreSQL's whole message.
 pub(super) fn plain_words(message: &str) -> &str {
     let mut rest = message;
     while let Some(inner) = ["could not compile the query plan: ", "subquery failed: "].iter().find_map(|w| rest.strip_prefix(*w)) {
         rest = inner;
     }
+    if let Some(refused) = without_its_column(rest) {
+        return refused;
+    }
     let whole = rest.starts_with("operator does not exist: ") || (rest.starts_with("argument of ") && rest.contains(" must be type boolean, not type "));
     if whole { rest } else { message }
+}
+
+/// A value's refusal without the ` for column "a"` it ends in
+/// (`value_codec::refusal_for_column`); `None` for any other message, some of
+/// which PostgreSQL ends so too (`missing data for column "a"`).
+fn without_its_column(message: &str) -> Option<&str> {
+    const REFUSALS: [&str; 5] = [
+        "invalid input syntax for type ",
+        "date/time field value out of range: ",
+        "interval field value out of range: ",
+        "malformed array literal: ",
+        crate::core::value_codec::NUMERIC_SPECIAL_REFUSAL,
+    ];
+    let past_its_range = || message.starts_with(['"', 'v']) && message.contains("\" is out of range for type ");
+    if !message.ends_with('"') || !(REFUSALS.iter().any(|start| message.starts_with(start)) || past_its_range()) {
+        return None;
+    }
+    let at = message.rfind(" for column \"")?;
+    (at + " for column \"".len() + 1 < message.len()).then(|| &message[..at])
 }
 
 /// PostgreSQL's error for a cast, or a column, of `text` to a type there is
@@ -624,6 +646,15 @@ mod tests {
         assert_eq!(told("42883", "function f() does not exist", false).hint, None);
         assert_eq!(plain_words("could not compile the query plan: operator does not exist: integer = text"), "operator does not exist: integer = text");
         assert_eq!(plain_words("could not compile the query plan: x"), "could not compile the query plan: x");
+        for (message, plain) in [
+            ("invalid input syntax for type integer: \"x\" for column \"a\"", "invalid input syntax for type integer: \"x\""),
+            ("value \"99999\" is out of range for type smallint for column \"a\"", "value \"99999\" is out of range for type smallint"),
+            ("\"1e400\" is out of range for type double precision for column \"a\"", "\"1e400\" is out of range for type double precision"),
+            ("missing data for column \"a\"", "missing data for column \"a\""),
+            ("invalid input syntax for type integer: \"x\"", "invalid input syntax for type integer: \"x\""),
+        ] {
+            assert_eq!(plain_words(message), plain);
+        }
         assert_eq!(plain_words("subquery failed: argument of AND must be type boolean, not type integer"), "argument of AND must be type boolean, not type integer");
     }
 

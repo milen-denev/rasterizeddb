@@ -1313,7 +1313,8 @@ pub fn parse_time(text: &str) -> Option<i64> {
         // `1000`, `100000`, `10:00 PM`.
         None => crate::core::date_input::read_clock(text)?.0,
     };
-    (0..86_400_000_000).contains(&micros).then_some(micros)
+    // (`24:00` is a time of its own.)
+    (0..=86_400_000_000).contains(&micros).then_some(micros)
 }
 
 pub fn format_time(bytes: &[u8]) -> Option<String> {

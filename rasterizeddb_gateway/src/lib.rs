@@ -1296,7 +1296,7 @@ fn load_map(cfg: &Config) -> Result<(ShardMap, Option<String>), String> {
 
 /// The tests that start an embedded engine (one per process) take turns:
 /// held from before the engine starts until after it is dropped.
-#[cfg(all(test, feature = "firewall"))]
+#[cfg(test)]
 pub(crate) static ENGINE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn probe_shared(cfg: Config) -> Shared {

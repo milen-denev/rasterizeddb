@@ -104,7 +104,9 @@ async fn a_number_without_quotes_stays_a_count() {
     let db = db().await;
     let mut s = session(&db);
     let cases = [
-        ("CREATE TABLE cn (id int, ts timestamptz DEFAULT 1700000000000000)", Ok("")),
+        // (Of a default PostgreSQL's types hold, which no driver binds.)
+        ("CREATE TABLE cn (id int, ts timestamptz DEFAULT 1700000000000000)", Err("42804")),
+        ("CREATE TABLE cn (id int, ts timestamptz)", Ok("")),
         ("INSERT INTO cn (id) VALUES (1)", Ok("")),
         ("INSERT INTO cn VALUES (2, 1700000001000000)", Ok("")),
         ("UPDATE cn SET ts = 0 WHERE id = 1", Ok("")),

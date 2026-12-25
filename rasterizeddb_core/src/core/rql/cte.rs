@@ -3597,11 +3597,21 @@ fn declared_types_among(
 
 /// Whether each output column of `query`, by position, compares blank-padded
 /// with a `character(n)` value: a bare `character(n)` or `character
-/// varying` column, which PostgreSQL resolves to `bpchar` against one. Any
-/// other item — a text column, an expression, a column this cannot read —
-/// is text, which compares with `character(n)` exactly, trailing spaces
-/// kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '` for `'ab'`).
+/// varying` column, which PostgreSQL resolves to `bpchar` against one, or a
+/// value cast to `character(n)`. Any other item — a text column, a column
+/// this cannot read — is text, which compares with `character(n)` exactly,
+/// trailing spaces kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '`
+/// for `'ab'`).
 pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
+    columns_of_characters(query, database, true)
+}
+
+/// Whether each output column of `query`, by position, is a `character(n)`.
+pub(crate) fn character_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
+    columns_of_characters(query, database, false)
+}
+
+fn columns_of_characters(query: &str, database: &Arc<Database>, varying: bool) -> Vec<bool> {
     use crate::core::rql::type_modifier::TextTypmod;
     let Some(list) = select_list_of(query) else {
         return Vec::new();
@@ -3617,13 +3627,27 @@ pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec
         .take_while(|item| !(*item == "*" || item.ends_with(".*")))
         .map(|item| bare_column(split_alias(item).0).unwrap_or_default())
         .collect();
-    declared_fields_among(query, &labels, database, &[])
+    let fields = declared_fields_among(query, &labels, database, &[]);
+    // An expression's own length.
+    let computed = list.contains('(') || list.contains("::");
+    let written = if computed && fields.iter().any(Option::is_none) && crate::core::rql::join::split_union(query).is_none() {
+        crate::core::rql::set_ops::branch_bpchar_widths(query, database)
+    } else {
+        Vec::new()
+    };
+    fields
         .into_iter()
-        .map(|f| {
-            f.is_some_and(|f| {
+        .enumerate()
+        .map(|(at, f)| match f {
+            Some(f) => {
                 f.db_type == DbType::STRING
-                    && matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_) | TextTypmod::Varchar(_)))
-            })
+                    && match f.text_typmod() {
+                        Some(TextTypmod::Bpchar(_)) => true,
+                        Some(TextTypmod::Varchar(_)) => varying,
+                        _ => false,
+                    }
+            }
+            None => written.get(at).is_some_and(Option::is_some),
         })
         .collect()
 }

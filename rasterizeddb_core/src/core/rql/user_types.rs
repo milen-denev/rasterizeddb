@@ -931,9 +931,17 @@ pub(super) struct Relations {
     /// whether the column is an array of it.
     pub(super) tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
     pub(super) views: Vec<crate::core::rql::views::ViewDef>,
+    /// The session's temporary tables among them, each as `tables` has it
+    /// (`enum_order::temporary`), and the name it is kept under.
+    pub(super) temporary: Vec<(String, String)>,
 }
 
 impl Relations {
+    /// The name the table `name` is kept under.
+    pub(super) fn kept<'a>(&'a self, name: &'a str) -> &'a str {
+        self.temporary.iter().find(|(own, _)| own == name).map_or(name, |(_, real)| real.as_str())
+    }
+
     fn types(&self) -> Vec<String> {
         self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.as_ref().map(|(t, _)| t.clone()))).collect()
     }
@@ -999,7 +1007,11 @@ pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option
     // The temporary tables `sql` names, beside the relations of those names:
     // `public.t` and what a view reads are not the session's. Which is meant
     // is read where the name stands (`enum_order`).
-    let mut temporaries = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    let mut temporaries = TEMPORARIES
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| crate::core::rql::own_temporaries::all().map(|own| own.to_vec()))
+        .unwrap_or_default();
     temporaries.retain(|(name, _)| names.contains(name));
     let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
@@ -1026,8 +1038,8 @@ pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option
     // as the table declares none.
     names.retain(|name| !out.views.iter().any(|v| v.name == *name));
     // Each relation by the name it is asked for by, and its own.
-    let own = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real));
-    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(own).collect();
+    out.temporary = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real)).collect();
+    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(out.temporary.iter().cloned()).collect();
     for (name, real) in relations {
         let Some(view) = database.schema_view(&real) else { continue };
         let schema = view.schema();

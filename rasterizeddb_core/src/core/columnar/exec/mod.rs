@@ -18,6 +18,7 @@ pub mod expr;
 pub mod fallback;
 mod held;
 mod keys;
+mod patterns;
 pub mod plan;
 mod pool;
 pub mod room;
@@ -520,6 +521,9 @@ async fn answer_taken(
     // where the engine would read a row group for each.
     if !only && by_key_on() && by_key(database, &q) {
         return decline(sql, "its rows are found by a unique key, which the row executor reads by index");
+    }
+    if let Some(wrong) = patterns::refused(sql) {
+        return Some(Err(wrong));
     }
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
