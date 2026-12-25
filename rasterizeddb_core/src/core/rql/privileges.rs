@@ -1328,6 +1328,12 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
         return Ok(());
     }
     let all = load(database, tx).await?;
+    // What a table left behind is still told by its name.
+    let by = left_by(relation);
+    let left: Vec<AclRow> = all.iter().filter(|r| r.privilege == LEFT && r.grantor == by).cloned().collect();
+    for row in left {
+        put(database, &AclRow { grantor: left_by(to), ..row }, tx).await?;
+    }
     // One that was asked about is under a name with `__` too.
     let mark = to.starts_with("__") && !to.starts_with("__rdb_") && !open_to_all(&all, relation);
     let mut rows: Vec<AclRow> = all.into_iter().filter(|r| r.relation == relation && r.privilege != ASKED).collect();
@@ -1461,8 +1467,40 @@ pub async fn mark_asked(database: &Arc<Database>, relation: &str, by: &str, tx: 
 /// The marker row that a sequence `ADD COLUMN … SERIAL` made is still its
 /// table's owner's (the grantee) to alter and to drop, once the column or the
 /// table that read it is gone or renamed ([`left_to`]). Not an owner: the role may be
-/// dropped with the sequence there. Earlier releases pass over it.
+/// dropped with the sequence there. Its grantor is the table ([`left_by`]).
+/// It goes when the sequence is given an owner, and to the table's new one
+/// when that is given away. Earlier releases pass over it.
 pub const LEFT: &str = "LEFT";
+
+/// The grantor of a [`LEFT`] row of `table`'s: no role.
+pub fn left_by(table: &str) -> String {
+    format!("@table:{table}")
+}
+
+/// Before relation `name` is given an owner: who had it, as its owner or as
+/// one it was left to.
+pub async fn forget_owner(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    delete_where(database, &format!("relation = {} AND (privilege = 'OWNER' OR privilege = '{LEFT}')", crate::auth::quote(name)), tx).await
+}
+
+/// The [`LEFT`] rows of `rows` that `which` picks and are not `to`'s.
+pub fn left_rows(rows: &[AclRow], to: &str, which: impl Fn(&AclRow) -> bool) -> Vec<AclRow> {
+    rows.iter().filter(|r| r.privilege == LEFT && r.grantee != to && which(r)).cloned().collect()
+}
+
+/// Gives `to` the rows of [`left_rows`].
+pub async fn hand_over_left(database: &Arc<Database>, left: Vec<AclRow>, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for row in left {
+        let filter = format!(
+            "relation = {} AND grantee = {} AND privilege = '{LEFT}'",
+            crate::auth::quote(&row.relation),
+            crate::auth::quote(&row.grantee)
+        );
+        delete_where(database, &filter, tx).await?;
+        put(database, &AclRow { grantee: to.to_string(), ..row }, tx).await?;
+    }
+    Ok(())
+}
 
 /// Whether sequence `name`, which no column reads, was left to `role`.
 pub fn left_to(rows: &[AclRow], role: &str, name: &str) -> bool {

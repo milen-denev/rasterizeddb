@@ -308,11 +308,14 @@ pub(super) async fn leave_sequences(
         if !tables.iter().any(|n| n.eq_ignore_ascii_case(&table)) || privileges::owner_of(&rows, &def.name) == Some(owner) {
             continue;
         }
+        // (Not an earlier owner's of the table any more.)
+        let earlier = privileges::left_rows(&rows, owner, |r| r.relation == def.name);
+        privileges::hand_over_left(database, earlier, owner, tx).await?;
         let left = AclRow {
             relation: def.name,
             grantee: owner.to_string(),
             privilege: LEFT.to_string(),
-            grantor: owner.to_string(),
+            grantor: privileges::left_by(&table),
             grantable: false,
         };
         privileges::put(database, &left, tx).await?;

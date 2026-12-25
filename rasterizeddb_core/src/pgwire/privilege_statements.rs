@@ -719,8 +719,7 @@ where
                         return Err(fail("42501", format!("must be able to SET ROLE \"{owner}\"")));
                     }
                 }
-                let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&relation));
-                privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                privileges::forget_owner(database, &relation, tx).await.map_err(|e| fail("XX000", e))?;
                 let row = AclRow { relation, grantee: owner, privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                 let moved = row.relation.clone();
                 privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
@@ -754,8 +753,7 @@ where
                     sequences.dedup();
                     for sequence in sequences {
                         let sequence = sequence.to_lowercase();
-                        let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&sequence));
-                        privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                        privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail("XX000", e))?;
                         let row = AclRow {
                             relation: sequence,
                             grantee: row.grantee.clone(),
@@ -764,6 +762,12 @@ where
                             grantable: false,
                         };
                         privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                    }
+                    // What it left behind and its owner kept, too.
+                    if let Some(giver) = privileges::owner_of(&rows, &moved) {
+                        let by = privileges::left_by(&moved);
+                        let left = privileges::left_rows(&rows, &row.grantee, |r| r.grantor == by && r.grantee == giver);
+                        privileges::hand_over_left(database, left, &row.grantee, tx).await.map_err(|e| fail("XX000", e))?;
                     }
                 }
                 Ok(match broker_object {
@@ -786,9 +790,13 @@ where
                 }
                 let owned: Vec<AclRow> =
                     rows.iter().filter(|r| r.privilege == "OWNER" && from.contains(&r.grantee)).cloned().collect();
+                // What they were left, but for what is given an owner here.
+                let left = privileges::left_rows(&rows, &to, |r| {
+                    from.contains(&r.grantee) && !owned.iter().any(|o| o.relation == r.relation)
+                });
+                privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail("XX000", e))?;
                 for r in owned {
-                    let filter = format!("relation = {} AND privilege = 'OWNER'", crate::auth::quote(&r.relation));
-                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                    privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail("XX000", e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
                     privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
                 }

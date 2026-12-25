@@ -1886,6 +1886,46 @@ async fn the_sequence_an_added_serial_column_leaves_is_its_tables_owners() {
     }
 }
 
+/// It is no longer once the sequence is given an owner, and goes to the
+/// table's new owner with the table, renamed or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_left_behind_goes_to_its_new_owner() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    privileges::mark_current(&db, "boss").await.unwrap();
+    for (sequence, leave, give, bobs) in [
+        ("g1_s_seq", "ALTER TABLE g1 DROP COLUMN s", "ALTER SEQUENCE g1_s_seq OWNER TO boss", false),
+        ("g2_s_seq", "ALTER TABLE g2 DROP COLUMN s", "ALTER TABLE g2 OWNER TO bob", true),
+        ("g3_s_seq", "ALTER TABLE g3 RENAME TO g3_new", "ALTER TABLE g3_new OWNER TO bob", true),
+        ("g4_s_seq", "ALTER TABLE g4 DROP COLUMN s", "REASSIGN OWNED BY alice TO bob", true),
+    ] {
+        let table = &sequence[..2];
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN s SERIAL")).await;
+        ok(&db, &mut s, leave).await;
+        ok(&db, &mut s, &format!("ALTER SEQUENCE {sequence} RESTART WITH 5")).await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, give).await;
+        act_as(&mut s, Some("alice"));
+        for sql in [format!("ALTER SEQUENCE {sequence} RESTART WITH 1"), format!("DROP SEQUENCE {sequence}")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{give}: {sql}: {e}");
+        }
+        act_as(&mut s, Some("bob"));
+        match bobs {
+            true => {
+                ok(&db, &mut s, &format!("DROP SEQUENCE {sequence}")).await;
+            }
+            false => assert!(refused(&db, &mut s, &format!("DROP SEQUENCE {sequence}")).await.contains("42501")),
+        }
+    }
+}
+
 /// A sequence that is another's, which a column's default merely reads, is
 /// not the table's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
