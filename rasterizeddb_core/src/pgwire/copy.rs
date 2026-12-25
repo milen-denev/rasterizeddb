@@ -783,6 +783,27 @@ fn target_columns(
         .collect()
 }
 
+/// The refusal of a COPY into `table` by the rights of the session's role: it
+/// needs INSERT on the table, or on each column `named`, on every column when
+/// none is. One the role has no right to is refused whether it is there or
+/// not.
+async fn insert_refusal(database: &Arc<Database>, state: &SessionState, table: &str, named: &[String]) -> Option<Refusal> {
+    use crate::core::rql::views::quote_ident;
+    if state.principal.may_administer() {
+        return None;
+    }
+    // By the names they are kept by, where they are there.
+    let table = database.resolve_key(table).unwrap_or_else(|| table.to_string());
+    let kept: Vec<String> = target_columns(database, &table, &[]).unwrap_or_default().into_iter().map(|(name, _)| name).collect();
+    let columns: Vec<String> = match named {
+        [] => kept.iter().map(|c| quote_ident(c)).collect(),
+        named => named.iter().map(|n| quote_ident(kept.iter().find(|c| c.eq_ignore_ascii_case(n)).unwrap_or(n))).collect(),
+    };
+    let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
+    let insert = format!("INSERT INTO {}{list} VALUES (NULL)", quote_ident(&table));
+    Box::pin(super::privilege_statements::check(database, state, &insert)).await
+}
+
 /// Rows written per INSERT.
 const BATCH: usize = 500;
 
@@ -801,6 +822,11 @@ where
         return crdb_from(database, state, stream, &table).await;
     }
     let real = table.clone();
+    // INSERT is asked for before anything is told of the table: the rows'
+    // own statements ask again, and there may be none.
+    if let Some(refusal) = insert_refusal(database, state, &real, &copy.columns).await {
+        return Ok(Err(refusal));
+    }
     let columns = match target_columns(database, &real, &copy.columns) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),

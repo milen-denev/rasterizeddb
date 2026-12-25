@@ -819,3 +819,47 @@ async fn the_catalogues_describe_a_view_without_reading_rows() {
         }
     }
 }
+
+/// The error of `sql`, which must fail. Bounded: a `COPY … FROM STDIN` that
+/// is not refused waits for its rows.
+async fn refused_soon(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(60), refused(db, s, sql)).await.unwrap_or_else(|_| panic!("{sql}: not refused"))
+}
+
+/// `COPY … FROM` asks for INSERT before it tells anything of the table: with
+/// no rows to write, and of a column that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_asks_for_insert_before_it_answers() {
+    use super::engine_bug_tests::copy_in;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["none", "some", "whole"]).await;
+    for sql in [
+        "CREATE TABLE cpy (id INT, v TEXT)",
+        "CREATE TABLE cpy_p (id INT, v TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE cpy_p1 PARTITION OF cpy_p FOR VALUES FROM (0) TO (10)",
+        "GRANT INSERT (id) ON cpy TO some",
+        "GRANT INSERT ON cpy, cpy_p TO whole",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (role, statements) in [
+        ("none", &["COPY cpy FROM STDIN", "COPY cpy (v) FROM STDIN", "COPY cpy (nope) FROM STDIN", "COPY cpy_p FROM STDIN"][..]),
+        ("some", &["COPY cpy FROM STDIN", "COPY cpy (id, v) FROM STDIN", "COPY cpy (nope) FROM STDIN"][..]),
+    ] {
+        act_as(&mut s, Some(role));
+        for sql in statements {
+            let e = refused_soon(&db, &mut s, sql).await;
+            assert!(e.contains("42501") && !e.contains("nope"), "{role}: {sql}: {e}");
+        }
+    }
+    assert_eq!(copy_in(&db, &mut s, "cpy (id)", "1\n").await.as_deref(), Ok("COPY 1"));
+    act_as(&mut s, Some("whole"));
+    assert_eq!(copy_in(&db, &mut s, "cpy", "").await.as_deref(), Ok("COPY 0"));
+    assert_eq!(copy_in(&db, &mut s, "cpy", "2\tb\n").await.as_deref(), Ok("COPY 1"));
+    assert_eq!(copy_in(&db, &mut s, "cpy_p", "2\tb\n").await.as_deref(), Ok("COPY 1"));
+    let e = refused_soon(&db, &mut s, "COPY cpy (nope) FROM STDIN").await;
+    assert!(e.contains("42703"), "{e}");
+    let e = refused_soon(&db, &mut s, "COPY no_such FROM STDIN").await;
+    assert!(e.contains("42P01"), "{e}");
+}
