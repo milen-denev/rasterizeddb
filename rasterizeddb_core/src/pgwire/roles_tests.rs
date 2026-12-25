@@ -1134,3 +1134,35 @@ async fn a_label_may_hold_a_line_break() {
     let e = refused(&db, &mut s, "SELECT * FROM \"t\tu\"").await;
     assert!(e.contains("0A000") || e.contains("42P01"), "{e}");
 }
+
+/// The owner of a type or a domain is kept when it is renamed, and goes when
+/// it is dropped: a later one of the name is its own maker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_types_owner_follows_its_name_and_goes_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    ok(&db, &mut s, "ALTER TYPE mood RENAME TO mood2").await;
+    ok(&db, &mut s, "ALTER DOMAIN small RENAME TO small2").await;
+    // The names are free, and the next ones under them another's.
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN small AS int").await;
+    for sql in ["DROP TYPE mood2", "DROP DOMAIN small2", "ALTER TYPE mood2 ADD VALUE 'b'"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, Some("alice"));
+    refused(&db, &mut s, "DROP TYPE mood").await;
+    refused(&db, &mut s, "DROP DOMAIN small").await;
+    ok(&db, &mut s, "DROP TYPE mood2").await;
+    ok(&db, &mut s, "DROP DOMAIN small2").await;
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    let left = |key: &str| rows.iter().any(|r| r.relation == key);
+    assert!(!left("@type:mood2") && !left("@domain:small2"));
+    assert!(left("@type:mood") && left("@domain:small"));
+}

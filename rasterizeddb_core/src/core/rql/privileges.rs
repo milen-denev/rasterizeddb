@@ -1320,7 +1320,10 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
     if rows.is_empty() {
         return Ok(());
     }
-    delete_where(database, &format!("relation = {}", crate::auth::quote(relation)), tx).await?;
+    // (And whatever an object gone by now left under the new name.)
+    for name in [relation, to] {
+        delete_where(database, &format!("relation = {}", crate::auth::quote(name)), tx).await?;
+    }
     for mut row in rows {
         row.relation = to.to_string();
         put(database, &row, tx).await?;

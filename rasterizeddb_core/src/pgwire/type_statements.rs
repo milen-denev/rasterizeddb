@@ -49,6 +49,18 @@ async fn replace_constraint(
     Ok(Ok(()))
 }
 
+/// Deletes what the privilege catalogue holds of the dropped `kind` `name`,
+/// its owner's row among it.
+async fn forget_rights(
+    database: &Arc<Database>,
+    kind: &str,
+    name: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Result<(), String> {
+    let key = crate::auth::quote(&format!("@{kind}:{name}"));
+    crate::core::rql::privileges::delete_where(database, &format!("relation = {key}"), tx).await
+}
+
 /// The enum columns, without those of a table this block drops at its end
 /// (`DROP TABLE t; DROP TYPE e` in one block or batch).
 fn live_enum_columns(database: &Arc<Database>, state: &SessionState) -> Vec<(String, String, String)> {
@@ -138,6 +150,10 @@ where
             }
             for name in dropping {
                 if let Err(e) = user_types::remove(database, &name, tx).await {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
+                // Who owned it goes with it.
+                if let Err(e) = forget_rights(database, "type", &name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
             }
@@ -237,6 +253,13 @@ async fn apply_change(
     let tx = state.current_tx();
     if let Err(e) = user_types::store(database, new, Some(old_name), tx).await {
         return Ok(Err(e));
+    }
+    // Who owns it is kept under its new name.
+    if old_name != new.name {
+        let (old, renamed) = (format!("@type:{old_name}"), format!("@type:{}", new.name));
+        if let Err(e) = crate::core::rql::privileges::rename(database, &old, &renamed, tx).await {
+            return Ok(Err(e));
+        }
     }
     let columns: Vec<(String, String)> = live_enum_columns(database, state)
         .into_iter()
@@ -353,6 +376,9 @@ where
             }
             for name in dropping {
                 if let Err(e) = domains::remove(database, &name, tx).await {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
+                if let Err(e) = forget_rights(database, "domain", &name, tx).await {
                     return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                 }
             }
@@ -635,6 +661,10 @@ async fn alter_domain(
                     ));
                     statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&constraint)));
                 }
+            }
+            let (from, renamed) = (format!("@domain:{old}"), format!("@domain:{to}"));
+            if let Err(e) = crate::core::rql::privileges::rename(database, &from, &renamed, tx).await {
+                return Ok(Err((sqlstate_for(&e), e)));
             }
             domain.name = to.clone();
         }
