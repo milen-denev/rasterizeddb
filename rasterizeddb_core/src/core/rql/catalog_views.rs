@@ -881,9 +881,9 @@ pub(crate) fn rewrite_reg_casts(sql: &str) -> String {
         return sql.to_string();
     }
     let sql = match regex::Regex::new(
-        r"(?i)\(\s*SELECT\s+pg_partition_ancestors\s*\(([^()]*)\)\s+UNION\s+ALL\s+VALUES\s*\(([^()]*)\)\s*\)",
+        r"(?i)\(\s*SELECT\s+pg_partition_ancestors\s*\(([^()]*)\)\s+UNION\s+ALL\s+(?:VALUES\s*\(([^()]*)\)|SELECT\s+([^()]*?)\s+AS\s+column1)\s*\)",
     ) {
-        Ok(re) => re.replace_all(sql, "($2)").into_owned(),
+        Ok(re) => re.replace_all(sql, "($2$3)").into_owned(),
         Err(_) => sql.to_string(),
     };
     let sql = match regex::Regex::new(
@@ -3496,6 +3496,19 @@ mod tests {
         let mut create = "CREATE TABLE x (xmin BIGINT)".to_string();
         with_system_columns("pg_replication_slots", SystemColumns { xmin: true, tableoid: false }, &mut create, &mut []);
         assert_eq!(create, "CREATE TABLE x (xmin BIGINT)");
+    }
+
+    /// The `VALUES` is a `SELECT` by the time the casts are read
+    /// (`set_branches::values_as_selects`): `psql`'s `\d t` needs both.
+    #[test]
+    fn the_ancestors_of_a_table_are_the_table_in_either_spelling() {
+        let psql = "SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('16384')\n                      UNION ALL VALUES ('16384'::regclass)) AND contype = 'f'";
+        let read = crate::core::rql::set_branches::values_as_selects(psql).unwrap();
+        for sql in [psql, &read] {
+            let out = rewrite_reg_casts(sql);
+            assert!(out.contains("confrelid IN (") && out.contains("16384"), "{out}");
+            assert!(!out.contains("pg_partition_ancestors") && !out.contains("SELECT 16384"), "{out}");
+        }
     }
 
     /// Catches the label `__regclass_name` a client reading by name misses.
