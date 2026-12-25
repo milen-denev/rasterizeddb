@@ -1574,7 +1574,11 @@ async fn check_reading(
             {
                 return Some(refusal);
             }
-            if let Some(refusal) = expression_refusal(database, rows, me, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")) {
+            let rest = stmt.get(r.span.end..).unwrap_or("");
+            if let Some(refusal) = expression_refusal(database, rows, me, &r.name, privilege, rest) {
+                return Some(refusal);
+            }
+            if let Some(refusal) = Box::pin(index_refusal(database, rows, me, tx, &r.name, privilege, rest)).await {
                 return Some(refusal);
             }
         }
@@ -1603,12 +1607,16 @@ pub(super) async fn defaults_refusal(database: &Arc<Database>, me: &str, tx: Opt
         {
             return Some(refusal);
         }
-        if !functions_of_expressions(database, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")).is_empty() {
+        if crate::core::rql::functions::has_functions(database) {
+            let rest = stmt.get(r.span.end..).unwrap_or("");
             let rows = match privileges::load_shared(database, tx).await {
                 Ok(rows) => rows,
                 Err(e) => return Some(privileges::unreadable("privilege", &e)),
             };
-            if let Some(refusal) = expression_refusal(database, &rows, me, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")) {
+            if let Some(refusal) = expression_refusal(database, &rows, me, &r.name, privilege, rest) {
+                return Some(refusal);
+            }
+            if let Some(refusal) = Box::pin(index_refusal(database, &rows, me, tx, &r.name, privilege, rest)).await {
                 return Some(refusal);
             }
         }
@@ -1617,7 +1625,7 @@ pub(super) async fn defaults_refusal(database: &Arc<Database>, me: &str, tx: Opt
 }
 
 /// Whether `me` may not call a function that a `CHECK`, a generated column or
-/// an index of `table` calls for the rows a write gives it: asked of the role
+/// a unique index of `table` calls for the rows a write gives it: asked of the role
 /// that writes, as for a `DEFAULT`, and before a row is there.
 fn expression_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, table: &str, privilege: &str, rest: &str) -> Option<(&'static str, String)> {
     functions_of_expressions(database, table, privilege, rest)
@@ -1631,7 +1639,7 @@ fn expression_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, table
 /// it; each `CHECK` is tested by any write.
 fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &str, rest: &str) -> Vec<String> {
     use crate::core::rql::functions;
-    if !functions::has_functions(database) {
+    if !functions::has_functions(database) || privilege == "UPDATE" && finds_no_row(rest) {
         return Vec::new();
     }
     let Some(view) = database.schema_view(table) else { return Vec::new() };
@@ -1641,14 +1649,108 @@ fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &s
     let mut out: Vec<String> = checks.flat_map(|text| functions::called_routines(database, text)).collect();
     if !computed.is_empty() {
         let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
-        let changes = |text: &str| {
-            assigned.as_ref().is_none_or(|assigned| {
-                crate::core::rql::lock_set::named_words(text).iter().any(|w| assigned.iter().any(|a| a.eq_ignore_ascii_case(&w.name)))
-            })
-        };
-        out.extend(computed.into_iter().filter(|text| changes(text)).flat_map(|text| functions::called_routines(database, text)));
+        let changed = computed.into_iter().filter(|text| assigned.as_ref().is_none_or(|assigned| names_one_of(text, assigned)));
+        out.extend(changed.flat_map(|text| functions::called_routines(database, text)));
     }
     out
+}
+
+/// Whether `text` names one of the columns `assigned`.
+fn names_one_of(text: &str, assigned: &[String]) -> bool {
+    crate::core::rql::lock_set::named_words(text).iter().any(|w| assigned.iter().any(|a| a.eq_ignore_ascii_case(&w.name)))
+}
+
+/// [`expression_refusal`] for the indexes over an expression or a part of the
+/// rows, which the table's schema does not have (`rql::declared_indexes`).
+async fn index_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    tx: Option<TxId>,
+    table: &str,
+    privilege: &str,
+    rest: &str,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::{declared_indexes, functions};
+    if !functions::has_functions(database) || !database.has_table(declared_indexes::DECL_TABLE) || privilege == "UPDATE" && finds_no_row(rest) {
+        return None;
+    }
+    // They are read for each write, so only where some function is kept from `me`.
+    let kept_from_me = |r: &AclRow| r.privilege == privileges::NOEXECUTE && r.relation.starts_with("@function:") && !privileges::may_execute(rows, me, &r.relation);
+    if !rows.iter().any(kept_from_me) {
+        return None;
+    }
+    let indexes = match declared_indexes::try_load(database, tx).await {
+        Ok(indexes) => indexes,
+        Err(e) => return Some(privileges::unreadable("index", &e)),
+    };
+    let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
+    for index in indexes.iter().filter(|index| index.table == table) {
+        let text = format!("({}) ({})", index.items, index.predicate.as_deref().unwrap_or(""));
+        if assigned.as_ref().is_some_and(|assigned| !names_one_of(&text, assigned)) {
+            continue;
+        }
+        if let Some(name) = functions::called_routines(database, &text).into_iter().find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}"))) {
+            return Some(("42501", format!("permission denied for function {name}")));
+        }
+    }
+    None
+}
+
+/// Whether the `UPDATE` that goes on with `rest` says itself that it finds no
+/// row ([`update_of_no_row`]).
+fn finds_no_row(rest: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let rest = to_its_end(rest);
+    let Some(at) = find_keyword(rest, "WHERE", 0) else { return false };
+    let end = find_keyword(rest, "RETURNING", at).unwrap_or(rest.len());
+    rest[at + "WHERE".len()..end].trim().trim_end_matches(';').trim_end().eq_ignore_ascii_case("FALSE")
+}
+
+/// `stmt`, an `UPDATE` of one table, as one of no row where it finds none and
+/// would be refused for a function its rows are judged or computed by:
+/// PostgreSQL asks for EXECUTE as the first of them is written. The refusal
+/// stands where the rows cannot be looked for (`FROM`, no right to read).
+pub(super) async fn update_of_no_row(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Option<String>> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    if state.principal.may_administer()
+        || !state.role_rights()
+        || !crate::core::rql::functions::has_functions(database)
+        || !starts_with_keyword(after_leading_comments(stmt).trim_start(), "UPDATE")
+    {
+        return Ok(None);
+    }
+    let named = crate::core::rql::lock_set::relation_references(stmt);
+    let [target] = named.as_slice() else { return Ok(None) };
+    let (start, after) = (target.span.start, target.span.end);
+    let rest = &stmt[after..];
+    let Some(set) = find_keyword(rest, "SET", 0).filter(|_| target.is_written()) else { return Ok(None) };
+    let tx = state.current_tx();
+    let Ok(rows) = privileges::load_shared(database, tx).await else { return Ok(None) };
+    let me = state.principal.name.as_str();
+    if expression_refusal(database, &rows, me, &target.name, "UPDATE", rest).is_none()
+        && Box::pin(index_refusal(database, &rows, me, tx, &target.name, "UPDATE", rest)).await.is_none()
+    {
+        return Ok(None);
+    }
+    let end = find_keyword(rest, "RETURNING", set).unwrap_or_else(|| rest.trim_end().trim_end_matches(';').len());
+    let condition = find_keyword(rest, "WHERE", set).filter(|at| *at < end);
+    if find_keyword(rest, "FROM", set).is_some_and(|at| at < condition.unwrap_or(end)) {
+        return Ok(None);
+    }
+    let only = if stmt[..start].trim_end().to_ascii_uppercase().ends_with("ONLY") { "ONLY " } else { "" };
+    let from = &stmt[start..after + set];
+    let probe = match condition.map(|at| &rest[at + "WHERE".len()..end]) {
+        Some(condition) => format!("SELECT 1 FROM {only}{from} WHERE ({condition}\n) LIMIT 1"),
+        None => format!("SELECT 1 FROM {only}{from} LIMIT 1"),
+    };
+    match Box::pin(trigger_exec::query_as_caller(database, state, &probe, &[])).await? {
+        Ok(found) if found.rows.is_empty() => {
+            Ok(Some(format!("{}\nWHERE FALSE {}", &stmt[..after + condition.unwrap_or(end)], &rest[end..])))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The columns the `SET` list in `rest` assigns.
