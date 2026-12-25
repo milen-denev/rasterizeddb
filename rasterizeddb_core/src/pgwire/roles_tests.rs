@@ -792,6 +792,13 @@ async fn a_write_is_asked_for_however_it_is_spelled() {
         ok(&db, &mut s, sql).await;
     }
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM sec").await.as_deref(), Some("0"));
+    // A temporary table asks for no CREATE on the schema, with a WITH too.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    act_as(&mut s, Some("writer_r"));
+    ok(&db, &mut s, "CREATE TEMP TABLE kept AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+    let e = refused(&db, &mut s, "CREATE TABLE made AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+    assert!(e.contains("42501"), "{e}");
     // A CREATE TABLE AS keeps its WITH, and asks for CREATE as any does.
     act_as(&mut s, None);
     ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO writer_r").await;

@@ -999,10 +999,17 @@ async fn check_reading(
     }
     // `WITH … CREATE TABLE n AS …`, the form a CREATE TABLE AS with a WITH of
     // its own is moved to: the CREATE stands behind the WITH.
-    if let Ok(Some((_, rest))) = crate::core::rql::cte::split_with(stmt)
-        && let Some(refusal) = create_refusal(database, &rows, me, crate::core::sql_scan::after_leading_comments(&rest))
-    {
-        return Some(refusal);
+    // (A temporary table's, under its own name, was asked for as one:
+    // `cte::reserved_name_refusal` keeps a client's CREATE off such names.)
+    if let Ok(Some((_, rest))) = crate::core::rql::cte::split_with(stmt) {
+        let rest = crate::core::sql_scan::after_leading_comments(&rest);
+        let temporary = crate::core::rql::ctas::parse(rest).is_some_and(|made| {
+            let name = crate::core::sql_scan::last_name_segment(&made.name).trim_matches('"');
+            name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        });
+        if !temporary && let Some(refusal) = create_refusal(database, &rows, me, rest) {
+            return Some(refusal);
+        }
     }
     // Table DDL: the owner's alone. A `CREATE TABLE … AS` reads its query,
     // which is checked below as any read.
