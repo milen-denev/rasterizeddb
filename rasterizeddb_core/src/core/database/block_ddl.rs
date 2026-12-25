@@ -560,6 +560,19 @@ pub(crate) fn found_done_by_name(database: &Database, sql: &str) -> bool {
         }
 }
 
+/// Of `sql`, for which [`Database::block_ddl_prepare`] kept nothing: whether
+/// that is because the table it changes is not here (or is renamed to its own
+/// name), not because it is made at once. It is refused then, and makes
+/// nothing.
+pub(crate) fn has_nothing_to_change(database: &Database, sql: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    rename_target(sql).is_some()
+        || targets(database, sql)
+            .is_some_and(|(existing, _)| existing.first().is_some_and(|(table, _)| database.relation(table).is_none()))
+}
+
 impl Database {
     /// Whether `table` is one a block can hold aside and put back: a plain
     /// table on any backend (a key/value store's objects are copied through

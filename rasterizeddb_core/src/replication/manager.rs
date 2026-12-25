@@ -1083,7 +1083,9 @@ impl Replication {
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
     /// carries information, so it applies. So does one with a schema change,
-    /// which no later row stands for.
+    /// which no later row stands for. (Where a serial counter was put is none:
+    /// a block that truncated, loaded its table again and set the counter
+    /// emptied the peer of newer rows.)
     ///
     /// The tie — two nodes committing at the same hybrid timestamp — is broken
     /// by node id, so both ends of a link reach the same verdict rather than
@@ -1103,7 +1105,9 @@ impl Replication {
                 }
             })
             && record.statements.iter().all(|statement| {
-                plain_row_write(statement) || crate::core::sql_scan::starts_with_keyword(statement.trim_start(), "TRUNCATE")
+                plain_row_write(statement)
+                    || crate::core::sql_scan::starts_with_keyword(statement.trim_start(), "TRUNCATE")
+                    || crate::core::rql::sequence_catalog::is_a_counters(statement)
             })
     }
 
@@ -2288,12 +2292,19 @@ mod tests {
     }
 
     /// A block's `DROP TABLE` comes with its rows: dropped with them, the peer
-    /// kept the table.
+    /// kept the table. What says where a counter stands only looks like one.
+    ///
+    /// Mutation: `is_superseded` without `is_a_counters`.
     #[test]
     fn a_record_with_a_schema_change_is_never_superseded() {
         let replication = configured();
         replication.stamp_tables(&["t".to_string()], 5_000, 1);
-        for (last, superseded) in [("DELETE FROM t", true), ("TRUNCATE t", true), ("DROP TABLE \"u\"", false)] {
+        for (last, superseded) in [
+            ("DELETE FROM t", true),
+            ("TRUNCATE t", true),
+            ("DROP TABLE IF EXISTS \"__rdb_counter_100_t_745f69645f736571\"", true),
+            ("DROP TABLE \"u\"", false),
+        ] {
             let record = TxnRecord {
                 origin: 2,
                 seq: 1,

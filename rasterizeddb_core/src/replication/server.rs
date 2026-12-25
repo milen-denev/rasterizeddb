@@ -1022,13 +1022,13 @@ async fn apply_one(
     // restart, is taken as done when its work is already there. No other
     // statement of the record is: what it made was taken back, so what it
     // meets is a conflict. (A node of 1.2.9 marked every record of nothing but
-    // schema changes, and left all it had made in place.)
+    // schema changes, and left all it had made in place: the mark says so.)
     let stood = applied.high_water(record.origin);
     let before = applied.schema_in_flight(record.origin, record.seq).filter(|_| !plain);
     let found = before.as_ref().is_some_and(|before| before.found);
+    let all_stayed = before.as_ref().is_some_and(|before| before.all_stayed);
     // The places in the record of those that were made.
     let mut made = before.map(|before| before.made).unwrap_or_default();
-    let schema_only = !record.statements.iter().any(|statement| super::manager::plain_row_write(statement));
     let mut marked = false;
     // The mark goes when the record is not applied, unless its work stays.
     let take_back = |to: u64, made: &[usize]| {
@@ -1082,8 +1082,6 @@ async fn apply_one(
         let mut of_statement = crate::core::rql::triggers::PutOff::default();
         // The file being passed over: this node took the same one itself.
         let mut taken: Option<String> = None;
-        // A mark of this release is of a record that has one of these.
-        let mut any_at_once = false;
         for (at, statement) in record.statements.iter().enumerate() {
             let (statement, clock) = crate::core::session_zone::to_run_again(statement);
             let (statement, put_off) = crate::core::rql::triggers::unmarked(statement);
@@ -1162,7 +1160,7 @@ async fn apply_one(
                 match Box::pin(keep_aside(database, tx, statement, record.statements.len() == 1)).await {
                     Ok(Kept::Aside) => {}
                     Ok(Kept::Later) => continue,
-                    Ok(Kept::Nothing) => (at_once, unkept, any_at_once) = (true, true, true),
+                    Ok(Kept::Nothing) => (at_once, unkept) = (true, true),
                     Ok(Kept::Refused(message)) => (unkept, refused) = (true, Some(message)),
                     // A lock lost, or a disk without room for the copy: no
                     // conflict, and never passed over as one.
@@ -1219,7 +1217,7 @@ async fn apply_one(
                     transient = true;
                     break;
                 }
-                let made_before = (unkept && (found || made.contains(&at))) || (found && schema_only && !any_at_once);
+                let made_before = all_stayed || (unkept && (found || made.contains(&at)));
                 if schema && (made_before || creates_system_catalogue(statement)) && already_done(&message) {
                     info!(
                         "Transaction {}:{} was begun before; `{}` is already in place ({}), and is \
@@ -1474,7 +1472,8 @@ async fn apply_one(
 
 /// How a schema change of a peer's record is undone if the record fails.
 enum Kept {
-    /// What it replaces is kept aside, or it has no more than rows.
+    /// What it replaces is kept aside, or it has no more than rows, or is
+    /// refused.
     Aside,
     /// A `DROP TABLE`: it runs once the record is durable.
     Later,
@@ -1532,7 +1531,7 @@ async fn keep_aside(database: &Arc<Database>, tx: crate::core::mvcc::TxId, sql: 
             true => Box::pin(database.block_ddl_prepare_alone(tx, sql)).await?,
             false => Box::pin(database.block_ddl_prepare(tx, sql)).await?,
         };
-        Ok(if kept { Kept::Aside } else { Kept::Nothing })
+        Ok(if kept || block_ddl::has_nothing_to_change(database, sql) { Kept::Aside } else { Kept::Nothing })
     };
     crate::core::mvcc::owner::under(&database.transactions, tx, crate::core::mvcc::owner::OwnerKind::Replication, keep).await
 }
@@ -1997,6 +1996,59 @@ mod tests {
         let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
         assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
         assert!(has_column(&database, "repl_t", "name"));
+    }
+
+    /// The same after a restart, where the statement that meets the conflict
+    /// stands before the change that stays: the mark is that change's, and
+    /// says nothing of the others. Taken as done, this node kept a table of
+    /// its own where the peer has another, and the stream went on.
+    ///
+    /// Mutations: `made_before` with `found` alone; `keep_aside` without
+    /// `has_nothing_to_change`.
+    #[tokio::test]
+    async fn a_conflict_before_a_change_that_stays_is_one_after_a_restart() {
+        crate::replication::test_support::init_globals();
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().to_string_lossy().into_owned();
+        let open = async || {
+            let database = Arc::new(Database::new_named(&location, false, "repl_mark").await);
+            let config = ReplicationConfig { node_id: 1, ..Default::default() };
+            database.replication.set_config(config).unwrap();
+            database.open_replication_storage().unwrap();
+            database.replication.set_active(true);
+            database
+        };
+        let whole = |first: &str| record(2, 1, vec![first, "ALTER TABLE repl_t ADD COLUMN partition INTEGER"]);
+
+        // It stopped once the change that stays was made; the table before it
+        // was taken back.
+        let database = open().await;
+        create_table(&database).await;
+        database.replication.applied().mark_schema(2, 1).unwrap();
+        run_here(&database, "ALTER TABLE repl_t ADD COLUMN partition INTEGER").await;
+        database.sync_durable().unwrap();
+        drop(database);
+        crate::core::wal::remove_for(&location);
+
+        let database = open().await;
+        let replication = database.replication.clone();
+        assert!(replication.applied().schema_in_flight(2, 1).is_some_and(|begun| begun.found && !begun.all_stayed));
+        run_here(&database, "CREATE TABLE x (b VARCHAR)").await;
+        for first in ["CREATE TABLE x (a INTEGER)", "ALTER TABLE nowhere ADD COLUMN a INTEGER", "ALTER TABLE nowhere RENAME TO y"] {
+            for _ in 0..2 {
+                let outcome = apply_record(&database, &replication, whole(first), NO_SENDER).await;
+                assert_eq!(outcome.status, ApplyStatus::Conflict, "{first}: {}", outcome.message);
+                assert!(outcome.message.contains(first), "{}", outcome.message);
+                assert_eq!(replication.applied().high_water(2), 0);
+            }
+        }
+        run_here(&database, "DROP TABLE x").await;
+        let outcome = apply_record(&database, &replication, whole("CREATE TABLE x (a INTEGER)"), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert!(has_column(&database, "x", "a") && has_column(&database, "repl_t", "partition"));
+        drop(replication);
+        drop(database);
+        crate::core::wal::remove_for(&location);
     }
 
     /// Where a peer put a serial column's counter is taken over once its record

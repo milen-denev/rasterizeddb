@@ -1317,8 +1317,12 @@ const INTENT_LEN: u64 = 48;
 const INTENTS_TRIM_AT: u64 = 1 << 20;
 
 /// In an intent's transaction field: not a step, but a mark that the record
-/// is a schema change that was started. See [`AppliedState::mark_schema`].
-const SCHEMA_MARK: u64 = u64::MAX;
+/// has a schema change that nothing undoes, and that it was started. See
+/// [`AppliedState::mark_schema`].
+const SCHEMA_MARK: u64 = u64::MAX - 1;
+/// The mark of a release before 1.2.10, on any record of schema changes: all
+/// that the record had made stayed.
+const OLD_SCHEMA_MARK: u64 = u64::MAX;
 
 /// One origin's slot: how far its stream is applied *and durable*.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1376,6 +1380,10 @@ struct Intent {
 }
 
 impl Intent {
+    fn is_mark(&self) -> bool {
+        matches!(self.tx, SCHEMA_MARK | OLD_SCHEMA_MARK)
+    }
+
     fn encode(&self) -> [u8; INTENT_LEN as usize] {
         let mut out = [0u8; INTENT_LEN as usize];
         out[..8].copy_from_slice(&self.origin.to_le_bytes());
@@ -1383,7 +1391,9 @@ impl Intent {
         out[16..24].copy_from_slice(&self.prev.to_le_bytes());
         out[24..32].copy_from_slice(&self.seq.to_le_bytes());
         out[32..40].copy_from_slice(&self.tx.to_le_bytes());
-        out[40] = 1;
+        // An older release passes a 2 over, and meets what stayed as a
+        // conflict. It would take this mark for a step of a transaction.
+        out[40] = if self.tx == SCHEMA_MARK { 2 } else { 1 };
         let crc = CRC.checksum(&out[..41]);
         out[44..48].copy_from_slice(&crc.to_le_bytes());
         out
@@ -1393,7 +1403,7 @@ impl Intent {
     /// one, the leftovers of a file emptied since.
     fn decode(bytes: &[u8]) -> Option<Intent> {
         let crc = u32::from_le_bytes(bytes[44..48].try_into().expect("4 bytes"));
-        if bytes[40] != 1 || CRC.checksum(&bytes[..41]) != crc {
+        if !matches!(bytes[40], 1 | 2) || CRC.checksum(&bytes[..41]) != crc {
             return None;
         }
         let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
@@ -1546,6 +1556,8 @@ pub struct InFlight {
     seq: u64,
     /// It was in flight when this node last stopped: how far is not known.
     pub found: bool,
+    /// A release before 1.2.10 had begun it, and left all it had made.
+    pub all_stayed: bool,
     /// The places in it of the statements this process has made since, which
     /// nothing undoes.
     pub made: Vec<usize>,
@@ -1712,7 +1724,7 @@ impl AppliedState {
         // Each origin: its slot, then along its intents while each step's
         // transaction committed.
         let mut positions: BTreeMap<NodeId, u64> = BTreeMap::new();
-        let mut in_flight: BTreeMap<NodeId, (u64, u64)> = BTreeMap::new();
+        let mut in_flight: BTreeMap<NodeId, Intent> = BTreeMap::new();
         let mut origins: Vec<(NodeId, u64, u64)> =
             found.iter().map(|(_, p)| (p.origin, p.seq, p.epoch)).collect();
         for intent in &standing {
@@ -1729,7 +1741,7 @@ impl AppliedState {
                 let steps: Vec<&Intent> = standing
                     .iter()
                     .filter(|i| i.origin == origin && i.epoch == epoch && i.prev == position && i.seq > position)
-                    .filter(|i| i.tx != SCHEMA_MARK)
+                    .filter(|i| !i.is_mark())
                     .collect();
                 if steps.is_empty() {
                     break;
@@ -1767,11 +1779,13 @@ impl AppliedState {
             if moved || stopped.is_some() || standing.iter().any(|i| i.origin == origin) {
                 file.write_slot(origin, position, epoch + 1)?;
             }
-            // A schema change started from exactly here and never settled.
-            if let Some(mark) = standing.iter().find(|i| {
-                i.origin == origin && i.epoch == epoch && i.tx == SCHEMA_MARK && i.prev == position && i.seq > position
-            }) {
-                in_flight.insert(origin, (mark.seq, position));
+            // A schema change started from exactly here and never settled. (An
+            // older release's mark holds whatever this one added to it.)
+            let marks = standing
+                .iter()
+                .filter(|i| i.origin == origin && i.epoch == epoch && i.is_mark() && i.prev == position && i.seq > position);
+            if let Some(mark) = marks.max_by_key(|i| i.tx) {
+                in_flight.insert(origin, *mark);
             }
             if position != 0 {
                 positions.insert(origin, position);
@@ -1783,15 +1797,9 @@ impl AppliedState {
         file.trim_intents(0);
         // The marks are carried over into the new run of intents: the record
         // may be offered again any number of restarts from now.
-        for (origin, (seq, position)) in &in_flight {
-            let epoch = file.epoch(*origin);
-            file.write_mark(Intent {
-                origin: *origin,
-                epoch,
-                prev: *position,
-                seq: *seq,
-                tx: SCHEMA_MARK,
-            })?;
+        for mark in in_flight.values() {
+            let epoch = file.epoch(mark.origin);
+            file.write_mark(Intent { epoch, ..*mark })?;
         }
         file.unsettled.clear();
 
@@ -1799,7 +1807,13 @@ impl AppliedState {
             positions: Mutex::new(positions),
             file: Mutex::new(Some(file)),
             in_flight: Mutex::new(
-                in_flight.into_iter().map(|(origin, (seq, _))| (origin, InFlight { seq, found: true, made: Vec::new() })).collect(),
+                in_flight
+                    .into_iter()
+                    .map(|(origin, mark)| {
+                        let all_stayed = mark.tx == OLD_SCHEMA_MARK;
+                        (origin, InFlight { seq: mark.seq, found: true, all_stayed, made: Vec::new() })
+                    })
+                    .collect(),
             ),
         })
     }
@@ -1863,8 +1877,8 @@ impl AppliedState {
         Ok(prev)
     }
 
-    /// Notes, ahead of running it, that `origin`'s record `seq` is a schema
-    /// change being applied. Not a step: the position moves by
+    /// Notes, ahead of running it, that a schema change of `origin`'s record
+    /// `seq` that nothing undoes is being made. Not a step: the position moves by
     /// [`AppliedState::begin`] as for any record. What it buys is that a node
     /// which stops part-way knows, at its next start, that this record was
     /// started — see `server::apply_one`.
@@ -1955,17 +1969,20 @@ impl AppliedState {
                 positions.insert(origin, prev);
             }
         }
-        {
+        let all_stayed = {
             let mut in_flight = self.in_flight.lock();
-            let found = in_flight.get(&origin).is_some_and(|begun| begun.seq == seq && begun.found);
-            in_flight.insert(origin, InFlight { seq, found, made: made.to_vec() });
-        }
+            let before = in_flight.get(&origin).filter(|begun| begun.seq == seq);
+            let (found, all_stayed) = before.map_or((false, false), |begun| (begun.found, begun.all_stayed));
+            in_flight.insert(origin, InFlight { seq, found, all_stayed, made: made.to_vec() });
+            all_stayed
+        };
         if let Some(file) = file.as_mut() {
             file.unsettled.remove(&origin);
             // The mark first, for the epoch the slot is about to have: until
             // then the one written before the change stands.
             let epoch = file.epoch(origin) + 1;
-            file.write_mark(Intent { origin, epoch, prev, seq, tx: SCHEMA_MARK })?;
+            let tx = if all_stayed { OLD_SCHEMA_MARK } else { SCHEMA_MARK };
+            file.write_mark(Intent { origin, epoch, prev, seq, tx })?;
             file.write_slot(origin, prev, epoch)?;
             file.trim_intents(INTENTS_TRIM_AT);
         }
@@ -2050,7 +2067,7 @@ mod tests {
         let state = AppliedState::open(dir.path()).unwrap();
         state.mark_schema(2, 1).unwrap();
         state.rollback_in_flight(2, 0, 1, &[1]).unwrap();
-        assert_eq!(state.schema_in_flight(2, 1), Some(InFlight { seq: 1, found: false, made: vec![1] }));
+        assert_eq!(state.schema_in_flight(2, 1), Some(InFlight { seq: 1, found: false, all_stayed: false, made: vec![1] }));
         assert_eq!(state.high_water(2), 0);
         // Another stream goes on, and the file is emptied after it.
         for seq in 1..=3 {
@@ -2072,6 +2089,39 @@ mod tests {
         let state = AppliedState::open(dir.path()).unwrap();
         assert_eq!(state.schema_in_flight(2, 1), None);
         assert_eq!(state.high_water(2), 1);
+    }
+
+    /// The mark of an older release says that all of its record stayed, through
+    /// restarts and failed tries of this one, until the record is applied. One
+    /// of this release never does, and an older one does not read it.
+    #[test]
+    fn an_older_releases_mark_is_told_from_this_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppliedState::open(dir.path()).unwrap();
+        let old = Intent { origin: 2, epoch: 0, prev: 0, seq: 1, tx: OLD_SCHEMA_MARK };
+        state.file.lock().as_mut().unwrap().write_intent(old).unwrap();
+        state.mark_schema(3, 1).unwrap();
+        drop(state);
+
+        let of = |state: &AppliedState, origin| state.schema_in_flight(origin, 1).map(|begun| (begun.found, begun.all_stayed));
+        let state = AppliedState::open(dir.path()).unwrap();
+        assert_eq!((of(&state, 2), of(&state, 3)), (Some((true, true)), Some((true, false))));
+        // Begun again here, and the node stops.
+        state.mark_schema(2, 1).unwrap();
+        drop(state);
+        let state = AppliedState::open(dir.path()).unwrap();
+        assert_eq!((of(&state, 2), of(&state, 3)), (Some((true, true)), Some((true, false))));
+        // And failed.
+        state.rollback_in_flight(2, 0, 1, &[0]).unwrap();
+        state.rollback_in_flight(3, 0, 1, &[0]).unwrap();
+        drop(state);
+        let state = AppliedState::open(dir.path()).unwrap();
+        assert_eq!((of(&state, 2), of(&state, 3)), (Some((true, true)), Some((true, false))));
+        assert_eq!((state.high_water(2), state.high_water(3)), (0, 0), "a mark was taken for a step");
+
+        let new = Intent { tx: SCHEMA_MARK, ..old };
+        assert_eq!((old.encode()[40], new.encode()[40]), (1, 2));
+        assert_eq!((Intent::decode(&old.encode()), Intent::decode(&new.encode())), (Some(old), Some(new)));
     }
 
     #[test]

@@ -473,7 +473,8 @@ local write to *every* table it touches is dropped; one that is newer for any of
 them still carries information and applies. Ties are broken by node id so both
 ends of a link reach the same verdict. Schema changes are never dropped this way
 — a `CREATE TABLE` discarded as superseded would leave everything after it with
-nowhere to go.
+nowhere to go. A `TRUNCATE` is a row write here, and a transaction with a
+`setval` in it is dropped with its rows.
 
 When each table was last written is rebuilt at start from the replication log,
 as far back as the log goes. It used to be kept in memory only, so after a
@@ -517,7 +518,9 @@ written ahead of it. Until the record is applied, such a change that fails
 because its work is already there (the column exists, the table is already
 gone) is taken as done, where this node made it in a try before, or may have
 made it before it was restarted. Any other failure of the kind is a conflict,
-at every delivery.
+at every delivery, wherever the statement stands in its transaction. (A mark
+that a 1.2.9 node left is read as that release meant it: all that the
+transaction had made stayed. 1.2.9 does not read a mark of 1.2.10.)
 
 A `DROP TABLE` in a block is sent where it stands in the block, with the rest
 of it, so a block may drop a table and make another of its name.
