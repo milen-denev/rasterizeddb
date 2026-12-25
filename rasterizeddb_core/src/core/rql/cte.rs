@@ -4791,7 +4791,7 @@ async fn build_table_as(
                         None => cell_literal(column, cell).map(|text| Given::Literal(text.into())).ok_or_else(String::new),
                     }
                 };
-                if Box::pin(lane.write(chunk.len(), &given, database, tx)).await? {
+                if lane.write(chunk.len(), &given, database, 0, tx).await? {
                     continue;
                 }
             }
@@ -5309,7 +5309,8 @@ async fn fill_with(
             let value = |_: &crate::core::rql::insert_lane::Lane, row: usize, at: usize| {
                 Ok::<_, String>(crate::core::rql::insert_lane::Given::Literal(chunk[row][at].as_str().into()))
             };
-            if Box::pin(lane.write(chunk.len(), &value, database, tx))
+            if lane
+                .write(chunk.len(), &value, database, 0, tx)
                 .await
                 .map_err(|e| crate::core::notice::within(&format!("could not fill '{alias}'"), &e))?
             {

@@ -34,6 +34,7 @@ use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::row::table::Table;
 use crate::core::rql::lexer_s1::{QueryPurpose, recognize_query_purpose};
 use crate::core::rql::{asked, executor, lexer_ir, nullable, policies, privileges, table_defaults, triggers, type_modifier};
+use crate::core::sql_scan::contains_ignore_ascii_case;
 use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::core::value_codec;
 
@@ -201,7 +202,13 @@ fn plain(schema: &TableSchema) -> bool {
     let keyed = |f: &SchemaField| {
         f.is_unique || schema.unique_keys.iter().any(|k| !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&f.name)))
     };
+    // Two rows of a batch that are alike in such a key clash there, and none
+    // may in the statement: the numbers drawn for the batch would be lost.
+    let parted = schema.unique_keys.iter().any(|k| !k.is_deleted && (k.predicate.is_some() || k.deferral.deferrable()));
+    let numbered =
+        || schema.defaults.iter().any(|d| !d.is_deleted && contains_ignore_ascii_case(&d.expression, b"nextval"));
     schema.foreign_keys.is_empty()
+        && !(parted && numbered())
         && schema.json_columns.is_empty()
         && schema.generated.is_empty()
         && !schema.special.is_column_only()
@@ -295,33 +302,42 @@ impl Lane {
 
     /// Writes the next `rows` rows, `given` telling the value of a row at a
     /// place. `false` when they are to be written as a statement, and none of
-    /// them is written then.
-    pub(crate) async fn write<'a>(
-        &mut self,
+    /// them is written then. `depth` is the statement's. (Its type is hidden:
+    /// an append's is deep, and every `INSERT`'s future would hold it.)
+    pub(crate) fn write<'l, 'a: 'l>(
+        &'l mut self,
         rows: usize,
-        given: Giving<'_, 'a>,
-        database: &Arc<Database>,
+        given: Giving<'l, 'a>,
+        database: &'l Arc<Database>,
+        depth: usize,
         tx: TxId,
-    ) -> Result<bool, String> {
-        if self.declined >= GIVE_UP {
-            return Ok(false);
-        }
-        // As a statement asks before each of its rows.
-        crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
-        if let Some(e) = crate::core::cancel::out_of_memory() {
-            return Err(e.to_string());
-        }
-        let bound = executor::partition_bound(database, Some(&self.relation), tx).await?;
-        let made = self.rows(rows, given, bound.as_deref(), database.id);
-        let written = match made {
-            Some(made) => append(&self.table, made, tx).await?,
-            None => false,
-        };
-        self.declined = if written { 0 } else { self.declined + 1 };
-        if written {
-            WRITTEN.fetch_add(rows as u64, Ordering::Relaxed);
-        }
-        Ok(written)
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'l>> {
+        Box::pin(async move {
+            if self.declined >= GIVE_UP {
+                return Ok(false);
+            }
+            // As a statement asks before each of its rows.
+            crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
+            if let Some(e) = crate::core::cancel::out_of_memory() {
+                return Err(e.to_string());
+            }
+            // And each piece's before its first: the disk may have filled up
+            // since the statement began.
+            if let Some(e) = executor::no_room_for_rows(database, &self.table.schema.name, depth, tx) {
+                return Err(e);
+            }
+            let bound = executor::partition_bound(database, Some(&self.relation), tx).await?;
+            let made = self.rows(rows, given, bound.as_deref(), database.id);
+            let written = match made {
+                Some(made) => append(&self.table, made, tx).await?,
+                None => false,
+            };
+            self.declined = if written { 0 } else { self.declined + 1 };
+            if written {
+                WRITTEN.fetch_add(rows as u64, Ordering::Relaxed);
+            }
+            Ok(written)
+        })
     }
 
     /// The rows as they are stored; `None` when one is refused.

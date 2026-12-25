@@ -20791,13 +20791,14 @@ async fn insert_in_pieces(
             if let Err(e) = source.held.reach(beside + tuples_bytes(&rows)) {
                 return ddl_error(&e);
             }
-            match Box::pin(types.write(&rows, &mut direct, database, tx)).await {
+            match Box::pin(types.write(&rows, &mut direct, database, depth, tx)).await {
                 Ok(true) => {
                     inserted += rows.len() as u64;
                     continue;
                 }
                 Ok(false) => {}
-                Err(e) => return ddl_error(&e),
+                // (Not to be run again: pieces before it are written.)
+                Err(e) => return strip_conflict_marker(ddl_error(&e)),
             }
             match statement_of(&rows) {
                 Ok(piece) => break Some(piece),
@@ -20901,6 +20902,7 @@ impl SourceTypes {
         rows: &[crate::core::row::row::Row],
         direct: &mut crate::core::rql::insert_lane::Later,
         database: &Arc<Database>,
+        depth: usize,
         tx: TxId,
     ) -> Result<bool, String> {
         use crate::core::rql::insert_lane::{Cell, Given};
@@ -20925,6 +20927,7 @@ impl SourceTypes {
                 }
             },
             database,
+            depth,
             tx,
         )
         .await
@@ -33244,16 +33247,36 @@ fn applied(database: &Database, own: TxId) {
 /// (a CTE's, a function's rows in `FROM`): it is in memory and gone with the
 /// statement, so a read that needs one goes on when writes are refused.
 fn makes_for_itself(query: &QueryPurpose) -> bool {
-    let own = |name: &str| {
-        name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
-            || name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
-    };
     match query {
-        QueryPurpose::InsertRow(row) => own(&row.table_name),
+        QueryPurpose::InsertRow(row) => is_statements_own(&row.table_name),
         // As `cte::create_temporary` writes it.
-        QueryPurpose::CreateTable(sql) => sql.split_whitespace().nth(2).is_some_and(own),
+        QueryPurpose::CreateTable(sql) => sql.split_whitespace().nth(2).is_some_and(is_statements_own),
         _ => false,
     }
+}
+
+fn is_statements_own(name: &str) -> bool {
+    name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        || name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
+}
+
+/// The refusal of more rows for `table` below the write floor or over the
+/// database's quota: what the dispatch asks before an `INSERT`, for rows
+/// written without one (`insert_lane`).
+pub(crate) fn no_room_for_rows(database: &Database, table: &str, depth: usize, tx: TxId) -> Option<String> {
+    use crate::core::{tenant_quota, write_floor};
+    if depth != 0 {
+        return None;
+    }
+    let (low, over) = (write_floor::is_low(), tenant_quota::is_over(database));
+    if !(low || over) || is_statements_own(table) || floor_exempt(database, tx) {
+        return None;
+    }
+    let exempt = tenant_quota::exempt_table(table);
+    if low && (write_floor::disk_is_low() || !exempt) {
+        return Some(write_floor::refusal());
+    }
+    (over && !exempt).then(|| tenant_quota::refusal(database))
 }
 
 /// Whether `tx` is applying what was committed elsewhere (a replication peer,
