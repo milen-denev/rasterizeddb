@@ -643,15 +643,24 @@ fn a_halted_replica_still_ends_blocks_and_touches_no_table() {
 
 const CHILD_ENV: &str = "RDB_OWN_COMMIT_CHILD";
 
-/// In a process of its own: a group installed is the whole process's.
 #[test]
 fn a_commit_the_group_has_is_not_undone() {
+    in_a_process_of_its_own("own_commit_child");
+}
+
+#[test]
+fn a_backup_mark_does_not_wait_for_a_commit_prepared_that_waits_for_the_group() {
+    in_a_process_of_its_own("mark_beside_a_waiting_commit_child");
+}
+
+/// Runs the test `child` alone: a group installed is the whole process's.
+fn in_a_process_of_its_own(child: &str) {
     if std::env::var(CHILD_ENV).is_ok() {
         return;
     }
     let module = module_path!().split_once("::").unwrap().1;
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("{module}::own_commit_child"), "--nocapture", "--test-threads=1"])
+        .args(["--exact", &format!("{module}::{child}"), "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, "1")
         .output()
         .unwrap();
@@ -659,7 +668,117 @@ fn a_commit_the_group_has_is_not_undone() {
     assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
 }
 
-/// The child half of the test above.
+/// The machine of a group, which applies nothing while `held`.
+struct Held {
+    machine: ShardMachine,
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An entry has come and waits.
+    waits: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StateMachine for Held {
+    fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        // Not for ever: a test that failed ends too.
+        for _ in 0..6_000 {
+            if !self.held.load(Ordering::SeqCst) {
+                break;
+            }
+            self.waits.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.machine.apply(index, command)
+    }
+    fn point(&mut self) -> (Index, Vec<u8>) {
+        self.machine.point()
+    }
+    fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+        self.machine.checkpoint(at_most)
+    }
+    fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        self.machine.restore(meta, data)
+    }
+    fn resume(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+        self.machine.resume(meta, data)
+    }
+}
+
+/// Breaks when a COMMIT PREPARED keeps a backup mark out while it waits for
+/// its group: the sessions behind the mark then park the workers the group
+/// needs, and the server stands still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mark_beside_a_waiting_commit_child() {
+    use super::super::raft_group::{Group, Options, Transport};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let (held, waits) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+    let machine =
+        Box::new(Held { machine: ShardMachine::new(catalog.clone(), 1, 0).unwrap(), held: held.clone(), waits: waits.clone() });
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    install(group.clone(), 1, catalog.clone());
+    while !(group.reads().serves() && group.reads().caught_up()) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let prepare = |gid: &str| {
+        let tx = db.transactions.begin();
+        capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] });
+        db.transactions.mark_wrote(tx);
+        db.prepare_transaction(tx, gid, || Ok(())).unwrap();
+        tx
+    };
+    let first = prepare("first");
+    held.store(true, Ordering::SeqCst);
+    let commit = tokio::spawn({
+        let db = db.clone();
+        async move { db.finish_prepared("first", true, None, || {}) }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !waits.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the commit was not proposed");
+
+    // What a mark holds, from a thread the test can leave behind.
+    let (done, marked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(crate::core::database::prepared_gate().write());
+        let _ = done.send(());
+    });
+    let marked = tokio::task::block_in_place(|| marked.recv_timeout(Duration::from_secs(10)));
+    let waiting = !commit.is_finished();
+    if marked.is_err() {
+        held.store(false, Ordering::SeqCst);
+    }
+    assert!(marked.is_ok(), "the mark waits for the group");
+    assert!(waiting && db.transactions.outcome(first) == TxOutcome::InProgress, "the group has not answered");
+    // Nor do the sessions that come after the mark.
+    prepare("second");
+    prepare("third");
+    held.store(false, Ordering::SeqCst);
+    let ended = tokio::time::timeout(Duration::from_secs(30), commit).await.expect("the commit still waits").unwrap();
+    assert_eq!(ended, Ok(first));
+    assert_eq!(db.transactions.outcome(first), TxOutcome::Committed);
+    assert_eq!(db.prepared().unwrap().into_keys().collect::<Vec<_>>(), ["second", "third"]);
+}
+
+/// The child half of `a_commit_the_group_has_is_not_undone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_commit_child() {
     use super::super::raft_group::{Group, Options, Transport};

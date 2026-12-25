@@ -13,9 +13,10 @@
 //! What a restore at a mark does beyond stopping each log at its own
 //! sequence, for the state files that are in no log (`apply`): the prepared
 //! transactions are those of the mark, not of whenever the snapshot copied
-//! the file, so each one is there to be rolled back (`rdb-shard resolve`)
-//! and none that ended is; the coordinator's decisions are dropped, since a
-//! mark is taken with every decided commit finished on every shard; and a
+//! the file, so each one is there to be rolled back (`rdb-shard resolve`),
+//! and one that ended just then is found ended by its outcome in the log;
+//! the coordinator's decisions are dropped, since a mark is taken with every
+//! decided commit finished on every shard; and a
 //! shard serves the cluster map of the mark, whose ranges are the ones its
 //! rows were written under, and refuses to start under one that gives it
 //! others ([`check_first_map`]).
@@ -53,7 +54,9 @@ pub struct BackupMark {
     /// then.
     #[serde(default)]
     pub segment_sequence: u64,
-    /// The transactions prepared and undecided at the mark.
+    /// The transactions prepared and undecided at the mark; and those whose
+    /// outcome the log has and which were still listed, which the restored
+    /// database takes out when it opens (`database::prepared`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prepared: Vec<PreparedAt>,
     /// On a shard: which, and the map it served.
@@ -305,7 +308,8 @@ impl BackupService {
     }
 }
 
-/// Runs `f` while no transaction is being prepared or finished.
+/// Runs `f` while no transaction gets its line among the prepared ones, or
+/// loses it.
 fn with_prepares_held<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "sharding_2pc")]
     let _held = crate::core::database::prepared_gate().write();

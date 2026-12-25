@@ -105,6 +105,52 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     crate::core::wal::remove_for(&path_str(&to));
 }
 
+/// A mark that falls between a COMMIT PREPARED's outcome and the end of its
+/// line holds the transaction committed, all its rows, and not prepared.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_between_an_outcome_and_the_end_of_its_line_holds_the_outcome() {
+    init_globals();
+    let s3 = fake_s3::start();
+    let base = tempfile::tempdir().unwrap();
+    let live = base.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    let live_str = path_str(&live);
+    let db = Arc::new(Database::new(&live_str).await);
+    ok(&db, "CREATE TABLE t (id INT, note STRING)").await;
+    ok(&db, "INSERT INTO t (id, note) VALUES (1, 'snapshot')").await;
+    let cfg = config(&s3, 0);
+    let service = BackupService::connect(cfg.clone(), &live_str).await.expect("connect");
+    service.snapshot_now().await.expect("snapshot");
+
+    let tx = db.transactions.begin();
+    for id in [10, 11] {
+        let sql = format!("INSERT INTO t (id, note) VALUES ({id}, 'prepared')");
+        let out = execute_in_txn(recognize_query_purpose(&sql).unwrap(), db.clone(), tx).await;
+        assert_ne!(out.first(), Some(&3), "{}", String::from_utf8_lossy(&out[1..]));
+    }
+    db.prepare_transaction(tx, "rdb2pc:gw:between", || Ok(())).unwrap();
+    // `Database::end_prepared`, as far as the outcome.
+    let family = db.commit_written_transaction(tx).unwrap();
+    db.log_ended(false).unwrap();
+    db.sync_own_location().unwrap();
+    let mark = service.take_mark("between", None).await.expect("mark");
+    assert_eq!(mark.prepared.len(), 1, "its line is still there");
+    service.archive_wal_barrier().await.expect("archive");
+
+    let to = base.path().join("restored");
+    restore_from(&cfg, &to, RecoveryTarget::Mark("between".to_string())).await.expect("restore");
+    let copy = Arc::new(Database::new(&path_str(&to)).await);
+    assert_eq!(ids(&copy).await, [1, 10, 11]);
+    assert!(copy.prepared().unwrap().is_empty(), "nothing is left to roll back");
+
+    drop(family);
+    drop(db);
+    drop(copy);
+    crate::core::wal::remove_for(&live_str);
+    crate::core::wal::remove_for(&path_str(&to));
+}
+
 /// A mark goes with the last snapshot it can be restored from, and one
 /// taken with no snapshot before it is never called restorable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
