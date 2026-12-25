@@ -2171,8 +2171,19 @@ async fn a_relation_is_read_by_a_name_and_not_as_a_function() {
         "CREATE TABLE version (id INT PRIMARY KEY)",
         "CREATE TABLE both (id INT PRIMARY KEY)",
         "CREATE FUNCTION both(n INT) RETURNS INT LANGUAGE sql AS 'SELECT n + 1'",
+        "CREATE TABLE bothers (id INT PRIMARY KEY)",
+        "INSERT INTO bothers (id) VALUES (1)",
+        "GRANT SELECT ON bothers TO reader",
     ] {
         ok(&db, &mut s, sql).await;
+    }
+    for role in [None, Some("reader")] {
+        act_as(&mut s, role);
+        // (A function's name in the table's makes the table none.)
+        for sql in ["SELECT * FROM bothers()", "EXPLAIN SELECT * FROM bothers()", "SELECT count(*) FROM bothers() x"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42883"), "{sql}: {e}");
+        }
     }
     for role in [None, Some("reader")] {
         act_as(&mut s, role);

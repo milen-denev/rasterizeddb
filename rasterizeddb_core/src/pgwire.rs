@@ -12214,7 +12214,7 @@ pub(crate) fn rewrite_statement_text<'a>(
             && !(call.plain && crate::core::rql::table_functions::is_row_function(&call.name))
             && !(call.plain && session_values::answers_call(&call.routine))
             && !crate::core::rql::catalog_views::is_catalog_view(&call.name)
-            && crate::core::rql::functions::calls_no_routine(database, &call.routine)
+            && crate::core::rql::functions::is_no_routine(database, &call.routine)
         {
             return Err(("42883", format!("function {}() does not exist", call.name)));
         }
@@ -13187,6 +13187,8 @@ where
         .and_then(|v| v.trim().trim_matches('\'').parse::<usize>().ok())
         .filter(|w| (1..=1000).contains(w))
         .unwrap_or(0);
+    // Whether `FROM f()` calls a routine is asked there by name.
+    crate::core::rql::functions::read_names(database).await;
     let rewritten = match crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt)) {
         Ok(text) => text,
         Err((code, message)) => {
