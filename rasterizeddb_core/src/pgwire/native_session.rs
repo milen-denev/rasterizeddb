@@ -1406,9 +1406,16 @@ impl NativeSession {
         // follow its columns' names (`policies::rename_column`), and so do
         // the views that read it and its partial and expression indexes. A
         // column's change to or from an enum or a domain is several actions
-        // (`rql::type_changes`).
-        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
+        // (`rql::type_changes`). Its owner and grants, and its columns',
+        // follow it too (`rql::privileges`).
+        let table_changes = || {
+            let mut words = stmt.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+            (upper_head.starts_with("ALTER") || upper_head.starts_with("DROP"))
+                && words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
+        };
+        if table_changes()
             && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
+                || database.has_table(crate::core::rql::privileges::ACL_TABLE)
                 || crate::core::rql::views::has_any(database)
                 || database.has_table(crate::core::rql::user_types::TYPE_TABLE)
                 || database.has_table(crate::core::rql::domains::DOMAIN_TABLE)
@@ -1480,7 +1487,8 @@ impl NativeSession {
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
         if (!self.resolve_admin().await && !self.checked_on_native_path(query).await)
-            || (upper_head.starts_with("CREATE") && database.has_table(crate::core::rql::privileges::ACL_TABLE))
+            || (database.has_table(crate::core::rql::privileges::ACL_TABLE)
+                && (upper_head.starts_with("CREATE") || crate::core::sql_scan::select_into(stmt).is_some()))
         {
             return true;
         }
@@ -3056,6 +3064,52 @@ mod tests {
         native.keep_temp_tables(&mut running);
         let left: Vec<String> = native.temp_tables.lock().unwrap().iter().map(|t| t.name.clone()).collect();
         assert!(left.iter().any(|n| n == "one") && !left.iter().any(|n| n == "two"), "{left:?}");
+    }
+
+    /// A table's owner and grants follow what a superuser does to it over
+    /// the native protocol, in a database with grants and no policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grants_follow_a_table_over_the_native_protocol() {
+        use crate::core::rql::privileges;
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        let run = async |sql: &str| {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+            let answer = Box::pin(native.run_alone(sql)).await;
+            assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+        };
+        for sql in ["CREATE ROLE alice LOGIN PASSWORD 'pw'", "CREATE TABLE t (id INT, a INT, b INT)", "CREATE TABLE u (id INT)"] {
+            assert_ne!(Box::pin(native.run_alone(sql)).await.first(), Some(&3), "{sql}");
+        }
+        for sql in [
+            "GRANT SELECT (a, b) ON t TO alice",
+            "GRANT SELECT ON u TO alice",
+            "ALTER TABLE t DROP COLUMN b",
+            "ALTER TABLE t RENAME COLUMN a TO c",
+            "ALTER TABLE t RENAME TO w",
+            "DROP TABLE u",
+            "SELECT 1 AS a INTO made",
+        ] {
+            run(sql).await;
+        }
+        assert!(!db.has_table(crate::core::rql::policies::POLICY_TABLE));
+        let rows = privileges::load(&db, None).await.unwrap();
+        let of = |relation: &str| {
+            let mut found: Vec<String> =
+                rows.iter().filter(|r| r.relation == relation).map(|r| format!("{} {}", r.grantee, r.privilege)).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(of("w"), ["alice SELECT:c", "rasterized OWNER"]);
+        assert_eq!(of("made"), ["rasterized OWNER"]);
+        assert!(of("t").is_empty() && of("u").is_empty());
+        for (sql, session) in [
+            ("ALTER  TABLE w ADD COLUMN d INT", true),
+            ("DROP /* a note */ TABLE w", true),
+            ("SELECT id FROM w", false),
+        ] {
+            assert_eq!(native.needs_session_path(sql).await, session, "{sql}");
+        }
     }
 
     /// A native session's statement is stopped at its tenant's limit, with
