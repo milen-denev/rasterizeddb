@@ -390,6 +390,12 @@ async fn execute_join_with(
             crate::core::database::Relation::Plain(table) => {
                 let visibility = match table.read_visibility_for(tx) {
                     crate::core::mvcc::Visibility::All => crate::core::mvcc::Visibility::All,
+                    // A relation the statement filled itself is read by its
+                    // own rule, and its snapshot is not the other tables':
+                    // read under the first table's, taken before it was
+                    // filled, it was empty, and `UPDATE … FROM (SELECT …) x
+                    // WHERE … EXISTS (… > x.m)` wrote no row.
+                    own if table.is_statement_relation() => own,
                     own => statement_snapshot.get_or_insert(own).clone(),
                 };
                 let from_keys = match &key_list {
