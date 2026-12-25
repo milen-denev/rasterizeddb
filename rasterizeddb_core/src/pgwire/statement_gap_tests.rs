@@ -532,3 +532,36 @@ async fn an_identity_columns_sequence_takes_every_option() {
     ])
     .await;
 }
+
+/// Breaks when a renamed column of a materialized view is left under its old
+/// name in the view's rows, its REFRESH or a view that reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_materialized_views_column_is_renamed() {
+    in_order(&[
+        ("CREATE TABLE mr (a int, b int)", ""),
+        ("INSERT INTO mr VALUES (1, 2)", ""),
+        ("CREATE MATERIALIZED VIEW mrv AS SELECT a, b FROM mr", ""),
+        ("ALTER MATERIALIZED VIEW mrv RENAME COLUMN b TO c", ""),
+        ("SELECT c FROM mrv", "2"),
+        ("INSERT INTO mr VALUES (3, 4)", ""),
+        ("REFRESH MATERIALIZED VIEW mrv", ""),
+        ("SELECT a, c FROM mrv ORDER BY 1", "1|2 / 3|4"),
+        ("CREATE VIEW mrr AS SELECT c FROM mrv", ""),
+        ("ALTER MATERIALIZED VIEW mrv RENAME c TO e", ""),
+        ("SELECT c FROM mrr ORDER BY 1", "2 / 4"),
+        ("ALTER MATERIALIZED VIEW mrv RENAME COLUMN zz TO d", "!42703 column \"zz\" does not exist"),
+        ("ALTER MATERIALIZED VIEW mrv RENAME COLUMN a TO e", "!42701 column \"e\" of relation \"mrv\" already exists"),
+        ("ALTER MATERIALIZED VIEW IF EXISTS mrn RENAME a TO b", ""),
+        ("ALTER MATERIALIZED VIEW mrn RENAME a TO b", "!42P01 relation \"mrn\" does not exist"),
+        ("ALTER MATERIALIZED VIEW mrr RENAME c TO b", "!42809 \"mrr\" is not a materialized view"),
+        ("ALTER VIEW mrv RENAME COLUMN e TO f", ""),
+        ("ALTER TABLE mrv RENAME COLUMN f TO g", ""),
+        ("SELECT a, g FROM mrv ORDER BY 1", "1|2 / 3|4"),
+        ("BEGIN", ""),
+        ("ALTER MATERIALIZED VIEW mrv RENAME g TO h", ""),
+        ("ROLLBACK", ""),
+        ("REFRESH MATERIALIZED VIEW mrv", ""),
+        ("SELECT a, g FROM mrv ORDER BY 1", "1|2 / 3|4"),
+    ])
+    .await;
+}
