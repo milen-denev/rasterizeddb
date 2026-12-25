@@ -603,6 +603,17 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// Whether something in scope at `at` has, or may have, a column spelled
+    /// `word`: `"ID"` is no column `id`, which [`Self::has`] takes it for.
+    fn may_have_spelled(&self, at: usize, word: &str, columns: Columns<'_>) -> bool {
+        use crate::core::sql_scan::{same_stored_name, shown_spaces};
+        SYSTEM_COLUMNS.contains(&word)
+            || self.scopes(at).into_iter().flat_map(|(_, items)| items).any(|item| {
+                let known = self.columns_of(item, columns, 0);
+                !known.all || known.names.iter().any(|n| same_stored_name(n, word) || shown_spaces(n) == word)
+            })
+    }
+
     fn columns_of(&self, item: &Item, columns: Columns<'_>, depth: usize) -> Known {
         let unknown = || Known { names: Vec::new(), all: false };
         let inner = match &item.source {
@@ -614,7 +625,19 @@ impl<'a> Text<'a> {
             Source::Function(name) if ONE_COLUMN.contains(&name.as_str()) => {
                 Known { names: vec![item.label.clone()], all: !self.kw(item.body_end - 1, "ORDINALITY") }
             }
-            Source::Function(_) | Source::Join => unknown(),
+            // (Asked for as no relation is called: `f(`.)
+            Source::Function(name) => match columns(&format!("{name}(")) {
+                Some(mut names) => {
+                    // One value goes by the alias, which is the row's otherwise.
+                    names.push(item.label.clone());
+                    if self.kw(item.body_end - 1, "ORDINALITY") {
+                        names.push("ordinality".to_string());
+                    }
+                    Known { names, all: true }
+                }
+                None => unknown(),
+            },
+            Source::Join => unknown(),
             Source::Query(range) => self.query_columns(range, columns, depth + 1),
         };
         match &item.columns {
@@ -953,6 +976,12 @@ impl<'a> Text<'a> {
             // `EXTRACT(year FROM d)`
             Tok::Punct('(') => !(before > 0 && self.kw(before - 1, "EXTRACT") && self.kw(at + 1, "FROM")),
             Tok::Punct(_) => true,
+            // `SELECT key "Key"`, `t.value "Value"`: an alias.
+            t if *quoted && any_kw(t, &["KEY", "VALUE", "ZONE"]) && !self.kw(at + 1, "VALUE") => {
+                !before.checked_sub(1).is_some_and(|i| {
+                    any_kw(&self.toks[i], &["SELECT", "DISTINCT", "ALL"]) || self.punct(i, ',') || self.punct(i, '.')
+                })
+            }
             t => any_kw(t, OPERAND_AFTER),
         }
     }
@@ -1245,6 +1274,15 @@ impl<'a> Text<'a> {
         self.queries.iter().any(|q| q.parts.iter().any(|p| p.range.contains(&at)))
     }
 
+    /// The functions it reads the rows of, by name.
+    pub(crate) fn functions(&self) -> Vec<String> {
+        let named = |i: &Item| match &i.source {
+            Source::Function(name) => Some(name.clone()),
+            _ => None,
+        };
+        self.items().filter_map(named).collect()
+    }
+
     /// The relations it reads, by name.
     pub(crate) fn relations(&self) -> Vec<String> {
         let named = |i: &Item| match &i.source {
@@ -1267,6 +1305,36 @@ impl<'a> Text<'a> {
             }
         }
         found > 0 && found == times
+    }
+
+    /// Puts the name `word` at `at`, a variable's too, where it belongs in
+    /// `found`.
+    fn told_beside(&self, at: usize, word: String, columns: Columns<'_>, found: &mut Beside) {
+        let place = (self.spans[at].clone(), word.clone());
+        if self.names_a_target(at) {
+            found.columns.push(place);
+            return;
+        }
+        if !self.reads_a_value(at) {
+            return;
+        }
+        let owner = self.owner(&word, at, columns);
+        // (An item that is the variable alone has no name once its value
+        // stands there.)
+        let named = !matches!(owner, Owner::Nobody) || (1..self.toks.len()).any(|i| self.kw(i - 1, "AS") && self.key(i).as_ref() == Some(&word));
+        if named && (self.means_an_output(at, &word, columns) || self.orders_by_an_output(at, &word)) {
+            found.columns.push(place);
+            return;
+        }
+        match owner {
+            Owner::Column(_) | Owner::Merged(..) | Owner::Unsure if !self.may_have_spelled(at, &word, columns) => found.free.push(place),
+            Owner::Column(item) if self.has(item, &word, columns) == Some(true) => found.either.push(place),
+            Owner::Merged(..) => found.either.push(place),
+            Owner::Unsure if self.is_of_both(at, &word, columns) => found.either.push(place),
+            Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
+            Owner::Nobody => found.free.push(place),
+            Owner::Row(_) => {}
+        }
     }
 
     fn reads_relations(&self) -> bool {
@@ -1572,10 +1640,24 @@ pub(crate) fn placed(
 /// `body`, a statement of the SQL function `function`, with its parameters'
 /// names told from its own as PostgreSQL tells them: a name that is a column
 /// where it stands is that column's (written quoted, which no argument is put
-/// in the place of), and `function.name` is the parameter (`$n`). `None` where
-/// nothing is to be told apart.
-pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String], columns: Columns<'_>) -> Option<String> {
+/// in the place of), and `function.name` is the parameter (`$n`), as is a
+/// quoted name that no column there is spelled as. `None` where nothing is to
+/// be told apart. `quoted_columns` are for a quoted name: `columns`, and those
+/// of the functions a query reads, by their names and a `(`.
+pub(crate) fn parameters_apart(
+    body: &str,
+    function: &str,
+    parameters: &[String],
+    columns: Columns<'_>,
+    quoted_columns: Columns<'_>,
+) -> Option<String> {
+    use crate::core::sql_scan::same_stored_name;
     let text = Text::new(body);
+    // (A name in a schema change is what it makes or drops, but in the query
+    // of a `CREATE TABLE … AS`.)
+    let takes = super::run_form::takes_parameters(body);
+    let makes = text.kw(0, "CREATE");
+    let place_of = |word: &str| parameters.iter().position(|p| !p.is_empty() && same_stored_name(p, word));
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for at in 0..text.toks.len() {
         let Some(word) = text.key(at) else { continue };
@@ -1583,8 +1665,8 @@ pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String]
             continue;
         }
         if text.punct(at + 1, '.') {
-            let place = text.key(at + 2).filter(|_| word == function && !text.punct(at + 3, '(') && !text.punct(at + 3, '.'));
-            let place = place.and_then(|name| parameters.iter().position(|p| *p == name));
+            let place = text.key(at + 2).filter(|_| same_stored_name(&word, function) && !text.punct(at + 3, '(') && !text.punct(at + 3, '.'));
+            let place = place.and_then(|name| place_of(&name));
             if let Some(place) = place
                 && !text.scopes(at).into_iter().flat_map(|(_, items)| items).any(|i| i.label == word)
             {
@@ -1592,7 +1674,25 @@ pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String]
             }
             continue;
         }
-        if matches!(text.toks[at], Tok::Word { quoted: true, .. }) || !parameters.contains(&word) {
+        if matches!(text.toks[at], Tok::Word { quoted: true, .. }) {
+            let around = text.queries.iter().filter(|q| q.range.contains(&at));
+            // `JSON_TABLE(… COLUMNS ("ID" int))`: one it makes.
+            let made = || (1..at).any(|i| text.punct(i, '(') && text.kw(i - 1, "COLUMNS") && text.past(i) > at);
+            if let Some(place) = place_of(&word).filter(|_| takes && !made())
+                && (!makes || around.clone().any(|q| q.parts.iter().any(|p| p.range.contains(&at))))
+            {
+                let mut found = Beside::default();
+                text.told_beside(at, word, quoted_columns, &mut found);
+                for (span, word) in found.free {
+                    // What a query in the body answers keeps its name.
+                    let named = around.clone().count() > 1 && super::functions::bare_select_item(body, &span);
+                    let name = if named { format!(" AS {}", quote_ident(&word)) } else { String::new() };
+                    edits.push((span, format!("${}{name}", place + 1)));
+                }
+            }
+            continue;
+        }
+        if !parameters.contains(&word) {
             continue;
         }
         let is_a_column = text.names_a_target(at)
@@ -1603,7 +1703,9 @@ pub(crate) fn parameters_apart(body: &str, function: &str, parameters: &[String]
                         Owner::Merged(..) => true,
                         Owner::Unsure => text.is_of_both(at, &word, columns),
                         _ => false,
-                    });
+                    }
+                    // (`"ID" = id`: the parameter beside a column `"ID"`.)
+                    && text.may_have_spelled(at, &word, columns));
         if is_a_column {
             edits.push((text.spans[at].clone(), format!("\"{word}\"")));
         }
@@ -1622,6 +1724,8 @@ pub(crate) struct Beside {
     pub either: Vec<(Range<usize>, String)>,
     /// Those of a relation whose columns are not known.
     pub unsure: Vec<(Range<usize>, String)>,
+    /// Those that no column there has.
+    pub free: Vec<(Range<usize>, String)>,
 }
 
 /// The names in `sql`, a statement of a PL/pgSQL body, that are a variable
@@ -1641,27 +1745,31 @@ pub(crate) fn beside_columns(sql: &str, is_variable: &dyn Fn(&str) -> bool, colu
         {
             continue;
         }
-        let place = (text.spans[at].clone(), word.clone());
-        if text.names_a_target(at) {
-            found.columns.push(place);
-        } else if !text.reads_a_value(at) {
+        text.told_beside(at, word, columns, &mut found);
+    }
+    found
+}
+
+/// What the quoted names of a PL/pgSQL statement mean that a variable, a row
+/// or a block of its body has. `named` answers whether one does, by the name
+/// and whether a `.` follows it. (What is `free` can only be the body's.)
+pub(crate) fn quoted_beside(sql: &str, named: &dyn Fn(&str, bool) -> bool, columns: Columns<'_>) -> Beside {
+    let text = Text::new(sql);
+    let mut found = Beside::default();
+    for at in 0..text.toks.len() {
+        if !matches!(text.toks[at], Tok::Word { quoted: true, .. }) || text.after_dot(at) {
             continue;
-        } else {
-            let owner = text.owner(&word, at, columns);
-            // (An item that is the variable alone has no name once its value
-            // stands there.)
-            let named = !matches!(owner, Owner::Nobody) || (1..text.toks.len()).any(|i| text.kw(i - 1, "AS") && text.key(i).as_ref() == Some(&word));
-            if named && (text.means_an_output(at, &word, columns) || text.orders_by_an_output(at, &word)) {
-                found.columns.push(place);
-                continue;
-            }
-            match owner {
-                Owner::Column(item) if text.has(item, &word, columns) == Some(true) => found.either.push(place),
-                Owner::Merged(..) => found.either.push(place),
-                Owner::Unsure if text.is_of_both(at, &word, columns) => found.either.push(place),
-                Owner::Column(_) | Owner::Unsure => found.unsure.push(place),
-                Owner::Row(_) | Owner::Nobody => {}
-            }
+        }
+        let Some(word) = text.key(at) else { continue };
+        let qualifies = text.punct(at + 1, '.');
+        if !named(&word, qualifies) {
+            continue;
+        }
+        let of_cursor = at > 1 && text.kw(at - 1, "OF") && text.kw(at - 2, "CURRENT");
+        if of_cursor || qualifies && !text.has_label(&word) {
+            found.free.push((text.spans[at].clone(), word));
+        } else if !qualifies {
+            text.told_beside(at, word, columns, &mut found);
         }
     }
     found
@@ -1997,9 +2105,36 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_variable_is_told_from_a_column() {
+        for (sql, want) in [
+            ("\"N n\" + 1", "0"),
+            ("SELECT \"N n\", \"v\" FROM s WHERE id = \"N n\"", "7 36"),
+            ("SELECT s.v AS \"N n\" FROM s ORDER BY \"N n\"", ""),
+            ("INSERT INTO s (\"v\") VALUES (\"N n\")", "28"),
+            ("SELECT \"N n\" FROM nosuch", ""),
+            ("\"R\".a + t.\"R\"", "0"),
+            ("SELECT \"R\".id FROM s \"R\"", ""),
+            ("DELETE FROM s WHERE CURRENT OF \"N n\"", "31"),
+            ("'a'::\"N n\" || f(\"N n\" => 1)", ""),
+            // A column of the name in another case is another.
+            ("SELECT v FROM s WHERE id = \"ID\"", "27"),
+            ("UPDATE s SET \"ID\" = 1", ""),
+            ("SELECT \"ID\" FROM s, nosuch", ""),
+            ("SELECT \"ID\" FROM (SELECT id AS \"ID\" FROM s) q", ""),
+            ("SELECT a.v FROM s a JOIN s b ON a.id = b.id WHERE a.id = \"ID\"", "57"),
+            ("SELECT v FROM s WHERE id = \"ID\" AND EXISTS (SELECT 1 FROM (SELECT 1 AS \"ID\") q)", "27"),
+            ("SELECT key \"N n\", t.value \"N n\", JSON_OBJECT('a' VALUE \"N n\") FROM s", "55"),
+        ] {
+            let named = |w: &str, qualifies: bool| if qualifies { w == "R" } else { ["N n", "v", "ID"].contains(&w) };
+            let free: Vec<String> = quoted_beside(sql, &named, &tables).free.iter().map(|(at, _)| at.start.to_string()).collect();
+            assert_eq!(free.join(" "), want, "{sql}");
+        }
+    }
+
+    #[test]
     fn a_column_is_told_from_a_parameter_of_its_name() {
         let apart = |body: &str| {
-            parameters_apart(body, "f", &["id".to_string(), "k".to_string()], &tables).unwrap_or_else(|| body.to_string())
+            parameters_apart(body, "f", &["id".to_string(), "k".to_string()], &tables, &tables).unwrap_or_else(|| body.to_string())
         };
         for (body, want) in [
             ("SELECT v FROM s WHERE id = k", "SELECT v FROM s WHERE \"id\" = k"),
@@ -2011,8 +2146,44 @@ mod tests {
             ("UPDATE s SET id = k WHERE v = f.id", "UPDATE s SET \"id\" = k WHERE v = $1"),
             ("UPDATE s SET v = 1, id = k WHERE v = f.id", "UPDATE s SET v = 1, \"id\" = k WHERE v = $1"),
             ("SELECT f.id FROM s f", "SELECT f.id FROM s f"),
+            ("SELECT v FROM s WHERE id = \"id\" AND v = \"k\"", "SELECT v FROM s WHERE \"id\" = \"id\" AND v = $2"),
         ] {
             assert_eq!(apart(body), want);
+        }
+    }
+
+    #[test]
+    fn a_quoted_parameter_is_told_from_a_column() {
+        let columns = |name: &str| match name {
+            "g(" => Some(vec!["id".to_string()]),
+            "h(" => Some(vec!["ID".to_string()]),
+            "m" => Some(vec!["ID".to_string()]),
+            _ => tables(name),
+        };
+        let names = ["ID".to_string(), "N_0x20_n".to_string(), "id".to_string()];
+        for (body, want) in [
+            ("SELECT v FROM s WHERE id = \"ID\"", "SELECT v FROM s WHERE \"id\" = $1"),
+            ("SELECT \"ID\" + \"N_0x20_n\" + \"id\"", "SELECT $1 + $2 + $3"),
+            ("DELETE FROM s WHERE s.id = \"ID\"", "DELETE FROM s WHERE s.id = $1"),
+            ("UPDATE s SET v = \"ID\" WHERE s.id = f.\"ID\"", "UPDATE s SET v = $1 WHERE s.id = $1"),
+            ("INSERT INTO m (\"ID\") VALUES (\"ID\")", "INSERT INTO m (\"ID\") VALUES ($1)"),
+            ("INSERT INTO m SELECT \"ID\"", "INSERT INTO m SELECT $1"),
+            // A column of the very name is the column's.
+            ("SELECT 1 FROM m WHERE \"ID\" = 1", "SELECT 1 FROM m WHERE \"ID\" = 1"),
+            // And an unquoted name beside it is the parameter's.
+            ("SELECT 1 FROM m WHERE \"ID\" = id", "SELECT 1 FROM m WHERE \"ID\" = id"),
+            ("SELECT 1 FROM g() WHERE g.id = \"ID\"", "SELECT 1 FROM g() WHERE g.id = $1"),
+            ("SELECT 1 FROM h() WHERE \"ID\" = 1", "SELECT 1 FROM h() WHERE \"ID\" = 1"),
+            ("SELECT 1 FROM g() \"ID\" WHERE \"ID\" = 1", "SELECT 1 FROM g() \"ID\" WHERE \"ID\" = 1"),
+            ("WITH q AS (SELECT \"ID\") SELECT \"ID\" FROM q", "WITH q AS (SELECT $1 AS \"ID\") SELECT \"ID\" FROM q"),
+            (
+                "SELECT \"ID\" FROM JSON_TABLE('[]', '$[*]' COLUMNS (\"ID\" int)) j",
+                "SELECT \"ID\" FROM JSON_TABLE('[]', '$[*]' COLUMNS (\"ID\" int)) j",
+            ),
+            ("CREATE TABLE z (\"ID\" int)", "CREATE TABLE z (\"ID\" int)"),
+            ("CREATE TABLE z AS SELECT v FROM s WHERE s.id = \"ID\"", "CREATE TABLE z AS SELECT v FROM s WHERE s.id = $1"),
+        ] {
+            assert_eq!(parameters_apart(body, "f", &names, &columns, &columns).unwrap_or_else(|| body.to_string()), want);
         }
     }
 

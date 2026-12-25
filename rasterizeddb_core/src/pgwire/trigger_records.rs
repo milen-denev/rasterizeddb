@@ -299,17 +299,10 @@ fn constant(name: &str) -> Failure {
     ("22005".into(), format!("variable \"{name}\" is declared CONSTANT"))
 }
 
+/// `target` as `triggers::target_name` gives it.
 pub(super) fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
-    if let Some(at) = vars.iter().rposition(|(name, _, _)| name == target) {
+    if let Some(at) = (0..vars.len()).rev().find(|at| plpgsql_statements::is_called(vars, *at, target)) {
         return Ok(at);
-    }
-    // `"My Var"`, which an assignment's target has in small letters.
-    if let Some(quoted) = target.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        let quoted = quoted.replace("\"\"", "\"");
-        let named = |same: &dyn Fn(&str) -> bool| vars.iter().rposition(|(name, _, _)| same(name));
-        if let Some(at) = named(&|name| name == quoted).or_else(|| named(&|name| name.eq_ignore_ascii_case(&quoted))) {
-            return Ok(at);
-        }
     }
     if let Some((record, column)) = target.split_once('.')
         && is_row(vars, record.trim())
@@ -327,7 +320,7 @@ pub(super) fn found_at(vars: &Vars, target: &str) -> Result<usize, Failure> {
     }
     // `f.a`, `block.a`.
     if let Some((label, rest)) = target.split_once('.')
-        && let Some(at) = plpgsql_statements::of_label(vars, label.trim(), &rest.trim().replace('"', ""))
+        && let Some(at) = plpgsql_statements::of_label(vars, label.trim(), rest.trim())
     {
         return Ok(at);
     }
@@ -533,7 +526,15 @@ async fn assign_element(
 /// The row that `word` names, `Some(None)` for a NULL one; `None` where it
 /// names none.
 fn row_named(word: &str, ctx: &Context<'_>, new: Option<&Values>, old: Option<&Values>, vars: &Vars) -> Option<Option<Fields>> {
-    let word = word.trim().to_ascii_lowercase();
+    let word = word.trim();
+    let word = match word.starts_with('"') {
+        // (The name its variable is kept by.)
+        true => {
+            let name = triggers::target_name(word)?;
+            (0..vars.len()).rev().find(|at| plpgsql_statements::is_called(vars, *at, &name)).map_or(name, |at| vars[at].0.clone())
+        }
+        false => word.to_ascii_lowercase(),
+    };
     if is_row(vars, &word) {
         let fields = fields_of(vars, &word);
         return Some((!fields.is_empty() && !is_null_row(vars, &word)).then_some(fields));
@@ -834,10 +835,11 @@ pub(super) async fn dynamic(
         at.map(|at| &expr[at + word.len()..other.filter(|o| *o > at).unwrap_or(expr.len())])
     };
     let (targets, strict) = clause(into, "INTO", using).map_or(("", false), triggers::after_strict);
-    let targets: Vec<String> = targets.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-    if into.is_some() && (targets.is_empty() || targets.iter().any(|t| !t.contains('"') && t.contains(char::is_whitespace))) {
-        return Ok(Err(("42601".into(), "EXECUTE … INTO names no variable".into())));
-    }
+    let targets = match triggers::target_names(targets) {
+        Some(targets) => targets,
+        None if into.is_none() => Vec::new(),
+        None => return Ok(Err(("42601".into(), "EXECUTE … INTO names no variable".into()))),
+    };
     let end = into.into_iter().chain(using).min().unwrap_or(expr.len());
     let text = match substitute(expr[..end].trim(), ctx, new, old, vars) {
         Ok(text) => text,

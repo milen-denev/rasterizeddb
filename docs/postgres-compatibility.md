@@ -429,6 +429,10 @@ nothing at all, and point lookups improve ~18x.
   that has `a` (42703), in `MERGE`, `CREATE INDEX`, `ALTER TABLE`, `COPY` and
   `GRANT` and in the keys and checks of a `CREATE TABLE` too. A `MERGE` after
   a `WITH` and a generated column's expression still find `a`.
+  So is a quoted parameter of a function in its body: `id = "ID"` compares the
+  column with the parameter. Not told so is one beside a function that returns
+  `record`, a `JSON_TABLE`, a `WITH` item that writes, a join in parentheses with an alias, or
+  a relation of `information_schema`: name the parameter `f."ID"` or `$1` there.
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
@@ -2623,8 +2627,9 @@ source) all run now and are no longer gaps. What is still missing:
   parameters written `f.a`, and `WHEN query_canceled`, which takes a statement
   stopped by its `statement_timeout`, not one stopped by a limit the server
   holds the session to. Refused (0A000): a cursor over a write with
-  `RETURNING`, a cursor argument that is a row, and an `ALIAS FOR` in a nested
-  block. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
+  `RETURNING`, a cursor argument that is a row, an `ALIAS FOR` in a nested
+  block, and one for a variable that a block or a loop inside the body declares
+  again. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
   `CREATE FUNCTION`, `CREATE PROCEDURE` and `ALTER FUNCTION` take `SET name TO
   value`, `SET name FROM CURRENT` and `RESET`; the value holds for the call and
   goes back after it, on an error too. `COST`, `ROWS`, `PARALLEL` and

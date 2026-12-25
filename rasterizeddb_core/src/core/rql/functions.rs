@@ -1654,8 +1654,30 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
     }
     let mut views = ViewColumns::new();
     for routine in found.iter_mut().filter(|r| r.language == "sql" && !r.arg_names.iter().all(String::is_empty)) {
-        read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
-        with_parameters_apart(database, routine, &views);
+        let (mut relations, functions) = {
+            let text = call_scope::Text::new(&routine.body);
+            (text.relations(), if routine.body.contains('"') { text.functions() } else { Vec::new() })
+        };
+        // (A temporary one of the session's is read where no other has its name.)
+        let own: Vec<(String, String)> = relations
+            .iter()
+            .filter(|name| database.schema_view(name).is_none() && !database.views.contains(name))
+            .filter_map(|name| Some((name.clone(), super::own_temporaries::real_name(name)?)))
+            .collect();
+        relations.extend(own.iter().map(|(_, real)| real.clone()));
+        read_view_columns(database, relations, tx, &mut views).await;
+        for (name, real) in own {
+            let columns = columns_of(database, &views, &real);
+            views.insert(name, columns);
+        }
+        let mut given = ViewColumns::new();
+        for function in functions {
+            if database.functions.names.contains_key(&function) && !given.contains_key(&function) {
+                let columns = columns_given(database, &Box::pin(load(database, Some(&function), tx)).await?);
+                given.insert(function, columns);
+            }
+        }
+        with_parameters_apart(database, routine, &views, &given);
     }
     for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
         read_view_columns(database, call_scope::Text::new(&routine.body).relations(), tx, &mut views).await;
@@ -2060,13 +2082,23 @@ fn with_spelled_defaults(database: &Database, routine: &mut Routine) {
 
 /// The names of an SQL function's parameters in its body told from the
 /// columns of what it reads ([`call_scope::parameters_apart`]). `views` has
-/// the columns of the views it names.
-fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &ViewColumns) {
+/// the columns of the views it names, `given` those of the functions.
+fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &ViewColumns, given: &ViewColumns) {
     if routine.language != "sql" || routine.arg_names.iter().all(String::is_empty) {
         return;
     }
     let columns = |name: &str| columns_of(database, views, name);
-    let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns);
+    // Those of the engine's own relations and functions are in small letters:
+    // which, is not told here, and a parameter of such a name may be one.
+    let small = || Some(routine.arg_names.iter().map(|name| name.to_ascii_lowercase()).collect::<Vec<String>>());
+    let quoted_columns = |name: &str| match name.strip_suffix('(') {
+        None => columns(name).or_else(|| if super::catalog_views::is_catalog_view(name) { small() } else { None }),
+        Some(function) if database.functions.names.contains_key(function) => given.get(function).cloned().flatten(),
+        // (Its columns are named in the call.)
+        Some("json_table") => None,
+        Some(_) => small(),
+    };
+    let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns, &quoted_columns);
     let body = match routine.body.trim().trim_end_matches(';').contains(';') {
         false => apart(&routine.body),
         true => {
@@ -2079,6 +2111,32 @@ fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &Vie
     }
 }
 
+/// `routine`, one that is not kept yet, with its parameters' names told from
+/// the columns of the tables its body reads.
+pub(super) fn told_apart(database: &Database, routine: &Routine) -> Routine {
+    let mut told = routine.clone();
+    with_stored_names(database, &mut told);
+    with_parameters_apart(database, &mut told, &ViewColumns::new(), &ViewColumns::new());
+    told
+}
+
+/// The columns `routines`, those of one name, have in a `FROM` list, but for
+/// the one that goes by the alias; `None` where they are not known.
+fn columns_given(database: &Database, routines: &[Routine]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for routine in routines.iter().filter(|r| r.kind == RoutineKind::Function) {
+        let outputs = routine.out_columns();
+        if let Some(columns) = routine.table_columns().ok()? {
+            names.extend(columns.into_iter().map(|(name, _)| name));
+        } else if !outputs.is_empty() {
+            names.extend(outputs.into_iter().map(|(_, name, _)| name));
+        } else if crate::core::rql::expr::cast_target(&routine.return_type).is_none() {
+            names.extend(columns_of(database, &ViewColumns::new(), &routine.return_type)?);
+        }
+    }
+    Some(names)
+}
+
 /// The same of a PL/pgSQL body that is put in where it is called: one that
 /// reads `f.a`, or a name that is a variable's and a column's, is run instead,
 /// which tells them, but for the body of one `RETURN` that reads `f.a` alone.
@@ -2087,23 +2145,35 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
         return;
     }
     let expression = plpgsql_return_expression(&routine.body);
-    if expression.is_none() && super::plpgsql_inline::as_expression(&routine.body, &routine.return_type).is_none() {
+    let Some(put_in) = expression.clone().or_else(|| super::plpgsql_inline::as_expression(&routine.body, &routine.return_type)) else {
         return;
-    }
+    };
     let qualified = super::triggers::qualified_by(&routine.body, &routine.name);
     let declared: Vec<String> = match expression {
         Some(_) => Vec::new(),
         None => super::triggers::parse_plpgsql(&routine.body).map(|b| b.declarations.into_iter().map(|(name, ..)| name).collect()).unwrap_or_default(),
     };
-    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name.eq_ignore_ascii_case(word));
+    let is_variable = |word: &str| routine.arg_names.iter().chain(&declared).any(|name| name == word);
     let columns = |name: &str| columns_of(database, views, name);
     let both = |text: &str| !call_scope::beside_columns(text, &is_variable, &columns).either.is_empty();
     let shared = crate::pgwire::split_statements(&routine.body).iter().any(|text| both(text));
+    // A variable read by its quoted name, which nothing is put in the place
+    // of: the names there are the caller's.
+    let place_of = |word: &str| routine.arg_names.iter().position(|name| !name.is_empty() && crate::core::sql_scan::same_stored_name(name, word));
+    let is_quoted = |word: &str, qualifies: bool| !qualifies && (place_of(word).is_some() || declared.iter().any(|name| name == word));
+    // (With `OUT` parameters it is run.)
+    let quoted = if routine.declared.is_empty() { call_scope::quoted_beside(&put_in, &is_quoted, &columns).free } else { Vec::new() };
+    let shared = shared || expression.is_none() && !quoted.is_empty();
+    let expression = expression.map(|e| {
+        let edits = quoted.into_iter().filter_map(|(at, name)| Some((at, format!("${}", place_of(&name)? + 1)))).collect();
+        crate::core::sql_scan::put_in(&e, edits)
+    });
     routine.body = match expression {
-        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns) {
+        Some(e) if qualified && !shared => match call_scope::parameters_apart(&e, &routine.name, &routine.arg_names, &columns, &columns) {
             Some(e) => format!("BEGIN RETURN {e}; END"),
-            None => return,
+            None => routine.body.replacen(&put_in, &e, 1),
         },
+        Some(e) if !shared => routine.body.replacen(&put_in, &e, 1),
         _ if qualified || shared => {
             // (Its line is one of those before the body: an error counts them.)
             if let Some(line) = routine.around.0.find('\n') {
@@ -2115,20 +2185,30 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
     };
 }
 
+/// `plpgsql_inline::as_expression` of `routine`; `None` where its body names
+/// a parameter in quotes too, which only running it tells from a column.
+fn computed_expression(routine: &Routine) -> Option<String> {
+    use super::plpgsql_inline::{as_expression, quotes_one_of};
+    if quotes_one_of(&routine.body, &routine.arg_names) {
+        return None;
+    }
+    as_expression(&routine.body, &routine.return_type)
+}
+
 /// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
 /// in where it is called, spelled as `rewrite_statement_text` leaves a
 /// statement. Any other is kept as it is.
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
     let mut spelled = routine.clone();
     with_stored_names(database, &mut spelled);
-    with_parameters_apart(database, &mut spelled, &ViewColumns::new());
+    with_parameters_apart(database, &mut spelled, &ViewColumns::new(), &ViewColumns::new());
     with_variables_apart(database, &mut spelled, &ViewColumns::new());
     with_spelled_defaults(database, &mut spelled);
     let routine = &spelled;
     let body = match routine.language.as_str() {
         "sql" => Some(crate::core::rql::triggers::without_comments(&routine.body)),
         "plpgsql" => plpgsql_return_expression(&routine.body)
-            .or_else(|| crate::core::rql::plpgsql_inline::as_expression(&routine.body, &routine.return_type))
+            .or_else(|| computed_expression(routine))
             .map(|expression| format!("SELECT {expression}")),
         _ => None,
     };
@@ -3600,7 +3680,7 @@ pub(super) fn body_of(routine: &Routine) -> Result<String, Refusal> {
         }
         // (An `OUT` parameter is a variable, which only running it has.)
         _ => match Some(routine).filter(|r| r.declared.is_empty()).and_then(|r| {
-            plpgsql_return_expression(&r.body).or_else(|| crate::core::rql::plpgsql_inline::as_expression(&r.body, &r.return_type))
+            plpgsql_return_expression(&r.body).or_else(|| computed_expression(r))
         }) {
             Some(expression) => format!("SELECT {expression}"),
             None if routine.return_type == "trigger" => {
