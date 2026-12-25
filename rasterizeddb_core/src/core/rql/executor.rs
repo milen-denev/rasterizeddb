@@ -6262,12 +6262,25 @@ async fn keys_pointing_at(
 ) -> Result<(Vec<(String, crate::core::rql::foreign_key::ForeignKey)>, Vec<String>), String> {
     let (mut keys, parent) = crate::core::rql::declared_partitions::referencing_now(database, parent_table, tx).await?;
     without_truncated(&mut keys);
+    without_dropped(database, &mut keys, tx);
     Ok((keys, std::iter::once(parent_table.to_string()).chain(parent).collect()))
 }
 
 tokio::task_local! {
     /// The tables the `TRUNCATE` running empties ([`execute_truncate`]).
     static TRUNCATED: Arc<Vec<String>>;
+}
+
+/// Leaves out of `keys` those of a table that `tx`'s block has dropped: it is
+/// there until the commit, and references nothing.
+fn without_dropped(database: &Database, keys: &mut Vec<(String, crate::core::rql::foreign_key::ForeignKey)>, tx: TxId) {
+    if keys.is_empty() {
+        return;
+    }
+    let dropped = database.block_drops_pending(database.transactions.top_level(tx));
+    if !dropped.is_empty() {
+        keys.retain(|(child, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(child)));
+    }
 }
 
 /// Leaves out of `keys` those of a table that is being emptied by the same
@@ -17626,10 +17639,11 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
             partitioned.push(name);
         }
         let parent = tables[at].clone();
-        let (keys, whole) = match crate::core::rql::declared_partitions::referencing_now(database, &parent, tx).await {
+        let (mut keys, whole) = match crate::core::rql::declared_partitions::referencing_now(database, &parent, tx).await {
             Ok(found) => found,
             Err(e) => return ddl_error(&e),
         };
+        without_dropped(database, &mut keys, tx);
         for (child, fk) in keys {
             if fk.is_deleted {
                 continue;

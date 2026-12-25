@@ -551,3 +551,35 @@ async fn a_counter_is_asked_of_a_column_that_is_there() {
     ])
     .await;
 }
+
+/// A table is gone to its block at once, though its drop runs at the commit:
+/// what its keys ask, and what is asked of keys that named it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_tables_keys_are_gone_to_its_block() {
+    in_order(&[""], &[
+        ("A create table fa (id int primary key)", ""),
+        ("A create table fb (id int, a int references fa)", ""),
+        ("A insert into fa values (1)", ""),
+        ("A insert into fb values (1, 1)", ""),
+        ("A begin", ""),
+        ("A drop table fb", ""),
+        ("A update fa set id = 2", ""),
+        ("A delete from fa", ""),
+        ("A insert into fa values (3)", ""),
+        ("A truncate fa", ""),
+        ("A rollback", ""),
+        ("A delete from fa", "!23503"),
+        ("A begin", ""),
+        ("A drop table fa cascade", ""),
+        ("A insert into fb values (2, 77)", ""),
+        ("A rollback", ""),
+        ("A insert into fb values (2, 77)", "!23503"),
+        ("A begin", ""),
+        ("A drop table fa cascade", ""),
+        ("A insert into fb values (2, 77)", ""),
+        ("A commit", ""),
+        ("A select id, a from fb order by 1", "1|1 / 2|77"),
+        ("A select count(*) from pg_constraint where conname = 'fb_a_fkey'", "0"),
+    ])
+    .await;
+}

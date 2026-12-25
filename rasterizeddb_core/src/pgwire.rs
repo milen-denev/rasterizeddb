@@ -14945,6 +14945,22 @@ where
     {
         return Ok(true);
     }
+    if let crate::core::rql::views::TableDdl::Drop { names, cascade: true, .. } = &ddl {
+        for (child, key) in keys_going_with(database, state, names) {
+            let shown = crate::core::rql::catalog_views::pg_ident;
+            crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {}", shown(&key), shown(&child)));
+            // In a block the tables go at its commit, and the keys would ask
+            // for their rows until then. (Else they go with the tables.)
+            if state.current_tx().is_some() {
+                let quoted = crate::core::rql::views::quote_ident;
+                let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quoted(&child), quoted(&key));
+                if let Err(e) = Box::pin(view_statements::run_resolved_ddl(database, state, &sql)).await? {
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
     // A parent's locks before anything of it goes: outside a block each
     // delete below commits by itself, and the DROP that then waited for a
     // reader's block had already taken the partitions out of the catalogue,
@@ -15010,6 +15026,26 @@ where
         }
     }
     Ok(false)
+}
+
+/// The foreign keys other tables have on `names`, which are being dropped,
+/// each its table and its name. (Not a partition's or a parent's:
+/// `declared_partition_statements` has those.)
+fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) -> Vec<(String, String)> {
+    let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let mut keys = Vec::new();
+    for table in names.iter().filter(|n| database.has_table(n) && !gone.contains(n)) {
+        for (child, key) in database.referencing_keys(table) {
+            let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
+            let partitioned = [table, &child]
+                .iter()
+                .any(|t| database.declared_partitions.contains(t) || crate::core::rql::declared_partitions::noted_parent(database, t).is_some());
+            if !key.is_deleted && !going && !partitioned && !keys.contains(&(child.clone(), key.name.clone())) {
+                keys.push((child, key.name));
+            }
+        }
+    }
+    keys
 }
 
 /// The refusal of a `DROP TABLE` or `ALTER TABLE` of a relation that is no
