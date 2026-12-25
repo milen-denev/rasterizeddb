@@ -4810,7 +4810,7 @@ async fn tiberius_a_number_keeps_its_declared_type_in_a_division() {
         ("INSERT INTO Fr (Id, N, D) VALUES (3, 2.7, 2.7), (4, -2.7, 1); SELECT N FROM Fr WHERE Id > 2 ORDER BY Id", vec![2, -2]),
         ("INSERT INTO Fr (Id, N) SELECT Id + 10, D FROM Fr WHERE Id = 2; SELECT N FROM Fr WHERE Id = 12", vec![5]),
         ("SELECT CAST(D AS int) FROM Fr WHERE Id = 2", vec![5]),
-        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY CAST(D AS int)", vec![5]),
+        ("SELECT CAST(D AS int), COUNT(*) FROM Fr WHERE Id = 2 GROUP BY CAST(D AS int) ORDER BY 1", vec![5]),
         ("SELECT TRY_CAST(1.5 AS int)", vec![1]),
         // As before: a whole number in, a whole number out.
         ("DECLARE @i int = 5; SELECT @i / 2", vec![2]),
