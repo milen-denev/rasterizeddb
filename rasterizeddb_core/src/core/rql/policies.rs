@@ -1364,6 +1364,37 @@ fn rewrite_within(
     Ok(Applied { text: Some(text.trim_end().to_string()), check, names, reads, held: held_now.into_inner() })
 }
 
+/// `stmt` with another name for each of its `WITH` items, at any depth, that
+/// is called as one of `names` (lowercased), the words of a text about to be
+/// put into it: a view's query or a function's body, which reads the
+/// catalogue's relations and never the statement's items. An item is put in by
+/// name over the whole text, and one called as a table that text reads, or as
+/// an alias in it, was read there in its place. `None` when none is.
+pub(crate) fn with_items_renamed(stmt: &str, names: &std::collections::HashSet<String>) -> Result<Option<String>, Refusal> {
+    if names.is_empty() || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"WITH") {
+        return Ok(None);
+    }
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(stmt);
+    let items = crate::core::rql::lock_set::cte_items(&toks);
+    // One that is read as an item later on and is none here.
+    if let Ok(Some((defs, _))) = crate::core::rql::cte::split_with(stmt)
+        && defs.iter().any(|d| names.contains(&d.name.to_lowercase()) && !items.iter().any(|i| i.name.eq_ignore_ascii_case(&d.name)))
+    {
+        return Err(("42601", "syntax error in the WITH clause".to_string()));
+    }
+    if !items.iter().any(|item| names.contains(&item.name.to_ascii_lowercase()) || names.contains(&item.name.to_lowercase())) {
+        return Ok(None);
+    }
+    let references = crate::core::rql::lock_set::relation_references(stmt);
+    let mut edits = renamed_items(stmt, &toks, &spans, &references, &items, names, &[]);
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut text = stmt.to_string();
+    for (span, value) in edits {
+        text.replace_range(span, &value);
+    }
+    Ok(Some(text))
+}
+
 /// The edits that give another name to each `WITH` item of `stmt` named
 /// like something the policies' text writes (`names`), and to those in
 /// `shadowing`. A `WITH` item is put in by name, over the whole text, so one
@@ -1386,7 +1417,7 @@ fn renamed_items(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            if !shadowing.contains(&i) && !names.contains(&item.name.to_ascii_lowercase()) {
+            if !shadowing.contains(&i) && !names.contains(&item.name.to_ascii_lowercase()) && !names.contains(&item.name.to_lowercase()) {
                 return None;
             }
             loop {
@@ -1407,7 +1438,9 @@ fn renamed_items(
         let Some(at) = token_at(spans, r.span.start).filter(|&at| spans[at] == r.span && !r.is_written()) else { continue };
         let Tok::Word { text, quoted } = &toks[at] else { continue };
         if let Some(name) = cte_at(items, &column_key(text, *quoted), at).and_then(|i| renamed[i].as_ref()) {
-            let alias = if r.aliased { String::new() } else { format!(" AS {}", &stmt[r.span.clone()]) };
+            // (`TABLE t` takes no alias.)
+            let bare = r.aliased || at > 0 && crate::core::rql::lock_set::is_kw(&toks[at - 1], "TABLE");
+            let alias = if bare { String::new() } else { format!(" AS {}", &stmt[r.span.clone()]) };
             out.push((r.span.clone(), format!("{name}{alias}")));
         }
     }

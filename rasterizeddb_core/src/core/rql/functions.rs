@@ -1429,6 +1429,8 @@ pub async fn inline_calls(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        // The words of the bodies put in.
+        let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut scope: Option<Scope<'_>> = None;
         for call in &calls {
             if !cache.contains_key(&call.name) {
@@ -1452,6 +1454,11 @@ pub async fn inline_calls(
                 if !crate::core::rql::privileges::may_execute(acl.as_deref().map(Vec::as_slice).unwrap_or_default(), role, &key) {
                     return Err(("42501", format!("permission denied for function {}", routine.name)));
                 }
+            }
+            if routine.language != crate::core::js::LANGUAGE
+                && let Some(body) = query_put_in(routine)
+            {
+                brought.extend(crate::core::rql::lock_set::named_words(&body).into_iter().map(|w| w.name.to_lowercase()));
             }
             let from = from_items.iter().find(|(start, _)| *start == call.span.start);
             let text_for = match from {
@@ -1512,6 +1519,13 @@ pub async fn inline_calls(
         drop(scope);
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
+        }
+        // A body names the relations of the catalogue: an item of the
+        // caller's WITH called as one of them would stand in for it.
+        if let Some(renamed) = crate::core::rql::policies::with_items_renamed(&text, &brought)? {
+            text = renamed;
+            changed = true;
+            continue;
         }
         replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         for (span, value) in replaced {

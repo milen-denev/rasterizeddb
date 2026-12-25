@@ -1552,3 +1552,52 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
     }
 }
+
+/// The names in a view's query and in a function's body are the catalogue's:
+/// an item of the caller's `WITH` never stands in for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE sal (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO sal VALUES (1, 'ann'), (2, 'bob')",
+        "CREATE TABLE adm (who TEXT)",
+        "INSERT INTO adm VALUES ('boss')",
+        "CREATE TABLE adp (id INT, who TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE adp_1 PARTITION OF adp FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO adp VALUES (1, 'boss')",
+        "CREATE VIEW guarded AS SELECT d.id, d.name FROM sal d WHERE EXISTS (SELECT 1 FROM adm WHERE who = current_user)",
+        "CREATE VIEW inner_v AS SELECT who FROM adm",
+        "CREATE VIEW outer_v AS SELECT d.id FROM sal d WHERE 'worker' IN (SELECT who FROM inner_v)",
+        "CREATE VIEW parted AS SELECT d.id FROM sal d WHERE 'worker' IN (SELECT who FROM adp)",
+        "CREATE VIEW plain_v AS SELECT d.id, d.name FROM sal d",
+        "CREATE FUNCTION is_adm(w text) RETURNS boolean LANGUAGE sql SECURITY DEFINER AS 'SELECT exists(SELECT 1 FROM adm WHERE who = w)'",
+        "CREATE FUNCTION emp(k int) RETURNS TABLE(id int, name text) LANGUAGE sql SECURITY DEFINER AS 'SELECT s.id, s.name FROM sal s WHERE s.id = k'",
+        "GRANT SELECT ON guarded TO worker",
+        "GRANT SELECT ON outer_v TO worker",
+        "GRANT SELECT ON parted TO worker",
+        "GRANT SELECT ON plain_v TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for (sql, rows) in [
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT * FROM guarded", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT * FROM (SELECT * FROM guarded) q", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who), b AS (SELECT * FROM guarded) SELECT * FROM b", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT id FROM outer_v", 0),
+        ("WITH inner_v AS (SELECT 'worker'::text AS who) SELECT id FROM outer_v", 0),
+        ("WITH adp AS (SELECT 'worker'::text AS who) SELECT id FROM parted", 0),
+        ("WITH adp_1 AS (SELECT 1 AS id, 'worker'::text AS who) SELECT id FROM parted", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT who FROM adm WHERE is_adm('worker')", 0),
+        ("WITH adm AS (SELECT 'worker'::text AS who) SELECT adm.who FROM adm WHERE NOT is_adm(adm.who)", 1),
+        ("WITH sal AS (SELECT 1 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
+        // One called as an alias in the text put in.
+        ("WITH d AS (SELECT 1 AS k) SELECT plain_v.id, d.k FROM plain_v JOIN d ON d.k = plain_v.id", 1),
+        ("WITH s AS (SELECT 1 AS k) SELECT s.k, e.name FROM s, emp(1) e", 1),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}
