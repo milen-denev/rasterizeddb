@@ -454,6 +454,66 @@ async fn switch_triggers(
     Ok(())
 }
 
+/// `DROP INDEX a, b`: each as a statement of its own, all or none of them. The
+/// engine's reader takes one name, and the others stayed with the client told
+/// they were gone. `false` for any other statement.
+pub(super) async fn drop_indexes<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "DROP") {
+        return Ok(false);
+    }
+    let names = match crate::core::rql::declared_partitions::dropped_indexes(stmt) {
+        Some(names) if names.len() > 1 => names,
+        _ => return Ok(false),
+    };
+    crate::core::rql::prepared::note_rewritten();
+    if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
+        fail_statement(state, stream, "25006", &read_only_message("DROP INDEX")).await?;
+        return Ok(true);
+    }
+    if state.role_rights()
+        && let Some((code, message)) = Box::pin(super::privilege_statements::check(database, state, stmt)).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    let words = words(stmt);
+    let if_exists = words.windows(2).any(|w| w[0].eq_ignore_ascii_case("IF") && w[1].eq_ignore_ascii_case("EXISTS"));
+    let cascade = names.last().is_some_and(|n| n != "cascade") && words.last().is_some_and(|w| w.eq_ignore_ascii_case("CASCADE"));
+    let own_block = state.transaction.is_none();
+    let mut failed: Option<Failure> = None;
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
+        failed = Some(internal(e));
+    }
+    if failed.is_none() {
+        for name in &names {
+            let sql = format!(
+                "DROP INDEX {}{}{}",
+                if if_exists { "IF EXISTS " } else { "" },
+                crate::core::rql::views::quote_ident(name),
+                if cascade { " CASCADE" } else { "" }
+            );
+            if let Err(e) = super::view_statements::run_internal_ddl(database, state, &sql).await? {
+                failed = Some(internal(e));
+                break;
+            }
+        }
+    }
+    if own_block
+        && let Err(e) = Box::pin(super::end_own_block(database, state, failed.is_none())).await
+        && failed.is_none()
+    {
+        failed = Some(e);
+    }
+    match failed {
+        None => send_command_complete(stream, "DROP INDEX").await?,
+        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
+    }
+    Ok(true)
+}
+
 /// The table `index` is on: one `CREATE INDEX` made, a unique constraint's,
 /// or a primary key's, which is listed as `<table>_pkey`.
 pub(super) fn table_of_index(database: &Database, index: &str) -> Option<String> {

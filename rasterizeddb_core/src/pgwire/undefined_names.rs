@@ -337,6 +337,11 @@ pub(super) fn diagnose(
             "update" => Some(reader.update()),
             "delete" => Some(reader.delete()),
             "insert" => Some(reader.insert()),
+            // `CREATE TABLE t AS SELECT …`, a view's too: its query.
+            "create" => {
+                let query = reader.top_level(0, toks.len(), |i, t| t.is_word("as") && toks.get(i + 1).is_some_and(|t| t.is_word("select")));
+                query.first().map(|at| reader.select(at + 1, toks.len(), &[]))
+            }
             _ => None,
         }
     };
@@ -1269,6 +1274,8 @@ mod tests {
         assert_eq!(diag("SELECT a FROM fx WHERE EXISTS (SELECT 1 FROM fo WHERE fo.id = a + nosuch)", msg), col("nosuch"));
         assert_eq!(diag("UPDATE fx SET a = a + nosuch WHERE id = 1", msg), col("nosuch"));
         assert_eq!(diag("DELETE FROM fx WHERE a = nosuch + 1", msg), col("nosuch"));
+        assert_eq!(diag("CREATE TABLE c (x) AS SELECT a + nosuch b FROM fx", msg), col("nosuch"));
+        assert_eq!(diag("CREATE TABLE c (nosuch int)", msg), None);
     }
 
     #[test]

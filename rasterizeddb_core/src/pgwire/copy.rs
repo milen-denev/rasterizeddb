@@ -1017,6 +1017,9 @@ fn target_columns(
     if named.is_empty() {
         return Ok(fields.iter().map(|f| typed(f)).collect());
     }
+    if let Some(twice) = named.iter().enumerate().find_map(|(at, name)| named[..at].iter().any(|n| n.eq_ignore_ascii_case(name)).then_some(name)) {
+        return Err(refuse("42701", format!("column \"{twice}\" specified more than once")));
+    }
     named
         .iter()
         .map(|n| {

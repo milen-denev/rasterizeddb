@@ -1368,3 +1368,41 @@ async fn a_signal_is_sent_for_the_rows_that_are_reached() {
     let answer = said(&db, &mut s, "SELECT rdb_signal_backend('0', 0, 1)").await;
     assert!(answer.starts_with("42501"), "{answer}");
 }
+
+/// A list of indexes lost its first alone, a column named twice kept one of
+/// its values, and a view was made whose condition names no column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lists_are_read_to_their_end() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE li (id int PRIMARY KEY, a int, b int, c text)",
+        "CREATE INDEX li_a ON li (a)",
+        "CREATE INDEX li_b ON li (b)",
+        "CREATE UNIQUE INDEX li_ab ON li (a, b)",
+        "CREATE INDEX li_e ON li ((a + 1))",
+        "CREATE INDEX li_c ON li (c)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let left = "SELECT indexname FROM pg_indexes WHERE tablename = 'li' ORDER BY 1";
+    // All of them or none.
+    assert!(said(&db, &mut s, "DROP INDEX li_a, li_b, li_pkey").await.starts_with("2BP01"));
+    assert_eq!(said(&db, &mut s, left).await, "li_a;li_ab;li_b;li_c;li_e;li_pkey");
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DROP INDEX li_a, public.\"li_b\"").await;
+    assert_eq!(said(&db, &mut s, left).await, "li_ab;li_c;li_e;li_pkey");
+    ok(&db, &mut s, "ROLLBACK").await;
+    ok(&db, &mut s, "DROP INDEX IF EXISTS li_a, nosuch, li_b, li_ab, li_e CASCADE").await;
+    assert_eq!(said(&db, &mut s, left).await, "li_c;li_pkey");
+    for (sql, answer) in [
+        ("INSERT INTO li (id, a, id) VALUES (1, 2, 3)", "42701 column \"id\" specified more than once"),
+        ("INSERT INTO li (id, a, A) SELECT 1, 2, 3", "42701 column \"a\" specified more than once"),
+        ("CREATE VIEW lv AS SELECT id FROM li WHERE zz = 1", "42703 column \"zz\" does not exist"),
+        ("CREATE VIEW lv AS SELECT id + zz AS q FROM li", "42703 column \"zz\" does not exist"),
+        ("CREATE TABLE lt AS SELECT id + zz AS q FROM li", "42703 column \"zz\" does not exist"),
+        ("SELECT count(*) FROM li", "0"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+}

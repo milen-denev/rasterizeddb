@@ -16429,6 +16429,9 @@ where
     {
         return Ok(());
     }
+    if Box::pin(alter_objects::drop_indexes(database, state, stream, stmt)).await? {
+        return Ok(());
+    }
     // `DROP INDEX` names an index, not its table: one a parent made is
     // carried to its partitions and leaves the parent's recipe.
     if !state.partition_internal

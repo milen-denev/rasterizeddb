@@ -659,6 +659,11 @@ where
         }
     };
 
+    // A name of its condition that is no column was found by whoever read it.
+    if let Some((code, message)) = Box::pin(super::undefined_when_prepared(database, state, &query)).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
+
     // The columns, as the query describes them.
     let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &query, tx)).await {
         Ok(text) => text.unwrap_or_else(|| query.clone()),

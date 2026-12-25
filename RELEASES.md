@@ -182,6 +182,12 @@ This release keeps the databases of different customers on one server further ap
 - **A quoted column name in `RETURNS TABLE` keeps its case and its blanks**, for SQL functions too.
 - **A trigger function sees a `timestamptz` with its offset**, so `new Date(NEW.at)` is that instant, and a column it does not change keeps its value to the letter. A number for a `boolean` column is refused (42804).
 
+### Lists in statements
+
+- **`DROP INDEX a, b` drops every index it names**, all or none of them. It dropped the first and answered as if all were gone: look for indexes an earlier migration meant to drop.
+- An `INSERT` or a `COPY` that names a column twice is refused (`42701`). It stored one of the values.
+- `CREATE VIEW` over a condition that names no column is refused (`42703`), as the select list was. The view was made and failed when it was read.
+
 ### Functions and values
 
 - **A year and its day are a date with any mark**: `'2024/183'` and `'2024.183'` as well as `'2024-183'`, and `'2024.7.1'`. The 366th day of a year that has 365 is the first of the next, as in PostgreSQL.
