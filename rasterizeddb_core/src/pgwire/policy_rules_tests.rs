@@ -529,8 +529,11 @@ async fn a_triggered_write_goes_to_the_table_named() {
     .await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE id IN (4, 5) AND v = 140").await, 2);
     ok(&db, &mut s, "DELETE FROM public.tk WHERE id = 5").await;
+    // The temporary table's name is not the trigger's table's.
+    refused(&db, &mut s, "DROP TRIGGER d ON tk", "trigger \"d\" for table \"tk\" does not exist").await;
+    ok(&db, &mut s, "DROP TRIGGER IF EXISTS d ON tk").await;
     // No trigger for the event: run again as an ordinary statement.
-    all(&db, &mut s, &["DROP TRIGGER d ON tk", "DELETE FROM public.tk WHERE id = 4"]).await;
+    all(&db, &mut s, &["DROP TRIGGER d ON public.tk", "DELETE FROM public.tk WHERE id = 4"]).await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk").await, 1);
 }
