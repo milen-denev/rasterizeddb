@@ -40,6 +40,9 @@
 - **Some statements ask for a privilege** (`42501`): a foreign key for `REFERENCES` on the table it names, `LOCK TABLE` for one that fits its mode, `MERGE` for all that its clauses do. Roles that run migrations may need a `GRANT` first.
 - **A view reads its tables under the row-level security policies of its owner**, as in PostgreSQL. Check views over such tables, and use `ALTER VIEW v SET (security_invoker = true)` where the reader's policies should hold.
 - **On a replicated shard, `08007` says that the outcome of a commit is not known.** A program that repeats a transaction on `40001` must look for its rows first when it gets `08007`.
+- **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.
+- **Options that had no effect are refused over the SQL Server and MySQL protocols**: `SET` of a name that is no option (195), `CONCAT_NULL_YIELDS_NULL OFF`, another `DATEFIRST` or `LANGUAGE` (40000), `OPTION (…)` in a view (156), and `DEFERRABLE` on a key or an index (102, 1064). Look at connection strings and start scripts.
+- **The calls of a replication slot are read whole**: an option `pg_logical_slot_get_changes` does not know is an error, `upto_nchanges` of 0 is no limit, and `pg_create_logical_replication_slot` and `pg_drop_replication_slot` stand alone in their statement, with constant arguments.
 
 **Settings and tools**
 
@@ -120,11 +123,13 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 - **A whole cluster is backed up and restored at one point** with `rdb-shard backup --mark NAME` and `rdb-shard restore --mark NAME` ([docs/s3-backup.md](docs/s3-backup.md#81-marks)). A mark goes with the last snapshot it can be restored from (`--s3-retain-snapshots`).
 - **A shard that runs a Raft group, of one member or more, can be split by cloning it**: `rdb-shard split --clone` stops writes of the moved half for a few seconds, whatever its size. Every member must run 1.2.10.
-- **Schema changes, `TRUNCATE` and `VACUUM` work on tables spread over shards**, sent to each shard by `rdb-shard ddl`. Through a gateway each needs a route key and runs on that shard alone, and so does one inside a `DO` block, a function or a request of several statements (`RDB02` without it).
+- **Schema changes, `TRUNCATE` and `VACUUM` work on tables spread over shards**, sent to each shard by `rdb-shard ddl`. Through a gateway each needs a route key and runs on that shard alone, and so does one inside a `DO` block, a function or a request of several statements (`RDB02` without it). A database that only the home shard has needs no route key.
 - **Transactions over several shards have one commit timestamp**, and `SET rdb.consistent_fanout = hlc` reads all shards at one timestamp without holding up commits. In a shard with a Raft group, start every member with `--commit-timestamps on` for this, once all of them run 1.2.10: an older member stops at the first such commit. The leader of a replicated shard answers reads under a lease; use `--raft-reads quorum` on machines whose clock may stop.
 - **The gateway checks each statement against the shard's schema** and routes it again after a change. New settings limit logins and memory; where many clients come through one address, look at `max_logins_per_address` ([docs/gateway.md](docs/gateway.md)).
 - **Changes in what a gateway answers**: an address refused by a firewall rule gets the answer of a wrong password, not `28000`, and the operator's role needs `operator_logins = on` to log in to customers' databases with `user_routing = require`. After a restart of its shard, a session that had a temporary table, a session advisory lock or a `WITH HOLD` cursor is ended with `57P01`; `session_state_lost = keep` lets it go on without them, as before.
 - **Transactions of any size can be committed beside a durable replication slot.** Creating a slot waits for the transactions that have written, and a consumer that stops reading is disconnected after 60 seconds.
+- **`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` work in any `FROM`**, with `WHERE`, `LIMIT`, joins and `INSERT … SELECT`, and `upto_lsn` is honoured. The changes are consumed once the statement has succeeded ([docs/logical-replication.md](docs/logical-replication.md)).
+- **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.2.10.
 
 ### Backups and updates
 
@@ -136,6 +141,9 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Studio has pages for analytics, sessions, functions and search**, and a new query screen with tabs, completion and plans. It asks before a `DROP`, a `TRUNCATE` or an `UPDATE` without `WHERE`.
 - **A search for `c++`, `c#` or `.net` finds those words** ([docs/search.md](docs/search.md)), and `SELECT … FROM broker_read('topic')` reads a topic of the message broker.
 - **MySQL's `SHOW PROCESSLIST` and `KILL` reach the sessions of every protocol**, `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
+- **SQL Server: a `WITH` stands before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, and may be what an `UPDATE` or a `DELETE` writes (`WITH c AS (SELECT *, ROW_NUMBER() OVER (…) AS rn FROM t) DELETE FROM c WHERE rn > 1`) where its table has a key. A write that keeps meeting changes of other sessions ends with error 1205.
+- **SQL Server: `UPDATE` and `DELETE` over a join write the joined rows and no others**, also with an outer join, a join in parentheses or a target that is not first in the `FROM`. `DELETE t FROM (t JOIN n ON …)` deleted every row of the table before.
+- **MySQL: `UPDATE a JOIN b … SET b.x = …` writes `b`**; it wrote a column of `a` with that name. Assigning columns of both tables is refused, as is `USING (col)` in a `DELETE` of several tables. A `WITH` before `UPDATE` and `DELETE` takes joins, `ORDER BY` and `LIMIT`.
 - **Ledger (enterprise)**: `VERIFY LEDGER` runs beside writers and checks the history of versioned tables, and a new branch has the chain of its parent.
 
 ### Known limits

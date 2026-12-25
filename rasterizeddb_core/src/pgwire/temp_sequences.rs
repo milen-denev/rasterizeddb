@@ -12,7 +12,7 @@ use super::temp_tables::{self, OnCommit, TempTable};
 use crate::core::database::Database;
 use crate::core::rql::sequence_catalog::{self, SequenceOptions, SequenceStatement};
 use crate::core::rql::lock_set::{self, Tok};
-use crate::core::rql::{own_temporaries, sequence, temp_views, views};
+use crate::core::rql::{sequence, temp_views, views};
 use crate::core::sql_scan;
 
 /// One of them: how the session writes it, its name here, and its column.
