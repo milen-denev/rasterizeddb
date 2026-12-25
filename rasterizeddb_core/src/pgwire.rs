@@ -17554,9 +17554,12 @@ where
     // below takes the session whole.
     let reader = sequence_role.filter(|_| crate::core::rql::views::has_any(database)).map(str::to_string);
     let sequence_role = sequence_role.map(|_| ());
-    // The rows of a query into a columnar table, written as a COPY's are.
+    // The rows of a query into a columnar table, written as a COPY's are: not
+    // those of which each is to see the ones before it.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
     if !state.partition_internal
+        && !as_it_goes.by_row
+        && later_calls.is_none()
         && crate::core::columnar::exec::any_columnar()
         && Box::pin(copy::insert_select(database, state, stream, stmt)).await?.is_some()
     {
