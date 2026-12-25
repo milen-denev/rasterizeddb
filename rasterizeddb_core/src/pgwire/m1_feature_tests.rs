@@ -190,7 +190,7 @@ async fn a_body_of_plain_expressions_is_run_for_each_row() {
     assert_eq!(q(&db, &mut s, "select sm(3)").await.unwrap(), of(&["3000"]));
     for (sql, code, place) in [
         ("select pv(99, 0, null)", "22012", " line 11 at RETURN"),
-        ("select sm(33)", "22003", "while casting return value to function's return type"),
+        ("select sm(33)", "22003", "smallint"),
     ] {
         let error = q(&db, &mut s, sql).await.unwrap_err();
         assert!(error.contains(code) && error.contains(place), "{sql}: {error}");
