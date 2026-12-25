@@ -36384,7 +36384,10 @@ pub(crate) async fn insert_loaded_row(
         bound.hold(&insert_row.columns_writing_data).ok()?;
     }
     table.insert_row_in_txn(insert_row, tx).await.ok()?;
-    note_write(database, tx, 0, sql, Some(table_name));
+    let text = std::borrow::Cow::Borrowed(sql);
+    let is_sent = crate::core::rql::replicated_values::drawn::is_sent(database, tx, 0);
+    let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
+    note_write(database, tx, 0, &text, Some(table_name));
     Some(())
 }
 
@@ -37229,6 +37232,20 @@ async fn insert_row_resolved(
         Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
         _ => (row_data, query),
     };
+    // On a node that sends its statements to peers, the numbers the row takes
+    // of sequences: a peer would count on by itself.
+    let is_sent = crate::core::rql::replicated_values::drawn::is_sent(database, tx, depth);
+    let drawn_rewrite = match target.as_ref().map(|t| t.schema()).filter(|_| is_sent) {
+        Some(schema) => match crate::core::rql::replicated_values::drawn::of_insert(database.id, row_data, schema) {
+            Ok(data) => data.map(|data| Box::new(QueryPurpose::InsertRow(data))),
+            Err(e) => return ddl_error(&e),
+        },
+        None => None,
+    };
+    let (row_data, query) = match drawn_rewrite.as_deref() {
+        Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
+        _ => (row_data, query),
+    };
     // The value of a default whose function reads a table, for a table that
     // may have one: a row is made up where no query can run. Before the
     // generated columns, which may read it.
@@ -37392,6 +37409,11 @@ async fn insert_row_resolved(
         }
     };
     if let Some(sql) = statement {
+        // (Read again, it is held to what a client may write.)
+        let sql = match drawn_rewrite {
+            Some(_) => crate::core::rql::replicated_values::drawn::told(schema, sql.into()).into_owned(),
+            None => sql,
+        };
         let Some(rewritten) = recognize_query_purpose(&sql) else {
             return ddl_error("could not parse the statement after JSON mapping");
         };
@@ -37575,7 +37597,9 @@ async fn insert_row_resolved(
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
             // replica writes the same values rather than new ones.
-            note_write(&database, tx, depth, &row_data.statement_text_ref(), Some(table_name));
+            let text = row_data.statement_text_ref();
+            let text = if is_sent { crate::core::rql::replicated_values::drawn::told(schema, text) } else { text };
+            note_write(&database, tx, depth, &text, Some(table_name));
             if let Some(row) = returned_row {
                 // JSON columns still hold the reference the rewrite put
                 // there; the builder hydrates them into documents.
@@ -38793,6 +38817,20 @@ async fn execute_with_need_inner(
                 }
             }
 
+            // The peers are sent the numbers it takes of sequences.
+            if let QueryPurpose::UpdateRow(sql) = &query
+                && crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth)
+            {
+                match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse UPDATE query") };
+                        return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                    }
+                    Err(e) => return ddl_error(&e),
+                }
+            }
+
             let schema_fields;
 
             // Parse UPDATE ... using schema
@@ -38877,6 +38915,26 @@ async fn execute_with_need_inner(
                 _ => Vec::new(),
             };
             let default_rewrite = default_update_statement(&query, &table.schema, database.id, &read_defaults);
+            // (`SET c = DEFAULT` of a column that takes a sequence's next.)
+            if let Some(QueryPurpose::UpdateRow(sql)) = &default_rewrite
+                && crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth)
+            {
+                match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse UPDATE query") };
+                        // The peers would refuse the number for such a column.
+                        if identity_update_refusal(&again, &table.schema).is_some() {
+                            return ddl_error(
+                                "0A000: SET … = DEFAULT of a GENERATED ALWAYS identity column is not supported on a node that \
+                                 sends its statements to others: each would give the row a number of its own",
+                            );
+                        }
+                        return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                    }
+                    Err(e) => return ddl_error(&e),
+                }
+            }
             let query = default_rewrite.as_ref().unwrap_or(&query);
             let generated_rewrite = match generated_update_statement(query, &table.schema, database.replication.is_applying(tx)) {
                 Ok(rewrite) => rewrite,
@@ -39539,6 +39597,17 @@ async fn execute_with_need_inner(
                     {
                         error!("{}", e);
                         return ddl_error(&e);
+                    }
+                }
+                // As the UPDATE arm does.
+                if crate::core::rql::replicated_values::drawn::is_sent(&database, tx, depth) {
+                    match crate::core::rql::replicated_values::drawn::of_write(&database, sql) {
+                        Ok(None) => {}
+                        Ok(Some(text)) => {
+                            let Some(again) = recognize_query_purpose(&text) else { return ddl_error("Cannot parse DELETE query") };
+                            return execute_with_context_boxed(again, database.clone(), depth, tx).await;
+                        }
+                        Err(e) => return ddl_error(&e),
                     }
                 }
             }
