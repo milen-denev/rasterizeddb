@@ -1592,3 +1592,46 @@ async fn a_materialized_view_is_made_and_refreshed_of_what_the_role_may_read() {
         assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2);
     }
 }
+
+/// A PL/pgSQL function called with constants is run before the statement it
+/// stands in, and not for one the role is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_not_run_for_a_statement_that_is_refused() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE noted (t TEXT)",
+        "GRANT SELECT, INSERT ON noted TO worker",
+        "CREATE FUNCTION secret(x TEXT) RETURNS text LANGUAGE plpgsql AS $$ BEGIN INSERT INTO noted VALUES (x); RETURN x; END $$",
+        "CREATE FUNCTION all_base() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM base'",
+        "CREATE FUNCTION all_top() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM bv'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for sql in [
+        "SELECT secret('no'), b FROM base",
+        "SELECT secret('no'), c.secret FROM cg c",
+        "INSERT INTO base VALUES (3, 3, secret('no'))",
+        "UPDATE cg SET secret = secret('no')",
+        "SELECT secret('no'), all_base()",
+        "DO $$ DECLARE v TEXT; BEGIN SELECT secret('no') INTO v FROM base; END $$",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 0);
+    // What the role may read runs it, a table of the session's own too, and
+    // where the function has the name of a column the role may not read.
+    ok(&db, &mut s, "CREATE TEMP TABLE base AS SELECT id FROM bv").await;
+    for sql in [
+        "SELECT secret('a'), id FROM cg",
+        "SELECT secret('b'), * FROM bv",
+        "SELECT secret('c'), all_top()",
+        "SELECT secret('d'), id FROM base",
+        "INSERT INTO noted VALUES (secret('e'))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM noted").await, 6);
+}

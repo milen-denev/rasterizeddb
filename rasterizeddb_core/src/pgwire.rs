@@ -13553,7 +13553,8 @@ where
     // constant arguments: run first, its value in the call's place.
     let without_bodies = stmt;
     let plpgsql_ran;
-    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
+    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt, resolved, versions_set).await? {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -13640,7 +13641,6 @@ where
     }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
-    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
     // (But for one made of a query that was asked for as the client wrote
     // it: its views are written out.)
     let asked = state.role_rights() && state.rights.as_ref().is_some_and(|rights| rights.is_asked());
