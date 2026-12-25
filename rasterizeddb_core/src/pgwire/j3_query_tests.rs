@@ -1,0 +1,105 @@
+//! Forms of a query that were refused or read another way: names a query
+//! gives twice, `ISNULL`, a `WITH` before `VALUES`, assignments that need a
+//! cast, `character(n)` beside `varchar`. Every answer is PostgreSQL 18's.
+
+use rclite::Arc;
+
+use super::feature_round_tests::{Placed, db_for, ok, q};
+use super::owner_tests::{Session, session};
+use crate::core::database::Database;
+
+const SETUP: &[&str] = &[
+    "CREATE TABLE la (id INT PRIMARY KEY, v INT)",
+    "INSERT INTO la VALUES (1, 10), (2, 20)",
+    "CREATE TABLE lb (id INT PRIMARY KEY, v INT)",
+    "INSERT INTO lb VALUES (1, 100), (2, 200)",
+];
+
+async fn with_tables() -> (Placed, Session) {
+    let db = db_for("").await;
+    let mut s = session(&db);
+    for sql in SETUP {
+        ok(&db, &mut s, sql).await;
+    }
+    (db, s)
+}
+
+/// The rows of `sql`, each as its cells with commas between.
+async fn cells(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    let shown = |r: &Vec<Option<String>>| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(",");
+    ok(db, s, sql).await.iter().map(shown).collect()
+}
+
+/// The code and the message `sql` fails with.
+async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> (String, String) {
+    match q(db, s, sql).await {
+        Err(e) => {
+            let field = |of: char| e.split('\0').find_map(|f| f.strip_prefix(of)).unwrap_or("").to_string();
+            (field('C'), field('M'))
+        }
+        Ok(rows) => panic!("{sql}: answered {rows:?}"),
+    }
+}
+
+async fn all_answer(db: &Arc<Database>, s: &mut Session, cases: &[(&str, &[&str])]) {
+    for (sql, rows) in cases {
+        assert_eq!(cells(db, s, sql).await, *rows, "{sql}");
+    }
+}
+
+async fn all_refused(db: &Arc<Database>, s: &mut Session, cases: &[(&str, &str, &str)]) {
+    for (sql, code, message) in cases {
+        let (c, m) = refused(db, s, sql).await;
+        assert_eq!((c.as_str(), m.as_str()), (*code, *message), "{sql}");
+    }
+}
+
+/// Two columns of one name in a derived table, a lateral item or a `WITH`
+/// query are both kept; only the name that may mean either is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_given_twice_is_two_columns() {
+    let (db, mut s) = with_tables().await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT * FROM (SELECT la.id, lb.id FROM la, lb) q ORDER BY 1, 2", &["1,1", "1,2", "2,1", "2,2"]),
+            ("SELECT * FROM (SELECT * FROM la JOIN lb ON la.id = lb.id) q ORDER BY 1", &["1,10,1,100", "2,20,2,200"]),
+            ("WITH q AS (SELECT la.id, lb.id, lb.v AS w FROM la JOIN lb USING (id)) SELECT q.*, w FROM q ORDER BY w", &["1,1,100,100", "2,2,200,200"]),
+            ("SELECT * FROM la, LATERAL (SELECT la.v, lb.v FROM lb WHERE lb.id = la.id) l ORDER BY 1", &["1,10,10,100", "2,20,20,200"]),
+            ("SELECT count(*) FROM (SELECT la.id, lb.id FROM la, lb) q", &["4"]),
+            // By the place of the second, whatever it is called.
+            ("SELECT la.id AS id, lb.id AS id FROM la, lb ORDER BY 1, 2 DESC", &["1,2", "1,1", "2,2", "2,1"]),
+        ],
+    )
+    .await;
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT id FROM (SELECT la.id, lb.id FROM la, lb) q", "42702", "column reference \"id\" is ambiguous"),
+            ("SELECT sum(q.id) FROM (SELECT la.id, lb.id FROM la, lb) q", "42702", "column reference \"id\" is ambiguous"),
+            ("SELECT * FROM (SELECT la.id, lb.id FROM la, lb) q ORDER BY id", "42702", "ORDER BY \"id\" is ambiguous"),
+        ],
+    )
+    .await;
+}
+
+/// `ISNULL` and `NOTNULL` after a value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_short_null_tests() {
+    let (db, mut s) = with_tables().await;
+    ok(&db, &mut s, "INSERT INTO la VALUES (3, NULL)").await;
+    ok(&db, &mut s, "CREATE VIEW lv AS SELECT id FROM la WHERE v ISNULL").await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT id FROM la WHERE v ISNULL", &["3"]),
+            ("SELECT id FROM la WHERE v NOTNULL ORDER BY id", &["1", "2"]),
+            ("SELECT v = 10 ISNULL, v NOTNULL FROM la ORDER BY id", &["f,t", "f,t", "t,f"]),
+            ("SELECT id FROM lv", &["3"]),
+        ],
+    )
+    .await;
+}

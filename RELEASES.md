@@ -155,6 +155,9 @@ This release keeps the databases of different customers on one server further ap
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page.** Every row of the result was built and held before the sort. The rows and their order, ties included, are as before. `SELECT DISTINCT` over a join, `INTERSECT` and `EXCEPT` still hold them all, and each branch of a `UNION` is still read whole before the next.
 - **Long statements are read in one pass**: a chain of `||`, of `+` and `-` or of `*`, `/` and `%`, a `CASE` with many branches under an aggregate or in an `UPDATE`, a `SELECT` with thousands of parentheses (`VALUES` lists, `OR`s of `AND`s). The time grew with the square of their length. A chain of `||` no longer does so for each row either.
 - `ARRAY[]::int[] || ARRAY[1, 2]::int[]` answered `{}`: the expression was taken for the empty array it begins with.
+- **A derived table, a `LATERAL` item or a `WITH` query may give two columns one name**, as in PostgreSQL: `SELECT * FROM (SELECT a.id, b.id FROM a, b) q` shows both. It was refused, and in a few forms the name read the second. A reference that may mean either is refused (`42702`). `unnest(a, b)` without a list of names calls every column `unnest`.
+- `x ISNULL` and `x NOTNULL` work wherever `x IS NULL` and `x IS NOT NULL` do.
+- `ORDER BY` a position over a join sorts by the item in that place when an earlier item has the same name.
 
 ### Functions a table calls
 

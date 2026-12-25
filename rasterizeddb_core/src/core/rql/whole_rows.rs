@@ -20,7 +20,7 @@ use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, show
 use crate::core::rql::views::quote_ident;
 
 /// No enclosing parenthesis, no partner.
-const NONE: usize = usize::MAX;
+pub(super) const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Kind {
@@ -50,8 +50,8 @@ pub(super) struct Token {
 pub(crate) struct Column {
     /// What the statement calls it.
     pub(super) name: String,
-    /// Its key in the JSON object.
-    key: String,
+    /// Its key in the JSON object: what PostgreSQL calls it.
+    pub(super) key: String,
     not_null: bool,
     /// A `json` column of a columnar table, which the columnar engine answers
     /// as text: cast back, so that it is a document in the row.
@@ -74,7 +74,7 @@ impl Column {
     pub(crate) fn new(name: &str, not_null: bool) -> Self {
         // (`rql::item_names` numbers the unnamed columns of a relation.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        let key = if unnamed { "?column?" } else { name };
+        let key = if unnamed { "?column?" } else { super::repeated_names::written(name) };
         Column { name: name.to_string(), key: key.to_string(), not_null, json: false, ty: None, row: None }
     }
 
@@ -97,7 +97,7 @@ pub(super) struct Relation {
     pub(super) own: Option<Vec<String>>,
     /// Its first token, and the parenthesis of a derived table.
     pub(super) start: usize,
-    open: usize,
+    pub(super) open: usize,
     lateral: bool,
     pub(super) function: bool,
     /// On the side of an outer join that may have no row.
@@ -130,7 +130,7 @@ pub(super) struct Text<'a> {
     pub t: Vec<Token>,
 }
 
-const CLAUSES: &[&str] = &[
+pub(super) const CLAUSES: &[&str] = &[
     "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
     "INTO",
 ];
@@ -440,7 +440,7 @@ impl<'a> Reader<'a> {
 
     /// The `WITH` queries of the query in `lo..hi`, and where its main
     /// statement starts.
-    fn with_queries(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+    pub(super) fn with_queries(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
         let (mut with, main) = self.main(lo, hi)?;
         // `INSERT INTO t WITH … SELECT`.
         if self.is(main, "INSERT")
@@ -1081,7 +1081,7 @@ impl<'a> Reader<'a> {
         Some(Relation { alias, columns, table, own: None, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
     }
 
-    fn joins(&self, i: usize) -> bool {
+    pub(super) fn joins(&self, i: usize) -> bool {
         self.is_any(i, &["JOIN", "INNER", "CROSS", "NATURAL"]) || (self.is_any(i, &["LEFT", "RIGHT", "FULL"]) && !self.paren(i + 1))
     }
 
@@ -1127,7 +1127,7 @@ impl<'a> Reader<'a> {
 
     /// The item of a `FROM` list at `i`, put at the end of `out`; the token
     /// after it.
-    fn item(&self, i: usize, out: &mut Vec<Relation>, missing: bool) -> Option<usize> {
+    pub(super) fn item(&self, i: usize, out: &mut Vec<Relation>, missing: bool) -> Option<usize> {
         let start = i;
         let mut i = i;
         let lateral = self.is(i, "LATERAL");
@@ -1239,7 +1239,7 @@ impl<'a> Reader<'a> {
 
     /// The relation `name` stands for at token `at`. With `column_first`, not
     /// where some column there has the name, or one might.
-    fn relation(&self, name: &str, at: usize, column_first: bool) -> Option<Relation> {
+    pub(super) fn relation(&self, name: &str, at: usize, column_first: bool) -> Option<Relation> {
         let mut found = None;
         for (lo, hi, here) in self.levels(at) {
             let Some(relations) = self.relations(lo, hi, here) else { continue };
@@ -2789,6 +2789,13 @@ pub(crate) fn take_written() -> bool {
     WRITTEN.replace(false)
 }
 
+/// Says that the running rewrite wrote out a table's columns
+/// ([`take_written`]).
+pub(super) fn note_written() {
+    WRITTEN.set(true);
+    crate::core::rql::prepared::note_rewritten();
+}
+
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     REFUSED.take();
@@ -2822,8 +2829,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
         )
     };
     let out = rewrite(sql, &columns_of)?;
-    WRITTEN.set(true);
-    crate::core::rql::prepared::note_rewritten();
+    note_written();
     Some(out)
 }
 

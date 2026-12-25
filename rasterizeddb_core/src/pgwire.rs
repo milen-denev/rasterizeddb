@@ -310,6 +310,8 @@ mod r13_forms_tests;
 #[cfg(test)]
 mod r14_names_tests;
 #[cfg(test)]
+mod j3_query_tests;
+#[cfg(test)]
 mod r15_tempview_tests;
 #[cfg(test)]
 mod r15_joinfile_tests;
@@ -8795,6 +8797,9 @@ async fn describe_query_text(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
+    if let Ok(Some(text)) = crate::core::rql::repeated_names::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::item_names::rewrite(&catalog) {
         catalog = text;
     }
@@ -8983,6 +8988,9 @@ async fn describe_query_text(
                 expanded_views = text;
             }
             // A view's row, whose columns its query now says.
+            if let Ok(Some(text)) = crate::core::rql::repeated_names::rewrite_in(database, &expanded_views) {
+                expanded_views = text;
+            }
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
             // One made by an older release may have a set in its list.
             expanded_views = crate::core::rql::select_sets::rewritten(&expanded_views).unwrap_or(expanded_views);
@@ -14603,6 +14611,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT * FROM (SELECT a.id, b.id …) q`: two columns of one name, told
+    // apart (`rql::repeated_names`), before anything reads them by it.
+    if let Some(text) = crate::core::rql::repeated_names::rewrite_in(database, &stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // The names PostgreSQL gives items the passes below write another way
     // (`rql::item_names`).
     if let Some(text) = crate::core::rql::item_names::rewrite(&stmt) {
@@ -16272,8 +16285,13 @@ where
     let stmt = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
-            // Its row as JSON, now that its columns are known.
-            let rows = crate::core::rql::whole_rows::rewrite_in(database, &text);
+            // Its row as JSON, now that its columns are known, and those of
+            // one name.
+            let apart = match crate::core::rql::repeated_names::rewrite_in(database, &text) {
+                Ok(apart) => apart,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
+            let rows = crate::core::rql::whole_rows::rewrite_in(database, apart.as_deref().unwrap_or(&text)).or(apart);
             if let Some((code, message)) = crate::core::rql::whole_rows::take_refused() {
                 return fail_statement(state, stream, code, &message).await;
             }

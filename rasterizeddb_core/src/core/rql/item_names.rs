@@ -28,7 +28,7 @@ fn may_have_one(sql: &str) -> bool {
 
 /// Whether the statement has a derived table or a `WITH` query: a `(SELECT`
 /// after `FROM`, `JOIN`, `LATERAL`, `USING`, `AS`, `MATERIALIZED` or a comma.
-fn holds_named_query(b: &[u8]) -> bool {
+pub(super) fn holds_named_query(b: &[u8]) -> bool {
     memchr::memchr_iter(b'(', b)
         .filter(|&p| b[p + 1..].trim_ascii_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"select")))
         .any(|p| {
