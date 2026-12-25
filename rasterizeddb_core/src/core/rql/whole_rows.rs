@@ -569,23 +569,22 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let item = self.span(l, h);
+            // (Of one without a name too: a set operation's later parts need none.)
+            let (ty, row) = match self.fields {
+                true => self.item_type(l, h, &relations),
+                false => (None, None),
+            };
             match crate::core::rql::cte::stored_label(item).filter(|n| n != "?column?") {
                 // A constant's column is called `1` here, which has no name.
                 Some(name) if name.eq_ignore_ascii_case(item) && crate::core::rql::join::pg_column_name(item) == "?column?" => {
-                    out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
+                    out.push(Column { key: "?column?".to_string(), ty, row, ..Column::new(&name, false) });
                 }
-                Some(name) => {
-                    let (ty, row) = match self.fields {
-                        true => self.item_type(l, h, &relations),
-                        false => (None, None),
-                    };
-                    out.push(Column { ty, row, ..Column::new(&name, false) });
-                }
+                Some(name) => out.push(Column { ty, row, ..Column::new(&name, false) }),
                 // As `cte::select_labels` numbers them.
                 None => {
                     unnamed += 1;
                     let name = if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") };
-                    out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
+                    out.push(Column { key: "?column?".to_string(), ty, row, ..Column::new(&name, false) });
                 }
             }
         }
@@ -633,7 +632,7 @@ impl<'a> Reader<'a> {
                     (Some(one), Some(ty)) if one == ty => Some(one),
                     (Some(one), Some(ty)) => match (wide(&one), wide(&ty)) {
                         (Some(a), Some(b)) => Some(WIDER[a.max(b)].to_string()),
-                        _ => None,
+                        _ => recursive.then_some(one),
                     },
                     _ => None,
                 };
@@ -2017,7 +2016,7 @@ impl<'a> Reader<'a> {
                 let open = self.t[last].mate;
                 if open > 0 && self.is(open - 1, "ROW") {
                     open - 1
-                } else if self.is_call(open) || self.opens_query(open + 1) || self.split(open + 1, last).len() < 2 {
+                } else if self.is_call(open) || self.holds_a_query(open) || self.split(open + 1, last).len() < 2 {
                     return None;
                 } else {
                     open
@@ -2043,12 +2042,19 @@ impl<'a> Reader<'a> {
         alone.then_some((lo, end))
     }
 
+    /// Whether the parentheses at `open` are a query's, not a list's whose
+    /// first value is one (`((SELECT 1), 2)`).
+    fn holds_a_query(&self, open: usize) -> bool {
+        let first = open + 1;
+        self.opens_query(first) && !(self.paren(first) && self.kind(self.t[first].mate + 1) == Some(Kind::Comma))
+    }
+
     /// The operand that starts at token `at`, when it is a row.
     fn row_after(&self, at: usize) -> Option<(usize, usize)> {
         let hi = if self.is(at, "ROW") && self.paren(at + 1) {
             self.t[at + 1].mate + 1
         } else if self.paren(at) {
-            if self.opens_query(at + 1) || self.split(at + 1, self.t[at].mate).len() < 2 {
+            if self.holds_a_query(at) || self.split(at + 1, self.t[at].mate).len() < 2 {
                 return None;
             }
             self.t[at].mate + 1
@@ -2122,8 +2128,60 @@ impl<'a> Reader<'a> {
         let (Some(left), Some(right)) = (self.row_before(i), self.row_after(at + 2)) else { return };
         if self.is_written(left.0) && self.is_written(right.0) {
             self.same_length(left, right, false);
+            if let Some(text) = self.by_fields(left, right, self.is(i + 1, "NOT")) {
+                edits.push(self.replaced(left.0, right.1, text));
+                return;
+            }
         }
         self.as_records(left, right, named, edits);
+    }
+
+    /// Two written rows told apart field by field, as PostgreSQL does: each
+    /// pair by its own types (a `character(n)` beside a `varchar`, a constant
+    /// beside a number), which records do not have. `not`: `IS NOT DISTINCT`.
+    fn by_fields(&self, left: (usize, usize), right: (usize, usize), not: bool) -> Option<String> {
+        let fields = |(lo, hi): (usize, usize)| self.split(if self.paren(lo) { lo + 1 } else { lo + 2 }, hi - 1);
+        let (left, right) = (fields(left), fields(right));
+        // (`ROW(t.*)` has more than are written.)
+        let known = left.iter().chain(&right).all(|&(l, h)| l < h && self.kind(h - 1) != Some(Kind::Star));
+        if left.is_empty() || left.len() != right.len() || !known {
+            return None;
+        }
+        let (is, joined) = if not { (" IS NOT DISTINCT FROM ", " AND ") } else { (" IS DISTINCT FROM ", " OR ") };
+        let pairs: Vec<String> = left
+            .into_iter()
+            .zip(right)
+            .map(|(a, b)| format!("{}{is}{}", self.field_beside(a, b), self.field_beside(b, a)))
+            .collect();
+        Some(format!("({})", pairs.join(joined)))
+    }
+
+    /// The field in `l..h` of a row, as an operand of `IS DISTINCT FROM`
+    /// beside the field `other`.
+    fn field_beside(&self, (l, h): (usize, usize), other: (usize, usize)) -> String {
+        let written = |(l, h): (usize, usize)| {
+            let open = if self.is(l, "ROW") { l + 1 } else { l };
+            self.paren(open)
+                && self.t[open].mate + 1 == h
+                && (open > l || (!self.holds_a_query(open) && self.split(open + 1, h - 1).len() > 1))
+        };
+        let text = self.span(l, h);
+        // Two written rows are told apart in the next round.
+        if written((l, h)) && written(other) {
+            return text.to_string();
+        }
+        if let Some(row) = self.row_with(l, h, true) {
+            return record_call(&row);
+        }
+        const LOOSER: &[&str] = &["AND", "OR", "NOT", "IS", "ISNULL", "NOTNULL", "IN", "LIKE", "ILIKE", "SIMILAR", "BETWEEN", "OVERLAPS"];
+        let mut i = l;
+        while i < h {
+            if self.is_any(i, LOOSER) || matches!(self.text(i), "=" | "<" | ">" | "!" | "~") {
+                return format!("({text})");
+            }
+            i = self.next(i);
+        }
+        text.to_string()
     }
 
     fn as_records(
@@ -3140,7 +3198,19 @@ mod tests {
             ),
             (
                 "SELECT ROW(1, 2) IS DISTINCT FROM ROW(1, 3)",
-                "SELECT __rdb_record('f1', 1, 'f2', 2) IS DISTINCT FROM __rdb_record('f1', 1, 'f2', 3)".to_string(),
+                "SELECT (1 IS DISTINCT FROM 1 OR 2 IS DISTINCT FROM 3)".to_string(),
+            ),
+            (
+                "SELECT id FROM a WHERE (id, (name, id = 1)) IS NOT DISTINCT FROM (1, ('x', true))",
+                "SELECT id FROM a WHERE (id IS NOT DISTINCT FROM 1 AND (name IS NOT DISTINCT FROM 'x' AND (id = 1) IS NOT DISTINCT FROM true))".to_string(),
+            ),
+            (
+                "SELECT id FROM a WHERE (id, name) IS DISTINCT FROM ((SELECT 1), 'x')",
+                "SELECT id FROM a WHERE (id IS DISTINCT FROM (SELECT 1) OR name IS DISTINCT FROM 'x')".to_string(),
+            ),
+            (
+                "SELECT ROW(id, a) IS DISTINCT FROM ROW(1, NULL) FROM a",
+                format!("SELECT (id IS DISTINCT FROM 1 OR {A} IS DISTINCT FROM NULL) FROM a"),
             ),
             ("SELECT (a).name FROM a", "SELECT a.name FROM a".to_string()),
             ("SELECT (ROW(1, 2)).f2", "SELECT (2) AS f2".to_string()),
