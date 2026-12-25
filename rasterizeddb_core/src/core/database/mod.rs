@@ -2060,7 +2060,13 @@ impl Database {
         {
             error!("The transaction status log is not covered by the WAL: {}", e);
         }
-        let transactions = StdArc::new(TransactionManager::new(status));
+        // The savepoints of a transaction prepared before this start belong to
+        // it, before anything reads a row.
+        #[cfg(feature = "sharding_2pc")]
+        let prepared = if in_memory { Vec::new() } else { prepared::families_at_open(std::path::Path::new(location)) };
+        #[cfg(not(feature = "sharding_2pc"))]
+        let prepared: Vec<(crate::core::mvcc::TxId, Vec<crate::core::mvcc::TxId>)> = Vec::new();
+        let transactions = StdArc::new(TransactionManager::with_prepared(status, &prepared));
         // A block's DDL a crash interrupted (`block_ddl`): before any table
         // opens, the copies of a block that did not commit put back, and the
         // tables it created named, to drop once the database is open.
@@ -2818,6 +2824,30 @@ impl Database {
         {
             false
         }
+    }
+
+    /// The Raft group applies the entry of `tx`, this node's, and no session
+    /// waits for it: the server restarted, or the answer was lost. If `tx` is
+    /// prepared here, it has all the rows of the entry, and commits: `true`,
+    /// and there is nothing to apply. Its COMMIT PREPARED finds it committed.
+    #[cfg(all(feature = "sharding_raft", feature = "sharding_2pc"))]
+    pub(crate) fn prepared_went_through(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
+        if self.transactions.outcome(tx) != crate::core::mvcc::TxOutcome::InProgress || !self.prepared()?.values().any(|t| *t == tx) {
+            return Ok(false);
+        }
+        let mut family = self.family_of(tx);
+        #[allow(unused_variables)]
+        let streamed = self.prepare_streams(tx, &mut family).map_err(|e| e.to_string())?;
+        for id in self.transactions.family_of(tx) {
+            crate::core::shard::capture::discard(self.id, id);
+        }
+        let _family = self.commit_family(tx, family);
+        self.transactions.flush_deferred().map_err(|e| e.to_string())?;
+        #[cfg(feature = "logical_replication")]
+        if let Some(streamed) = streamed {
+            streamed.release();
+        }
+        Ok(true)
     }
 
     /// Certified replication's half of the commit: `Some(index)` when an

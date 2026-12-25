@@ -237,6 +237,21 @@ async fn just_elected(group: &super::raft_group::Group) -> Result<(), String> {
     }
 }
 
+/// `Ok` once this node leads its group and has applied everything earlier
+/// leaders proposed, itself included: what was proposed before is applied
+/// here, or never will be.
+#[cfg(feature = "sharding_2pc")]
+pub fn leads_caught_up() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    not_halted(group)?;
+    run_block(just_elected(group))?;
+    let s = group.status();
+    if s.serves && CAUGHT_UP.load(std::sync::atomic::Ordering::Acquire) == s.term {
+        return Ok(());
+    }
+    Err(format!("57P03: this shard replica is not its group's leader (leader: {:?}); retry on the leader", s.leader))
+}
+
 /// An entry the group has committed met `blocker`, a transaction of a
 /// session's: a block left open since this node led. It is rolled back, and
 /// its COMMIT answers 40001: kept, it would halt this replica over a row that
@@ -858,6 +873,13 @@ impl ShardMachine {
         };
         if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && committed()? {
             log::debug!("raft apply: entry {index} is this node's own transaction {}, committed here already", c.origin_tx);
+            return Ok(());
+        }
+        // One prepared in two phases here, whose COMMIT PREPARED proposed it
+        // and is not waiting any more, has the entry's rows.
+        #[cfg(feature = "sharding_2pc")]
+        if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) && db.prepared_went_through(c.origin_tx)? {
+            log::debug!("raft apply: entry {index} is the prepared transaction {}, committed here", c.origin_tx);
             return Ok(());
         }
         if let Some(i) = &self.installed

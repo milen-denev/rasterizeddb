@@ -79,6 +79,42 @@ async fn an_open_block_here_gives_way_to_another_leaders_entry() {
     }
 }
 
+/// The entry of a transaction prepared here, whose COMMIT PREPARED had no
+/// answer: it has the rows, and commits with the entry. One that has given
+/// way to another entry is rolled back, and says so.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_ends_as_the_group_has_it() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    exec(&db, "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)", None).await.unwrap();
+    let mut machine = ShardMachine::new(catalog.clone(), 6, 0).unwrap();
+    let prepare = async |gid: &str, id: i32| {
+        let tx = db.transactions.begin();
+        exec(&db, &format!("UPDATE t SET n = 10 WHERE id = {id}"), Some(tx)).await.unwrap();
+        db.prepare_transaction(tx, gid, || Ok(())).unwrap();
+        tx
+    };
+    let (own, other) = (prepare("own", 1).await, prepare("other", 2).await);
+    let update = |id, n| Op::Update { table: "t".to_string(), old: row(&db, id, 0), new: row(&db, id, n) };
+    machine.apply(1, &entry_of(6, own, update(1, 10))).unwrap();
+    machine.apply(2, &entry_of(2, 900, update(2, 20))).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(10), Some(20)));
+    assert_eq!(db.transactions.outcome(other), TxOutcome::Aborted);
+    assert!(db.finish_prepared("own", false, || {}).err().unwrap().starts_with("55000"));
+    assert!(db.finish_prepared("other", true, || {}).err().unwrap().starts_with("40001"));
+    db.finish_prepared("own", true, || {}).unwrap();
+    db.finish_prepared("other", false, || {}).unwrap();
+    // Again, as after a restart: nothing is written twice.
+    machine.apply(3, &entry_of(6, own, update(1, 10))).unwrap();
+    assert_eq!((value(&db, 1).await, value(&db, 2).await), (Some(10), Some(20)));
+}
+
 /// An entry whose transaction did not commit here is applied however long it
 /// took to come: vacuum has let the outcome be forgotten, and a forgotten one
 /// reads as committed. One whose transaction did commit is not applied twice.

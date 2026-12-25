@@ -840,6 +840,16 @@ struct Inner {
 impl TransactionManager {
     /// A manager whose outcomes are recorded in `status`.
     pub fn new(status: StatusLog) -> Self {
+        Self::with_prepared(status, &[])
+    }
+
+    /// [`Self::new`], putting the transactions prepared before this start
+    /// together again: `families`, each a transaction and those of its
+    /// savepoints that were not rolled back. The status log has the first id
+    /// alone as prepared; the savepoints' rows stand or fall with it, so
+    /// they must not be taken for what a crash left. A family whose first id
+    /// is not prepared any more is passed over.
+    pub fn with_prepared(status: StatusLog, families: &[(TxId, Vec<TxId>)]) -> Self {
         // Ids resume above anything the previous run assigned, so an id is never
         // reused with a different meaning.
         //
@@ -876,8 +886,29 @@ impl TransactionManager {
         // waited on it, and vacuum never took them. Prepared two-phase
         // transactions have a code of their own and are left alone.
         let from = status.settled_below().max(FIRST_TX);
+        // Their savepoints that have no outcome yet. One that has was ended by
+        // a server that did not know of it.
+        #[cfg(feature = "sharding_2pc")]
+        let prepared: Vec<(TxId, Vec<TxId>)> = families
+            .iter()
+            .filter(|(root, _)| status.prepared_at_open().contains(root))
+            .map(|(root, savepoints)| {
+                let undecided = |id: &TxId| {
+                    *id > *root
+                        && *id < next_id
+                        && (*id > status.highest_recorded() || status.outcome(*id) == TxOutcome::InProgress)
+                };
+                (*root, savepoints.iter().copied().filter(undecided).collect())
+            })
+            .collect();
+        #[cfg(not(feature = "sharding_2pc"))]
+        let _ = families;
         if reservation.is_durable() && next_id > from {
             status.record_unfinished_as_aborted(from, next_id);
+            #[cfg(feature = "sharding_2pc")]
+            for id in prepared.iter().flat_map(|(_, savepoints)| savepoints) {
+                status.record(*id, TxOutcome::InProgress);
+            }
             if let Err(e) = status.flush() {
                 // Liveness only, as above: the next flush writes them.
                 log::warn!(
@@ -911,7 +942,7 @@ impl TransactionManager {
         #[cfg(not(feature = "sharding_2pc"))]
         let wrote_prepared: BTreeSet<TxId> = BTreeSet::new();
 
-        TransactionManager {
+        let manager = TransactionManager {
             cert_points: parking_lot::Mutex::new(std::collections::HashMap::new()),
             opened_at: next_id,
             lane_epoch: AtomicU64::new(0).into(),
@@ -955,7 +986,21 @@ impl TransactionManager {
             outliving_total: AtomicU64::new(0),
             family_tickets: crate::core::index_store::gate::FamilyTickets::new(),
             row_locks: std::sync::OnceLock::new(),
+        };
+        #[cfg(feature = "sharding_2pc")]
+        {
+            let mut inner = manager.inner_write();
+            for (root, savepoints) in prepared {
+                for id in &savepoints {
+                    inner.running.insert(*id);
+                    inner.wrote.insert(*id);
+                    inner.parent.insert(*id, root);
+                }
+                inner.children.insert(root, savepoints);
+            }
+            manager.publish_savepoints(&inner);
         }
+        manager
     }
 
     /// Ties the database's row locks to this manager, once.

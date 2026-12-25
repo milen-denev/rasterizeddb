@@ -151,6 +151,24 @@ fn snapshot_of(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
         .min()
 }
 
+/// [`snapshot_of`] without forgetting it: what a prepared transaction keeps
+/// for a commit after a restart.
+#[cfg(feature = "sharding_2pc")]
+pub fn noted(database: &Database, members: &[(TxId, bool)]) -> Option<u64> {
+    members
+        .iter()
+        .flat_map(|(tx, _)| [FIRST.get(&(database.id, *tx)).map(|s| *s), database.transactions.cert_point(*tx)])
+        .flatten()
+        .min()
+}
+
+/// Notes `snapshot`, which an earlier run or attempt read ([`noted`]), as
+/// `tx`'s.
+#[cfg(feature = "sharding_2pc")]
+pub fn note_again(db: u64, tx: TxId, snapshot: u64) {
+    FIRST.insert((db, tx), snapshot);
+}
+
 /// Forgets what was noted for an aborted transaction. Not its doom: that
 /// is consumed by the commit check that refuses it ([`take_doom`]); cleared
 /// by the doom's own abort, it left a window in which the session's COMMIT

@@ -17448,14 +17448,23 @@ where
     let mut held = None;
     let finished = database.finish_prepared(&gid, kind == 1, || held = prepared_notes::take(database, &gid));
     match finished {
-        Ok(tx) => {
-            advisory::prepared::release(database, tx);
+        Ok(ended) => {
+            advisory::prepared::release(database, ended.tx);
             if kind == 1
                 && let Some((pid, notes)) = held
             {
                 for (channel, payload) in &notes {
                     notify::publish(database.id, pid, channel, payload);
                 }
+            }
+            // Last, its locks let go: the peers may take their time, as after
+            // a COMMIT. One they missed (08007) is committed here.
+            if let Some(family) = ended.family
+                && let Err(e) = Box::pin(database.publish_transaction(family)).await
+            {
+                let (code, msg) = fail(e);
+                fail_statement(state, stream, &code, &msg).await?;
+                return Ok(Some(true));
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }
