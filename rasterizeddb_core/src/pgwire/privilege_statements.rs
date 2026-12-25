@@ -1163,7 +1163,15 @@ async fn check_reading(
         }
         return None;
     }
-    let locking = locking_read(stmt);
+    let (locking, sharing) = locking_read(stmt);
+    // The relations whose rows are locked for share. (MySQL's LOCK IN SHARE
+    // MODE and SQL Server's HOLDLOCK are written so too, and need no more
+    // than SELECT there.)
+    let shared: Vec<String> = if sharing && !engines && super::PROXIED_SESSION.try_with(|_| ()).is_err() {
+        crate::core::rql::lock_set::locked_relations(stmt).into_iter().map(|(name, _)| name).collect()
+    } else {
+        Vec::new()
+    };
     for r in crate::core::rql::lock_set::relation_references(stmt) {
         if engines_own(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
@@ -1190,8 +1198,13 @@ async fn check_reading(
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
         }
-        // A locking read needs UPDATE besides SELECT, as in PostgreSQL.
-        if privilege == "SELECT" && locking && !privileges::allows(&rows, me, &r.name, "UPDATE") {
+        // A locking read needs UPDATE besides SELECT, on one column at least,
+        // as in PostgreSQL.
+        if privilege == "SELECT"
+            && (locking || shared.contains(&r.name))
+            && !privileges::allows(&rows, me, &r.name, "UPDATE")
+            && privileges::granted_columns(&rows, me, &r.name, "UPDATE").is_empty()
+        {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
         let view = match crate::core::rql::views::lookup(database, &r.name, tx).await {
@@ -2301,13 +2314,13 @@ fn written_as(stmt: &str, at: usize) -> Option<&'static str> {
     }
 }
 
-/// Whether `stmt` takes row locks for update outside quotes and comments
-/// (`FOR UPDATE`, `FOR NO KEY UPDATE`).
-fn locking_read(stmt: &str) -> bool {
+/// Whether `stmt` takes row locks for update outside quotes and comments, and
+/// whether it takes any for share, which hold up the table's writers too.
+fn locking_read(stmt: &str) -> (bool, bool) {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     // Most statements have no `for` at all: no copy, no scan.
     if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"for") {
-        return false;
+        return (false, false);
     }
     let b = stmt.as_bytes();
     let mut plain = String::with_capacity(stmt.len());
@@ -2322,8 +2335,41 @@ fn locking_read(stmt: &str) -> bool {
         i += 1;
     }
     let up = plain.to_ascii_uppercase();
-    let w: Vec<&str> = up.split_whitespace().collect();
-    w.windows(2).any(|p| p == ["FOR", "UPDATE"]) || w.windows(4).any(|p| p == ["FOR", "NO", "KEY", "UPDATE"])
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Whether each open parenthesis begins a query: `substring(a FOR share)`
+    // is no lock. (A second parenthesis may begin one.)
+    let mut queries: Vec<bool> = Vec::new();
+    let mut rest = up.as_str();
+    let (mut update, mut share) = (false, false);
+    while let Some(c) = rest.chars().next() {
+        if !word(c) {
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '(' => {
+                    let inner = rest.trim_start();
+                    let first = &inner[..inner.find(|c| !word(c)).unwrap_or(inner.len())];
+                    queries.push(inner.starts_with('(') || matches!(first, "SELECT" | "WITH" | "TABLE" | "VALUES"));
+                }
+                ')' => _ = queries.pop(),
+                _ => {}
+            }
+            continue;
+        }
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let this = &rest[..end];
+        rest = &rest[end..];
+        if this == "FOR" && queries.last().copied().unwrap_or(true) {
+            let mut next = rest.split(|c: char| !word(c)).filter(|t| !t.is_empty());
+            match next.next() {
+                Some("UPDATE") => update = true,
+                Some("SHARE") => share = true,
+                Some("KEY") if next.next() == Some("SHARE") => share = true,
+                Some("NO") if next.next() == Some("KEY") => update = true,
+                _ => {}
+            }
+        }
+    }
+    (update, share)
 }
 
 /// How deep views over views are followed before the check gives up and
@@ -2720,5 +2766,28 @@ mod tests {
         assert_eq!(past_alias("AS \"x(v)\"(secret) VALUES (1)"), "(secret) VALUES (1)");
         assert_eq!(past_alias("AS x (v) VALUES (1)"), "(v) VALUES (1)");
         assert_eq!(past_alias("AS"), "");
+    }
+
+    #[test]
+    fn a_lock_of_each_strength_is_told_and_a_substring_is_none() {
+        let (update, share, none) = ((true, false), (false, true), (false, false));
+        for (sql, found) in [
+            ("SELECT * FROM t FOR UPDATE", update),
+            ("SELECT * FROM t FOR NO KEY UPDATE NOWAIT", update),
+            ("(SELECT * FROM t FOR UPDATE)", update),
+            ("SELECT * FROM u WHERE a IN (SELECT a FROM t FOR UPDATE)", update),
+            ("WITH w AS (SELECT * FROM t FOR UPDATE) SELECT * FROM w FOR SHARE", (true, true)),
+            ("select * from t for share", share),
+            ("SELECT * FROM t FOR KEY SHARE SKIP LOCKED;", share),
+            ("SELECT 1 WHERE EXISTS (SELECT 1 FROM t FOR SHARE OF t)", share),
+            ("SELECT * FROM t WHERE f(a) = 1 FOR/* */SHARE", share),
+            ("SELECT * FROM t", none),
+            ("SELECT substring(a FOR share) FROM t", none),
+            ("SELECT substring (a FROM 1 FOR update) FROM t", none),
+            ("SELECT 'x FOR UPDATE' FROM t", none),
+            ("SELECT \"for\" FROM t -- FOR SHARE", none),
+        ] {
+            assert_eq!(locking_read(sql), found, "{sql}");
+        }
     }
 }

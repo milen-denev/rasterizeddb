@@ -1213,3 +1213,37 @@ async fn explain_asks_for_the_rights_of_its_statement() {
         }
     }
 }
+
+/// A share lock holds up the table's writers, so it asks for `UPDATE`, on one
+/// column at least, as `FOR UPDATE` does: of the tables whose rows it locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_of_any_strength_needs_update() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["lk_r"]).await;
+    for sql in [
+        "CREATE TABLE lk (a INT PRIMARY KEY, b INT)",
+        "CREATE TABLE seen (a INT PRIMARY KEY)",
+        "INSERT INTO lk VALUES (1, 1)",
+        "INSERT INTO seen VALUES (1)",
+        "GRANT SELECT, DELETE ON lk TO lk_r",
+        "GRANT SELECT ON seen TO lk_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let locks = ["FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"];
+    act_as(&mut s, Some("lk_r"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM lk").await, 1);
+    for lock in locks {
+        let e = refused(&db, &mut s, &format!("SELECT * FROM lk {lock}")).await;
+        assert!(e.contains("42501") && e.contains("permission denied for table lk"), "{lock}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT UPDATE (b) ON lk TO lk_r").await;
+    act_as(&mut s, Some("lk_r"));
+    for lock in locks {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM lk {lock}")).await, 1, "{lock}");
+    }
+    // A table a condition reads is not locked.
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM lk WHERE a IN (SELECT a FROM seen) FOR SHARE").await, 1);
+}
