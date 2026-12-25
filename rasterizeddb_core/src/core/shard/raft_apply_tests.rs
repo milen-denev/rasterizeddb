@@ -139,10 +139,29 @@ async fn an_entry_of_privileges_applies_whatever_a_member_derived() {
     ];
     let (sent, stated) = super::super::certified::as_every_member_applies(&db, ops.clone());
     assert!(stated);
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[1..], ops[1..]);
-    let Op::Ddl { sql } = &sent[0] else { panic!("{:?}", sent[0]) };
-    assert_eq!(sql, "DELETE FROM __rdb_acl WHERE relation = 's' AND privilege = 'OWNER'");
+    let gone = |relation: &str| Op::Ddl {
+        sql: format!("DELETE FROM __rdb_acl WHERE relation = '{relation}' AND privilege = 'OWNER'"),
+    };
+    // (And an owner's row, which a member may have derived, after one.)
+    assert_eq!(sent, [gone("s"), gone("z"), ops[1].clone(), ops[2].clone()]);
+    // An owner replaced: one statement for both rows. No member derives a
+    // role's grant, or a function's owner.
+    let replaced = vec![
+        Op::Delete { table: acl(), old: image(&row("s", "alice", "OWNER")) },
+        Op::Insert { table: acl(), row: image(&row("s", "bob", "OWNER")) },
+        Op::Insert { table: acl(), row: image(&row("s", "app", "SELECT")) },
+        Op::Insert { table: acl(), row: image(&row("@function:f", "bob", "OWNER")) },
+    ];
+    let (sent_too, _) = super::super::certified::as_every_member_applies(&db, replaced.clone());
+    assert_eq!(sent_too, [&[gone("s")][..], &replaced[1..]].concat());
+    let (as_is, none) = super::super::certified::as_every_member_applies(&db, replaced[2..].to_vec());
+    assert!(!none);
+    assert_eq!(as_is, replaced[2..]);
+    let granted = vec![Op::Insert { table: acl(), row: image(&row("s", "public", "SELECT")) }];
+    let (sent_too, stated) = super::super::certified::as_every_member_applies(&db, granted);
+    assert!(stated);
+    let Op::Ddl { sql } = &sent_too[0] else { panic!("{:?}", sent_too[0]) };
+    assert_eq!(sql, "DELETE FROM __rdb_acl WHERE relation = 's' AND privilege = 'SELECT' AND grantee = 'public'");
     machine.apply(4, &entry_of(2, 903, sent[0].clone())).unwrap();
     machine.apply(5, &entry_of(2, 904, sent[0].clone())).unwrap();
     assert_eq!(held().await, ["app USAGE"]);

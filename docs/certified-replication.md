@@ -168,8 +168,11 @@ There are gaps, as PostgreSQL allows, and no two nodes collide.
   rows) are not captured, as under statement replication. A member may
   therefore hold such a row when another does not. The deletion of an owner's
   or PUBLIC's row in `__rdb_acl` travels as a statement, not as a row image,
-  and a member that applies one replaces what it has. Such an entry counts as
-  a schema change (it ends the open writers it meets).
+  and a member that applies one replaces what it has. The insertion of an
+  owner's row, or of a grant to PUBLIC, travels after that same statement: a
+  member may have derived the row, and one of an earlier release halts on a
+  row it has. Such an entry counts as a schema change (it ends the open
+  writers it meets).
 - **Raft fix.** A follower that missed entries while it was down was not
   sent them again until a new entry arrived: a heartbeat's reply moved
   nothing, and `next` stayed past the lost appends. An idle cluster left it
