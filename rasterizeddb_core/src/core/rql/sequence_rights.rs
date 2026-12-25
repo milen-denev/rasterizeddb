@@ -39,9 +39,9 @@ pub(crate) const LENT: &str = "_lent_by_";
 /// neither owned nor a column's is a superuser's alone, to use and to grant.
 /// `last_value` is asked for the value the sequence is at.
 ///
-/// `table_of` is the table whose column reads `name`, asked for only when the
-/// sequence has no owner.
-pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table_of: impl FnOnce() -> Option<String>) -> bool {
+/// `tables` are those whose column's `name` is ([`tables_of`]), asked for only
+/// when the sequence has no owner: the right on each is needed.
+pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, tables: impl FnOnce() -> Vec<String>) -> bool {
     let needs: &[&str] = match func {
         "nextval" => &["USAGE", "UPDATE"],
         "currval" | "last_value" => &["USAGE", "SELECT"],
@@ -51,7 +51,22 @@ pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table
         return needs.iter().any(|p| privileges::allows(rows, role, name, p));
     }
     needs.iter().any(|p| privileges::granted(rows, role, name, p))
-        || table_of().is_some_and(|table| of_table(rows, role, func, &table))
+        || of_tables(rows, role, func, &tables())
+}
+
+/// The tables whose column's sequence `name` is, of `columns`
+/// (`sequence_catalog::implicit_sequences`): by its name, or when it has no
+/// such name, every one that reads it. Two may share one
+/// (`ord_items.id` and `ord.items_id`), and neither's rights are the other's.
+pub(crate) fn tables_of(columns: &[(String, String, String)], name: &str) -> Vec<String> {
+    let readers: Vec<(&String, bool)> =
+        columns.iter().filter(|(s, _, _)| s == name).map(|(_, t, c)| (t, sequence::sequence_name(t, c) == name)).collect();
+    let named = readers.iter().any(|(_, by_name)| *by_name);
+    readers.into_iter().filter(|(_, by_name)| *by_name || !named).map(|(table, _)| table.clone()).collect()
+}
+
+fn of_tables(rows: &[AclRow], role: &str, func: &str, tables: &[String]) -> bool {
+    !tables.is_empty() && tables.iter().all(|table| of_table(rows, role, func, table))
 }
 
 /// [`allowed`] for a sequence that is a column's of `table`.
@@ -68,11 +83,11 @@ fn of_table(rows: &[AclRow], role: &str, func: &str, table: &str) -> bool {
 /// the table whose column's it is (`columns`,
 /// `sequence_catalog::implicit_sequences`).
 pub(crate) fn told(rows: &[AclRow], role: &str, name: &str, columns: &[(String, String, String)]) -> bool {
-    let of = columns.iter().find(|(s, _, _)| s == name);
-    allowed(rows, role, "last_value", name, || of.map(|(_, table, _)| table.clone()))
+    allowed(rows, role, "last_value", name, || tables_of(columns, name))
         // (One `ADD COLUMN … SERIAL` made has the owner its table has.)
-        || of.is_some_and(|(_, table, column)| {
-            sequence::sequence_name(table, column) == name
+        || columns.iter().any(|(s, table, column)| {
+            s == name
+                && sequence::sequence_name(table, column) == name
                 && privileges::owner_of(rows, name) == privileges::owner_of(rows, table)
                 && of_table(rows, role, "last_value", table)
         })
@@ -95,8 +110,8 @@ struct Held {
     /// The ACL the statement reads; `None` before [`Asked::read`].
     rows: Option<StdArc<Vec<AclRow>>>,
     /// The sequences that have an owner and are a table's column's all the
-    /// same (`sequence_statements::table_of_serial`), and the table.
-    serials: HashMap<String, String>,
+    /// same (`sequence_statements::table_of_serial`), and the tables whose it is.
+    serials: HashMap<String, Vec<String>>,
     /// Whose calls the marks made so far are; `None` for one not asked.
     lenders: Vec<Option<String>>,
     /// What the marks of this statement have that no other's do.
@@ -140,7 +155,12 @@ impl Asked {
     pub(crate) fn read(&self, rows: StdArc<Vec<AclRow>>, serials: Vec<(String, String)>) {
         let mut held = self.held();
         held.rows = Some(rows);
-        held.serials.extend(serials);
+        for (name, table) in serials {
+            let tables = held.serials.entry(name).or_default();
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
         held.answers.clear();
     }
 
@@ -232,17 +252,11 @@ impl Asked {
         let Some(rows) = held.rows.clone().or_else(|| privileges::cached(&self.database)) else {
             return Err("permission denied: the privileges could not be read".to_string());
         };
-        let column_of = || {
-            sequence_catalog::implicit_sequences(&self.database)
-                .into_iter()
-                .find(|(s, _, _)| s == name)
-                .map(|(_, table, _)| table)
-        };
-        let may = allowed(&rows, &role, func, name, column_of)
-            || held.serials.get(name).is_some_and(|table| of_table(&rows, &role, func, table))
-            || !self.own.is_empty()
-                && privileges::owner_of(&rows, name).is_none()
-                && column_of().is_some_and(|table| self.own.contains(&table));
+        let tables = || tables_of(&sequence_catalog::implicit_sequences(&self.database), name);
+        let its_own = |tables: Vec<String>| !tables.is_empty() && tables.iter().all(|table| self.own.contains(table));
+        let may = allowed(&rows, &role, func, name, tables)
+            || held.serials.get(name).is_some_and(|tables| of_tables(&rows, &role, func, tables))
+            || !self.own.is_empty() && privileges::owner_of(&rows, name).is_none() && its_own(tables());
         held.answers.insert(asked, may);
         Ok(may)
     }
@@ -396,7 +410,10 @@ mod tests {
             row("t", "ann", "OWNER"),
             row("t", "bob", "SELECT"),
         ];
-        let may = |role: &str, func: &str, name: &str| allowed(&rows, role, func, name, || (name == "t_id_seq").then(|| "t".to_string()));
+        let may = |role: &str, func: &str, name: &str| allowed(&rows, role, func, name, || match name {
+            "t_id_seq" => vec!["t".to_string()],
+            _ => Vec::new(),
+        });
         assert!(may("ann", "setval", "s") && may("bob", "nextval", "s") && may("bob", "currval", "s"));
         assert!(!may("bob", "setval", "s") && !may("eve", "nextval", "s"));
         assert!(may("ann", "nextval", "t_id_seq") && may("bob", "currval", "t_id_seq"));
@@ -409,9 +426,38 @@ mod tests {
             row("t_id_seq", "uma", "USAGE"),
             row("t_id_seq", "public", "SELECT"),
         ];
-        let may = |role: &str, func: &str| allowed(&rows, role, func, "t_id_seq", || Some("t".to_string()));
+        let may = |role: &str, func: &str| allowed(&rows, role, func, "t_id_seq", || vec!["t".to_string()]);
         assert!(may("uma", "nextval") && !may("uma", "setval") && may("eve", "last_value") && !may("eve", "nextval"));
-        let may = |role: &str, func: &str| allowed(&rows[..2], role, func, "t_id_seq", || Some("t".to_string()));
+        let may = |role: &str, func: &str| allowed(&rows[..2], role, func, "t_id_seq", || vec!["t".to_string()]);
         assert!(may("ida", "nextval") && may("ida", "currval") && !may("ida", "last_value"));
+    }
+
+    #[test]
+    fn a_shared_sequence_is_asked_of_every_table_whose_it_is() {
+        let of = |s: &str, t: &str, c: &str| (s.to_string(), t.to_string(), c.to_string());
+        let columns = [
+            of("ord_items_id_seq", "ord", "items_id"),
+            of("ord_items_id_seq", "ord_items", "id"),
+            // A partition's, or a copy's, which has none of its own.
+            of("ord_items_id_seq", "ord_items_p1", "id"),
+            of("s", "a", "x"),
+            of("s", "b", "x"),
+        ];
+        assert_eq!(tables_of(&columns, "ord_items_id_seq"), ["ord", "ord_items"]);
+        assert_eq!(tables_of(&columns, "s"), ["a", "b"]);
+        assert!(tables_of(&columns, "t").is_empty());
+        let row = |relation: &str, grantee: &str| AclRow {
+            relation: relation.into(),
+            grantee: grantee.into(),
+            privilege: "OWNER".into(),
+            grantor: String::new(),
+            grantable: false,
+        };
+        let rows = [row("ord", "eve"), row("ord_items", "ann"), row("a", "ann"), row("b", "ann")];
+        for (role, name, may) in [("eve", "ord_items_id_seq", false), ("ann", "ord_items_id_seq", false), ("ann", "s", true)] {
+            for func in ["nextval", "currval", "setval", "last_value"] {
+                assert_eq!(allowed(&rows, role, func, name, || tables_of(&columns, name)), may, "{role}: {func} of {name}");
+            }
+        }
     }
 }

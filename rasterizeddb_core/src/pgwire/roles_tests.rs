@@ -4087,6 +4087,37 @@ async fn a_quoted_capital_name_is_another_sequence() {
     assert_eq!(first_cell(&db, &mut s, "SELECT nextval('vic_id_seq')").await.as_deref(), Some("3"));
 }
 
+/// Two tables whose SERIAL columns come to one sequence name give no role
+/// the right to it by its own table alone, whichever is listed first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["sa"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO sa").await;
+    for n in 0..6 {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE TABLE inv{n}_h (id SERIAL PRIMARY KEY, v INT)")).await;
+        act_as(&mut s, Some("sa"));
+        ok(&db, &mut s, &format!("CREATE TABLE inv{n} (h_id SERIAL, v INT)")).await;
+        let seq = format!("inv{n}_h_id_seq");
+        for sql in [
+            format!("SELECT setval('{seq}', 1000)"),
+            format!("SELECT setval(lower('{seq}'), 1000)"),
+            format!("SELECT last_value FROM {seq}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains(&format!("permission denied for sequence {seq}")), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("INSERT INTO inv{n} (v) VALUES (1)")).await;
+    }
+    // Both its own.
+    ok(&db, &mut s, "CREATE TABLE ord_items (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ord (items_id SERIAL, v INT)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT setval('ord_items_id_seq', 30)").await.as_deref(), Some("30"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(lower('ORD_ITEMS_ID_SEQ'))").await.as_deref(), Some("31"));
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
