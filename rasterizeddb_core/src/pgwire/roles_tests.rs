@@ -2814,6 +2814,42 @@ async fn a_block_drops_what_its_dropped_table_had() {
     assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
 }
 
+/// Where the database replicates, the name of an index of a table the block
+/// has dropped is not free before the block's end: the others drop the table
+/// after what the block did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_name_a_block_dropped_is_not_reused_before_the_others_drop_it() {
+    let db = db().await;
+    let config = crate::replication::ReplicationConfig {
+        node_id: 1,
+        // Never bound: this node's replication is not started.
+        listen_port: crate::replication::test_support::listener().1,
+        ..Default::default()
+    };
+    db.replication.set_config(config).unwrap();
+    db.replication.open_storage(None).unwrap();
+    db.replication.set_active(true);
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "CREATE INDEX t_v ON t (v)",
+        "CREATE TABLE u (id INT PRIMARY KEY, v INT)",
+        "BEGIN",
+        "DROP TABLE t",
+        "DROP INDEX IF EXISTS t_v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = refused(&db, &mut s, "CREATE INDEX t_v ON u (v)").await;
+    assert!(e.contains("already exists"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("t"));
+    for sql in ["BEGIN", "DROP TABLE t", "COMMIT", "CREATE INDEX t_v ON u (v)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(db.index_owner("t_v").as_deref(), Some("u"));
+}
+
 /// A column in an array's elements is a column, whatever relation has its
 /// name: another's table, a view or a temporary table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

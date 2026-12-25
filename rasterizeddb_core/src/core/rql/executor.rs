@@ -24736,7 +24736,12 @@ async fn execute_create_path_index(sql: &str, database: &Arc<Database>) -> Vec<u
 /// Whether an index of this name exists anywhere in the database. Index
 /// names are database-wide, as in PostgreSQL.
 fn index_name_taken(database: &Arc<Database>, name: &str) -> Option<String> {
-    let gone = database.dropped_by_this_block();
+    // The drop is sent to the other members after the block it ends: they
+    // still have the table, and the name, when the new index reaches them.
+    let gone = match database.replication.is_active() || crate::core::shard::capture::active() {
+        true => Vec::new(),
+        false => database.dropped_by_this_block(),
+    };
     let mut taken = None;
     database.each_schema(|table, schema| {
         // A table a block dropped and set aside for a new one of its name
