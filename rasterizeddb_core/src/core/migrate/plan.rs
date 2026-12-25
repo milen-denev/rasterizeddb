@@ -403,13 +403,14 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
             let name = constraint_name(&key.name, &table.name, &key.columns, &mut used_names);
             let columns = key.columns.join(", ");
             let unique = if key.nulls_equal { "UNIQUE NULLS NOT DISTINCT" } else { "UNIQUE" };
-            definitions.push(format!("CONSTRAINT {} {unique} ({})", name, columns));
+            let when = key.deferral.sql();
+            definitions.push(format!("CONSTRAINT {} {unique} ({}){when}", name, columns));
             drop_constraints.push(format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
                 table.name, name
             ));
             add_constraints.push(format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} {unique} ({})",
+                "ALTER TABLE {} ADD CONSTRAINT {} {unique} ({}){when}",
                 table.name, name, columns
             ));
         }
@@ -463,6 +464,7 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
                 statement.push_str(" ON UPDATE ");
                 statement.push_str(action);
             }
+            statement.push_str(key.deferral.sql());
             // A key the source never validated may hold rows that break it
             // there too: carried over as it is, enforced on new writes only.
             if !key.validated {
@@ -651,6 +653,7 @@ fn truncate(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::core::migrate::source::{ForeignKey, UniqueKey};
+    use crate::core::rql::foreign_key::Deferral;
 
     fn column(name: &str, type_name: &str, not_null: bool) -> SourceColumn {
         SourceColumn {
@@ -739,13 +742,14 @@ mod tests {
             name: "users_email_key".to_string(),
             columns: vec!["email".to_string()],
             nulls_equal: false,
+            deferral: Deferral::DeferrableImmediate,
         }];
         let plan = plan_one(source);
 
         assert!(plan.create.contains("PRIMARY KEY (id)"), "{}", plan.create);
         assert!(
             plan.create
-                .contains("CONSTRAINT users_email_key UNIQUE (email)"),
+                .contains("CONSTRAINT users_email_key UNIQUE (email) DEFERRABLE"),
             "{}",
             plan.create
         );
@@ -760,7 +764,7 @@ mod tests {
             plan.add_constraints,
             vec![
                 "ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id)",
-                "ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)",
+                "ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email) DEFERRABLE",
             ]
         );
     }
@@ -784,11 +788,13 @@ mod tests {
                 name: "t_c_key".to_string(),
                 columns: vec!["c".to_string()],
                 nulls_equal: true,
+                deferral: Default::default(),
             },
             UniqueKey {
                 name: "weird-name!".to_string(),
                 columns: vec!["b".to_string()],
                 nulls_equal: false,
+                deferral: Default::default(),
             },
         ];
         let plan = plan_one(source);
@@ -855,6 +861,7 @@ mod tests {
             validated: true,
             match_full: false,
             on_delete_columns: Vec::new(),
+            deferral: Default::default(),
         }];
         let plan = plan_one(source);
         assert_eq!(
@@ -885,6 +892,7 @@ mod tests {
             validated: false,
             match_full: false,
             on_delete_columns: Vec::new(),
+            deferral: Default::default(),
         }];
         let plan = plan_one(source);
         assert_eq!(
@@ -912,13 +920,14 @@ mod tests {
             validated: true,
             match_full: true,
             on_delete_columns: vec!["b".to_string()],
+            deferral: Deferral::DeferrableDeferred,
         }];
         let plan = plan_one(source);
         assert_eq!(
             plan.foreign_keys,
             vec![
                 "ALTER TABLE child ADD CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES parent (x, y) MATCH FULL \
-                 ON DELETE SET NULL (b) ON UPDATE CASCADE"
+                 ON DELETE SET NULL (b) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED"
             ]
         );
         assert!(!plan.notes.iter().any(|n| n.contains("fk")), "{:?}", plan.notes);

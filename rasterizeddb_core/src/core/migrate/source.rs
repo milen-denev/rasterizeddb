@@ -13,6 +13,7 @@
 
 use super::pg_client::PgConnection;
 use super::types::SourceColumn;
+use crate::core::rql::foreign_key::Deferral;
 
 /// A table to be imported.
 #[derive(Debug, Clone)]
@@ -46,6 +47,7 @@ pub struct UniqueKey {
     pub columns: Vec<String>,
     /// `NULLS NOT DISTINCT` (PostgreSQL 15 and later).
     pub nulls_equal: bool,
+    pub deferral: Deferral,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +67,17 @@ pub struct ForeignKey {
     /// `confdelsetcols` (PostgreSQL 15+): the columns `ON DELETE SET NULL
     /// (…)` / `SET DEFAULT (…)` sets; empty for every key column.
     pub on_delete_columns: Vec<String>,
+    pub deferral: Deferral,
+}
+
+/// Whether a `UNIQUE` of `table` may be made `DEFERRABLE` here.
+fn may_defer(table: &str) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::members::may_defer_keys(table).is_err() {
+        return false;
+    }
+    let _ = table;
+    true
 }
 
 /// What one schema of a PostgreSQL database holds.
@@ -379,6 +392,7 @@ async fn read_constraints(
                 con.confdeltype::text AS ondelete, \
                 con.convalidated::text AS validated, \
                 con.condeferrable::text AS deferrable, \
+                con.condeferred::text AS deferred, \
                 con.confmatchtype::text AS matchtype, \
                 to_jsonb(con) ->> 'confdelsetcols' AS delsetcols, \
                 to_jsonb(ix) ->> 'indnullsnotdistinct' AS nullsequal \
@@ -437,7 +451,13 @@ async fn read_constraints(
         let Some(table) = tables.iter_mut().find(|t| t.oid == relid) else {
             continue;
         };
-        if is_true(result.get(row, "deferrable")) {
+        let deferral = match (is_true(result.get(row, "deferrable")), is_true(result.get(row, "deferred"))) {
+            (false, _) => Deferral::NotDeferrable,
+            (true, false) => Deferral::DeferrableImmediate,
+            (true, true) => Deferral::DeferrableDeferred,
+        };
+        // (The import itself goes by a primary key, which has to name one row.)
+        if deferral.deferrable() && (kind == 'p' || (kind == 'u' && !may_defer(&table.name))) {
             table.notes.push(format!("constraint {name} is DEFERRABLE on the source; here it is checked at once"));
         }
 
@@ -445,7 +465,8 @@ async fn read_constraints(
             'p' => table.primary_key = columns,
             'u' => {
                 let nulls_equal = is_true(result.get(row, "nullsequal"));
-                table.unique_keys.push(UniqueKey { name, columns, nulls_equal });
+                let deferral = if may_defer(&table.name) { deferral } else { Deferral::NotDeferrable };
+                table.unique_keys.push(UniqueKey { name, columns, nulls_equal, deferral });
             }
             'f' => {
                 if referenced_schema != schema {
@@ -487,6 +508,7 @@ async fn read_constraints(
                     validated: !matches!(result.get(row, "validated"), Some("false") | Some("f")),
                     match_full: result.get(row, "matchtype") == Some("f"),
                     on_delete_columns,
+                    deferral,
                 });
             }
             _ => {}
@@ -608,7 +630,7 @@ async fn read_unique_indexes(
         if table.primary_key == columns || table.unique_keys.iter().any(said) {
             continue;
         }
-        table.unique_keys.push(UniqueKey { name, columns, nulls_equal });
+        table.unique_keys.push(UniqueKey { name, columns, nulls_equal, deferral: Deferral::NotDeferrable });
     }
 
     Ok(())
