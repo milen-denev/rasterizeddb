@@ -20,6 +20,8 @@
 //!    the first of them (`Run::compute`). `RETURNING` reports each written row,
 //!    `merge_action()` as its action. The target's statement triggers fire once
 //!    around all of them (`trigger_exec::OverWrites`).
+//!    Rows of one clause that no trigger and no `RETURNING` asks for one by one
+//!    go some to a statement (`Run::write_keyed`).
 //!
 //! Row-level security holds each of these statements as it holds a client's
 //! own. A target row the role may read and not write fails the `MERGE`, as in
