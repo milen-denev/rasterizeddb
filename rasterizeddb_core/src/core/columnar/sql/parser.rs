@@ -837,6 +837,14 @@ impl Parser {
             if list.is_empty() {
                 return Err("an empty array".into());
             }
+            // Constants alone are an array of text, whose blanks count beside
+            // a `character(n)`, where those of a list's do not.
+            let texts = list.iter().all(|x| matches!(x, Expr::Literal(Literal::Str(_) | Literal::Null)));
+            let blanks = list.iter().any(|x| matches!(x, Expr::Literal(Literal::Str(s)) if s.ends_with(' ')));
+            let l = match texts && blanks {
+                true => Expr::Cast { expr: l.boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } },
+                false => l,
+            };
             return Ok(Expr::InList { expr: l.boxed(), list, negated });
         }
         let r = self.concat()?;
