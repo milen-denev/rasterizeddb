@@ -1212,7 +1212,7 @@ async fn check_reading(
             Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
         };
         if !privileges::allows(&rows, me, &r.name, privilege)
-            && (view.is_some() || !columns_suffice(database, &rows, me, &r.name, privilege, stmt, r.span.end))
+            && (view.is_some() || !columns_suffice(database, &rows, me, &r, privilege, stmt))
         {
             let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {}", r.name)));
@@ -1696,7 +1696,15 @@ fn column_exists(database: &Arc<Database>, table: &str, column: &str) -> bool {
 /// `count(*)`) reads every column and needs the table-wide grant; an INSERT
 /// names its columns; an UPDATE's SET targets need UPDATE on each, what it
 /// reads SELECT or UPDATE; DELETE has no column form.
-fn columns_suffice(database: &Arc<Database>, rows: &[AclRow], role: &str, table: &str, privilege: &str, stmt: &str, after_ref: usize) -> bool {
+fn columns_suffice(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    role: &str,
+    reference: &crate::core::rql::lock_set::RelationRef,
+    privilege: &str,
+    stmt: &str,
+) -> bool {
+    let (table, after_ref) = (reference.name.as_str(), reference.span.end);
     let granted = privileges::granted_columns(rows, role, table, privilege);
     if granted.is_empty() || privilege == "DELETE" {
         return false;
@@ -1708,16 +1716,23 @@ fn columns_suffice(database: &Arc<Database>, rows: &[AclRow], role: &str, table:
     if star_outside_count(stmt) {
         return false;
     }
-    let used: Vec<String> = crate::core::rql::lock_set::named_words(stmt)
-        .into_iter()
-        .filter(|w| !w.alias)
-        .map(|w| w.name)
-        .filter(|n| columns.contains(n))
-        .collect();
+    let mut used: Vec<String> = Vec::new();
+    for w in crate::core::rql::lock_set::named_words(stmt).into_iter().filter(|w| !w.alias) {
+        // (An unquoted name is folded, and the engine finds one in any case.)
+        used.extend(columns.iter().filter(|c| c.eq_ignore_ascii_case(&w.name)).cloned());
+    }
     let selectable = privileges::granted_columns(rows, role, table, "SELECT");
     let readable = |c: &String| granted.contains(c) || selectable.contains(c) || privileges::allows(rows, role, table, "SELECT");
     match privilege {
-        "SELECT" => used.iter().all(|c| granted.contains(c)),
+        "SELECT" => {
+            let columns_of = |table: &str| -> Vec<String> {
+                database.schema_view(table).map_or_else(Vec::new, |v| {
+                    v.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect()
+                })
+            };
+            used.extend(joined_naturally(stmt, reference, &columns, &columns_of));
+            used.iter().all(|c| granted.contains(c)) && !reads_whole_rows(stmt, reference, &columns)
+        }
         "INSERT" => {
             // `INSERT INTO t (a, b) …`: the list is what is written.
             let rest = past_alias(crate::core::sql_scan::after_leading_comments(stmt.get(after_ref..).unwrap_or("")));
@@ -1743,6 +1758,61 @@ fn columns_suffice(database: &Arc<Database>, rows: &[AclRow], role: &str, table:
         }
         _ => false,
     }
+}
+
+/// Whether `stmt` reads whole rows of the relation it names at `reference`, a
+/// table of `columns`: by the name its columns go by (`SELECT t FROM t`,
+/// `row_to_json(e)`), or under other names (`FROM t AS q (a, b)`). A word that
+/// may be another relation's column counts too.
+fn reads_whole_rows(stmt: &str, reference: &crate::core::rql::lock_set::RelationRef, columns: &[String]) -> bool {
+    use crate::core::rql::lock_set::{Tok, cte_items, is_kw, label_of, relation_references, tokens_spanned, word_text};
+    let (toks, spans) = tokens_spanned(stmt);
+    let next = spans.partition_point(|s| s.start < reference.span.end);
+    let alias = if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+    let label = label_of(&toks, next, &reference.name);
+    // Whether the word at `next` is its alias.
+    let named = matches!(toks.get(alias), Some(Tok::Word { text, quoted }) if word_text(text, *quoted).eq_ignore_ascii_case(&label));
+    if named && toks.get(alias + 1) == Some(&Tok::Punct('(')) {
+        return true;
+    }
+    if columns.iter().any(|c| c.eq_ignore_ascii_case(&label)) {
+        // A column goes before a row of the name, and is asked for as one.
+        return false;
+    }
+    let relations: Vec<std::ops::Range<usize>> = relation_references(stmt).into_iter().map(|r| r.span).collect();
+    let queries: Vec<usize> = cte_items(&toks).into_iter().map(|item| item.name_at).collect();
+    toks.iter().enumerate().any(|(i, t)| {
+        let Tok::Word { text, quoted } = t else { return false };
+        if !word_text(text, *quoted).eq_ignore_ascii_case(&label) || (named && i == alias) {
+            return false;
+        }
+        let before = i.checked_sub(1).map(|b| &toks[b]);
+        // (After a parenthesis it is the name given to what is in it.)
+        !matches!(before, Some(Tok::Punct('.' | ')')))
+            && !queries.contains(&i)
+            && !before.is_some_and(|b| is_kw(b, "AS") || is_kw(b, "OF"))
+            && !matches!(toks.get(i + 1), Some(Tok::Punct('.' | '(')))
+            && !relations.iter().any(|r| r.contains(&spans[i].start))
+    })
+}
+
+/// The `columns` of the relation at `reference` that a `NATURAL JOIN` of
+/// `stmt` may compare: those another relation of it has too.
+fn joined_naturally(
+    stmt: &str,
+    reference: &crate::core::rql::lock_set::RelationRef,
+    columns: &[String],
+    columns_of: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    use crate::core::rql::lock_set::{named_words, relation_references};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"natural")
+        || !named_words(stmt).iter().any(|w| w.name.eq_ignore_ascii_case("natural"))
+    {
+        return Vec::new();
+    }
+    let others: Vec<String> =
+        relation_references(stmt).into_iter().filter(|r| r.span != reference.span).flat_map(|r| columns_of(&r.name)).collect();
+    columns.iter().filter(|c| others.contains(c) && !crate::core::rql::nullable::is_hidden(c)).cloned().collect()
 }
 
 /// Whether `stmt` has a `*` outside quotes and comments that is not
@@ -2789,5 +2859,43 @@ mod tests {
         ] {
             assert_eq!(locking_read(sql), found, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_whole_row_is_told_from_the_names_beside_it() {
+        let whole = |sql: &str| {
+            let r = relation_references(sql).into_iter().find(|r| r.name == "emp").expect(sql);
+            reads_whole_rows(sql, &r, &["id".to_string(), "salary".to_string()])
+        };
+        for sql in [
+            "SELECT emp FROM emp",
+            "SELECT EMP FROM emp",
+            "SELECT row_to_json(e) FROM emp e",
+            "SELECT 1, e::text FROM emp AS e",
+            "SELECT q.a FROM emp AS q (a, b)",
+            "SELECT a FROM emp q(a)",
+            "SELECT id FROM emp ORDER BY emp",
+        ] {
+            assert!(whole(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM emp",
+            "SELECT emp.id FROM emp WHERE emp.id = 1",
+            "SELECT e.id AS e FROM emp e",
+            "SELECT id FROM emp WHERE id IN (SELECT id FROM emp)",
+            "SELECT id FROM emp e WHERE EXISTS (SELECT 1 FROM e)",
+            "SELECT id FROM emp WHERE name = 'emp' FOR UPDATE OF emp",
+            "INSERT INTO oth SELECT id FROM emp",
+            "WITH emp AS (SELECT id FROM emp) SELECT id FROM emp",
+            "SELECT emp.id FROM (SELECT id FROM emp) emp",
+        ] {
+            assert!(!whole(sql), "{sql}");
+        }
+        let natural = |sql: &str| {
+            let r = relation_references(sql).into_iter().find(|r| r.name == "emp").expect(sql);
+            joined_naturally(sql, &r, &["id".to_string(), "salary".to_string()], &|_: &str| vec!["salary".to_string(), "x".to_string()])
+        };
+        assert_eq!(natural("SELECT id FROM emp NATURAL JOIN oth"), ["salary"]);
+        assert!(natural("SELECT id FROM emp JOIN oth ON true").is_empty());
     }
 }

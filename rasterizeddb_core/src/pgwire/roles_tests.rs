@@ -1247,3 +1247,41 @@ async fn a_row_lock_of_any_strength_needs_update() {
     // A table a condition reads is not locked.
     assert_eq!(ok(&db, &mut s, "SELECT * FROM lk WHERE a IN (SELECT a FROM seen) FOR SHARE").await, 1);
 }
+
+/// A role with rights to some columns reads those alone, whichever way a
+/// statement names the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_on_columns_reads_no_whole_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["part_r"]).await;
+    for sql in [
+        "CREATE TABLE emp (id INT PRIMARY KEY, name TEXT, salary INT)",
+        "CREATE TABLE guess (salary INT)",
+        "INSERT INTO emp VALUES (1, 'a', 10)",
+        "INSERT INTO guess VALUES (10)",
+        "GRANT SELECT (id, name), UPDATE (name) ON emp TO part_r",
+        "GRANT SELECT ON guess TO part_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("part_r"));
+    for sql in [
+        "SELECT row_to_json(e) FROM emp e",
+        "SELECT q.c FROM emp AS q (a, b, c)",
+        "SELECT SALARY FROM emp",
+        "SELECT id FROM emp NATURAL JOIN guess",
+        "WITH w AS (UPDATE emp SET salary = 1 RETURNING id) UPDATE emp SET name = 'x'",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    for sql in [
+        "SELECT id, NAME FROM emp WHERE emp.id = 1",
+        "SELECT e.id AS e FROM emp e ORDER BY e.name",
+        "SELECT id FROM emp WHERE id IN (SELECT id FROM emp)",
+        "UPDATE emp SET NAME = 'b' WHERE id = 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+}
