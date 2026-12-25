@@ -4130,9 +4130,11 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
 
 /// What was granted on the sequence of a SERIAL column of a table called
 /// `name` that is gone is not granted on the new one's: a column's sequence
-/// went with its table, and its rows stayed.
+/// went with its table, and its rows stayed. Of one that another's table reads
+/// too, what [`forget_one_sided`] says.
 async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[AclRow], tx: Option<TxId>) -> Result<(), String> {
-    use crate::core::rql::{sequence::serial_column_of, sequence_catalog};
+    use crate::core::rql::sequence::{sequence_name, serial_column_of};
+    use crate::core::rql::sequence_catalog;
     let small = name.to_ascii_lowercase();
     let mut named: Vec<String> = rows
         .iter()
@@ -4148,8 +4150,11 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     // Its columns' own, by their names, and no other table's too (one whose
     // column was renamed since has it still).
     let mut columns = sequence_catalog::implicit_sequences(database);
-    columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     let own = |t: &str| t.eq_ignore_ascii_case(name);
+    let numbered: Vec<String> =
+        columns.iter().filter(|(s, t, c)| own(t) && sequence_name(t, c) == *s && named.contains(s)).map(|(s, _, _)| s.clone()).collect();
+    Box::pin(forget_one_sided(database, name, numbered, rows, tx)).await?;
+    columns.retain(|(s, t, _)| serial_column_of(t, s).is_some());
     named.retain(|n| columns.iter().any(|(s, _, _)| s == n) && columns.iter().all(|(s, t, _)| s != n || own(t)));
     let kept = sequence_catalog::load(database, Some(&named), tx).await?;
     for sequence in named.iter().filter(|s| !kept.iter().any(|d| d.name == **s)) {
@@ -4158,30 +4163,90 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     Ok(())
 }
 
+/// A statement gave table `name` the columns' sequences `sequences`: of each
+/// that a table of another owner reads too, the owner and the grants from
+/// before go. They were given for that one's rows alone, and the right to both
+/// is asked for from here on (`sequence_rights::tables_of`). What a superuser
+/// granted stays, and a sequence that is in the catalogue what it is.
+async fn forget_one_sided(
+    database: &Arc<Database>,
+    name: &str,
+    mut sequences: Vec<String>,
+    rows: &[AclRow],
+    tx: Option<TxId>,
+) -> Result<(), String> {
+    use crate::auth::quote;
+    use crate::core::rql::{sequence_catalog, sequence_rights};
+    sequences.retain(|s| rows.iter().any(|r| r.relation == *s));
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let columns = sequence_catalog::implicit_sequences(database);
+    let owner = privileges::owner_of(rows, name);
+    let anothers = |t: &String| !t.eq_ignore_ascii_case(name) && privileges::owner_of(rows, t) != owner;
+    sequences.retain(|s| sequence_rights::tables_of(&columns, s).iter().any(anothers));
+    if sequences.is_empty() {
+        return Ok(());
+    }
+    let kept = sequence_catalog::load(database, Some(&sequences), tx).await?;
+    sequences.retain(|s| !kept.iter().any(|d| d.name == *s));
+    for row in rows.iter().filter(|r| sequences.contains(&r.relation)) {
+        let stays = match row.privilege.as_str() {
+            "OWNER" => false,
+            privileges::LEFT | privileges::ASKED => true,
+            _ => crate::auth::lookup_role_in(database, &row.grantor, tx).await.is_none_or(|role| role.is_superuser),
+        };
+        if !stays {
+            let gone = format!(
+                "relation = {} AND grantee = {} AND privilege = {}",
+                quote(&row.relation),
+                quote(&row.grantee),
+                quote(&row.privilege)
+            );
+            privileges::delete_where(database, &gone, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The sequences read before `stmt`, an `ALTER TABLE` that may give its table
-/// one of another name: by a new name of the table, or an identity
-/// ([`settle_sequences`]).
-pub(super) fn sequences_before(database: &Database, stmt: &str) -> Option<std::collections::HashSet<String>> {
+/// one of another name, each with the table that reads it: by a new name of
+/// the table, an identity or a SERIAL column ([`settle_sequences`]).
+pub(super) fn sequences_before(database: &Database, stmt: &str) -> Option<std::collections::HashSet<(String, String)>> {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     let may = database.has_table(privileges::ACL_TABLE)
-        && [&b"RENAME"[..], b"IDENTITY"].iter().any(|word| contains_ignore_ascii_case(stmt, word));
-    may.then(|| crate::core::rql::sequence_catalog::implicit_sequences(database).into_iter().map(|(s, _, _)| s).collect())
+        && [&b"RENAME"[..], b"IDENTITY", b"SERIAL"].iter().any(|word| contains_ignore_ascii_case(stmt, word));
+    may.then(|| crate::core::rql::sequence_catalog::implicit_sequences(database).into_iter().map(|(s, t, _)| (s, t)).collect())
 }
 
 /// After an `ALTER TABLE` of `was`, called `name` now: what was granted on a
 /// sequence that is gone is not granted on one the table has now and none
-/// read before; one that followed its table to a new name keeps its own.
+/// read before; one that followed its table to a new name keeps its own. One
+/// that another's table read before is as [`forget_one_sided`] says.
 pub(super) async fn settle_sequences(
     database: &Arc<Database>,
-    before: &std::collections::HashSet<String>,
+    before: &std::collections::HashSet<(String, String)>,
     was: &str,
     name: &str,
     tx: Option<TxId>,
 ) -> Result<(), String> {
     use crate::core::rql::{sequence, sequence_catalog};
-    let mut made: Vec<(String, Option<String>)> = sequence_catalog::implicit_sequences(database)
+    let mut read = sequence_catalog::implicit_sequences(database);
+    read.retain(|(_, t, _)| t == name);
+    let read_before = |s: &str| before.iter().any(|(b, _)| b == s);
+    let its_before = |s: &str| before.iter().any(|(b, t)| b == s && (t == was || t == name));
+    let joined: Vec<String> = read
+        .iter()
+        .filter(|(s, t, c)| sequence::sequence_name(t, c) == *s && read_before(s) && !its_before(s))
+        .map(|(s, _, _)| s.clone())
+        .collect();
+    if !joined.is_empty() {
+        let rows = privileges::load_shared(database, tx).await?;
+        Box::pin(forget_one_sided(database, name, joined, &rows, tx)).await?;
+    }
+    let mut made: Vec<(String, Option<String>)> = read
         .into_iter()
-        .filter(|(s, t, _)| t == name && !before.contains(s))
+        .filter(|(s, _, _)| !read_before(s))
         .map(|(s, _, _)| {
             let column = sequence::serial_column_of(name, &s).filter(|_| was != name);
             let from = column.map(|column| sequence::sequence_name(was, column));
