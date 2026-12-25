@@ -706,7 +706,7 @@ async fn write_rows(
         };
         let text = format!("{with}SELECT {projected}{}", beside_row(&beside, &joined_row));
         let read = Box::pin(query_resolved_as_caller(database, state, &text, result_formats));
-        let rows = match crate::core::rql::statement_snapshot::under(fired.returns_under(), read).await? {
+        let rows = match under_or_now(fired.returns_under(), read).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };

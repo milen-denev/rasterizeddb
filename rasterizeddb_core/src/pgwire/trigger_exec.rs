@@ -4979,7 +4979,7 @@ async fn fire_write(
                         false => query_resolved_in(database, state, &text, result_formats).await,
                     }
                 });
-                let rows = match crate::core::rql::statement_snapshot::under(fired.returns_under(), read).await? {
+                let rows = match under_or_now(fired.returns_under(), read).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -5246,6 +5246,16 @@ pub(super) async fn row_passes(
 async fn fresh<F: std::future::Future>(fut: F) -> F::Output {
     use crate::core::rql::statement_snapshot as snapshot;
     if snapshot::in_scope() { snapshot::scope(fut).await } else { fut.await }
+}
+
+/// `fut`, a read of a `RETURNING` list: under `began`, or as of now where the
+/// list is to see what is written by then, whatever snapshot the statement
+/// itself reads under.
+async fn under_or_now<F: std::future::Future>(began: Option<crate::core::mvcc::Visibility>, fut: F) -> F::Output {
+    match began {
+        Some(_) => crate::core::rql::statement_snapshot::under(began, fut).await,
+        None => fresh(fut).await,
+    }
 }
 
 /// [`query`] of a `SELECT` as a client's statement is read: under one new
