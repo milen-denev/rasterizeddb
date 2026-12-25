@@ -67,7 +67,7 @@ const NUMERIC: i32 = 1700;
 const BIT: i32 = 1560;
 const VARBIT: i32 = 1562;
 const REFCURSOR: i32 = 1790;
-const VOID: i32 = 2278;
+pub(crate) const VOID: i32 = 2278;
 
 /// The array types that matter here, each with its element's.
 const ARRAYS: &[(i32, i32)] = &[
@@ -173,6 +173,11 @@ fn bare(ty: usize) -> usize {
 
 fn oid(ty: usize) -> i32 {
     (ty as u64 & 0xFFFF_FFFF) as i32
+}
+
+/// Whether `ty` is the type of a function that gives nothing.
+pub(crate) fn is_void(ty: usize) -> bool {
+    ty != UNKNOWN && ty & ARRAY == 0 && oid(ty) == VOID
 }
 
 /// What `ty` is outside the query that puts it out: text, for a constant that

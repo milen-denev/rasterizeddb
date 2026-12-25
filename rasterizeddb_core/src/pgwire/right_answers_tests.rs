@@ -1474,8 +1474,8 @@ async fn a_materialized_view_over_anothers_view_is_its_owners_to_refresh() {
     .await;
 }
 
-/// PostgreSQL runs a volatile function for each row, and so does a whole item
-/// of a select list here. Elsewhere one with constant arguments runs once, so
+/// PostgreSQL runs a volatile function for each row, and so do a whole item of
+/// a select list or of RETURNING and what SET gives here. Elsewhere one with constant arguments runs once, so
 /// that a body for which it matters is refused there (0A000) and writes
 /// nothing. The other answers are PostgreSQL 18's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1512,14 +1512,14 @@ async fn a_body_that_writes_is_not_run_once_for_many_rows() {
             ("", "UPDATE t SET a = counts(0)", "UPDATE 5"),
             ("", "SELECT id, adds(1) FROM t ORDER BY id", "1|8; 2|9; 3|10; 4|11; 5|12; SELECT 5"),
             ("", "SELECT id FROM t WHERE adds(1) > 0", adds),
-            ("", "UPDATE t SET a = adds(1) WHERE a = 3", adds),
+            ("", "UPDATE t SET a = adds(1) WHERE a = 3", "UPDATE 5"),
             ("", "DELETE FROM t WHERE tries(1) = 0", tries),
             ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", "INSERT 0 5"),
             ("", "SELECT id FROM t WHERE draws(2) > 0", draws),
-            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", adds),
+            ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", "18; 19; INSERT 0 2"),
             ("", "WITH q AS (SELECT adds(1) AS n FROM t) SELECT max(n) FROM q", adds),
-            ("", "SELECT count(*) FROM told", "12; SELECT 1"),
-            ("", "SELECT count(*), sum(a) FROM t", "10|45; SELECT 1"),
+            ("", "SELECT count(*) FROM told", "19; SELECT 1"),
+            ("", "SELECT count(*), sum(a) FROM t", "12|107; SELECT 1"),
             ("", "SELECT nextval('sq')", "11; SELECT 1"),
         ],
     )

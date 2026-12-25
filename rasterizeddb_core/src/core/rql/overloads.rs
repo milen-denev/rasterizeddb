@@ -425,11 +425,13 @@ fn places(routine: &Routine, at: usize, names: &[Option<String>], variadic: bool
 /// Which of `candidates` takes values of the types `given`
 /// (`func_get_detail`): `Err(true)` when several do, `Err(false)` when none.
 fn chosen(mut candidates: Vec<Candidate>, given: &[String]) -> Result<Candidate, bool> {
-    // One that takes what is given as it is.
-    let same = |c: &Candidate| c.params.iter().zip(given).all(|(p, g)| p == g);
-    let exact = candidates.iter().position(|c| !c.gathers && same(c)).or_else(|| candidates.iter().position(same));
-    if let Some(at) = exact {
-        return Ok(candidates.swap_remove(at));
+    // One that takes what is given as it is; two of them differ in the
+    // parameters left out, which tell nothing.
+    for gathers in [false, true] {
+        let same = |c: &Candidate| c.gathers == gathers && c.params.iter().zip(given).all(|(p, g)| p == g);
+        if let Some(at) = candidates.iter().position(same) {
+            return if candidates[at + 1..].iter().any(same) { Err(true) } else { Ok(candidates.swap_remove(at)) };
+        }
     }
     candidates.retain(|c| {
         c.params.iter().zip(given).all(|(p, g)| is_polymorphic(p) || becomes(g, p)) && !matches!(bind(&c.params, given), Err(Unbound::Differ))
@@ -1185,6 +1187,9 @@ mod tests {
         assert_eq!(picked(&found, &["integer", "unknown"]), Ok("integer,text returns int".to_string()));
         let found = routines(&["f(a int) returns int"]);
         assert_eq!(picked(&found, &["text"]), Ok("by number".to_string()));
+        let found = routines(&["f(a int) returns int", "f(a int, b int default 2) returns int"]);
+        assert_eq!(picked(&found, &["integer"]), Err("42725"));
+        assert_eq!(picked(&found, &["integer", "integer"]), Ok("by number".to_string()));
     }
 
     #[test]

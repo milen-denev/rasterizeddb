@@ -1526,8 +1526,8 @@ impl<'a> Pass<'a> {
                 }
                 i = next;
                 let function = self.punct(i, '(') && i < hi;
-                // The enum of `unnest(array)`'s column, and whether another
-                // numbers its rows.
+                // The type of `unnest(array)`'s column, or that of a function
+                // giving void, and whether another numbers its rows.
                 let (mut element, mut numbered) = (None, false);
                 if function {
                     let beside = rels.clone();
@@ -1545,6 +1545,12 @@ impl<'a> Pass<'a> {
                         element = single(&items).and_then(|p| p.ty);
                         element = if self.wire { wire_types::element(element) } else { element.map(element_of) };
                     }
+                    let called = rel.name.clone().unwrap_or_default();
+                    if self.wire && element.is_none() {
+                        let given = if i + 1 < self.close[i] { self.commas(i + 1, self.close[i]).len() } else { 0 };
+                        let own = wire_types::of_call(&called, &vec![None; given]).filter(|ty| wire_types::is_void(*ty));
+                        element = own.or_else(|| self.void_of(&called, given));
+                    }
                     self.finish(items);
                     i = self.close[i] + 1;
                     if self.is(i, "with") && self.is(i + 1, "ordinality") {
@@ -1553,7 +1559,7 @@ impl<'a> Pass<'a> {
                     }
                     rel.columns = None;
                     if element.is_some() {
-                        rel.columns = Some(vec![("unnest".to_string(), element)]);
+                        rel.columns = Some(vec![(called, element)]);
                     }
                 }
                 if self.punct(i, '*') && i < hi {
@@ -1596,6 +1602,12 @@ impl<'a> Pass<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The type void, for a call of `name` with that many arguments that
+    /// gives it.
+    fn void_of(&self, name: &str, arguments: usize) -> Option<usize> {
+        (self.table)(&format!("{}{arguments} {name}", wire_types::A_VOID)).and_then(|found| found.first()?.1)
     }
 
     /// Whether another join starts at `i`: `left(x, 2)` is a function.
@@ -2477,7 +2489,7 @@ impl<'a> Pass<'a> {
                         _ => refused(wire_types::no_such_call(&name, &types))?,
                     }
                 }
-                let nothing = || (self.table)(&format!("{}{} {name}", wire_types::A_VOID, types.len())).and_then(|found| found.first()?.1);
+                let nothing = || self.void_of(&name, types.len());
                 let of_a_cast = || self.enum_of_a_cast(&name, &arguments);
                 prim.ty = wire_types::of_call(&name, &types).or_else(nothing).or_else(of_a_cast);
             }

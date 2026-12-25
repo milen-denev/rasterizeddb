@@ -165,6 +165,9 @@ pub(super) async fn value_as(
     old: Option<&Values>,
     vars: &Vars,
 ) -> io::Result<Result<Option<String>, Failure>> {
+    if let Some((value, from)) = plain_values::value(ctx.database, expr, vars) {
+        return fit(database, state, ty, from, value).await;
+    }
     let text = match substitute(expr, ctx, new, old, vars) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
@@ -280,6 +283,9 @@ pub(super) async fn fit(
         _ => None,
     };
     let cast = format!("CAST({} AS {ty})", literal(&value, from));
+    if let Some((value, _)) = plain_values::value(database, &cast, &[]) {
+        return Ok(Ok(value));
+    }
     Ok(Box::pin(value_of(database, state, &cast)).await?)
 }
 
