@@ -1576,6 +1576,30 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     }
 }
 
+/// A constraint cannot call a function that reads a table: it was kept as
+/// `CHECK (1 = 1)`, which holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_reads_a_table_through_a_function_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE codes (id INT PRIMARY KEY)",
+        "CREATE TABLE docs (id INT PRIMARY KEY)",
+        "CREATE FUNCTION code_ok(c int) RETURNS boolean LANGUAGE sql AS 'SELECT exists(SELECT 1 FROM codes s WHERE s.id = c)'",
+        "CREATE FUNCTION is_small(c int) RETURNS boolean LANGUAGE sql AS 'SELECT c < 10'",
+        "CREATE TABLE small (id INT PRIMARY KEY, CHECK (is_small(id)))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE ck (id INT PRIMARY KEY, CHECK (code_ok(id)))",
+        "ALTER TABLE docs ADD CONSTRAINT c1 CHECK (code_ok(id))",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("code_ok"), "{sql}: {e}");
+    }
+}
+
 /// The names in a view's query and in a function's body are the catalogue's:
 /// an item of the caller's `WITH` never stands in for one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

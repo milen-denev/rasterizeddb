@@ -15,7 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::functions::Refusal;
-use super::lock_set::{alias_at, begins_clause, column_key, cte_at, cte_items, is_any, name_at, opens_a_query, tokens_spanned, CteItem, Tok};
+use super::lock_set::{
+    alias_at, begins_clause, column_key, cte_at, cte_items, declared_queries, is_any, is_declaration, name_at, opens_a_query, tokens_spanned,
+    CteItem, Tok,
+};
 use super::views::quote_ident;
 
 /// The names of a relation's columns, lowercased and in order, and whether it
@@ -1098,7 +1101,20 @@ impl<'a> Scope<'a> {
                 if self.no_column(written, first) {
                     continue;
                 }
-                let missing = || Err(("42703", format!("column \"{word}\" does not exist")));
+                let missing = || {
+                    // The column a CHECK or an index is of: it is there, and
+                    // no query around the call names its table.
+                    if self.around(written).is_empty() && is_declaration(t.sql) && !declared_queries(t.sql).1 {
+                        return Err((
+                            "0A000",
+                            format!(
+                                "function {function} reads a table: a call of it with a column is not supported in a constraint or an index; \
+                                 use a trigger, or a foreign key"
+                            ),
+                        ));
+                    }
+                    Err(("42703", format!("column \"{word}\" does not exist")))
+                };
                 if !*quoted && t.any(written, VALUES) {
                     // The session's own, unless the body would read a column.
                     if body.knows(&word) {
@@ -1310,6 +1326,10 @@ mod tests {
             ("SELECT f((SELECT v FROM mine WHERE secret = 'a'))", "42703"),
             ("SELECT f((SELECT v FROM mine ORDER BY secret LIMIT 1))", "42703"),
             ("SELECT f((SELECT sal.secret FROM mine))", "42P01"),
+            ("CREATE TABLE t (id INT, CHECK (f(id) = 'a'))", "0A000"),
+            ("ALTER TABLE mine ADD CONSTRAINT c CHECK (f(id) = 'a')", "0A000"),
+            ("CREATE INDEX i ON mine (f(id))", "0A000"),
+            ("CREATE TABLE t AS SELECT f(secret)", "42703"),
             ("SELECT * FROM f(id)", "42703"),
             ("SELECT * FROM f(id), mine", "42703"),
             ("INSERT INTO mine VALUES (1, f(secret))", "42703"),
