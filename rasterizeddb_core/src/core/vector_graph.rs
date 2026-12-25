@@ -922,7 +922,18 @@ impl Graph {
             nearest = search_layer(&inner, self.metric, &q, &nearest, 1, layer, &mut seen);
         }
         seen.iter_mut().for_each(|w| *w = 0);
-        let found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
+        let mut found = search_layer(&inner, self.metric, &q, &nearest, ef, 0, &mut seen);
+        if found.len() < ef {
+            // The walk ended with nodes left that no link leads to: a node
+            // keeps so many links, and rows all about as near to a few of
+            // them push each other out. Every vector is compared then.
+            found = (0..nodes as u32)
+                .filter(|&n| !inner.absent[n as usize])
+                .map(|n| (Dist(inner.distance_to(self.metric, &q, n)), n))
+                .collect();
+            found.sort_unstable();
+            found.truncate(ef);
+        }
         Some(found.into_iter().filter(|(_, n)| !inner.dead[*n as usize]).map(|(_, n)| inner.slots[n as usize]).collect())
     }
 
@@ -1021,6 +1032,39 @@ mod tests {
         }
         let walk = started.elapsed().as_secs_f64() / 50.0;
         eprintln!("{ROWS} vectors: every one {:.3} ms ({:.1} ms per million), the walk {:.3} ms", every * 1e3, every * 1e3 * 1e6 / ROWS as f64, walk * 1e3);
+    }
+
+    /// Rows about as near to each other as any two are, all near one
+    /// direction: links that lead to most of them are dropped for nearer
+    /// ones, and a search has as many as it asks for all the same.
+    #[test]
+    fn rows_no_link_leads_to_are_found() {
+        const DIMS: usize = 384;
+        let vector = |near: f32, other: usize| {
+            let mut v = vec![0f32; DIMS];
+            v[0] = near;
+            v[1 + other % (DIMS - 1)] = (1.0 - near * near).sqrt();
+            v
+        };
+        let query = vector(1.0, 0);
+        for quantized in [false, true] {
+            let graph = Graph::with_quantized(AnnMetric::Cosine, quantized);
+            for i in 0..600usize {
+                assert!(graph.insert(i as u64, &vector(0.94 - 0.04 * i as f32 / 600.0, i)));
+            }
+            for (i, near) in [(9001usize, 0.88f32), (9002, 0.82), (9003, 0.6), (9004, 0.3), (9005, 0.1)] {
+                assert!(graph.insert(i as u64, &vector(near, i)));
+            }
+            for ef in [100, 400, 605] {
+                let found = graph.search(&query, ef).unwrap();
+                assert_eq!(found.len(), ef, "quantized: {quantized}");
+                if !quantized {
+                    assert_eq!(found[..100], (0..100).collect::<Vec<u64>>()[..], "{ef}");
+                }
+            }
+            graph.remove(0);
+            assert!(!graph.search(&query, 605).unwrap().contains(&0));
+        }
     }
 
     /// Every row more alike than asked is found, whatever the walk would
