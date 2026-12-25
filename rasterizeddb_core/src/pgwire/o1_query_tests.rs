@@ -301,3 +301,25 @@ async fn an_item_that_answers_anew_runs_for_every_row() {
     .await;
 }
 
+/// A constant on the left of `IS NULL` and `IN`, over a table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_constant_may_stand_on_the_left_of_a_test() {
+    agree(&[
+        ("create table t (id int primary key, a int)", &[]),
+        ("insert into t values (1, 10), (2, null), (3, 30)", &[]),
+        ("select id from t where (1) is not null order by 1", &["1", "2", "3"]),
+        ("select id from t where id > 1 or (1.5) is null order by 1", &["2", "3"]),
+        ("select id from t where not ('a') is null and id < 3 order by 1", &["1", "2"]),
+        ("select id from t where now() is not null order by 1", &["1", "2", "3"]),
+        ("select id from t where 1. in (id, 2) order by 1", &["1"]),
+        ("select id from t where 1. not in (id, 2) order by 1", &["2", "3"]),
+        ("select id from t where a between 1 and 20 is null order by 1", &["2"]),
+        ("select count(*) from t having (1) is not null", &["3"]),
+        ("select * from (select 1 as x) s where (1) is not null", &["1"]),
+        ("update t set a = 0 where (1) is null", &[]),
+        ("select 5. in (5, 6), 5., (5.) is null", &["t,5,f"]),
+        ("select id from t order by a using > nulls last", &["3", "1", "2"]),
+    ])
+    .await;
+}
+

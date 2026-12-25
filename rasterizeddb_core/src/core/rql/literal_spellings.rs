@@ -189,8 +189,134 @@ fn unicode_string(sql: &str, at: usize) -> Result<(usize, String), String> {
     Ok((past, text))
 }
 
+/// `sql` with each condition that tests a constant for NULL (`(1) IS NOT
+/// NULL`, `now() IS NULL`) as what it is, and `5. IN (…)` as `5 IN (…)`: a
+/// `WHERE` reads neither with its column missing. `None` where there is none.
+pub(crate) fn constant_tests(sql: &str) -> Option<String> {
+    use super::distinct_on::word_positions;
+    use super::whole_rows::{Kind, NONE, Text, with_edits};
+    let before = |at: usize| sql[..at].trim_end().bytes().last().unwrap_or(b' ');
+    let tests = || word_positions(sql, "IS").any(|at| matches!(before(at), b')' | b'\'' | b'.' | b'0'..=b'9'));
+    let lists = || ["IN", "NOT"].iter().any(|word| word_positions(sql, word).any(|at| before(at) == b'.'));
+    if !tests() && !lists() {
+        return None;
+    }
+    let t = Text::new(sql)?;
+    let number = |i: usize| t.kind(i) == Some(Kind::Other) && t.text(i).starts_with(|c: char| c.is_ascii_digit());
+    let dot = |i: usize| t.kind(i) == Some(Kind::Dot);
+    // Where the constant ends in front of the token `end` begins.
+    let constant = |mut end: usize| -> Option<usize> {
+        let mut start = end.checked_sub(1)?;
+        // Its parentheses, from the outermost.
+        let outermost = start;
+        while t.text(end - 1) == ")" {
+            end -= 1;
+        }
+        if end <= outermost {
+            start = t.t[outermost].mate;
+            // The one call that is none's value and never NULL.
+            if end == outermost && start + 1 == end && t.is_any(start.checked_sub(1)?, &["NOW"]) {
+                return Some(start - 1);
+            }
+            let depth = outermost + 1 - end;
+            if !(0..depth).all(|n| t.paren(start + n) && t.t[start + n].mate == outermost - n) {
+                return None;
+            }
+            // (No call, and no list.)
+            if start > 0 && matches!(t.kind(start - 1), Some(Kind::Word | Kind::Quoted)) && !t.is_any(start - 1, BEFORE) {
+                return None;
+            }
+            let within = start + depth;
+            let mut lo = within;
+            while matches!(t.text(lo), "+" | "-") {
+                lo += 1;
+            }
+            let whole = match end.checked_sub(lo)? {
+                1 => number(lo) || t.text(lo).starts_with('\''),
+                2 => number(lo) && dot(lo + 1) || dot(lo) && number(lo + 1),
+                3 => number(lo) && dot(lo + 1) && number(lo + 2),
+                _ => false,
+            };
+            return whole.then_some(start);
+        }
+        if t.text(start).starts_with('\'') {
+            return Some(start);
+        }
+        if dot(start) {
+            start = start.checked_sub(1)?;
+        } else if start > 0 && dot(start - 1) {
+            start -= if start > 1 && number(start - 2) { 2 } else { 1 };
+        }
+        if !(number(start) || dot(start) && number(start + 1)) {
+            return None;
+        }
+        while start > 0 && matches!(t.text(start - 1), "+" | "-") {
+            start -= 1;
+        }
+        Some(start)
+    };
+    const BEFORE: &[&str] = &["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN"];
+    let mut edits = Vec::new();
+    for i in 1..t.t.len() {
+        // (Its fraction is no other's name: `5.` has a digit before it.)
+        if dot(i) && number(i - 1) && (t.is(i + 1, "IN") || t.is(i + 1, "NOT") && t.is(i + 2, "IN")) {
+            edits.push((t.t[i].start, t.t[i].end, " ".to_string()));
+            continue;
+        }
+        let not = usize::from(t.is(i + 1, "NOT"));
+        if !t.is(i, "IS") || !t.is(i + 1 + not, "NULL") {
+            continue;
+        }
+        let Some(start) = constant(i) else { continue };
+        let Some(before) = start.checked_sub(1) else { continue };
+        if !(t.is_any(before, BEFORE) || t.paren(before)) {
+            continue;
+        }
+        // `a BETWEEN 1 AND 2 IS NULL` tests the whole of it.
+        let mut k = before;
+        let mut between = false;
+        while t.is(before, "AND") && k > 0 && !between {
+            k -= 1;
+            if t.kind(k) == Some(Kind::Close) {
+                k = t.t[k].mate;
+            } else if t.kind(k) == Some(Kind::Open) || t.is_any(k, BEFORE) {
+                break;
+            }
+            between = t.is(k, "BETWEEN");
+        }
+        if between || t.t[i].up != NONE && t.t[start].up != t.t[i].up {
+            continue;
+        }
+        let value = if not == 1 { "TRUE" } else { "FALSE" };
+        edits.push((t.t[start].start, t.t[i + 1 + not].end, format!(" {value} ")));
+    }
+    (!edits.is_empty()).then(|| with_edits(sql, edits))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_constant_tested_for_null_is_what_it_is() {
+        let read = |sql: &str| super::constant_tests(sql).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        for (sql, want) in [
+            ("SELECT id FROM t WHERE (1) IS NOT NULL ORDER BY 1", "SELECT id FROM t WHERE TRUE ORDER BY 1"),
+            ("SELECT id FROM t WHERE a = 1 AND NOT ((-1.5)) IS NULL", "SELECT id FROM t WHERE a = 1 AND NOT FALSE"),
+            ("SELECT id FROM t WHERE 5. IS NULL OR ('a') IS NULL OR -1 IS NULL OR .5 IS NULL", "SELECT id FROM t WHERE FALSE OR FALSE OR FALSE OR FALSE"),
+            ("DELETE FROM t WHERE (now() IS NOT NULL)", "DELETE FROM t WHERE ( TRUE )"),
+            ("SELECT id FROM t WHERE 5. NOT IN (id, 2) AND 5. in (1)", "SELECT id FROM t WHERE 5 NOT IN (id, 2) AND 5 in (1)"),
+        ] {
+            assert_eq!(read(sql).as_deref(), Some(want), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t WHERE a BETWEEN 1 AND 2 IS NULL",
+            "SELECT id FROM t WHERE (a) IS NULL AND f(1) IS NULL AND a + 1 IS NULL AND (1, 2) IS NULL",
+            "SELECT id FROM t WHERE a = 1 IS NULL AND (NULL) IS NULL AND (a + 1) IS NULL",
+            "SELECT 1. IS NULL, t.id IS NULL FROM t",
+        ] {
+            assert_eq!(read(sql), None, "{sql}");
+        }
+    }
+
     use super::rewrite;
 
     #[test]
