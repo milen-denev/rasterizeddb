@@ -115,8 +115,8 @@ pub(crate) struct Scope<'a> {
 enum Read {
     /// A column of this item; `false` when the item only may have it.
     Of(usize, bool),
-    /// More than one relation has it.
-    Several,
+    /// More than one relation has it, this item the first.
+    Several(usize),
     /// None is known to have it, and more than one may.
     Unknown,
     None,
@@ -768,7 +768,7 @@ impl<'a> Scope<'a> {
             match has.as_slice() {
                 [n] => return Read::Of(*n, true),
                 [] => {}
-                _ => return Read::Several,
+                has => return self.joined_by(word, has).map_or(Read::Several(has[0]), |n| Read::Of(n, true)),
             }
             if SYSTEM.contains(&word)
                 && let [n] = group.as_slice()
@@ -787,6 +787,38 @@ impl<'a> Scope<'a> {
             }
         }
         Read::None
+    }
+
+    /// Of the items `has`, in the order they are written, the one whose
+    /// column `word` is the one column a join by it (`USING (word)`, `NATURAL
+    /// JOIN`) makes of theirs. `None` when they are not so joined, or in full,
+    /// where it is no one's.
+    fn joined_by(&self, word: &str, has: &[usize]) -> Option<usize> {
+        let t = &self.text;
+        let mut of = *has.first()?;
+        for &n in &has[1..] {
+            let item = &self.items[n];
+            let mut at = item.alias.map_or(item.span.end, |at| at + 1);
+            if item.alias.is_some() && t.punct(at, '(') {
+                at = t.past(at);
+            }
+            let using = t.any(at, &["USING"]) && t.punct(at + 1, '(') && t.listed(at + 1).iter().any(|c| c == word);
+            // `NATURAL [LEFT [OUTER]] JOIN`.
+            let start = item.span.start;
+            let natural = t.before(start, 1, &["JOIN"])
+                && (2..=4).find(|&back| !t.before(start, back, &["INNER", "LEFT", "RIGHT", "FULL", "OUTER"])).is_some_and(|back| t.before(start, back, &["NATURAL"]));
+            if !using && !natural {
+                return None;
+            }
+            let side = |word: &str| t.before(start, 2, &[word]) || (t.before(start, 2, &["OUTER"]) && t.before(start, 3, &[word]));
+            if side("FULL") {
+                return None;
+            }
+            if side("RIGHT") {
+                of = n;
+            }
+        }
+        Some(of)
     }
 
     /// The relation that goes by `label` where that is written.
@@ -1092,7 +1124,8 @@ impl<'a> Scope<'a> {
                         out.push('.');
                         copied = at;
                     }
-                    Read::Several => {
+                    Read::Several(n) if inner(n) && !body.answers(&word) => {}
+                    Read::Several(_) => {
                         return Err((
                             "0A000",
                             format!(
@@ -1283,6 +1316,9 @@ mod tests {
             ("INSERT INTO mine AS m (SELECT 1, f(secret))", "42703"),
             ("SELECT f(id) FROM mine JOIN other ON true", "0A000"),
             ("SELECT f(value) FROM cfg, jsonb_each('{}') e", "0A000"),
+            ("SELECT f(id) FROM seen, mine JOIN other USING (id)", "0A000"),
+            ("SELECT f(id) FROM mine JOIN other ON true JOIN seen USING (id)", "0A000"),
+            ("SELECT f(id) FROM mine FULL JOIN other USING (id)", "0A000"),
             // An item whose columns go by other names than they had, and what
             // is no name of one.
             ("SELECT f((SELECT max(secret) FROM (SELECT 1 AS secret, 2) sal(a, b)))", "42703"),
@@ -1314,6 +1350,11 @@ mod tests {
             ("SELECT f(m.id) FROM mine m, other", "m.id", &["m"]),
             ("SELECT f(id) FROM sal", "\"sal\".id", &["sal"]),
             ("SELECT f(v || w) FROM mine JOIN other USING (id)", "\"mine\".v || \"other\".w", &["mine", "other"]),
+            ("SELECT f(id) FROM mine JOIN other USING (id)", "\"mine\".id", &["mine"]),
+            ("SELECT f(id) FROM mine m LEFT JOIN other o USING (id)", "\"m\".id", &["m"]),
+            ("SELECT f(id) FROM mine NATURAL LEFT JOIN other", "\"mine\".id", &["mine"]),
+            ("SELECT f(id) FROM mine RIGHT JOIN other USING (id)", "\"other\".id", &["other"]),
+            ("SELECT f((SELECT max(id) FROM mine JOIN other USING (id)))", "(SELECT max(\"mine\".id) FROM mine JOIN other USING (id))", &["mine"]),
             ("SELECT f(a) FROM (SELECT id AS a FROM mine) q, (SELECT 1 AS b) r", "\"q\".a", &["q"]),
             ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
             ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
@@ -1330,6 +1371,7 @@ mod tests {
             ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT \"mine\".id AS x FROM mine ORDER BY x LIMIT 1)", &["mine"]),
             ("SELECT f((SELECT max(sal.id) FROM mine sal))", "(SELECT max(sal.id) FROM mine sal)", &["sal"]),
             ("SELECT f((SELECT max(v) FROM mine))", "(SELECT max(v) FROM mine)", &[]),
+            ("SELECT f((SELECT max(v) FROM mine FULL JOIN mine m USING (v)))", "(SELECT max(v) FROM mine FULL JOIN mine m USING (v))", &[]),
             // By a label, and not by the column of that name.
             ("SELECT f((SELECT max(v) AS id FROM mine ORDER BY id))", "(SELECT max(v) AS id FROM mine ORDER BY id)", &[]),
             ("SELECT f((SELECT v id FROM mine ORDER BY id DESC))", "(SELECT v id FROM mine ORDER BY id DESC)", &[]),
