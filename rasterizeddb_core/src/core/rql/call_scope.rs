@@ -978,6 +978,15 @@ impl<'a> Scope<'a> {
         if t.any(i, &["TRUE", "FALSE", "NULL", "DEFAULT"]) {
             return true;
         }
+        // `make_interval(days => 5)`: a parameter, by its name.
+        if matches!(t.toks.get(i.wrapping_sub(1)), Some(Tok::Punct('(' | ',')))
+            && t.punct(i + 1, '=')
+            && t.punct(i + 2, '>')
+            && t.spans[i + 1].end == t.spans[i + 2].start
+            && t.before(t.within[i], 2, &["MAKE_INTERVAL"])
+        {
+            return true;
+        }
         // `LIMIT ALL`.
         if t.any(i, &["ALL"]) && i > first && t.any(i - 1, &["LIMIT"]) {
             return true;
@@ -1707,6 +1716,23 @@ mod tests {
             "\"o\".n",
             &["o"],
         );
+    }
+
+    /// `make_interval(days => 5)` names a parameter by the word, whatever the
+    /// body has of that name.
+    #[test]
+    fn a_parameter_named_in_a_call_is_no_column() {
+        for (body, arg, want) in [
+            (UNTOLD, "make_interval(days => 5)", "make_interval(days => 5)"),
+            (UNTOLD, "make_interval(hours => 1, mins => 2)", "make_interval(hours => 1, mins => 2)"),
+            ("SELECT name FROM sal", "make_interval(name => id)", "make_interval(name => \"mine\".id)"),
+        ] {
+            let got = bound(&format!("SELECT f({arg}) FROM mine"), body).unwrap_or_else(|e| panic!("{arg}: {e:?}"));
+            assert_eq!(got.args, [want]);
+        }
+        for arg in ["make_interval(days => secret)", "make_interval(secret = > 1)", "upper(secret => 'a')", "make_interval(secret >= 1)", "(secret => 'a')"] {
+            assert_eq!(bound(&format!("SELECT f({arg})"), BODY).err().map(|e| e.0), Some("42703"), "{arg}");
+        }
     }
 
     /// What an argument brings in by name is not written anew: a column that

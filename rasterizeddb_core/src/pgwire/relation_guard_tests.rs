@@ -1903,6 +1903,9 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         "CREATE FUNCTION nest() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT h(name) FROM g(1)'",
         "CREATE FUNCTION lending(k text) RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT by_caller(k)'",
         "CREATE FUNCTION by_caller(k text) RETURNS text LANGUAGE sql AS 'SELECT k || name FROM sal WHERE id = 1'",
+        "CREATE TABLE subs (id INT PRIMARY KEY, days INT, ts TIMESTAMP)",
+        "INSERT INTO subs VALUES (1, 1, '2024-02-01')",
+        "CREATE FUNCTION since(t timestamp) RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM subs WHERE ts > t'",
         "CREATE FUNCTION has_col(t text, c text) RETURNS boolean LANGUAGE sql SECURITY DEFINER AS 'SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = t AND column_name = c)'",
     ] {
         ok(&db, &mut s, sql).await;
@@ -1979,6 +1982,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     for (sql, rows) in [
         ("SELECT greet('a')", 1),
         ("SELECT id FROM mine WHERE greet(most()) = 'm2ann'", 2),
+        ("SELECT id FROM mine WHERE since('2024-02-01'::timestamp - make_interval(days => 5)) = 1", 2),
+        ("SELECT id FROM mine WHERE since('2024-02-01'::timestamp - make_interval(days => id)) = 1", 2),
         ("SELECT id FROM mine WHERE greet(v) = v || 'ann'", 2),
         ("SELECT id FROM mine WHERE nested(v) = v || 'ann'", 2),
         ("SELECT id FROM mine sal WHERE name_of(sal.id) IN ('ann', 'bob')", 2),
