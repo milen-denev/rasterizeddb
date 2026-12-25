@@ -3,7 +3,7 @@
  */
 import { utf8, Writer } from './bytes.js';
 import { RasterizedDbError } from './errors.js';
-import { literalString, writeLiteral } from './literals.js';
+import { castOf, literalString, writeLiteral } from './literals.js';
 import { scanSql } from './sqlscan.js';
 import { decodeArray, decodeCell, textParser, Tag, type DecodeOptions, type ElementParser } from './values.js';
 
@@ -47,11 +47,22 @@ export function writeStatement(w: Writer, st: Statement, exec: boolean): void {
     w.bytes(scanned.utf8);
     return;
   }
+  const casts = spans.map((s) => castOf(params[s.param], s.keeps));
   if (exec && params.length <= 0xffff && spans.length <= 0xffff) {
     const start = w.length;
     w.bytes(EXEC);
-    w.u32(scanned.utf8.length);
-    w.bytes(scanned.utf8);
+    // A value has one literal and may be cast in one place alone, so its cast
+    // is written on the placeholder.
+    const textLength = scanned.utf8.length + casts.reduce((sum, cast) => sum + cast.length, 0);
+    w.u32(textLength);
+    let copied = 0;
+    spans.forEach((s, i) => {
+      if (!casts[i]) return;
+      w.bytes(scanned.utf8.subarray(copied, s.end));
+      w.ascii(casts[i]!);
+      copied = s.end;
+    });
+    w.bytes(scanned.utf8.subarray(copied));
     w.u16(params.length);
     const used = new Uint8Array(params.length);
     for (const s of spans) used[s.param] = 1;
@@ -63,24 +74,27 @@ export function writeStatement(w: Writer, st: Statement, exec: boolean): void {
       w.patchU32(lengthAt, lengths[i]!);
     }
     w.u16(spans.length);
-    let rendered = scanned.utf8.length;
-    for (const s of spans) {
-      w.u32(s.start);
-      w.u32(s.end);
+    let rendered = textLength;
+    let shift = 0;
+    spans.forEach((s, i) => {
+      w.u32(s.start + shift);
+      w.u32(s.end + shift);
       w.u16(s.param);
+      shift += casts[i]!.length;
       rendered += lengths[s.param]! - (s.end - s.start);
-    }
+    });
     if (rendered <= MAX_RENDERED) return;
     w.length = start;
   }
   // Plain text: the literals spliced in where the placeholders were.
   const text = scanned.utf8;
   let from = 0;
-  for (const s of spans) {
+  spans.forEach((s, i) => {
     w.bytes(text.subarray(from, s.start));
     writeLiteral(w, params[s.param]);
+    w.ascii(casts[i]!);
     from = s.end;
-  }
+  });
   w.bytes(text.subarray(from));
 }
 
@@ -92,7 +106,7 @@ export function renderStatement(st: Statement): string {
   const dec = new TextDecoder();
   let from = 0;
   for (const s of scanned.spans) {
-    parts.push(dec.decode(scanned.utf8.subarray(from, s.start)), literalString(st.params?.[s.param]));
+    parts.push(dec.decode(scanned.utf8.subarray(from, s.start)), literalString(st.params?.[s.param]) + castOf(st.params?.[s.param], s.keeps));
     from = s.end;
   }
   parts.push(dec.decode(scanned.utf8.subarray(from)));
