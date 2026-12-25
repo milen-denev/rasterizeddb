@@ -1002,6 +1002,9 @@ pub(crate) fn parse_deferral(rest: &str) -> Result<Deferral, String> {
         if deferrable.is_some() && words[i] == "DEFERRABLE" {
             return Err("42601: multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed".to_string());
         }
+        if initially_deferred.is_some() && words[i] == "INITIALLY" {
+            return Err("42601: multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed".to_string());
+        }
         match words[i].as_str() {
             "NOT" if words.get(i + 1).is_some_and(|w| w == "DEFERRABLE") => {
                 deferrable = Some(false);
@@ -1030,7 +1033,7 @@ pub(crate) fn parse_deferral(rest: &str) -> Result<Deferral, String> {
     }
     match (deferrable, initially_deferred) {
         (Some(false), Some(true)) => {
-            Err("constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string())
+            Err("42601: constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string())
         }
         (_, Some(true)) => Ok(Deferral::DeferrableDeferred),
         (Some(true), _) => Ok(Deferral::DeferrableImmediate),

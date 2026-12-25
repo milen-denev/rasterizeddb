@@ -29,8 +29,13 @@ pub(super) async fn read(database: &Arc<Database>, state: &SessionState, stmt: &
     if !alters && !starts_with_keyword(text, "CREATE") {
         return None;
     }
-    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"enforced") && leaves_unenforced(text) {
-        return Some(Err(("0A000", "NOT ENFORCED constraints are not supported".to_string())));
+    if [&b"enforced"[..], b"valid"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(text, w))
+        && let Some(refusal) = unmarkable(text)
+    {
+        return Some(Err(refusal));
+    }
+    if !alters && let Some(message) = crate::core::rql::lexer_alter::misplaced_in_index(text) {
+        return Some(Err(("42601", message)));
     }
     if !alters {
         return None;
@@ -83,21 +88,67 @@ where
     }
 }
 
-/// Whether a constraint of the `CREATE TABLE` or `ALTER TABLE` `text` is `NOT
-/// ENFORCED`. (A column of that name may be negated in a condition.)
-fn leaves_unenforced(text: &str) -> bool {
+/// The refusal of a constraint of the `CREATE TABLE` or `ALTER TABLE` `text`
+/// marked `NOT ENFORCED`, or `NOT VALID` where its kind is always checked.
+/// (A column of that name may be negated in a condition.)
+fn unmarkable(text: &str) -> Option<Failure> {
     let (toks, _) = lock_set::tokens_spanned(text);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     if !(1..5).any(|i| kw(i, "TABLE")) {
-        return false;
+        return None;
     }
-    (2..toks.len()).any(|i| {
-        kw(i, "ENFORCED")
+    (2..toks.len()).find_map(|i| {
+        let enforced = kw(i, "ENFORCED");
+        let marks = (enforced || kw(i, "VALID"))
             && kw(i - 1, "NOT")
             && match &toks[i - 2] {
                 Tok::Punct(p) => *p == ')',
                 before => !["AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IS", "CASE", "IN", "LIKE"].iter().any(|w| lock_set::is_kw(before, w)),
+            };
+        if !marks {
+            return None;
+        }
+        // Back to where this constraint or column begins, and the last kind
+        // of constraint named on the way.
+        let mut kind: Option<(usize, &'static str)> = None;
+        let mut depth = 0usize;
+        let mut first = 0;
+        for k in (0..i - 1).rev() {
+            match &toks[k] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') if depth > 0 => depth -= 1,
+                Tok::Punct('(' | ',') if depth == 0 => {
+                    first = k + 1;
+                    break;
+                }
+                _ if depth == 0 && kw(k, "ADD") => {
+                    first = k + 1;
+                    break;
+                }
+                _ if depth == 0 && kind.is_none() => {
+                    let at = |w: &'static str| kw(k, w).then_some((k, w));
+                    kind = at("CHECK")
+                        .or_else(|| at("REFERENCES"))
+                        .or_else(|| at("UNIQUE"))
+                        .or_else(|| at("EXCLUDE"))
+                        .or_else(|| (kw(k, "PRIMARY") && kw(k + 1, "KEY")).then_some((k, "PRIMARY KEY")))
+                        .or_else(|| (kw(k, "NOT") && kw(k + 1, "NULL")).then_some((k, "NOT NULL")));
+                }
+                _ => {}
             }
+        }
+        if kw(first, "CONSTRAINT") {
+            first += 2;
+        }
+        match kind {
+            Some((_, "CHECK" | "REFERENCES")) => enforced.then(|| ("0A000", "NOT ENFORCED constraints are not supported".to_string())),
+            Some((at, "NOT NULL")) if !enforced && at == first => None,
+            Some((at, kind)) if at == first => {
+                let mark = if enforced { "NOT ENFORCED" } else { "NOT VALID" };
+                Some(("0A000", format!("{kind} constraints cannot be marked {mark}")))
+            }
+            _ => enforced.then(|| ("42601", "misplaced NOT ENFORCED clause".to_string())),
+        }
     })
 }
 

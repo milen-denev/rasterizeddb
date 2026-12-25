@@ -22,6 +22,7 @@
 - **`EXCLUDE` constraints are kept and checked** (`23P01`), with `=`, `<>`, `&&` and `-|-`. A table that was made with one by 1.2.9 or older must have it added again: `ALTER TABLE booking ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =, during WITH &&)` ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
 - **`DEFERRABLE` works for `UNIQUE` and `PRIMARY KEY`, and `NOT NULL a` as a constraint of the table is kept.** Declare such a key again in a table made by an earlier version, and run `ALTER COLUMN a SET NOT NULL` there.
 - **`ALTER TABLE … DISABLE TRIGGER`, `COPY` with `FORCE_NULL` and `DROP INDEX a, b` are supported.** `ALTER TABLE … INHERIT` and a table constraint of an unknown kind are refused (`0A000`, `42601`).
+- **`CREATE INDEX` refuses words behind its columns that are none of its clauses** (`42601`), such as `DEFERRABLE`, and a PL/pgSQL function with a wrong cursor argument, option or `ALIAS` is refused when it is created. `SET check_function_bodies = off` keeps such a function.
 - **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
 - **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
 
