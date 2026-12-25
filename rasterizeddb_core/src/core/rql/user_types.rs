@@ -331,6 +331,16 @@ pub fn place_label(labels: &[String], label: &str, place: &Option<(bool, String)
 // ---------------------------------------------------------------------------
 // Storage
 
+/// `made`, what came of the `CREATE` of a catalogue's `table`: two sessions
+/// whose statements are the first to need it both make it, and the one that
+/// waited for the other has it as well.
+pub(crate) fn there_now<T>(database: &Database, table: &str, made: Result<T, String>) -> Result<(), String> {
+    match made {
+        Err(e) if !database.has_table(table) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run(
     database: &Arc<Database>,
     sql: &str,
@@ -609,7 +619,7 @@ pub async fn store(database: &Arc<Database>, def: &EnumType, previous: Option<&s
         return Err("an enum label may not hold a line break here".to_string());
     }
     if !database.has_table(TYPE_TABLE) {
-        run(database, TYPE_TABLE_DDL, None).await?;
+        there_now(database, TYPE_TABLE, run(database, TYPE_TABLE_DDL, None).await)?;
     }
     let labels = def.labels.join("\n");
     let sql = match previous {

@@ -2253,7 +2253,7 @@ pub async fn execute_role_statement_in(
             .relation_names()
             .iter()
             .any(|n| !n.starts_with("__") && !n.starts_with("rdb_") && !n.starts_with("pg_"));
-        run(database, ROLE_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, ROLE_TABLE, run(database, ROLE_TABLE_DDL, None).await)?;
         if fresh
             && let Err(e) = crate::core::rql::privileges::start_public_schema_closed(database, &[], "").await
         {

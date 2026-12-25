@@ -347,7 +347,7 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
 pub async fn store(database: &Arc<Database>, policy: &Policy, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(POLICY_TABLE) {
-        run(database, POLICY_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, POLICY_TABLE, run(database, POLICY_TABLE_DDL, None).await)?;
     }
     let id = format!("{}\u{1}{}", policy.table, policy.name);
     run(database, &format!("DELETE FROM {POLICY_TABLE} WHERE id = {}", quote(&id)), tx).await?;

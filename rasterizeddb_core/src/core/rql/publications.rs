@@ -277,7 +277,7 @@ pub async fn apply(database: &Arc<Database>, statement: Statement, tx: Option<Tx
         if let Statement::Drop { if_exists: true, .. } = statement {
             return Ok("DROP PUBLICATION");
         }
-        run(database, PUB_TABLE_DDL, None).await.map_err(internal)?;
+        crate::core::rql::user_types::there_now(database, PUB_TABLE, run(database, PUB_TABLE_DDL, None).await).map_err(internal)?;
     }
     let existing = load(database, tx).await.map_err(internal)?;
     let find = |name: &str| existing.iter().find(|p| p.name == name).cloned();

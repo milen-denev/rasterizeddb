@@ -2688,7 +2688,7 @@ async fn ensure_table(database: &Arc<Database>) -> Result<(), String> {
     if !database.has_table(PART_TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
         // block holds nothing.
-        run(database, PART_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, PART_TABLE, run(database, PART_TABLE_DDL, None).await)?;
     }
     Ok(())
 }

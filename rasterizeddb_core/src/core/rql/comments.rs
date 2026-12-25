@@ -837,7 +837,7 @@ pub async fn store(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>
         if comment.body.is_none() {
             return Ok(());
         }
-        run(database, COMMENT_TABLE_DDL, None).await.map_err(internal)?;
+        crate::core::rql::user_types::there_now(database, COMMENT_TABLE, run(database, COMMENT_TABLE_DDL, None).await).map_err(internal)?;
     }
     delete_row(database, &target, tx).await.map_err(internal)?;
     if let Some(body) = &comment.body {
@@ -927,7 +927,7 @@ pub(crate) fn note_collation<'a>(
             if collation.is_none() {
                 return Ok(());
             }
-            run(database, COMMENT_TABLE_DDL, None).await?;
+            crate::core::rql::user_types::there_now(database, COMMENT_TABLE, run(database, COMMENT_TABLE_DDL, None).await)?;
         }
         let named = Target::Collated { table: table.to_string(), column: column.to_string() };
         // (A temporary table's is no relation of this list, nor what a word
