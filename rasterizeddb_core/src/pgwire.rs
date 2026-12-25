@@ -21777,6 +21777,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
     // The word before, where a body is looked for, and how many `END`s one is
     // from its own.
     let (mut before, mut open) = ("", 0usize);
+    let mut comments = crate::core::sql_scan::CommentEnds::default();
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -21803,9 +21804,7 @@ pub(crate) fn split_statements(query: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = crate::core::sql_scan::block_comment_end(bytes, i);
-            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = comments.end(bytes, i),
             b';' if open == 0 => {
                 out.push(query[start..i].to_string());
                 i += 1;
