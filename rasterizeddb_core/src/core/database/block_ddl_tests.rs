@@ -870,3 +870,65 @@ async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
     }
     shut(db, dir.path());
 }
+
+/// Forgets as far as the registry lets it, with every open table swept.
+async fn forget(db: &Arc<Database>) -> crate::core::mvcc::TxId {
+    for _ in 0..9_000 {
+        db.transactions.commit(db.transactions.begin());
+    }
+    db.transactions.settle_now();
+    for name in db.table_names() {
+        if let Some(t) = db.table_for_tests(&name)
+            && !t.is_shell()
+        {
+            t.neutralize_aborted_now().await.expect("sweep");
+        }
+    }
+    db.transactions.try_forget()
+}
+
+/// The copy a block holds of a table keeps the stamps of a transaction that
+/// rolled back before it, and no sweep looks at it: that one is not forgotten
+/// while the copy may go back, or its row would be there after a ROLLBACK or
+/// a crash.
+///
+/// Mutation: `hold_aside` registers its step without a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
+    for crash in [false, true] {
+        let what = format!("crash: {crash}");
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Arc::new(open(dir.path()).await);
+        exec(&db, "CREATE TABLE t (id INT, v INT)").await.expect("create");
+        exec(&db, "INSERT INTO t (id, v) VALUES (1, 10)").await.expect("insert");
+        let x = db.transactions.begin();
+        let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, x);
+        in_block(&db, x, "INSERT INTO t (id, v) VALUES (999, 0)").await.expect("insert");
+        db.abort_transaction(x);
+        owner.release();
+        assert_eq!(ids(&db, "t").await, 1, "{what}");
+        // (Outcomes are settled by thousands, below whoever runs.)
+        for _ in 0..9_000 {
+            db.transactions.commit(db.transactions.begin());
+        }
+        let root = db.transactions.begin();
+        block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
+        let held = std::fs::read_dir(dir.path()).expect("dir").flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(block_ddl::COPY_PREFIX) && name.ends_with("_t.db")
+        });
+        assert!(held, "{what}: no copy of the rows, so nothing is shown");
+        let forgotten = forget(&db).await;
+        assert!(forgotten <= x, "{what}: forgotten below {forgotten}, past the {x} of the copy");
+
+        let db = end_block(db, root, if crash { End::Crash } else { End::Rollback }, dir.path()).await;
+        assert_eq!(ids(&db, "t").await, 1, "{what}: the rolled-back row came back");
+        let forgotten = forget(&db).await;
+        assert!(forgotten > x, "{what}: forgotten below {forgotten} only: something still holds {x}");
+        assert_eq!(ids(&db, "t").await, 1, "{what}: once forgotten");
+        shut(db, dir.path());
+        let db = Arc::new(open(dir.path()).await);
+        assert_eq!(ids(&db, "t").await, 1, "{what}: opened again");
+        shut(db, dir.path());
+    }
+}

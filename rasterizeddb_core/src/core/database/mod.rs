@@ -2416,10 +2416,17 @@ impl Database {
             },
         };
         database.open_partitioned_rows(partitioned_rows, &unfinished).await;
-        drop(startup_forget_pause);
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // A copy that a later start is to put back holds a table's rows with
+        // their stamps, and no sweep looks at it.
+        if !in_memory {
+            let committed = |tx| transactions.recorded_outcome(tx).map(|o| o == crate::core::mvcc::TxOutcome::Committed);
+            let waiting = block_ddl::copies_waiting(location, committed).into_iter().chain(rewrite::backups_waiting(location));
+            waiting.for_each(|copy| database.left_unopened(&copy));
+        }
+        drop(startup_forget_pause);
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);

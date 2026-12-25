@@ -739,6 +739,12 @@ pub struct ForgetPause {
     registry: Arc<ForgetRegistry>,
 }
 
+impl std::fmt::Debug for ForgetPause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ForgetPause")
+    }
+}
+
 impl Drop for ForgetPause {
     fn drop(&mut self) {
         self.registry.state.lock().paused -= 1;
