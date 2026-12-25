@@ -1676,7 +1676,9 @@ pub(crate) fn parameters_apart(
         }
         if matches!(text.toks[at], Tok::Word { quoted: true, .. }) {
             let around = text.queries.iter().filter(|q| q.range.contains(&at));
-            if let Some(place) = place_of(&word).filter(|_| takes)
+            // `JSON_TABLE(… COLUMNS ("ID" int))`: one it makes.
+            let made = || (1..at).any(|i| text.punct(i, '(') && text.kw(i - 1, "COLUMNS") && text.past(i) > at);
+            if let Some(place) = place_of(&word).filter(|_| takes && !made())
                 && (!makes || around.clone().any(|q| q.parts.iter().any(|p| p.range.contains(&at))))
             {
                 let mut found = Beside::default();
@@ -2174,6 +2176,10 @@ mod tests {
             ("SELECT 1 FROM h() WHERE \"ID\" = 1", "SELECT 1 FROM h() WHERE \"ID\" = 1"),
             ("SELECT 1 FROM g() \"ID\" WHERE \"ID\" = 1", "SELECT 1 FROM g() \"ID\" WHERE \"ID\" = 1"),
             ("WITH q AS (SELECT \"ID\") SELECT \"ID\" FROM q", "WITH q AS (SELECT $1 AS \"ID\") SELECT \"ID\" FROM q"),
+            (
+                "SELECT \"ID\" FROM JSON_TABLE('[]', '$[*]' COLUMNS (\"ID\" int)) j",
+                "SELECT \"ID\" FROM JSON_TABLE('[]', '$[*]' COLUMNS (\"ID\" int)) j",
+            ),
             ("CREATE TABLE z (\"ID\" int)", "CREATE TABLE z (\"ID\" int)"),
             ("CREATE TABLE z AS SELECT v FROM s WHERE s.id = \"ID\"", "CREATE TABLE z AS SELECT v FROM s WHERE s.id = $1"),
         ] {

@@ -1654,11 +1654,22 @@ pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>
     }
     let mut views = ViewColumns::new();
     for routine in found.iter_mut().filter(|r| r.language == "sql" && !r.arg_names.iter().all(String::is_empty)) {
-        let (relations, functions) = {
+        let (mut relations, functions) = {
             let text = call_scope::Text::new(&routine.body);
             (text.relations(), if routine.body.contains('"') { text.functions() } else { Vec::new() })
         };
+        // (A temporary one of the session's is read where no other has its name.)
+        let own: Vec<(String, String)> = relations
+            .iter()
+            .filter(|name| database.schema_view(name).is_none() && !database.views.contains(name))
+            .filter_map(|name| Some((name.clone(), super::own_temporaries::real_name(name)?)))
+            .collect();
+        relations.extend(own.iter().map(|(_, real)| real.clone()));
         read_view_columns(database, relations, tx, &mut views).await;
+        for (name, real) in own {
+            let columns = columns_of(database, &views, &real);
+            views.insert(name, columns);
+        }
         let mut given = ViewColumns::new();
         for function in functions {
             if database.functions.names.contains_key(&function) && !given.contains_key(&function) {
@@ -2077,12 +2088,15 @@ fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &Vie
         return;
     }
     let columns = |name: &str| columns_of(database, views, name);
+    // Those of the engine's own relations and functions are in small letters:
+    // which, is not told here, and a parameter of such a name may be one.
+    let small = || Some(routine.arg_names.iter().map(|name| name.to_ascii_lowercase()).collect::<Vec<String>>());
     let quoted_columns = |name: &str| match name.strip_suffix('(') {
-        None => columns(name),
+        None => columns(name).or_else(|| if super::catalog_views::is_catalog_view(name) { small() } else { None }),
         Some(function) if database.functions.names.contains_key(function) => given.get(function).cloned().flatten(),
-        // One of the engine's has its columns in small letters: which, is not
-        // told here, and a parameter of such a name may be one of them.
-        Some(_) => Some(routine.arg_names.iter().map(|name| name.to_ascii_lowercase()).collect()),
+        // (Its columns are named in the call.)
+        Some("json_table") => None,
+        Some(_) => small(),
     };
     let apart = |statement: &str| call_scope::parameters_apart(statement, &routine.name, &routine.arg_names, &columns, &quoted_columns);
     let body = match routine.body.trim().trim_end_matches(';').contains(';') {
@@ -2095,6 +2109,15 @@ fn with_parameters_apart(database: &Database, routine: &mut Routine, views: &Vie
     if let Some(body) = body {
         routine.body = body;
     }
+}
+
+/// `routine`, one that is not kept yet, with its parameters' names told from
+/// the columns of the tables its body reads.
+pub(super) fn told_apart(database: &Database, routine: &Routine) -> Routine {
+    let mut told = routine.clone();
+    with_stored_names(database, &mut told);
+    with_parameters_apart(database, &mut told, &ViewColumns::new(), &ViewColumns::new());
+    told
 }
 
 /// The columns `routines`, those of one name, have in a `FROM` list, but for

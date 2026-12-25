@@ -66,6 +66,9 @@ pub(crate) fn mismatch(database: &Database, routine: &Routine, new: bool) -> Opt
     if routine.language != "sql" || routine.kind != RoutineKind::Function || routine.return_type.eq_ignore_ascii_case("void") {
         return None;
     }
+    // (`"Name"`, a parameter, has not the type of a column `name`.)
+    let told = (new && routine.body.contains('"')).then(|| functions::told_apart(database, routine));
+    let routine = told.as_ref().unwrap_or(routine);
     let printed = |ty: &str| super::overloads::printed(&[ty.to_string()]).concat();
     let refused = |returns: &str, detail: &str| {
         Some(("42P13", format!("return type mismatch in function declared to return {returns} (DETAIL: {detail}.)")))

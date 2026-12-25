@@ -440,6 +440,22 @@ async fn a_quoted_parameter_is_no_column_in_another_case() {
         ("create function d1(\"ID\" int) returns bigint language sql as $$ delete from t where id = \"ID\"; select count(*) from t $$", &[]),
         ("select d1(3)", &["2"]),
         ("select * from t order by id", &["1,7", "4,40"]),
+        // Beside a temporary table, and one of the catalogue's.
+        ("create temp table own (id int, v int)", &[]),
+        ("insert into own values (1, 1), (2, 2), (3, 3)", &[]),
+        ("create function e1(\"ID\" int) returns bigint language sql as $$ select count(*) from own where id = \"ID\" $$", &[]),
+        ("select e1(1)", &["1"]),
+        ("create function e2(\"ID\" int) returns bigint language sql as $$ delete from own where id = \"ID\"; select count(*) from own $$", &[]),
+        ("select e2(1)", &["2"]),
+        ("create function e3(\"Relname\" text) returns bigint language sql as $$ select count(*) from pg_class where relname = \"Relname\" $$", &[]),
+        ("select e3('nosuch')", &["0"]),
+        ("create function e5(\"ID\" int) returns int language sql as $$ select \"ID\" from json_table('[{\"ID\": 7}]', '$[*]' columns (\"ID\" int path '$.ID')) j $$", &[]),
+        ("select e5(1)", &["7"]),
+        // It has its own type, not that of the column.
+        ("create table n (name text)", &[]),
+        ("insert into n values ('x')", &[]),
+        ("create function e4(\"Name\" int) returns int language sql as $$ select \"Name\" from n $$", &[]),
+        ("select e4(5)", &["5"]),
     ])
     .await;
 }
