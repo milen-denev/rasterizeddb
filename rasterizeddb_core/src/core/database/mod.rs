@@ -2896,6 +2896,8 @@ impl Database {
             self.give_way_to_entry(tx)?;
             return Ok(false);
         }
+        // Its statements for the replication peers, which a restart emptied.
+        let unsent = self.statements_for_entry(tx);
         let mut family = self.family_of(tx);
         #[allow(unused_variables)]
         let streamed = self.prepare_streams(tx, &mut family, true).map_err(|e| e.to_string())?;
@@ -2904,6 +2906,9 @@ impl Database {
         }
         let _family = self.commit_family(tx, family);
         self.transactions.flush_deferred().map_err(|e| e.to_string())?;
+        if let Some(unsent) = unsent {
+            self.replication.note_capture_failure(unsent);
+        }
         #[cfg(feature = "logical_replication")]
         if let Some(streamed) = streamed {
             streamed.release();

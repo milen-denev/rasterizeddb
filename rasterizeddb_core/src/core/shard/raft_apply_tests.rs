@@ -403,6 +403,61 @@ async fn an_accepted_entry_is_applied_while_replication_peers_are_away() {
     assert_eq!(value(&db, 3).await, None);
 }
 
+/// The entry of a transaction prepared before a restart: its statements go to
+/// this node's replication peers with it. Where they were not kept, or
+/// replication does not run yet, it is applied all the same, and that the
+/// peers miss it is noted.
+///
+/// Mutation: `prepared_went_through` does not ask `statements_for_entry`.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_transaction_met_after_a_restart_reaches_the_replication_peers() {
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    // Whether this node replicated at the PREPARE, and does after the restart.
+    for (before, after) in [(true, true), (false, true), (true, false), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+        // Gathering alone: nothing is sent in this run.
+        db.replication.set_active(before);
+        let tx = db.transactions.begin();
+        db.replication.note_statement(tx, "INSERT INTO t (id, n) VALUES (1, 1)", Some("t"));
+        db.replication.set_active(false);
+        exec(&db, "INSERT INTO t (id, n) VALUES (1, 1)", Some(tx)).await.unwrap();
+        db.replication.set_active(before);
+        db.prepare_transaction(tx, "g", "u", || Ok(())).unwrap();
+        db.replication.set_active(false);
+        let entry = entry_of(9, tx, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
+        db.sync_durable().unwrap();
+        let location = db.location.clone().unwrap();
+        drop((db, guard, catalog));
+        crate::core::wal::remove_for(&location);
+
+        let catalog = DatabaseCatalog::open(Some(&root), DATABASE).await.unwrap();
+        let guard = catalog.connect(DATABASE).unwrap();
+        let db = guard.database().clone();
+        if after {
+            refuse_writes(&db);
+        }
+        ShardMachine::new(catalog.clone(), 9, 0).unwrap().apply(1, &entry).unwrap();
+        assert_eq!(value(&db, 1).await, Some(1), "{before} {after}");
+        let sent = db.replication.log().map_or(Vec::new(), |log| log.read_after(1, 0, 10, 1 << 20).unwrap().0);
+        let sent: Vec<String> = sent.into_iter().flat_map(|record| record.statements).collect();
+        let noted = db.replication.capture_failure();
+        if before && after {
+            assert_eq!(sent, ["INSERT INTO t (id, n) VALUES (1, 1)"]);
+        } else {
+            assert!(sent.is_empty(), "{before} {after}: {sent:?}");
+        }
+        assert_eq!(noted.is_some(), before != after, "{before} {after}: {noted:?}");
+        db.finish_prepared("g", None, true, || {}).unwrap();
+    }
+}
+
 /// A commit whose transaction an entry has decided goes on, though the answer
 /// to its proposal cannot come before it has: an entry between the two waits
 /// for the commit.

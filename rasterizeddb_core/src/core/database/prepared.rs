@@ -477,6 +477,12 @@ impl Database {
         self.abort_transaction(tx);
         self.transactions.flush_deferred().map_err(io)?;
         self.sync_own_location().map_err(|e| e.to_string())?;
+        if self.replication.is_active() {
+            self.replication.note_capture_failure(format!(
+                "Prepared transaction {tx} may lack rows here, and the group's entry of it was written instead; the peers will not \
+                 receive it"
+            ));
+        }
         log::warn!("prepared transaction {tx} of {} may lack rows here; the group's entry of it is written instead", self.name);
         Ok(())
     }
@@ -506,6 +512,48 @@ impl Database {
         }
     }
 
+    /// Before a commit of the prepared `tx`, whose family is `members`, on a
+    /// node that replicates: its statements where the commit takes them from
+    /// for the peers, which a restart emptied. `false` when they were not
+    /// kept, and no peer will get them.
+    fn statements_back(&self, tx: TxId, members: &[(TxId, bool)], kept: Option<Kept>) -> bool {
+        match kept.and_then(|kept| kept.statements) {
+            Some(statements) => {
+                self.replication.put_capture_back(tx, members, statements);
+                true
+            }
+            // Of this run, they are still where they were gathered.
+            None => tx >= self.transactions.opened_at(),
+        }
+    }
+
+    /// [`Self::statements_back`] of the running prepared `tx`, which the
+    /// group's entry of it is about to commit. `Some` says that the peers will
+    /// not receive it, and why, for when it has committed.
+    #[cfg(feature = "sharding_raft")]
+    pub(super) fn statements_for_entry(&self, tx: TxId) -> Option<String> {
+        // What does not read was found so before (`Database::prepared_is_whole`).
+        let kept = self.prepared_dir().ok().and_then(|dir| Kept::read(&dir, tx).ok().flatten());
+        let why = if self.replication.is_active() {
+            if self.statements_back(tx, &self.members_of(tx), kept) {
+                return None;
+            }
+            "its statements had not been kept (it was prepared by a server older than 1.2.10, or while replication was off)"
+        } else {
+            // Gathered for them before a restart. An entry may come before
+            // this start has replication running.
+            let gathered = kept.and_then(|kept| kept.statements).is_some_and(|(statements, _)| !statements.is_empty());
+            if !gathered || tx >= self.transactions.opened_at() {
+                return None;
+            }
+            "replication was not running then"
+        };
+        Some(format!(
+            "Prepared transaction {tx} was committed after a restart as the group's log has it, and {why}; the peers will not \
+             receive it"
+        ))
+    }
+
     /// Before an outcome of the running `tx` in a Raft group: `Err` while an
     /// entry of it, proposed by an attempt before this one or before a
     /// restart, may still be applied. After an `Ok` that entry has been
@@ -533,7 +581,6 @@ impl Database {
     fn commit_prepared(&self, gid: &str, tx: TxId) -> Result<TransactionFamily, String> {
         let kept = Kept::read(&self.prepared_dir()?, tx)
             .map_err(|e| format!("58030: prepared transaction \"{gid}\" cannot be committed: what was kept for its commit could not be read: {e}"))?;
-        let earlier_run = tx < self.transactions.opened_at();
         let members = self.members_of(tx);
         if let Some(kept) = &kept
             && !self.has_savepoints(tx, kept)
@@ -573,14 +620,7 @@ impl Database {
                 }
             }
         }
-        let mut unsent = false;
-        if self.replication.is_active() {
-            match kept.and_then(|kept| kept.statements) {
-                Some(statements) => self.replication.put_capture_back(tx, &members, statements),
-                // Of this run, they are still where they were gathered.
-                None => unsent = earlier_run,
-            }
-        }
+        let unsent = self.replication.is_active() && !self.statements_back(tx, &members, kept);
         let family = self.commit_written_transaction(tx).map_err(|e| {
             let said = e.to_string();
             #[cfg(feature = "sharding_raft")]
@@ -602,7 +642,7 @@ impl Database {
             ));
         }
         #[cfg(feature = "logical_replication")]
-        if earlier_run && crate::core::cdc::active() {
+        if tx < self.transactions.opened_at() && crate::core::cdc::active() {
             log::error!("prepared transaction \"{gid}\" was committed after a restart: the change streams do not carry it");
         }
         Ok(family)
