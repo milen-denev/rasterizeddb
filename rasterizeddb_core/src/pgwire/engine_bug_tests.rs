@@ -1110,7 +1110,7 @@ async fn self_referencing_foreign_key_inside_a_block() {
 
 /// Runs `COPY table FROM STDIN` with `data` (text format) as the client's
 /// rows, and returns its tag or its error.
-async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
+pub(super) async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     // The client's CopyData and CopyDone, ahead of the statement that reads
     // them (the duplex holds them).

@@ -18,6 +18,11 @@
 //!   JSON column's shadow tables (`__json_…`: reached only through their
 //!   parent, whose lock covers them; B5 gives shadow DDL its own internal
 //!   lock) take none (finding L12).
+//! - **The role's right.** Before the lock is waited for, a statement of a
+//!   role that does not administer is held to what its checks allowed
+//!   (`core::rights`): a relation none of them saw is refused (42501). The
+//!   locks a statement takes ahead of its work leave such a relation out
+//!   (`rights::leave_out_unasked`).
 //! - **The wait** is the table locks' one loop: woken by a grant, polling
 //!   `cancel::tripped()` (57014), bounded by the session's `lock_timeout`
 //!   (55P03; `0` waits as long as it takes), and after `deadlock_timeout`
@@ -35,6 +40,7 @@ use super::Database;
 use super::relation::Relation;
 use crate::core::mvcc::owner::{OwnerKind, StatementOwner};
 use crate::core::mvcc::table_locks::{LockError, Request, TableMode, WaitRole};
+use crate::core::rights;
 use crate::core::row::table::Table;
 use crate::core::storage_providers::backend::DbStorageProvider;
 
@@ -271,6 +277,9 @@ impl Database {
         let Some(slot) = self.slot(name) else {
             return Ok(None);
         };
+        if let Some(asking) = rights::opens(self, name, mode) {
+            asking.await?;
+        }
         self.lock_table(name, owner, mode).await?;
         if slot.is_live() {
             return Ok(Some(slot.load()));
@@ -309,6 +318,9 @@ impl Database {
         // statement: four lookups of one hot shard where two answer.
         if !self.is_partitioned_exactly(name) {
             if let Some(slot) = self.slot_exactly(name) {
+                if let Some(asking) = rights::opens(self, name, mode) {
+                    asking.await?;
+                }
                 self.lock_table(name, owner, mode).await?;
                 if slot.is_live() {
                     return Ok(Some(Relation::Plain(slot.load())));
@@ -317,12 +329,18 @@ impl Database {
             }
         }
         if self.partitioned_table(name).is_some() {
+            if let Some(asking) = rights::opens(self, name, mode) {
+                asking.await?;
+            }
             self.lock_table(name, owner, mode).await?;
             return Ok(self.relation(name));
         }
         let Some(slot) = self.slot(name) else {
             return Ok(None);
         };
+        if let Some(asking) = rights::opens(self, name, mode) {
+            asking.await?;
+        }
         self.lock_table(name, owner, mode).await?;
         if slot.is_live() {
             return Ok(Some(Relation::Plain(slot.load())));
@@ -442,10 +460,13 @@ impl Database {
         owner: Option<StatementOwner>,
         mode: TableMode,
     ) -> Result<Option<Relation>, String> {
+        // A key is the declaration's to follow, with whatever right the role
+        // has on its other side, as in PostgreSQL.
+        let found = rights::engine_step(rights::Step::ForeignKey, self.relation_for(name, owner, mode));
         if self.transactions.ssi.idle() {
-            return self.relation_for(name, owner, mode).await;
+            return found.await;
         }
-        Box::pin(crate::core::mvcc::ssi::untracked(self.relation_for(name, owner, mode))).await
+        Box::pin(crate::core::mvcc::ssi::untracked(found)).await
     }
 
     /// [`Database::tables_for`] for a DDL's complete lock set (§7 step 1):

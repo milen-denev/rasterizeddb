@@ -77,6 +77,7 @@ This release keeps the databases of different customers on one server further ap
 - **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
 - **A sequence that 1.2.9 renamed has no owner under its new name**, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. The log names the owners whose relation is not there at the start.
 - **`VACUUM` of a table that is another role's warns and passes over it**, as in PostgreSQL.
+- **A role's rights are also asked as each table is opened**, besides when the statement is read. A statement that needs a right its role does not have is refused as before (42501). The server logs a line `relation guard: …` when this second question is the one that refuses: if a statement that ran on 1.2.9 is refused with it, please report it. `RDB_RELATION_GUARD=log` in the server's environment then lets such statements run, and logs them.
 
 ### Going back to 1.2.9
 

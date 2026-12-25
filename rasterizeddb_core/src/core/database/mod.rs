@@ -8368,13 +8368,16 @@ async fn process_native_request_plain(
     // executions is asked here, every time: an open block, a policy that
     // reads statements, and what `learned_needs_session_path` lists.
     let mut exec_template = exec_template;
+    // What this statement's check allows the connection's role, asked again
+    // of each relation it opens (`core::rights`).
+    let mut allowed: Option<StdArc<crate::core::rights::Rights>> = None;
     let mut ready: Option<crate::pgwire::NativeTextStep> = None;
     if let Some(session) = session
         && exec_template.is_some()
         && native_learned_lane_on()
         && session.idle()
         && !crate::core::policy_hooks::installed()
-        && !session.learned_needs_session_path(&query).await
+        && !session.learned_needs_session_path(&query, &mut allowed).await
         && let Some(template) = exec_template.take()
     {
         match session.text_ready(template) {
@@ -8596,7 +8599,7 @@ async fn process_native_request_plain(
     // through pgwire's path, in a session made for this statement alone
     // (`NativeSession::run_alone`).
     if let Some(session) = session
-        && session.needs_session_path(&query).await
+        && session.needs_session_path_noting(&query, &mut allowed).await
     {
         let run = Box::pin(session.run_alone(&query));
         return if notices { crate::pgwire::native_with_notices(run).await } else { run.await };
@@ -8616,9 +8619,14 @@ async fn process_native_request_plain(
         None
     };
 
+    let runs = match session {
+        Some(session) => session.opens(&context.database, allowed, &query).await,
+        None => crate::core::rights::Runs::Unasked(crate::core::rights::Step::NoSession),
+    };
+
     #[cfg(not(feature = "query_stats"))]
     {
-        as_reader(reader, run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices)).await
+        as_reader(reader, run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices)).await
     }
 
     // Recorded for `SHOW QUERIES` the same way a statement arriving over the
@@ -8629,7 +8637,7 @@ async fn process_native_request_plain(
         let Some(recording) = crate::core::query_stats::begin() else {
             return as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices),
             )
             .await;
         };
@@ -8637,7 +8645,7 @@ async fn process_native_request_plain(
         let response = crate::core::query_stats::observe(recording.probe(), async {
             let response = as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices),
             )
             .await;
             // Counted inside the scope: outside it the statement's counters are
@@ -8774,6 +8782,7 @@ async fn run_native_query_in(
     query: &str,
     database: Arc<Database>,
     session: Option<&crate::pgwire::NativeSession>,
+    runs: crate::core::rights::Runs,
     template: Option<crate::pgwire::NativeTemplate>,
     ready: Option<crate::pgwire::NativeTextStep>,
     statement_timeout: Option<std::time::Duration>,
@@ -8805,12 +8814,9 @@ async fn run_native_query_in(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    crate::core::stack_limit::answered(Box::pin(run_native_query_learning(
-                        query,
-                        database.clone(),
-                        session,
-                        template,
-                        ready,
+                    crate::core::stack_limit::answered(Box::pin(crate::core::rights::held(
+                        runs,
+                        run_native_query_learning(query, database.clone(), session, template, ready),
                     ))),
                 ),
             )
@@ -8822,7 +8828,10 @@ async fn run_native_query_in(
                 response
             }
         }
-        None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
+        None => {
+            let run = crate::core::rights::held(runs, run_native_query(query, database.clone()));
+            crate::core::stack_limit::answered(run).await
+        }
     };
     crate::core::rql::sequence_catalog::flush(&database).await;
     response

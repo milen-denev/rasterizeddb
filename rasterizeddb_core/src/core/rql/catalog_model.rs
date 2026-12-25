@@ -1889,12 +1889,8 @@ async fn roles(database: &Arc<Database>, acl: &[crate::core::rql::privileges::Ac
             crate::auth::ROLE_TABLE
         );
         if let Some(purpose) = recognize_query_purpose(&sql) {
-            let response = executor::execute_as(
-                crate::core::mvcc::owner::OwnerKind::Auth,
-                purpose,
-                database.clone(),
-            )
-            .await;
+            let read = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone());
+            let response = crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, read).await;
             if response.first() == Some(&2)
                 && let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..])
             {

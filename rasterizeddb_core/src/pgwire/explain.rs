@@ -525,7 +525,8 @@ where
         .get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
     if is_select && !explain.analyze {
-        match Box::pin(super::describe_query(database, &explain.statement)).await {
+        let runs = Box::pin(super::privilege_statements::described_for(database, state, &explain.statement)).await;
+        match crate::core::rights::held(runs, Box::pin(super::describe_query(database, &explain.statement))).await {
             Ok(Some(_)) => {}
             Ok(None) => {}
             Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,

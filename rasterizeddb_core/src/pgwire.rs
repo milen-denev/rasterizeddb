@@ -78,6 +78,8 @@ mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod relation_guard_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod set_config_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod advisory_lock_tests;
@@ -3871,6 +3873,11 @@ struct SessionState {
     /// A learned write's text for the statement about to run, taken at the
     /// top of the statement path (`learned_write`, `run_learned_write`).
     learned_write: Option<(String, learned_write::Kind, String)>,
+    /// What the checks of the statement running allowed its role, which each
+    /// relation it opens is held to (`core::rights`). A learned write's come
+    /// with it, being asked before it is set up to run.
+    rights: Option<StdArc<crate::core::rights::Rights>>,
+    learned_rights: Option<StdArc<crate::core::rights::Rights>>,
     /// Set while a prepared write is watched: what the statement path hands
     /// the executor (`learned_write::Capture`).
     write_capture: Option<learned_write::Capture>,
@@ -4377,6 +4384,8 @@ impl SessionState {
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
             learned_write: None,
+            rights: None,
+            learned_rights: None,
             write_capture: None,
             startup_settings: (None, None, None, None),
             native_capture: false,
@@ -4389,6 +4398,53 @@ impl SessionState {
     /// engine's own text is not.
     fn role_rights(&self) -> bool {
         !self.view_internal || self.client_text
+    }
+
+    /// Begins the notes of a statement's checks (`core::rights`): none for a
+    /// role that administers, and those of the statement it is a step of for
+    /// the engine's own text. Returned are the notes there were, to put back
+    /// when it ends.
+    fn begin_rights(&mut self) -> Option<StdArc<crate::core::rights::Rights>> {
+        use crate::core::rights::{Rights, shadowing};
+        let step = !self.role_rights() || self.partition_internal;
+        let begun = if self.principal.may_administer() && !shadowing() {
+            None
+        } else {
+            match &self.rights {
+                Some(around) if step && around.is_of(&self.principal.name) => Some(around.clone()),
+                _ => Some(Rights::of(&self.principal.name, self.temp_session)),
+            }
+        };
+        std::mem::replace(&mut self.rights, begun)
+    }
+
+    /// What `stmt`, a part of the statement running, is held to as the
+    /// executor opens its relations. Every way out is named.
+    fn opens(&self, database: &Arc<Database>, stmt: &str) -> crate::core::rights::Runs {
+        use crate::core::rights::{CHANGE, Opens, Rights, Runs, Step, shadowing};
+        if self.principal.may_administer() && !shadowing() {
+            return Runs::Unasked(Step::Administrator);
+        }
+        let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+        let begins = |words: &[&str]| words.iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w));
+        if self.system_statement && begins(&["SELECT"]) {
+            return Runs::Unasked(Step::FrontEnd);
+        }
+        let makes_from_query = || crate::core::rql::lock_set::declared_queries(head).1;
+        let ddl = begins(&["CREATE", "ALTER", "DROP", "TRUNCATE", "VACUUM"]) && !makes_from_query();
+        if ddl && !self.role_rights() {
+            return Runs::Unasked(Step::EngineDdl);
+        }
+        // (None begun is nothing allowed.)
+        let rights = self.rights.clone().unwrap_or_else(|| Rights::of(&self.principal.name, self.temp_session));
+        for own in &self.own_tables {
+            rights.note(own, CHANGE);
+        }
+        let opens = Opens::new(rights, database, self.current_tx(), !self.role_rights(), self.role_rights() && !ddl, stmt);
+        Runs::Asked(match self.system_catalog || self.system_statement {
+            true => opens.of_the_catalogues(),
+            false => opens,
+        })
     }
 
     /// How long the session's next statement may run, in milliseconds: its
@@ -4596,6 +4652,9 @@ struct PreparedRun {
     /// execution's values as written, when the lane may answer it in the
     /// executor's place ([`express_for`]).
     express: Option<(StdArc<crate::core::rql::express::ExpressPlan>, Vec<String>)>,
+    /// What the role was allowed for this execution (`core::rights`); `None`
+    /// for one that administers.
+    rights: Option<StdArc<crate::core::rights::Rights>>,
     /// The learned statement's, for `query_stats::note_shape`.
     #[cfg(feature = "query_stats")]
     stats: StdArc<crate::core::query_stats::ShapeStats>,
@@ -5652,7 +5711,8 @@ async fn description_with(
                 let query = temp_rewritten.as_deref().unwrap_or(query);
                 let unread = privilege_statements::unread_versions(database, session, query).await;
                 let block = session.transaction.as_ref().map(|t| t.id);
-                describe_versioned(database, query, &unread, block).await
+                let runs = Box::pin(privilege_statements::described_for(database, session, query)).await;
+                describe_versioned(database, query, &unread, block, runs).await
             });
             match until_stopped(own, fresh).await? {
                 Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
@@ -5863,6 +5923,9 @@ async fn hold_locks(
         if !privileges::allows(&rows, me, name, "UPDATE") && privileges::granted_columns(&rows, me, name, "UPDATE").is_empty() {
             return Ok(Err(("42501".to_string(), format!("permission denied for table {name}"))));
         }
+        if let Some(rights) = &state.rights {
+            rights.note(name, crate::core::rights::LOCK);
+        }
     }
     drop(rows);
     for lock in locks.iter_mut() {
@@ -5907,7 +5970,7 @@ async fn held_to_policies(
     use crate::core::rql::policies;
     let role = state.principal.name.clone();
     let actor = policies::Actor { role: &role, superuser: false };
-    let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
+    let context = match policies::context_noted(database, stmt, &actor, state.current_tx(), state.rights.as_deref()).await {
         Ok(Some(context)) => context,
         Ok(None) => return Ok(Ok(policies::Applied::default())),
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
@@ -5927,6 +5990,11 @@ async fn held_to_policies(
         Ok(applied) => applied,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    if let Some(rights) = &state.rights {
+        applied.held.iter().for_each(|name| rights.note_held(name));
+        // What the policies read was asked for as they were put in.
+        applied.reads.iter().for_each(|name| rights.note(name, crate::core::rights::READ));
+    }
     let Some(text) = applied.text.take() else { return Ok(Ok(applied)) };
     let text = if expand && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
         use declared_partition_statements::Rewrite;
@@ -6401,12 +6469,14 @@ fn dml_ctes_as_reads(query: &str) -> Option<String> {
 /// column it is read from. `unread` are those the role may not read
 /// (`privilege_statements::unread_versions`): those are left as they are, and
 /// where no table has an `xmin` then nothing is described. `block` is the
-/// block the connection is in, whose locks are its own to pass.
+/// block the connection is in, whose locks are its own to pass. `runs` is
+/// what the tables it opens are held to (`privilege_statements::described_as`).
 async fn describe_versioned(
     database: &Arc<Database>,
     query: &str,
     unread: &[String],
     block: Option<TxId>,
+    runs: crate::core::rights::Runs,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
     use crate::core::rql::row_version;
     // (One that fails is the statement's to report.)
@@ -6431,7 +6501,7 @@ async fn describe_versioned(
     if !unread.is_empty() && !row_version::readable(database, query) {
         return Ok(None);
     }
-    describe_for_wire(database, query).await
+    crate::core::rights::held(runs, describe_for_wire(database, query)).await
 }
 
 /// Describes `query` the way a `Describe` message must: with its unbound
@@ -8559,11 +8629,14 @@ async fn describe_resolved(
             // and the subquery answered. It was described as nothing, and
             // the row that followed had no description.
             if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
-                && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
-                    stmt,
-                    database,
-                    crate::core::mvcc::transaction::FROZEN_TX,
-                    None,
+                && let Ok(Some(built)) = crate::core::rights::engine_step(
+                    crate::core::rights::Step::Catalogue,
+                    crate::core::rql::catalog_views::materialize(
+                        stmt,
+                        database,
+                        crate::core::mvcc::transaction::FROZEN_TX,
+                        None,
+                    ),
                 )
                 .await
             {
@@ -8618,11 +8691,14 @@ async fn describe_resolved(
     // `NoData`, and the rows that followed broke the connection ("Received
     // unexpected backend message DataRow").
     if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
-        && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
-            stmt,
-            database,
-            crate::core::mvcc::transaction::FROZEN_TX,
-            None,
+        && let Ok(Some(built)) = crate::core::rights::engine_step(
+            crate::core::rights::Step::Catalogue,
+            crate::core::rql::catalog_views::materialize(
+                stmt,
+                database,
+                crate::core::mvcc::transaction::FROZEN_TX,
+                None,
+            ),
         )
         .await
     {
@@ -10124,29 +10200,16 @@ where
                             let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
                             // A DROP TABLE runs at the block's commit, so a
                             // ROLLBACK keeps the table (`deferred_drops`).
-                            if ddl.is_some() && !read_only && !state.view_internal {
-                                // Views, sequences and triggers first: a
-                                // deferred DROP never reaches the statement
-                                // path's guards (`catalog_guards`).
-                                match Box::pin(catalog_guards(database, state, stream, stmt)).await {
-                                    Ok(true) => return Ok(()),
-                                    Ok(false) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
                             if ddl.is_some() && !read_only {
                                 // (A temporary table is under its real name
                                 // here: `temp_tables::rewrite_ddl`, above.)
-                                match deferred_drops(database, root, stmt) {
-                                    Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
-                                    Some(Ok(drops)) => {
-                                        if let Err(e) = database.block_drop_defer(root, drops).await {
-                                            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                                        }
+                                match Box::pin(guard_and_defer(database, state, stream, root, stmt)).await? {
+                                    Deferral::Answered => return Ok(()),
+                                    Deferral::Deferred => {
                                         transactional = true;
                                         return send_command_complete(stream, "DROP TABLE").await;
                                     }
-                                    None => {}
+                                    Deferral::NoDrop => {}
                                 }
                                 // A table created under a name the block's
                                 // pending drop holds: the dropped table is
@@ -10676,6 +10739,8 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
         || state.partition_internal
         || catalogue_guard(state, query).is_some()
         || crate::core::column_crypto::guard(database, query).is_err()
+        // A table the notes do not settle is the executor's to ask about.
+        || run.rights.as_ref().is_some_and(|rights| !rights.may_read_now(&run.rows.table_name))
     {
         return None;
     }
@@ -10850,6 +10915,7 @@ fn watch_step(
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
                     express: None,
+                    rights: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -10880,6 +10946,7 @@ fn watch_step(
                     fields: l.fields.clone(),
                     scales: l.scales.clone(),
                     express: None,
+                    rights: None,
                     #[cfg(feature = "query_stats")]
                     stats: l.stats.clone(),
                 })
@@ -10965,6 +11032,9 @@ where
         None => WatchStep::Text,
         Some((prepared, sql)) => watch_step(prepared, &sql, generation, &literals, &classes),
     };
+    // What the checks below allow goes with the run they allow
+    // (`core::rights`).
+    let around = state.begin_rights();
     // A non-superuser's privileges are checked on the text path
     // (`privilege_statements::check`), which a learned parse skips, and a
     // REVOKE changes no schema: without this a role kept reading through a
@@ -10977,11 +11047,12 @@ where
         WatchStep::Run(_)
             if !state.principal.may_administer()
                 && !matches!(
-                    crate::core::rql::policies::context(
+                    crate::core::rql::policies::context_noted(
                         database,
                         asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
+                        state.rights.as_deref(),
                     )
                     .await,
                     Ok(None)
@@ -10991,6 +11062,7 @@ where
         }
         other => other,
     };
+    let rights = std::mem::replace(&mut state.rights, around);
 
     // A prepared keyed write (`learned_write`): the text path makes a
     // statement of it for the executor, the same but for the values on
@@ -11021,6 +11093,7 @@ where
             None => Write::Text,
         };
         let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
+        let around = state.begin_rights();
         let plain = !matches!(write, Write::Text)
             && !read_only
             && !crate::core::write_floor::is_low()
@@ -11028,24 +11101,28 @@ where
             && privilege_statements::check(database, state, asked).await.is_none()
             && (state.principal.may_administer()
                 || matches!(
-                    crate::core::rql::policies::context(
+                    crate::core::rql::policies::context_noted(
                         database,
                         asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
+                        state.rights.as_deref(),
                     )
                     .await,
                     Ok(None)
                 ))
             && trigger_exec::triggered_write(database, state, asked).await.is_none();
+        let rights = std::mem::replace(&mut state.rights, around);
         match write {
             Write::Run(kind, text) if plain => {
                 state.learned_write = Some((query.to_string(), kind, text));
+                state.learned_rights = rights;
                 let result =
                     execute_recorded(database, state, stream, query, result_formats, omit_description, None).await;
                 // Not reached (a guard above the statement path answered):
                 // it must not be there for the next statement.
                 state.learned_write = None;
+                state.learned_rights = None;
                 return result;
             }
             Write::Watch if plain => {
@@ -11069,6 +11146,7 @@ where
 
     match step {
         WatchStep::Run(mut run) => {
+            run.rights = rights;
             run.express = express_for(state, database, &key, generation, literals);
             // Answered by the lane: the rows go out as the executor's
             // would, with none of what a statement is given to run in.
@@ -11776,7 +11854,7 @@ async fn execute_prepared<S>(
     state: &mut SessionState,
     stream: &mut S,
     stmt: &str,
-    run: PreparedRun,
+    mut run: PreparedRun,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<()>
@@ -11802,10 +11880,16 @@ where
         .await?;
         return Ok(());
     }
+    let around = std::mem::replace(&mut state.rights, run.rights.take());
+    let runs = state.opens(database, stmt);
+    // The lane opens its table by itself, and waits for nothing: one the
+    // notes do not settle is the executor's.
+    let settled = state.rights.as_ref().is_none_or(|rights| rights.may_read_now(&run.rows.table_name));
+    state.rights = around;
     let resp = match state.current_tx() {
         Some(tx) => {
             let purpose = QueryPurpose::PreparedRows(run.rows);
-            crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await
+            crate::core::rights::held(runs, crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx)).await
         }
         // Inside an autocommit transaction even though it writes nothing: the
         // in-place overwrite gate sees readers only in `running`, so a read
@@ -11815,7 +11899,7 @@ where
             // The express lane first: the same rows from the same parse,
             // read on this thread with nothing waited for. It declines
             // whatever it is not certain of, and the executor answers.
-            let lane = run.express.as_ref().and_then(|(plan, literals)| {
+            let lane = run.express.as_ref().filter(|_| settled).and_then(|(plan, literals)| {
                 let written: smallvec::SmallVec<[&str; 4]> = literals.iter().map(String::as_str).collect();
                 plan.run(database, &written)
             });
@@ -11826,8 +11910,8 @@ where
                 }
                 None => {
                     let purpose = QueryPurpose::PreparedRows(run.rows);
-                    crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
-                        .await
+                    let run = crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit());
+                    crate::core::rights::held(runs, run).await
                 }
             }
         }
@@ -11898,10 +11982,14 @@ where
         learned_write::Kind::Update => (QueryPurpose::UpdateRow(text), PurposeKind::UpdateRow),
         learned_write::Kind::Delete => (QueryPurpose::DeleteRow(text), PurposeKind::DeleteRow),
     };
+    let runs = state.opens(database, stmt);
     let resp = match state.current_tx() {
-        Some(tx) => crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await,
+        Some(tx) => {
+            crate::core::rights::held(runs, crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx)).await
+        }
         None => {
-            crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit()).await
+            let run = crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit());
+            crate::core::rights::held(runs, run).await
         }
     };
     learned_write::RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12535,6 +12623,7 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    let around = state.begin_rights();
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
@@ -12548,6 +12637,7 @@ where
         ),
     )
     .await;
+    state.rights = around;
     crate::core::rql::sequence_catalog::flush(database).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
@@ -12705,6 +12795,10 @@ where
     if state.learned_write.as_ref().is_some_and(|(watched, _, _)| watched == stmt)
         && let Some((_, kind, text)) = state.learned_write.take()
     {
+        // (Asked in `execute_watched`; those begun for this run are empty.)
+        if let Some(rights) = state.learned_rights.take() {
+            state.rights = Some(rights);
+        }
         return run_learned_write(database, state, stream, stmt, kind, text, result_formats, omit_description).await;
     }
     if let Some(capture) = state.write_capture.as_mut() {
@@ -12983,9 +13077,12 @@ where
                 continue;
             }
             let Some(purpose) = recognize_query_purpose(lock) else { continue };
+            let runs = state.opens(database, lock);
             let response = match tx {
-                Some(tx) => crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await,
-                None => crate::core::rql::executor::execute(purpose, database.clone()).await,
+                Some(tx) => {
+                    crate::core::rights::held(runs, crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx)).await
+                }
+                None => crate::core::rights::held(runs, crate::core::rql::executor::execute(purpose, database.clone())).await,
             };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
@@ -13974,12 +14071,12 @@ where
     let mut answer = None;
     #[cfg(feature = "columnar")]
     if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) {
-        answer = Box::pin(crate::core::columnar::exec::try_run_described(
+        let run = Box::pin(crate::core::columnar::exec::try_run_described(
             database,
             stmt,
             state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        ))
-        .await;
+        ));
+        answer = crate::core::rights::held(state.opens(database, stmt), run).await;
     }
     #[cfg(feature = "columnar")]
     let refused = match &answer {
@@ -13992,7 +14089,8 @@ where
     let stmt = match refused {
         Some(e) => {
             let why = e.rsplit_once("does not run it (").map_or("it does not parse it", |(_, w)| w.trim_end_matches(')'));
-            match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
+            let copy = Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why));
+            match crate::core::rights::held(state.opens(database, stmt), copy).await {
                 Some(Ok(text)) => {
                     answer = None;
                     log::debug!("column-only copy for the row executor ({why}): {text}");
@@ -14113,7 +14211,8 @@ where
         }
     }
 
-    let materialized = match crate::core::rql::cte::materialize(stmt, database, effective_tx).await
+    let items = crate::core::rql::cte::materialize(stmt, database, effective_tx);
+    let materialized = match crate::core::rights::held(state.opens(database, stmt), items).await
     {
         Ok(m) => m,
         Err(e) => {
@@ -14135,8 +14234,9 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
+    let tables = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
     let derived =
-        match crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx).await {
+        match crate::core::rights::held(state.opens(database, after_cte), tables).await {
             Ok(d) => d,
             Err(e) => {
                 if let Some(m) = &materialized {
@@ -14689,15 +14789,14 @@ where
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
         && !crate::core::rql::generated::declares_generated(stmt)
     {
-        match crate::core::rql::executor::substitute_in_subqueries(
+        let answers = crate::core::rql::executor::substitute_in_subqueries(
             stmt,
             database,
             state
                 .current_tx()
                 .unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        )
-        .await
-        {
+        );
+        match crate::core::rights::held(state.opens(database, stmt), answers).await {
             Ok(s) => {
                 // The subquery's answer is now literal text in the statement.
                 crate::core::rql::prepared::note_rewritten();
@@ -14901,6 +15000,7 @@ where
     // the block's own earlier writes and its effects stay invisible to everyone
     // else until COMMIT. Outside one, `execute` opens and closes a transaction
     // of its own.
+    let runs = state.opens(database, stmt);
     let resp = match state.current_tx() {
         // A `BROKER` statement runs as the session's role, which the
         // executor does not know (`privilege_statements::broker_statement`).
@@ -14910,15 +15010,15 @@ where
             privilege_statements::broker_statement(database, state, sql).await
         }
         Some(tx) => {
-            crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await
+            crate::core::rights::held(runs, crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx)).await
         }
         None => {
-            crate::core::rql::executor::execute_with_sync(
+            let run = crate::core::rql::executor::execute_with_sync(
                 purpose_exec,
                 database.clone(),
                 state.synchronous_commit(),
-            )
-            .await
+            );
+            crate::core::rights::held(runs, run).await
         }
     };
     // The result is built and the statement holds its locks: a table that
@@ -15948,7 +16048,8 @@ fn materialize_class(code: &'static str) -> &'static str {
     // correlated one runs as a derived relation), the data's, not a feature.
     // 42803: a grouped query reading an ungrouped column, in a subquery too.
     // 42804: a set operation in it over two type families.
-    if ["21", "23", "22", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804"]
+    // 42501: a relation the role may not read, refused as it is opened.
+    if ["21", "23", "22", "40", "57", "55", "53", "54", "58", "42501", "42P01", "42703", "42702", "42803", "42804"]
         .iter()
         .any(|class| code.starts_with(class))
     {
@@ -17436,6 +17537,66 @@ async fn publish_block(
         let _ = database.replication.commit_record(root);
     }
     sent
+}
+
+/// What a block's table DDL came to before it runs ([`guard_and_defer`]).
+enum Deferral {
+    /// A guard refused it, or answered it.
+    Answered,
+    /// A `DROP TABLE`, kept for the block's commit.
+    Deferred,
+    /// It is run as any statement.
+    NoDrop,
+}
+
+/// The guards of a block's table DDL, and its `DROP TABLE` deferred. The
+/// drop is asked about here as its tables are opened, by what the guards'
+/// check noted: at the commit nobody's statement runs.
+async fn guard_and_defer<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    root: crate::core::mvcc::TxId,
+    stmt: &str,
+) -> io::Result<Deferral>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let around = state.begin_rights();
+    let ended = guarded_deferral(database, state, stream, root, stmt).await;
+    state.rights = around;
+    ended
+}
+
+async fn guarded_deferral<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    root: crate::core::mvcc::TxId,
+    stmt: &str,
+) -> io::Result<Deferral>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Views, sequences and triggers first: a deferred DROP never reaches the
+    // statement path's guards (`catalog_guards`).
+    if !state.view_internal && Box::pin(catalog_guards(database, state, stream, stmt)).await? {
+        return Ok(Deferral::Answered);
+    }
+    let drops = match deferred_drops(database, root, stmt) {
+        None => return Ok(Deferral::NoDrop),
+        Some(Ok(drops)) => drops,
+        Some(Err((code, message))) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(Deferral::Answered);
+        }
+    };
+    let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, drops)).await;
+    if let Err(e) = deferred {
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(Deferral::Answered);
+    }
+    Ok(Deferral::Deferred)
 }
 
 /// A committed block's deferred drops, each run under its locks. The

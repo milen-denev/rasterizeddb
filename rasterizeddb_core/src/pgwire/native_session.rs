@@ -828,13 +828,20 @@ impl NativeSession {
         !self.in_block.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
     }
 
-    /// [`Self::needs_session_path`] for a `SELECT` that runs from its learned
+    /// [`Self::needs_session_path_noting`] for a `SELECT` that runs from its learned
     /// parse ([`Self::text_ready`]): the parts of it that depend on something
     /// besides the statement's words, each of which can change between two
     /// executions of one template. An encrypted column on its table, a
     /// temporary table of this session under a name it reads, a view or a
     /// routine it may name, and a role that is checked for privileges.
-    pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
+    ///
+    /// What its check allows the role is left in `allowed` (`core::rights`):
+    /// the request's, as a multiplexed connection runs many at once.
+    pub(crate) async fn learned_needs_session_path(
+        &self,
+        query: &str,
+        allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
+    ) -> bool {
         let database = &self.database;
         let stmt = query.trim();
         // Names as they are kept, as in `needs_session_path`.
@@ -860,7 +867,7 @@ impl NativeSession {
         {
             return true;
         }
-        !self.resolve_admin().await && !self.checked_on_native_path(query).await
+        !self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await
     }
 
     /// Whether a statement of this connection's role, which does not
@@ -883,7 +890,9 @@ impl NativeSession {
     /// client's (`rewrite_statement_text`), as pgwire's path makes them after
     /// that same step. `query` is the request's whole text, cut and rewritten
     /// here as `run_native_query` does it.
-    pub(crate) async fn checked_on_native_path(&self, query: &str) -> bool {
+    ///
+    /// When it may, `allowed` is what the check allowed, by relation.
+    async fn checked_on_native_path(&self, query: &str, allowed: &mut Option<StdArc<crate::core::rights::Rights>>) -> bool {
         use crate::core::rql::lexer_s1::QueryPurpose;
         let stmt = query;
         if !native_role_fast_path_on() || !begins_with_data_verb(crate::core::sql_scan::after_leading_comments(stmt)) {
@@ -921,15 +930,17 @@ impl NativeSession {
         ) {
             return false;
         }
-        if super::privilege_statements::check_role(&self.database, &self.user, None, stmt).await.is_some() {
+        let rights = crate::core::rights::Rights::of(&self.user, self.temp_session);
+        if super::privilege_statements::check_role_noted(&self.database, &self.user, None, stmt, Some(&rights)).await.is_some() {
             return false;
         }
         let unpoliced = matches!(
-            crate::core::rql::policies::context(
+            crate::core::rql::policies::context_noted(
                 &self.database,
                 stmt,
                 &crate::core::rql::policies::Actor { role: &self.user, superuser: false },
                 None,
+                Some(&rights),
             )
             .await,
             Ok(None)
@@ -937,8 +948,26 @@ impl NativeSession {
         if unpoliced {
             NATIVE_ROLE_FAST_PATH_TAKEN.fetch_add(1, Ordering::Relaxed);
             self.fast_path_taken.fetch_add(1, Ordering::Relaxed);
+            *allowed = Some(rights);
         }
         unpoliced
+    }
+
+    /// What a statement run on the native path is held to as its relations
+    /// are opened (`core::rights`): `allowed`, which its check left, and
+    /// nothing at all when none did.
+    pub(crate) async fn opens(
+        &self,
+        database: &Arc<Database>,
+        allowed: Option<StdArc<crate::core::rights::Rights>>,
+        query: &str,
+    ) -> crate::core::rights::Runs {
+        use crate::core::rights::{Opens, Rights, Runs, Step, shadowing};
+        if self.resolve_admin().await && !shadowing() {
+            return Runs::Unasked(Step::Administrator);
+        }
+        let rights = allowed.unwrap_or_else(|| Rights::of(&self.user, self.temp_session));
+        Runs::Asked(Opens::new(rights, database, None, false, true, query))
     }
 
     /// What a watched statement's plain run teaches its template. The
@@ -1024,6 +1053,12 @@ impl NativeSession {
         self
     }
 
+    /// [`Self::needs_session_path_noting`], for its answer alone.
+    #[cfg(test)]
+    pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+        self.needs_session_path_noting(query, &mut None).await
+    }
+
     /// Whether `query` needs pgwire's statement path, not the native
     /// autocommit one: a CTE or derived table, a view, a statement of the
     /// objects kept above the engine (views, sequences, routines, triggers,
@@ -1031,7 +1066,14 @@ impl NativeSession {
     /// sequence function, a write to a table with triggers, a temporary
     /// table, or a correlated subquery. Such a statement runs through
     /// [`Self::run_alone`].
-    pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+    ///
+    /// What its check allows the role is left in `allowed`, as
+    /// [`Self::learned_needs_session_path`] leaves it.
+    pub(crate) async fn needs_session_path_noting(
+        &self,
+        query: &str,
+        allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
+    ) -> bool {
         let database = &self.database;
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
@@ -1193,7 +1235,7 @@ impl NativeSession {
         // (`privilege_statements::check` fails closed), which the native
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
-        if (!self.resolve_admin().await && !self.checked_on_native_path(query).await)
+        if (!self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await)
             || ((upper_head.starts_with("CREATE") || super::privilege_statements::select_into(stmt).is_some())
                 && database.has_table(crate::core::rql::privileges::ACL_TABLE))
         {
@@ -1372,11 +1414,15 @@ impl NativeSession {
                 _ => (None, None, Vec::new()),
             };
             let own: Vec<&str> = own.iter().map(String::as_str).collect();
-            let unread = match self.resolve_admin().await {
-                true => Vec::new(),
-                false => super::privilege_statements::unread_versions_of(&self.database, &self.user, tx, &own, query).await,
+            use super::privilege_statements::{described_as, unread_versions_of};
+            let (unread, runs) = match self.resolve_admin().await {
+                true => (Vec::new(), crate::core::rights::Runs::Unasked(crate::core::rights::Step::Administrator)),
+                false => (
+                    unread_versions_of(&self.database, &self.user, tx, &own, query).await,
+                    Box::pin(described_as(&self.database, &self.user, tx, &own, self.temp_session, query)).await,
+                ),
             };
-            super::describe_versioned(&self.database, query, &unread, block).await
+            super::describe_versioned(&self.database, query, &unread, block, runs).await
         }));
         let described = {
             use futures::FutureExt;

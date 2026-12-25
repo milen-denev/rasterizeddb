@@ -296,8 +296,8 @@ async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Ve
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let response = match tx {
-        Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
-        None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+        Some(tx) => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_in_txn(purpose, database.clone(), tx)).await,
+        None => crate::core::rights::engine_step(crate::core::rights::Step::Catalogue, executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone())).await,
     };
     if response.first() == Some(&3) {
         return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -749,6 +749,9 @@ pub struct Applied {
     /// asked on what the policies name, a view as the view: a write run a
     /// row at a time is not to ask them again of the tables under it.
     pub reads: std::collections::HashSet<String>,
+    /// The relations the text, or the check, now holds to the policies on
+    /// them, those a policy reads among them.
+    pub held: std::collections::HashSet<String>,
 }
 
 /// What [`rewrite`] needs, read by [`context`]: the ACL and the policies.
@@ -782,6 +785,10 @@ impl Context {
 
     /// The tables whose policies hold `actor` on `table`.
     fn holding(&self, actor: &Actor<'_>, table: &str) -> Vec<String> {
+        #[cfg(any(test, feature = "test_tokens"))]
+        if crate::core::rights::test_hooks::passed_over(table) {
+            return Vec::new();
+        }
         let mut out = governing(&self.rows, &self.parents, table);
         out.retain(|g| held(&self.rows, actor, g));
         out
@@ -799,6 +806,31 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
         Ok(parents) => !governing(rows, &parents, table).is_empty(),
         Err(_) => true,
     }
+}
+
+/// Whether some table's policies may hold `role`: any has row-level security
+/// on, and the role is not exempt from all of it.
+pub(crate) fn may_hold(rows: &[AclRow], role: &str) -> bool {
+    rows.iter().any(|r| r.privilege == RLS) && !bypasses(rows, role)
+}
+
+/// Whether policies hold `role` on `table`, its own or those of a parent
+/// above it in `parents` ([`all_parents`]).
+pub(crate) fn holds(rows: &[AclRow], parents: &std::collections::HashMap<String, String>, role: &str, table: &str) -> bool {
+    let actor = Actor { role, superuser: false };
+    governing(rows, parents, table).iter().any(|g| held(rows, &actor, g))
+}
+
+/// Every partition's parent, by the partition's lowercase name, as `tx`
+/// reads them and as committed ([`parents_of`]).
+pub(crate) async fn all_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut parents = partition_parents(database, tx).await?;
+    if tx.is_some() {
+        for (name, parent) in partition_parents(database, None).await? {
+            parents.entry(name).or_insert(parent);
+        }
+    }
+    Ok(parents)
 }
 
 /// What an `UPDATE` or a `DELETE` (without its `RETURNING`) writes: the
@@ -928,11 +960,26 @@ async fn parents_of<'a>(
 /// Said of every relation named, a `WITH` item's of a held table's name
 /// too: which of the two a reference reads is [`rewrite`]'s to tell.
 pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx: Option<TxId>) -> Result<Option<Context>, Refusal> {
+    context_noted(database, stmt, actor, tx, None).await
+}
+
+/// [`context`], with each table `stmt` names whose policies do not hold
+/// `actor` noted in `rights`.
+pub(crate) async fn context_noted(
+    database: &Arc<Database>,
+    stmt: &str,
+    actor: &Actor<'_>,
+    tx: Option<TxId>,
+    rights: Option<&crate::core::rights::Rights>,
+) -> Result<Option<Context>, Refusal> {
     if actor.superuser {
         return Ok(None);
     }
     let rows = privileges::load_shared(database, tx).await.map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
-    if !rows.iter().any(|r| r.privilege == RLS) || bypasses(&rows, actor.role) {
+    if !may_hold(&rows, actor.role) {
+        if let Some(rights) = rights {
+            rights.note_no_policy();
+        }
         return Ok(None);
     }
     let references = crate::core::rql::lock_set::relation_references(stmt);
@@ -955,6 +1002,16 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
                 if !tables.contains(&g) {
                     tables.push(g);
                 }
+            }
+        }
+    }
+    if let Some(rights) = rights {
+        for r in &references {
+            // By every name it may be kept under, as above.
+            let kept = database.resolve_key(&r.name);
+            let names = [Some(r.name.clone()), Some(r.name.to_ascii_lowercase()), kept];
+            if !names.iter().flatten().any(|name| holds(&ctx.rows, &ctx.parents, actor.role, name)) {
+                rights.note_free(&r.name);
             }
         }
     }
@@ -1125,6 +1182,7 @@ fn rewrite_within(
         return Err(("42601", "syntax error in the WITH clause".to_string()));
     }
     let rows = &ctx.rows;
+    let held_now = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
     // The policies of `command` on `governed`, `r` being the relation they
     // hold, with the session's values in them and their own reads held.
     let mut policy = |governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
@@ -1144,7 +1202,9 @@ fn rewrite_within(
             let probe = format!("SELECT 1 WHERE {pred}");
             let inner = rewrite_within(ctx, &probe, actor, substitute, &[], within);
             within.pop();
-            all.push(match inner?.text {
+            let inner = inner?;
+            held_now.borrow_mut().extend(inner.held);
+            all.push(match inner.text {
                 Some(text) => text
                     .strip_prefix("SELECT 1 WHERE ")
                     .map(str::to_string)
@@ -1175,6 +1235,8 @@ fn rewrite_within(
             shadowing.push(item);
             continue;
         }
+        // Every way on from here puts the predicates in, or refuses.
+        held_now.borrow_mut().insert(r.name.clone());
         let next = spans.partition_point(|s| s.start < r.span.end);
         let label = label_of(&toks, next, &r.name);
         // A query's locking clause (`FOR UPDATE`, `FOR SHARE`) takes a row
@@ -1299,7 +1361,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), check, names, reads })
+    Ok(Applied { text: Some(text.trim_end().to_string()), check, names, reads, held: held_now.into_inner() })
 }
 
 /// The edits that give another name to each `WITH` item of `stmt` named
