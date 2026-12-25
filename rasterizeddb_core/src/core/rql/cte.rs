@@ -426,7 +426,7 @@ pub(crate) fn stored_label(item: &str) -> Option<String> {
 /// that is a plain or quoted identifier, after a `)`, a `]`, a closing quote or
 /// a word, and not a keyword an expression can end with (`END`, `NULL`, `TRUE`,
 /// a unit, `ZONE`). `None` for anything else.
-fn implicit_alias(expression: &str) -> Option<&str> {
+pub(super) fn implicit_alias(expression: &str) -> Option<&str> {
     let t = expression.trim_end();
     if crate::core::rql::lexer_query::ends_in_two_word_type(t) {
         return None;

@@ -1546,6 +1546,17 @@ fn with_ties(t: &Text) -> Option<Edit> {
         return None;
     }
     let n = if counted { t.text(fetch + 2) } else { "1" };
+    let mut depth = 0;
+    // Its locks are taken with it (`pgwire::view_locks`).
+    for k in after + 3..t.tokens.len() {
+        match t.kind(k)? {
+            Kind::Open => depth += 1,
+            Kind::Close if depth == 0 => break,
+            Kind::Close => depth -= 1,
+            Kind::Word if depth == 0 && t.is(k, "FOR") => return None,
+            _ => {}
+        }
+    }
     // The query's own clauses, at its depth.
     let mut depth = 0;
     let (mut select, mut from, mut order) = (None, None, None);

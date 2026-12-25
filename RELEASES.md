@@ -82,7 +82,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
 - **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
 - **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
-- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT` and `UNION`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)`, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
+- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `UNION`, and with `FOR UPDATE`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)` or `(max(a), 1) > (SELECT * …)`, `GROUP BY ()` is one group, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
 - **Joins take more**: `USING (id) AS u`, `RIGHT` and `FULL JOIN LATERAL`, a column list over a `*` of several tables. `pg_sleep` works in the select list of a query over rows and waits for each of them.
 - **Assign to elements**: `UPDATE t SET js['k'][0] = …, a[2] = …`. Arrays may start at any index and have slices in every dimension.
 - **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
@@ -107,7 +107,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
-- **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, as in PostgreSQL, which can be much slower.
+- **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, also where rows are alike and beside joins, as in PostgreSQL, which can be much slower.
 - **JavaScript functions (preview) run in worker processes** beside the server. `js.workers` sets how many there may be ([docs/javascript-functions.md](docs/javascript-functions.md#worker-processes)).
 
 ### Faster, with less memory

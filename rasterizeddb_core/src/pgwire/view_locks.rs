@@ -829,7 +829,8 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
     let columns = locks_columns(database, &folded);
     let views = views::may_name_a_view(database, &plain).await && views::names_a_known_view(database, &plain);
     let parents = crate::core::rql::declared_partitions::may_name_a_parent(database, &plain).await;
-    if !views && !parents && clauses.len() == 1 && of_one_keyed(database, &plain) {
+    let ties = crate::core::sql_scan::contains_ignore_ascii_case(&plain, b"ties");
+    if !views && !parents && !ties && clauses.len() == 1 && of_one_keyed(database, &plain) {
         return false;
     }
     let (toks, spans) = lock_set::tokens_spanned(&plain);
@@ -842,6 +843,10 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
     let end = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| TAIL.iter().any(|w| is(i, w))).unwrap_or(toks.len());
     let Some(items) = items_of(&toks, &spans, from + 1..end, true) else { return false };
     let limited = cut_at(&toks, end).is_some();
+    // How many rows `WITH TIES` takes is told by reading them.
+    if ties && with_ties(&toks, end) {
+        return true;
+    }
     let nested = self::items(&toks, &spans, from + 1..end).is_none();
     let ctes = lock_set::cte_items(&toks);
     let locked: Vec<String> = lock_set::locked_relations(&folded).into_iter().map(|(_, label)| label).collect();
@@ -922,6 +927,19 @@ pub(super) async fn concerns(database: &Arc<Database>, stmt: &str, tx: Option<Tx
 /// `toks[end]`.
 fn cut_at(toks: &[Tok<'_>], end: usize) -> Option<usize> {
     lock_set::find_at_depth(toks, end..toks.len(), |i| ["LIMIT", "OFFSET", "FETCH"].iter().any(|w| is_kw(&toks[i], w)))
+}
+
+/// Whether the query whose `FROM` ends at `toks[end]` ends in `WITH TIES`.
+fn with_ties(toks: &[Tok<'_>], end: usize) -> bool {
+    lock_set::find_at_depth(toks, end..toks.len(), |i| is_kw(&toks[i], "WITH") && toks.get(i + 1).is_some_and(|t| is_kw(t, "TIES"))).is_some()
+}
+
+/// Whether a locking clause of `stmt` is of a query that takes `WITH TIES`:
+/// the native protocol hands such a statement to this module.
+pub(super) fn takes_ties(stmt: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ties")
+        && may_lock(stmt)
+        && split(&fold_core_statement(stmt)).is_ok_and(|(plain, clauses)| !clauses.is_empty() && with_ties(&lock_set::tokens_spanned(&plain).0, 0))
 }
 
 /// Whether `stmt`, for which [`concerns`] holds, is a query with a `LIMIT`:
@@ -2150,6 +2168,18 @@ async fn take(state: &mut SessionState, locks: &Locks<'_>, query: &Exported, cou
         return Ok(Ok(taken));
     }
     let enough = match rows_wanted(state, locks, &query.cut).await? {
+        // As many as the query gives now, by the rows equal to its last one.
+        Ok(cut) if cut.ties => {
+            let text = match read_text(state, locks, query.query(&query.list, "", true, &query.cut)).await {
+                Ok(text) => text,
+                Err(e) => return Ok(Err(e)),
+            };
+            match query_resolved(locks.database, state, &text).await? {
+                Ok(rows) if rows.rows.is_empty() => return Ok(Ok(taken)),
+                Ok(rows) => Some(rows.rows.len().saturating_add(cut.offset)),
+                Err(e) => return Ok(Err(failure(e))),
+            }
+        }
         Ok(cut) => cut.limit.map(|limit| limit.saturating_add(cut.offset)),
         Err(e) => return Ok(Err(e)),
     };
@@ -2259,7 +2289,7 @@ async fn rows_wanted(state: &mut SessionState, locks: &Locks<'_>, cut: &str) -> 
         } else if is(i, "FETCH") {
             limit = Some(value(after + 1));
         } else if is(i, "WITH") && locks.skips {
-            return Ok(Err(("0A000".into(), "SKIP LOCKED and WITH TIES options cannot be used together".into())));
+            return Ok(Err(("42601".into(), "SKIP LOCKED and WITH TIES options cannot be used together".into())));
         } else if is(i, "WITH") {
             (limit, ties) = (None, true);
         }

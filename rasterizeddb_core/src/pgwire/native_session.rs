@@ -1349,6 +1349,10 @@ impl NativeSession {
         if super::view_locks::of_unkeyed(database, stmt) {
             return true;
         }
+        // One of a query that takes `WITH TIES`: as many rows as it gives.
+        if super::view_locks::takes_ties(stmt) {
+            return true;
+        }
         // One of a column-only table: run in a transaction there.
         #[cfg(feature = "columnar")]
         if !matches!(super::view_locks::by_column(database, stmt), Ok(false)) {
