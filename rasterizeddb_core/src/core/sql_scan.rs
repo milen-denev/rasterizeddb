@@ -2328,7 +2328,12 @@ fn outer_named_windows(sql: &str, most: usize) -> Result<Option<String>, String>
         if name.is_empty() || !rest.starts_with('(') || matching_close(rest, 0) != Some(rest.len() - 1) {
             return Ok(None);
         }
-        let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows, most.saturating_sub(held))?;
+        let own = rest[1..rest.len() - 1].trim();
+        // (After a call: a column may be named `over`.)
+        if find_keyword(own, "OVER", 0).is_some_and(|over| own[..over].trim_end().ends_with(')')) {
+            return Err("42P20: window functions are not allowed in window definitions".to_string());
+        }
+        let spec = expand_window_spec(own, &windows, most.saturating_sub(held))?;
         held += spec.len();
         if windows.contains_key(&name) {
             return Err(format!("42P20: window \"{name}\" is already defined"));

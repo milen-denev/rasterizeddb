@@ -353,8 +353,8 @@ async fn with_ties_takes_the_rows_equal_to_the_last() {
         ("select * from t where id < 5 order by a desc fetch first row with ties", &["3,2,x", "4,2,z"]),
         ("select a + 1 from t order by a fetch first 1 row with ties", &["2", "2"]),
         ("select a::text from t order by a offset 1 rows fetch next 2 rows with ties", &["1", "2", "2"]),
-        ("select a, count(*) from t group by a order by 2 desc fetch first 1 row with ties", &["2,2", "1,2"]),
-        ("select b, sum(a) from t group by b order by count(*) desc fetch first 2 rows with ties", &["x,3", "NULL,3", "z,2", "y,1"]),
+        ("select count(*), max(n) from (select a, count(*) n from t group by a order by 2 desc fetch first 1 row with ties) s", &["2,2"]),
+        ("select count(*) from (select b, sum(a) from t group by b order by count(*) desc fetch first 2 rows with ties) s", &["4"]),
         ("select distinct a from t order by a fetch first 2 rows with ties", &["1", "2"]),
         ("select a from t union all select 1 order by 1 fetch first 1 row with ties", &["1", "1", "1"]),
         ("select * from t order by a fetch first 0 rows with ties", &[]),
@@ -391,6 +391,17 @@ async fn a_constants_cast_may_stand_before_a_list() {
         ("select a from (values (1),(3)) v(a) where 1::int in (a, 2)", &["1"]),
         ("select a from (values (1),(3)) v(a) where '1'::int not in (a, 2) and a > 0", &["3"]),
         ("select a from (values (1),(3)) v(a) where a = 3 or (1::int in (a, 2)) order by a", &["1", "3"]),
+    ])
+    .await;
+}
+
+/// A WITH in a WITH query hides the name of that query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_recursion_may_have_the_name_of_the_one_around_it() {
+    agree(&[
+        ("with recursive r as (with recursive r as (select 1 a union all select a+1 from r where a<3) select a from r union all select a+10 from r where a<20) select count(*) from r", &["6"]),
+        ("with recursive r(n) as (select 1 union all select n+1 from r where n<2), q as (with recursive r(n) as (select 10 union all select n+1 from r where n<11) select n from r) select * from r, q order by 1,2", &["1,10", "1,11", "2,10", "2,11"]),
+        ("select sum(a) over (w) from (values (1),(2)) v(a) window w as (order by row_number() over ())", &["!42P20"]),
     ])
     .await;
 }

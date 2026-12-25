@@ -2510,11 +2510,15 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
         }
     };
     let recursed = |d: &CteDef| d.recursive && names_itself(&d.body, &d.name);
+    // `r AS (WITH RECURSIVE r AS (…) … FROM r)`: the name is the inner one's.
+    let given_again = |d: &CteDef| {
+        matches!(split_with(&d.body), Ok(Some((own, _))) if own.first().is_some_and(|o| o.name == d.name && (o.recursive || !names_itself(&o.body, &o.name))))
+    };
     let mut all: Vec<CteDef> = Vec::new();
     let mut moved = false;
     for mut def in defs {
         // A recursion's own working rows are not there before it.
-        let own = recursed(&def).then(|| def.name.clone());
+        let own = (recursed(&def) && !given_again(&def)).then(|| def.name.clone());
         // In its parentheses, so that a body which is a `WITH` itself is
         // found as one inside it is.
         let mut body = format!("({})", def.body);
