@@ -1,8 +1,9 @@
 # Columnar tables (preview)
 
 > **Preview.** Columnar, column-only and analytics tables are new in 1.2.9, and their behaviour may
-> change between releases. Do not keep the only copy of important data in them yet. Known faults of
-> analytics tables in 1.2.9, to be fixed in 1.2.10:
+> change between releases. Do not keep the only copy of important data in them yet. These
+> faults of analytics tables are in 1.2.9 and in 1.2.10. None of them is fixed in 1.2.10; the fixes
+> are to come with 1.3.0:
 >
 > - **A read during a load that creates partitions** can count only part of the load's rows. Have the
 >   partitions made before the load.

@@ -225,7 +225,7 @@ On a server with a tenancy policy:
 
 ### Known faults
 
-Two of the faults listed under 1.2.9 are corrected: `UPDATE … FROM (SELECT …)` that writes no row, and the `CHAR(n)` comparison of `MERGE`. The others, and those of [analytics tables](docs/columnar-tables.md), are still there; the ways around them are described there.
+Two of the faults listed under 1.2.9 are corrected: `UPDATE … FROM (SELECT …)` that writes no row, and the `CHAR(n)` comparison of `MERGE`. The others, and those of [analytics tables](docs/columnar-tables.md), are still there and are to be corrected in 1.3.0; the ways around them are described there.
 
 One more, in 1.2.9 too: **a `CHECK` that calls an SQL function which reads a table** can be accepted and hold nothing. The query is run once, when the constraint is made, and its answer is kept: `pg_get_constraintdef` then shows `1 = 1`. Use a foreign key or a trigger.
 
