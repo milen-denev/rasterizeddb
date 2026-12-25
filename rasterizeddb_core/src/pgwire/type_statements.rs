@@ -289,6 +289,24 @@ async fn apply_change(
         .filter(|(_, _, t)| t == old_name)
         .map(|(table, column, _)| (table, column))
         .collect();
+    // To PostgreSQL a label's new name changes no row: no trigger of the
+    // tables fires, in whose body the type's owner would run another's text.
+    let held_off = state.triggers_suppressed.len();
+    state.triggers_suppressed.extend(columns.iter().map(|(table, _)| table.clone()));
+    let changed = change_columns(database, state, old_name, new, rename, columns).await;
+    state.triggers_suppressed.truncate(held_off);
+    changed
+}
+
+/// The part of [`apply_change`] that is each column's.
+async fn change_columns(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    old_name: &str,
+    new: &EnumType,
+    rename: Option<(String, String)>,
+    columns: Vec<(String, String)>,
+) -> io::Result<Result<(), String>> {
     for (table, column) in columns {
         let update = rename.as_ref().map(|(from, to)| {
             use crate::auth::quote;

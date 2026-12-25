@@ -2561,8 +2561,20 @@ async fn a_type_is_changed_in_the_tables_of_others() {
     act_as(&mut s, Some("user_role"));
     ok(&db, &mut s, "CREATE TABLE theirs (id INT PRIMARY KEY, m mood, n small)").await;
     ok(&db, &mut s, "INSERT INTO theirs (id, m, n) VALUES (1, 'sad', 5)").await;
+    // No trigger of the table fires for it.
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE fired (n INT)",
+        "CREATE FUNCTION fires() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO fired (n) VALUES (1); RETURN NEW; END $$",
+        "CREATE TRIGGER fires_t BEFORE UPDATE ON theirs FOR EACH ROW EXECUTE FUNCTION fires()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
     act_as(&mut s, Some("maker"));
     ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT n FROM fired").await, 0);
+    act_as(&mut s, Some("maker"));
     let e = refused(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_least CHECK (VALUE > 9)").await;
     assert!(e.contains("23514"), "{e}");
     ok(&db, &mut s, "ALTER DOMAIN small ADD CONSTRAINT at_most CHECK (VALUE < 9)").await;
