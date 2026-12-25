@@ -266,6 +266,14 @@ pub(super) async fn keep(
         true => own.run(&format!("DROP TABLE {}", quote_ident(name))).await?,
         false => keep_for_all(database, own, &anew, name, from).await?,
     }
+    // The store has no rows any more of the other partitions of its stretch
+    // (`partition_by` buckets), unless all were kept as they are. Before the
+    // COMMIT: until a look aggregates them they are read as they are.
+    for (r, held) in rollups {
+        if let Some(mut known) = database.views.rollups.get_mut(&r.store) {
+            known.retain(|other, s| if *held { other != name } else { s.from != from });
+        }
+    }
     own.run("COMMIT").await
 }
 
@@ -325,17 +333,23 @@ async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Loo
     let _turn = turn.lock().await;
     let mut own = Own::new(database, ROLE);
     own.state.lock_timeout_ms = Some(WAIT_MS);
-    let known = database.views.rollups.get(&rollup.store).map(|k| k.clone()).unwrap_or_default();
+    let mut known = database.views.rollups.get(&rollup.store).map(|k| k.clone()).unwrap_or_default();
+    let new = known.is_empty();
     // What is left of partitions that are gone, after a restart too.
     if known.is_empty() || known.keys().any(|name| !partitions.iter().any(|p| p.0 == *name)) {
         let there: Vec<String> = partitions.iter().map(|p| p.1.to_string()).collect();
         let among = if there.is_empty() { String::new() } else { format!(" AND part NOT IN ({})", there.join(", ")) };
         run_here(database, &mut own, &format!("DELETE FROM {} WHERE NOT kept{among}", quote_ident(&rollup.store))).await?;
+        // The others of its stretch are aggregated again: its rows are theirs
+        // too.
+        let is_there = |name: &String| partitions.iter().any(|p| p.0 == *name);
+        let less: Vec<i64> = known.iter().filter(|&(name, _)| !is_there(name)).map(|(_, s)| s.from).collect();
+        known.retain(|name, s| is_there(name) && !less.contains(&s.from));
         if let Some(mut k) = database.views.rollups.get_mut(&rollup.store) {
-            k.retain(|name, _| partitions.iter().any(|p| p.0 == *name));
+            k.retain(|name, s| is_there(name) && !less.contains(&s.from));
         }
     }
-    let first = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone())) && known.is_empty();
+    let first = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone())) && new;
     let mut looked = Looked::default();
     // The partitions of one stretch of time (one for each `partition_by`
     // bucket) share the store's rows of it: aggregated together.

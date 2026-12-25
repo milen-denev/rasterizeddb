@@ -560,6 +560,52 @@ async fn a_continuous_view_is_ready_soon_after_a_start() {
     close(db, s, &path);
 }
 
+/// The partitions of one stretch of time, one for each `partition_by` bucket,
+/// share the store's rows of it. When the retention drops one and a reader
+/// holds the other, the view still has the rows of both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_has_the_bucket_that_outlives_the_other() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(
+        &db,
+        &mut s,
+        "CREATE ANALYTICS TABLE bv (ts TIMESTAMPTZ NOT NULL, k INT NOT NULL, v INT) \
+         WITH (partition_interval = '1 day', partition_by = 'k', partitions = 2)",
+    )
+    .await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW bv_k WITH (refresh = 'continuous') AS SELECT k, count(*) AS c, sum(v) AS total FROM bv GROUP BY k").await;
+    ok(&db, &mut s, "INSERT INTO bv SELECT TIMESTAMPTZ '2026-01-01 05:00+00', g, 1 FROM generate_series(1, 8) g").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW bv_k").await;
+    let buckets = "SELECT relname FROM pg_class WHERE relname LIKE 'bv_p%' ORDER BY 1";
+    let names = lines(&db, &mut s, buckets).await;
+    let names: Vec<&str> = names.split(' ').collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(stored(&db), 2);
+    let read = "SELECT count(*), sum(c), sum(total) FROM bv_k";
+    assert_eq!(lines(&db, &mut s, read).await, "8|8|8");
+    let mut reader = session(&db);
+    ok(&db, &mut reader, "BEGIN").await;
+    one(&db, &mut reader, &format!("SELECT count(*) FROM {}", names[1])).await;
+    ok(&db, &mut s, "ALTER TABLE bv SET (retention = '1 day')").await;
+    // The second pass aggregates the bucket that is left.
+    for _ in 0..2 {
+        pass_now(&db).await;
+        assert_eq!(lines(&db, &mut s, buckets).await, names[1]);
+        assert_eq!(lines(&db, &mut s, read).await, "8|8|8");
+    }
+    ok(&db, &mut reader, "COMMIT").await;
+    pass_now(&db).await;
+    assert_eq!(lines(&db, &mut s, buckets).await, "");
+    assert_eq!(lines(&db, &mut s, read).await, "8|8|8");
+    drop(reader);
+    close(db, s, &path);
+}
+
 /// Two nodes that are sent each other's statements both run the job: a view
 /// has a partition's rows once on each, also those kept of one the retention
 /// drops on both.

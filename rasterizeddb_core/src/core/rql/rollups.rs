@@ -302,11 +302,18 @@ pub async fn reading(database: &Arc<Database>, rollup: &Rollup, tx: Option<TxId>
         return Ok(rollup.read(&[], &[(None, None)]));
     };
     let known = database.views.rollups.get(&rollup.store);
+    // The stretches with a partition that is gone: the store's rows of one
+    // are those of all its partitions, so not of those left alone.
+    let there: std::collections::HashSet<&str> = partitions.iter().map(|p| p.0.as_str()).collect();
+    let less: Vec<i64> = known
+        .as_ref()
+        .map(|k| k.iter().filter(|(name, _)| !there.contains(name.as_str())).map(|(_, s)| s.from).collect())
+        .unwrap_or_default();
     let states: Vec<(i64, i64, bool)> = partitions
         .iter()
         .map(|(name, from, to)| {
             let stored = known.as_ref().and_then(|k| k.get(name)).filter(|s| (s.from, s.to) == (*from, *to));
-            (*from, *to, stored.is_some_and(|s| holds(database, name, s)))
+            (*from, *to, !less.contains(from) && stored.is_some_and(|s| holds(database, name, s)))
         })
         .collect();
     drop(known);
