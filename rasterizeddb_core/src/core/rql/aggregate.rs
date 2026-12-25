@@ -222,6 +222,11 @@ impl AggFunc {
                     };
                     return Err(format!("function {}({ty}) does not exist", self.name()));
                 }
+                // PostgreSQL's are of the interval a time is cast to; a NULL
+                // was answered.
+                AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::TIME && !crate::core::statement_clock::front_end() => {
+                    return Err(format!("0A000: {0}() of a time is not supported: cast it, as in {0}(t::interval)", self.name()));
+                }
                 // PostgreSQL has no `sum`, `avg`, `min` or `max` of a
                 // boolean (`bool_and`, `bool_or` and `count(*) FILTER` are
                 // its forms); these answered a number and a boolean. MySQL
