@@ -249,6 +249,37 @@ pub(super) fn plain_row_write(sql: &str) -> bool {
         || word.eq_ignore_ascii_case("DELETE")
 }
 
+/// Of a record's statements: the statement temporaries (a `WITH`'s, a
+/// catalogue view's) it makes and drops again. `None` when it leaves a table
+/// made, changed or dropped behind.
+fn rows_alone(statements: &[String]) -> Option<Vec<&str>> {
+    use crate::core::rql::{catalog_views, cte};
+    use crate::core::sql_scan::starts_with_keyword;
+    // (The engine's own text: its words in capitals, the name bare.)
+    let temporary = |sql: &str, verb: &str| -> Option<usize> {
+        let name = sql.strip_prefix(verb)?;
+        let of_a_statement = name.starts_with(cte::TEMP_TABLE_PREFIX) || name.starts_with(catalog_views::TEMP_PREFIX);
+        of_a_statement.then(|| name.find([' ', '(', ';']).unwrap_or(name.len()))
+    };
+    let (mut own, mut there): (Vec<&str>, Vec<&str>) = Default::default();
+    for sql in statements {
+        let sql = sql.trim_start();
+        if !["CREATE", "ALTER", "DROP"].iter().any(|verb| starts_with_keyword(sql, verb)) {
+            continue;
+        }
+        if let Some(len) = temporary(sql, "CREATE TABLE ") {
+            let name = &sql["CREATE TABLE ".len()..][..len];
+            own.push(name);
+            there.push(name);
+            continue;
+        }
+        let name = &sql["DROP TABLE ".len()..][..temporary(sql, "DROP TABLE ")?];
+        // (One it did not make is another's.)
+        there.swap_remove(there.iter().position(|made| *made == name)?);
+    }
+    there.is_empty().then_some(own)
+}
+
 /// Raw effect bytes a key/value record is cut at. A burst coalesces into
 /// records of about this size, a few hundred kilobytes of base64 each, rather
 /// than one per command; a single larger effect gets a record of its own.
@@ -976,6 +1007,11 @@ impl Replication {
     /// Records that `node` wrote `tables` at `hlc`, for last-writer-wins.
     pub fn stamp_tables(&self, tables: &[String], hlc: Hlc, node: NodeId) {
         for table in tables {
+            // A statement's own relation, under a name no other will have: a
+            // stamp for each stayed for good.
+            if table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+                continue;
+            }
             self.table_stamps
                 .entry(table.clone())
                 .and_modify(|stamp| {
@@ -996,19 +1032,22 @@ impl Replication {
     ///
     /// True only when *every* table the record writes has a local write that is
     /// strictly later. A record that is newer for any table it touches still
-    /// carries information, so it applies.
+    /// carries information, so it applies. Nor is one with a schema change ever:
+    /// what follows it needs the change.
+    ///
+    /// What a `WITH` feeds a write with is no table it writes: the relations
+    /// made and dropped in the record ([`rows_alone`]). No node has a stamp
+    /// for one, so such a record was never superseded, and an old write went
+    /// over newer rows.
     ///
     /// The tie — two nodes committing at the same hybrid timestamp — is broken
     /// by node id, so both ends of a link reach the same verdict rather than
     /// each keeping its own write.
     pub fn is_superseded(&self, record: &TxnRecord) -> bool {
-        if record.tables.is_empty() {
-            return false;
-        }
-        record
-            .tables
-            .iter()
-            .all(|table| match self.table_stamp(table) {
+        let Some(own) = rows_alone(&record.statements) else { return false };
+        let mut written = record.tables.iter().filter(|table| !own.contains(&table.as_str())).peekable();
+        written.peek().is_some()
+            && written.all(|table| match self.table_stamp(table) {
                 None => false,
                 Some(stamp) => {
                     stamp.hlc > record.commit_hlc
@@ -2120,6 +2159,44 @@ mod tests {
         };
 
         assert!(!replication.is_superseded(&record));
+    }
+
+    /// A write fed by a `WITH` comes with the relation that fed it, which is
+    /// no table of this node: an old one went over newer rows. One that does
+    /// not go with its record, or was there before it, is a schema change.
+    ///
+    /// Mutations: `is_superseded` over every table of the record; `rows_alone`
+    /// without `there`.
+    #[test]
+    fn what_fed_a_write_is_no_table_it_writes() {
+        let replication = configured();
+        replication.stamp_tables(&["t".to_string(), "__cte_w_0_ab".to_string()], 5_000, 1);
+        assert!(replication.table_stamp("__cte_w_0_ab").is_none(), "a stamp nothing will ask for");
+        let of = |statements: &[&str], tables: &[&str], commit_hlc| TxnRecord {
+            origin: 2,
+            seq: 1,
+            commit_hlc,
+            flags: 0,
+            statements: statements.iter().map(|sql| sql.to_string()).collect(),
+            tables: tables.iter().map(|table| table.to_string()).collect(),
+        };
+        let fed = [
+            "CREATE TABLE __cte_w_0_ab (\"id\" INTEGER)",
+            "INSERT INTO __cte_w_0_ab (\"id\") VALUES (1)",
+            "INSERT INTO t (id) SELECT id FROM __cte_w_0_ab",
+            "DROP TABLE __cte_w_0_ab",
+        ];
+        let tables = ["__cte_w_0_ab", "t"];
+        assert!(replication.is_superseded(&of(&fed, &tables, 4_000)));
+        assert!(!replication.is_superseded(&of(&fed, &tables, 6_000)), "the remote write is later");
+        assert!(!replication.is_superseded(&of(&fed, &["__cte_w_0_ab", "t", "u"], 4_000)), "u has no later write");
+        assert!(!replication.is_superseded(&of(&fed[..2], &tables[..1], 4_000)), "it stays behind the record");
+        assert!(!replication.is_superseded(&of(&fed[2..], &tables, 4_000)), "it was there before the record");
+        let with_another = [&fed[..], &["ALTER TABLE t ADD COLUMN c INTEGER"]].concat();
+        assert!(!replication.is_superseded(&of(&with_another, &tables, 4_000)), "a schema change");
+        // A read's alone: no table is written.
+        let read = [fed[0], fed[1], fed[3]];
+        assert!(!replication.is_superseded(&of(&read, &tables[..1], 4_000)));
     }
 
     #[test]
