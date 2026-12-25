@@ -1405,4 +1405,15 @@ async fn lists_are_read_to_their_end() {
     ] {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
+    // What is no unknown name: an alias after a keyword, a word of a clause.
+    for (at, query) in [
+        "SELECT current_user u, id FROM li",
+        "SELECT a FROM li GROUP BY GROUPING SETS ((a), ())",
+        "SELECT (ROW(1, 2)).f1 one",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, &format!("CREATE VIEW ln{at} AS {query}")).await;
+    }
 }
