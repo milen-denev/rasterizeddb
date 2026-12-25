@@ -1594,6 +1594,9 @@ fn scan(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<Fo
     for &(at, mode) in &notes.due {
         let start = name_begins(toks, at);
         let Written::Whole(name, next) = name_written(sql, toks, spans, start) else { continue };
+        if constant_argument(sql, toks, spans, start) {
+            continue;
+        }
         if let Some(known) = found.iter_mut().find(|f| f.start == start && !f.function) {
             (known.name, known.next) = (name, next);
             continue;
@@ -1607,6 +1610,40 @@ fn scan(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<Fo
         found.sort_by_key(|f| f.start);
     }
     found
+}
+
+/// Whether a constant stands at `at` behind a comma among the arguments of a
+/// call or the elements of an array: the next of those, and no relation of
+/// the query before it (`f(1, SELECT v FROM t, 2)`).
+fn constant_argument(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize) -> bool {
+    let value = if toks.get(at) == Some(&Tok::Punct('-')) { at + 1 } else { at };
+    if toks.get(value) != Some(&Tok::Other) || at == 0 || toks[at - 1] != Tok::Punct(',') {
+        return false;
+    }
+    if !matches!(toks.get(value + 1), Some(Tok::Punct(',' | ')' | ']'))) {
+        return false;
+    }
+    // (`1st` is a name to the parsers.)
+    let text = &sql[spans[value].clone()];
+    if text.starts_with(|c: char| c.is_ascii_digit()) && text.replace('_', "").parse::<f64>().is_err() {
+        return false;
+    }
+    let mut depth = 0usize;
+    for i in (0..at).rev() {
+        match toks[i] {
+            Tok::Punct(')' | ']') => depth += 1,
+            Tok::Punct('(' | '[') if depth > 0 => depth -= 1,
+            Tok::Punct('[') => return true,
+            Tok::Punct('(') => {
+                return match i.checked_sub(1).map(|p| &toks[p]) {
+                    Some(name @ Tok::Word { quoted, .. }) => *quoted || !NOT_A_CALL.iter().any(|kw| is_kw(name, kw)),
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The first token of the name due at `at`, past `ONLY` and `LATERAL`.
@@ -1733,7 +1770,7 @@ pub(crate) fn called_in_lists(sql: &str) -> Result<Vec<Called>, String> {
         .due
         .iter()
         .map(|&(at, _)| name_begins(&toks, at))
-        .find(|&start| matches!(name_written(sql, &toks, &spans, start), Written::Odd));
+        .find(|&start| matches!(name_written(sql, &toks, &spans, start), Written::Odd) && !constant_argument(sql, &toks, &spans, start));
     if let Some(start) = odd {
         let near: String = sql[spans[start].start..].chars().take_while(|c| !c.is_whitespace()).take(40).collect();
         return Err(format!("syntax error at or near \"{near}\""));
@@ -2114,7 +2151,8 @@ fn list_from(
     due: &mut Vec<(usize, TableMode)>,
 ) -> usize {
     let end = relation_list(toks, i, mode, out, due);
-    if toks.get(end) == Some(&Tok::Punct('(')) {
+    // (Those after `u AS`, of a window list left in the text, hold no list.)
+    if toks.get(end) == Some(&Tok::Punct('(')) && !(end > i && is_any(toks, end - 1, &["AS"])) {
         *item_paren = Some(end);
     }
     end
@@ -2405,6 +2443,8 @@ mod tests {
         for sql in [
             "SELECT f(1, SELECT v FROM t LIMIT 1)",
             "SELECT f(1, SELECT v FROM t, 2)",
+            "SELECT f(1, SELECT v FROM t, 'a', -1, 1.5e3, $1, 2)",
+            "SELECT f(ARRAY[SELECT v FROM t, 2])",
             "SELECT f(1, 2, WITH x AS (SELECT 1) SELECT v FROM t)",
             "SELECT f(1, TABLE t)",
             "SELECT \"f\"(1, TABLE t)",
@@ -2422,6 +2462,11 @@ mod tests {
         ] {
             assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
         }
+        // A name to the parsers, and what stands in the query's own list.
+        assert_eq!(set("SELECT f(1, SELECT v FROM t, 1st)"), s(&[("1st", AS), ("t", AS)]));
+        assert_eq!(set("SELECT f((SELECT v FROM t, 2))"), s(&[("2", AS), ("t", AS)]));
+        assert!(called_in_lists("SELECT f(1, SELECT v FROM t, 'a', $1)").is_ok());
+        assert!(called_in_lists("SELECT f(1, SELECT v FROM t, 'a'.u)").is_err());
         // No query: `FROM` is the call's own word there.
         for sql in [
             "SELECT f(1, substring(a FROM b)), trim(both FROM c) FROM t",
