@@ -532,7 +532,11 @@ fn alter(
                 .map_err(|e| format!("42601: {e}"))?;
             // A path or a bucket of the server's: the operator's to name.
             // Added again by the operator, one recorded before is approved.
-            let mark = crate::server_names::record_mark(current.id)?;
+            // (Without a tenancy policy, one it has already names nothing new.)
+            let mark = match !crate::server_names::tenancy() && current.anchors.contains(&sink) {
+                true => String::new(),
+                false => crate::server_names::record_mark(current.id)?,
+            };
             (format!("v1\nanchor {sink}\n{mark}"), format!("anchor {sink} added"))
         }
         _ => {

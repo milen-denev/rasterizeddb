@@ -954,7 +954,7 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
             // Under a tenancy policy naming a provider is the operator's,
             // and so is opening one it has not approved: this statement, run
             // by the operator, approves it.
-            if at(4) == "TO" || !server_names::provider_approved(&policy, &old_uri) {
+            if server_names::tenancy() && (at(4) == "TO" || !server_names::provider_approved(&policy, &old_uri)) {
                 server_names::may_name()?;
             }
             let approves = server_names::tenancy() && server_names::asker() == server_names::Asker::Operator;
@@ -962,6 +962,10 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
                 "TO" => quoted(w.get(5), "a key provider")?,
                 _ => old_uri.clone(),
             };
+            // Without one the vault's owner may name the provider it has.
+            if new_uri != old_uri {
+                server_names::may_name()?;
+            }
             // The policy keeps it on a line of its own: a line break in it
             // would write other lines there.
             if new_uri.is_empty() || new_uri.chars().any(|c| c.is_whitespace() || c.is_control()) {

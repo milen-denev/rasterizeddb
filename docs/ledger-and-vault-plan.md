@@ -70,6 +70,11 @@ VERIFY LEDGER [payments] [FULL | SINCE <seq>];
 ACKNOWLEDGE LEDGER ROLLBACK '<reason>';
 ```
 
+Naming an anchor, here or with `ADD ANCHOR`, and a vault's key provider
+(§4.2, `ROTATE KEY TO` included) needs a superuser: each is a path, a
+variable, a library or a host of the server's. Under a tenancy policy it is
+the operator's.
+
 The same statements reach the pgwire, MySQL and TDS front ends through the
 rewrite layer. Hidden columns: `__ledger_rid` (stable per-table id),
 `__ledger_ts` (trusted insert time), `__ledger_salt`.

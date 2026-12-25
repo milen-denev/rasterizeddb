@@ -277,10 +277,12 @@ impl LedgerHooks for LedgerGuard {
         // Under a tenancy policy a sink or a provider is the operator's to
         // name (`crate::server_names`): refused before anything named is
         // looked at. Applied from another server, it is recorded unmarked
-        // and nothing is done with it here.
+        // and nothing is done with it here. Without one it is a superuser's.
         let mut opens = true;
         let named: Vec<String> = policy.anchors.iter().chain(policy.key_provider.iter()).cloned().collect();
-        if !named.is_empty() && crate::server_names::tenancy() {
+        if !named.is_empty() && !crate::server_names::tenancy() {
+            crate::server_names::may_name()?;
+        } else if !named.is_empty() {
             match crate::server_names::asker() {
                 crate::server_names::Asker::Operator => policy.vouched = named,
                 crate::server_names::Asker::Customer => return Err(crate::server_names::REFUSED.to_string()),
