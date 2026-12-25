@@ -8,8 +8,9 @@
 //!
 //! - the word itself, unquoted and unqualified: one PostgreSQL 18 reserves
 //!   entirely, or a type or construct no function can be called by
-//!   ([`KEYWORDS`]). `left`, `right`, `like` and the others that may name a
-//!   function are not among them.
+//!   ([`KEYWORDS`]), but where its syntax cannot stand
+//!   (`Sites::may_be_called`). `left`, `right`, `like` and the others that
+//!   may name a function are not among them.
 //! - its place, quoted or not: the name before a column list (`INSERT INTO
 //!   t (`, an alias's `AS a (x, y)`, a `WITH` query's), a type with a
 //!   modifier, or a word that is syntax there (`ON CONFLICT (`, `SET (`).
@@ -36,6 +37,14 @@ const KEYWORDS: [&str; 107] = [
 fn is_keyword(word: &str) -> bool {
     KEYWORDS.binary_search(&word).is_ok()
 }
+
+/// Reserved words no grammar writes before a parenthesis: there one is a call
+/// of a function that has the name, which this engine lets one have.
+/// (`NULL` is not one: `ON DELETE SET NULL (a)`.)
+const NEVER_BEFORE_ONE: [&str; 14] = [
+    "asc", "collate", "constraint", "create", "deferrable", "desc", "end", "false", "foreign", "grant", "initially", "primary",
+    "true", "window",
+];
 
 /// Words PostgreSQL does not reserve that an expression, a routine or a
 /// frame follows: one of these before a name does not make it an alias.
@@ -141,10 +150,19 @@ impl<'a> Sites<'a> {
         }
         let bare = first == name && self.tokens[name].kind == Kind::Word;
         let word = if bare { self.word(name) } else { String::new() };
-        if bare && is_keyword(&word) {
+        if bare && is_keyword(&word) && !self.may_be_called(name, &word) {
             return true;
         }
         self.is_named(first, name) || (bare && self.is_syntax(name, &word))
+    }
+
+    /// Whether the reserved `word` at `at` names a function there all the
+    /// same. (`TRIM(BOTH (a) FROM b)` is the one place of those three.)
+    fn may_be_called(&self, at: usize, word: &str) -> bool {
+        match word {
+            "both" | "leading" | "trailing" => !(at > 0 && self.is_mark(at - 1, b'(') && self.before(at - 1, 1) == "trim"),
+            _ => NEVER_BEFORE_ONE.contains(&word),
+        }
     }
 
     fn is_mark(&self, at: usize, mark: u8) -> bool {
@@ -391,6 +409,11 @@ mod tests {
         assert!(no_call("SELECT count(*) FROM t WHERE EXISTS (SELECT 1)", "EXISTS"));
         assert!(!no_call("SELECT \"in\"(1)", "\"in\""));
         assert!(!no_call("SELECT public.table(1)", "public.table"));
+        // Words no syntax has there.
+        assert!(!no_call("SELECT * FROM both(1)", "both"));
+        assert!(!no_call("SELECT desc(1), a FROM t", "desc"));
+        assert!(no_call("SELECT trim(both ('x') FROM a)", "both"));
+        assert!(no_call("SELECT TRIM( TRAILING ('x') FROM a)", "TRAILING"));
         for sql in ["SELECT left(a, 1)", "SELECT 1 + left(a, 1)", "SELECT a FROM t WHERE left(a, 1) = 'x'"] {
             assert!(!no_call(sql, "left"), "{sql}");
         }
