@@ -91,6 +91,12 @@ pub(crate) fn refuse_nesting(sql: &str) -> Option<(&'static str, String)> {
     crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), STATEMENTS, skip)
 }
 
+/// Where the line that `i` is in ends: a carriage return alone ends one too
+/// (T-SQL's reference on `--` comments).
+fn line_end(sql: &[u8], i: usize) -> usize {
+    sql[i..].iter().position(|b| matches!(b, b'\n' | b'\r')).map_or(sql.len(), |p| i + p)
+}
+
 /// The end of the comment, string or quoted name (`[it's]` too) that opens
 /// at `i`, as [`lex`] reads them, or of the variable or temporary table
 /// (`@id`, `##t`) that does; `None` when none does. One that is not closed
@@ -100,6 +106,7 @@ pub(crate) fn skip(sql: &[u8], i: usize) -> Option<usize> {
         b'[' => b']',
         quote @ (b'\'' | b'"') => quote,
         b'@' | b'#' => return Some(i + sql[i..].iter().take_while(|b| is_word_byte(**b)).count()),
+        b'-' if sql.get(i + 1) == Some(&b'-') => return Some(line_end(sql, i)),
         _ => return crate::core::sql_scan::skip_comment(sql, i),
     };
     let mut j = i + 1;
@@ -130,9 +137,7 @@ pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
         if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
+            i = line_end(b, i);
             space = true;
             continue;
         }
@@ -345,6 +350,8 @@ mod tests {
             assert_eq!(skip(whole.as_bytes(), 0), Some(whole.len()), "{whole}");
         }
         assert_eq!(skip(b"a[1]", 0), None);
+        assert_eq!(skip(b"- 1", 0), None);
+        assert_eq!(skip(b"-- it's\r1", 0), Some(7));
         let rows = ", (1, '2026-12-23 10:11:12')".repeat(2000);
         let text = format!("INSERT INTO [it's] VALUES (0, ''){rows}");
         assert!(refuse_nesting(&text).is_none());
@@ -373,6 +380,17 @@ mod tests {
         }
         let t = toks("? ሀ");
         assert_eq!(t.last(), Some(&Tok::Word("ሀ".to_string())));
+    }
+
+    #[test]
+    fn a_comment_ends_with_its_line_and_has_to_be_closed() {
+        let one_two = vec![Tok::Num("1".into()), Tok::Num("2".into())];
+        for text in ["1 -- 3\r2", "1 -- 3\r\n2", "1 -- 3\n2 -- 3", "1 /* 3 /* -- */ 3 */ 2"] {
+            assert_eq!(toks(text), one_two, "{text:?}");
+        }
+        for text in ["1 /* 2", "1 /* 2 /* 3 */", "/*", "1 /* 2 *"] {
+            assert!(lex(text).is_err(), "{text:?}");
+        }
     }
 
     #[test]
