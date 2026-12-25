@@ -158,6 +158,50 @@ async fn a_creator_owns_its_tables_whatever_their_names() {
     assert!(!rows.iter().any(|r| r.relation == "Other_0x20_Name" || r.relation == "Weird_0x20_Name"), "{rows:?}");
 }
 
+/// The tables a front end keeps for itself are made and written by its own
+/// statements for any role, whoever's came first, and by no role's own text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_front_ends_own_tables_are_no_roles() {
+    use crate::core::rql::privileges::{self, AclRow};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    let table = "__rdb_routines";
+    let writes = [
+        format!("CREATE TABLE IF NOT EXISTS {table} (name text PRIMARY KEY, definition text NOT NULL)"),
+        format!("INSERT INTO {table} (name, definition) VALUES ('p', 'a')"),
+        format!("UPDATE {table} SET definition = 'b' WHERE name = 'p'"),
+        format!("DELETE FROM {table} WHERE name = 'p'"),
+    ];
+    for role in ["alice", "bob"] {
+        act_as(&mut s, Some(role));
+        s.state.system_statement = true;
+        for sql in &writes {
+            ok(&db, &mut s, sql).await;
+        }
+        s.state.system_statement = false;
+        for sql in &writes {
+            refused(&db, &mut s, sql).await;
+        }
+        refused(&db, &mut s, &format!("SELECT * FROM /* */ {table}")).await;
+        refused(&db, &mut s, "CREATE TABLE mine (id INT)").await;
+        let rows = privileges::load(&db, None).await.unwrap();
+        if role == "alice" {
+            assert_eq!(privileges::owner_of(&rows, table), None, "{rows:?}");
+            // As an earlier release left it.
+            let owner = AclRow {
+                relation: table.to_string(),
+                grantee: "alice".to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: "alice".to_string(),
+                grantable: false,
+            };
+            privileges::put(&db, &owner, None).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_drop_role_refuses_while_it_owns_a_function() {
     let db = db().await;

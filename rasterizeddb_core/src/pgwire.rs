@@ -12732,8 +12732,9 @@ where
     // forgotten by then.
     let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
     state.names_resolved = resolved;
-    // A relation this statement creates is owned by its creator.
-    let mut creating = if state.view_internal {
+    // A relation this statement creates is owned by its creator; one a front
+    // end makes for itself is no role's.
+    let mut creating = if state.view_internal || state.system_statement {
         None
     } else {
         privilege_statements::about_to_create(database, state, stmt).await

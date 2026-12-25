@@ -1000,8 +1000,9 @@ async fn check_run(database: &Arc<Database>, state: &SessionState, stmt: &str, r
     }
     // What another front end reads for itself, never a client's text: what it
     // moves an AUTO_INCREMENT counter past is not told to a login that may
-    // not read the column.
-    if state.system_statement && crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "SELECT") {
+    // not read the column. Nor is CREATE on the schema asked for the tables it
+    // keeps for itself.
+    if state.system_statement && ["SELECT", "CREATE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), w)) {
         return None;
     }
     // What this session made for itself is its own, though the catalogue has
@@ -1263,7 +1264,9 @@ pub(super) async fn check_parts(
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    if state.principal.may_administer() || state.view_internal {
+    // (A front end makes its own tables for whoever needs them first: what is
+    // recorded there was asked for with the statement it is recorded of.)
+    if state.principal.may_administer() || state.view_internal || state.system_statement {
         return None;
     }
     if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
@@ -2011,6 +2014,11 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
     }
 }
 
+/// The tables the MySQL and SQL Server front ends keep for every role, written
+/// by their own statements alone (`PgBridge::system_query`). Releases before
+/// 1.2.10 recorded the role whose statement came first as the owner.
+const FRONT_ENDS_OWN: [&str; 4] = ["__rdb_routines", "__rdb_mysql_on_update", "__rdb_mysql_names", "__rdb_tds_names"];
+
 /// Whether `name` is a relation the engine keeps for itself and names in the
 /// statements it writes: a catalogue, which the catalogue guard keeps clients
 /// off, or a statement's own temporary. A table a client made under such a
@@ -2018,7 +2026,7 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
 /// which is every session's (`mssql::conn`, `temp_name`), and one an earlier
 /// release made (`privileges::open_to_all`).
 pub(crate) fn not_asked(rows: &[AclRow], name: &str) -> bool {
-    if name.starts_with("__rdb_tmp_tds_global_") || privileges::open_to_all(rows, name) {
+    if name.starts_with("__rdb_tmp_tds_global_") || FRONT_ENDS_OWN.contains(&name) || privileges::open_to_all(rows, name) {
         return true;
     }
     ["__rdb_", crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::rql::catalog_views::TEMP_PREFIX]
