@@ -9186,6 +9186,27 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
                 return Some(crate::core::processor::concurrent_processor::pg_float_cmp(x, y));
             }
         }
+        // A quoted literal takes the other side's type, on whichever side it
+        // stands. Only the one on the right did: `'2026-02-01' = d` was
+        // false in a select list or a CASE where `d = '2026-02-01'` was
+        // true, and so it was between constants (`$1 = CURRENT_DATE`).
+        if at != bt {
+            let textual =
+                |t: &DbType| matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::UNKNOWN | DbType::NULL);
+            let read_as = |literal: &Value, target: &DbType| match coerce_to(literal.clone(), target) {
+                value if value.db_type().is_some_and(|t| *t != DbType::STRING) => Some(value),
+                _ => None,
+            };
+            if *at == DbType::STRING && !textual(bt) {
+                if let Some(a) = read_as(a, bt) {
+                    return compare_total(&a, b);
+                }
+            } else if *bt == DbType::STRING && !textual(at) {
+                if let Some(b) = read_as(b, at) {
+                    return compare_total(a, &b);
+                }
+            }
+        }
     }
     compare_total(a, b)
 }

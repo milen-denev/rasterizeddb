@@ -2192,3 +2192,19 @@ async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
         "{sql}"
     );
 }
+
+/// A quoted literal is read as the other side's type, whichever side of the
+/// comparison it stands on.
+#[tokio::test]
+async fn a_quoted_literal_on_the_left_takes_the_others_type() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE ql_t (id INT PRIMARY KEY, d DATE, n INT, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ql_t VALUES (1, '2026-02-01', 10, 'a')").await;
+    let sql = "SELECT CASE WHEN '2026-02-01' = d THEN 'y' ELSE 'n' END, \
+               CASE WHEN d = '2026-02-01' THEN 'y' ELSE 'n' END, \
+               CASE WHEN '9' < n THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'a' = s THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'b' = s THEN 'y' ELSE 'n' END FROM ql_t";
+    assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("y"), Some("y"), Some("y"), Some("y"), Some("n")])], "{sql}");
+}
