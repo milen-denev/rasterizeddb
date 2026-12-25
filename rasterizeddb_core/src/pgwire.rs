@@ -12450,6 +12450,10 @@ where
                     // A block's DDL gives its ACCESS EXCLUSIVE back at its
                     // end (finding L5): see `executor::BlockDdl`.
                     let ddl = crate::core::rql::executor::BlockDdl::begin(database, root, stmt);
+                    // What ends it before it is run (the wait for its lock)
+                    // is in the statement log too.
+                    let began = ddl.is_some().then(std::time::Instant::now);
+                    let mut reached = false;
                     // A block's CREATE TABLE and ALTER TABLE roll back with it
                     // (`database::block_ddl`): its tables kept aside first,
                     // under the lock the statement takes, which the block
@@ -12548,6 +12552,7 @@ where
                                     t.ddl_mark = Some(mark);
                                 }
                             }
+                            reached = true;
                             let result = execute_recorded_inner(
                                 database,
                                 state,
@@ -12570,6 +12575,13 @@ where
                         }),
                     )
                     .await;
+                    if let Some(began) = began
+                        && !reached
+                        && state.statement_failed
+                        && let Some(message) = &state.statement_error
+                    {
+                        note_unrun(state, began, stmt, message);
+                    }
                     if let Some(ddl) = ddl
                         && !transactional
                     {

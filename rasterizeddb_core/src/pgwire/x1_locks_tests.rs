@@ -237,3 +237,33 @@ async fn a_view_whose_owner_is_held_counts_each_bucket_once_after_a_start() {
         assert_eq!(column(&ok(&db, &mut s, &format!("SELECT sum(c) FROM {view}")).await), ["8"], "{view}");
     }
 }
+
+/// A schema change in a block that is ended while it waits for its table is
+/// in the statement log, as one outside a block is.
+///
+/// Mutation: only what reaches the statement's own run is recorded.
+#[cfg(feature = "query_stats")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_change_that_waits_too_long_is_in_the_statement_log() {
+    // The statement log is the process's: no test that empties it runs now.
+    let _log = crate::core::query_stats::TEST_SERIAL.lock();
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "create table x1_logged(id int primary key)").await;
+    ok(&db, &mut a, "begin").await;
+    ok(&db, &mut a, "insert into x1_logged values (1)").await;
+    for (limit, expected) in [("statement_timeout", "57014"), ("lock_timeout", "55P03")] {
+        ok(&db, &mut b, &format!("set {limit} = '100ms'")).await;
+        for (n, block) in ["begin", "select 1"].into_iter().enumerate() {
+            ok(&db, &mut b, block).await;
+            let change = format!("alter table x1_logged add column {limit}_{n} int");
+            assert_eq!(code(&q(&db, &mut b, &change).await), expected, "{change}");
+            let kept: Vec<_> = crate::core::query_stats::recent(usize::MAX).into_iter().filter(|r| r.sql == change).collect();
+            ok(&db, &mut b, "rollback").await;
+            assert_eq!(kept.len(), 1, "{change}: listed {} times", kept.len());
+            assert!(kept[0].error.is_some(), "{change}");
+        }
+        ok(&db, &mut b, &format!("set {limit} = 0")).await;
+    }
+    ok(&db, &mut a, "rollback").await;
+}

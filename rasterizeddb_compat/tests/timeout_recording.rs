@@ -66,52 +66,64 @@ async fn a_timed_out_statement_is_recorded_as_one() {
     // A predicate nothing indexes, over every row: the shape the scan cannot
     // shortcut, and the one a timeout exists to stop.
     // Sent as a simple query: prepared, its time could run out while it is
-    // described, before it read a row (listed too, with nothing scanned).
-    let killed = sqlx::raw_sql(AssertSqlSafe("SELECT id FROM readings WHERE value > 0 AND sensor > 0"))
-        .fetch_all(&mut *conn)
-        .await;
-
-    let Err(error) = killed else {
-        // The machine outran a one-millisecond budget over 120k rows. Nothing
-        // is asserted about the recording in that case, but the test says so
-        // rather than passing quietly on a condition it did not test.
-        panic!(
-            "the scan finished inside 1ms, so the timeout never tripped and this test checked \
-             nothing; raise ROWS if this is now normal on this hardware"
+    // described, before it read a row (listed too, with nothing scanned). On a
+    // busy machine the time of a simple one can run out before its scan
+    // begins as well, so it is asked until one was cut off in its scan.
+    let mut killed = 0;
+    let mut most_scanned = 0;
+    for turn in 1..=50 {
+        let sql = format!("SELECT id FROM readings WHERE value > {turn} AND sensor > 0");
+        let Err(error) = sqlx::raw_sql(AssertSqlSafe(sql.clone())).fetch_all(&mut *conn).await else {
+            continue;
+        };
+        killed += 1;
+        let message = error.to_string();
+        assert!(
+            message.contains("57014") || message.to_lowercase().contains("cancel")
+                || message.to_lowercase().contains("timeout"),
+            "a timeout should report itself as one, got: {}",
+            message
         );
-    };
-    let message = error.to_string();
+
+        conn.execute(sqlx::raw_sql(AssertSqlSafe("SET statement_timeout = 0")))
+            .await
+            .expect("reset");
+        let recorded = sqlx::query(AssertSqlSafe("SHOW QUERIES 20"))
+            .fetch_all(&mut *conn)
+            .await
+            .expect("the log is readable");
+        conn.execute(sqlx::raw_sql(AssertSqlSafe("SET statement_timeout = '1ms'")))
+            .await
+            .expect("set");
+        let entry = recorded
+            .iter()
+            .find(|r| r.get::<String, _>("statement") == sql)
+            .expect("the statement that was killed is in the log");
+
+        // The whole point: a cancelled statement is a failure, not an empty result.
+        assert_eq!(
+            entry.get::<String, _>("status"),
+            "error",
+            "a cancelled scan recorded as `ok` is indistinguishable from one that matched nothing"
+        );
+        assert!(!entry.get::<String, _>("error").is_empty(), "the reason is kept");
+        assert_eq!(entry.get::<i64, _>("rows"), 0, "nothing was returned");
+        most_scanned = entry.get::<i64, _>("rows_scanned");
+        if most_scanned > 0 {
+            break;
+        }
+    }
+    // The machine may outrun a one-millisecond budget. Nothing is asserted
+    // about the recording in that case, but the test says so rather than
+    // passing quietly on a condition it did not test.
     assert!(
-        message.contains("57014") || message.to_lowercase().contains("cancel")
-            || message.to_lowercase().contains("timeout"),
-        "a timeout should report itself as one, got: {}",
-        message
+        killed > 0,
+        "each scan finished inside 1ms, so the timeout never tripped and this test checked \
+         nothing; raise ROWS if this is now normal on this hardware"
     );
-
-    conn.execute(sqlx::raw_sql(AssertSqlSafe("SET statement_timeout = 0")))
-        .await
-        .expect("reset");
-
-    let recorded = sqlx::query(AssertSqlSafe("SHOW QUERIES 20"))
-        .fetch_all(&mut *conn)
-        .await
-        .expect("the log is readable");
-    let entry = recorded
-        .iter()
-        .find(|r| r.get::<String, _>("statement").contains("sensor > 0"))
-        .expect("the statement that was killed is in the log");
-
-    // The whole point: a cancelled statement is a failure, not an empty result.
-    assert_eq!(
-        entry.get::<String, _>("status"),
-        "error",
-        "a cancelled scan recorded as `ok` is indistinguishable from one that matched nothing"
-    );
-    assert!(!entry.get::<String, _>("error").is_empty(), "the reason is kept");
-    assert_eq!(entry.get::<i64, _>("rows"), 0, "nothing was returned");
     // And how far it got, which is the reason to look at this row at all.
     assert!(
-        entry.get::<i64, _>("rows_scanned") > 0,
+        most_scanned > 0,
         "a statement cut off mid-scan should report what it had already read"
     );
 }
