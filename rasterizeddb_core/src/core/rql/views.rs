@@ -923,7 +923,7 @@ pub async fn expand(
             }
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        // The words of the queries put in.
+        // The relations read by the queries put in.
         let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
@@ -966,7 +966,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    brought.extend(crate::core::rql::lock_set::named_words(query).into_iter().map(|w| w.name.to_lowercase()));
+                    brought.extend(crate::core::rql::call_scope::relations_of(std::iter::once(query.as_str())).into_iter().map(|name| name.to_lowercase()));
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

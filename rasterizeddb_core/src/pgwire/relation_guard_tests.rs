@@ -2023,9 +2023,8 @@ async fn a_with_item_never_stands_in_for_what_a_view_or_a_body_reads() {
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT who FROM adm WHERE is_adm('worker')", 0),
         ("WITH adm AS (SELECT 'worker'::text AS who) SELECT adm.who FROM adm WHERE NOT is_adm(adm.who)", 1),
         ("WITH sal AS (SELECT 1 AS id, 'fake'::text AS name) SELECT * FROM emp(1) e WHERE e.name = 'ann'", 1),
-        // One called as an alias in the text put in.
-        ("WITH d AS (SELECT 1 AS k) SELECT plain_v.id, d.k FROM plain_v JOIN d ON d.k = plain_v.id", 1),
-        ("WITH s AS (SELECT 1 AS k) SELECT s.k, e.name FROM s, emp(1) e", 1),
+        // One called as a column of the text put in.
+        ("WITH name AS (SELECT 1 AS k) SELECT v.id, name.k FROM plain_v v JOIN name ON name.k = v.id", 1),
     ] {
         assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
     }

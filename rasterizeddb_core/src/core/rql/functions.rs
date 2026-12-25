@@ -1574,7 +1574,7 @@ async fn inline_marked(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        // The words of the bodies put in.
+        // The relations read by the bodies put in.
         let mut brought: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut scope: Option<Scope<'_>> = None;
         for (call, mark) in &calls {
@@ -1630,7 +1630,7 @@ async fn inline_marked(
             if routine.language != crate::core::js::LANGUAGE
                 && let Some(body) = query_put_in(routine)
             {
-                brought.extend(crate::core::rql::lock_set::named_words(&body).into_iter().map(|w| w.name.to_lowercase()));
+                brought.extend(call_scope::relations_of(std::iter::once(body.as_str())).into_iter().map(|name| name.to_lowercase()));
             }
             let from = from_items.iter().find(|(start, _)| *start == call.span.start);
             let text_for = match from {
