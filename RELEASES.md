@@ -172,6 +172,7 @@ This release keeps the databases of different customers on one server further ap
 - `FOR UPDATE` and its kin over an outer join are refused exactly where PostgreSQL refuses them. A condition a row of NULLs passes (`WHERE a.v = 7`, `b.id = 1 OR b.id IS NULL`, `coalesce(b.w, 1) = 5`) let the clause through, and one written another way (`NOT (a.v = 7 OR b.id IS NULL)`) was refused.
 - `SELECT … FROM a JOIN b USING (id) … FOR UPDATE` and one over a `NATURAL` join lock their rows; they were refused as a syntax error.
 - A field of a row that a set operation or a recursive `WITH` gives, `(q.r).f1` over `SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')`, is read; it was refused with "function '' is not supported yet".
+- The `HAVING` of a join may read a case-insensitive column anywhere (`HAVING a.n = 'B'`, `HAVING count(a.n) > 1`, `HAVING bool_or(a.n = 'B')`); it was refused outside `min`, `max` and their like. `(array_agg(n))[1] = 'b'` over such a column compares under its collation, where it compared the bytes, and `SELECT DISTINCT ON (t COLLATE c) t COLLATE c` is answered.
 
 ### Functions a table calls
 

@@ -8823,6 +8823,9 @@ async fn describe_query_text(
             catalog = unquoted;
         }
     }
+    if let Some(text) = crate::core::rql::collation_given::elements_compared(&catalog, database) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::sql_scan::having_without_group(&catalog) {
         catalog = text;
     }
@@ -14500,6 +14503,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `(SELECT cu.id)`: a subquery with no FROM, as its value
     // (`rql::from_less_values`).
     if let Some(text) = crate::core::rql::from_less_values::rewrite_in(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `HAVING (array_agg(n))[1] = 'b'` over a case-insensitive `n`.
+    if let Some(text) = crate::core::rql::collation_given::elements_compared(&stmt, database) {
         stmt = Cow::Owned(text);
     }
     // `SELECT 'a', 'b' FROM t WHERE … HAVING count(*) = 0`: the HAVING over

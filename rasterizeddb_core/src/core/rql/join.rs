@@ -7833,7 +7833,7 @@ fn build_post_join_filter(
 /// Deliberately generous: a keyword or a function name may come back, and the
 /// caller discards whatever does not resolve to a column. Anything inside a
 /// string literal is skipped, so `WHERE status = 'a.b'` names nothing.
-fn column_references(text: &str) -> Vec<String> {
+pub(crate) fn column_references(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;

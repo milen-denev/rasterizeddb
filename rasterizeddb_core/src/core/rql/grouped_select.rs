@@ -381,19 +381,23 @@ fn lists_the_keys(body: &str, items: &[Item]) -> bool {
 }
 
 /// Whether the `HAVING` `condition` of `query` has an aggregate whose result
-/// has a nondeterministic collation. As a column of the groups' table it is
-/// compared under it.
+/// has a nondeterministic collation, or, over a join, names a column that has
+/// one. As a column of the groups' table it is compared under it.
 fn aggregates_a_collated_text(query: &str, condition: &str, database: &Database) -> bool {
     let texts: Vec<&str> = super::lexer_query::find_aggregate_calls(condition)
         .into_iter()
         .filter_map(|(start, end)| super::cte::aggregated_text(&condition[start..end]))
         .collect();
-    if texts.is_empty() {
+    // (The words of a `FROM` list with one item.)
+    let from = find_keyword(query, "FROM", 0).map_or("", |at| &query[at..]);
+    let joins = from.contains(',') || find_keyword(from, "JOIN", 0).is_some();
+    if texts.is_empty() && !joins {
         return false;
     }
     let read = super::collation_given::fields_read(query, database);
     let relations: Vec<(&str, &[SchemaField])> = read.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
-    texts.iter().any(|text| super::join::strength_over(text, &relations).is_some())
+    let collated = |text: &str| super::join::strength_over(text, &relations).is_some();
+    texts.iter().any(|text| collated(text)) || read.len() > 1 && super::join::column_references(condition).iter().any(|name| collated(name))
 }
 
 /// [`having_as_filter`] of the one query `sql`.

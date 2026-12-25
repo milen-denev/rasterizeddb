@@ -81,7 +81,10 @@ A `UNION`/`INTERSECT`/`EXCEPT` branch of `*` beside a derived table
 over such a column (name the columns), a `CHECK` reading one, a partitioned
 table with one, a foreign key whose action would write the child's key
 (`SET NULL`, `SET DEFAULT`, `ON UPDATE CASCADE`), `ALTER COLUMN TYPE` to a
-type that is not text, and giving an existing column one by `ALTER TABLE`.
+type that is not text, giving an existing column one by `ALTER TABLE`, and
+`= ANY (…)` with text made of one, or of an array made of one, in a join's
+`ON` (`a.n || '' = ANY (b.arr)`; the condition in the `WHERE` of a comma join
+of the plain column is answered).
 A regular expression or `SIMILAR TO` over one is refused as PostgreSQL
 refuses it. Comparing columns of two different nondeterministic
 collations is `42P22`. A join of such a column with one compared by its bytes
@@ -98,7 +101,8 @@ a concatenation (`name || '!' = 'BOB!'`) and `COALESCE`, `NULLIF`,
 or `<> ALL` over an array (the array's elements are keyed too), and since 1.2.10
 `array_remove`, `array_replace`, `array_position`, a window's `ORDER BY` and
 `PARTITION BY`, a
-`GROUP BY`, a `DISTINCT` and a `count(DISTINCT …)` of such text; an explicit
+`GROUP BY`, a `DISTINCT`, a `count(DISTINCT …)` of such text and an element
+of an `array_agg` of it (`(array_agg(n))[1] = 'b'`); an explicit
 `COLLATE "C"` compares by the bytes.
 
 `strpos`, `position`, `replace`, `split_part` and `string_to_array` find

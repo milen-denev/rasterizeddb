@@ -516,3 +516,34 @@ async fn a_field_of_a_row_of_a_set_operation() {
     )
     .await;
 }
+
+/// A case-insensitive column in the `HAVING` of a join, an element of an array
+/// of its values, and a collation given in a `DISTINCT ON`.
+#[tokio::test]
+async fn a_case_insensitive_text_in_groups_of_a_join() {
+    let (db, mut s) = with_tables().await;
+    for sql in [
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE ca (id int PRIMARY KEY, n text COLLATE ci, g int)",
+        "INSERT INTO ca VALUES (1, 'A', 1), (2, 'a', 1), (3, 'b', 2), (4, 'B', 2), (5, 'c', 3), (6, NULL, 3)",
+        "CREATE TABLE cb (id int PRIMARY KEY, t text)",
+        "INSERT INTO cb VALUES (1, 'a'), (2, 'b'), (3, 'B')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT g FROM ca GROUP BY g HAVING (array_agg(n ORDER BY id))[1] = 'B' ORDER BY 1", &["2"]),
+            ("SELECT g, (array_agg(n ORDER BY id))[1] = 'B' FROM ca GROUP BY g ORDER BY 1", &["1,f", "2,t", "3,f"]),
+            ("SELECT lower(a.n) FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.n HAVING a.n = 'B'", &["b"]),
+            ("SELECT lower(a.n) FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.n HAVING count(a.n) > 1 ORDER BY 1", &["a", "b"]),
+            ("SELECT a.g FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.g HAVING bool_or(a.n = 'B') ORDER BY 1", &["2"]),
+            ("SELECT a.g FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.g HAVING count(DISTINCT a.n) = 1 ORDER BY 1", &["1", "2", "3"]),
+            ("SELECT a.g FROM ca a JOIN cb b ON a.g = b.id GROUP BY a.g HAVING max(a.n) = 'B' ORDER BY 1", &["2"]),
+            ("SELECT DISTINCT ON (t COLLATE ci) t COLLATE ci, id FROM cb ORDER BY t COLLATE ci, id", &["a,1", "b,2"]),
+        ],
+    )
+    .await;
+}
