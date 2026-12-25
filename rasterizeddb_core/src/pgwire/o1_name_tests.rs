@@ -222,6 +222,45 @@ async fn a_function_is_told_wherever_it_is_called() {
     .await;
 }
 
+/// In what a write sets, in its condition and in what it gives back, with no
+/// type of a client's in the database and in one with an enum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_in_a_write() {
+    let columnar = if cfg!(feature = "columnar") { " using columnar" } else { "" };
+    let column_only = if cfg!(feature = "columnar") { " using column_only" } else { "" };
+    for with_an_enum in [false, true] {
+        for (t, kind) in [("sh", ""), ("sc", columnar), ("so", column_only), ("sp", " partition by range (a)"), ("st", "")] {
+            let made = format!("create {}table {t}(a int, b text){kind}", if t == "st" { "temp " } else { "" });
+            let sql = |text: &str| text.replace("$t", t);
+            let mut cases: Vec<(String, &[&str])> = Vec::new();
+            if with_an_enum {
+                cases.push(("create type mood as enum ('sad', 'ok')".to_string(), &[]));
+                cases.push(("create function sf(mood) returns text language sql immutable as $$select 'mood'$$".to_string(), &[]));
+            }
+            cases.push(("create function sf(int) returns text language sql immutable as $$select 'int'$$".to_string(), &[]));
+            cases.push(("create function sf(text) returns text language sql immutable as $$select 'text'$$".to_string(), &[]));
+            cases.push((made, &[]));
+            if t == "sp" {
+                cases.push(("create table sp1 partition of sp for values from (0) to (100)".to_string(), &[]));
+            }
+            let rest: &[(&str, &[&str])] = &[
+                ("insert into $t values (1, 'x'), (2, 'y'), (3, 'z')", &[]),
+                ("delete from $t where sf(a) = 'text'", &[]),
+                ("select a, b from $t order by a", &["1,x", "2,y", "3,z"]),
+                ("update $t set b = sf(a) || sf(b) where sf(a) = 'int' and a < 3", &[]),
+                ("select a, b from $t order by a", &["1,inttext", "2,inttext", "3,z"]),
+                ("update $t as r set b = sf(r.a + 1) where sf(r.b) = 'text' and r.a = 3", &[]),
+                ("select a, b from $t order by a", &["1,inttext", "2,inttext", "3,int"]),
+                ("delete from $t where sf(a) = 'int' and a > 1 returning sf(a), sf(b)", &["int,text", "int,text"]),
+                ("select a from $t order by a", &["1"]),
+            ];
+            cases.extend(rest.iter().map(|(text, rows)| (sql(text), *rows)));
+            let cases: Vec<(&str, &[&str])> = cases.iter().map(|(text, rows)| (text.as_str(), *rows)).collect();
+            agree(&cases).await;
+        }
+    }
+}
+
 /// One made with the only function of its name, and another made afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_of_the_only_function_stays_with_it() {
