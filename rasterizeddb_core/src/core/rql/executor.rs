@@ -16227,7 +16227,13 @@ impl HeldUpserts {
             None => {}
         }
         let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Batch);
+        // An attempt that meets another writer has written nothing (its table
+        // looks for one first), but it may have put checks off.
+        let held_mark = crate::core::rql::triggers::held_mark();
+        let checks_mark = put_off_mark();
         let response = loop {
+            crate::core::rql::triggers::forget_held(held_mark);
+            forget_put_off(&checks_mark);
             let Some(purpose) = recognize_query_purpose(&sql) else {
                 return Some(ddl_error(&format!("could not parse the rewritten {}", sql_literal(&sql))));
             };
@@ -16788,6 +16794,7 @@ async fn apply_conflict_update(
         Ok(a) => a,
         Err(e) => return ddl_error(&e),
     };
+    let named = predicates.len();
     if let Some(condition) = &spec.where_clause {
         match resolve(condition) {
             Ok(c) => predicates.push(format!("({})", c)),
@@ -16901,6 +16908,15 @@ async fn apply_conflict_update(
     };
     if wrote {
         note_upserted(key_after);
+    } else if response.first() != Some(&3) && database.transactions.has_pinned_snapshot(tx) {
+        // The row is one the transaction's snapshot does not show: 40001, as
+        // in PostgreSQL, where nothing was written and success reported. (One
+        // the `WHERE` declined is seen.)
+        match rows_there(table_name, &predicates[..named].join(" AND "), database, tx).await {
+            Ok(0) => return ddl_error("could not serialize access due to concurrent update"),
+            Ok(_) => {}
+            Err(e) => return ddl_error(&e),
+        }
     }
     response
 }

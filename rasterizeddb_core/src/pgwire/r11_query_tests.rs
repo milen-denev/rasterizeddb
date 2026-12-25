@@ -65,6 +65,44 @@ async fn an_upsert_of_many_rows_writes_them_together() {
     assert_eq!(cells(&db, &mut s, "SELECT * FROM hb ORDER BY k").await, ["abc,8", "b,7", "c,9"]);
 }
 
+/// A row of the upsert's that another transaction is changing is waited for,
+/// and the rows beside it are written once, not again as new ones. One the
+/// transaction's snapshot does not show is 40001.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upsert_of_many_rows_waits_for_one_of_them() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    let upsert = "INSERT INTO hw SELECT g, g FROM generate_series(1, 100) g ON CONFLICT (id) DO UPDATE SET v = hw.v + excluded.v";
+    for block in [false, true] {
+        ok(&db, &mut a, "DROP TABLE IF EXISTS hw").await;
+        ok(&db, &mut a, "CREATE TABLE hw (id INT PRIMARY KEY, v INT)").await;
+        ok(&db, &mut a, "INSERT INTO hw SELECT g, g FROM generate_series(1, 80) g").await;
+        if block {
+            ok(&db, &mut b, "BEGIN").await;
+        }
+        ok(&db, &mut a, "BEGIN").await;
+        ok(&db, &mut a, "UPDATE hw SET v = 1000 WHERE id = 50").await;
+        tokio::join!(ok(&db, &mut b, upsert), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            ok(&db, &mut a, "COMMIT").await;
+        });
+        if block {
+            ok(&db, &mut b, "COMMIT").await;
+        }
+        let all = "SELECT count(*), count(DISTINCT id), sum(v) FROM hw";
+        assert_eq!(cells(&db, &mut a, all).await, ["100,100,9240"], "in a block: {block}");
+    }
+    for rows in ["(101, 1)", "(102, 1), (103, 1), (101, 1), (104, 1)"] {
+        ok(&db, &mut a, "DELETE FROM hw WHERE id > 100").await;
+        ok(&db, &mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        ok(&db, &mut b, "SELECT count(*) FROM hw").await;
+        ok(&db, &mut a, "INSERT INTO hw VALUES (101, 7)").await;
+        let hidden = format!("INSERT INTO hw VALUES {rows} ON CONFLICT (id) DO UPDATE SET v = excluded.v");
+        assert_eq!(refused(&db, &mut b, &hidden).await, "40001", "{rows}");
+        ok(&db, &mut b, "ROLLBACK").await;
+    }
+}
+
 /// The same where the key is of several columns, where a later row's key is
 /// one an earlier row's update gave up, and where one row breaks a CHECK.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
