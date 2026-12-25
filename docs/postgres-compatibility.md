@@ -807,7 +807,7 @@ matters, because early migrations add such columns before any data exists.
 there (`BIGSERIAL` and `SMALLSERIAL` too), on row, partitioned, columnar and
 column-only tables, also beside other actions of one `ALTER TABLE`. The column's
 sequence goes on after the largest number and goes with the column. A `START` or
-`INCREMENT` other than 1 is refused, as in `CREATE TABLE`. While a table has rows
+`INCREMENT` other than 1 is refused here. While a table has rows
 and is replicated, by statements or in a shard's Raft group, the statement is
 refused (`0A000`), because every node would number the rows in its own order: add
 an integer column, fill it with an `UPDATE`, then `SET NOT NULL` and
@@ -920,17 +920,21 @@ silently: extensions, schemas,
 `SET STATISTICS`, `SET STORAGE` and its options, on an index and a materialized
 view too. What such a statement names is looked at all the same: an index, a
 tablespace, a column or an option that is not there is PostgreSQL's error.
-`CHECK` is enforced; see [CHECK constraints](#check-constraints). `NOT
-ENFORCED` constraints are refused (0A000).
+`CHECK` is enforced; see [CHECK constraints](#check-constraints). A `CHECK` or a
+`FOREIGN KEY` that is `NOT ENFORCED` is refused (0A000); PostgreSQL has no other
+constraint of the kind, and its refusals are given for those.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
 move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
 leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
-taken, and any other is refused (0A000): create a sequence with them, and give
-it to the column as its default.
-Its name follows the table's and the column's when they are renamed, where
-PostgreSQL keeps the old one.
+taken. Any other (`INCREMENT BY 5`, `START WITH 100`, `MAXVALUE`, `CYCLE`), in
+`ALTER SEQUENCE`, `ALTER COLUMN … SET INCREMENT 5`, `ADD GENERATED … AS IDENTITY
+( … )` or the column's `CREATE TABLE`, makes it a sequence of its own that the
+column owns and that goes on from where the counter stood; it is refused (0A000)
+for a temporary table and for a table spread over shards. The counter's name
+follows the table's and the column's when they are renamed, where PostgreSQL
+keeps the old one, as a sequence of its own does here.
 
 `COMMENT ON` is stored and read back (`obj_description`, `col_description`,
 `psql`'s `\d+`); a comment on an object that does not exist is an error. A

@@ -255,6 +255,14 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
     None
 }
 
+/// `value` for the option `slot`, which is given once.
+fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
+    match slot.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(("42601", "conflicting or redundant options".to_string())),
+    }
+}
+
 fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
     let mut o = SequenceOptions::default();
     while !w.done() {
@@ -268,30 +276,30 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
             );
         } else if w.eat("INCREMENT") {
             w.eat("BY");
-            o.increment = Some(w.number("INCREMENT")?);
+            once(&mut o.increment, w.number("INCREMENT")?)?;
         } else if w.eat_all(&["NO", "MINVALUE"]) {
-            o.min = Some(None);
+            once(&mut o.min, None)?;
         } else if w.eat_all(&["NO", "MAXVALUE"]) {
-            o.max = Some(None);
+            once(&mut o.max, None)?;
         } else if w.eat_all(&["NO", "CYCLE"]) {
-            o.cycle = Some(false);
+            once(&mut o.cycle, false)?;
         } else if w.eat("MINVALUE") {
-            o.min = Some(Some(w.number("MINVALUE")?));
+            once(&mut o.min, Some(w.number("MINVALUE")?))?;
         } else if w.eat("MAXVALUE") {
-            o.max = Some(Some(w.number("MAXVALUE")?));
+            once(&mut o.max, Some(w.number("MAXVALUE")?))?;
         } else if w.eat("START") {
             w.eat("WITH");
-            o.start = Some(w.number("START")?);
+            once(&mut o.start, w.number("START")?)?;
         } else if alter && w.eat("RESTART") {
             if w.eat("WITH") || w.peek().is_some_and(|p| p.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit())) {
-                o.restart = Some(Some(w.number("RESTART")?));
+                once(&mut o.restart, Some(w.number("RESTART")?))?;
             } else {
-                o.restart = Some(None);
+                once(&mut o.restart, None)?;
             }
         } else if w.eat("CACHE") {
-            o.cache = Some(w.number("CACHE")?);
+            once(&mut o.cache, w.number("CACHE")?)?;
         } else if w.eat("CYCLE") {
-            o.cycle = Some(true);
+            once(&mut o.cycle, true)?;
         } else if w.eat_all(&["OWNED", "BY"]) {
             if w.eat("NONE") {
                 o.owned_by = Some(String::new());
