@@ -1388,7 +1388,12 @@ async fn run_statements(
     if let Err(e) = crate::core::cancel::step().await {
         return Ok(Err(stopped(e)));
     }
+    // Each of its statements reads a replication slot for itself.
+    #[cfg(feature = "logical_replication")]
+    let slots = crate::core::rql::slot_changes::Body::begin();
     for (n, stmt) in stmts.iter().enumerate() {
+        #[cfg(feature = "logical_replication")]
+        slots.settle();
         if n > 0
             && let Err(e) = crate::core::cancel::step().await
         {
@@ -1762,6 +1767,8 @@ async fn run_statements(
                 }
             }
             PlStmt::While { cond, body } => loop {
+                #[cfg(feature = "logical_replication")]
+                slots.settle();
                 if let Some(cond) = cond {
                     let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
                         Ok(text) => text,
@@ -1977,6 +1984,8 @@ async fn run_handled_block(
     }
     let settings = (!in_block).then(|| state.settings_mark());
     let batch_error = state.error_in_batch;
+    #[cfg(feature = "logical_replication")]
+    let slots = crate::core::rql::slot_changes::mark();
     let (code, message) = match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
         Ok(result) => {
             if let Some(name) = &savepoint {
@@ -2005,6 +2014,9 @@ async fn run_handled_block(
             return Ok(Err((code, message)));
         }
     }
+    // What the body took from a replication slot is there again.
+    #[cfg(feature = "logical_replication")]
+    crate::core::rql::slot_changes::back_to(slots);
     // The error was handled: it is not the statement's. Cleared before the
     // savepoint is rolled back to, which would otherwise be reported as
     // failing with it.

@@ -889,6 +889,8 @@ impl Context<'_> {
             },
             ("array_append" | "array_remove" | "array_position" | "array_positions", 1) => element(0)?,
             ("array_prepend", 0) => element(1)?,
+            ("pg_logical_slot_get_changes" | "pg_logical_slot_peek_changes", 2) => INT4,
+            ("pg_logical_slot_get_changes" | "pg_logical_slot_peek_changes", _) => TEXT,
             _ => return None,
         };
         Some((oid, Place::Operand))

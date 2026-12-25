@@ -7572,7 +7572,7 @@ fn is_plain_number(text: &str) -> bool {
 /// Whether `sql` calls a function whose answer differs between runs.
 fn calls_volatile(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
-    ["nextval", "setval", "random", "gen_random_uuid", "uuidv4", "uuidv7", "uuid_generate", "clock_timestamp", "txid_current"]
+    ["nextval", "setval", "random", "gen_random_uuid", "uuidv4", "uuidv7", "uuid_generate", "clock_timestamp", "txid_current", "pg_logical_slot_get"]
         .iter()
         .any(|f| lower.contains(f))
 }

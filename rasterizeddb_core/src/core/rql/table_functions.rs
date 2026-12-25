@@ -64,6 +64,10 @@ pub enum Kind {
     /// topic's messages, once the session has let the statement read the
     /// topic ([`let_read_topic`]).
     Topic { args: Vec<String>, binary: bool },
+    /// `pg_logical_slot_get_changes(slot, …)`, which consumes, and
+    /// `pg_logical_slot_peek_changes(slot, …)`: a replication slot's changes
+    /// (`slot_changes`).
+    Slot { args: Vec<String>, consume: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +220,7 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
         ("GENERATE_SERIES", at + "GENERATE_SERIES".len())
     } else if upper.starts_with("GENERATE_SUBSCRIPTS") {
         ("GENERATE_SUBSCRIPTS", at + "GENERATE_SUBSCRIPTS".len())
-    } else if let Some(name) = ["BROKER_READ_BINARY", "BROKER_READ", "REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE", "JSONB_PATH_QUERY", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE"]
+    } else if let Some(name) = ["BROKER_READ_BINARY", "BROKER_READ", "PG_LOGICAL_SLOT_GET_CHANGES", "PG_LOGICAL_SLOT_PEEK_CHANGES", "REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE", "JSONB_PATH_QUERY", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE"]
         .into_iter()
         .find(|n| upper.starts_with(n) && !upper.as_bytes().get(n.len()).is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b)))
     {
@@ -261,6 +265,8 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
                 None if name == "JSONB_PATH_QUERY" => Kind::Found(Finder::JsonbPathQuery, args),
                 None if name == "BROKER_READ" => Kind::Topic { args, binary: false },
                 None if name == "BROKER_READ_BINARY" => Kind::Topic { args, binary: true },
+                None if name == "PG_LOGICAL_SLOT_GET_CHANGES" => Kind::Slot { args, consume: true },
+                None if name == "PG_LOGICAL_SLOT_PEEK_CHANGES" => Kind::Slot { args, consume: false },
                 None if name == "__RDB_JSON_TABLE" => Kind::JsonTable(args),
                 None if name == "__RDB_ROWS_FROM" => {
                     Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
@@ -361,7 +367,7 @@ fn is_keyword(word: &str) -> bool {
 
 /// A constant argument's value. One reading a column has no value here: a
 /// lateral reference.
-fn constant(text: &str, what: &str) -> Result<Value, String> {
+pub(super) fn constant(text: &str, what: &str) -> Result<Value, String> {
     // In another zone than UTC a wall clock says that it is one.
     evaluated(text, what, !crate::core::session_zone::current().is_utc()).map(|(value, _)| value)
 }
@@ -479,6 +485,7 @@ pub fn compute(item: &Item) -> Result<Computed, String> {
         Kind::Together(items) => together(items)?,
         Kind::JsonTable(args) => json_table(args)?,
         Kind::Topic { binary, .. } => topic_columns(*binary),
+        Kind::Slot { .. } => slot_columns(),
     };
     finished(item, computed)
 }
@@ -498,6 +505,9 @@ pub(crate) struct Filling {
 enum Rows {
     Made(std::vec::IntoIter<Vec<String>>),
     Series(Series),
+    /// A slot's, which the statement keeps, and how many were given.
+    #[cfg(feature = "logical_replication")]
+    Kept(crate::core::rql::slot_changes::Rows, usize),
 }
 
 impl Filling {
@@ -511,6 +521,15 @@ impl Filling {
                     true => vec![value, (self.given + 1).to_string()],
                     false => vec![value],
                 }),
+                #[cfg(feature = "logical_replication")]
+                Rows::Kept(rows, at) => {
+                    let mut row = rows.get(*at).cloned();
+                    *at += 1;
+                    if self.ordinality && let Some(row) = &mut row {
+                        row.push((self.given + 1).to_string());
+                    }
+                    row
+                }
             };
             let Some(row) = row else { break };
             self.given += 1;
@@ -540,6 +559,24 @@ pub(crate) async fn filling(item: &Item, database: &crate::core::database::Datab
         let (column, series) = generate_series(args, &item.alias)?;
         let named = finished(item, Computed { columns: vec![column], rows: Vec::new() })?;
         return Ok(filling(named.columns, Rows::Series(series)));
+    }
+    if let Kind::Slot { args, consume } = &item.kind {
+        #[cfg(feature = "logical_replication")]
+        {
+            // The item is made out before the slot is read.
+            let named = finished(item, slot_columns())?;
+            let rows = Box::pin(crate::core::rql::slot_changes::rows(args, *consume, database.id)).await?;
+            return Ok(filling(named.columns, Rows::Kept(rows, 0)));
+        }
+        #[cfg(not(feature = "logical_replication"))]
+        {
+            let _ = (args, consume);
+            return Err("0A000: this build has no logical replication".to_string());
+        }
+    }
+    // Made side by side with nothing read, the slot's rows would be missing.
+    if matches!(&item.kind, Kind::Together(items) if items.iter().any(|i| matches!(i.kind, Kind::Slot { .. }))) {
+        return Err("0A000: a replication slot's changes in ROWS FROM (…) are not supported; name the function in FROM".to_string());
     }
     let computed = compute_in(item, database).await?;
     Ok(filling(computed.columns, Rows::Made(computed.rows.into_iter())))
@@ -601,6 +638,13 @@ fn topic_columns(binary: bool) -> Computed {
         ],
         rows: Vec::new(),
     }
+}
+
+/// As the call alone is described (`pgwire::logical_replication`): a
+/// position is text here, there being no `pg_lsn`.
+fn slot_columns() -> Computed {
+    let column = |name: &str| (name.to_string(), DbType::STRING, "TEXT".to_string());
+    Computed { columns: vec![column("lsn"), column("xid"), column("data")], rows: Vec::new() }
 }
 
 /// The item's ordinality and column names over what its function gave.
