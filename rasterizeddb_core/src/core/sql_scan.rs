@@ -7099,8 +7099,10 @@ pub(crate) fn computed_reg_casts(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"::reg") && !contains_ignore_ascii_case(sql, b"::\"reg") {
         return None;
     }
-    let mut text = sql.to_string();
-    let mut changed = false;
+    // `('t')::regclass`, as a function's argument is written, is no computed one.
+    let plain = crate::core::rql::reg_casts::plain_constants(sql);
+    let mut changed = plain.is_some();
+    let mut text = plain.unwrap_or_else(|| sql.to_string());
     for _ in 0..16 {
         let lower = text.to_ascii_lowercase();
         let bytes = text.as_bytes();
@@ -10041,6 +10043,11 @@ mod tests {
         assert_eq!(computed_reg_casts("SELECT ('a' || n)::regclass FROM v").as_deref(), Some("SELECT __regclass_name(rdb_regclass(('a' || n), true)) AS \"regclass\" FROM v"));
         assert_eq!(computed_reg_casts("SELECT 1 WHERE c.oid = quote_ident(n)::regclass").as_deref(), Some("SELECT 1 WHERE c.oid = rdb_regclass(quote_ident(n))"));
         assert_eq!(computed_reg_casts("SELECT 'x'::regclass, ')::regclass'"), None);
+        assert_eq!(computed_reg_casts("SELECT 1 FROM c WHERE oid = (c.n)::regclass").as_deref(), Some("SELECT 1 FROM c WHERE oid = rdb_regclass((c.n))"));
+        for (argument, read) in [("(('t'))", "'t'"), ("(1259)", "1259"), ("(c.oid)", "c.oid")] {
+            let read = format!("SELECT 'n:' || {read}::regclass FROM c");
+            assert_eq!(computed_reg_casts(&format!("SELECT 'n:' || {argument}::regclass FROM c")), Some(read));
+        }
     }
 
     #[test]

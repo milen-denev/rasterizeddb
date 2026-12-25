@@ -8687,10 +8687,9 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
 
 /// `join_on` over the tables of `database`.
 pub(crate) fn joined_operands(database: &Database, sql: &str) -> Option<String> {
-    use crate::core::rql::collation;
-    crate::core::rql::join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
-        let view = database.schema_view(table.trim_matches('"'))?;
-        Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
+    use crate::core::rql::join_on;
+    join_on::rewrite_with(sql, &|name| relation_column_names_carried(database, name), &|table, column| {
+        join_on::strength_in(database, table, column)
     })
 }
 
@@ -11923,15 +11922,18 @@ where
     };
     // Before any pass puts a function's body, or a query's value, in it.
     if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
-        && let Some((code, message)) = crate::core::rql::declared_text::refusal(database, stmt)
+        && let Some(refused) = crate::core::rql::declared_text::refusal(database, stmt)
     {
+        // Whose the table is comes first, as in PostgreSQL.
+        let (code, message) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await.unwrap_or(refused);
         return fail_statement(state, stream, code, &message).await;
     }
     if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
         && crate::core::rql::declared_text::is_index(stmt)
-        && let Some((code, message)) =
+        && let Some(refused) =
             Box::pin(crate::core::rql::declared_text::changing_function(database, stmt, state.current_tx())).await
     {
+        let (code, message) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await.unwrap_or(refused);
         return fail_statement(state, stream, code, &message).await;
     }
     // A client's own collations, by the engine's names (`rql::collations`).

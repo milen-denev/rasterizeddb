@@ -20374,8 +20374,8 @@ fn substitute_excluded(text: &str, inserted: &[(String, String)], documents: &[(
                 && null.eq_ignore_ascii_case("NULL") => Some((false, 3)),
             _ => None,
         };
+        let is_null = literal.trim().trim_start_matches('(').trim_end_matches(')').trim().eq_ignore_ascii_case("NULL");
         if let Some((want_null, n)) = test {
-            let is_null = literal.trim().trim_start_matches('(').trim_end_matches(')').trim().eq_ignore_ascii_case("NULL");
             out.push_str(if is_null == want_null { "1 = 1" } else { "1 = 0" });
             // Past the test's words.
             let mut cut = rest;
@@ -20395,6 +20395,8 @@ fn substitute_excluded(text: &str, inserted: &[(String, String)], documents: &[(
         let assigned = assigned[assigned.rfind([' ', ',', '.']).map_or(0, |at| at + 1)..].trim_matches('"');
         let whole = whole && !(type_of(column) == Some("jsonb") && type_of(assigned) != Some("jsonb"));
         match documents.iter().find(|(name, _)| !whole && name.eq_ignore_ascii_case(column)) {
+            // (The predicate reader takes no bare NULL: `(NULL)::json ->> 'q'`.)
+            Some((_, ty)) if is_null => out.push_str(&format!("CAST(NULL AS {ty})")),
             Some((_, ty)) => out.push_str(&format!("({})::{ty}", literal.trim())),
             None => out.push_str(literal),
         }

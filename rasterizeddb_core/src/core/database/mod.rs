@@ -9054,13 +9054,19 @@ async fn process_native_request_plain(
 
     // What may not stand in an expression a table keeps, as on pgwire: by the
     // client's own text, before a function's body is put in it.
-    if let Some((code, message)) = crate::core::rql::declared_text::refusal(&context.database, &query) {
-        return error_response(&format!("{message} (SQLSTATE {code})"));
+    let mut refused = crate::core::rql::declared_text::refusal(&context.database, &query);
+    if refused.is_none() && crate::core::rql::declared_text::is_index(&query) {
+        refused = Box::pin(crate::core::rql::declared_text::changing_function(&context.database, &query, None)).await;
     }
-    if crate::core::rql::declared_text::is_index(&query)
-        && let Some((code, message)) =
-            Box::pin(crate::core::rql::declared_text::changing_function(&context.database, &query, None)).await
-    {
+    if let Some(mut refusal) = refused {
+        // Whose the table is comes first, as in PostgreSQL.
+        if !native_admin(&context, &principal, session).await
+            && let Some(first) =
+                Box::pin(crate::pgwire::privilege_statements::check_role(&context.database, &principal.user, None, &query)).await
+        {
+            refusal = first;
+        }
+        let (code, message) = refusal;
         return error_response(&format!("{message} (SQLSTATE {code})"));
     }
     if let Some(message) = crate::core::rql::default_types::refusal(&context.database, &query) {

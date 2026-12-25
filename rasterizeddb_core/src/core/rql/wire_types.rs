@@ -1545,6 +1545,9 @@ mod tests {
             ("INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b', 'sad'::text) ON CONFLICT DO NOTHING", "42804 column \"m\" is of type mood but expression is of type text"),
             ("INSERT INTO t (m, n) SELECT w, n FROM t", "42804 column \"m\" is of type mood but expression is of type weight"),
             ("INSERT INTO t (n) VALUES ('a') ON CONFLICT (n) DO UPDATE SET ma = excluded.ta", "42804 column \"ma\" is of type mood[] but expression is of type text[]"),
+            ("SELECT ARRAY[ARRAY[1], ARRAY['x']]", "42846 ARRAY could not convert type text[] to integer[]"),
+            ("SELECT ARRAY[ARRAY[1], ARRAY['x']]::text", "42846 ARRAY could not convert type text[] to integer[]"),
+            ("SELECT f(ARRAY[ARRAY[1], ARRAY['x']])::int[]", "42846 ARRAY could not convert type text[] to integer[]"),
         ] {
             assert_eq!(refused(sql).as_deref(), Some(expected), "{sql}");
         }
@@ -1556,6 +1559,9 @@ mod tests {
             "SELECT ia FROM t UNION SELECT ba FROM t UNION ALL SELECT '{1}'",
             "SELECT m = 'ok', m IN ('ok', 'sad'), m = ANY (ma), m::text = n, m IS NULL FROM t",
             "SELECT CASE m WHEN 'ok' THEN ma ELSE '{}' END FROM t",
+            // Each element of an array that is cast is cast itself.
+            "SELECT i = ANY (ARRAY[ARRAY[1], ARRAY['x']]::int[]) FROM t",
+            "SELECT (ARRAY[ARRAY[ia], (ARRAY[n])])::int[][], CAST((ARRAY[ARRAY[1], ARRAY['x']]) AS int[]) FROM t",
             // What the engine keeps as an array of text.
             "SELECT ra = ta, ra = ARRAY['[1,2)'::int4range] FROM t",
             "INSERT INTO t (n, m) VALUES ('a', 'ok'::mood), ('b'::text, 'sad') ON CONFLICT DO NOTHING",

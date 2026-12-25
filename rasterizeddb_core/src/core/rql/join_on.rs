@@ -111,15 +111,17 @@ pub(crate) fn names_another_item(sql: &str) -> Option<String> {
     None
 }
 
-/// The rewritten statement, or `None` when `sql` has no join operand to
-/// compute or cannot be rewritten faithfully.
-pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+/// [`rewrite_with`] where no column has a collation.
+#[cfg(test)]
+fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     rewrite_with(sql, columns_of, &|_, _| None)
 }
 
-/// [`rewrite_statement`], where a join on a column with a nondeterministic
-/// collation and one compared otherwise is on the keys (or the bytes) of both
-/// (`collation_given::joined_sides`). `strength_of` tells a table's column.
+/// The rewritten statement, or `None` when `sql` has no join operand to
+/// compute or cannot be rewritten faithfully. A join on a column with a
+/// nondeterministic collation and one compared otherwise is on the keys (or
+/// the bytes) of both (`collation_given::joined_sides`). `strength_of` tells a
+/// table's column.
 pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     if !sql.to_ascii_uppercase().contains("JOIN") {
         return None;
@@ -129,6 +131,17 @@ pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: St
         return None;
     }
     rewrite_select(trimmed, columns_of, strength_of)
+}
+
+/// The nondeterministic collation of the column `column` of `table`, if any.
+pub(crate) fn strength_in(
+    database: &crate::core::database::Database,
+    table: &str,
+    column: &str,
+) -> Option<crate::core::rql::collation::Strength> {
+    use crate::core::rql::collation;
+    let view = database.schema_view(table.trim_matches('"'))?;
+    Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -229,12 +242,37 @@ fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<
                 terms.push(term.to_string());
                 continue;
             }
-            let alike = crate::core::rql::collation_given::joined_sides(sides, &|side| {
-                let (label, column) = is_bare_reference(side).then(|| side.rsplit_once('.')).flatten()?;
+            let of_reference = |reference: &str| {
+                let (label, column) = reference.rsplit_once('.')?;
                 let label = label.trim_matches('"');
                 let relation = relations.iter().find(|r| r.label.trim_matches('"').eq_ignore_ascii_case(label))?;
                 strength_of(&relation.table, column.trim_matches('"'))
-            });
+            };
+            // Arrays made of texts with such a collation: a computed column
+            // has their bytes, so their keys are, or the evaluator reads the
+            // condition as it stands.
+            let mut strengths = Vec::new();
+            if sides.iter().any(|side| makes_an_array(side)) {
+                let mut refs = Vec::new();
+                for side in sides {
+                    let _ = replace_references(side, &all_known, &mut refs);
+                }
+                strengths.extend(refs.iter().filter_map(|r| of_reference(r)).filter(|strength| !strength.orders_only()));
+            }
+            let alike = match strengths.first() {
+                None => crate::core::rql::collation_given::joined_sides(sides, &|side| is_bare_reference(side).then(|| of_reference(side)).flatten()),
+                Some(strength)
+                    if strengths.iter().all(|other| other == strength)
+                        && sides.iter().all(|side| is_bare_reference(side) || is_array_of_plain_items(side))
+                        && matches!(sides.map(|side| owner(side, &all_known)), [Some(a), Some(b)] if a != b) =>
+                {
+                    Some(sides.map(|side| crate::core::rql::collation_given::keys_of_array(side, *strength)))
+                }
+                Some(_) => {
+                    terms.push(term.to_string());
+                    continue;
+                }
+            };
             let sides = match &alike {
                 Some([left, right]) => [left.as_str(), right.as_str()],
                 None => sides,
@@ -432,6 +470,28 @@ fn may_have_a_value_for_null(side: &str) -> bool {
         ]
         .iter()
         .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether `side` makes an array of its texts, anywhere in it, and is no
+/// number read from one: it compares under their collation. (An array column
+/// has none.)
+fn makes_an_array(side: &str) -> bool {
+    const NUMBERS: [&str; 6] = ["array_length", "array_upper", "array_lower", "array_ndims", "array_position", "cardinality"];
+    const ARRAYS: [&str; 7] =
+        ["array", "string_to_array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace"];
+    !NUMBERS.iter().any(|word| starts_with_word(side, word))
+        && side
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| ARRAYS.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `side` is an `ARRAY[…]` of columns and constants.
+fn is_array_of_plain_items(side: &str) -> bool {
+    let list = side.get("ARRAY".len()..).filter(|_| starts_with_word(side, "ARRAY"));
+    let Some(list) = list.and_then(|l| l.trim().strip_prefix('[')).and_then(|l| l.strip_suffix(']')) else { return false };
+    crate::core::sql_scan::split_top_level(list, b',').into_iter().all(|item| {
+        is_bare_reference(item) || item.starts_with('\'') && crate::core::sql_scan::skip_quoted(item.as_bytes(), 0) == Some(item.len())
     })
 }
 
@@ -670,6 +730,33 @@ mod tests {
         assert!(got.ends_with("LEFT JOIN x ON x.__lat_k1 = b.__j0"), "{got}");
         let got = rewrite_statement(&sql("RIGHT", "coalesce(a.g, 'n')"), &columns).unwrap();
         assert!(got.ends_with("ON (w.k = a.__j2 OR (a.__j0 IS NULL AND w.k = w.__j1))"), "{got}");
+    }
+
+    /// Arrays of a text without case are equal by their elements' keys; what
+    /// only the evaluator can tell is left to it.
+    #[test]
+    fn arrays_of_a_text_without_case_are_joined_by_their_keys() {
+        let read = |on: &str| {
+            super::rewrite_with(&format!("SELECT a.id FROM t a JOIN u b ON {on}"), &columns, &|table, column| {
+                (table == "t" && column == "g").then_some(crate::core::rql::collation::Strength::CaseInsensitive)
+            })
+        };
+        assert_eq!(
+            read("ARRAY[a.g, 'x'] = ARRAY[b.v, 'X']").unwrap(),
+            "SELECT a.id FROM (SELECT \"id\", \"g\", \"n\", __rdb_ci_keys(ARRAY[a.g, 'x'], '') AS __j0 FROM t a) a \
+             JOIN (SELECT \"id\", \"v\", __rdb_ci_keys(ARRAY[b.v, 'X'], '') AS __j1 FROM u b) b ON a.__j0 = b.__j1"
+        );
+        for left in [
+            "ARRAY[upper(a.g)] = ARRAY[b.v]",
+            "ARRAY[a.g] || 'x' = ARRAY[b.v]",
+            "a.g || ARRAY[]::text[] = ARRAY[b.v]",
+            "CASE WHEN true THEN ARRAY[a.g] END = ARRAY[b.v]",
+            "string_to_array(a.g, ',') = ARRAY[b.v]",
+        ] {
+            assert_eq!(read(left), None, "{left}");
+        }
+        assert!(read("ARRAY[a.n] = ARRAY[b.id]").unwrap().ends_with("ON a.__j0 = b.__j1"));
+        assert!(read("array_length(ARRAY[a.g], 1) = b.id").unwrap().ends_with("ON a.__j0 = b.id"));
     }
 
     #[test]

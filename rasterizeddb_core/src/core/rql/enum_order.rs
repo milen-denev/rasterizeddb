@@ -31,6 +31,7 @@
 //! `coalesce` or a `CASE m WHEN` has to be one of its labels too (22P02),
 //! though nothing is written for it.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
@@ -228,6 +229,8 @@ struct Pass<'a> {
     /// Every expression is read, and one PostgreSQL has no operator or
     /// aggregate for is refused ([`refusal`]), with `wire`.
     checks: bool,
+    /// The tokens of each value that is cast to an array, with `checks`.
+    cast_to_arrays: HashSet<(usize, usize)>,
     /// Stored values are written as [`with_names`] has them, with `wire`.
     regs: bool,
     /// Where the rows of the statement read next go, with `regs`.
@@ -441,7 +444,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, regs: false, out: regs::Out::Inner, inserts: false, into: Columns::new(), calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, checks: false, cast_to_arrays: HashSet::new(), regs: false, out: regs::Out::Inner, inserts: false, into: Columns::new(), calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -1948,6 +1951,9 @@ impl<'a> Pass<'a> {
                         prim.row = vec![Prim { row: outputs.list.iter().map(|o| of(o.ty)).collect(), ..Prim::other(0..0) }];
                     }
                 } else {
+                    if self.is_cast_to_array(i, c + 1, hi) {
+                        self.cast_to_arrays.insert((i + 1, c));
+                    }
                     let items = self.items(i + 1, c, scope)?;
                     if let Some(inner) = single(&items) {
                         prim.ty = inner.ty;
@@ -2006,13 +2012,20 @@ impl<'a> Pass<'a> {
                         let c = self.close[i + 1];
                         prim.span = self.bytes(i, c + 1);
                         if i + 2 < c {
+                            // PostgreSQL casts each element then, and asks for
+                            // no type they share.
+                            let cast = self.is_cast_to_array(i, c + 1, hi);
+                            if cast {
+                                let elements = self.commas(i + 2, c);
+                                self.cast_to_arrays.extend(elements);
+                            }
                             let mut items = self.items(i + 2, c, scope)?;
                             if self.regs {
                                 self.reg_elements(i, c, &mut items);
                             }
                             prim.elements = values_of(&items);
                             prim.elements_end = prim.span.end;
-                            if self.checks {
+                            if self.checks && !cast {
                                 no_common("ARRAY", &prim.elements.iter().map(|e| e.ty).collect::<Vec<_>>(), |_| "")?;
                             }
                             prim.ty = match self.domains {
@@ -2154,8 +2167,11 @@ impl<'a> Pass<'a> {
         if at >= c {
             return Err(Stop::Unread);
         }
+        let (ty, next) = self.type_name(at + 1, c);
+        if self.checks && self.names_an_array(ty, next) {
+            self.cast_to_arrays.insert((from, at));
+        }
         let mut items = self.items(from, at, scope)?;
-        let (ty, _) = self.type_name(at + 1, c);
         if self.regs
             && let [Item::Prim(inner)] = items.as_mut_slice()
         {
@@ -2194,6 +2210,25 @@ impl<'a> Pass<'a> {
             _ => None,
         };
         refusal.map_or(Ok(()), |refusal| Err(Stop::Refused(refusal)))
+    }
+
+    /// Whether the value of tokens `lo..end` is cast to an array: by the
+    /// `::type[]` behind it, or by the cast of what it is an element of.
+    fn is_cast_to_array(&self, lo: usize, end: usize, hi: usize) -> bool {
+        if !self.checks {
+            return false;
+        }
+        if self.punct(end, ':') && self.punct(end + 1, ':') {
+            let (ty, next) = self.type_name(end + 2, hi);
+            return self.names_an_array(ty, next);
+        }
+        self.cast_to_arrays.contains(&(lo, end))
+    }
+
+    /// Whether [`Self::type_name`] read an array's type: `ty`, or one it does
+    /// not know with brackets or the word `ARRAY` before or at `next`.
+    fn names_an_array(&self, ty: Option<usize>, next: usize) -> bool {
+        ty.is_some_and(is_array) || self.punct(next - 1, ']') || self.is(next, "array")
     }
 
     /// The type named at `i`, when it is an enum, and what follows it.

@@ -452,6 +452,12 @@ pub(super) async fn run_client_statement(
     if refused.is_none() && declared_text::is_index(sql) {
         refused = Box::pin(declared_text::changing_function(database, sql, state.current_tx())).await;
     }
+    // Whose the table is comes first, as in PostgreSQL.
+    if refused.is_some()
+        && let Some(refusal) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, sql)).await
+    {
+        refused = Some(refusal);
+    }
     if refused.is_none() && !converts_on_assignment(state) {
         refused = crate::core::rql::default_types::refusal(database, sql).map(|message| ("42804", message));
     }
