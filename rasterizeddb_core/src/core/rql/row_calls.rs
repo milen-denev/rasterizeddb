@@ -109,7 +109,7 @@ async fn in_ordinality(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
 
 /// Whether the name at `start` is one given to a relation or a column, or a
 /// table's, and calls nothing.
-fn is_a_name(sql: &str, call: &Call) -> bool {
+pub(super) fn is_a_name(sql: &str, call: &Call) -> bool {
     let before = sql[..call.span.start].trim_end();
     let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
     let word = &before[word..];

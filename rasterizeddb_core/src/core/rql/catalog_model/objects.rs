@@ -487,9 +487,17 @@ pub(crate) struct ProcRow {
     /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`.
     pub result: String,
     pub result_oid: i64,
-    /// `pg_get_function_arguments`, which is the identity too: a parameter
-    /// has no default here.
+    /// `pg_get_function_arguments`.
     pub arguments: String,
+    /// `pg_get_function_identity_arguments`: without the defaults.
+    pub identity: String,
+    /// The defaults of the last parameters, as PostgreSQL shows them.
+    pub defaults: Vec<String>,
+    /// What a `VARIADIC` parameter gathers: its array's element, or 0.
+    pub variadic: i64,
+    /// Every parameter as it is declared, a function's `OUT` ones too: its
+    /// mode (`functions::Declared::mode`), name and type.
+    pub declared: Vec<(char, String, i64)>,
     pub arg_oids: Vec<i64>,
     pub arg_names: Vec<String>,
     /// `Routine::arg_modes`: empty when every parameter is `IN`.
@@ -506,13 +514,43 @@ pub(crate) struct ProcRow {
     pub settings: Vec<String>,
 }
 
-/// The mode a procedure's parameter is written with, `mode` one of
-/// `Routine::arg_modes`.
-pub(crate) fn mode_word(mode: Option<u8>) -> &'static str {
+/// What a parameter of `mode` is written with before its name: a function's
+/// `IN` is not said.
+pub(crate) fn mode_word(mode: char, procedure: bool) -> &'static str {
     match mode {
-        Some(b'o') => "OUT",
-        Some(b'b') => "INOUT",
+        'o' => "OUT ",
+        'b' => "INOUT ",
+        'v' => "VARIADIC ",
+        _ if procedure => "IN ",
+        _ => "",
+    }
+}
+
+/// `parameter_mode` of `information_schema.parameters`.
+pub(crate) fn mode_name(mode: char) -> &'static str {
+    match mode {
+        'o' => "OUT",
+        'b' => "INOUT",
         _ => "IN",
+    }
+}
+
+/// The default `written` of a parameter whose type is printed `ty`, as
+/// PostgreSQL's deparser shows it.
+fn shown_default(written: &str, ty: &str) -> String {
+    let bytes = written.as_bytes();
+    let literal = bytes.first() == Some(&b'\'') && crate::core::sql_scan::string_literal_end(bytes, 0, false) == bytes.len();
+    if literal {
+        let inner = &written[1..written.len() - 1];
+        let number = matches!(ty, "integer" | "bigint" | "smallint" | "numeric" | "real" | "double precision");
+        return if number && inner.parse::<f64>().is_ok() { inner.to_string() } else { format!("{written}::{ty}") };
+    }
+    let word = written.to_ascii_uppercase();
+    match word.as_str() {
+        "NULL" => format!("NULL::{ty}"),
+        "TRUE" | "FALSE" => word.to_ascii_lowercase(),
+        "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_USER" | "SESSION_USER" | "CURRENT_ROLE" => word,
+        _ => crate::core::rql::sequence_catalog::as_catalogued(written),
     }
 }
 
@@ -609,20 +647,44 @@ pub(super) async fn procs(
         .into_iter()
         .map(|r| {
             let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
-            let arguments = r
-                .arg_names
-                .iter()
-                .zip(r.arg_types.iter())
-                .enumerate()
-                .map(|(n, (name, ty))| {
-                    let ty = types.printed(ty);
-                    let mode = if procedure { format!("{} ", mode_word(r.arg_modes.as_bytes().get(n).copied())) } else { String::new() };
-                    if name.is_empty() { format!("{mode}{ty}") } else { format!("{mode}{} {ty}", quote_ident(name)) }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
+            // Every parameter, as declared: mode, name, type.
+            let every: Vec<(char, String, String)> = match r.declared.is_empty() {
+                false => r.declared.iter().map(|p| (p.mode, p.name.clone(), p.ty.clone())).collect(),
+                true => {
+                    let last = r.arg_types.len().saturating_sub(1);
+                    let mode = |n: usize| match r.arg_modes.as_bytes().get(n) {
+                        _ if r.variadic && n == last => 'v',
+                        Some(mode) => char::from(*mode),
+                        None => 'i',
+                    };
+                    r.arg_names.iter().cloned().zip(r.arg_types.iter().cloned()).enumerate().map(|(n, (name, ty))| (mode(n), name, ty)).collect()
+                }
+            };
+            let first = r.arg_types.len().saturating_sub(r.arg_defaults.len());
+            let shown: Vec<String> =
+                r.arg_defaults.iter().zip(r.arg_types.iter().skip(first)).map(|(d, ty)| shown_default(d, &types.printed(ty))).collect();
+            let list = |with_defaults: bool| {
+                let mut given = 0;
+                let mut out = Vec::with_capacity(every.len());
+                for (mode, name, ty) in &every {
+                    let name = if name.is_empty() { String::new() } else { format!("{} ", quote_ident(name)) };
+                    let mut one = format!("{}{name}{}", mode_word(*mode, procedure), types.printed(ty));
+                    if *mode != 'o' || procedure {
+                        if with_defaults && let Some(default) = usize::checked_sub(given, first).and_then(|n| shown.get(n)) {
+                            one.push_str(&format!(" DEFAULT {default}"));
+                        }
+                        given += 1;
+                    }
+                    out.push(one);
+                }
+                out.join(", ")
+            };
+            let (arguments, identity) = (list(true), list(false));
             let lower = r.return_type.trim().to_ascii_lowercase();
-            let table: Option<Vec<(String, String)>> = lower.starts_with("table(").then(|| {
+            // (The type of several `OUT` parameters is `record`, and they are in
+            // the list of all.)
+            let record = !r.declared.is_empty() && lower.starts_with("table(");
+            let table: Option<Vec<(String, String)>> = (lower.starts_with("table(") && !record).then(|| {
                 // The last `)` alone closes the list: `numeric(10,2)` keeps its own.
                 let list = &r.return_type.trim()["table(".len()..];
                 let list = list.strip_suffix(')').unwrap_or(list);
@@ -644,6 +706,7 @@ pub(super) async fn procs(
                     "TABLE({})",
                     columns.iter().map(|(n, ty)| format!("{} {}", quote_ident(n), types.printed(ty))).collect::<Vec<_>>().join(", ")
                 ),
+                None if record => if r.returns_set { "SETOF record" } else { "record" }.to_string(),
                 None if r.returns_set => format!("SETOF {}", types.printed(&r.return_type)),
                 None => types.printed(&r.return_type),
             };
@@ -665,17 +728,25 @@ pub(super) async fn procs(
                     // `record`, of what it answers with.
                     _ if procedure && !r.arg_modes.is_empty() => 2249,
                     _ if procedure => 0,
+                    _ if record => 2249,
                     [] => types.oid_named(&r.return_type),
                     [(_, only)] => *only,
                     // `record`.
                     _ => 2249,
                 },
                 arguments,
+                identity,
+                defaults: shown,
+                variadic: match r.arg_types.last().filter(|_| r.variadic) {
+                    Some(ty) => types.oid_named(ty.trim_end_matches(']').trim_end_matches('[')),
+                    None => 0,
+                },
+                declared: every.iter().map(|(mode, name, ty)| (*mode, name.clone(), types.oid_named(ty))).collect(),
                 arg_oids: r.arg_types.iter().map(|t| types.oid_named(t)).collect(),
                 arg_names: r.arg_names.clone(),
                 arg_modes: r.arg_modes.clone(),
                 table_columns,
-                returns_set: r.returns_set || lower.starts_with("table("),
+                returns_set: r.returns_set || lower.starts_with("table(") && !record,
                 language: r.language.clone(),
                 body: r.body.clone(),
                 strict: r.strict,

@@ -8923,8 +8923,8 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
         shorthands = text;
     }
-    // A function's arguments given by name, in their places.
-    if shorthands.contains("=>")
+    // A function's arguments given by name, or left out, in their places.
+    if crate::core::rql::functions::may_complete_calls(database, &shorthands)
         && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::named_calls(database, &shorthands, None)).await
     {
         shorthands = text;
@@ -8996,6 +8996,8 @@ async fn describe_query_text(
         Ok(Some(text)) => {
             // One run for each row of the view's query, as its rows.
             let text = if crate::core::rql::functions::may_call_for_rows(database, &text) {
+                let full = Box::pin(crate::core::rql::functions::named_calls(database, &text, None)).await;
+                let text = full.ok().flatten().unwrap_or(text);
                 let moved = Box::pin(crate::core::rql::functions::set_calls(database, &text, None)).await;
                 let text = moved.ok().flatten().unwrap_or(text);
                 crate::core::rql::functions::described_calls(database, &text).await.unwrap_or(text)
@@ -16814,9 +16816,9 @@ where
         false => stmt,
     };
     let without_bodies = stmt;
-    // A function's arguments given by name, in their places.
+    // A function's arguments given by name, or left out, in their places.
     let named_calls;
-    let ordered = if stmt.contains("=>") {
+    let ordered = if crate::core::rql::functions::may_complete_calls(database, stmt) {
         Box::pin(crate::core::rql::functions::named_calls(database, stmt, state.current_tx())).await
     } else {
         Ok(None)
@@ -17213,6 +17215,10 @@ where
                 {
                     let text = match rewrite_statement_text(database, &text) {
                         Ok(again) => again.into_owned(),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    let text = match Box::pin(crate::core::rql::functions::named_calls(database, &text, state.current_tx())).await {
+                        Ok(full) => full.unwrap_or(text),
                         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                     };
                     let text = match Box::pin(crate::core::rql::functions::set_calls(database, &text, state.current_tx())).await {

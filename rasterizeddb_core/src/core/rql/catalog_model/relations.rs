@@ -772,11 +772,21 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "parameters" => {
             let mut rows = Vec::new();
             for p in model.procs.iter().filter(|p| model.callable_by_viewer(&p.key)) {
-                let mode = |i: usize| super::objects::mode_word(p.arg_modes.as_bytes().get(i).copied());
-                let arguments = p.arg_oids.iter().enumerate().map(|(i, oid)| (mode(i), p.arg_names.get(i).cloned().unwrap_or_default(), *oid));
-                let results = p.table_columns.iter().map(|(name, oid)| ("OUT", name.clone(), *oid));
-                for (i, (mode, name, oid)) in arguments.chain(results).enumerate() {
+                // (Each with its default, of the last a call gives.)
+                let given = |mode: char| mode != 'o' || p.kind == "p";
+                let first = p.declared.iter().filter(|(mode, ..)| given(*mode)).count().saturating_sub(p.defaults.len());
+                let mut at = 0;
+                let arguments = p.declared.iter().map(|(mode, name, oid)| {
+                    let default = if given(*mode) { usize::checked_sub(at, first).and_then(|n| p.defaults.get(n)) } else { None };
+                    at += usize::from(given(*mode));
+                    (super::objects::mode_name(*mode), name.clone(), *oid, default)
+                });
+                let results = p.table_columns.iter().map(|(name, oid)| ("OUT", name.clone(), *oid, None));
+                for (i, (mode, name, oid, default)) in arguments.chain(results).enumerate() {
                     let mut values = type_columns(model, oid, -1);
+                    if let Some(default) = default {
+                        values.push(("parameter_default", t(default)));
+                    }
                     values.extend([
                         ("specific_catalog", database()),
                         ("specific_schema", public()),

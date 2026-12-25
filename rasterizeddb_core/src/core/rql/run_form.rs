@@ -65,7 +65,7 @@ pub(crate) fn mismatch(routine: &Routine) -> Option<Refusal> {
         "42P13",
         format!(
             "return type mismatch in function declared to return {}: its final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING",
-            routine.return_type
+            routine.returns()
         ),
     ))
 }
@@ -124,7 +124,7 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     let void = routine.return_type.eq_ignore_ascii_case("void");
     let last = if void { None } else { texts.pop() };
     let mut body = String::new();
-    let row = routine.return_type == "record" || routine.returns_a_table_row(database);
+    let row = routine.returns() == "record" || routine.returns_a_table_row(database);
     if last.is_some() && !routine.returns_set {
         let ty = if row { "record" } else { routine.return_type.as_str() };
         body.push_str(&format!("DECLARE __rdb_value {ty}; "));
@@ -143,7 +143,10 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     }
     body.push_str("END");
     let arg_names = vec![String::new(); routine.arg_types.len()];
-    Ok(Some(Routine { body, arg_names, language: "plpgsql".to_string(), ..routine.clone() }))
+    // The outputs are what the last statement gives, and no variables.
+    let output = |mode: char| if matches!(mode, 'o' | 'b') { 'r' } else { mode };
+    let declared = routine.declared.iter().map(|p| functions::Declared { mode: output(p.mode), ..p.clone() }).collect();
+    Ok(Some(Routine { body, arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
 }
 
 /// Whether `routine`, whose `search_path` has the permanent relations first,
