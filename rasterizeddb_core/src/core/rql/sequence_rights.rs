@@ -240,9 +240,9 @@ mod tests {
             grantable: false,
         };
         let rows = [
-            row("s", "ann", privileges::OWNER),
+            row("s", "ann", "OWNER"),
             row("s", "bob", "USAGE"),
-            row("t", "ann", privileges::OWNER),
+            row("t", "ann", "OWNER"),
             row("t", "bob", "SELECT"),
         ];
         let may = |role: &str, func: &str, name: &str| allowed(&rows, role, func, name, || (name == "t_id_seq").then(|| "t".to_string()));
