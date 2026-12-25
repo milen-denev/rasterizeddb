@@ -2252,6 +2252,61 @@ async fn a_non_superuser_answers_the_same_on_the_native_path() {
     assert_eq!(rows.len(), 1);
 }
 
+/// A relation the check of a statement's text says nothing of is refused as
+/// it is opened, on the native path too (`core::rights`), and opened for a
+/// role that holds the right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_statement_is_held_to_its_checks_as_it_opens_a_table() {
+    let (_dir, database) = database().await;
+    let context = context(&database, true);
+    let admin = crate::pgwire::NativeSession::new(database.clone(), "rasterized", true, true, false);
+    let reader = crate::pgwire::NativeSession::new(database.clone(), "reader", false, true, false);
+    let setup = [
+        "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+        "CREATE TABLE guard_native_kept (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO guard_native_kept VALUES (1, 10)",
+        "CREATE TABLE guard_native_open (id INT PRIMARY KEY)",
+        "INSERT INTO guard_native_open VALUES (1)",
+        "GRANT SELECT ON guard_native_open TO reader",
+    ];
+    let granted = ["GRANT SELECT, INSERT, UPDATE, DELETE ON guard_native_kept TO reader"];
+    crate::core::rights::test_hooks::pass_over("guard_native_kept");
+    for (given, refused) in [(&setup[..], true), (&granted[..], false)] {
+        for sql in given {
+            let said = read_simple(
+                &process_native_request(
+                    context.clone(),
+                    std::sync::Arc::new(rastcp::session::Principal::new("rasterized", true)),
+                    Some(&admin),
+                    simple_request(sql),
+                )
+                .await,
+            );
+            assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+        }
+        for (sql, refused) in [
+            ("SELECT id FROM guard_native_open WHERE id = 1", false),
+            ("SELECT n FROM guard_native_kept WHERE id = 1", refused),
+            ("SELECT n FROM guard_native_kept WHERE id = 1", refused),
+            ("SELECT count(*) FROM guard_native_kept", refused),
+            ("SELECT o.id FROM guard_native_open o JOIN guard_native_kept k ON k.id = o.id", refused),
+            ("INSERT INTO guard_native_kept VALUES (2, 20)", refused),
+            ("UPDATE guard_native_kept SET n = 11 WHERE id = 1", refused),
+            ("DELETE FROM guard_native_kept WHERE id = 2", refused),
+        ] {
+            let answer = process_native_request(
+                context.clone(),
+                std::sync::Arc::new(rastcp::session::Principal::new("reader", false)),
+                Some(&reader),
+                sql.as_bytes().to_vec(),
+            )
+            .await;
+            assert_eq!(answer.first() == Some(&3), refused, "{sql}: {}", text(&answer));
+            assert!(!refused || text(&answer).contains("permission denied"), "{sql}: {}", text(&answer));
+        }
+    }
+}
+
 /// `ALTER ROLE … SET statement_timeout` reaches a native connection of that
 /// role, as it reaches one over pgwire: a statement waiting on a lock stops
 /// with 57014 once the role's timeout passes, while a role without the

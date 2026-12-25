@@ -693,3 +693,96 @@ fn only_table_for_loads_a_slot() {
     }
     assert!(callers.is_empty(), "a Slot is loaded outside table_for: {callers:?}");
 }
+
+/// Every place a part of a statement's work leaves the check made as a
+/// relation is opened (`core::rights`), `(file, fn, count)`: the engine's own
+/// steps, each named by a `rights::Step`. A step's SQL holds nothing a client
+/// wrote but values.
+const ENGINE_STEPS: &[(&str, &str, usize)] = &[
+    // The definition.
+    ("core/rights.rs", "engine_step", 1),
+    // The other side of a key.
+    ("core/database/table_for.rs", "relation_for_check", 1),
+    (EXEC, "apply_on_delete", 1),
+    (EXEC, "apply_on_update", 1),
+    ("core/rql/fk_composite.rs", "run_action", 1),
+    // The keys a DDL drops, or checks again.
+    (EXEC, "drop_keys_depending_on_constraint", 1),
+    (EXEC, "drop_dependent_foreign_keys", 1),
+    (EXEC, "retype_numeric", 1),
+    // A JSON column's shadow rows, stored and read by their parent's.
+    (EXEC, "execute_join_with", 1),
+    (EXEC, "execute_query_rows_body", 1),
+    (EXEC, "hydrate_json_columns", 1),
+    (EXEC, "hydrate_json_in_returning", 1),
+    (EXEC, "json_default_reference", 2),
+    (EXEC, "rewrite_json_values", 2),
+    // VACUUM's tables, asked about one by one before it.
+    (EXEC, "vacuum_lock", 2),
+    (EXEC, "execute_with_need_inner", 1),
+    // A ledger statement's, after its own check.
+    (EXEC, "execute_ledger_statement", 2),
+    // Rows moved into row groups as a columnar table is read.
+    ("core/columnar/exec/mod.rs", "answer_taken", 1),
+];
+
+/// Every caller of `relation_for_check`, which asks for no right: what it
+/// opens is the other side of a key, or a counter's own column.
+const UNASKED_LOOKUPS: &[(&str, &str, usize)] = &[
+    ("core/database/table_for.rs", "relation_for_check", 1),
+    (EXEC, "referenced_values_now", 1),
+    (EXEC, "raise_sequences", 1),
+    ("core/rql/fk_composite.rs", "tuples_now_fut", 1),
+];
+
+/// Where the pgwire front end hands the executor something to run, by the
+/// entry's name. All but the last two are inside `rights::held`.
+const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
+    ("execute_in_txn", "pgwire.rs", "execute_prepared", 1),
+    ("execute_in_txn", "pgwire.rs", "run_learned_write", 1),
+    ("execute_in_txn", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("execute_in_txn", "pgwire.rs", "execute_single_statement_inner", 1),
+    ("execute_with_sync", "pgwire.rs", "execute_prepared", 1),
+    ("execute_with_sync", "pgwire.rs", "run_learned_write", 1),
+    ("execute_with_sync", "pgwire.rs", "execute_single_statement_inner", 1),
+    ("materialize_derived", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("substitute_in_subqueries", "pgwire.rs", "execute_single_statement_inner", 1),
+    ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    // Describes a statement, and sends none of its rows.
+    ("substitute_in_subqueries", "pgwire.rs", "describe_query", 1),
+    // A block's drops, asked about when they were issued.
+    ("execute_in_txn", "pgwire.rs", "run_deferred_drops", 1),
+];
+
+/// `name`'s callers outside test files, `(file, fn, count)`, sorted.
+fn callers(name: &str, within: &str) -> Vec<(String, String, usize)> {
+    let mut seen = Vec::new();
+    for (rel, text) in sources() {
+        if is_test_file(&rel) || !rel.starts_with(within) || !text.contains(name) {
+            continue;
+        }
+        for (at, n) in occurrences(&parse(&rel, &text), name) {
+            seen.push((rel.clone(), at, n));
+        }
+    }
+    seen.sort();
+    seen
+}
+
+/// The ways round the check made as a relation is opened are exactly those
+/// listed, and so are the places a statement is handed to the executor.
+#[test]
+fn every_way_past_the_rights_of_an_open_is_listed() {
+    let owned = |list: &[(&str, &str, usize)]| {
+        let mut out: Vec<(String, String, usize)> = list.iter().map(|(r, f, n)| (r.to_string(), f.to_string(), *n)).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(callers("engine_step", ""), owned(ENGINE_STEPS), "a step of the engine's own is asked for no right: say here why it needs none");
+    assert_eq!(callers("relation_for_check", ""), owned(UNASKED_LOOKUPS), "relation_for_check asks for no right: use relation_for");
+    let entries: std::collections::BTreeSet<&str> = HAND_OVERS.iter().map(|(entry, ..)| *entry).collect();
+    for entry in entries {
+        let listed: Vec<(&str, &str, usize)> = HAND_OVERS.iter().filter(|(e, ..)| *e == entry).map(|(_, r, f, n)| (*r, *f, *n)).collect();
+        assert_eq!(callers(entry, "pgwire"), owned(&listed), "{entry}: hand it over inside `rights::held`, and list it here");
+    }
+}

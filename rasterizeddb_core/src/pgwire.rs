@@ -78,6 +78,8 @@ mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
+mod relation_guard_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
 mod set_config_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod advisory_lock_tests;

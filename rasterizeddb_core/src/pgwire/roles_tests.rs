@@ -2104,7 +2104,7 @@ async fn a_repeated_statement_on_a_spaced_name_follows_grants_and_policies() {
 }
 
 /// Runs `sql` as a prepared statement without parameters runs.
-async fn watched(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
+pub(super) async fn watched(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
     use tokio::io::AsyncReadExt;
     s.state.statement_failed = false;
     let key = Watched::Text(sql.into());

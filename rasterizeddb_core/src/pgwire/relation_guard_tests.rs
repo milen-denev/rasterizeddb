@@ -1,0 +1,326 @@
+//! The check made as a relation is opened (`core::rights`), met by whole
+//! statements.
+//!
+//! `pass_over` makes the checks of a statement's text say nothing of one
+//! table, so what refuses it here is the open. The other half runs what a
+//! role may do, which the open must not refuse.
+
+use super::owner_tests::{Session, ok, send, session};
+use super::roles_tests::{act_as, refused, roles};
+use super::*;
+use crate::core::rights::test_hooks::pass_over;
+
+async fn db() -> Arc<Database> {
+    crate::replication::test_support::in_memory_database().await
+}
+
+/// `worker`, who may make tables and owns `mine`, and the superuser's table
+/// `kept`, of which the checks made of a text say nothing.
+async fn with_kept(kept: &str) -> (Arc<Database>, Session) {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO worker").await;
+    ok(&db, &mut s, &format!("CREATE TABLE {kept} (id INT PRIMARY KEY, n INT)")).await;
+    ok(&db, &mut s, &format!("INSERT INTO {kept} VALUES (1, 10), (2, 20)")).await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO mine VALUES (1, 1), (2, 2)").await;
+    act_as(&mut s, None);
+    pass_over(kept);
+    (db, s)
+}
+
+/// Every shape of statement that reads or writes a table is refused it as it
+/// is opened, and runs once the role is given the right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_no_check_allowed_is_refused_as_it_is_opened() {
+    const K: &str = "guard_kept_a";
+    let (db, mut s) = with_kept(K).await;
+    let statements: Vec<String> = [
+        "SELECT * FROM {k}",
+        "SELECT id FROM {k} WHERE id = 1",
+        "SELECT count(*) FROM {k}",
+        "SELECT n, count(*) FROM {k} GROUP BY n ORDER BY n",
+        "SELECT m.id FROM mine m JOIN {k} h ON h.id = m.id",
+        "SELECT m.id, h.n FROM mine m LEFT JOIN {k} h ON h.id = m.id ORDER BY m.id",
+        "SELECT id FROM mine WHERE id IN (SELECT id FROM {k})",
+        "SELECT id FROM mine m WHERE EXISTS (SELECT 1 FROM {k} h WHERE h.id = m.id)",
+        "SELECT (SELECT max(n) FROM {k})",
+        "WITH w AS (SELECT * FROM {k}) SELECT * FROM w",
+        "SELECT * FROM (SELECT id FROM {k}) d",
+        "SELECT id FROM mine UNION ALL SELECT id FROM {k}",
+        "INSERT INTO mine SELECT id + 100, n FROM {k}",
+        "INSERT INTO {k} VALUES (3, 30)",
+        "UPDATE {k} SET n = 11 WHERE id = 1",
+        "UPDATE mine SET n = h.n FROM {k} h WHERE h.id = mine.id",
+        "UPDATE {k} SET n = m.n FROM mine m WHERE m.id = {k}.id",
+        "DELETE FROM mine USING {k} h WHERE h.id = mine.id AND h.id = 2",
+        "DELETE FROM {k} WHERE id = 3",
+        "EXPLAIN ANALYZE SELECT * FROM {k}",
+        "CREATE TABLE copied AS SELECT * FROM {k}",
+    ]
+    .iter()
+    .map(|sql| sql.replace("{k}", K))
+    .collect();
+    act_as(&mut s, Some("worker"));
+    for sql in &statements {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // Nothing was written on the way.
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE (id = 1 AND n = 10) OR (id = 2 AND n = 20)")).await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM mine WHERE id = n").await, 2);
+    // A superuser is asked nothing, and a role with the right is let through.
+    ok(&db, &mut s, &format!("SELECT * FROM {K}")).await;
+    ok(&db, &mut s, &format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    for sql in &statements {
+        ok(&db, &mut s, sql).await;
+    }
+}
+
+/// A right to write by one verb is none to write by another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_verb_is_asked_for_by_itself() {
+    const K: &str = "guard_kept_b";
+    let (db, mut s) = with_kept(K).await;
+    ok(&db, &mut s, &format!("GRANT SELECT, INSERT ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, &format!("INSERT INTO {K} VALUES (3, 30)")).await;
+    ok(&db, &mut s, &format!("INSERT INTO {K} VALUES (3, 31) ON CONFLICT (id) DO NOTHING")).await;
+    for sql in [
+        format!("UPDATE {K} SET n = 0"),
+        format!("DELETE FROM {K}"),
+        format!("DELETE FROM {K} USING mine WHERE mine.id = {K}.id"),
+        format!("INSERT INTO {K} VALUES (3, 32) ON CONFLICT (id) DO UPDATE SET n = 0"),
+        format!("ALTER TABLE {K} ADD COLUMN x INT"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {K} WHERE n >= 10")).await, 3);
+}
+
+/// Statements that run from what an earlier run of them taught
+/// (`execute_watched`), and those a function, a `DO` block or a cursor runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_and_nested_statements_are_asked_each_time() {
+    const K: &str = "guard_kept_c";
+    let (db, mut s) = with_kept(K).await;
+    ok(&db, &mut s, &format!("GRANT SELECT, UPDATE ON {K} TO worker")).await;
+    act_as(&mut s, Some("worker"));
+    let read = format!("SELECT n FROM {K} WHERE id = 1");
+    let write = format!("UPDATE {K} SET n = 10 WHERE id = 1");
+    for _ in 0..5 {
+        super::roles_tests::watched(&db, &mut s, &read).await.unwrap();
+        super::roles_tests::watched(&db, &mut s, &write).await.unwrap();
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, &format!("REVOKE SELECT, UPDATE ON {K} FROM worker")).await;
+    act_as(&mut s, Some("worker"));
+    for _ in 0..5 {
+        for sql in [&read, &write] {
+            let e = super::roles_tests::watched(&db, &mut s, sql).await.expect_err(sql);
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    ok(&db, &mut s, &format!("PREPARE again AS SELECT n FROM {K}")).await;
+    for sql in ["EXECUTE again".to_string(), format!("DO $$ BEGIN UPDATE {K} SET n = 0; END $$")] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K} WHERE n = 10")).await, 1);
+}
+
+/// A table whose policies hold the role is not opened for a statement whose
+/// text was not held to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_under_policies_is_not_opened_without_them() {
+    const K: &str = "guard_kept_d";
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker", "auditor"]).await;
+    for sql in [
+        format!("CREATE TABLE {K} (id INT PRIMARY KEY, who TEXT)"),
+        format!("INSERT INTO {K} VALUES (1, 'worker'), (2, 'other')"),
+        format!("GRANT SELECT, UPDATE, DELETE ON {K} TO worker, auditor"),
+        "ALTER ROLE auditor BYPASSRLS".to_string(),
+        format!("ALTER TABLE {K} ENABLE ROW LEVEL SECURITY"),
+        format!("CREATE POLICY own ON {K} USING (who = current_user)"),
+        "CREATE TABLE open_t (id INT PRIMARY KEY)".to_string(),
+        "INSERT INTO open_t VALUES (1)".to_string(),
+        "GRANT SELECT ON open_t TO worker".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K}")).await, 1);
+    pass_over(K);
+    for sql in [
+        format!("SELECT id FROM {K}"),
+        format!("SELECT o.id FROM open_t o JOIN {K} k ON k.id = o.id"),
+        format!("UPDATE {K} SET who = 'x'"),
+        format!("DELETE FROM {K}"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM open_t").await, 1, "a table with none is read as before");
+    act_as(&mut s, Some("auditor"));
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {K}")).await, 2, "exempt from them");
+}
+
+/// An owner's migration, by itself and in a block, with a key each way
+/// between its tables.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_migration_runs() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    act_as(&mut s, Some("app"));
+    for block in [false, true] {
+        if block {
+            ok(&db, &mut s, "BEGIN").await;
+        }
+        for sql in [
+            "CREATE TABLE par (id SERIAL PRIMARY KEY, name VARCHAR(20) NOT NULL, price NUMERIC(10,2) DEFAULT 1)",
+            "CREATE TABLE chi (id BIGSERIAL PRIMARY KEY, par_id INT REFERENCES par (id) ON DELETE CASCADE, doc JSONB)",
+            "INSERT INTO par (name) VALUES ('a'), ('b')",
+            "INSERT INTO chi (par_id, doc) VALUES (1, '{\"a\": 1}'), (2, '{\"b\": {\"c\": 2}}')",
+            "ALTER TABLE par ADD COLUMN extra INT NOT NULL DEFAULT 5",
+            "ALTER TABLE par ADD CONSTRAINT price_ok CHECK (price > 0)",
+            "ALTER TABLE par ALTER COLUMN price TYPE NUMERIC(12,2)",
+            "ALTER TABLE par RENAME COLUMN extra TO more",
+            "CREATE INDEX par_name ON par (name)",
+            "CREATE UNIQUE INDEX par_name_more ON par (name, more)",
+            "UPDATE chi SET doc = '{\"d\": 3}' WHERE id = 1",
+            "SELECT doc FROM chi",
+            "DELETE FROM par WHERE id = 2",
+            "ALTER TABLE par RENAME TO parent",
+            "INSERT INTO parent (name) VALUES ('c')",
+            "SELECT c.id FROM chi c JOIN parent p ON p.id = c.par_id",
+            "DROP INDEX par_name",
+            "DROP INDEX par_name_more",
+            "ALTER TABLE parent DROP COLUMN more",
+            "TRUNCATE parent CASCADE",
+            "DROP TABLE chi",
+            "DROP TABLE parent CASCADE",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        if block {
+            ok(&db, &mut s, "COMMIT").await;
+        }
+    }
+    let e = send(&db, &mut s, "SELECT * FROM parent").await.expect_err("dropped");
+    assert!(e.contains("42P01"), "{e}");
+}
+
+/// What a role reaches by another's right: the other side of a key, a view,
+/// a function, a trigger's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_lent_is_opened() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "user_r"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker, user_r",
+        "CREATE TABLE sup (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO sup VALUES (1, 10), (2, 20)",
+        "CREATE VIEW sup_v AS SELECT id, n FROM sup",
+        "CREATE VIEW sup_vv AS SELECT id FROM sup_v WHERE n > 10",
+        "CREATE FUNCTION sup_f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT n FROM sup WHERE id = 1'",
+        "GRANT SELECT ON sup_v, sup_vv TO user_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE TABLE par (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO par VALUES (1, 1), (2, 2)",
+        "CREATE VIEW par_v AS SELECT p.id FROM par p WHERE p.n > 0",
+        "GRANT SELECT ON par_v TO user_r",
+        "GRANT REFERENCES ON par TO user_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("user_r"));
+    for (sql, rows) in [
+        ("SELECT * FROM sup_v", 2),
+        ("SELECT * FROM sup_vv", 1),
+        ("SELECT sup_f()", 1),
+        ("SELECT * FROM par_v", 2),
+        ("SELECT a.id FROM sup_v a JOIN par_v b ON b.id = a.id", 2),
+        ("CREATE TABLE chi (id INT PRIMARY KEY, p INT REFERENCES par (id) ON DELETE CASCADE)", 0),
+        ("INSERT INTO chi VALUES (1, 1), (2, 2)", 0),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    for sql in ["SELECT * FROM sup", "SELECT * FROM par"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // The key's action writes the other role's table.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DELETE FROM par WHERE id = 1").await;
+    let e = refused(&db, &mut s, "SELECT * FROM chi").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE par RENAME TO par2").await;
+    act_as(&mut s, Some("user_r"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM chi").await, 1);
+}
+
+/// Grants on less than a whole table, on a partitioned table alone, and of
+/// the rights that are no read or write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrow_grants_open_what_they_name() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "CREATE TABLE cols (id INT PRIMARY KEY, a INT, b INT)",
+        "INSERT INTO cols VALUES (1, 1, 1), (2, 2, 2)",
+        "GRANT SELECT (id, a), UPDATE (a) ON cols TO app",
+        "CREATE TABLE ev (id INT, at DATE) PARTITION BY RANGE (at)",
+        "CREATE TABLE ev_25 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        "CREATE TABLE ev_26 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ev TO app",
+        "CREATE TABLE emptied (id INT PRIMARY KEY)",
+        "INSERT INTO emptied VALUES (1)",
+        "GRANT TRUNCATE ON emptied TO app",
+        "CREATE TABLE swept (id INT PRIMARY KEY)",
+        "INSERT INTO swept VALUES (1)",
+        "GRANT MAINTAIN ON swept TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("app"));
+    for (sql, rows) in [
+        ("SELECT id, a FROM cols", 2),
+        ("SELECT id FROM cols WHERE id = 1 FOR UPDATE", 1),
+        ("UPDATE cols SET a = 5 WHERE id = 1", 0),
+        ("INSERT INTO ev VALUES (1, '2025-05-05'), (2, '2026-05-05')", 0),
+        ("SELECT id FROM ev", 2),
+        ("SELECT id FROM ev WHERE at >= '2026-01-01'", 1),
+        ("UPDATE ev SET at = '2026-06-06' WHERE id = 1", 0),
+        ("DELETE FROM ev WHERE id = 2", 0),
+        ("SELECT id FROM ev", 1),
+        ("TRUNCATE emptied", 0),
+        ("VACUUM swept", 0),
+        ("CREATE TEMP TABLE cols2 (id INT PRIMARY KEY, a INT)", 0),
+        ("INSERT INTO cols2 SELECT id, a FROM cols", 0),
+        ("SELECT id FROM cols2", 2),
+        ("DROP TABLE cols2", 0),
+    ] {
+        assert_eq!(ok(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    for sql in ["SELECT b FROM cols", "SELECT * FROM ev_25", "SELECT * FROM emptied", "SELECT * FROM swept"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+}
