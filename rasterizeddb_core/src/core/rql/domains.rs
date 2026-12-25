@@ -31,6 +31,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
+use crate::core::rql::lock_set::{tokens_spanned, Tok};
 use crate::core::rql::user_types::{fold, refusal, Refusal};
 use crate::core::sql_scan::{is_identifier_byte, matching_close, quoted_end, skip_comment, skip_quoted};
 
@@ -246,6 +247,7 @@ fn parse_alter(rest: &str) -> Result<DomainAlter, Refusal> {
             if expr.is_empty() {
                 return Err(syntax(after));
             }
+            one_expression(expr)?;
             return Ok(DomainAlter::SetDefault(expr.to_string()));
         }
         if starts_word(after, "NOT") && starts_word(after_word(after, "NOT"), "NULL") {
@@ -382,7 +384,136 @@ fn parse_create(rest: &str) -> Result<DomainStatement, Refusal> {
     if domain.base.starts_with('(') || !crate::core::rql::lock_set::queries_in(&domain.base).is_empty() {
         return Err(refusal("42601", "syntax error at or near \"(\""));
     }
+    one_type(&domain.base)?;
+    if let Some(default) = &domain.default {
+        one_expression(default)?;
+    }
     Ok(DomainStatement::Create(domain))
+}
+
+/// The words that begin a clause of a column's definition.
+const COLUMN_CLAUSES: &[&str] = &["CHECK", "CONSTRAINT", "DEFAULT", "GENERATED", "PRIMARY", "REFERENCES", "UNIQUE"];
+
+/// The words a type's name goes on with (`timestamp(3) with time zone`,
+/// `int ARRAY[3]`, `interval day to second`).
+const TYPE_WORDS: &[&str] = &[
+    "ARRAY", "CHAR", "CHARACTER", "DAY", "HOUR", "LOCAL", "MINUTE", "MONTH", "PRECISION", "SECOND", "SIGNED", "TIME", "TO", "UNSIGNED",
+    "VARYING", "WITH", "WITHOUT", "YEAR", "ZONE",
+];
+
+/// The first of [`COLUMN_CLAUSES`] that `text` holds, in brackets, in quotes
+/// or as a part of a word too: `CREATE TABLE` looks for some of them so.
+fn clause_in(text: &str) -> Option<&'static str> {
+    let upper = text.to_ascii_uppercase();
+    COLUMN_CLAUSES.iter().copied().find(|k| upper.contains(k))
+}
+
+/// The tokens of `text` outside its brackets, each with where it stands.
+/// Refused is a text that does not end where it is put into a statement: with
+/// a comma, a semicolon or a column's clause outside brackets, with brackets
+/// that do not match, or with a comment after its last word.
+fn unbracketed(text: &str) -> Result<Vec<(Tok<'_>, std::ops::Range<usize>)>, Refusal> {
+    let near = |at: usize| refusal("42601", format!("syntax error at or near \"{}\"", text[at..].split_whitespace().next().unwrap_or("")));
+    let (tokens, spans) = tokens_spanned(text);
+    let end = spans.last().map_or(0, |s| s.end);
+    if !text[end..].trim().is_empty() {
+        return Err(near(end));
+    }
+    let mut open: Vec<char> = Vec::new();
+    let mut out: Vec<(Tok<'_>, std::ops::Range<usize>)> = Vec::new();
+    for (token, span) in tokens.into_iter().zip(&spans) {
+        match token {
+            Tok::Punct(c @ ('(' | '[')) => open.push(c),
+            Tok::Punct(c @ (')' | ']')) => {
+                if open.pop() != Some(if c == ')' { '(' } else { '[' }) {
+                    return Err(near(span.start));
+                }
+            }
+            _ if !open.is_empty() => {}
+            Tok::Punct(',' | ';') => return Err(near(span.start)),
+            Tok::Word { text: word, quoted: false }
+                if COLUMN_CLAUSES.iter().any(|k| word.eq_ignore_ascii_case(k)) && !matches!(out.last(), Some((Tok::Punct('.'), _))) =>
+            {
+                return Err(near(span.start));
+            }
+            token => out.push((token, span.clone())),
+        }
+    }
+    // (And as `ALTER TABLE` and `CREATE TABLE` split what they are given.)
+    if !open.is_empty() || crate::core::rql::lexer_ct::split_definitions(text).len() > 1 {
+        return Err(refusal("42601", "syntax error at end of input"));
+    }
+    Ok(out)
+}
+
+/// Refuses a `DEFAULT` that is more than one expression: `1, DROP COLUMN c`
+/// became an action of the `ALTER TABLE` it is written into.
+fn one_expression(text: &str) -> Result<(), Refusal> {
+    unbracketed(text)?;
+    // (And as a column's definition is taken apart where it is written into
+    // one: that reads some spaces, brackets and quotes in another way.)
+    const HEAD: &str = "x int DEFAULT";
+    let (rest, _) = crate::core::rql::check::split_column_clauses(&format!("{HEAD} {text}"));
+    let (rest, _) = crate::core::rql::generated::split_clause(&rest);
+    let (rest, _) = crate::core::rql::column_default::split_clause(&rest);
+    // (`DEFAULT NULL` is left where it is.)
+    match clause_in(rest.strip_prefix(HEAD).unwrap_or(&rest)) {
+        Some(clause) => Err(refusal("42601", format!("syntax error at or near \"{clause}\""))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a base type that is more than a type's name.
+fn one_type(text: &str) -> Result<(), Refusal> {
+    let tokens = unbracketed(text)?;
+    let mut named = false;
+    // Where the name ends.
+    let mut name_end = 0;
+    for (i, (token, at)) in tokens.iter().enumerate() {
+        let before = i.checked_sub(1).map(|i| &tokens[i].0);
+        let fits = match token {
+            // The name, with its schema before it: with no space between
+            // them, where the column's type would end for `CREATE TABLE`, nor
+            // one in a word, which is none to `tokens_spanned` when it is not
+            // an ASCII one.
+            Tok::Word { text, quoted } if before.is_none() || before == Some(&Tok::Punct('.')) => {
+                let joined = at.start == name_end || before.is_none();
+                name_end = at.end;
+                joined && (*quoted || !text.contains(char::is_whitespace))
+            }
+            Tok::Punct('.') => {
+                let joined = at.start == name_end;
+                name_end = at.end;
+                joined && !named && matches!(before, Some(Tok::Word { .. }))
+            }
+            Tok::Word { text, quoted: false } => {
+                named = true;
+                TYPE_WORDS.iter().chain(&["COMPRESSION"]).any(|k| text.eq_ignore_ascii_case(k))
+                    || matches!(before, Some(Tok::Word { text, quoted: false }) if text.eq_ignore_ascii_case("COMPRESSION"))
+            }
+            _ => false,
+        };
+        if !fits {
+            return Err(refusal("42601", format!("syntax error at or near \"{}\"", text[at.start..].split_whitespace().next().unwrap_or(""))));
+        }
+    }
+    if tokens.is_empty() {
+        return Err(refusal("42601", "syntax error in CREATE DOMAIN: no base type"));
+    }
+    // What follows the name is read for clauses by its words alone.
+    match clause_in(&text[name_end..]) {
+        Some(clause) => Err(refusal("42601", format!("syntax error at or near \"{clause}\""))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses to write the definition of `domain` into a statement when it is
+/// not what [`parse_create`] takes: releases before 1.2.10 stored any text.
+fn check_stored(domain: &Domain, with_default: bool) -> Result<(), Refusal> {
+    let default = domain.default.as_deref().filter(|_| with_default).unwrap_or("");
+    one_type(&domain.base).and_then(|()| one_expression(default)).map_err(|(code, message)| {
+        (code, format!("the definition of domain \"{}\" is not one type and one default: {message}", domain.name))
+    })
 }
 
 /// The clauses that end a domain's base type or default.
@@ -658,6 +789,8 @@ pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusa
         for (start, end) in found.definitions {
             let Some((column, type_start)) = crate::core::rql::user_types::column_name_and_type(sql, start, end) else { continue };
             let Some((d, type_end)) = domain_at(sql, type_start, defs) else { continue };
+            let own_default = crate::core::rql::join::find_keyword(&sql[type_end..end], "DEFAULT", 0).is_some();
+            check_stored(d, !own_default)?;
             let mut declaration = d.column_declaration(&column);
             // The column's own `NOT NULL`, kept apart from the domain's.
             if has_not_null(&sql[type_end..end]) {
@@ -669,7 +802,7 @@ pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusa
             edits.push((type_start, type_end, declaration));
             // The domain's default, unless the column has its own.
             if let Some(default) = &d.default
-                && crate::core::rql::join::find_keyword(&sql[type_end..end], "DEFAULT", 0).is_none()
+                && !own_default
             {
                 let end = start + sql[start..end].trim_end().len();
                 edits.push((end, end, format!(" DEFAULT {default}")));
@@ -701,6 +834,7 @@ pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusa
             // `AS d` only inside a CAST: followed by its closing parenthesis.
             let is_cast_as = bytes[i] != b':';
             if !is_cast_as || sql[end..].trim_start().starts_with(')') {
+                check_stored(d, false)?;
                 match checked_cast(sql, i, at, end, d)? {
                     Some(edit) => edits.push(edit),
                     None => edits.push((at, end, d.base.clone())),
@@ -1019,6 +1153,95 @@ mod tests {
         assert_eq!(p.next_check_name(), "posint_check1");
         p.checks.push(("posint_check1".into(), "TRUE".into()));
         assert_eq!(p.next_check_name(), "posint_check2");
+    }
+
+    #[test]
+    fn a_domain_is_one_type_and_one_default() {
+        let code = |sql: &str| parse_domain_statement(sql).unwrap().map(|_| ()).map_err(|(code, _)| code);
+        // As a stored row reads, and as `CREATE DOMAIN` is written.
+        for (definition, taken) in [
+            ("int, DROP COLUMN secret", false),
+            ("int, ALTER COLUMN secret SET DEFAULT 'evil'", false),
+            ("int DEFAULT 1, DROP COLUMN secret", false),
+            ("int DEFAULT 1, RENAME TO stolen", false),
+            ("int DEFAULT 1) , (2", false),
+            ("int DEFAULT (1", false),
+            ("int DEFAULT (1]", false),
+            ("int DEFAULT 1; DROP TABLE t", false),
+            ("int DEFAULT 1 REFERENCES t(id)", false),
+            ("int DEFAULT 1 -- the rest", false),
+            ("int REFERENCES t(id)", false),
+            ("int UNIQUE", false),
+            ("int GENERATED ALWAYS AS (1) STORED", false),
+            ("int 5", false),
+            ("int foo", false),
+            ("int . REFERENCES year(id)", false),
+            ("int . UNIQUE", false),
+            ("int . \"a UNIQUE b\"", false),
+            ("int . notunique", false),
+            ("numeric(5,2) . UNIQUE", false),
+            ("int( REFERENCES year(id) )", false),
+            ("int( UNIQUE )", false),
+            ("int[ UNIQUE ]", false),
+            ("int('x UNIQUE y')", false),
+            ("int\u{2003}UNIQUE", false),
+            ("int\u{a0}UNIQUE", false),
+            ("int DEFAULT 1\u{3000}UNIQUE", false),
+            ("int DEFAULT 1\u{a0}REFERENCES year(id)", false),
+            ("int DEFAULT \u{3000}UNIQUE", false),
+            ("int DEFAULT ARRAY[1 UNIQUE ]", false),
+            ("int DEFAULT x . UNIQUE", false),
+            ("int DEFAULT 7 + (GENERATED (')', ') UNIQUE '))", false),
+            ("int", true),
+            ("\"Check Status\"", true),
+            ("public.unique_kind", true),
+            ("text DEFAULT 'my UNIQUE key, it''s a CHECK'", true),
+            ("text DEFAULT 'a\u{3000}UNIQUE b'", true),
+            ("text DEFAULT 'generated (auto)'", true),
+            ("text DEFAULT lower('REFERENCES t(id)')", true),
+            ("int[] DEFAULT ARRAY[1,2]", true),
+            ("int ARRAY[3]", true),
+            ("numeric(10,2) DEFAULT round(1.234, 2) NOT NULL", true),
+            ("numeric(5,-2)", true),
+            ("public.\"Mood\"[]", true),
+            ("pg_catalog.int4", true),
+            ("double precision", true),
+            ("character varying(5) COLLATE \"C\" DEFAULT 'a, b; (c'", true),
+            ("timestamp(3) with time zone DEFAULT now() AT TIME ZONE 'UTC'", true),
+            ("interval day to second", true),
+            ("text COMPRESSION zstd", true),
+            ("int DEFAULT NULL", true),
+            ("text DEFAULT CASE WHEN true THEN 'a' ELSE 'b' END CHECK (VALUE <> 'c')", true),
+        ] {
+            assert_eq!(code(&format!("CREATE DOMAIN d AS {definition}")).is_ok(), taken, "{definition}");
+            let stored = vec![parse_definition("d", definition).unwrap()];
+            for sql in ["ALTER TABLE t ADD COLUMN x d", "CREATE TABLE t (id int, x d)"] {
+                assert_eq!(rewrite_with(sql, &stored).is_ok(), taken, "{sql}: {definition}");
+            }
+        }
+        for (default, taken) in [
+            ("1, DROP COLUMN secret", false),
+            ("1, RENAME TO v4gone", false),
+            ("1, DROP CONSTRAINT v5_pkey", false),
+            ("1, ALTER COLUMN secret SET DEFAULT 'evil', ADD COLUMN zz int", false),
+            ("1,", false),
+            ("1) , (2", false),
+            ("1 CHECK (VALUE > 2)", false),
+            ("ARRAY[1, 2]", true),
+            ("coalesce(NULL, 'a, b')", true),
+            ("'x' COLLATE \"C\"", true),
+            ("now() - interval '1 day'", true),
+            ("NULL", true),
+        ] {
+            let sql = format!("ALTER DOMAIN d SET DEFAULT {default}");
+            assert_eq!(code(&sql), if taken { Ok(()) } else { Err("42601") }, "{sql}");
+        }
+        // Only what is written out is asked about.
+        let stored = vec![parse_definition("d", "int DEFAULT 1, DROP COLUMN secret").unwrap()];
+        assert!(rewrite_with("ALTER TABLE t ADD COLUMN x d DEFAULT 2", &stored).is_ok());
+        assert!(rewrite_with("SELECT 1::d", &stored).is_ok());
+        let stored = vec![parse_definition("d", "int, (SELECT 1)").unwrap()];
+        assert_eq!(rewrite_with("SELECT 1::d", &stored).unwrap_err().0, "42601");
     }
 
     #[test]

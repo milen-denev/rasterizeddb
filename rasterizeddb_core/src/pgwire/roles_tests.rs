@@ -3837,6 +3837,8 @@ async fn a_default_is_asked_about_where_it_is_declared() {
         "CREATE FUNCTION emine() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''mine'')'",
         "CREATE TABLE plain (id INT, x BIGINT)",
         "CREATE TABLE parted (id INT, x BIGINT) PARTITION BY RANGE (id)",
+        "CREATE DOMAIN edom AS bigint DEFAULT 1",
+        "CREATE TABLE of_edom (id INT PRIMARY KEY, x edom)",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -3860,9 +3862,20 @@ async fn a_default_is_asked_about_where_it_is_declared() {
             format!("ALTER TABLE plain ALTER COLUMN x SET DEFAULT {default}"),
             format!("ALTER TABLE parted ALTER COLUMN x SET DEFAULT {default}"),
             format!("ALTER TABLE plain ADD COLUMN y BIGINT DEFAULT {default}"),
+            format!("ALTER DOMAIN edom SET DEFAULT {default}"),
         ] {
             let e = refused(&db, &mut s, &sql).await;
             assert!(e.contains("permission denied for sequence es"), "{sql}: {e}");
+        }
+        #[cfg(feature = "columnar")]
+        {
+            ok(&db, &mut s, &format!("CREATE DOMAIN sdom AS bigint DEFAULT {default}")).await;
+            for x in [format!("BIGINT DEFAULT {default}"), "sdom".to_string()] {
+                let sql = format!("CREATE SETTLING TABLE no (id INT PRIMARY KEY, x {x}) SETTLE WHEN (id < 0)");
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("permission denied for sequence es"), "{sql} ({default}): {e}");
+            }
+            ok(&db, &mut s, "DROP DOMAIN sdom").await;
         }
     }
     // Its own, and what a superuser gave its table.
@@ -3875,6 +3888,20 @@ async fn a_default_is_asked_about_where_it_is_declared() {
         "CREATE TABLE later (id INT, x BIGINT DEFAULT (1 + nextval(lower('MINE'))))",
         "INSERT INTO later (id) VALUES (1)",
         "GRANT INSERT ON own, later TO eb",
+        "INSERT INTO of_edom (id) VALUES (1)",
+        "ALTER DOMAIN edom SET DEFAULT nextval('mine')",
+        "INSERT INTO of_edom (id) VALUES (2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM of_edom WHERE id = 1").await.as_deref(), Some("1"));
+    #[cfg(feature = "columnar")]
+    for sql in [
+        "CREATE SETTLING TABLE own_s (id BIGINT DEFAULT nextval('mine') PRIMARY KEY, a INT) SETTLE WHEN (a < 0)",
+        "INSERT INTO own_s (a) VALUES (1)",
+        // (`edom` takes its default from `mine` by now.)
+        "CREATE SETTLING TABLE own_d (id INT PRIMARY KEY, x edom) SETTLE WHEN (id < 0)",
+        "INSERT INTO own_d (id) VALUES (1)",
     ] {
         ok(&db, &mut s, sql).await;
     }
@@ -3993,4 +4020,65 @@ async fn a_sequences_value_is_told_to_who_may_read_it() {
         let e = refused(&db, &mut s, &ask).await;
         assert!(e.contains(&format!("permission denied for sequence {sequence}")), "{e}");
     }
+}
+
+/// A domain's default is written into the tables of whoever uses the domain:
+/// it brings no other action there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_domains_default_is_one_expression_in_anothers_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["da", "dv"]).await;
+    act_as(&mut s, Some("da"));
+    ok(&db, &mut s, "CREATE DOMAIN dd AS int DEFAULT 1").await;
+    act_as(&mut s, Some("dv"));
+    ok(&db, &mut s, "CREATE TABLE dt (id INT PRIMARY KEY, secret TEXT, x dd)").await;
+    ok(&db, &mut s, "INSERT INTO dt VALUES (1, 's1', 1)").await;
+    act_as(&mut s, Some("da"));
+    for rest in [
+        "DROP COLUMN secret",
+        "RENAME TO gone",
+        "DROP CONSTRAINT dt_pkey",
+        "ALTER COLUMN secret SET DEFAULT 'evil', ADD COLUMN zz INT",
+    ] {
+        for sql in [
+            format!("ALTER DOMAIN dd SET DEFAULT 2, {rest}"),
+            format!("CREATE DOMAIN dn AS int, {rest}"),
+            format!("CREATE DOMAIN dn AS int DEFAULT 2, {rest}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("syntax error"), "{sql}: {e}");
+        }
+    }
+    ok(&db, &mut s, "ALTER DOMAIN dd SET DEFAULT greatest(2, 3)").await;
+    act_as(&mut s, Some("dv"));
+    ok(&db, &mut s, "INSERT INTO dt (id) VALUES (2)").await;
+    refused(&db, &mut s, "INSERT INTO dt (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT secret FROM dt WHERE id = 1").await.as_deref(), Some("s1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT coalesce(secret, 'none') FROM dt WHERE id = 2").await.as_deref(), Some("none"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT x FROM dt WHERE id = 2").await.as_deref(), Some("3"));
+}
+
+/// A trigger's `WHEN` is one condition: it brings no `FROM` into the
+/// statement that asks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_condition_is_a_condition_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE wt (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE wo (n INT)",
+        "INSERT INTO wo VALUES (1)",
+        "CREATE FUNCTION wf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 9; RETURN NEW; END'",
+        "CREATE TRIGGER w1 BEFORE INSERT ON wt FOR EACH ROW WHEN (NEW.id > 1 OR NEW.a IS NULL) EXECUTE FUNCTION wf()",
+        "INSERT INTO wt VALUES (1, 1), (2, 1), (0, NULL)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let set = "SELECT string_agg(id::text || ':' || a::text, ' ' ORDER BY id) FROM wt";
+    assert_eq!(first_cell(&db, &mut s, set).await.as_deref(), Some("0:9 1:1 2:9"));
+    let more = "true THEN true ELSE false END FROM wo WHERE CASE WHEN true";
+    ok(&db, &mut s, "DROP TRIGGER w1 ON wt").await;
+    ok(&db, &mut s, &format!("CREATE TRIGGER w2 BEFORE INSERT ON wt FOR EACH ROW WHEN ({more}) EXECUTE FUNCTION wf()")).await;
+    refused(&db, &mut s, "INSERT INTO wt VALUES (3, 1)").await;
 }

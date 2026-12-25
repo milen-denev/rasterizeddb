@@ -13493,6 +13493,15 @@ where
         return ran;
     }
     if let Some(parsed) = crate::core::rql::domains::parse_domain_statement(stmt) {
+        // Written into the tables of the domain by statements of the engine's
+        // own, which ask nothing. (`CREATE DOMAIN` writes none: a table made
+        // of it is asked about with its default written out.)
+        if state.role_rights()
+            && matches!(parsed, Ok(crate::core::rql::domains::DomainStatement::Alter { .. }))
+            && let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), stmt)).await
+        {
+            return fail_statement(state, stream, code, &message).await;
+        }
         let ran = Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
         if ran.is_ok() && !state.statement_failed {
             Box::pin(privilege_statements::record_object_owner(database, state, made)).await;
