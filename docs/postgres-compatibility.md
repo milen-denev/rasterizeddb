@@ -857,9 +857,9 @@ PostgreSQL.
   same values under the `=` columns, found by an index over those. A constraint with
   no `=` compares it with every row of the table, one writer at a time: give a large
   table one with `=`.
-- `DEFERRABLE` and `INITIALLY DEFERRED` are accepted, and the constraint is checked
-  at once. `INCLUDE (…)`, `WITH (…)` and `USING INDEX TABLESPACE` are accepted and
-  not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
+- One that is `DEFERRABLE` is checked as the statement ends, or at `COMMIT` where it
+  is deferred ([`DEFERRABLE` keys](#deferrable-keys)). `INCLUDE (…)`, `WITH (…)` and
+  `USING INDEX TABLESPACE` are accepted and not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
   (`0A000`), as in PostgreSQL.
 - An expression (`lower(name) WITH =`) is kept in a hidden stored column, as a unique
   index's is ([indexes.md](indexes.md)). `DROP CONSTRAINT` leaves that column, which
@@ -1095,7 +1095,7 @@ the second goes on when the first ends, with 23505 if it committed.
 
 ## `DEFERRABLE` keys
 
-`UNIQUE` and `PRIMARY KEY` constraints may be `DEFERRABLE [INITIALLY
+`UNIQUE`, `PRIMARY KEY` and `EXCLUDE` constraints may be `DEFERRABLE [INITIALLY
 DEFERRED]`, and `SET CONSTRAINTS` moves them as it does a foreign key. Such a
 key is checked as the statement ends (`UPDATE t SET id = id + 1` works, and so
 does a `MERGE` that swaps two values), or at `COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
@@ -2604,8 +2604,9 @@ source) all run now and are no longer gaps. What is still missing:
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with every item but `PG_CONTEXT`
-  (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
+  DIAGNOSTICS` with every item (`PG_CONTEXT` leaves out a function run as one
+  expression;
+  `PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
   sends neither with the error; `PG_EXCEPTION_CONTEXT` ends at the function
   that asks), an error's CONTEXT with its function, line and statement (not of a
   function run as one expression, nor the expression's own text),

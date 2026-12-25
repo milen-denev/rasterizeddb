@@ -2176,7 +2176,7 @@ fn table_indexes(
             definition: crate::core::rql::exclusion::definition(key, shown).unwrap_or_default(),
             expression: None,
             delete_columns: Vec::new(),
-            deferral: Default::default(),
+            deferral: key.deferral,
             operators,
         });
     }

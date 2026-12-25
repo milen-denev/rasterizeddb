@@ -28,7 +28,7 @@
 //! A peer's transaction that is applied ([`begin_applied`]) waits so under
 //! every deferrable key.
 //!
-//! # `DEFERRABLE` keys: UNIQUE and PRIMARY KEY
+//! # `DEFERRABLE` keys: UNIQUE, PRIMARY KEY and EXCLUDE
 //!
 //! One is checked as the statement ends, or at COMMIT where it is deferred.
 //! A write that meets its value in another row notes the value ([`put_off`])
@@ -387,10 +387,11 @@ pub(crate) async fn check_keys<'a>(database: &Arc<Database>, tx: TxId, keys: imp
             let Some(crate::core::database::Relation::Plain(table)) = database.relation(&key.table) else { break };
             let (held, met) = capture(table.key_held_twice(&key.name, &key.values, tx)).await;
             let refused = match held {
-                Ok(false) => break,
-                Ok(true) => {
-                    crate::core::rql::failing_row::note_table(&key.message, &key.table);
-                    return Err(key.message.clone());
+                Ok(None) => break,
+                Ok(Some(said)) => {
+                    let message = if said.is_empty() { key.message.clone() } else { said };
+                    crate::core::rql::failing_row::note_table(&message, &key.table);
+                    return Err(message);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => e.to_string(),
                 Err(e) => return Err(e.to_string()),

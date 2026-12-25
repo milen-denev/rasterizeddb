@@ -21,6 +21,7 @@
 //! ([`super::expression_key`]).
 
 use crate::core::db_type::DbType;
+use crate::core::rql::foreign_key::Deferral;
 use crate::core::rql::unique_key::{self, UniqueKey};
 
 /// The access method written: how PostgreSQL would look the rows up, kept
@@ -211,7 +212,7 @@ pub fn parse(clause: &str, table: &str) -> Result<Option<Parsed>, String> {
         operators.push(operator);
     }
 
-    let (predicate, included) = trailer(&rest[close + 1..])?;
+    let (predicate, included, deferral) = trailer(&rest[close + 1..])?;
     if method == Method::Hash && !included.is_empty() {
         return Err("access method \"hash\" does not support included columns".to_string());
     }
@@ -224,6 +225,7 @@ pub fn parse(clause: &str, table: &str) -> Result<Option<Parsed>, String> {
         key: UniqueKey {
             predicate,
             exclusion: Some(Exclusion { method, operators }),
+            deferral,
             ..UniqueKey::new(name.unwrap_or_else(|| unique_key::name_with_label(&stem, LABEL)), columns)
         },
         named,
@@ -301,9 +303,10 @@ fn element(item: &str, method: Method) -> Result<(&str, Operator), String> {
     Ok((element, operator))
 }
 
-/// What follows the list: its predicate and the columns of `INCLUDE (…)`.
-/// Those, storage options and a tablespace change no answer.
-fn trailer(tail: &str) -> Result<(Option<String>, Vec<String>), String> {
+/// What follows the list: its predicate, the columns of `INCLUDE (…)`, and
+/// when it is checked. Those columns, storage options and a tablespace change
+/// no answer.
+fn trailer(tail: &str) -> Result<(Option<String>, Vec<String>, Deferral), String> {
     let mut rest = tail.trim();
     let group = |text: &str| -> Result<usize, String> {
         let open = text.find('(').ok_or("syntax error at end of input")?;
@@ -311,6 +314,7 @@ fn trailer(tail: &str) -> Result<(Option<String>, Vec<String>), String> {
     };
     let mut predicate = None;
     let mut included = Vec::new();
+    let mut deferral = Deferral::NotDeferrable;
     while !rest.is_empty() {
         let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(rest, word);
         if starts("INCLUDE") {
@@ -356,16 +360,15 @@ fn trailer(tail: &str) -> Result<(Option<String>, Vec<String>), String> {
             predicate = Some(text.to_string());
             rest = body[end..].trim_start();
         } else {
-            attributes(rest)?;
+            deferral = attributes(rest)?;
             break;
         }
     }
-    Ok((predicate, included))
+    Ok((predicate, included, deferral))
 }
 
-/// `[NOT] DEFERRABLE [INITIALLY IMMEDIATE | DEFERRED]`, which is checked at
-/// once as a UNIQUE's is.
-fn attributes(text: &str) -> Result<(), String> {
+/// `[NOT] DEFERRABLE [INITIALLY IMMEDIATE | DEFERRED]`.
+fn attributes(text: &str) -> Result<Deferral, String> {
     let words: Vec<String> = text.split_whitespace().map(|w| w.to_ascii_uppercase()).collect();
     let mut words = words.iter().map(String::as_str).peekable();
     while let Some(word) = words.next() {
@@ -380,7 +383,7 @@ fn attributes(text: &str) -> Result<(), String> {
             _ => return Err(near(word)),
         }
     }
-    Ok(())
+    super::foreign_key::parse_deferral(text)
 }
 
 /// Why a column of `db_type` cannot be compared with `operator`: `None`
@@ -445,7 +448,7 @@ pub fn definition(key: &UniqueKey, shown: impl Fn(&str) -> String) -> Option<Str
     let list: Vec<String> =
         key.columns.iter().zip(&exclusion.operators).map(|(c, op)| format!("{} WITH {}", shown(c), op.text())).collect();
     let predicate = key.predicate_display().map(|p| format!(" WHERE ({p})")).unwrap_or_default();
-    Some(format!("EXCLUDE USING {} ({}){predicate}", exclusion.method.name(), list.join(", ")))
+    Some(format!("EXCLUDE USING {} ({}){predicate}{}", exclusion.method.name(), list.join(", "), key.deferral.sql()))
 }
 
 /// What two tables' exclusion constraints are the same by, whatever each is
