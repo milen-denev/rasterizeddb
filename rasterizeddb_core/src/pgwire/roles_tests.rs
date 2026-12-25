@@ -738,6 +738,7 @@ async fn a_write_is_asked_for_however_it_is_spelled() {
     ] {
         ok(&db, &mut s, sql).await;
     }
+    let mut wrong = Vec::new();
     for role in ["nobody_r", "reader_r"] {
         for sql in [
             "UPDATEX sec SET v = 0",
@@ -772,13 +773,19 @@ async fn a_write_is_asked_for_however_it_is_spelled() {
         ] {
             act_as(&mut s, Some(role));
             let e = refused(&db, &mut s, sql).await;
-            assert!(e.contains("42501") || e.contains("42601"), "{role}: {sql}: {e}");
+            // A word that is no verb is a syntax error; under EXPLAIN it
+            // carries the executor's own code.
+            let no_verb = e.contains("0A000") && e.contains("syntax error or unsupported query");
+            if !(e.contains("42501") || e.contains("42601") || no_verb) {
+                wrong.push(format!("{role}: {sql}: {e}"));
+            }
             act_as(&mut s, None);
             let kept = first_cell(&db, &mut s, "SELECT count(*) || ':' || sum(v) FROM sec").await;
             assert_eq!(kept.as_deref(), Some("2:30"), "{role}: {sql}");
             assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM chi").await.as_deref(), Some("1"), "{role}: {sql}");
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // With the rights, the same forms run.
     act_as(&mut s, Some("writer_r"));
     for sql in [
