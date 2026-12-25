@@ -164,6 +164,11 @@ async fn every(database: &Arc<Database>, state: &SessionState) -> Vec<Index> {
     out
 }
 
+/// Whether the session may name an index `name`.
+pub(super) async fn is_there(database: &Arc<Database>, state: &SessionState, name: &str) -> bool {
+    every(database, state).await.iter().any(|i| i.stored.eq_ignore_ascii_case(name) || i.shown.eq_ignore_ascii_case(name))
+}
+
 /// The index of a temporary table that the session calls `name`; `None` for
 /// any other index.
 pub(super) async fn of_a_temporary(database: &Arc<Database>, state: &SessionState, name: &str) -> Option<String> {

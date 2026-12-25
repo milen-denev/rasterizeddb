@@ -1,0 +1,455 @@
+//! What an `ALTER TABLE`, `ALTER INDEX` or `ALTER MATERIALIZED VIEW` names and
+//! asks for where the engine has nothing to change: an index that is not
+//! there, a storage that no type has, a rule. They were taken with no look at
+//! any of it. Those that say more than the engine's own actions do are
+//! written as the statements that do it (`ALTER CONSTRAINT`, `RESTART`).
+
+use super::*;
+use crate::core::row::schema::TableSchema;
+use crate::core::rql::catalog_model::{column_type_oid, format_type};
+use crate::core::rql::lock_set::{self, Tok};
+use crate::core::rql::triggers::{name_of, words};
+use crate::core::rql::views::{self, quote_ident};
+use crate::core::sql_scan::{shown_spaces, starts_with_keyword};
+
+type Failure = (&'static str, String);
+
+/// What a statement comes to.
+pub(super) enum Meant {
+    /// Nothing to change; answered with this tag.
+    Done(&'static str),
+    /// These statements, all or none.
+    Instead(Vec<String>, &'static str),
+}
+
+/// `stmt` as one of this module's; `None` for one that runs as written.
+pub(super) async fn read(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Result<Meant, Failure>> {
+    let text = crate::core::sql_scan::after_leading_comments(stmt).trim().trim_end_matches(';').trim_end();
+    let alters = starts_with_keyword(text, "ALTER");
+    if !alters && !starts_with_keyword(text, "CREATE") {
+        return None;
+    }
+    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"enforced") && leaves_unenforced(text) {
+        return Some(Err(("0A000", "NOT ENFORCED constraints are not supported".to_string())));
+    }
+    if !alters {
+        return None;
+    }
+    let object = text["ALTER".len()..].trim_start();
+    if starts_with_keyword(object, "TABLE") {
+        return of_a_table(database, state, text).await;
+    }
+    let done = if starts_with_keyword(object, "INDEX") {
+        of_an_index(database, state, &words(text)).await?
+    } else if starts_with_keyword(object, "MATERIALIZED") {
+        of_a_materialized_view(database, state, &words(text)).await?
+    } else {
+        return None;
+    };
+    Some(done)
+}
+
+/// Runs what [`read`] gave.
+pub(super) async fn run<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, meant: Result<Meant, Failure>) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (statements, tag) = match meant {
+        Ok(Meant::Done(tag)) => (Vec::new(), tag),
+        Ok(Meant::Instead(statements, tag)) => (statements, tag),
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
+    if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
+        return fail_statement(state, stream, "25006", &read_only_message(tag)).await;
+    }
+    let own_block = state.transaction.is_none() && statements.len() > 1;
+    if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let mut ran: Result<(), Failure> = Ok(());
+    for sql in &statements {
+        if let Err(e) = view_statements::run_ddl_as_caller(database, state, sql).await? {
+            ran = Err((sqlstate_for(&e), e));
+            break;
+        }
+    }
+    if own_block {
+        let ended = end_own_block(database, state, ran.is_ok()).await;
+        ran = ran.and(ended);
+    }
+    match ran {
+        Ok(()) => send_command_complete(stream, tag).await,
+        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+    }
+}
+
+/// Whether a constraint of the `CREATE TABLE` or `ALTER TABLE` `text` is `NOT
+/// ENFORCED`. (A column of that name may be negated in a condition.)
+fn leaves_unenforced(text: &str) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(text);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(1..5).any(|i| kw(i, "TABLE")) {
+        return false;
+    }
+    (2..toks.len()).any(|i| {
+        kw(i, "ENFORCED")
+            && kw(i - 1, "NOT")
+            && match &toks[i - 2] {
+                Tok::Punct(p) => *p == ')',
+                before => !["AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IS", "CASE", "IN", "LIKE"].iter().any(|w| lock_set::is_kw(before, w)),
+            }
+    })
+}
+
+fn near(word: Option<&String>) -> Failure {
+    match word {
+        Some(word) => ("42601", format!("syntax error at or near \"{}\"", shown_spaces(word))),
+        None => ("42601", "syntax error at end of input".to_string()),
+    }
+}
+
+/// The refusal of a tablespace that is not there: `pg_default` is the one.
+fn tablespace(name: Option<&String>) -> Option<Failure> {
+    let Some(word) = name else { return Some(near(None)) };
+    match name_of(word).as_str() {
+        "pg_default" => None,
+        "pg_global" => Some(("22023", "only shared relations can be placed in pg_global tablespace".to_string())),
+        other => Some(("42704", format!("tablespace \"{}\" does not exist", shown_spaces(other)))),
+    }
+}
+
+/// The options of the group `( … )`, each name with its value.
+fn options(group: &str) -> Vec<(String, Option<String>)> {
+    let inner = group.trim().trim_start_matches('(').trim_end_matches(')');
+    crate::core::rql::lexer_ct::split_definitions(inner)
+        .iter()
+        .map(|option| match option.split_once('=') {
+            Some((key, value)) => (key.trim().trim_matches('"').to_ascii_lowercase(), Some(value.trim().to_string())),
+            None => (option.trim().trim_matches('"').to_ascii_lowercase(), None),
+        })
+        .collect()
+}
+
+fn unknown_option(name: &str) -> Failure {
+    ("22023", format!("unrecognized parameter \"{name}\""))
+}
+
+/// Whether the index called `word` is one of `table`.
+async fn has_index(database: &Arc<Database>, state: &SessionState, table: &str, word: &str) -> bool {
+    let name = name_of(word);
+    // (One of a temporary table is stored under a name of its own.)
+    let name = index_statements::of_a_temporary(database, state, &name).await.unwrap_or(name);
+    alter_objects::table_of_index(database, &name).is_some_and(|of| of.eq_ignore_ascii_case(table))
+        || crate::core::rql::declared_indexes::load(database, state.current_tx())
+            .await
+            .iter()
+            .any(|d| d.name == name && d.table.eq_ignore_ascii_case(table))
+}
+
+/// The refusal of `ALTER [COLUMN] column` followed by `rest`, one of the
+/// column's settings, or of a `DROP NOT NULL` it cannot take. `rekeyed`: the
+/// statement drops a constraint too, which may be the key.
+fn of_a_column(table: &str, schema: &TableSchema, column: &str, rest: &[String], rekeyed: bool) -> Option<Failure> {
+    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+    let shown = shown_spaces(column);
+    let upper: Vec<String> = rest.iter().map(|w| w.to_ascii_uppercase()).collect();
+    match upper.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["DROP", "NOT", "NULL"] => {
+            if crate::core::rql::column_default::identity_of(column, &schema.defaults).is_some() {
+                return Some(("42601", format!("column \"{shown}\" of relation \"{}\" is an identity column", shown_spaces(table))));
+            }
+            let keyed = crate::core::rql::unique_key::primary_key_of_named(schema, table)
+                .is_some_and(|k| k.columns.iter().any(|c| crate::core::rql::collation::base_of_key(c).eq_ignore_ascii_case(column)));
+            (keyed && !rekeyed).then(|| ("42P16", format!("column \"{shown}\" is in a primary key")))
+        }
+        ["SET", "STORAGE", kind] => {
+            if !["PLAIN", "EXTERNAL", "EXTENDED", "MAIN", "DEFAULT"].contains(&kind.trim_matches('\'')) {
+                return Some(("22023", format!("invalid storage type \"{}\"", rest[2].trim_matches('\''))));
+            }
+            let oid = column_type_oid(field, schema);
+            let fixed = matches!(oid, 16 | 18 | 20 | 21 | 23 | 26 | 700 | 701 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266 | 2950);
+            (fixed && !["PLAIN", "DEFAULT"].contains(&kind.trim_matches('\''))).then(|| {
+                let of = format_type(oid, None).unwrap_or_default();
+                ("0A000", format!("column data type {of} can only have storage PLAIN"))
+            })
+        }
+        ["SET" | "RESET", group] if group.starts_with('(') => {
+            options(&rest[1]).into_iter().find(|(name, _)| !matches!(name.as_str(), "n_distinct" | "n_distinct_inherited")).map(|(name, _)| unknown_option(&name))
+        }
+        _ => None,
+    }
+}
+
+/// A foreign key with the times of checking that `rest` gives it, as the
+/// statements that put it in the place of what it is.
+fn constraint_changed(head: &str, table: &str, schema: &TableSchema, words: &[String]) -> Result<Vec<String>, Failure> {
+    let Some(word) = words.first() else { return Err(near(None)) };
+    let name = name_of(word);
+    let has = |of: &[&str]| words[1..].windows(of.len()).any(|w| w.iter().zip(of).all(|(a, b)| a.eq_ignore_ascii_case(b)));
+    let shown = (shown_spaces(&name).into_owned(), shown_spaces(table).into_owned());
+    let Some(fk) = schema.foreign_keys.iter().find(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(&name)) else {
+        let other = schema.checks.iter().any(|c| !c.is_deleted && c.name.eq_ignore_ascii_case(&name))
+            || schema.unique_keys.iter().any(|k| !k.is_deleted && !k.is_index() && k.name.eq_ignore_ascii_case(&name))
+            || crate::core::rql::unique_key::primary_key_of_named(schema, table).is_some_and(|k| k.name.eq_ignore_ascii_case(&name));
+        return Err(match other {
+            true => ("42809", format!("constraint \"{}\" of relation \"{}\" is not a foreign key constraint", shown.0, shown.1)),
+            false => ("42704", format!("constraint \"{}\" of relation \"{}\" does not exist", shown.0, shown.1)),
+        });
+    };
+    if has(&["INHERIT"]) {
+        return Err(("0A000", "ALTER CONSTRAINT … INHERIT is not supported: RasterizedDB has no table inheritance".to_string()));
+    }
+    if let Some(odd) = words[1..].iter().find(|w| {
+        !["NOT", "DEFERRABLE", "INITIALLY", "DEFERRED", "IMMEDIATE", "ENFORCED"].iter().any(|k| w.eq_ignore_ascii_case(k))
+    }) {
+        return Err(near(Some(odd)));
+    }
+    if !has(&["DEFERRABLE"]) && !has(&["INITIALLY"]) {
+        return match has(&["ENFORCED"]) {
+            true => Ok(Vec::new()),
+            false => Err(near(None)),
+        };
+    }
+    let (never, late) = (has(&["NOT", "DEFERRABLE"]), has(&["INITIALLY", "DEFERRED"]));
+    if never && late {
+        return Err(("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE".to_string()));
+    }
+    let when = match (late, has(&["DEFERRABLE"]) && !never) {
+        (true, _) => " DEFERRABLE INITIALLY DEFERRED",
+        (_, true) => " DEFERRABLE",
+        _ => "",
+    };
+    let list = |columns: &[String]| {
+        columns.iter().map(|c| quote_ident(&crate::core::rql::collation::base_of_key(c))).collect::<Vec<_>>().join(", ")
+    };
+    let set = match fk.on_delete_columns.as_slice() {
+        [] => String::new(),
+        columns => format!(" ({})", list(columns)),
+    };
+    let quoted = quote_ident(&fk.name);
+    Ok(vec![
+        format!("{head} DROP CONSTRAINT {quoted}"),
+        format!(
+            "{head} ADD CONSTRAINT {quoted} FOREIGN KEY ({}) REFERENCES {} ({}){} ON DELETE {}{set} ON UPDATE {}{when}{}",
+            list(&fk.columns),
+            quote_ident(&fk.parent_table),
+            list(&fk.parent_columns),
+            if fk.match_full { " MATCH FULL" } else { "" },
+            fk.on_delete.sql(),
+            fk.on_update.sql(),
+            if fk.not_valid { " NOT VALID" } else { "" },
+        ),
+    ])
+}
+
+async fn of_a_table(database: &Arc<Database>, state: &SessionState, text: &str) -> Option<Result<Meant, Failure>> {
+    let w = words(text);
+    let is = |i: usize, k: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+    let mut at = 2;
+    at += if is(at, "IF") && is(at + 1, "EXISTS") { 2 } else { 0 };
+    let from = at;
+    at += if is(at, "ONLY") { 1 } else { 0 };
+    let table = name_of(w.get(at)?);
+    at += 1;
+    // `t *`: the table and what inherits from it, which is nothing.
+    if is(at, "*") {
+        if text.contains("--") {
+            return Some(Err(("0A000", "a comment in an ALTER TABLE t * is not supported".to_string())));
+        }
+        return Some(Ok(Meant::Instead(vec![format!("{} {}", w[..at].join(" "), w[at + 1..].join(" "))], "ALTER TABLE")));
+    }
+    let table = database.resolve_key(&table)?;
+    let head = format!("ALTER TABLE {}", w[from..at].join(" "));
+    let actions: Vec<&[String]> = w[at..].split(|x| x == ",").collect();
+    let word = |action: &[String], i: usize, k: &str| action.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+    let rekeyed = actions.iter().any(|a| word(a, 0, "DROP") && word(a, 1, "CONSTRAINT"));
+    for action in &actions {
+        if word(action, 0, "CLUSTER") && word(action, 1, "ON") {
+            let Some(index) = action.get(2) else { return Some(Err(near(None))) };
+            if !has_index(database, state, &table, index).await {
+                let message = format!("index \"{}\" for table \"{}\" does not exist", shown_spaces(&name_of(index)), shown_spaces(&table));
+                return Some(Err(("42704", message)));
+            }
+        }
+    }
+    let view = database.schema_view(&table)?;
+    let schema = view.schema();
+    let mut statements: Vec<Vec<String>> = Vec::with_capacity(actions.len());
+    let mut rewritten = false;
+    for action in &actions {
+        let shown = shown_spaces(&table);
+        let refusal = match action.first().map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("SET") if word(action, 1, "TABLESPACE") => tablespace(action.get(2)),
+            Some("ENABLE" | "DISABLE") => {
+                let rule = if word(action, 1, "ALWAYS") || word(action, 1, "REPLICA") { 3 } else { 2 };
+                word(action, rule - 1, "RULE").then(|| match action.get(rule) {
+                    Some(name) => ("42704", format!("rule \"{}\" for relation \"{shown}\" does not exist", shown_spaces(&name_of(name)))),
+                    None => near(None),
+                })
+            }
+            Some("NO") if word(action, 1, "INHERIT") => match action.get(2).map(|p| name_of(p)) {
+                Some(parent) if !database.has_table(&parent) => Some(("42P01", format!("relation \"{}\" does not exist", shown_spaces(&parent)))),
+                Some(parent) => Some(("42P01", format!("relation \"{}\" is not a parent of relation \"{shown}\"", shown_spaces(&parent)))),
+                None => Some(near(None)),
+            },
+            Some("ALTER") if word(action, 1, "CONSTRAINT") => match constraint_changed(&head, &table, schema, &action[2..]) {
+                Ok(changed) => {
+                    rewritten = true;
+                    statements.push(changed);
+                    continue;
+                }
+                Err(e) => Some(e),
+            },
+            Some("ALTER") => {
+                let name = if word(action, 1, "COLUMN") { 2 } else { 1 };
+                let column = action.get(name).map(|c| name_of(c)).unwrap_or_default();
+                let rest = action.get(name + 1..).unwrap_or_default();
+                if word(rest, 0, "RESTART")
+                    && let Some(sequence) = identity_sequence(schema, &column)
+                {
+                    rewritten = true;
+                    statements.push(vec![format!("ALTER SEQUENCE {} {}", quote_ident(&sequence), rest.join(" "))]);
+                    continue;
+                }
+                of_a_column(&table, schema, &column, rest, rekeyed)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            return Some(Err(refusal));
+        }
+        statements.push(vec![format!("{head} {}", action.join(" "))]);
+    }
+    rewritten.then(|| Ok(Meant::Instead(statements.concat(), "ALTER TABLE")))
+}
+
+/// The sequence that numbers the identity column `column`.
+fn identity_sequence(schema: &TableSchema, column: &str) -> Option<String> {
+    let default = schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(column))?;
+    default.identity?;
+    crate::core::rql::sequence::parse_nextval(&default.expression)
+}
+
+/// Whether the session's role may alter the relation `name`.
+async fn owned(database: &Arc<Database>, state: &SessionState, name: &str, noun: &str) -> Result<(), Failure> {
+    let rows = crate::core::rql::privileges::load_shared(database, state.current_tx()).await.map_err(|e| (sqlstate_for(&e), e))?;
+    if state.temp_tables.iter().any(|t| t.real == name) || alter_objects::owns(state, &rows, name) {
+        return Ok(());
+    }
+    Err(("42501", format!("must be owner of {noun} {}", shown_spaces(name))))
+}
+
+async fn of_an_index(database: &Arc<Database>, state: &SessionState, w: &[String]) -> Option<Result<Meant, Failure>> {
+    const TAG: &str = "ALTER INDEX";
+    let is = |i: usize, k: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+    let if_exists = is(2, "IF") && is(3, "EXISTS");
+    let at = if if_exists { 4 } else { 2 };
+    // `ALL IN TABLESPACE`, and what is read elsewhere.
+    if is(at, "ALL") && is(at + 1, "IN") || is(at + 1, "RENAME") || is(at + 1, "ATTACH") || is(at + 1, "OWNER") {
+        return None;
+    }
+    let name = name_of(w.get(at)?);
+    let shown = shown_spaces(&name).into_owned();
+    if !index_statements::is_there(database, state, &name).await {
+        if if_exists {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{shown}\" does not exist, skipping"));
+            return Some(Ok(Meant::Done(TAG)));
+        }
+        return Some(Err(match database.has_table(&name) {
+            true => ("42809", format!("\"{shown}\" is not an index")),
+            false => ("42P01", format!("relation \"{shown}\" does not exist")),
+        }));
+    }
+    if let Some(table) = alter_objects::table_of_index(database, &name)
+        && let Err(e) = owned(database, state, &table, "table").await
+    {
+        return Some(Err(e));
+    }
+    let refusal = match w.get(at + 1).map(|w| w.to_ascii_uppercase()).as_deref() {
+        Some("SET" | "RESET") if w.get(at + 2).is_some_and(|g| g.starts_with('(')) && w.len() == at + 3 => options(&w[at + 2]).into_iter().find_map(|(option, value)| {
+            const KNOWN: [&str; 7] =
+                ["fillfactor", "deduplicate_items", "fastupdate", "gin_pending_list_limit", "buffering", "pages_per_range", "autosummarize"];
+            if !KNOWN.contains(&option.as_str()) {
+                return Some(unknown_option(&option));
+            }
+            crate::core::compression::option_in_bounds(&option, value.as_deref()).err().map(|e| (sqlstate_for(&e), e))
+        }),
+        Some("SET") if is(at + 2, "TABLESPACE") => tablespace(w.get(at + 3)),
+        Some("ALTER") => Some(("0A000", "ALTER INDEX … ALTER COLUMN … SET STATISTICS is not supported here".to_string())),
+        Some("DEPENDS" | "NO") => Some(("0A000", "ALTER INDEX … DEPENDS ON EXTENSION is not supported: RasterizedDB has no extension mechanism".to_string())),
+        _ => Some(near(w.get(at + 1))),
+    };
+    Some(refusal.map_or(Ok(Meant::Done(TAG)), Err))
+}
+
+async fn of_a_materialized_view(database: &Arc<Database>, state: &SessionState, w: &[String]) -> Option<Result<Meant, Failure>> {
+    const TAG: &str = "ALTER MATERIALIZED VIEW";
+    let is = |i: usize, k: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+    let at = if is(3, "IF") && is(4, "EXISTS") { 5 } else { 3 };
+    // Its names and its owner are changed elsewhere, and what is not there is
+    // told there too.
+    let elsewhere = ["RENAME", "OWNER"].iter().any(|k| is(at + 1, k));
+    if !is(2, "VIEW") || elsewhere || w.get(at + 1).is_none() {
+        return None;
+    }
+    let name = name_of(w.get(at)?);
+    let tx = state.current_tx();
+    let shown = shown_spaces(&name).into_owned();
+    match views::lookup(database, &name, tx).await {
+        Ok(Some(view)) if view.kind == views::ViewKind::Materialized => {}
+        Ok(None) if !database.has_table(&name) && at == 5 => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{shown}\" does not exist, skipping"));
+            return Some(Ok(Meant::Done(TAG)));
+        }
+        Ok(None) if !database.has_table(&name) => return Some(Err(("42P01", format!("relation \"{shown}\" does not exist")))),
+        _ => return Some(Err(("42809", format!("\"{shown}\" is not a materialized view")))),
+    }
+    if let Err(e) = owned(database, state, &name, "materialized view").await {
+        return Some(Err(e));
+    }
+    for action in w[at + 1..].split(|x| x == ",") {
+        let word = |i: usize, k: &str| action.get(i).is_some_and(|x| x.eq_ignore_ascii_case(k));
+        let group = action.get(1).filter(|g| g.starts_with('('));
+        let refusal = match (action.first().map(|w| w.to_ascii_uppercase()).as_deref(), group) {
+            (Some("SET" | "RESET"), Some(group)) => {
+                match crate::core::compression::row_compression_option(group.trim_start_matches('(').trim_end_matches(')')) {
+                    Ok(None) => None,
+                    Ok(Some(_)) => Some(("0A000", "row_compression of a materialized view is not supported".to_string())),
+                    Err(e) => Some((sqlstate_for(&e), e)),
+                }
+            }
+            (Some("SET"), _) if word(1, "TABLESPACE") => tablespace(action.get(2)),
+            (Some("SET"), _) if word(1, "SCHEMA") && action.len() == 3 || word(1, "WITHOUT") && word(2, "CLUSTER") => None,
+            (Some("SET"), _) if word(1, "ACCESS") && word(2, "METHOD") => (!word(3, "heap") && !word(3, "DEFAULT"))
+                .then(|| ("0A000", "the access method of a materialized view cannot be changed".to_string())),
+            (Some("CLUSTER"), _) if word(1, "ON") => {
+                let there = match action.get(2) {
+                    Some(index) => has_index(database, state, &name, index).await,
+                    None => return Some(Err(near(None))),
+                };
+                let index = action.get(2).map(|i| name_of(i)).unwrap_or_default();
+                (!there).then(|| ("42704", format!("index \"{}\" for table \"{shown}\" does not exist", shown_spaces(&index))))
+            }
+            (Some("ALTER"), _) => {
+                let at = if word(1, "COLUMN") { 2 } else { 1 };
+                let column = action.get(at).map(|c| name_of(c)).unwrap_or_default();
+                let rest = action.get(at + 1..).unwrap_or_default();
+                let setting = rest.first().is_some_and(|w| ["SET", "RESET"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+                    && rest.get(1).is_some_and(|w| w.starts_with('(') || ["STATISTICS", "STORAGE", "COMPRESSION"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+                match database.schema_view(&name) {
+                    _ if !setting => Some(("0A000", "ALTER MATERIALIZED VIEW changes only the settings of a column".to_string())),
+                    Some(view) if !view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column)) => {
+                        Some(("42703", format!("column \"{}\" of relation \"{shown}\" does not exist", shown_spaces(&column))))
+                    }
+                    Some(view) => of_a_column(&name, view.schema(), &column, rest, false),
+                    None => None,
+                }
+            }
+            _ => Some(near(action.first())),
+        };
+        if let Some(refusal) = refusal {
+            return Some(Err(refusal));
+        }
+    }
+    Some(Ok(Meant::Done(TAG)))
+}

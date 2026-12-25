@@ -285,7 +285,7 @@ fn internal(e: String) -> Failure {
 }
 
 /// Whether the session's role may change what `key` names in the ACL.
-fn owns(state: &SessionState, rows: &[AclRow], key: &str) -> bool {
+pub(super) fn owns(state: &SessionState, rows: &[AclRow], key: &str) -> bool {
     state.principal.may_administer() || !state.role_rights() || privileges::owns(rows, &state.principal.name, key)
 }
 

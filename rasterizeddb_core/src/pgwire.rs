@@ -44,6 +44,7 @@ mod type_resolver;
 mod error_position;
 mod told_keys;
 mod index_statements;
+mod alter_forms;
 mod undefined_names;
 mod type_statements;
 mod routine_statements;
@@ -15837,32 +15838,59 @@ where
         // the statement before any of its actions is applied.
         let mut statements: Vec<String> = others.into_iter().collect();
         for (name, kind, index) in &constraints {
-            let columns = database.schema_view(&table).and_then(|view| {
+            let found = database.schema_view(&table).and_then(|view| {
                 view.schema()
                     .unique_keys
                     .iter()
                     .find(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(index))
                     .map(|k| {
-                        k.columns
+                        let columns = k
+                            .columns
                             .iter()
                             .map(|c| crate::core::rql::collation::companion_of(c).map_or_else(|| c.clone(), |(base, _)| base.to_string()))
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (columns, k.predicate.is_some(), k.nulls_equal)
                     })
             });
-            let Some(columns) = columns else {
-                return fail_statement(state, stream, "42704", &format!("index \"{index}\" does not exist")).await;
+            let shown = crate::core::sql_scan::shown_spaces(index).into_owned();
+            let unfit = "(DETAIL: Cannot create a primary key or unique constraint using such an index.)";
+            let (columns, nulls) = match found {
+                Some((_, true, _)) => return fail_statement(state, stream, "42809", &format!("\"{shown}\" is a partial index {unfit}")).await,
+                Some((columns, false, nulls)) => (columns, if nulls && *kind == "UNIQUE" { " NULLS NOT DISTINCT" } else { "" }),
+                None if index_statements::is_there(database, state, index).await => {
+                    return fail_statement(state, stream, "42809", &format!("\"{shown}\" is not a unique index {unfit}")).await;
+                }
+                None => return fail_statement(state, stream, "42704", &format!("index \"{shown}\" does not exist")).await,
             };
             let cols = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            if name != index {
+                let to = crate::core::sql_scan::shown_spaces(name);
+                let told = format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{shown}\" to \"{to}\"");
+                crate::core::notice::push("NOTICE", "00000", told);
+            }
             statements.push(format!("DROP INDEX {}", quote(index)));
-            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind} ({cols})", quote(&table), quote(name)));
+            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind}{nulls} ({cols})", quote(&table), quote(name)));
         }
+        // The index is there again where its constraint cannot be made.
+        let own_block = state.transaction.is_none();
+        if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
+        let mut ran = Ok(());
         for sql in &statements {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
-                let code = sqlstate_for(&message);
-                return fail_statement(state, stream, code, &message).await;
+                ran = Err((sqlstate_for(&message), message));
+                break;
             }
         }
-        return send_command_complete(stream, "ALTER TABLE").await;
+        if own_block {
+            let ended = end_own_block(database, state, ran.is_ok()).await;
+            ran = ran.and(ended);
+        }
+        return match ran {
+            Ok(()) => send_command_complete(stream, "ALTER TABLE").await,
+            Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
     }
     // `DO $$ … $$`: a PL/pgSQL block run once (`trigger_exec::run_do`).
     if let Some(parsed) = trigger_exec::parse_do(stmt) {
@@ -16311,6 +16339,10 @@ where
     // (`alter_objects`): before the `OWNER TO` of a relation is read.
     if let Some(parsed) = alter_objects::parse(stmt) {
         return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
+    }
+    // What was taken with no look at it, or is run as other statements.
+    if let Some(meant) = Box::pin(alter_forms::read(database, state, stmt)).await {
+        return Box::pin(alter_forms::run(database, state, stream, meant)).await;
     }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
@@ -20032,6 +20064,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot and inet values of different sizes")
         || has("cannot or inet values of different sizes")
         || has("unrecognized parameter ")
+        || has("invalid compression method ")
     {
         return "22023";
     }

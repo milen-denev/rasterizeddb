@@ -854,10 +854,20 @@ write to the table or the clean stop, so a crash straight after one forgets it.
 
 Statements accepted without acting, each for a stated reason rather than
 silently: index DDL (the engine maintains its own indexes), extensions, schemas,
-`ANALYZE`/`VACUUM`, and table storage tuning —
-`ALTER TABLE … SET COMPRESSION`, `SET`/`RESET (reloptions)`,
-`VALIDATE CONSTRAINT`, `CLUSTER`, `OWNER TO`. `CHECK` is enforced; see
-[CHECK constraints](#check-constraints).
+`ANALYZE`/`VACUUM`, and storage tuning —
+`ALTER TABLE … SET`/`RESET (reloptions)`, `SET TABLESPACE pg_default`,
+`SET UNLOGGED` (a table here is always logged), `CLUSTER ON`, and of a column
+`SET STATISTICS`, `SET STORAGE` and its options, on an index and a materialized
+view too. What such a statement names is looked at all the same: an index, a
+tablespace, a column or an option that is not there is PostgreSQL's error.
+`CHECK` is enforced; see [CHECK constraints](#check-constraints). `NOT
+ENFORCED` constraints are refused (0A000).
+
+The sequence of a serial or identity column is a counter that starts at 1 and
+steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
+move it, as a `setval` does: a `ROLLBACK` does not take it back. Its other
+options are refused (0A000): create a sequence with them, and give it to the
+column as its default.
 
 `COMMENT ON` is stored and read back (`obj_description`, `col_description`,
 `psql`'s `\d+`); a comment on an object that does not exist is an error. A
@@ -1903,8 +1913,8 @@ where it is not known: for a constraint that a partition's row breaks, and for
 what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
 the lines each shard got. `HEADER MATCH` checks the names in the first line.
 `FORCE_NULL` and `FORCE_NOT_NULL` read the null string as PostgreSQL does; up to
-1.2.9 they were taken and not followed. `ON_ERROR`, `REJECT_LIMIT` (42601) and a
-`WHERE` (0A000) are refused.
+1.2.9 they were taken and not followed. `ON_ERROR ignore`, `DEFAULT` and a
+`WHERE` are refused (0A000).
 
 In the text format a line feed behind a backslash is one of the value, and a
 `\.` that is not alone on its line is refused (22P04). In a CSV file a line of

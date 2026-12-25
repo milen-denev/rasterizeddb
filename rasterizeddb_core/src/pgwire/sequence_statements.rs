@@ -141,6 +141,42 @@ async fn in_a_block(
     }
 }
 
+/// `ALTER SEQUENCE` of a serial or identity column's, which is a counter with
+/// no row of its own: it starts at 1 and steps by 1, and only where it stands
+/// can be changed. As a `setval`, that is not taken back by a `ROLLBACK`.
+async fn alter_counter(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    table: &str,
+    column: &str,
+    options: &sequence_catalog::SequenceOptions,
+    renamed: bool,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    let shown = crate::core::sql_scan::shown_spaces(name).into_owned();
+    if let Some((code, _)) = Box::pin(owner_refusal(database, state, &[table.to_string()])).await {
+        return Ok(Err((code, format!("must be owner of sequence {shown}"))));
+    }
+    let rest = sequence_catalog::SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    let owned = options.owned_by.as_ref().is_none_or(|by| by.replace('"', "").eq_ignore_ascii_case(&format!("{table}.{column}")));
+    if renamed || !owned || rest != sequence_catalog::SequenceOptions::default() {
+        let message = format!(
+            "sequence \"{shown}\" is the counter of column \"{}\", which starts at 1 and steps by 1: only RESTART is supported for it (HINT: \
+             For other options, CREATE SEQUENCE one and give it to the column as its default.)",
+            crate::core::sql_scan::shown_spaces(column)
+        );
+        return Ok(Err(("0A000", message)));
+    }
+    if let Some(to) = options.restart {
+        let literal = crate::core::rql::views::quote_ident(name).replace('\'', "''");
+        let sql = format!("SELECT pg_catalog.setval('{literal}', {}, false)", to.unwrap_or(1));
+        if let Err(e) = super::view_statements::run_internal(database, state, &sql).await? {
+            return Ok(Err((sqlstate_for(&e), e)));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// What a sequence statement does, in the open transaction `tx`.
 async fn change(
     database: &Arc<Database>,
@@ -187,6 +223,9 @@ async fn change(
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
             let found = sequence_catalog::load(database, Some(&[name.clone()]), Some(tx)).await.unwrap_or_default();
             if found.is_empty() {
+                if let Some((_, table, column)) = sequence_catalog::owned_sequences(database).into_iter().find(|(s, _, _)| *s == name) {
+                    return Box::pin(alter_counter(database, state, &name, &table, &column, &options, rename_to.is_some())).await;
+                }
                 if if_exists {
                     crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
                     return Ok(Ok(()));
