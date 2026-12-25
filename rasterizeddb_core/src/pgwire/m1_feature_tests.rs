@@ -173,3 +173,40 @@ async fn a_label_given_as_a_default_keeps_its_type() {
     ])
     .await;
 }
+
+/// An SQL function whose body is a `WITH` has the columns it declares, and is
+/// called with a column of the rows beside it, whatever those are called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_a_with_is_called_for_each_row() {
+    agree(&[
+        ("create table e(id int primary key, boss int, name text)", &[]),
+        ("insert into e values (1,null,'a'),(2,1,'b'),(3,2,'c'),(4,2,'d')", &[]),
+        ("create function sub1(r int) returns table(id int, depth int) language sql stable as $$ with recursive q as (select e.id, 0 as d from e where e.id=r union all select e.id, q.d+1 from e join q on e.boss=q.id) select q.id, q.d from q $$", &[]),
+        ("select * from sub1(2) order by 1", &["2,0", "3,1", "4,1"]),
+        ("select depth from sub1(2) order by 1", &["0", "1", "1"]),
+        ("select s.depth, s.id from sub1(1) s order by 2", &["0,1", "1,2", "2,3", "2,4"]),
+        ("select sub1(3)", &["(3,0)"]),
+        ("select e.id, (select count(*) from sub1(e.id)) from e order by 1", &["1,4", "2,3", "3,1", "4,1"]),
+        ("select e.id, s.* from e, sub1(e.id) s order by 1,2", &["1,1,0", "1,2,1", "1,3,2", "1,4,2", "2,2,0", "2,3,1", "2,4,1", "3,3,0", "4,4,0"]),
+        ("select e.id, x.depth from e cross join lateral sub1(e.id) x where x.depth > 0 order by 1,2", &["1,1", "1,2", "1,2", "2,1", "2,1"]),
+        ("create function sub2(r int) returns table(id int, depth int) language sql stable as $$ with q as (select e.id, 5 as d from e where e.id>=r) select q.id, q.d from q $$", &[]),
+        ("select * from sub2(2) order by 1", &["2,5", "3,5", "4,5"]),
+        ("select e.id, (select sum(depth) from sub2(e.id)) from e order by 1", &["1,20", "2,15", "3,10", "4,5"]),
+        ("create function sub3(r int) returns table(id int, depth int) language sql stable as $$ select e.id, 6 as d from e where e.id>=r union all select 100, 7 order by 1 $$", &[]),
+        ("select * from sub3(3)", &["3,6", "4,6", "100,7"]),
+        ("select e.id, (select max(depth) from sub3(e.id)) from e order by 1", &["1,7", "2,7", "3,7", "4,7"]),
+        ("create function sub4(r int) returns table(id int, depth int) language sql stable as $$ with recursive q(i, d) as (select e.id, 0 from e where e.id=r union all select e.id, q.d+1 from e join q on e.boss=q.i) cycle i set c using p select i, d from q $$", &[]),
+        ("select * from sub4(2) order by 1", &["2,0", "3,1", "4,1"]),
+        ("create function sub5(r int, out id int, out depth int) returns setof record language sql stable as $$ with recursive q as (select e.id, 0 as d from e where e.id=r union all select e.id, q.d+1 from e join q on e.boss=q.id) select * from q $$", &[]),
+        ("select * from sub5(2) order by 1", &["2,0", "3,1", "4,1"]),
+        ("create function sub6(r int) returns setof e language sql stable as $$ with recursive q as (select e.* from e where e.id=r union all select e.* from e join q on e.boss=q.id) select * from q $$", &[]),
+        ("select * from sub6(2) order by 1", &["2,1,b", "3,2,c", "4,2,d"]),
+        ("select e.name, (select string_agg(s.name, ',' order by s.name) from sub6(e.id) s) from e order by 1", &["a,a,b,c,d", "b,b,c,d", "c,c", "d,d"]),
+        ("create view vs as select e.id, (select count(*) from sub1(e.id)) as n from e", &[]),
+        ("select * from vs order by 1", &["1,4", "2,3", "3,1", "4,1"]),
+        ("create function cnt1(r int) returns bigint language sql stable as $$ with recursive q as (select e.id from e where e.id=r union all select e.id from e join q on e.boss=q.id) select count(*) from q $$", &[]),
+        ("select id, cnt1(id) from e order by 1", &["1,4", "2,3", "3,1", "4,1"]),
+        ("select id from e where cnt1(id) > 1 order by 1", &["1", "2"]),
+    ])
+    .await;
+}

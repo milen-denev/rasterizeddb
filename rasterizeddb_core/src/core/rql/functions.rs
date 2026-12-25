@@ -2137,7 +2137,7 @@ impl RunCall {
         let mut list = Vec::with_capacity(rows.columns.len());
         for (n, (name, ty)) in rows.columns.iter().enumerate() {
             let value = match json {
-                Some(_) if read => format!("e.value #>> '{{c{n}}}'"),
+                Some(_) if read => format!("__e.value #>> '{{c{n}}}'"),
                 Some(Some(value)) => crate::auth::quote(value),
                 _ => "NULL".to_string(),
             };
@@ -2149,12 +2149,13 @@ impl RunCall {
             list.push(format!("{value} AS {}", quote_ident(name)));
         }
         if self.ordinality {
-            list.push(if read { "e.n AS ordinality" } else { "CAST(NULL AS bigint) AS ordinality" }.to_string());
+            list.push(if read { "__e.n AS ordinality" } else { "CAST(NULL AS bigint) AS ordinality" }.to_string());
         }
+        // (`__e`: an argument in `kept` reads the statement's own `e`.)
         let from = match json {
             Some(json) if read => {
                 let json = kept.map_or_else(|| crate::auth::quote(json.as_deref().unwrap_or("[]")), str::to_string);
-                let named = if self.ordinality { "WITH ORDINALITY AS e(value, n)" } else { "AS e(value)" };
+                let named = if self.ordinality { "WITH ORDINALITY AS __e(value, n)" } else { "AS __e(value)" };
                 format!(" FROM jsonb_array_elements(CAST(({json}) AS jsonb)) {named}")
             }
             _ => String::new(),
@@ -2339,11 +2340,14 @@ pub(crate) async fn runs_by_value(
     let known = |n: &str| database.functions.names.contains_key(n);
     let mut asked: Vec<(String, usize)> = Vec::new();
     let mut out = Vec::new();
-    for call in calls_in(sql, &known) {
-        let of = (call.name, call.args.len());
+    let calls = calls_in(sql, &known);
+    for call in &calls {
+        let of = (call.name.clone(), call.args.len());
         if asked.contains(&of) {
             continue;
         }
+        let by_column =
+            calls.iter().any(|c| c.name == of.0 && c.args.len() == of.1 && !c.args.iter().all(|a| is_constant(a)));
         let found = load_to_call(database, &of.0, tx).await.map_err(|e| ("XX000", e))?;
         let routine = found.into_iter().find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == of.1);
         asked.push(of);
@@ -2355,7 +2359,11 @@ pub(crate) async fn runs_by_value(
         if gives_rows || routine.return_type == "trigger" {
             continue;
         }
-        let Some(run) = Box::pin(super::run_form::for_rows(database, &routine, tx)).await? else { continue };
+        let run = match Box::pin(super::run_form::for_rows(database, &routine, tx)).await? {
+            None if by_column => super::run_form::of_a_with(database, &routine, false)?,
+            run => run,
+        };
+        let Some(run) = run else { continue };
         if let Some(role) = role {
             let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?;
             if !crate::core::rql::privileges::may_execute(acl.as_slice(), role, &format!("@function:{}", routine.name)) {
@@ -2604,9 +2612,15 @@ fn shown_arguments(routine: &Routine, args: &[String]) -> Result<Vec<String>, Re
         .collect()
 }
 
-/// The first call in `sql` of a PL/pgSQL function that gives rows, in a
-/// `FROM` list and with an argument that reads a column. `role` is asked for
-/// EXECUTE when given.
+/// Whether the byte `at` of `sql` is within parentheses.
+fn is_inside(sql: &str, at: usize) -> bool {
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(sql);
+    crate::core::rql::lock_set::depth_at(&toks, spans.partition_point(|span| span.start < at)) > 0
+}
+
+/// The first call in `sql` of a PL/pgSQL function that gives rows, or of an
+/// SQL one that is run as such, in a `FROM` list and with an argument that
+/// reads a column. `role` is asked for EXECUTE when given.
 pub async fn call_by_row(
     database: &Arc<Database>,
     sql: &str,
@@ -2629,13 +2643,20 @@ pub async fn call_by_row(
         let routines = load_to_call(database, &call.name, tx).await.map_err(|e| ("XX000", e))?;
         let Some(routine) = routines
             .into_iter()
-            .find(|r| r.kind == RoutineKind::Function && r.language == "plpgsql" && r.arg_types.len() == call.args.len())
+            .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
         else {
             continue;
         };
         if !routine.may_give_rows() {
             continue;
         }
+        let routine = match routine.language.as_str() {
+            "plpgsql" => routine,
+            _ => match super::run_form::of_a_with(database, &routine, is_inside(&plain, call.span.start))? {
+                Some(run) => run,
+                None => continue,
+            },
+        };
         let Some((rows, list)) = rows_and_list(database, &routine, &plain, &call, item.aliased)? else { continue };
         // (A single value is not kept with the rows of others.)
         if rows.shape == RowsShape::Value {
@@ -3285,7 +3306,7 @@ fn null_test(routine: &Routine, args: &[String]) -> Result<Option<String>, Refus
 /// stand.
 fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Result<String, Refusal> {
     let Some(columns) = routine.table_columns()? else { return Ok(body) };
-    let selects = ["SELECT", "VALUES"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
+    let selects = ["SELECT", "VALUES", "WITH"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
     if !selects {
         return Ok(body);
     }
@@ -3450,7 +3471,7 @@ fn js_value(routine: &Routine, args: &[String]) -> Result<String, Refusal> {
 /// A call of a `LANGUAGE javascript` function. As a value: the call, cast
 /// to the return type. In a `FROM` list: one row of that value, or for a
 /// set the elements of the array it returns,
-/// `(SELECT … FROM jsonb_array_elements(…) AS e(value))`: a `RETURNS TABLE
+/// `(SELECT … FROM jsonb_array_elements(…) AS __e(value))`: a `RETURNS TABLE
 /// (…)` or `SETOF <table>` row read from an object by its columns' names, a
 /// `SETOF <type>` row the element itself.
 fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
@@ -3495,18 +3516,18 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
                     let path = crate::auth::quote(&format!("{{{}}}", name.replace('\\', "\\\\").replace('"', "\\\"")));
                     // A document column keeps its document; any other is
                     // read from the member's text.
-                    let member = format!("e.value {} {path}", if is_document(ty) { "#>" } else { "#>>" });
+                    let member = format!("__e.value {} {path}", if is_document(ty) { "#>" } else { "#>>" });
                     Ok(format!("{} AS {}", cast(&member, ty)?, quote_ident(name)))
                 })
                 .collect::<Result<_, Refusal>>()?;
-            format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))", list.join(", "))
+            format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS __e(value))", list.join(", "))
         }
         None => {
             let elements =
                 if is_document(&routine.return_type) { "jsonb_array_elements" } else { "jsonb_array_elements_text" };
             format!(
-                "(SELECT {} AS {column} FROM {elements}(CAST(({call}) AS jsonb)) AS e(value))",
-                cast("e.value", &routine.return_type)?
+                "(SELECT {} AS {column} FROM {elements}(CAST(({call}) AS jsonb)) AS __e(value))",
+                cast("__e.value", &routine.return_type)?
             )
         }
     };
