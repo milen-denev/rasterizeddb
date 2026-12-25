@@ -207,8 +207,9 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
 /// committed ([`just_elected`]).
 static CAUGHT_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How long [`just_elected`] waits for an apply that does not move. What it
-/// is at may wait for a lock of the very transaction that waits here.
+/// How long [`just_elected`] and `log_settled` wait for an apply that does
+/// not move. What it is at may wait for a lock of the very transaction that
+/// waits here.
 #[cfg(not(test))]
 const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(test)]
@@ -299,6 +300,55 @@ pub fn leads_caught_up() -> Result<(), String> {
         return Ok(());
     }
     Err(format!("57P03: this shard replica is not its group's leader (leader: {:?}); retry on the leader", s.leader))
+}
+
+/// `Ok` once an entry proposed now is applied here (certified mode, from any
+/// member): what this node proposed before, with no answer or before a
+/// restart, is applied by then, or never will be. A read point does not say
+/// that: the leader may have an entry it has not committed yet.
+///
+/// The entry is one no member does anything for, those of releases before
+/// 1.2.10 included: no index reaches its snapshot, so its certification fails
+/// everywhere.
+#[cfg(feature = "sharding_2pc")]
+pub fn log_settled() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else { return Ok(()) };
+    not_halted(group)?;
+    let nothing = Command {
+        origin_node: 0,
+        origin_tx: 0,
+        database: String::new(),
+        ops: Vec::new(),
+        cert: Some(super::certify::Cert { snapshot: u64::MAX, keys: Vec::new() }),
+    };
+    run_block(applied_here(group, capture::encode(&nothing)))
+}
+
+/// Proposes `command` and waits until it is applied here, for as long as the
+/// apply moves.
+#[cfg(feature = "sharding_2pc")]
+async fn applied_here(group: &super::raft_group::Group, command: Vec<u8>) -> Result<(), String> {
+    const TURN: std::time::Duration = std::time::Duration::from_millis(200);
+    let mut answer = std::pin::pin!(group.propose_any(command));
+    let mut applied = group.status().applied;
+    let mut moved = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(TURN, answer.as_mut()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => return Err(format!("57P03: the replication group did not order an entry of this node ({e:?}); retry")),
+            Err(_) => {}
+        }
+        let now = group.status().applied;
+        if now != applied {
+            applied = now;
+            moved = tokio::time::Instant::now();
+        } else if moved.elapsed() >= APPLY_STALL {
+            return Err(format!(
+                "57P03: this replica still applies its log, which has stood at entry {applied} for {} s; retry",
+                APPLY_STALL.as_secs()
+            ));
+        }
+    }
 }
 
 /// An entry the group has committed met `blocker`, a transaction of a

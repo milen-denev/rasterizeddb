@@ -142,3 +142,108 @@ fn what_is_kept_reads_back_and_a_damaged_file_does_not() {
     assert!(families_at_open(dir.path()).is_empty());
     assert!(!path.exists());
 }
+
+const CHILD_ENV: &str = "RDB_PREPARED_CHILD";
+
+/// Runs test `child` in a process of its own: a group and a ledger policy are
+/// the whole process's.
+fn in_a_child(child: &str) {
+    let module = module_path!().split_once("::").unwrap().1;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{child}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{:?}\n{said}", out.status);
+}
+
+/// What the group has of a transaction ends it before ROLLBACK PREPARED does;
+/// one the group never got is rolled back.
+#[cfg(feature = "sharding_raft")]
+#[test]
+fn a_rollback_waits_for_what_the_group_has() {
+    if std::env::var(CHILD_ENV).is_err() {
+        in_a_child("certified_rollback_child");
+    }
+}
+
+/// The child half of the test above. Mutation: `proposal_settled` does not
+/// wait in certified mode.
+#[cfg(feature = "sharding_raft")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certified_rollback_child() {
+    use crate::core::database::catalog::DatabaseCatalog;
+    use crate::core::shard::raft_group::{Group, Options, StateMachine, Transport};
+    use crate::core::shard::{capture, certified, certify, raft_apply, raft_store};
+    use rasterizeddb_raft::{Index, SnapshotMeta};
+    use std::time::Duration;
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Applies an entry a while after it was committed.
+    struct Late(raft_apply::ShardMachine);
+    impl StateMachine for Late {
+        fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(400));
+            self.0.apply(index, command)
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            self.0.point()
+        }
+        fn checkpoint(&mut self, at_most: Index) -> Option<(Index, Vec<u8>)> {
+            self.0.checkpoint(at_most)
+        }
+        fn restore(&mut self, meta: &SnapshotMeta, data: &[u8]) -> Result<(), String> {
+            self.0.restore(meta, data)
+        }
+    }
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+    let guard = catalog.connect("postgres").unwrap();
+    let db = guard.database().clone();
+    let (store, restored) = raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let machine = Box::new(Late(raft_apply::ShardMachine::new(catalog.clone(), 1, 0).unwrap()));
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group = Group::start(1, store, restored, alone, Default::default(), machine, std::sync::Arc::new(Nobody), Options::default());
+    certified::activate(1, 0);
+    raft_apply::install(group.clone(), 1, catalog.clone());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let entry = |origin_tx: TxId, snapshot: u64| {
+        let cert = Some(certify::Cert { snapshot, keys: Vec::new() });
+        let ops = vec![capture::Op::Insert { table: "t".to_string(), row: vec![(0, 0, vec![1])] }];
+        capture::encode(&capture::Command { origin_node: 1, origin_tx, database: "postgres".to_string(), ops, cert })
+    };
+    // As after a COMMIT PREPARED with no answer.
+    let prepared = |gid: &str| {
+        let tx = db.transactions.begin();
+        db.transactions.mark_wrote(tx);
+        db.prepare_transaction(tx, gid, "u", || Ok(())).unwrap();
+        UNKNOWN.lock().unwrap().insert((db.id, tx));
+        tx
+    };
+    let (went, never) = (prepared("went"), prepared("never"));
+    // One that no index passes: where the log is.
+    let first = group.propose_any(entry(0, u64::MAX)).await.unwrap();
+    let (proposer, went_entry) = (group.clone(), entry(went, 0));
+    let answer = tokio::spawn(async move { proposer.propose_any(went_entry).await });
+    while group.status().committed <= first {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(db.transactions.outcome(went), InProgress, "not applied yet, or nothing is shown");
+    let refused = db.finish_prepared("went", None, false, || {}).err().unwrap();
+    assert!(refused.starts_with("55000"), "{refused}");
+    answer.await.unwrap().unwrap();
+    db.finish_prepared("went", None, true, || {}).unwrap();
+    db.finish_prepared("never", None, false, || {}).unwrap();
+    assert_eq!((db.transactions.outcome(went), db.transactions.outcome(never)), (Committed, Aborted));
+    assert_eq!(group.halted(), None);
+}

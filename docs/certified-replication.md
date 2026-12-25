@@ -256,6 +256,13 @@ is found in the commit itself: every member gets the write, so it must not be
 run again. A shard of one member has no other to lead; it needs room and a
 restart.
 
+**Prepared transactions** (both modes). A `COMMIT PREPARED` or `ROLLBACK
+PREPARED` whose transaction may have an entry in the log already (an answer
+that was lost, a restart since the `PREPARE`) first waits until this member
+has applied it. In certified mode it orders an entry of its own for that,
+which changes nothing on any member, so it needs a leader; without one it is
+refused and can be repeated.
+
 ## 8. Configuration
 
 ```

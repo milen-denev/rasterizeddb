@@ -511,21 +511,15 @@ impl Database {
             return Ok(());
         }
         let lost = UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).contains(&(self.id, tx));
-        if certified::enabled() {
-            // The group refuses a second entry of the same writes, which
-            // overlaps the first and has seen no more than it: a second
-            // COMMIT PREPARED is what tells how the first one ended. One that
-            // may be committed with no entry (`commit_prepared`) waits.
-            if commit && !raft_apply::others_hold_data() {
-                return raft_apply::leads_caught_up().map_err(|e| if lost { unknown(gid, &e) } else { e });
-            }
-            return if lost && !commit { Err(unknown(gid, "it was proposed before")) } else { Ok(()) };
-        }
+        // One that may be committed with no entry (`commit_prepared`) waits
+        // to lead, in either mode.
+        let certified = certified::enabled() && !(commit && !raft_apply::others_hold_data());
         // Prepared in this run and never proposed: no entry of it can be.
-        if !commit && !lost && tx >= self.transactions.opened_at() {
+        if (certified || !commit) && !lost && tx >= self.transactions.opened_at() {
             return Ok(());
         }
-        raft_apply::leads_caught_up().map_err(|e| if lost { unknown(gid, &e) } else { e })
+        let settled = if certified { raft_apply::log_settled() } else { raft_apply::leads_caught_up() };
+        settled.map_err(|e| if lost { unknown(gid, &e) } else { e })
     }
 
     /// Commits the prepared `tx`, giving the commit what it takes from
