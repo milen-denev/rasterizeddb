@@ -1183,7 +1183,14 @@ async fn columns(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Found
 /// The types of what the calls in `sql` are given (`overloads`).
 pub(super) async fn typing(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> enum_order::Typing {
     let of_views = of_views(database, &views_read(database, sql, tx).await);
-    enum_order::typing(sql, &|name| of_views.get(name).cloned().or_else(|| relation(database, name)).or_else(|| table(database, name)))
+    let own = user_types::temporaries();
+    enum_order::typing(sql, &|name| {
+        // The session's temporary table, asked for before one of its name.
+        if let Some(name) = name.strip_prefix('\0') {
+            return own.iter().find(|(n, _)| n == name).and_then(|(_, real)| relation(database, real));
+        }
+        of_views.get(name).cloned().or_else(|| relation(database, name)).or_else(|| table(database, name))
+    })
 }
 
 /// The views `sql` reads, and those they read. Boxed: most statements read

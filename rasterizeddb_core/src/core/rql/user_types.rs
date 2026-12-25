@@ -793,6 +793,8 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     if crate::core::rql::declared_indexes::may_sweep(database, sql, tx) {
         crate::core::rql::declared_indexes::sweep(database, sql, tx).await;
     }
+    let told = with_told_calls(database, sql, tx).await?;
+    let sql = told.as_deref().unwrap_or(sql);
     // The names a `regclass` cast could not place (`rql::reg_casts`).
     let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
     let sql = named.as_deref().unwrap_or(sql);
@@ -808,7 +810,50 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     // Domains first (`domains`): a domain over an enum is then the enum.
     let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
     let sql_now = with_domains.as_deref().unwrap_or(sql);
-    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_outputs).or(with_comments).or(named))
+    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_outputs).or(with_comments).or(named).or(told))
+}
+
+/// `sql` with its calls of functions told by the types they are given
+/// (`overloads`) as calls of the one meant, while a cast in it still names the
+/// enum type it is to: below it is a cast to text. `None` when it has none.
+async fn with_told_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    use crate::core::rql::functions::{may_complete_calls, named_calls};
+    if !may_complete_calls(database, sql) || defines_view(sql) || crate::core::rql::stored_calls::is_declaration(sql) {
+        return Ok(None);
+    }
+    ensure_loaded(database).await;
+    if database.types.mentioned_in(sql).is_empty() {
+        return Ok(None);
+    }
+    let told = Box::pin(named_calls(database, sql, tx)).await?;
+    if told.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    Ok(told)
+}
+
+/// `sql` once the bodies of functions have been put in it, which [`rewrite`]
+/// has not read: the enum types and domains in those, in their stored form.
+/// What it wrote before is left as it is.
+pub(crate) async fn of_bodies(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    ensure_loaded(database).await;
+    crate::core::rql::domains::ensure_loaded(database).await;
+    if database.types.is_empty() && database.domains.is_empty() || crate::core::rql::stored_calls::is_declaration(sql) {
+        return Ok(None);
+    }
+    let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
+    let text = with_domains.as_deref().unwrap_or(sql);
+    let relations = Box::pin(relations_of(database, text, tx)).await?;
+    let mut wanted = database.types.mentioned_in(text);
+    wanted.extend(relations.types());
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Ok(with_domains);
+    }
+    let defs = load(database, Some(&wanted), tx).await.map_err(|e| refusal("XX000", e))?;
+    let found = relations.resolved(&defs);
+    Ok(rewrite_with(text, &defs, &|name: &str| found.get(name).cloned())?.or(with_domains))
 }
 
 async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
@@ -860,9 +905,11 @@ fn enum_outputs(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enu
 /// does for the statement naming the view. The labels are read now, not when
 /// the view was made.
 pub(crate) async fn run_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let told = with_told_calls(database, query, tx).await?;
+    let query = told.as_deref().unwrap_or(query);
     let with_outputs = crate::core::rql::output_types::rewrite(database, query, tx).await?;
     let query = with_outputs.as_deref().unwrap_or(query);
-    Ok(rewrite_enums(database, query, tx).await?.or(with_outputs))
+    Ok(rewrite_enums(database, query, tx).await?.or(with_outputs).or(told))
 }
 
 /// Whether `sql` makes a view of any kind.
@@ -1013,6 +1060,12 @@ tokio::task_local! {
 /// table's enum columns went by their text.
 pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work: impl std::future::Future<Output = T>) -> T {
     TEMPORARIES.scope(temporaries, work).await
+}
+
+/// The temporary tables of the session whose statement is rewritten, each with
+/// its real name; none once the statement has the real names in it.
+pub(super) fn temporaries() -> Vec<(String, String)> {
+    TEMPORARIES.try_with(Clone::clone).unwrap_or_default()
 }
 
 pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {

@@ -184,6 +184,47 @@ fn forget(rollup: &Rollup, from: i64) -> String {
     format!("DELETE FROM {} WHERE part = {from} AND NOT kept", quote_ident(&rollup.store))
 }
 
+/// Whether the peers of this node are sent its statements, and run the jobs
+/// too: the rows a store has of partitions there still are, each node keeps
+/// for itself. Sent, they came beside those the other node had made, and a
+/// view counted a partition twice. (A Raft group has one member's job, and
+/// takes its writes whole.)
+fn each_for_itself(database: &Arc<Database>) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return false;
+    }
+    database.replication.is_active()
+}
+
+/// Runs `sql`, which is about this node's own rows ([`each_for_itself`]).
+async fn run_here(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<(), Failure> {
+    let ran = own.run(sql);
+    if each_for_itself(database) { crate::replication::Replication::local_only(ran).await } else { ran.await }
+}
+
+/// [`keep`]'s last statements where each node drops the partition and tells
+/// the others: all that is kept of its time is written anew, after the `DROP`,
+/// whose row in the partition catalogue the second node waits for. Whoever is
+/// last, the rows are there once.
+async fn keep_for_all(database: &Arc<Database>, own: &mut Own, rollups: &[&Rollup], name: &str, from: i64) -> Result<(), Failure> {
+    let stage = |at: usize| format!("rdb_kept_{at}");
+    for (at, r) in rollups.iter().enumerate() {
+        let before = format!("CREATE TEMP TABLE {} AS SELECT * FROM {} WHERE part = {from} AND kept", stage(at), quote_ident(&r.store));
+        run_here(database, own, &before).await?;
+        let staged = Rollup { store: stage(at), ..(*r).clone() };
+        run_here(database, own, &insert(&staged, name, from, true)).await?;
+    }
+    own.run(&format!("DROP TABLE {}", quote_ident(name))).await?;
+    for (at, r) in rollups.iter().enumerate() {
+        let (store, columns) = (quote_ident(&r.store), r.kept_columns().join(", "));
+        own.run(&format!("DELETE FROM {store} WHERE part = {from}")).await?;
+        own.run(&format!("INSERT INTO {store} (part, kept, {columns}) SELECT part, kept, {columns} FROM {}", stage(at))).await?;
+        run_here(database, own, &format!("DROP TABLE {}", stage(at))).await?;
+    }
+    Ok(())
+}
+
 /// Drops partition `name` of `table` with its groups kept in `rollups`, in
 /// one transaction of `own`, which the caller ends if this fails.
 pub(super) async fn keep(
@@ -205,6 +246,7 @@ pub(super) async fn keep(
     }
     own.run("BEGIN").await?;
     own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
+    let mut anew = Vec::new();
     for (r, held) in rollups {
         // Not read again for an owner its policies hold (`refresh`): what
         // the store has of it stays as it is.
@@ -213,10 +255,25 @@ pub(super) async fn keep(
             own.run(&format!("UPDATE {} SET kept = true WHERE part = {from} AND NOT kept", quote_ident(&r.store))).await?;
             continue;
         }
+        if each_for_itself(database) {
+            anew.push(r);
+            continue;
+        }
         own.run(&forget(r, from)).await?;
         own.run(&insert(r, name, from, true)).await?;
     }
-    own.run(&format!("DROP TABLE {}", quote_ident(name))).await?;
+    match anew.is_empty() {
+        true => own.run(&format!("DROP TABLE {}", quote_ident(name))).await?,
+        false => keep_for_all(database, own, &anew, name, from).await?,
+    }
+    // The store has no rows any more of the other partitions of its stretch
+    // (`partition_by` buckets), unless all were kept as they are. Before the
+    // COMMIT: until a look aggregates them they are read as they are.
+    for (r, held) in rollups {
+        if let Some(mut known) = database.views.rollups.get_mut(&r.store) {
+            known.retain(|other, s| if *held { other != name } else { s.from != from });
+        }
+    }
     own.run("COMMIT").await
 }
 
@@ -276,17 +333,23 @@ async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Loo
     let _turn = turn.lock().await;
     let mut own = Own::new(database, ROLE);
     own.state.lock_timeout_ms = Some(WAIT_MS);
-    let known = database.views.rollups.get(&rollup.store).map(|k| k.clone()).unwrap_or_default();
+    let mut known = database.views.rollups.get(&rollup.store).map(|k| k.clone()).unwrap_or_default();
+    let new = known.is_empty();
     // What is left of partitions that are gone, after a restart too.
     if known.is_empty() || known.keys().any(|name| !partitions.iter().any(|p| p.0 == *name)) {
         let there: Vec<String> = partitions.iter().map(|p| p.1.to_string()).collect();
         let among = if there.is_empty() { String::new() } else { format!(" AND part NOT IN ({})", there.join(", ")) };
-        own.run(&format!("DELETE FROM {} WHERE NOT kept{among}", quote_ident(&rollup.store))).await?;
+        run_here(database, &mut own, &format!("DELETE FROM {} WHERE NOT kept{among}", quote_ident(&rollup.store))).await?;
+        // The others of its stretch are aggregated again: its rows are theirs
+        // too.
+        let is_there = |name: &String| partitions.iter().any(|p| p.0 == *name);
+        let less: Vec<i64> = known.iter().filter(|&(name, _)| !is_there(name)).map(|(_, s)| s.from).collect();
+        known.retain(|name, s| is_there(name) && !less.contains(&s.from));
         if let Some(mut k) = database.views.rollups.get_mut(&rollup.store) {
-            k.retain(|name, _| partitions.iter().any(|p| p.0 == *name));
+            k.retain(|name, s| is_there(name) && !less.contains(&s.from));
         }
     }
-    let first = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone())) && known.is_empty();
+    let first = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone())) && new;
     let mut looked = Looked::default();
     // The partitions of one stretch of time (one for each `partition_by`
     // bucket) share the store's rows of it: aggregated together.
@@ -388,9 +451,9 @@ async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, nam
         };
         marks.push(table.mark_unchanged());
     }
-    own.run(&forget(rollup, from)).await?;
+    run_here(database, own, &forget(rollup, from)).await?;
     for name in names {
-        own.run(&insert(rollup, name, from, false)).await?;
+        run_here(database, own, &insert(rollup, name, from, false)).await?;
     }
     own.run("COMMIT").await?;
     Ok(Some(marks))

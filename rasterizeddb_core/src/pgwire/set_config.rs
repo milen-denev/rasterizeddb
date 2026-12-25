@@ -841,7 +841,9 @@ fn cast(expr: &str, ty: &str) -> String {
 async fn settled(database: &Arc<Database>, state: &SessionState, item: String) -> Result<String, Failure> {
     let text = format!("SELECT {item}");
     // What a routine reads is read when the statement runs, after the calls.
-    if crate::core::rql::functions::may_call_a_routine(database, &text).await {
+    // (The first asks for a name anywhere: `nt` is in `current_setting`.)
+    use crate::core::rql::functions::{called_routines, may_call_a_routine};
+    if may_call_a_routine(database, &text).await && !called_routines(database, &text).is_empty() {
         return Err(refusal("after an item that calls a function of this database"));
     }
     let rights = super::rights_asked(database, state, &text).await;

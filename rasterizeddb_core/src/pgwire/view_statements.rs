@@ -652,7 +652,7 @@ where
     }
 
     let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
-    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
+    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[], None) {
         return fail_statement(state, stream, code, &message).await;
     }
 
@@ -831,7 +831,9 @@ where
         let n = crate::core::rql::cte::unnumbered(n);
         inner[..at].iter().any(|before| crate::core::rql::cte::unnumbered(before) == n)
     });
-    let definition = if renamed && twice {
+    let definition = if renamed && let Some(named) = views::named_in_place(&query, &inner, &names) {
+        named
+    } else if renamed && twice {
         let listed: Vec<String> = names.iter().map(|n| views::quote_ident(n)).collect();
         let items: Vec<String> = listed.iter().map(|n| format!("__v.{n} AS {n}")).collect();
         format!("SELECT {} FROM ({}) AS __v ({})", items.join(", "), query, listed.join(", "))

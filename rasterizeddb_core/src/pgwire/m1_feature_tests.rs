@@ -154,6 +154,11 @@ async fn what_a_function_raises_is_told_for_each_run() {
         assert_eq!(got.len(), told.len(), "{sql}: {got:?}");
         assert!(got.iter().zip(told).all(|(got, told)| got.ends_with(told)), "{sql}: {got:?}");
     }
+    // In the order of the rows.
+    for sql in ["select sum(says(g)) from generate_series(1, 9) g", "select says(g * 2) from generate_series(1, 9) g"] {
+        let got: Vec<u32> = notices(&db, &mut s, sql).await.iter().map(|n| n.rsplit('s').next().unwrap().parse().unwrap()).collect();
+        assert!(got.len() == 9 && got.is_sorted(), "{sql}: {got:?}");
+    }
     // For more rows than a function is run for, it is put in as before.
     let rows = q(&db, &mut s, "select count(says(g)), sum(says(g)) from generate_series(1, 100002) g").await.unwrap();
     assert_eq!(rows, [[Some("100002".to_string()), Some("5000250003".to_string())]]);
@@ -330,6 +335,183 @@ async fn a_body_that_begins_atomic_is_one_statement() {
         ("select * from bt(3)", &["3"]),
         ("rollback", &[]),
         ("select ba(4)", &["!42883"]),
+    ])
+    .await;
+}
+
+/// A function of a name is told by the enum type an argument is cast to, one
+/// with defaults from one without, and a polymorphic one by a text cast to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_the_type_a_cast_names() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table t(m mood, x text)", &[]),
+        ("insert into t values ('ok', 'z')", &[]),
+        ("create function f(text) returns text language sql as $$ select 'text ' || $1 $$", &[]),
+        ("create function f(mood) returns text language sql as $$ select 'mood ' || $1 $$", &[]),
+        ("select f('ok'::mood), f(cast('ok' as mood)), f('ok'), f(m), f(x) from t", &["mood ok,mood ok,text ok,mood ok,text z"]),
+        ("select f((select 'ok'::mood)), f(coalesce(m, 'sad')), f(m::mood) from t", &["mood ok,mood ok,mood ok"]),
+        ("prepare a as select f($1::mood)", &[]),
+        ("execute a('ok')", &["mood ok"]),
+        ("create view v as select f('ok'::mood) a, f(m) b, f(x) c from t", &[]),
+        ("select * from v", &["mood ok,mood ok,text z"]),
+        ("create function in_a_body() returns text language sql as $$ select f('ok'::mood) || f('ok') $$", &[]),
+        ("select in_a_body()", &["mood oktext ok"]),
+        ("create function of_a_parameter(a mood) returns text language sql as $$ select f(a) || f($1) $$", &[]),
+        ("select of_a_parameter('ok'), of_a_parameter(m) from t", &["mood okmood ok,mood okmood ok"]),
+        ("create function of_a_variable() returns text language plpgsql as $$ declare m mood := 'ok'; r text; begin r := f(m); return r || f('sad'::mood); end $$", &[]),
+        ("select of_a_variable()", &["mood okmood sad"]),
+        ("update t set x = f('sad'::mood)", &[]),
+        ("select count(*) from t where x = f('sad'::mood)", &["1"]),
+        ("create function g(a mood, b int default 1) returns text language plpgsql as $$ begin return a || ' ' || b; end $$", &[]),
+        ("create function g(a text) returns text language plpgsql as $$ begin return 't ' || a; end $$", &[]),
+        ("select g('ok'), g('ok'::mood), g('ok'::mood, 3), g(m), g(m, 2) from t", &["t ok,ok 1,ok 3,ok 1,ok 2"]),
+        ("create function h(a int, b int default 1) returns text language sql as $$ select 'i ' || a $$", &[]),
+        ("create function h(a text) returns text language sql as $$ select 't ' || a $$", &[]),
+        ("select h('ok'), h(5), h(5, 6)", &["t ok,i 5,i 5"]),
+        ("create function pair(anyelement, anyelement) returns anyarray language sql as $$ select array[$1, $2] $$", &[]),
+        ("prepare p(text) as select pair($1, 'q'), pair($1::text, 'q')", &[]),
+        ("execute p('z')", &["{z,q},{z,q}"]),
+        ("select pair('q', 'ok'::mood)", &["!22P02"]),
+    ])
+    .await;
+}
+
+/// The columns of a session's temporary table tell a function, not those of
+/// the table it hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_a_temporary_tables_column() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create function f(text) returns text language sql as $$ select 'text ' || $1 $$", &[]),
+        ("create function f(int) returns text language sql as $$ select 'int ' || $1 $$", &[]),
+        ("create function f(mood) returns text language sql as $$ select 'mood ' || $1 $$", &[]),
+        ("create table t(a text, b int)", &[]),
+        ("insert into t values ('p', 7)", &[]),
+        ("create temp table t(a int, b mood)", &[]),
+        ("insert into t values (1, 'ok')", &[]),
+        ("select f(a), f(b), f('sad'::mood) from t", &["int 1,mood ok,mood sad"]),
+        ("select f(x.a), f(x.b), f('sad'::mood) from t x", &["int 1,mood ok,mood sad"]),
+        ("select f(a), f(b), f('sad'::mood) from public.t", &["text p,int 7,mood sad"]),
+        ("drop table pg_temp.t", &[]),
+        ("select f(a), f(b), f('sad'::mood) from t", &["text p,int 7,mood sad"]),
+    ])
+    .await;
+}
+
+/// The enum types and domains that the body of a function names are its own:
+/// their values are ordered by their labels there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_uses_enum_types_and_domains() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create domain dt as text check (value <> '')", &[]),
+        ("create table t(m mood)", &[]),
+        ("insert into t values ('sad'), ('ok')", &[]),
+        ("create function a() returns text language sql as $$ select ('ok'::mood)::text $$", &[]),
+        ("create function b() returns mood language sql as $$ select 'ok'::mood $$", &[]),
+        ("create function c() returns boolean language sql as $$ select 'ok'::mood > 'sad'::mood $$", &[]),
+        ("create function d() returns text language sql as $$ select 'ok'::dt $$", &[]),
+        ("select a(), b(), c(), d()", &["ok,ok,t,ok"]),
+        ("create function e(m mood) returns boolean language sql as $$ select m > 'sad' $$", &[]),
+        ("select e('ok'), e('sad')", &["t,f"]),
+        ("select m, e(m) from t order by m desc", &["ok,t", "sad,f"]),
+        ("create function f() returns mood language sql as $$ select max(m) from t $$", &[]),
+        ("create function g() returns setof mood language sql as $$ select m from t order by m desc $$", &[]),
+        ("select f()", &["ok"]),
+        ("select * from g()", &["ok", "sad"]),
+        ("create function h() returns text language sql as $$ select ''::dt $$", &[]),
+        ("select h()", &["!23514"]),
+    ])
+    .await;
+}
+
+/// A function's only parameter has no name: it is listed all the same, as a
+/// dump writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_parameter_without_a_name_is_listed() {
+    agree(&[
+        ("create function add1(int) returns int language sql as 'select $1 + 1'", &[]),
+        ("select pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), proargnames is null from pg_proc where proname = 'add1'", &["integer,integer,t"]),
+        ("select pg_get_functiondef(oid) like '%FUNCTION public.add1(integer)%' from pg_proc where proname = 'add1'", &["t"]),
+        ("select add1(1)", &["2"]),
+        ("select add1(x => 2)", &["!42883"]),
+        ("create function add1(text) returns text language sql as 'select $1 || 1'", &[]),
+        ("select add1(1), add1('a'::text), add1(x.v) from (values (5)) x(v)", &["2,a1,6"]),
+    ])
+    .await;
+}
+
+/// A MERGE whose clauses take the rows by turns writes those of one clause
+/// together: what is updated, deleted and inserted is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_writes_the_rows_of_its_clauses_by_turns() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text, u int unique)", &[]),
+        ("insert into t select g, g, 'x' || g, g from generate_series(1, 700) g", &[]),
+        ("create table s(id int primary key, v int)", &[]),
+        ("insert into s select g + 100, g from generate_series(1, 700) g", &[]),
+        ("merge into t using s on s.id = t.id when matched and t.id % 5 = 0 then delete when matched and t.id % 5 = 1 then update set b = 'one' when matched and t.id % 5 = 2 then do nothing when matched then update set a = s.v, b = b || '!' when not matched and s.id % 2 = 0 then insert values (s.id, s.v, 'new', s.id) when not matched by source and t.id < 11 then delete", &[]),
+        ("select count(*), sum(id), sum(a), count(*) filter (where b = 'one'), count(*) filter (where b like '%!'), count(*) filter (where b = 'new') from t", &["620,234545,205545,120,240,50"]),
+        ("select id, a, b, u from t where id in (10, 11, 101, 102, 103, 105, 700, 702) order by id", &["11,11,x11,11", "101,101,one,101", "102,102,x102,102", "103,3,x103!,103", "702,602,new,702"]),
+        // The row before leaves the value the next one takes.
+        ("create table w(id int primary key, u int unique)", &[]),
+        ("insert into w values (1, 10), (2, 20)", &[]),
+        ("merge into w using (values (1), (2)) s(i) on s.i = w.id when matched and w.id = 1 then delete when matched then update set u = 10", &[]),
+        ("select * from w", &["2,10"]),
+    ])
+    .await;
+}
+
+/// A subquery that looks a row up by a text is asked for many texts at a
+/// time: only equal bytes are one text, but in a `character(n)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_is_looked_up_for_many_rows() {
+    agree(&[
+        ("create table d(k text primary key, c char(4), w varchar(400), v int)", &[]),
+        ("insert into d values ('a', 'a', 'a', 1), ('A', 'b', 'b', 2), ('a ', 'c', 'c', 3), ('it''s', 'd', 'd', 4), ('', 'e', 'e', 5), (repeat('z', 300), 'f', 'z', 6)", &[]),
+        ("create table t(id int primary key, b text, c char(4), w varchar(400))", &[]),
+        ("insert into t values (1, 'a', 'a', 'a'), (2, 'A', 'b', 'it''s'), (3, 'a ', 'c', 'a '), (4, 'it''s', 'x', ''), (5, '', null, 'q'), (6, null, 'f', null), (7, 'nosuch', 'a', 'a'), (8, 'a', 'b', 'A')", &[]),
+        ("select id, (select v from d where d.k = t.b) from t order by id", &["1,1", "2,2", "3,3", "4,4", "5,5", "6,NULL", "7,NULL", "8,1"]),
+        ("select id, (select v from d where d.k = t.w) from t order by id", &["1,1", "2,4", "3,3", "4,5", "5,NULL", "6,NULL", "7,1", "8,2"]),
+        ("select id, (select v from d where d.c = t.c) from t order by id", &["1,1", "2,2", "3,3", "4,NULL", "5,NULL", "6,6", "7,1", "8,2"]),
+        ("select id, (select v from d where d.k = t.c) from t order by id", &["1,1", "2,NULL", "3,NULL", "4,NULL", "5,NULL", "6,NULL", "7,1", "8,NULL"]),
+        ("select id, (select v from d where d.k = t.c::text) from t order by id", &["1,1", "2,NULL", "3,NULL", "4,NULL", "5,NULL", "6,NULL", "7,1", "8,NULL"]),
+        ("insert into t values (9, repeat('z', 300), 'a', 'a')", &[]),
+        ("select id, (select v from d where d.k = t.b) from t where id > 6 order by id", &["7,NULL", "8,1", "9,6"]),
+        ("create function ft(x text) returns int language sql stable as 'select v from d where k = x'", &[]),
+        ("select sum(ft(b)), sum(ft(w)) from t", &["22,17"]),
+        ("select id, (select k from d where d.k = t.b order by v desc limit 1) from t where id < 5 order by id", &["1,a", "2,A", "3,a ", "4,it's"]),
+        ("create table m(k text, v int)", &[]),
+        ("insert into m values ('a', 1), ('a', 2), ('A', 3)", &[]),
+        ("select id, (select v from m where m.k = t.b) from t order by id", &["!21000"]),
+        ("select id, (select v from m where m.k = t.b) from t where id in (2, 3) order by id", &["2,3", "3,NULL"]),
+    ])
+    .await;
+}
+
+/// A view's names are written into its query's own list, as in PostgreSQL,
+/// which takes `WITH CHECK OPTION` for no view over a query in its `FROM`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_names_are_of_its_own_list() {
+    agree(&[
+        ("create table t(id int primary key, a int, b text)", &[]),
+        ("insert into t values (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')", &[]),
+        ("create view v(k, n) as select id, a from t where a > 10 with check option", &[]),
+        ("select pg_get_viewdef('v'::regclass) like '%(%select%'", &["f"]),
+        ("select * from v order by k", &["2,20", "3,30"]),
+        ("insert into v values (4, 40)", &[]),
+        ("insert into v values (5, 5)", &["!44000"]),
+        ("update v set n = n + 1 where k = 2", &[]),
+        ("alter view v rename column n to m", &[]),
+        ("delete from v where m = 30", &[]),
+        ("select k, m from v order by m desc", &["4,40", "2,21"]),
+        ("create view j(x, y, z) as select p.id, q.id, upper(q.b) || '!' from t p join t q on p.id < q.id where q.a > 20", &[]),
+        ("select * from j order by x, y", &["1,2,Y!", "1,4,NULL", "2,4,NULL"]),
+        ("create view g(b, n) as select b, count(*) from t group by b order by b limit 1", &[]),
+        ("select * from g", &["x,1"]),
+        ("create view s(a, id) as select id, a from t", &[]),
+        ("select id, a from s where a = 1", &["10,1"]),
     ])
     .await;
 }

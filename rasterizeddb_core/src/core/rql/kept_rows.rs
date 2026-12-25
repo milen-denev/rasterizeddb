@@ -22,8 +22,8 @@ struct Given {
     asked: Option<Mutex<Asked>>,
 }
 
-/// Sets of arguments, by their text.
-type Asked = HashMap<String, Vec<Option<String>>>;
+/// Sets of arguments, by their text, each with its place among them.
+type Asked = HashMap<String, (usize, Vec<Option<String>>)>;
 
 static KEPT: LazyLock<dashmap::DashMap<String, Given>> = LazyLock::new(dashmap::DashMap::new);
 
@@ -54,11 +54,15 @@ impl Kept {
         Kept { key }
     }
 
-    /// The arguments that were asked for since and have no answer.
+    /// The arguments that were asked for since and have no answer, in the
+    /// order they were asked for: what the function tells the client is told
+    /// in that of the rows.
     pub(crate) fn asked(&self) -> Vec<Vec<Option<String>>> {
         let Some(given) = KEPT.get(&self.key) else { return Vec::new() };
         let Some(asked) = &given.asked else { return Vec::new() };
-        std::mem::take(&mut *asked.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect()
+        let mut sets: Vec<_> = std::mem::take(&mut *asked.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect();
+        sets.sort_unstable_by_key(|(place, _)| *place);
+        sets.into_iter().map(|(_, set)| set).collect()
     }
 
     /// What the function gave for `values`.
@@ -173,7 +177,8 @@ pub(super) fn find(args: &[Value]) -> Result<Value, String> {
     {
         let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
         if asked.len() <= MOST_ASKED {
-            asked.entry(arguments).or_insert_with(|| given.to_vec());
+            let place = asked.len();
+            asked.entry(arguments).or_insert_with(|| (place, given.to_vec()));
         }
         return Ok(Value::Null);
     }
@@ -225,12 +230,16 @@ mod tests {
         let mut kept = Kept::asking();
         assert!(matches!(find(&[text(&kept.key), text("1")]), Ok(Value::Null)));
         assert!(matches!(find(&[text(&kept.key), text("0")]), Ok(Value::Null)));
-        let mut asked = kept.asked();
-        asked.sort();
-        assert_eq!(asked, [[Some("0".to_string())], [Some("1".to_string())]]);
-        kept.answer(&asked[0], None);
-        kept.answer(&asked[1], Some("one".to_string()));
-        assert_eq!(kept.answered(&asked[1]).as_deref(), Some("one"));
+        let asked = kept.asked();
+        assert_eq!(asked, [[Some("1".to_string())], [Some("0".to_string())]]);
+        kept.answer(&asked[1], None);
+        kept.answer(&asked[0], Some("one".to_string()));
+        assert_eq!(kept.answered(&asked[0]).as_deref(), Some("one"));
+        for n in 0..50 {
+            assert!(matches!(find(&[text(&kept.key), text(&format!("n{}", n * 7 % 50))]), Ok(Value::Null)));
+        }
+        let places: Vec<String> = kept.asked().into_iter().filter_map(|mut set| set.pop().flatten()).collect();
+        assert_eq!(places, (0..50).map(|n| format!("n{}", n * 7 % 50)).collect::<Vec<_>>());
         let before = kept.key.clone();
         kept.again(false);
         assert!(find(&[text(&before), text("1")]).unwrap_err().starts_with("55000: "));

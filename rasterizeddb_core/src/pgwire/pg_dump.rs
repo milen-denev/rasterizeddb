@@ -1969,7 +1969,9 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("conrelid", s(rel.oid)),
                         ("conname", s(&c.name)),
                         ("confrelid", s(c.foreign_table)),
-                        ("conindid", s(0)),
+                        // (`pg_dump` has one to a partitioned table wait for
+                        // the partitions of this index.)
+                        ("conindid", s(c.index)),
                         ("condef", s(qualified_references(&c.definition, &parent))),
                     ]);
                 }
@@ -2035,6 +2037,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             for rel in &dm.model.rels {
                 for ty in rel.columns.iter().filter_map(|c| own_type(c.type_oid)) {
                     deps.push((PG_CLASS, rel.oid, PG_TYPE, ty, "n"));
+                }
+                // A parallel restore goes by these alone: a key's index is
+                // there with its constraint, and a foreign key waits for the
+                // index it refers to.
+                for c in rel.constraints.iter().filter(|c| c.index != 0) {
+                    match c.contype {
+                        "p" | "u" | "x" => deps.push((PG_CLASS, c.index, PG_CONSTRAINT, c.oid, "i")),
+                        "f" => deps.push((PG_CONSTRAINT, c.oid, PG_CLASS, c.index, "n")),
+                        _ => {}
+                    }
                 }
             }
             for seq in &dm.sequences {

@@ -1842,6 +1842,12 @@ where
     let Ok(Some(parent)) = dp::parent_of(database, &table, state.current_tx()).await else {
         return Ok(false);
     };
+    // A parallel restore adds the parent's key at the same moment, which
+    // gives the partition one: what it has is read once that is done.
+    if let Err((code, message)) = lock_parent(database, &parent, TableMode::AccessShare).await {
+        fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
     let rule = exclusion::rule(&key);
     let same = |k: &TableKey| k.is_as(key.primary, &key.columns, key.nulls_equal, rule.as_deref());
     let Some(held) = keys_of(database, &table).into_iter().find(|k| same(k)) else {

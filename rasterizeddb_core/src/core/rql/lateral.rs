@@ -1149,8 +1149,8 @@ fn by_its_bytes(alias: &str, column: &str, collated: bool) -> String {
 const BATCH_TUPLES: usize = 512;
 
 /// [`batched_body`] for an item over `relation`'s `column`, when the join is
-/// one this can ask at once: both columns integers or UUIDs of one type,
-/// whose text is one value's and no other's (the keys the rows are matched
+/// one this can ask at once: both columns integers, UUIDs or texts of one
+/// type, whose text is one value's and no other's (the keys the rows are matched
 /// by). The query, and the most rows it may return before the item is run
 /// a value at a time instead.
 fn batched(
@@ -1169,7 +1169,8 @@ fn batched(
         Some(field.db_type.clone())
     };
     let outer = type_of(relation, column)?;
-    if !(is_integer(&outer) || outer == DbType::UUID) {
+    let text = is_plain_text(database, relation, column);
+    if !(is_integer(&outer) || outer == DbType::UUID || text) {
         return None;
     }
     // As a client writes them: a number bare, a UUID quoted. (A list of
@@ -1179,8 +1180,10 @@ fn batched(
         if is_integer(&outer) {
             value.parse::<i128>().ok()?;
             constants.push(value.clone());
-        } else {
+        } else if value.len() <= MOST_KEY_BYTES {
             constants.push(quote(value));
+        } else {
+            return None;
         }
     }
     if constants.is_empty() {
@@ -1188,8 +1191,13 @@ fn batched(
     }
     let cap = (tuples.len() * 64).clamp(1024, 20_000);
     let (sql, inner_relation, inner_column) = batched_body(body, alias, column, &constants, Some(cap), false)?;
-    (type_of(&inner_relation, &inner_column)? == outer).then_some((sql, cap))
+    let same = type_of(&inner_relation, &inner_column)? == outer && (!text || is_plain_text(database, &inner_relation, &inner_column));
+    same.then_some((sql, cap))
 }
+
+/// The longest value written into such a list: thousands of long texts were
+/// a statement of many megabytes.
+const MOST_KEY_BYTES: usize = 256;
 
 /// The most outer values a look-up is asked for at once ([`looked_up`]).
 const LOOKUP_TUPLES: usize = 4096;
@@ -1213,12 +1221,16 @@ async fn looked_up(
     tx: TxId,
 ) -> Result<Option<crate::core::rql::cte::KeyedRows>, String> {
     use crate::core::db_type::DbType;
-    let Some(outer) = column_db_type(database, relation, column).filter(|ty| is_integer(ty) || *ty == DbType::UUID) else {
+    let text = is_plain_text(database, relation, column);
+    let Some(outer) = column_db_type(database, relation, column).filter(|ty| text || is_integer(ty) || *ty == DbType::UUID) else {
         return Ok(None);
     };
     let mut constants: Vec<String> = Vec::with_capacity(tuples.len());
     for value in tuples.iter().filter_map(|t| t.first()?.as_ref()) {
         if !is_integer(&outer) {
+            if value.len() > MOST_KEY_BYTES {
+                return Ok(None);
+            }
             constants.push(quote(value));
         } else if value.parse::<i128>().is_ok() {
             constants.push(value.clone());
@@ -1235,7 +1247,9 @@ async fn looked_up(
         inner == outer
             || matches!((&outer, &inner), (DbType::I16, DbType::I32 | DbType::I64) | (DbType::I32, DbType::I64))
     };
-    if !column_db_type(database, &inner_relation, &inner_column).is_some_and(same) {
+    if !column_db_type(database, &inner_relation, &inner_column).is_some_and(same)
+        || text && !is_plain_text(database, &inner_relation, &inner_column)
+    {
         return Ok(None);
     }
     let mut rows: Vec<crate::core::row::row::Row> = Vec::new();
@@ -1299,6 +1313,23 @@ fn column_db_type(database: &Arc<Database>, relation: &str, column: &str) -> Opt
     Some(field.db_type.clone())
 }
 
+/// Whether `relation`'s `column` is a text two of which are equal when their
+/// bytes are: no `character(n)`, no `json`, and by no collation that takes
+/// others for equal.
+fn is_plain_text(database: &Arc<Database>, relation: &str, column: &str) -> bool {
+    use crate::core::rql::type_modifier::TextTypmod;
+    let Some(view) = database.schema_view(relation.trim().trim_matches('"')) else { return false };
+    let fields = &view.schema().fields;
+    let named = |f: &&crate::core::row::schema::SchemaField| !f.is_deleted && f.name.eq_ignore_ascii_case(column);
+    let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name == column).or_else(|| fields.iter().find(named)) else {
+        return false;
+    };
+    field.db_type == crate::core::db_type::DbType::STRING
+        && !field.json_text
+        && matches!(field.text_typmod(), None | Some(TextTypmod::Varchar(_)))
+        && crate::core::rql::collation::of(&field.name, fields).is_binary()
+}
+
 /// `body` with each outer column that is cast to the type it has, or to a
 /// wider integer, written without the cast: an argument of a function put in
 /// the statement is cast to its parameter's type, and an equality with a cast
@@ -1315,6 +1346,8 @@ fn without_own_casts(body: &str, alias: &str, relation: &str, columns: &[String]
             Some(DbType::I32) => &["integer", "int", "int4", "bigint", "int8"],
             Some(DbType::I64) => &["bigint", "int8"],
             Some(DbType::UUID) => &["uuid"],
+            // A `character(n)` cast to text loses its blanks.
+            Some(DbType::STRING) if is_plain_text(database, relation, column) => &["text"],
             _ => &[],
         }
     })

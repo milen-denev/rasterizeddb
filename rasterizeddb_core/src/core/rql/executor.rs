@@ -18738,6 +18738,10 @@ async fn refuse_write_to_locked_rows(
     // and the writer met no lock.
     let (rows, _) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
 
+    // In the order of their keys, not of the rows' places: a row that is
+    // written moves, and two statements that write the same rows, each in the
+    // order it found them, waited for each other.
+    let mut row_keys = Vec::with_capacity(rows.len());
     for row in &rows {
         let cells: Vec<&crate::core::row::row::Column> = row.columns.iter().collect();
         if cells.len() < key.fields.len() {
@@ -18745,9 +18749,13 @@ async fn refuse_write_to_locked_rows(
         }
         // A row whose key holds a NULL cannot have been locked: `FOR UPDATE`
         // refuses to name it.
-        let Ok(row_key) = key.row_key(&cells[..key.fields.len()]) else {
-            continue;
-        };
+        if let Ok(row_key) = key.row_key(&cells[..key.fields.len()]) {
+            row_keys.push(row_key);
+        }
+    }
+    drop(rows);
+    row_keys.sort_unstable();
+    for row_key in row_keys {
         // Asked for, not merely inspected: this transaction is about to write
         // the row, so it should hold the lock while it does.
         // Held: the statement is replayed once the holder ends (`conflict_
@@ -41053,8 +41061,11 @@ pub(crate) async fn execute_query_rows(
 }
 
 /// How many times a locking read scans before it gives up on rows that keep
-/// changing under it ([`execute_query_rows`]).
-const MAX_LOCKING_ROUNDS: usize = 4;
+/// changing under it ([`execute_query_rows`]). A round is run again whenever
+/// anything was committed beside it and it took a lock, and PostgreSQL's
+/// never gives up: at four, one claim in fifty of eight workers on one queue
+/// failed with 40001. What a round locked stays locked, so they come to an end.
+const MAX_LOCKING_ROUNDS: usize = 64;
 
 /// How many times a `SKIP LOCKED` reads again after another transaction took
 /// a row between its read and its lock ([`lock_columns`]).

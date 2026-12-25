@@ -84,17 +84,154 @@ async fn a_locker_waits_for_a_fast_path_writer_it_raced() {
     locker.execute("COMMIT").await.unwrap();
     let written = writer.await.unwrap();
 
-    // Either the writer met the lock as it marked the row and was refused
-    // (55P03, the locker having read the row before any write), or it
+    // Either the writer met the lock as it marked the row and waited, or it
     // wrote and the locker read its write: never both writes with one lost.
     let final_v: i64 = sqlx::query_scalar("SELECT v FROM fast_path_race WHERE id = 1").fetch_one(&pool).await.unwrap();
-    match written {
-        Ok(_) => assert_eq!(final_v, 11, "an update was lost (the locker read {v})"),
-        Err(e) => {
-            assert_eq!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("55P03"), "{e}");
-            assert_eq!((v, final_v), (0, 10));
-        }
+    written.expect("the writer");
+    assert_eq!(final_v, 11, "an update was lost (the locker read {v})");
+}
+
+/// The locker takes the last of the rows a fast-path `UPDATE` and a `DELETE`
+/// of several rows write: they have written the rows before it when they meet
+/// the lock, and wait for it as PostgreSQL's do. They failed with 55P03,
+/// "row of 't' is locked by transaction N", which only NOWAIT may answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_of_many_rows_waits_for_a_lock_on_the_last() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    for (table, write) in [
+        ("fast_path_many", "UPDATE fast_path_many SET v = v + 1"),
+        ("fast_path_delete", "DELETE FROM fast_path_delete WHERE v < 10"),
+    ] {
+        let made = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, v BIGINT); INSERT INTO {table} SELECT g, 0 FROM generate_series(1, 5) g;");
+        pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(made))).await.unwrap();
+        let (at, at_rx) = mpsc::channel::<()>();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let _armed = arm(
+            "test.row_write_fast_path",
+            std::path::Path::new(table),
+            1,
+            Arc::new(move |_| {
+                let _ = at.send(());
+                tokio::task::block_in_place(|| {
+                    let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                });
+                Outcome::Continue
+            }),
+        );
+        let writer_pool = pool.clone();
+        let writer = tokio::spawn(async move { sqlx::query(write).execute(&writer_pool).await });
+        tokio::task::spawn_blocking(move || at_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("{table}: the writer never reached its check"));
+        let mut locker = sqlx::PgConnection::connect(&server.url()).await.expect("locker");
+        locker.execute("BEGIN").await.unwrap();
+        locker.execute(sqlx::AssertSqlSafe(format!("SELECT v FROM {table} WHERE id = 5 FOR UPDATE"))).await.unwrap();
+        go.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "{table}: did not wait for the lock");
+        locker.execute(sqlx::AssertSqlSafe(format!("UPDATE {table} SET v = 10 WHERE id = 5"))).await.unwrap();
+        locker.execute("COMMIT").await.unwrap();
+        writer.await.unwrap().unwrap_or_else(|e| panic!("{table}: {e}"));
+        let left: Vec<(i64, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT id, v FROM {table} ORDER BY id"))).fetch_all(&pool).await.unwrap();
+        // PostgreSQL 18's answers.
+        let want = if table == "fast_path_delete" { vec![(5, 10)] } else { vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 11)] };
+        assert_eq!(left, want, "{table}");
     }
+}
+
+/// Upserts of twelve rows beside `MERGE`s of one of them, which lock their
+/// row first: each waits for the other, none is refused and no two wait in a
+/// circle, as in PostgreSQL. The upserts failed with 55P03 and, taking the
+/// rows' locks in the order the rows stood in, with 40P01.
+#[tokio::test(flavor = "multi_thread")]
+async fn upserts_beside_merges_are_not_refused() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    pool.execute(sqlx::raw_sql(
+        "CREATE TABLE counted (k INT PRIMARY KEY, n INT); INSERT INTO counted SELECT g, 0 FROM generate_series(0, 11) g;",
+    ))
+    .await
+    .unwrap();
+    let mut sessions = Vec::new();
+    for session in 0..6usize {
+        let url = server.url();
+        sessions.push(tokio::spawn(async move {
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("session");
+            for round in 0..40usize {
+                let sql = if (round + session) % 2 == 0 {
+                    "INSERT INTO counted SELECT g, 1 FROM generate_series(0, 11) g ON CONFLICT (k) DO UPDATE SET n = counted.n + excluded.n"
+                        .to_string()
+                } else {
+                    let k = (round * 5 + session) % 12;
+                    format!(
+                        "MERGE INTO counted USING (SELECT {k} AS k) s ON s.k = counted.k \
+                         WHEN MATCHED THEN UPDATE SET n = n + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1)"
+                    )
+                };
+                c.execute(sqlx::AssertSqlSafe(sql)).await.unwrap_or_else(|e| panic!("session {session}, {round}: {e}"));
+            }
+        }));
+    }
+    for session in sessions {
+        session.await.unwrap();
+    }
+    // 120 upserts of twelve rows, 120 merges of one.
+    let sum: i64 = sqlx::query_scalar("SELECT sum(n) FROM counted").fetch_one(&pool).await.unwrap();
+    assert_eq!(sum, 120 * 12 + 120);
+}
+
+/// Eight workers on one queue, some of whom give their job back: no claim is
+/// refused, as in PostgreSQL. About one in fifty failed with 40001.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_claim_of_a_busy_queue_is_refused() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    pool.execute(sqlx::raw_sql(
+        "CREATE TABLE busy_queue (id SERIAL PRIMARY KEY, p INT); INSERT INTO busy_queue (p) SELECT g FROM generate_series(1, 400) g;",
+    ))
+    .await
+    .unwrap();
+    let mut workers = Vec::new();
+    for worker in 0..8usize {
+        let url = server.url();
+        workers.push(tokio::spawn(async move {
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("worker");
+            let mut done = Vec::new();
+            for round in 0..80usize {
+                c.execute("BEGIN").await.unwrap();
+                let id: Option<i32> = sqlx::query_scalar("SELECT id FROM busy_queue ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                    .fetch_optional(&mut c)
+                    .await
+                    .unwrap_or_else(|e| panic!("worker {worker}, claim {round}: {e}"));
+                let Some(id) = id else {
+                    c.execute("COMMIT").await.unwrap();
+                    break;
+                };
+                sqlx::query("DELETE FROM busy_queue WHERE id = $1").bind(id).execute(&mut c).await.unwrap();
+                if (round + worker) % 5 == 0 {
+                    c.execute("ROLLBACK").await.unwrap();
+                } else {
+                    c.execute("COMMIT").await.unwrap();
+                    done.push(id);
+                }
+            }
+            done
+        }));
+    }
+    let mut done = Vec::new();
+    for worker in workers {
+        done.extend(worker.await.unwrap());
+    }
+    let taken = done.len();
+    done.sort_unstable();
+    done.dedup();
+    assert_eq!(done.len(), taken, "a job was given to two workers");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM busy_queue").fetch_one(&pool).await.unwrap();
+    assert_eq!(left as usize + taken, 400);
 }
 
 /// An explicit block's writer took the fast path and is still open: its

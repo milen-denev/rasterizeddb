@@ -1627,6 +1627,8 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 row: String::new(),
                 several: false,
             };
+            // One parameter without a name is kept as an empty list of names.
+            routine.arg_names.resize(routine.arg_types.len(), String::new());
             let row = text(8);
             if row != routine.id() {
                 routine.row = row;
@@ -4059,7 +4061,16 @@ pub async fn inline_calls(
     role: Option<&str>,
     invokers_only: bool,
 ) -> Result<Option<String>, Refusal> {
-    inline_calls_of(database, sql, tx, role, invokers_only, false, None).await
+    let text = inline_calls_of(database, sql, tx, role, invokers_only, false, None).await?;
+    with_types_stored(database, text, tx).await
+}
+
+/// `text`, which has the bodies of functions in it, with the enum types and
+/// domains of those in their stored form.
+async fn with_types_stored(database: &Arc<Database>, text: Option<String>, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let Some(text) = text else { return Ok(None) };
+    let stored = Box::pin(crate::core::rql::user_types::of_bodies(database, &text, tx)).await?;
+    Ok(Some(stored.unwrap_or(text)))
 }
 
 /// [`inline_calls`] of every call, each body read as the role it runs as
@@ -4072,7 +4083,8 @@ pub(crate) async fn inline_calls_as(
     role: Option<&str>,
     bodies: &crate::core::rql::read_as::Bodies<'_>,
 ) -> Result<Option<String>, Refusal> {
-    inline_calls_of(database, sql, tx, role, false, false, Some(bodies)).await
+    let text = inline_calls_of(database, sql, tx, role, false, false, Some(bodies)).await?;
+    with_types_stored(database, text, tx).await
 }
 
 /// `routine` with a query for its body, and its parameters in that by
@@ -4441,6 +4453,11 @@ pub fn may_complete_calls(database: &Database, sql: &str) -> bool {
         let registry = &database.functions;
         registry.due() || !registry.uneven.is_empty() && a_call_may_be_of(sql, &|name| registry.uneven.contains_key(name))
     }
+}
+
+/// Whether what is given to a function of this name may tell which is called.
+pub(crate) fn may_be_told_by_type(database: &Database, name: &str) -> bool {
+    !database.functions.uneven.is_empty() && database.functions.uneven.contains_key(name.to_ascii_lowercase().as_str())
 }
 
 /// Whether `call` of `sql` is a table's or a query's name with a list of

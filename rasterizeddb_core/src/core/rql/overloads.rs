@@ -495,7 +495,8 @@ pub(super) fn meant(
     let given = given();
     let one = chosen(candidates, &given).map_err(|several| refusal(kind, name, names, &given, several))?;
     let routine = &found[one.at];
-    let alone = found.iter().filter(|r| r.arg_types.len() == routine.arg_types.len()).count() == 1;
+    // (A call written out in full gives every parameter its value.)
+    let alone = found.iter().filter(|r| r.takes(routine.arg_types.len())).count() == 1;
     made_for(routine, &one, &given, alone).map(Some)
 }
 

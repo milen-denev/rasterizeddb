@@ -584,3 +584,18 @@ async fn an_explained_execute_is_the_prepared_statements() {
         fails(&db, &mut s, "EXPLAIN EXECUTE own", "26000").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_whose_name_is_part_of_another_is_not_called() {
+    let db = db().await;
+    let mut s = session(&db);
+    // `nt` is in `current_setting`; the second statement is asyncpg's.
+    ok(&db, &mut s, "CREATE FUNCTION nt(a int) RETURNS int LANGUAGE sql AS 'SELECT a'").await;
+    ok(&db, &mut s, "SET application_name = 'one'").await;
+    assert_eq!(
+        row(&db, &mut s, "SELECT current_setting('application_name') AS cur, set_config('application_name', 'two', false) AS new").await,
+        "one|two"
+    );
+    assert_eq!(row(&db, &mut s, "SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new").await, "off|off");
+    assert_eq!(row(&db, &mut s, "SELECT 'nt(1)' AS cur, set_config('jit', 'off', false) AS new").await, "nt(1)|off");
+}
