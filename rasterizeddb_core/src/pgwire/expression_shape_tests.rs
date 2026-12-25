@@ -729,6 +729,8 @@ const ROW_USES: &[Answer] = &[
     ("SELECT (1, 2)::text = '(1,2)'", "t"),
     ("SELECT (ROW(1, 2)).*", "1|2"),
     ("SELECT ROW() IS DISTINCT FROM ROW()", "f"),
+    ("SELECT ROW(1, 'x') IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM ROW(NULL, NULL)", "t|f"),
+    ("SELECT count(*) FROM u WHERE (id, id) IS DISTINCT FROM NULL AND u IS DISTINCT FROM NULL", "4"),
     ("SELECT u.id FROM u WHERE u IS DISTINCT FROM ROW(1, 1, 5, 'p'::text) ORDER BY 1", "2 / 3 / 4"),
     ("SELECT count(*) FROM u WHERE u = ROW(1, 1, 5, 'p'::text)", "1"),
     ("SELECT id FROM u WHERE u::text = '(1,1,5,p)'", "1"),

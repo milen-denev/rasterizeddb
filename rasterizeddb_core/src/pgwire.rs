@@ -20524,9 +20524,13 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("foreach expression must yield an array") {
         return "42804";
     }
-    // A RANGE offset over a type with no distance (PostgreSQL's 42883).
-    if has("range with offset preceding/following is not supported for column type") {
-        return "42883";
+    // A RANGE offset over a type with no distance, and a locking clause that a
+    // subquery's statement refuses (`view_locks::named`), which has no code here.
+    if has("range with offset preceding/following is not supported for column type")
+        || has(" cannot be applied to the nullable side of an outer join")
+        || (m.contains("for ") && [" cannot be applied to a function", " cannot be applied to a with query", " cannot be applied to values"].into_iter().any(has))
+    {
+        return "0A000";
     }
     if has("cannot use subquery in transform expression") {
         return "0A000";

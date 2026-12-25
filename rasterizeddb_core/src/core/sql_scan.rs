@@ -5975,6 +5975,10 @@ pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
                         },
                     }
                 }
+                // The keys of a `DISTINCT ON (…)` are no part of the item after it.
+                if ends_in_distinct_on(&bytes[..k]) {
+                    break;
+                }
                 i = k;
                 start = Some(i);
             }
@@ -6003,6 +6007,16 @@ pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
     }
     crate::core::cancel::text_read(end - i);
     start
+}
+
+/// Whether `head` ends in the words `DISTINCT ON`.
+fn ends_in_distinct_on(head: &[u8]) -> bool {
+    let before = |head: &[u8], word: &[u8]| -> Option<usize> {
+        let at = head.trim_ascii_end().len().checked_sub(word.len())?;
+        let whole = at == 0 || !is_identifier_byte(head[at - 1]);
+        (whole && head[at..at + word.len()].eq_ignore_ascii_case(word)).then_some(at)
+    };
+    before(head, b"ON").is_some_and(|at| before(&head[..at], b"DISTINCT").is_some())
 }
 
 /// Splits `list` on `delimiter` where it stands at nesting depth zero —
