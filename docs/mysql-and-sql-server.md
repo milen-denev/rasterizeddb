@@ -506,7 +506,7 @@ cannot be NULL is sent as written, and keeps the scan's own sort.
 
 **TRY_CAST / TRY_CONVERT** are NULL where the value's text does not read as
 the type (`pg_input_is_valid`). A value of another type is judged by its
-text: `TRY_CAST(1.5 AS int)` is NULL, where SQL Server answers 1.
+text, a number after it is cut: `TRY_CAST(1.5 AS int)` is 1.
 
 **Text is case-insensitive by default**, as under SQL Server's default
 collation: a text column a `CREATE TABLE` or `ADD COLUMN` makes without a
@@ -556,6 +556,26 @@ a filtered index that is not unique is built over every row.
 - **A parameter or variable that is a column** of `SELECT … INTO`, or of a
   `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
   `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
+- **A number's parameter or variable** has its declared type wherever a
+  statement reads it, whatever its value: `@f / 2` over a `float` 5 is 2.5 in
+  a select list, a `WHERE`, a `SET` or a procedure, and `@p + 1` over an
+  `int` is an `int`, and past it error 8115 as in SQL Server (`@p * 100000`;
+  declare it `bigint`, or cast it). A value sent for a parameter that its
+  whole-number type does not hold is a `bigint`; one assigned to a variable is
+  held as the variable is declared (`DECLARE @i int = 2.7` is 2, a `decimal`
+  is rounded to its places) or is an error. A blank string that stands for
+  one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0, but for a
+  `decimal`, which SQL Server refuses too. Arithmetic of a `real` and a whole
+  number is a `float`, where SQL Server's is a `real`; a quotient's scale is
+  the engine's.
+- **A number with a fraction becomes a whole one** by being cut toward zero,
+  as in SQL Server: in `CAST`, `CONVERT` and `TRY_CAST` to a whole-number
+  type, in a value an `INSERT`, `UPDATE` or `MERGE` stores in such a column
+  (`SET n = @d / 2` over 5 stores 2), and where a function takes an `int`
+  (`LEFT(s, @d / 2)`). It is rounded, as PostgreSQL rounds it, in an
+  `INSERT … SELECT *`, and in one that has both a subquery and a `DISTINCT`,
+  `GROUP BY` or `UNION`; and in a `CAST` outside a select list of a derived
+  table's or a view's column.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`
@@ -636,6 +656,8 @@ return NULL.
   `varbinary(max)`.
 - `10e0 % 3` returns a value here, where SQL Server fails with error 402
   (no modulo of a `float`).
+- Arithmetic between two `tinyint` values is a `smallint`: `200 + 100` is
+  300, where SQL Server fails with 8115. `ISNULL(@smallint, 0)` is an `int`.
 - A float-to-integer overflow fails with 8115 here, SQL Server's 232.
 - `1.0/3` comes back at a different scale (the engine's NUMERIC rules, not
   SQL Server's precision-and-scale arithmetic).

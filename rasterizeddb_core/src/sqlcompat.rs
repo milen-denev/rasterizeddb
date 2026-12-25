@@ -287,7 +287,7 @@ fn is_pg_reserved(word: &str) -> bool {
 
 /// Words a `(` after them is not a call of: kept apart, as the engine reads
 /// `SELECT(` as one unknown word.
-fn is_keyword_before_paren(word: &str) -> bool {
+pub(crate) fn is_keyword_before_paren(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
         "SELECT"

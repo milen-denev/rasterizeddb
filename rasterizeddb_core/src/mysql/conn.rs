@@ -4942,8 +4942,11 @@ impl Session {
     /// defined for STRING", "COALESCE types text and integer") where the
     /// same statement sent as text ran. Declared `int8` (`numeric` for a
     /// fraction) it is inlined as the bare number, as the text path writes
-    /// it (`num_token`). Once per change of types: the new types are the
-    /// statement's from then on. `Some` is the error the session ended with.
+    /// it (`num_token`). A fraction where the type is a whole number's, a
+    /// column's or an earlier value's, makes it `numeric` too: `? * 2` run
+    /// with 5 and then with 2.5 read the second as `2.5::bigint`, 3. Once per
+    /// change of types: the new types are the statement's from then on.
+    /// `Some` is the error the session ended with.
     async fn retype_for_numbers(
         &mut self,
         prepared: &mut Prepared,
@@ -4956,9 +4959,13 @@ impl Session {
         let mut changed = false;
         for (k, v) in values.iter().enumerate() {
             if let (Some(ParamValue::Num(n)), Some(oid)) = (v, declared.get_mut(k))
-                && matches!(*oid, 0 | 25 | 1042 | 1043)
+                && matches!(*oid, 0 | 20 | 21 | 23 | 25 | 1042 | 1043)
             {
-                *oid = if n.parse::<i64>().is_ok() { 20 } else { 1700 };
+                let whole = n.parse::<i64>().is_ok();
+                if whole && matches!(*oid, 20 | 21 | 23) {
+                    continue;
+                }
+                *oid = if whole { 20 } else { 1700 };
                 changed = true;
             }
         }

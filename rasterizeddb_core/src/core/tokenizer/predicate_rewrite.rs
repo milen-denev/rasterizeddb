@@ -9471,8 +9471,12 @@ const TEXT_FUNCTIONS: &[&str] = &[
 /// The PostgreSQL name of `field`'s type when it is one with no comparison
 /// with a float (PostgreSQL answers 42883): text and character types, the
 /// date and time types, boolean, bytea, inet and interval. `None` for a
-/// number, and for the rest, which keep their own answers.
+/// number, and for the rest, which keep their own answers. `None` too for the
+/// MySQL and SQL Server front ends, which convert.
 fn no_float_comparison_type(field: &SchemaField) -> Option<&'static str> {
+    if crate::core::statement_clock::front_end() {
+        return None;
+    }
     use crate::core::db_type::DbType;
     use crate::core::rql::type_modifier::TextTypmod;
     Some(match field.literal_type() {

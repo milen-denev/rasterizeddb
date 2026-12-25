@@ -19607,9 +19607,16 @@ fn typed_literal_arithmetic(text: &str) -> bool {
         "DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME", "TIMETZ", "INTERVAL", "WITH", "WITHOUT", "ZONE",
         "YEAR", "YEARS", "MONTH", "MONTHS", "DAY", "DAYS", "HOUR", "HOURS", "MINUTE", "MINUTES",
         "SECOND", "SECONDS", "WEEK", "WEEKS", "TO",
+        // `f = '5'::float8 / 2`, a bound float: read as one quoted literal
+        // it was computed for every row, and used no index.
+        "FLOAT8", "REAL", "DOUBLE", "PRECISION",
     ];
+    // Beside a float only (`'5'::float8 * 2::bigint`): without one the other
+    // tests know such arithmetic, and `'1'::int + 1` is left as written.
+    const NUMBERS: &[&str] = &["BIGINT", "INTEGER", "INT", "SMALLINT", "NUMERIC", "DECIMAL"];
     let b = text.as_bytes();
     let (mut i, mut typed, mut operator, mut operands) = (0, false, false, 0usize);
+    let (mut number, mut float) = (false, false);
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() || c == b'(' || c == b')' {
@@ -19638,15 +19645,20 @@ fn typed_literal_arithmetic(text: &str) -> bool {
                 i += 1;
             }
             let word = &text[start..i];
-            if !WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+            let one_of = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+            if one_of(NUMBERS) {
+                number = true;
+            } else if one_of(WORDS) {
+                typed = true;
+                float |= one_of(&["FLOAT8", "REAL", "DOUBLE"]);
+            } else {
                 return false;
             }
-            typed = true;
         } else {
             return false;
         }
     }
-    typed && operator && operands >= 2
+    typed && operator && operands >= 2 && (float || !number)
 }
 
 fn literal_arithmetic(text: &str) -> bool {
@@ -19683,6 +19695,9 @@ mod typed_literal_arithmetic_tests {
             "date('1995-01-01') + interval '1' year",
             "timestamp '2020-01-01 00:00:00' - interval '1 day'",
             "'1997-07-01'::date + interval '3 months'",
+            "'5'::float8 / 2",
+            "'5'::float8 * 2::bigint",
+            "2::numeric * '5'::real",
         ] {
             assert!(typed_literal_arithmetic(yes), "{yes}");
         }
@@ -19694,6 +19709,10 @@ mod typed_literal_arithmetic_tests {
             "'a' || 'b'",
             "'1' :: int + 1",
             "'x'::text + interval '1 day'",
+            "'5'::float8",
+            "'5'::float8 / f",
+            "'5'::float8 * f::bigint",
+            "'1997-07-01'::date + 1::bigint",
         ] {
             assert!(!typed_literal_arithmetic(no), "{no}");
         }
@@ -19708,6 +19727,14 @@ mod typed_literal_arithmetic_tests {
         assert_eq!(c("'1997-07-01'::date + interval '3' month"), "'1997-07-01'::date + '3 month'::interval");
         // `YEAR TO MONTH` is left for the parser to refuse.
         assert_eq!(c("interval '1-2' year to month"), "'1-2'::interval year to month");
+    }
+
+    #[test]
+    fn arithmetic_over_a_typed_number_is_folded() {
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 / 2"), "f = '2.5'::float8");
+        assert_eq!(fold_constants_in_predicate("b = 5000000::bigint * 100000"), "b = 500000000000");
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 * 2::bigint"), "f = '10'::float8");
+        assert_eq!(fold_constants_in_predicate("f = '5'::float8 * 2::numeric"), "f = '10'::float8");
     }
 
     #[test]

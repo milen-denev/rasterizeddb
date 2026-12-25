@@ -1129,7 +1129,11 @@ async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, alone: bool, a
         };
         let kept = owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
         match exec(db, sql, Some(tx)).await {
-            Err(e) if again && (ours || !kept) && was_made(sql, &e) => {
+            Err(e)
+                if again
+                    && (ours || !kept)
+                    && (was_made(sql, &e) || crate::core::database::block_ddl::stands_converted(db, sql).is_some()) =>
+            {
                 log::info!("raft apply: made before the server stopped: {sql} ({e})");
                 Ok(vec![0])
             }

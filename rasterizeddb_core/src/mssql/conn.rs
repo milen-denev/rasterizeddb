@@ -470,11 +470,11 @@ impl NameCache {
 }
 
 /// A declared parameter: its name (without @), whether it is a string, the
-/// engine type sent for it (0: inferred), and whether it is a number.
-/// A parameter: name, string, engine oid, numeric, and single-byte text
-/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR),
-/// and its type as declared (`translate::type_tokens`).
-type Decl = (String, bool, u32, bool, bool, StdArc<[Token]>);
+/// engine type sent for it (0: inferred, or a number's, [`number_oid`]),
+/// whether it is single-byte text (`varchar`, as SqlClient's AnsiString
+/// declares it; sent as BIGVARCHAR), and its type as declared
+/// (`translate::type_tokens`).
+type Decl = (String, bool, u32, bool, StdArc<[Token]>);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -656,9 +656,6 @@ struct Session {
     bulk_target: Option<String>,
     /// This connection, as the owner of its `sp_getapplock` locks.
     conn_id: u64,
-    /// Whether each `$n` of the statement being forwarded is declared a
-    /// number (`inline_params` writes those bare, everything else quoted).
-    bound_numbers: Vec<bool>,
     /// The declared spellings of tables and columns (`translate::NAMES_TABLE`).
     names: NameCache,
     /// The statement being forwarded's explicit aliases
@@ -823,7 +820,6 @@ pub(crate) async fn serve_connection(
         merge_levels: None,
         conn_id,
         login_shown,
-        bound_numbers: Vec::new(),
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
@@ -1201,7 +1197,7 @@ impl Env for Scope<'_> {
     }
     fn declared_type(&self, name: &str) -> Option<StdArc<[Token]>> {
         let of_params = self.params.and_then(|p| p.decls.iter().find(|d| d.0 == name));
-        let ty = of_params.map(|d| &d.5).or_else(|| self.s.vars.get(name).map(|v| &v.declared))?;
+        let ty = of_params.map(|d| &d.4).or_else(|| self.s.vars.get(name).map(|v| &v.declared))?;
         (!ty.is_empty()).then(|| ty.clone())
     }
     fn param(&self, name: &str) -> Option<ParamSlot> {
@@ -1218,7 +1214,7 @@ impl Env for Scope<'_> {
         Some(ParamSlot {
             index,
             string: p.decls[k].1,
-            ansi: p.decls[k].4,
+            ansi: p.decls[k].3,
         })
     }
     fn system(&self, name: &str) -> Option<Value> {
@@ -1508,6 +1504,25 @@ fn value_of(oid: u32, text: Option<String>) -> Value {
     }
 }
 
+/// The engine type a parameter declared a number is sent as: its own, so that
+/// `@f / 2` over a float 5 is 2.5, and `@p + 1` over an int is an int and
+/// overflows as one. A value past its declared whole type stays a bigint, and
+/// a fraction there a numeric: neither is cut. 0 for what is no number. A
+/// NULL (`value` of `None`) has its type where `nulls`.
+fn number_oid(declared: &[Token], value: Option<&str>, nulls: bool) -> u32 {
+    let Some((_, oid)) = translate::number_type(declared) else { return 0 };
+    let Some(t) = value.map(str::trim) else { return if nulls { oid } else { 0 } };
+    if t.is_empty() || !t.parse::<f64>().is_ok_and(f64::is_finite) {
+        return 0;
+    }
+    match (translate::whole_range(declared), t.parse::<i64>()) {
+        (None, _) => oid,
+        (Some(range), Ok(n)) if range.contains(&n) => oid,
+        (Some(_), Ok(_)) => 20,
+        (Some(_), Err(_)) => 1700,
+    }
+}
+
 /// `@a int, @b nvarchar(10) OUTPUT` as (name, string, oid).
 fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
     let tokens = lex::lex(text).map_err(|e| TsqlError::syntax(e.0))?;
@@ -1531,12 +1546,8 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             "VARBINARY" | "BINARY" | "IMAGE" => 17,
             _ => 0,
         };
-        let number = matches!(
-            ty.as_str(),
-            "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
-        );
         let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
-        out.push((name.clone(), string, oid, number, ansi, declared));
+        out.push((name.clone(), string, oid, ansi, declared));
     }
     Ok(out)
 }
@@ -2277,35 +2288,6 @@ impl Session {
         }
     }
 
-    /// The types `params` are parsed with: a value whose parameter was
-    /// declared a number (`@p int`, `@p decimal(9,2)`) as one, bigint or
-    /// numeric, as the MySQL front end types a bound number
-    /// (`retype_for_numbers`). Untyped, `@P2 < @P3` bound to -7 and -9
-    /// compared the two as text and answered true. A value that does not
-    /// read as a number, and every other parameter, stays as declared.
-    fn declared_oids(&self, params: &[(i16, Option<Vec<u8>>, u32)]) -> Vec<u32> {
-        params
-            .iter()
-            .enumerate()
-            .map(|(k, (format, value, oid))| {
-                let number = self.bound_numbers.get(k).copied().unwrap_or(false);
-                match value.as_deref().and_then(|v| std::str::from_utf8(v).ok()) {
-                    Some(t) if number && *oid == 0 && *format == 0 => {
-                        let t = t.trim();
-                        if t.parse::<i64>().is_ok() {
-                            20
-                        } else if !t.is_empty() && t.parse::<f64>().is_ok_and(f64::is_finite) {
-                            1700
-                        } else {
-                            *oid
-                        }
-                    }
-                    _ => *oid,
-                }
-            })
-            .collect()
-    }
-
     /// One statement on the engine, its rows streamed to the client.
     async fn exchange(
         &mut self,
@@ -2314,7 +2296,6 @@ impl Session {
         capture: bool,
         extra: Option<&(String, Vec<String>)>,
     ) -> io::Result<Outcome> {
-        let oids = self.declared_oids(params);
         if let Err(refused) = self.limit_recursion().await {
             return Ok(Outcome::Failed(refused, false));
         }
@@ -2323,6 +2304,7 @@ impl Session {
             if params.is_empty() {
                 b.query(sql);
             } else {
+                let oids: Vec<u32> = params.iter().map(|p| p.2).collect();
                 b.parse("", sql, &oids);
                 let refs: Vec<(i16, Option<&[u8]>)> =
                     params.iter().map(|(f, v, _)| (*f, v.as_deref())).collect();
@@ -2348,22 +2330,15 @@ impl Session {
         let mut error: Option<PgNotice> = None;
         let mut tag = String::new();
         let mut encode_error: Option<String> = None;
-        let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
-        let mut parsed = false;
         let target = self.bridge.as_ref().map_or((0, 0), |b| (b.pid, b.key));
-        // The session ended after its error: nothing runs in it again.
-        let mut ended = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
             let frame = match answer(b, &mut self.wire).await {
-                Err(_) if error.is_some() => {
-                    ended = true;
-                    break;
-                }
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
                 read => read?,
             };
             match frame.tag {
-                b'1' => parsed = true,
                 b'T' => {
                     let fields = parse_row_description(frame.body)?;
                     let mut unknown = false;
@@ -2523,16 +2498,6 @@ impl Session {
                 _ => {}
             }
         }
-        // (Not once it was stopped: nothing more of it runs.)
-        let stopped = self.wire.attention_buffered() || self.bridge.as_ref().is_some_and(|b| b.was_stopped());
-        if retyped && !parsed && error.is_some() && !stopped && !ended {
-            // The numbers' types refused at Parse: nothing ran, and the
-            // statement runs with its values untyped, as before.
-            let numbers = std::mem::take(&mut self.bound_numbers);
-            let r = Box::pin(self.exchange(sql, params, capture, extra)).await;
-            self.bound_numbers = numbers;
-            return r;
-        }
         if undescribed && error.is_none() {
             // The engine described the bound statement as rowless and then
             // returned rows: a client given rows with no COLMETADATA loses
@@ -2544,7 +2509,7 @@ impl Session {
             let shown = crate::core::redact::in_database(&self.bridge.as_ref().unwrap().database_name, || {
                 crate::core::redact::for_log(sql)
             });
-            if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
+            if let Some(text) = rerun.then(|| inline_params(sql, params)).flatten() {
                 log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", shown);
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
@@ -2822,28 +2787,6 @@ impl Session {
                 return Ok(Err(self.engine_error(&e)));
             }
         }
-        let bound: Vec<(i16, Option<Vec<u8>>, u32)> = match params {
-            Some(p) => p
-                .used
-                .lock()
-                .iter()
-                .map(|&k| {
-                    let oid = p.decls[k].2;
-                    match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
-                        ParamValue::Null => (0, None, oid),
-                        ParamValue::Text(t) => {
-                            (0, Some(t.into_bytes()), if oid == 17 { 0 } else { untyped_time(oid) })
-                        }
-                        ParamValue::Bytes(b) => (1, Some(b), 17),
-                    }
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        self.bound_numbers = match params {
-            Some(p) => p.used.lock().iter().map(|&k| p.decls[k].3).collect(),
-            None => Vec::new(),
-        };
         let capture = matches!(forward.kind, Kind::Insert { identity: Some(_), .. });
         let mut last = None;
         let mut affected = 0u64;
@@ -2875,6 +2818,7 @@ impl Session {
         let mut replays = if again { CTE_WRITE_REPLAYS } else { 0 };
         self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
+            let bound = bound_values(params, sql);
             let outcome = loop {
                 let outcome = self
                     .exchange(sql, &bound, capture, forward.extra_column.as_ref())
@@ -3448,7 +3392,7 @@ impl Session {
             p.used.lock().clear();
         }
         let sql = self.translated(tokens.to_vec(), params, |t, env| translate::condition_query(t, env))?;
-        let bound = bound_values(params);
+        let bound = bound_values(params, &sql);
         let (_, rows) = self
             .fetch(&sql, &bound)
             .await
@@ -3477,7 +3421,8 @@ impl Session {
         match tokens {
             [t] => match &t.tok {
                 Tok::Str(s) => return Ok(Value::Str(String::from_utf8_lossy(s).into_owned())),
-                Tok::Num(n) => {
+                // (Not one the lexer wrote as a cast, `1e30`.)
+                Tok::Num(n) if is_plain_number(n) => {
                     return Ok(n
                         .parse::<i64>()
                         .map(Value::Int)
@@ -3495,7 +3440,9 @@ impl Session {
                 _ => {}
             },
             [m, t] if m.is_op("-") => {
-                if let Tok::Num(n) = &t.tok {
+                if let Tok::Num(n) = &t.tok
+                    && is_plain_number(n)
+                {
                     return Ok(n
                         .parse::<i64>()
                         .map(|v| Value::Int(-v))
@@ -3509,7 +3456,7 @@ impl Session {
             p.used.lock().clear();
         }
         let sql = self.translated(tokens.to_vec(), params, |t, env| translate::value_query(t, env))?;
-        let bound = bound_values(params);
+        let bound = bound_values(params, &sql);
         let (oids, rows) = self
             .fetch(&sql, &bound)
             .await
@@ -3527,6 +3474,11 @@ impl Session {
                 format!("Must declare the scalar variable \"@{name}\"."),
             )
         })?;
+        // As its declared type holds it.
+        if let Some(held) = translate::held_as(&value, &var.declared) {
+            var.value = held?;
+            return Ok(());
+        }
         var.value = match (&value, var.numeric, var.string) {
             (Value::Str(s), true, _) => s
                 .trim()
@@ -3864,10 +3816,12 @@ impl Session {
                     other => other,
                 };
                 match translated {
-                    Ok(forward) => match self.forward(forward, params).await? {
-                        Ok(()) => Ok(Flow::Next),
-                        Err(e) => Err(e),
-                    },
+                    Ok(forward) => {
+                        match self.forward(forward, params).await? {
+                            Ok(()) => Ok(Flow::Next),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -3983,7 +3937,7 @@ impl Session {
         else {
             return Err(TsqlError::syntax("an assignment SELECT was expected"));
         };
-        let bound = bound_values(params);
+        let bound = bound_values(params, &sql);
         let (oids, mut rows) = self
             .fetch(&sql, &bound)
             .await
@@ -4436,7 +4390,7 @@ impl Session {
         }
         *self.recursion_levels.get_mut() = u32::MAX;
         let query = no_rows(forward.statements.last().map(String::as_str).unwrap_or_default());
-        let bound = bound_values(Some(&ctx));
+        let bound = bound_values(Some(&ctx), &query);
         let (fields, _) = self.fetch_guarded(&query, &bound).await.map_err(|e| self.engine_error(&e))?;
         Ok(self.fields_shown(fields, &forward))
     }
@@ -4630,7 +4584,7 @@ impl Session {
         if forward.kind != Kind::Query || forward.statements.len() != 1 {
             return Err(TsqlError::unsupported("an API cursor over a statement that writes"));
         }
-        let bound = bound_values(Some(&ctx));
+        let bound = bound_values(Some(&ctx), &forward.statements[0]);
         let (fields, mut rows) = self.fetch_guarded(&forward.statements[0], &bound).await.map_err(|e| self.engine_error(&e))?;
         let mut fields = self.fields_shown(fields, &forward);
         // A numeric of no declared scale: the most any row needs, the same
@@ -5922,7 +5876,7 @@ impl Session {
                     .last()
                     .cloned()
                     .ok_or_else(|| TsqlError::syntax("a cursor needs a query"))?;
-                let bound = bound_values(params);
+                let bound = bound_values(params, &sql);
                 let (fields, mut rows) = self
                     .fetch_fields(&sql, &bound)
                     .await
@@ -6687,9 +6641,9 @@ impl Session {
             p.used.lock().clear();
         }
         let forward = self.translated(tokens, params, |t, env| translate::translate("", t, env))?;
-        let bound = bound_values(params);
         let mut last = (Vec::new(), Vec::new(), 0);
         for sql in forward.statements {
+            let bound = bound_values(params, &sql);
             log::debug!("MERGE step: {sql}");
             let (f, r, tag) = self
                 .query_bound(&sql, &bound)
@@ -6778,9 +6732,9 @@ impl Session {
             }
             let forward =
                 self.translated(query, params, |t, env| translate::translate("", translate::typed_parameters(t, env, true)?, env))?;
-            let bound = bound_values(params);
             let table = ident_sql(&self.temp_name(table));
             for sql in forward.statements {
+                let bound = bound_values(params, &sql);
                 self.query_bound(&format!("CREATE TABLE {table} AS {sql}"), &bound)
                     .await
                     .map_err(|e| self.engine_error(&e))?;
@@ -7652,19 +7606,32 @@ fn bind_values(decls: &[Decl], params: &[tds::Param]) -> Vec<ParamValue> {
     out
 }
 
-/// The bind list for a statement translated with `params`.
-fn bound_values(params: Option<&ParamCtx>) -> Vec<(i16, Option<Vec<u8>>, u32)> {
+/// The bind list for `sql`, a statement translated with `params`: a number
+/// with its declared type ([`number_oid`]). Untyped, `@P2 < @P3` bound to -7
+/// and -9 compared the two as text and answered true.
+///
+/// A NULL has its type but in an `INSERT … SELECT` or the like: what a column
+/// of another type stores takes a NULL of any type, and one of a type could be
+/// refused there.
+fn bound_values(params: Option<&ParamCtx>, sql: &str) -> Vec<(i16, Option<Vec<u8>>, u32)> {
     let Some(p) = params else { return Vec::new() };
-    p.used
-        .lock()
-        .iter()
-        .map(
-            |&k| match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
-                ParamValue::Null => (0, None, 0),
-                ParamValue::Text(t) => (0, Some(t.into_bytes()), 0),
+    let used = p.used.lock();
+    let null = |k: usize| matches!(p.values.get(k), None | Some(ParamValue::Null));
+    let nulls = used.iter().any(|&k| null(k))
+        && (is_plain_select(sql) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"select"));
+    used.iter()
+        .map(|&k| {
+            let (declared, oid) = (&p.decls[k].4, p.decls[k].2);
+            match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
+                ParamValue::Null if oid != 0 => (0, None, oid),
+                ParamValue::Null => (0, None, number_oid(declared, None, nulls)),
+                ParamValue::Text(t) => {
+                    let oid = number_oid(declared, Some(&t), nulls);
+                    (0, Some(t.into_bytes()), oid)
+                }
                 ParamValue::Bytes(b) => (1, Some(b), 17),
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -7722,10 +7689,9 @@ fn is_plain_select(sql: &str) -> bool {
 
 /// `sql` with each `$n` (outside quotes) replaced by its bound value as a
 /// typed literal; `None` when a value cannot be written so.
-fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)], numbers: &[bool]) -> Option<String> {
+fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)]) -> Option<String> {
     let literal = |n: usize| -> Option<String> {
         let (format, value, oid) = params.get(n)?;
-        let declared_number = numbers.get(n).copied().unwrap_or(false);
         let Some(v) = value else { return Some("NULL".into()) };
         if *format == 1 {
             let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
@@ -7736,12 +7702,9 @@ fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)], numbers: &[b
         if raw.contains('\0') {
             return None;
         }
-        // Numbers bare, as LIMIT and OFFSET take only a number.
         let oid = *oid;
-        // A parameter declared a number (no engine type is sent for one,
-        // which infers it): bare.
-        let number = matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700) || (oid == 0 && declared_number);
-        if number && is_plain_number(raw) {
+        // Whole numbers bare, as LIMIT and OFFSET take only a number.
+        if matches!(oid, 20 | 21 | 23) && is_plain_number(raw) {
             return Some(raw.to_string());
         }
         if oid == 16 && matches!(raw, "t" | "f" | "true" | "false") {
@@ -7863,23 +7826,70 @@ mod inline_tests {
             (1, Some(vec![0x00, 0xff, b'\'']), 17),
             text("10"),
         ];
-        let got = inline_params(sql, &params, &[false, false, false, false, true]).unwrap();
+        let got = inline_params(sql, &params).unwrap();
         assert_eq!(
             got,
             "SELECT a FROM t WHERE b = 'x''); DROP TABLE t; --' AND c = 'Е''\\' AND d = NULL AND e = '\\x00ff27'::bytea LIMIT 10"
         );
-        // A number is bare only when it is one and declared one.
-        assert_eq!(inline_params("SELECT $1", &[text("10")], &[false]).unwrap(), "SELECT '10'");
-        assert_eq!(inline_params("SELECT $1", &[text("1; DROP TABLE t")], &[true]).unwrap(), "SELECT '1; DROP TABLE t'");
-        assert_eq!(inline_params("SELECT $1", &[text("-1.5e3")], &[true]).unwrap(), "SELECT -1.5e3");
+        // A whole number is bare only when it is one and sent as one.
+        let typed = |v: &str, oid: u32| (0i16, Some(v.as_bytes().to_vec()), oid);
+        assert_eq!(inline_params("SELECT $1", &[text("10")]).unwrap(), "SELECT '10'");
+        assert_eq!(inline_params("SELECT $1", &[typed("10", 20)]).unwrap(), "SELECT 10");
+        assert_eq!(inline_params("SELECT $1", &[typed("1; DROP TABLE t", 20)]).unwrap(), "SELECT CAST('1; DROP TABLE t' AS bigint)");
+        assert_eq!(inline_params("SELECT $1 / 2", &[typed("5", 701)]).unwrap(), "SELECT CAST('5' AS double precision) / 2");
+        assert_eq!(inline_params("SELECT $1 / 2", &[typed("5", 1700)]).unwrap(), "SELECT CAST('5' AS numeric) / 2");
         // A `$1` inside a string or a quoted name is text, not a parameter.
         assert_eq!(
-            inline_params("SELECT '$1', \"$1\", $1", &[text("v")], &[false]).unwrap(),
+            inline_params("SELECT '$1', \"$1\", $1", &[text("v")]).unwrap(),
             "SELECT '$1', \"$1\", 'v'"
         );
         // A NUL is not written in; a missing parameter is no statement.
-        assert!(inline_params("SELECT $1", &[text("a\0b")], &[false]).is_none());
-        assert!(inline_params("SELECT $2", &[text("a")], &[false]).is_none());
+        assert!(inline_params("SELECT $1", &[text("a\0b")]).is_none());
+        assert!(inline_params("SELECT $2", &[text("a")]).is_none());
+    }
+
+    /// A number is sent as the type its parameter is declared, and one a whole
+    /// type does not hold as a bigint, never cut.
+    #[test]
+    fn a_number_has_its_declared_type() {
+        let decls = parse_declarations(
+            "@t tinyint, @s smallint, @i int, @g INTEGER = 1, @b bigint, @d decimal(9, 2), @m money, @f float, @f24 float(24), @r real, @n nvarchar(9)",
+        )
+        .unwrap();
+        let oid = |name: &str, value: Option<&str>, nulls: bool| {
+            let d = decls.iter().find(|d| d.0 == name).unwrap();
+            number_oid(&d.4, value, nulls)
+        };
+        let long = format!("1{}", "0".repeat(300));
+        for (name, value, want) in [
+            ("t", "255", 21),
+            ("t", "256", 20),
+            ("t", "-1", 20),
+            ("s", "-32768", 21),
+            ("s", "32768", 20),
+            ("i", "2147483647", 23),
+            ("i", "2147483648", 20),
+            ("i", "1.5", 1700),
+            ("i", "x", 0),
+            ("g", "7", 23),
+            ("b", "7", 20),
+            ("b", "9223372036854775808", 1700),
+            ("d", "7", 1700),
+            ("d", "-7.00", 1700),
+            ("m", "7.0000", 1700),
+            ("f", "5", 701),
+            ("f", "-2.5", 701),
+            ("f", long.as_str(), 701),
+            ("f", "", 0),
+            ("f24", "5", 700),
+            ("r", "5", 700),
+            ("n", "7", 0),
+        ] {
+            assert_eq!(oid(name, Some(value), false), want, "{name} {value}");
+        }
+        for (name, want) in [("i", 23), ("b", 20), ("d", 1700), ("f", 701), ("r", 700), ("n", 0)] {
+            assert_eq!((oid(name, None, true), oid(name, None, false)), (want, 0), "{name}");
+        }
     }
 
     #[test]

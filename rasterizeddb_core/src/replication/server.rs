@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use log::{debug, error, info, warn};
 use rclite::Arc;
 
-use crate::core::database::Database;
+use crate::core::database::{Database, block_ddl};
 use crate::core::rql::applied_names;
 use crate::core::rql::executor::execute_in_txn;
 use crate::core::rql::lexer_s1::recognize_query_purpose;
@@ -1217,8 +1217,14 @@ async fn apply_one(
                     transient = true;
                     break;
                 }
-                let made_before = all_stayed || (unkept && (found || made.contains(&at)));
-                if schema && (made_before || creates_system_catalogue(statement)) && already_done(&message) {
+                let was_made = |at: usize| found || made.contains(&at);
+                let made_before = all_stayed
+                    || (unkept && was_made(at))
+                    || (schema && stayed_with_a_conversion(database, &record.statements, at, statement, was_made));
+                if schema
+                    && (made_before || creates_system_catalogue(statement))
+                    && (already_done(&message) || (unkept && block_ddl::stands_converted(database, statement).is_some()))
+                {
                     info!(
                         "Transaction {}:{} was begun before; `{}` is already in place ({}), and is \
                          taken as done",
@@ -1488,7 +1494,6 @@ enum Kept {
 /// (`database::block_ddl`), so that the record is applied whole or not at
 /// all, a crash in the middle included. `alone`: the record has no more.
 async fn keep_aside(database: &Arc<Database>, tx: crate::core::mvcc::TxId, sql: &str, alone: bool) -> Result<Kept, String> {
-    use crate::core::database::block_ddl;
     use crate::core::rql::cte::{SESSION_TABLE_PREFIX, TEMP_TABLE_PREFIX};
     use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
     // Of a table that is not open here, with nothing to keep aside: it goes at
@@ -1677,7 +1682,9 @@ async fn file_ends(database: &Arc<Database>, id: &str, statement: &str) -> Resul
 
 /// Whether a schema change failed because what it makes is already there, or
 /// what it removes is already gone: the answer a statement gets when it ran
-/// before. Classified by the wire's own mapping, as [`lost_a_lock`] is.
+/// before. Classified by the wire's own mapping, as [`lost_a_lock`] is. (A
+/// conversion says of itself, `block_ddl::stands_converted`: its refusal is
+/// 0A000, as many are.)
 fn already_done(message: &str) -> bool {
     matches!(
         crate::pgwire::sqlstate_for(message),
@@ -1685,6 +1692,23 @@ fn already_done(message: &str) -> bool {
         // object.
         "42P07" | "42701" | "42710" | "42P06" | "42P01" | "42703" | "42704"
     )
+}
+
+/// Whether `sql`, the schema change at `at` of a record, is of a table that a
+/// conversion further on in it, one that `was_made`, made a partitioned one:
+/// that change stayed with it, though it was kept aside.
+fn stayed_with_a_conversion(
+    database: &Database,
+    statements: &[String],
+    at: usize,
+    sql: &str,
+    was_made: impl Fn(usize) -> bool,
+) -> bool {
+    statements.iter().enumerate().skip(at + 1).filter(|(later, _)| was_made(*later)).any(|(_, later)| {
+        let (later, _) = crate::core::rql::triggers::unmarked(crate::core::session_zone::unmarked(later).0);
+        block_ddl::stands_converted(database, later)
+            .is_some_and(|table| block_ddl::stays_with_conversion(database, sql, &table))
+    })
 }
 
 /// Whether `statement` creates one of the engine's own `__rdb_*` catalogues.
@@ -1966,36 +1990,69 @@ mod tests {
         assert_eq!(database.index_owner("repl_t_name").as_deref(), Some("repl_t"));
     }
 
+    /// Node 1 over the files at `location`.
+    async fn database_at(location: &str) -> Arc<Database> {
+        crate::replication::test_support::init_globals();
+        let database = Arc::new(Database::new_named(location, false, "repl_mark").await);
+        let config = ReplicationConfig { node_id: 1, ..Default::default() };
+        database.replication.set_config(config).unwrap();
+        database.open_replication_storage().unwrap();
+        database.replication.set_active(true);
+        database
+    }
+
     /// A change that is made at once stays when its record fails, and is taken
-    /// as done when that comes again. What another statement of the record
+    /// as done when that comes again: a conversion was refused as "already
+    /// partitioned" then, and the stream stood still for good. So do the
+    /// changes of its table before it. What another statement of the record
     /// meets is a conflict at every delivery: taken as done from the second
     /// on, the peer went on without it.
     ///
-    /// Mutation: `made_before` without its look at `made`.
-    #[tokio::test]
+    /// Mutations: `made_before` without its look at `made`; without
+    /// `stayed_with_a_conversion`; no `stands_converted`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_conflict_beside_a_change_that_stays_is_one_each_time() {
-        let database = database().await;
-        create_table(&database).await;
-        let replication = database.replication.clone();
-        // (Nothing is kept aside for a statement with the word in it.)
-        let whole = || {
-            record(
-                2,
-                1,
-                vec!["ALTER TABLE repl_t ADD COLUMN partition INTEGER", "ALTER TABLE repl_t ADD COLUMN name INTEGER"],
-            )
-        };
-        for _ in 0..3 {
+        for convert in [
+            "ALTER TABLE repl_t PARTITION BY HASH (id) PARTITIONS 4",
+            "CREATE INDEX ON repl_t USING partition (id)",
+            "ALTER TABLE repl_t\n\tPARTITION BY\n\tHASH (id)",
+            "CREATE INDEX ON repl_t\nUSING  partition (id)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let location = dir.path().to_string_lossy().into_owned();
+            let database = database_at(&location).await;
+            create_table(&database).await;
+            run_here(&database, "INSERT INTO repl_t (id, name) VALUES (1, 'ada')").await;
+            run_here(&database, "CREATE TABLE x (b VARCHAR)").await;
+            let replication = database.replication.clone();
+            let whole = || record(2, 1, vec!["ALTER TABLE repl_t ADD COLUMN extra INTEGER", convert, "CREATE TABLE x (a INTEGER)"]);
+            for _ in 0..3 {
+                let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
+                assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
+                assert!(outcome.message.contains("CREATE TABLE x"), "{}", outcome.message);
+                assert!(database.is_partitioned("repl_t"), "it is not one of those that stay");
+                assert_eq!(replication.applied().high_water(2), 0);
+            }
+            run_here(&database, "DROP TABLE x").await;
             let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
+            assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+            assert!(has_column(&database, "x", "a") && has_column(&database, "repl_t", "extra"));
+            assert_eq!(row_count(&database).await, 1);
+            // Not marked as begun, the same is a conflict; as is one marked
+            // that asks for another key.
+            let alone = |seq, sql| record(2, seq, vec![sql]);
+            let outcome = apply_record(&database, &replication, alone(2, convert), NO_SENDER).await;
             assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
-            assert!(outcome.message.contains("ADD COLUMN name"), "{}", outcome.message);
-            assert!(has_column(&database, "repl_t", "partition"), "it is not one of those that stay");
-            assert_eq!(replication.applied().high_water(2), 0);
+            replication.applied().rollback_in_flight(2, 1, 2, &[0]).unwrap();
+            let other = "ALTER TABLE repl_t PARTITION BY HASH (name)";
+            let outcome = apply_record(&database, &replication, alone(2, other), NO_SENDER).await;
+            assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
+            let outcome = apply_record(&database, &replication, alone(2, convert), NO_SENDER).await;
+            assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+            drop(replication);
+            drop(database);
+            crate::core::wal::remove_for(&location);
         }
-        run_here(&database, "ALTER TABLE repl_t DROP COLUMN name").await;
-        let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
-        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
-        assert!(has_column(&database, "repl_t", "name"));
     }
 
     /// The same after a restart, where the statement that meets the conflict
@@ -2005,32 +2062,24 @@ mod tests {
     ///
     /// Mutations: `made_before` with `found` alone; `keep_aside` without
     /// `has_nothing_to_change`.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_conflict_before_a_change_that_stays_is_one_after_a_restart() {
-        crate::replication::test_support::init_globals();
         let dir = tempfile::tempdir().unwrap();
         let location = dir.path().to_string_lossy().into_owned();
-        let open = async || {
-            let database = Arc::new(Database::new_named(&location, false, "repl_mark").await);
-            let config = ReplicationConfig { node_id: 1, ..Default::default() };
-            database.replication.set_config(config).unwrap();
-            database.open_replication_storage().unwrap();
-            database.replication.set_active(true);
-            database
-        };
-        let whole = |first: &str| record(2, 1, vec![first, "ALTER TABLE repl_t ADD COLUMN partition INTEGER"]);
+        let convert = "ALTER TABLE repl_t PARTITION BY HASH (id) PARTITIONS 4";
+        let whole = |first: &str| record(2, 1, vec![first, convert]);
 
         // It stopped once the change that stays was made; the table before it
         // was taken back.
-        let database = open().await;
+        let database = database_at(&location).await;
         create_table(&database).await;
         database.replication.applied().mark_schema(2, 1).unwrap();
-        run_here(&database, "ALTER TABLE repl_t ADD COLUMN partition INTEGER").await;
+        run_here(&database, convert).await;
         database.sync_durable().unwrap();
         drop(database);
         crate::core::wal::remove_for(&location);
 
-        let database = open().await;
+        let database = database_at(&location).await;
         let replication = database.replication.clone();
         assert!(replication.applied().schema_in_flight(2, 1).is_some_and(|begun| begun.found && !begun.all_stayed));
         run_here(&database, "CREATE TABLE x (b VARCHAR)").await;
@@ -2045,7 +2094,7 @@ mod tests {
         run_here(&database, "DROP TABLE x").await;
         let outcome = apply_record(&database, &replication, whole("CREATE TABLE x (a INTEGER)"), NO_SENDER).await;
         assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
-        assert!(has_column(&database, "x", "a") && has_column(&database, "repl_t", "partition"));
+        assert!(has_column(&database, "x", "a") && database.is_partitioned("repl_t"));
         drop(replication);
         drop(database);
         crate::core::wal::remove_for(&location);
