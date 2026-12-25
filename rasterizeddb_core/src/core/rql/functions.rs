@@ -466,7 +466,10 @@ impl FunctionRegistry {
                 continue;
             }
             let oid = match label {
-                Some(label) => p.each.iter().find(|(n, _)| n == label)?.1,
+                Some(label) => match p.each.iter().find(|(n, _)| n == label) {
+                    Some((_, oid)) => *oid,
+                    None => continue,
+                },
                 None if p.variadic && !array && position + 1 >= most => {
                     let of = p.each.last()?.1;
                     crate::pg_params::array_element_oid(i32::try_from(of).ok()?)?.into()
@@ -1039,7 +1042,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
             }
             "BEGIN" if upper.starts_with("BEGIN ATOMIC") => {
                 let inner = tail["BEGIN ATOMIC".len()..].trim();
-                let inner = inner.strip_suffix("END").or_else(|| inner.strip_suffix("end")).unwrap_or(inner);
+                let end = inner.len().checked_sub(3).filter(|&at| inner.get(at..).is_some_and(|word| word.eq_ignore_ascii_case("END")));
+                let inner = &inner[..end.unwrap_or(inner.len())];
                 body = Some(inner.trim().to_string());
                 language.get_or_insert_with(|| "sql".to_string());
                 tail = "";
@@ -1580,12 +1584,15 @@ async fn refresh(database: &Arc<Database>, within: Option<TxId>) {
         return;
     }
     // Those of the names there are, without the ones dropped since.
-    let mut oids: std::collections::HashMap<&str, Vec<i64>> = Default::default();
+    let mut there: std::collections::HashMap<&str, (Vec<i64>, Vec<CallParameters>)> = Default::default();
     for routine in &all {
-        oids.entry(&routine.name).or_default().push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+        let (oids, parameters) = there.entry(&routine.name).or_default();
+        oids.push(crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types));
+        parameters.push(CallParameters::of(routine));
     }
-    for (name, oids) in oids {
+    for (name, (oids, parameters)) in there {
         registry.oids.insert(name.to_string(), oids);
+        registry.parameters.insert(name.to_string(), parameters);
     }
     super::stored_calls::install(database, all);
     if first {
@@ -1717,7 +1724,13 @@ fn with_variables_apart(database: &Database, routine: &mut Routine, views: &View
             Some(e) => format!("BEGIN RETURN {e}; END"),
             None => return,
         },
-        _ if qualified || shared => format!("#variable_conflict error\n{}", routine.body),
+        _ if qualified || shared => {
+            // (Its line is one of those before the body: an error counts them.)
+            if let Some(line) = routine.around.0.find('\n') {
+                routine.around.0.remove(line);
+            }
+            format!("#variable_conflict error\n{}", routine.body)
+        }
         _ => return,
     };
 }

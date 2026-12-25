@@ -84,6 +84,11 @@ async fn a_body_is_kept_as_it_is_written() {
         let error = q(&db, &mut s, sql).await.unwrap_err();
         assert!(error.contains(" line 4 at RAISE"), "{sql}: {error}");
     }
+    // One whose variables are told from columns by the function's name.
+    let named = "create function n(a int) returns int language plpgsql as $$\nbegin\n  if n.a > 1 then\n    return 1 / (n.a - 5);\n  else\n    return n.a;\n  end if;\nend $$";
+    q(&db, &mut s, named).await.unwrap();
+    let error = q(&db, &mut s, "select n(x) from generate_series(5, 5) x").await.unwrap_err();
+    assert!(error.contains(" line 4 at RETURN"), "{error}");
     let sql = "select prosrc, proisstrict, provolatile from pg_proc where proname in ('f', 'p') order by proname";
     let rows = q(&db, &mut s, sql).await.unwrap();
     let of = |strict: &str, volatile: &str| vec![Some(body.to_string()), Some(strict.to_string()), Some(volatile.to_string())];
@@ -127,6 +132,8 @@ async fn a_functions_argument_is_described_by_its_type() {
         "create function r(lo int, hi int) returns table(id int) language sql stable as $$ select id from t where id between lo and hi $$",
         "create function two(a int) returns int language sql as $$ select a $$",
         "create function two(a text, b date) returns int language sql as $$ select 1 $$",
+        "create function apart(a int) returns int language sql as $$ select a $$",
+        "create function apart(b date, c int default 1) returns int language sql as $$ select c $$",
         "create procedure pr(a int, inout b text) language plpgsql as $$ begin b := b || a; end $$",
     ] {
         q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -143,6 +150,7 @@ async fn a_functions_argument_is_described_by_its_type() {
         ("select v(variadic $1)", &[1007]),
         ("select * from r($1, $2)", &[23, 23]),
         ("select two($1), two($2, $3)", &[23, 25, 1082]),
+        ("select apart(b => $1)", &[1082]),
         ("call pr($1, $2)", &[23, 25]),
         ("insert into t (id, a) values ($1, f($2))", &[23, 23]),
         ("update t set a = f(a, $1) where id = $2", &[23, 23]),
@@ -202,6 +210,9 @@ async fn a_function_of_a_with_is_called_for_each_row() {
         ("create function sub6(r int) returns setof e language sql stable as $$ with recursive q as (select e.* from e where e.id=r union all select e.* from e join q on e.boss=q.id) select * from q $$", &[]),
         ("select * from sub6(2) order by 1", &["2,1,b", "3,2,c", "4,2,d"]),
         ("select e.name, (select string_agg(s.name, ',' order by s.name) from sub6(e.id) s) from e order by 1", &["a,a,b,c,d", "b,b,c,d", "c,c", "d,d"]),
+        ("create function sub7() returns table(p int, q int) language sql stable as $$ with w(x) as (values (1)) (select x a, 2 b from w) union select 3, 4 $$", &[]),
+        ("select p from sub7() order by 1", &["1", "3"]),
+        ("select e.id, s.q from e, sub7() s where e.id = s.p order by 1", &["1,2", "3,4"]),
         ("create view vs as select e.id, (select count(*) from sub1(e.id)) as n from e", &[]),
         ("select * from vs order by 1", &["1,4", "2,3", "3,1", "4,1"]),
         ("create function cnt1(r int) returns bigint language sql stable as $$ with recursive q as (select e.id from e where e.id=r union all select e.id from e join q on e.boss=q.id) select count(*) from q $$", &[]),
@@ -223,7 +234,7 @@ async fn a_body_that_begins_atomic_is_one_statement() {
     agree(&[
         ("begin", &[]),
         ("create function ba(a int) returns int language sql begin atomic select case when a > 1 then a + 1 else 0 end; end", &[]),
-        ("create function bt(a int) returns table(x int) language sql begin atomic select 1; select a; end", &[]),
+        ("create function bt(a int) returns table(x int) language sql begin atomic select 1; select a; End", &[]),
         ("select ba(4), ba(1)", &["5,0"]),
         ("select * from bt(3)", &["3"]),
         ("rollback", &[]),

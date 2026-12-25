@@ -68,6 +68,10 @@ fn written_in_place(body: &str, names: &[String], cast: Option<&dyn Fn(usize, &s
     // Of a `WITH` in its last query, where a row beside the call is read too.
     if starts_with_keyword(body, "WITH") && find_keyword(body, "INSERT", 0).is_none() {
         let at = find_keyword(body, "SELECT", 0)?;
+        // (`WITH q AS (…) (SELECT …) UNION SELECT …`: the first names them.)
+        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(&body[..at], word, 0).is_some()) {
+            return None;
+        }
         return written_in_place(&body[at..], names, cast).map(|named| format!("{}{named}", &body[..at]));
     }
     if !starts_with_keyword(body, "SELECT") {
@@ -186,6 +190,10 @@ mod tests {
         assert_eq!(placed("SELECT v FROM t UNION SELECT w FROM t ORDER BY v", &["x"]), None);
         assert_eq!(placed("SELECT * FROM t", &["x"]), None);
         assert_eq!(placed("SELECT a, b FROM t", &["x"]), None);
+        let with = "WITH q AS (SELECT 1 UNION SELECT 2)";
+        assert_eq!(placed(&format!("{with} SELECT v FROM q"), &["x"]).unwrap(), format!("{with} SELECT v AS \"x\" FROM q"));
+        // The first query names the columns.
+        assert_eq!(placed(&format!("{with} (SELECT v FROM q) UNION SELECT w FROM q"), &["x"]), None);
     }
 
     #[test]
