@@ -279,6 +279,12 @@ fn side_start(sql: &str, end: usize) -> Option<usize> {
     }
 }
 
+/// Whether the parenthesis at `open` holds the keys of a `DISTINCT ON (…)`.
+fn is_distinct_key(sql: &str, open: usize) -> bool {
+    let (at, word) = word_before(sql, open);
+    word.eq_ignore_ascii_case("ON") && word_before(sql, at).1.eq_ignore_ascii_case("DISTINCT")
+}
+
 /// The text around the one at `span` that has its collation: in parentheses
 /// of its own, joined to more, given to a function of text. `None` where a
 /// cast makes something else of it.
@@ -327,7 +333,7 @@ fn whole_within(sql: &str, span: Range<usize>, stop: &[&str]) -> Option<Range<us
         let Some(close) = matching_close(sql, open) else { break };
         let (named, name) = word_before(sql, open);
         let begins = before.len() == open + 1;
-        if begins && at == close && (name.is_empty() || is_one_of(name, NO_CALLS)) {
+        if begins && at == close && !is_distinct_key(sql, open) && (name.is_empty() || is_one_of(name, NO_CALLS)) {
             (start, end) = (open, close + 1);
             continue;
         }
@@ -1732,7 +1738,7 @@ fn column_given(sql: &str, span: Range<usize>, strength: Strength, is_read: bool
         || after.starts_with([',', ';'])
         || named
         || ["FROM", "WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"].iter().any(|w| starts_with_keyword(after, w));
-    if !ends || !(before.ends_with(',') || word_before(sql, span.start).1.eq_ignore_ascii_case("SELECT")) {
+    if !ends || !(before.ends_with(',') || is_one_of(word_before(sql, span.start).1, &["SELECT", "DISTINCT"])) {
         return None;
     }
     let value = &sql[span.clone()];
@@ -1807,18 +1813,14 @@ fn listed(sql: &str, bare: &str, span: Range<usize>, named: Range<usize>, streng
         || ["ASC", "DESC", "NULLS", "LIMIT", "OFFSET", "FETCH", "HAVING", "ORDER", "ROWS", "RANGE", "UNION", "FROM", "AS"]
             .iter()
             .any(|w| starts_with_keyword(after, w));
-    if !ends || !(before.ends_with(',') || is_one_of(word, &["BY", "SELECT"])) {
+    let is_a_key = enclosing(bare, span.start).is_some_and(|open| is_distinct_key(bare, open));
+    if !ends || !(before.ends_with(',') || is_one_of(word, &["BY", "SELECT"]) || is_a_key && before.ends_with('(')) {
         return None;
     }
     let (clause, in_a_case) = clause_at(bare, span.start);
     if in_a_case {
         return None;
     }
-    // The key of a `DISTINCT ON (…)`.
-    let is_a_key = enclosing(bare, span.start).is_some_and(|open| {
-        let (at, word) = word_before(bare, open);
-        word.eq_ignore_ascii_case("ON") && word_before(bare, at).1.eq_ignore_ascii_case("DISTINCT")
-    });
     if clause == "ORDER"
         && enclosing(bare, span.start).is_none()
         && let Some(place) = distinct_item(sql, value, strength)
