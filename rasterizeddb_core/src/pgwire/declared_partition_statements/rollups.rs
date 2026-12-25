@@ -82,6 +82,12 @@ pub(in crate::pgwire) async fn create(
             Err((code, message)) => return Ok(Err(refuse(code, message))),
         }
     }
+    // As each refresh will ask it (`ask`): refused before anything is made.
+    if state.principal.may_administer()
+        && let Some((code, message)) = Box::pin(privilege_statements::bodies_of_owners_refusal(database, state.current_tx(), query)).await
+    {
+        return Ok(Err(refuse(code, message)));
+    }
     let types = match &draft.asks() {
         Some(ask) => match types_of(database, ask).await? {
             Ok(types) => types,

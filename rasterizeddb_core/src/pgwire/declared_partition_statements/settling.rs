@@ -676,11 +676,15 @@ async fn move_in(
         job = Some(std::mem::replace(&mut own.state.principal, as_owner));
     }
     own.state.system_catalog = false;
+    // (The job's still: a superuser's table runs its triggers' functions as
+    // their owners.)
+    own.state.fills = Some(String::new());
     let mut moved =
         own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await;
     if moved.is_ok() {
         moved = own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await;
     }
+    own.state.fills = None;
     own.state.system_catalog = true;
     if let Some(job) = job {
         own.state.principal = job;

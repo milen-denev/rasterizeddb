@@ -302,7 +302,8 @@ pub(super) fn runs_as_owner(state: &SessionState, database: &Database) -> bool {
 }
 
 /// Whether the session is the engine's own superuser, in no routine's body: a
-/// background job's too while it reads for a view it keeps.
+/// background job's too while it reads for a view it keeps, declares a
+/// partition or settles rows.
 fn engines_own(state: &SessionState) -> bool {
     state.principal.superuser && (state.system_catalog || state.fills.is_some())
 }

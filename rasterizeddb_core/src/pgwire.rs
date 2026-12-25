@@ -3803,7 +3803,9 @@ struct SessionState {
     engines_job: bool,
     /// The store of a continuous materialized view that a background job is
     /// writing (`rollups::fill`): the one catalogue its statement may name,
-    /// as the table it inserts into ([`catalogue_guard`]).
+    /// as the table it inserts into ([`catalogue_guard`]). Empty, for none,
+    /// while a job declares a partition (`run_recipe`) or settles rows
+    /// (`settling::move_in`): its text is a client's, its session the job's.
     fills: Option<String>,
     /// The statements of the simple query being run were sent by a front
     /// end (MySQL, SQL Server) for its own catalogue, announced by a

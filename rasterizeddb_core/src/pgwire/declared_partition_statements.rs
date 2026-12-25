@@ -216,14 +216,22 @@ async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str
 /// client's text, also where the analytics job makes the partition. What its
 /// expressions read, and the functions they call, is asked of the table's
 /// owner then: a function may have been replaced since the parent was made.
+/// For a superuser's table, of the owners of the functions.
 async fn run_recipe(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<(), Failure>> {
-    if state.engines_job
-        && let Some((code, message)) = Box::pin(privilege_statements::declaration_refusal(database, state, true, sql)).await
-    {
-        return Ok(Err(refuse(code, message)));
+    if state.engines_job {
+        let refusal = match state.principal.may_administer() {
+            true => Box::pin(privilege_statements::bodies_of_owners_refusal(database, state.current_tx(), sql)).await,
+            false => Box::pin(privilege_statements::declaration_refusal(database, state, true, sql)).await,
+        };
+        if let Some((code, message)) = refusal {
+            return Ok(Err(refuse(code, message)));
+        }
     }
     let was = std::mem::replace(&mut state.system_catalog, false);
+    // (The job's still: a function it runs, runs as its owner.)
+    let filled = std::mem::replace(&mut state.fills, state.engines_job.then(String::new));
     let ran = run_plain(database, state, sql, true).await;
+    state.fills = filled;
     state.system_catalog = was;
     Ok(ran?.map(|_| ()))
 }

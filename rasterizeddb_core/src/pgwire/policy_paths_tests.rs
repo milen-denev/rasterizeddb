@@ -777,6 +777,7 @@ async fn a_continuous_view_is_refreshed_with_its_owners_rights() {
     ok(&db, &mut s, &weight("SELECT 1")).await;
     ok(&db, &mut s, &view("mine", "weight()")).await;
     ok(&db, &mut s, &view("plain", "1")).await;
+    ok(&db, &mut s, "CREATE VIEW weights AS SELECT weight() AS w").await;
     act_as(&mut s, None);
     ok(&db, &mut s, &view("bosses", "weight()")).await;
     ok(&db, &mut s, "INSERT INTO hits VALUES ('2026-01-05 11:00:00+00', 2)").await;
@@ -799,9 +800,22 @@ async fn a_continuous_view_is_refreshed_with_its_owners_rights() {
     // may not.
     let e = refused(&db, &mut s, "REFRESH MATERIALIZED VIEW bosses").await;
     assert!(e.contains("42501"), "{e}");
+    let e = refused(&db, &mut s, &view("late", "weight()")).await;
+    assert!(e.contains("42501"), "{e}");
+    // Nor does it to a reader, for whom the changed partitions are read anew.
+    ok(&db, &mut s, "GRANT SELECT ON bosses TO ra").await;
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "SELECT c FROM bosses").await;
+    assert!(e.contains("42501"), "{e}");
+    // Through a superuser's function that reads a view of that role's too.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE FUNCTION through() RETURNS bigint LANGUAGE sql AS 'SELECT max(w) FROM weights'").await;
+    let e = refused(&db, &mut s, &view("late", "through()")).await;
+    assert!(e.contains("42501"), "{e}");
 
     act_as(&mut s, Some("ra"));
     ok(&db, &mut s, &weight("SELECT 1")).await;
+    assert_eq!(column(&db, &mut s, "SELECT c FROM bosses").await, ["3"]);
     act_as(&mut s, None);
     // One with no owner on record is a superuser's still.
     ok(&db, &mut s, "DELETE FROM hits WHERE n = 3").await;
@@ -877,6 +891,76 @@ async fn a_partition_made_for_a_row_is_declared_with_its_owners_rights() {
     ok(&db, &mut s, "CREATE OR REPLACE FUNCTION first_v() RETURNS bigint LANGUAGE sql AS 'SELECT 2'").await;
     ok(&db, &mut s, "INSERT INTO own (ts, n) VALUES ('2026-03-05', 3)").await;
     assert_eq!(column(&db, &mut s, "SELECT v FROM own WHERE n = 3").await, ["2"]);
+}
+
+/// In a superuser's table too, the functions its DEFAULTs call read no more
+/// than their owners may, whoever writes the row.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_of_a_superusers_table_lends_its_functions_nothing() {
+    let (db, mut s) = unguarded().await;
+    let bodies = |value: &str, from: &str| {
+        [
+            format!("CREATE OR REPLACE FUNCTION plain_v() RETURNS bigint LANGUAGE sql AS 'SELECT {value}{from}'"),
+            format!(
+                "CREATE OR REPLACE FUNCTION block_v() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE x bigint; BEGIN SELECT {value} INTO x{from}; RETURN x; END $$"
+            ),
+        ]
+    };
+    act_as(&mut s, Some("ra"));
+    for sql in bodies("1", "") {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, None);
+    for (table, call) in [("by_plain", "plain_v()"), ("by_block", "block_v()")] {
+        ok(
+            &db,
+            &mut s,
+            &format!("CREATE ANALYTICS TABLE {table} (ts TIMESTAMPTZ NOT NULL, n BIGINT, v BIGINT DEFAULT {call}) WITH (partition_interval = '1 month')"),
+        )
+        .await;
+        ok(&db, &mut s, &format!("GRANT SELECT, INSERT ON {table} TO ra")).await;
+    }
+    act_as(&mut s, Some("ra"));
+    for table in ["by_plain", "by_block"] {
+        ok(&db, &mut s, &format!("INSERT INTO {table} (ts, n) VALUES ('2026-01-05', 1)")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT v FROM {table}")).await, ["1"], "{table}");
+    }
+    for sql in bodies("max(n)", " FROM secret") {
+        ok(&db, &mut s, &sql).await;
+    }
+    for table in ["by_plain", "by_block"] {
+        refused(&db, &mut s, &format!("INSERT INTO {table} (ts, n) VALUES ('2026-02-05', 2)")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT v FROM {table}")).await, ["1"], "{table}");
+    }
+}
+
+/// The triggers a settling moves rows through run as their functions' owners
+/// where the table is a superuser's: no one asked the job to run them.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_lends_a_triggers_function_nothing() {
+    let (db, mut s) = unguarded().await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "CREATE TABLE seen (n BIGINT)",
+        "CREATE FUNCTION note_it() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen SELECT n FROM secret; RETURN OLD; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'pw'").await;
+    s.state.principal = Principal { name: "boss".to_string(), superuser: true, authenticated: true };
+    for sql in [
+        "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)",
+        "CREATE TRIGGER noted AFTER DELETE ON carts FOR EACH ROW EXECUTE FUNCTION note_it()",
+        "INSERT INTO carts VALUES (1, true)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    refused(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM seen").await, ["0"]);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM carts").await, ["1"], "nothing was moved");
 }
 
 /// Where a job fills a view, its statement may name the view's store as the
