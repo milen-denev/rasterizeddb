@@ -1207,6 +1207,9 @@ struct Run<'a> {
     /// The snapshot from before the first write, which a query in the
     /// `RETURNING` reads under.
     began: Option<crate::core::mvcc::Visibility>,
+    /// What the queries gave that read nothing of a row and answer otherwise
+    /// each time ([`Run::asked_once`]).
+    given: parking_lot::Mutex<std::collections::HashMap<(usize, usize), String>>,
 }
 
 /// How many source rows' matches are read by one query, where
@@ -1374,6 +1377,22 @@ impl Run<'_> {
         Ok(items)
     }
 
+    /// Which clause's value at the place `at` `expression`, that of `chosen`'s
+    /// row, is, where it is one query that is run once for the statement: it
+    /// reads nothing of a row, and would answer otherwise the next time.
+    fn asked_once(&self, chosen: &Chosen<'_>, at: usize, expression: &str) -> Option<(usize, usize)> {
+        let written = match &chosen.clause.action {
+            Action::Update(set) => set.get(at).map(|(_, value)| value.as_str()),
+            Action::Insert { values: Some(values), .. } => values.get(at).map(String::as_str),
+            _ => None,
+        }?;
+        let query = written.starts_with('(')
+            && crate::core::sql_scan::matching_close(written, 0) == Some(written.len() - 1)
+            && crate::core::sql_scan::starts_with_keyword(written[1..].trim_start(), "SELECT");
+        (query && written == expression && crate::core::sql_scan::may_answer_anew(written))
+            .then(|| (std::ptr::from_ref(chosen.clause) as usize, at))
+    }
+
     /// Computes the values of `chosen` that have a query in them, before any
     /// row is written: run with the write, each saw the rows written before
     /// it. An `UPDATE` of rows without a key has all it sets computed:
@@ -1381,10 +1400,20 @@ impl Run<'_> {
     async fn compute(&self, state: &mut SessionState, chosen: &mut Chosen<'_>) -> io::Result<Result<(), Failure>> {
         let inserts = matches!(chosen.clause.action, Action::Insert { .. });
         let set = if inserts { self.insert_items(chosen) } else { self.set_list(chosen) };
-        let set = match set {
+        let mut set = match set {
             Ok(set) => set,
             Err(e) => return Ok(Err(e)),
         };
+        let mut once = Vec::with_capacity(set.len());
+        for (at, (_, expression)) in set.iter_mut().enumerate() {
+            let asked = self.asked_once(chosen, at, expression);
+            let given = asked.and_then(|asked| self.given.lock().get(&asked).cloned());
+            // (Asked no more: it is what the first row was given.)
+            once.push(asked.filter(|_| given.is_none()));
+            if let Some(given) = given {
+                *expression = given;
+            }
+        }
         let every = !inserts && crate::core::rql::triggers::key_columns(self.schema).is_none();
         let mut after = chosen.target.clone().unwrap_or_default();
         let mut known = every;
@@ -1411,7 +1440,7 @@ impl Run<'_> {
                 Err(e) => return Ok(Err(failed(state, e))),
             }
         }
-        for (column, expression) in set {
+        for ((column, expression), asked) in set.into_iter().zip(once) {
             if expression.eq_ignore_ascii_case("DEFAULT") || !(every || has_a_query(&expression)) {
                 known = false;
                 chosen.set.push((column, expression));
@@ -1433,7 +1462,11 @@ impl Run<'_> {
                     Err(e) => return Ok(Err(failed(state, e))),
                 },
             };
-            chosen.set.push((column.clone(), literal(&value, cast_of(f))));
+            let text = literal(&value, cast_of(f));
+            if let Some(asked) = asked {
+                self.given.lock().insert(asked, text.clone());
+            }
+            chosen.set.push((column.clone(), text));
             if let Some(cell) = after.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&column)) {
                 cell.1 = value;
             }
@@ -2162,6 +2195,7 @@ async fn merge_rows(
         omit_description,
         described: false,
         count: 0,
+        given: Default::default(),
         began: None,
     };
     // Rows equal in every value are one entry, with their number.

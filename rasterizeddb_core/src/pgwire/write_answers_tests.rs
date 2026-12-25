@@ -1054,6 +1054,38 @@ async fn a_correlated_write_without_a_key() {
     assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3", "4,4", "4,4"]);
 }
 
+/// A query a `MERGE` sets a value to is run once for the statement where it
+/// reads no row, as an `UPDATE`'s is, and once for each row that it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_of_a_merge_that_reads_no_row_is_run_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE SEQUENCE sq", None),
+        ("CREATE TABLE u (k INT, c INT)", None),
+        ("INSERT INTO u VALUES (1, 5), (2, 6), (3, 7)", None),
+    ])
+    .await;
+    for key in [" PRIMARY KEY", ""] {
+        ok(&db, &mut s, "ALTER SEQUENCE sq RESTART").await;
+        ok(&db, &mut s, "DROP TABLE IF EXISTS t").await;
+        ok(&db, &mut s, &format!("CREATE TABLE t (id INT{key}, g INT, v INT)")).await;
+        ok(&db, &mut s, "INSERT INTO t VALUES (1, 1, 0), (2, 1, 0)").await;
+        for (sql, answer) in [
+            ("MERGE INTO t USING u ON t.id = u.k WHEN MATCHED THEN UPDATE SET (v, g) = (SELECT nextval('sq'), max(c) FROM u)", "1,7,1;2,7,1"),
+            ("MERGE INTO t USING u ON t.id = u.k WHEN MATCHED THEN UPDATE SET g = (SELECT nextval('sq')), v = (SELECT nextval('sq'))", "1,2,3;2,2,3"),
+            ("MERGE INTO t USING u ON t.id = u.k WHEN MATCHED THEN UPDATE SET v = (SELECT nextval('sq') WHERE u.c > 0)", "1,2,4;2,2,5"),
+            (
+                "MERGE INTO t USING u ON t.id = u.k + 10 WHEN NOT MATCHED THEN INSERT VALUES (u.k + 10, 1, (SELECT nextval('sq')))",
+                "1,2,4;2,2,5;11,1,6;12,1,6;13,1,6",
+            ),
+        ] {
+            ok(&db, &mut s, sql).await;
+            assert_eq!(cells(&db, &mut s, "SELECT id, g, v FROM t ORDER BY id").await.join(";"), answer, "{sql} {key}");
+        }
+    }
+}
+
 /// A query of `DO UPDATE` reads the proposed row, in a table with row
 /// triggers and beside a `RETURNING` of the row as it was too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
