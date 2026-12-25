@@ -103,3 +103,20 @@ async fn a_step_is_unasked_only_while_it_runs() {
     .await;
     assert!(!armed());
 }
+
+/// An open that could not be asked about is refused by the code of what
+/// stopped the question, which a client may try again.
+#[test]
+fn a_question_that_failed_keeps_its_own_code() {
+    use crate::pgwire::sqlstate_for;
+    for why in [Why::NotAsked, Why::Policies] {
+        assert_eq!(sqlstate_for(&refusal("t", Ok(why))), "42501");
+    }
+    for (said, code) in [
+        ("canceling statement due to user request", "57014"),
+        ("canceling statement due to lock timeout", "55P03"),
+        ("could not serialize access due to concurrent update", "40001"),
+    ] {
+        assert_eq!(sqlstate_for(&refusal("t", Err(said.to_string()))), code, "{said}");
+    }
+}

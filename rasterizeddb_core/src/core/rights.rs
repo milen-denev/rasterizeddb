@@ -371,6 +371,16 @@ enum Why {
     Policies,
 }
 
+/// What the client is told of a refused open of table `name`. When it could
+/// not be asked about (a cancel, a lock's timeout, a write conflict) it is
+/// refused as that, by its own code, which a client may try again.
+fn refusal(name: &str, why: Result<Why, String>) -> String {
+    match why {
+        Ok(_) => format!("permission denied for table {name}"),
+        Err(e) => e,
+    }
+}
+
 impl Opens {
     async fn ask(&self, here: bool, name: &str, need: Need) -> Result<(), String> {
         #[cfg(any(test, feature = "test_tokens"))]
@@ -381,11 +391,11 @@ impl Opens {
         }
         let refused = match self.missing(here, name, need).await {
             Ok(None) => return Ok(()),
-            Ok(Some(why)) => format!("{why:?}"),
-            Err(e) => e,
+            Ok(Some(why)) => Ok(why),
+            Err(e) => Err(e),
         };
         log::warn!(
-            "relation guard: role \"{}\" opened \"{name}\" ({need:?}), which its statement was not allowed ({refused})",
+            "relation guard: role \"{}\" opened \"{name}\" ({need:?}), which its statement was not allowed ({refused:?})",
             self.rights.role
         );
         #[cfg(any(test, feature = "test_tokens"))]
@@ -395,7 +405,7 @@ impl Opens {
             self.rights.note(name, ALL | FREE);
             return Ok(());
         }
-        Err(format!("permission denied for table {name}"))
+        Err(refusal(name, refused))
     }
 
     /// What of `need` nothing allows; `None`, and noted, when it is allowed.
