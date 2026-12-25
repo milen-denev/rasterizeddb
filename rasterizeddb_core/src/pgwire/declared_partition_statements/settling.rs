@@ -173,11 +173,17 @@ fn work<'a>(
             if known && let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 return Ok(Err((code.to_string(), message)));
             }
-            // Its table is made by a step of its own, which asks nothing.
-            if matches!(statement, Statement::Create { .. })
-                && let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), &probe)).await
-            {
-                return Ok(Err(refuse(code, message)));
+            // Its table is made by a step of its own, which asks nothing: of
+            // the defaults its columns' domains bring either.
+            if matches!(statement, Statement::Create { .. }) {
+                let written = match Box::pin(crate::core::rql::user_types::rewrite(database, &probe, state.current_tx())).await {
+                    Ok(written) => written,
+                    Err((code, message)) => return Ok(Err(refuse(code, message))),
+                };
+                let written = written.as_deref().unwrap_or(&probe);
+                if let Some((code, message)) = Box::pin(sequence_statements::declared_refusal(database, state.current_tx(), written)).await {
+                    return Ok(Err(refuse(code, message)));
+                }
             }
             // The move is the engine's, over every row of the table.
             if matches!(statement, Statement::Settle { .. })

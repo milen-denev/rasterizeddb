@@ -3869,9 +3869,13 @@ async fn a_default_is_asked_about_where_it_is_declared() {
         }
         #[cfg(feature = "columnar")]
         {
-            let sql = format!("CREATE SETTLING TABLE no (id INT PRIMARY KEY, x BIGINT DEFAULT {default}) SETTLE WHEN (id < 0)");
-            let e = refused(&db, &mut s, &sql).await;
-            assert!(e.contains("permission denied for sequence es"), "{sql}: {e}");
+            ok(&db, &mut s, &format!("CREATE DOMAIN sdom AS bigint DEFAULT {default}")).await;
+            for x in [format!("BIGINT DEFAULT {default}"), "sdom".to_string()] {
+                let sql = format!("CREATE SETTLING TABLE no (id INT PRIMARY KEY, x {x}) SETTLE WHEN (id < 0)");
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("permission denied for sequence es"), "{sql} ({default}): {e}");
+            }
+            ok(&db, &mut s, "DROP DOMAIN sdom").await;
         }
     }
     // Its own, and what a superuser gave its table.
@@ -3895,6 +3899,9 @@ async fn a_default_is_asked_about_where_it_is_declared() {
     for sql in [
         "CREATE SETTLING TABLE own_s (id BIGINT DEFAULT nextval('mine') PRIMARY KEY, a INT) SETTLE WHEN (a < 0)",
         "INSERT INTO own_s (a) VALUES (1)",
+        // (`edom` takes its default from `mine` by now.)
+        "CREATE SETTLING TABLE own_d (id INT PRIMARY KEY, x edom) SETTLE WHEN (id < 0)",
+        "INSERT INTO own_d (id) VALUES (1)",
     ] {
         ok(&db, &mut s, sql).await;
     }
