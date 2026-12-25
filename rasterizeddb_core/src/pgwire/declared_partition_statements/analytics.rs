@@ -344,6 +344,12 @@ async fn make_beside(
     let Some(mut parent) = dp::load(database, name, key_kind, None).await.map_err(engine)?.filter(same) else {
         return Ok(None);
     };
+    // (A name that is no role's is a superuser's.)
+    let rows = privileges::load_shared(database, None).await.map_err(engine)?;
+    let plain_owner = match privileges::owner_of(&rows, name) {
+        Some(owner) => crate::auth::lookup_role_in(database, owner, None).await.filter(|role| !role.is_superuser),
+        None => None,
+    };
     let mut known = held(database, &parent).await;
     let mut made = Vec::new();
     for &spot in missing {
@@ -352,7 +358,15 @@ async fn make_beside(
         }
         let (from, to) = stretch_for(options, kind, &known, spot.1)?;
         let (partition, written, bound) = named(database, name, kind, spot, from, to);
-        own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await?;
+        // As the table's owner, no superuser unless it is one: its DEFAULTs
+        // and CHECKs are read as they are declared, and the functions in them.
+        let job = own.state.principal.clone();
+        if let Some(owner) = &plain_owner {
+            own.state.principal = Principal { name: owner.name.clone(), superuser: false, authenticated: true };
+        }
+        let ran = own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await;
+        own.state.principal = job;
+        ran?;
         known.push(Held { from, to, rows: 0 });
         parent.partitions.push(Partition { name: partition.clone(), bound, written });
         made.push(partition);

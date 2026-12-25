@@ -739,3 +739,245 @@ async fn a_body_has_nothing_of_the_engines_session() {
     act_as(&mut s, None);
     assert_eq!(column(&db, &mut s, "SELECT count(*) FROM done").await, ["2"]);
 }
+
+/// Tables of the superuser's and of `ra`, in a database with no row security:
+/// `hits`, which `ra` may read, and `secret`, which it may not.
+#[cfg(feature = "columnar")]
+async fn unguarded() -> (Arc<Database>, Session) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "GRANT CREATE ON SCHEMA public TO ra",
+        "CREATE TABLE secret (n BIGINT)",
+        "INSERT INTO secret VALUES (700)",
+        "CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n BIGINT) WITH (partition_interval = '1 month')",
+        "INSERT INTO hits VALUES ('2026-01-05 10:00:00+00', 1)",
+        "GRANT SELECT ON hits TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    (db, s)
+}
+
+/// A continuous materialized view is brought up to date with its owner's
+/// rights, whoever asks for it: a function it calls may have been given
+/// another body since the view was made.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuous_view_is_refreshed_with_its_owners_rights() {
+    let (db, mut s) = unguarded().await;
+    let view = |name: &str, call: &str| {
+        format!(
+            "CREATE MATERIALIZED VIEW {name} WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, max(n * {call}) AS c FROM hits GROUP BY 1"
+        )
+    };
+    let weight = |body: &str| format!("CREATE OR REPLACE FUNCTION weight() RETURNS bigint LANGUAGE sql AS '{body}'");
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, &weight("SELECT 1")).await;
+    ok(&db, &mut s, &view("mine", "weight()")).await;
+    ok(&db, &mut s, &view("plain", "1")).await;
+    ok(&db, &mut s, "CREATE VIEW weights AS SELECT weight() AS w").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, &view("bosses", "weight()")).await;
+    ok(&db, &mut s, "INSERT INTO hits VALUES ('2026-01-05 11:00:00+00', 2)").await;
+    act_as(&mut s, Some("ra"));
+    for name in ["mine", "plain"] {
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT c FROM {name}")).await, ["2"], "{name}");
+    }
+
+    ok(&db, &mut s, &weight("SELECT max(n) FROM secret")).await;
+    for who in [Some("ra"), None] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, "INSERT INTO hits VALUES ('2026-01-05 12:00:00+00', 3)").await;
+        act_as(&mut s, who);
+        let e = refused(&db, &mut s, "REFRESH MATERIALIZED VIEW mine").await;
+        assert!(e.contains("42501"), "{who:?}: {e}");
+        ok(&db, &mut s, "REFRESH MATERIALIZED VIEW plain").await;
+    }
+    // A superuser's view reads nothing that the role whose function it calls
+    // may not.
+    let e = refused(&db, &mut s, "REFRESH MATERIALIZED VIEW bosses").await;
+    assert!(e.contains("42501"), "{e}");
+    let e = refused(&db, &mut s, &view("late", "weight()")).await;
+    assert!(e.contains("42501"), "{e}");
+    // Nor does it to a reader, for whom the changed partitions are read anew.
+    ok(&db, &mut s, "GRANT SELECT ON bosses TO ra").await;
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "SELECT c FROM bosses").await;
+    assert!(e.contains("42501"), "{e}");
+    // Through a superuser's function that reads a view of that role's too.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE FUNCTION through() RETURNS bigint LANGUAGE sql AS 'SELECT max(w) FROM weights'").await;
+    let e = refused(&db, &mut s, &view("late", "through()")).await;
+    assert!(e.contains("42501"), "{e}");
+
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, &weight("SELECT 1")).await;
+    assert_eq!(column(&db, &mut s, "SELECT c FROM bosses").await, ["3"]);
+    act_as(&mut s, None);
+    // One with no owner on record is a superuser's still.
+    ok(&db, &mut s, "DELETE FROM hits WHERE n = 3").await;
+    forget_owner(&db, "bosses").await;
+    for name in ["mine", "bosses"] {
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT c FROM bosses").await, ["2"]);
+    act_as(&mut s, Some("ra"));
+    assert_eq!(column(&db, &mut s, "SELECT c FROM mine").await, ["2"]);
+}
+
+/// Takes the owner of `relation` off the record.
+#[cfg(feature = "columnar")]
+async fn forget_owner(db: &Arc<Database>, relation: &str) {
+    let which = format!("relation = '{relation}' AND privilege = 'OWNER'");
+    crate::core::rql::privileges::delete_where(db, &which, None).await.unwrap();
+}
+
+/// The retention job leaves a partition whose rows a view has not taken,
+/// while the view's owner may not read what its query does.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_waits_for_a_view_its_owner_may_not_fill() {
+    let (db, mut s) = unguarded().await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "CREATE FUNCTION weight() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
+    ok(
+        &db,
+        &mut s,
+        "CREATE MATERIALIZED VIEW mine WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, max(n * weight()) AS c FROM hits GROUP BY 1",
+    )
+    .await;
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION weight() RETURNS bigint LANGUAGE sql AS 'SELECT max(n) FROM secret'").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "INSERT INTO hits VALUES ('2026-01-05 11:00:00+00', 2), (now(), 5)").await;
+    ok(&db, &mut s, "ALTER TABLE hits SET (retention = '1 day')").await;
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM hits ORDER BY n").await, ["1", "2", "5"], "the old partition waits");
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION weight() RETURNS bigint LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW mine").await;
+    act_as(&mut s, None);
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM hits").await, ["5"], "the old partition is dropped");
+    assert_eq!(column(&db, &mut s, "SELECT c FROM mine ORDER BY d").await, ["2", "5"], "all of it was taken, and nothing of the other table");
+}
+
+/// A partition the analytics job makes for a row takes its DEFAULTs and its
+/// CHECKs with the rights of the table's owner, who needs none to make tables.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_made_for_a_row_is_declared_with_its_owners_rights() {
+    let (db, mut s) = unguarded().await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "CREATE FUNCTION first_v() RETURNS bigint LANGUAGE sql AS 'SELECT 1'",
+        "CREATE ANALYTICS TABLE own (ts TIMESTAMPTZ NOT NULL, n BIGINT, v BIGINT DEFAULT first_v()) WITH (partition_interval = '1 month')",
+        "INSERT INTO own (ts, n) VALUES ('2026-01-05', 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM ra").await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "INSERT INTO own (ts, n) VALUES ('2026-02-05', 2)").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM own").await, ["1", "1"]);
+    // (Replacing its own function asks for CREATE too.)
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ra").await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION first_v() RETURNS bigint LANGUAGE sql AS 'SELECT max(n) FROM secret'").await;
+    let e = refused(&db, &mut s, "INSERT INTO own (ts, n) VALUES ('2026-03-05', 3)").await;
+    assert!(e.contains("42501"), "{e}");
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM own WHERE v = 700").await, ["0"]);
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION first_v() RETURNS bigint LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "INSERT INTO own (ts, n) VALUES ('2026-03-05', 3)").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM own WHERE n = 3").await, ["2"]);
+}
+
+/// In a superuser's table too, the functions its DEFAULTs call read no more
+/// than their owners may, whoever writes the row.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_of_a_superusers_table_lends_its_functions_nothing() {
+    let (db, mut s) = unguarded().await;
+    let bodies = |value: &str, from: &str| {
+        [
+            format!("CREATE OR REPLACE FUNCTION plain_v() RETURNS bigint LANGUAGE sql AS 'SELECT {value}{from}'"),
+            format!(
+                "CREATE OR REPLACE FUNCTION block_v() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE x bigint; BEGIN SELECT {value} INTO x{from}; RETURN x; END $$"
+            ),
+        ]
+    };
+    act_as(&mut s, Some("ra"));
+    for sql in bodies("1", "") {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, None);
+    for (table, call) in [("by_plain", "plain_v()"), ("by_block", "block_v()")] {
+        ok(
+            &db,
+            &mut s,
+            &format!("CREATE ANALYTICS TABLE {table} (ts TIMESTAMPTZ NOT NULL, n BIGINT, v BIGINT DEFAULT {call}) WITH (partition_interval = '1 month')"),
+        )
+        .await;
+        ok(&db, &mut s, &format!("GRANT SELECT, INSERT ON {table} TO ra")).await;
+    }
+    act_as(&mut s, Some("ra"));
+    for table in ["by_plain", "by_block"] {
+        ok(&db, &mut s, &format!("INSERT INTO {table} (ts, n) VALUES ('2026-01-05', 1)")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT v FROM {table}")).await, ["1"], "{table}");
+    }
+    for sql in bodies("max(n)", " FROM secret") {
+        ok(&db, &mut s, &sql).await;
+    }
+    for table in ["by_plain", "by_block"] {
+        refused(&db, &mut s, &format!("INSERT INTO {table} (ts, n) VALUES ('2026-02-05', 2)")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT v FROM {table}")).await, ["1"], "{table}");
+    }
+}
+
+/// The triggers a settling moves rows through run as their functions' owners
+/// where the table is a superuser's: no one asked the job to run them.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_lends_a_triggers_function_nothing() {
+    let (db, mut s) = unguarded().await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "CREATE TABLE seen (n BIGINT)",
+        "CREATE FUNCTION note_it() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen SELECT n FROM secret; RETURN OLD; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE ROLE boss SUPERUSER LOGIN PASSWORD 'pw'").await;
+    s.state.principal = Principal { name: "boss".to_string(), superuser: true, authenticated: true };
+    for sql in [
+        "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)",
+        "CREATE TRIGGER noted AFTER DELETE ON carts FOR EACH ROW EXECUTE FUNCTION note_it()",
+        "INSERT INTO carts VALUES (1, true)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    refused(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM seen").await, ["0"]);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM carts").await, ["1"], "nothing was moved");
+}
+
+/// Where a job fills a view, its statement may name the view's store as the
+/// table it inserts into, and no catalogue anywhere else.
+#[test]
+fn a_fill_names_one_store_and_no_catalogue() {
+    let store = "__rdb_rollup_1_2";
+    let put = |sql: &str| without_the_store(sql, store);
+    let fill = format!("INSERT INTO \"{store}\" (part) SELECT n FROM hits");
+    let text = put(&fill).expect("its own insert");
+    assert!(crate::core::rql::privileges::catalog_refusal(&fill).is_some());
+    assert!(crate::core::rql::privileges::catalog_refusal(&text).is_none(), "{text}");
+    let text = put(&format!("INSERT INTO \"{store}\" (part) SELECT part FROM \"{store}\"")).expect("its own insert");
+    assert!(crate::core::rql::privileges::catalog_refusal(&text).is_some(), "{text}");
+    assert!(put(&format!("SELECT part FROM \"{store}\"")).is_none());
+    assert!(put("INSERT INTO __rdb_acl (id) VALUES (1)").is_none());
+}

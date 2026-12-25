@@ -1266,7 +1266,7 @@ pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &Session
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
     // (A front end makes its own tables for whoever needs them first: what is
     // recorded there was asked for with the statement it is recorded of.)
-    if state.principal.may_administer() || state.view_internal || state.system_statement {
+    if state.principal.may_administer() || state.view_internal || state.system_catalog || state.system_statement {
         return None;
     }
     if let Some(refusal) = unread_ddl(stmt).or_else(|| key_name_refusal(stmt)) {
@@ -3565,6 +3565,18 @@ fn view_owner_refusal<'a>(
             ViewKind::Rollup => owner,
             ViewKind::View => reader,
         };
+        // (A superuser's, or one of a name that is no role's, reads the source
+        // as a superuser, for whoever asks, as its refresh does.)
+        let of_a_role = match privileges::owner_of(rows, &view.name) {
+            Some(owner) if view.kind == ViewKind::Rollup => role_on_record(database, owner, tx).await == Some(false),
+            _ => false,
+        };
+        if view.kind == ViewKind::Rollup && !of_a_role {
+            let refusal = owners_bodies_refusal(database, rows, tx, &view.definition, walk).await;
+            if refusal.is_some() {
+                return walk.settle(key, refusal);
+            }
+        }
         let lenders: Vec<String> = owner.map(str::to_string).into_iter().collect();
         let definition = match crate::core::rql::functions::marked_for_owner_of(database, view.definition.clone(), rows, &view.name, tx).await {
             Ok(definition) => definition,
@@ -3719,6 +3731,94 @@ fn body_refusal<'a>(
             return refusal;
         }
         called_refusal(database, rows, tx, &text, reader, lenders, walk).await
+    })
+}
+
+/// The refusal of what the functions `query` calls read, for a background job
+/// that runs it as a superuser ([`owners_bodies_refusal`]).
+pub(super) async fn bodies_of_owners_refusal(database: &Arc<Database>, tx: Option<TxId>, query: &str) -> Option<Refusal> {
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let answered = Answered::default();
+    owners_bodies_refusal(database, &rows, tx, query, Walk::new(&answered)).await
+}
+
+/// The refusal of what the functions `query` calls read where it runs as a
+/// superuser that did not ask for it now: each body by the rights of its
+/// function's owner, who may have replaced it since, and by the policies that
+/// hold that role. A superuser's may read anything, and so may one with no
+/// owner on record; what those call, and what the views in them do, is asked
+/// in turn. (A domain's functions are called where it is used.)
+fn owners_bodies_refusal<'a>(
+    database: &'a Arc<Database>,
+    rows: &'a [AclRow],
+    tx: Option<TxId>,
+    query: &'a str,
+    walk: Walk<'a>,
+) -> Refused<'a> {
+    use crate::core::rql::functions;
+    use crate::core::rql::views::{self, ViewKind};
+    Box::pin(async move {
+        let mut seen = std::collections::HashSet::new();
+        let mut texts = vec![query.to_string()];
+        while let Some(text) = texts.pop() {
+            let plain = crate::core::rql::lexer_s1::strip_sql_comments(&text);
+            let with_domains = crate::core::rql::domains::rewrite(database, &plain, tx).await.ok().flatten();
+            let text = with_domains.unwrap_or(plain);
+            if views::may_name_a_view(database, &text).await {
+                for r in crate::core::rql::lock_set::relation_references(&text) {
+                    let view = match views::lookup(database, &r.name, tx).await {
+                        Ok(Some(view)) => view,
+                        Ok(None) => continue,
+                        Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+                    };
+                    if !seen.insert(format!("view {}", view.name)) {
+                        continue;
+                    }
+                    let refusal = view_owner_refusal(database, rows, tx, &view, None, "SELECT", true, walk).await;
+                    if refusal.is_some() {
+                        return refusal;
+                    }
+                    // (Its functions are called by who reads it.)
+                    if view.kind == ViewKind::View {
+                        texts.push(view.definition);
+                    }
+                }
+            }
+            if !functions::may_call_a_routine(database, &text).await {
+                continue;
+            }
+            for (name, args) in functions::called_with(database, &text) {
+                let routines = match functions::load(database, Some(&name), tx).await {
+                    Ok(routines) => routines,
+                    Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+                };
+                let Some(routine) = functions::called_one(&routines, args) else { continue };
+                let key = crate::core::rql::routine_rights::key_for(rows, routine);
+                if !seen.insert(format!("{key}/{args}")) {
+                    continue;
+                }
+                let Some(body) = functions::query_put_in(routine) else { continue };
+                let owner = match privileges::owner_of(rows, &key) {
+                    Some(owner) if role_on_record(database, owner, tx).await == Some(false) => owner,
+                    _ => {
+                        texts.push(body);
+                        continue;
+                    }
+                };
+                let refusal = body_refusal(database, rows, tx, &name, &body, Some(owner), None, walk).await;
+                if refusal.is_some() {
+                    return refusal;
+                }
+                let message = format!("permission denied for function {name}: row-level security holds its owner on what it reads");
+                if let Some((_, message)) = Box::pin(super::policy_paths::held_refusal_of(database, owner, tx, &[body], &message)).await {
+                    return Some(("42501", message));
+                }
+            }
+        }
+        None
     })
 }
 
