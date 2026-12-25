@@ -4223,6 +4223,60 @@ async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
     assert_eq!(first_cell(&db, &mut s, "SELECT nextval(lower('ORD_ITEMS_ID_SEQ'))").await.as_deref(), Some("31"));
 }
 
+/// `ALTER TABLE … OWNER TO` gives the table's new owner the sequences that are
+/// the table's, by the names they have, and none that is another role's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_takes_its_own_sequences_to_a_new_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["oa", "ob", "oc"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO oa, ob").await;
+    act_as(&mut s, Some("oa"));
+    ok(&db, &mut s, "CREATE TABLE own_items (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE lone (id SERIAL, v INT)").await;
+    act_as(&mut s, Some("ob"));
+    for made in [
+        &["CREATE TABLE own (items_id SERIAL, v INT)", "ALTER TABLE own OWNER TO ob"][..],
+        &[
+            "CREATE SEQUENCE \"OWN_ITEMS_ID_SEQ\"",
+            "CREATE TABLE oq (x BIGINT)",
+            "ALTER SEQUENCE \"OWN_ITEMS_ID_SEQ\" OWNED BY oq.x",
+            "ALTER TABLE oq OWNER TO ob",
+        ],
+    ] {
+        for sql in made {
+            ok(&db, &mut s, sql).await;
+        }
+        for sql in [
+            "SELECT setval('own_items_id_seq', 500)",
+            "SELECT nextval(lower('OWN_ITEMS_ID_SEQ'))",
+            "SELECT last_value FROM own_items_id_seq",
+        ] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("permission denied for sequence own_items_id_seq"), "{made:?}: {sql}: {e}");
+        }
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await.as_deref(), Some("1"));
+    act_as(&mut s, None);
+    for sql in ["ALTER TABLE oq OWNER TO oc", "ALTER TABLE lone OWNER TO oc", "ALTER TABLE own OWNER TO oa"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ob"));
+    let e = refused(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await;
+    assert!(e.contains("permission denied for sequence OWN_ITEMS_ID_SEQ"), "{e}");
+    act_as(&mut s, Some("oc"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"OWN_ITEMS_ID_SEQ\"')").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('lone_id_seq')").await.as_deref(), Some("1"));
+    // Both tables are one role's now, and the sequence with them; it stays
+    // with the one that role gives away.
+    act_as(&mut s, Some("oa"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT setval('own_items_id_seq', 30)").await.as_deref(), Some("30"));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE own_items OWNER TO oc").await;
+    act_as(&mut s, Some("oc"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('own_items_id_seq')").await.as_deref(), Some("31"));
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

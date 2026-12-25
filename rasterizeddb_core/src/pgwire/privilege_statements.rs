@@ -821,23 +821,35 @@ where
                         .collect();
                     // A serial column's has no catalogue row: it is known by
                     // its name, `<table>_<column>_seq`. One a default merely
-                    // names (`DEFAULT nextval('s')`) is not owned and stays.
+                    // names (`DEFAULT nextval('s')`) is not owned and stays;
+                    // so does one that is a column's of a table with another
+                    // owner too (`sequence_rights::tables_of`), but for one
+                    // that is the giver's own already.
                     let prefix = format!("{}_", moved.to_lowercase());
+                    let columns = sequence_catalog::implicit_sequences(database);
+                    let giver = privileges::owner_of(&rows, &moved);
+                    let anothers = |s: &str| {
+                        crate::core::rql::sequence_rights::tables_of(&columns, s)
+                            .iter()
+                            .any(|t| !of_table(t) && privileges::owner_of(&rows, t) != Some(row.grantee.as_str()))
+                    };
+                    let givers = |s: &str| giver.is_some() && privileges::owner_of(&rows, s) == giver;
                     sequences.extend(
-                        sequence_catalog::implicit_sequences(database)
-                            .into_iter()
+                        columns
+                            .iter()
                             .filter(|(s, t, _)| {
                                 of_table(t)
                                     && s.starts_with(&prefix)
                                     && s.ends_with("_seq")
-                                    && !explicit.iter().any(|d| d.name.eq_ignore_ascii_case(s))
+                                    && !explicit.iter().any(|d| d.name == *s)
+                                    && (givers(s) || !anothers(s))
                             })
-                            .map(|(s, _, _)| s),
+                            .map(|(s, _, _)| s.clone()),
                     );
                     sequences.sort();
                     sequences.dedup();
+                    // (By the name each has: `"T_ID_SEQ"` is not `t_id_seq`.)
                     for sequence in sequences {
-                        let sequence = sequence.to_lowercase();
                         privileges::forget_owner(database, &sequence, tx).await.map_err(|e| fail("XX000", e))?;
                         let row = AclRow {
                             relation: sequence,
