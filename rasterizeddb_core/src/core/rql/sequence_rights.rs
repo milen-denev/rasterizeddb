@@ -175,6 +175,13 @@ impl Asked {
         Ok(())
     }
 
+    /// `text`, a declaration, as it is kept: the marks of this statement mean
+    /// nothing in a later one, and no earlier release reads them. Those in
+    /// its queries, which run now, stay.
+    pub(crate) fn as_kept(&self, text: &str) -> String {
+        functions::unlent_calls(text, &|mark: &str| self.lent(mark), &lock_set::query_spans(text))
+    }
+
     /// The refusal when a call is of a sequence that who it is asked of has
     /// no right to.
     fn held_to(&self, func: &'static str, name: &str, mark: Option<&str>) -> Result<(), String> {

@@ -3507,6 +3507,39 @@ async fn a_default_is_asked_about_where_it_is_declared() {
     assert_eq!(first_cell(&db, &mut s, "SELECT nextval('es')").await.as_deref(), Some("2"));
 }
 
+/// A default that calls a `SECURITY DEFINER` function is kept as the function's
+/// body, which a later statement and an earlier release read: with no mark of
+/// the statement that declared it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_keeps_no_mark_of_its_declaration() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["kd", "ka", "kb"]).await;
+    act_as(&mut s, Some("kd"));
+    ok(&db, &mut s, "CREATE SEQUENCE ks").await;
+    ok(&db, &mut s, "CREATE FUNCTION knext() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT nextval(''ks'')'").await;
+    act_as(&mut s, Some("ka"));
+    for sql in [
+        "CREATE TABLE kt (id INT, x BIGINT DEFAULT knext())",
+        "ALTER TABLE kt ADD COLUMN y BIGINT DEFAULT knext()",
+        "CREATE TABLE ku (id INT, x BIGINT)",
+        "ALTER TABLE ku ALTER COLUMN x SET DEFAULT knext()",
+        "CREATE TABLE kq (id INT, x BIGINT DEFAULT (SELECT knext()))",
+        "CREATE TABLE kc AS SELECT knext() AS x",
+        "GRANT SELECT, INSERT, UPDATE ON kt TO kb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (table, column) in [("kt", "x"), ("kt", "y"), ("ku", "x"), ("kq", "x")] {
+        let sql = format!("SELECT column_default FROM information_schema.columns WHERE table_name = '{table}' AND column_name = '{column}'");
+        let kept = first_cell(&db, &mut s, &sql).await.unwrap_or_default();
+        assert!(!kept.contains("_lent_by_") && (table == "kq" || kept.contains("nextval('ks')")), "{table}.{column}: {kept}");
+    }
+    act_as(&mut s, Some("kb"));
+    ok(&db, &mut s, "INSERT INTO kt (id) VALUES (1)").await;
+    ok(&db, &mut s, "UPDATE kt SET x = DEFAULT WHERE id = 1").await;
+}
+
 /// The sequences a `SECURITY DEFINER` function's body takes values from are
 /// its owner's to be allowed, in what that body calls too; the caller's own
 /// calls beside it, and in its arguments, are the caller's.

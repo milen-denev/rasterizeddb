@@ -13676,7 +13676,18 @@ where
             return Ok(());
         }
         let asked = crate::core::rql::sequence::session::asked();
-        match crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref()).await {
+        let inlined = crate::core::rql::functions::inline_as_owners(database, stmt, state.current_tx(), asked.as_deref()).await;
+        // What a declaration keeps is read by later statements, and by
+        // earlier releases: without the marks of this one.
+        let inlined = match (inlined, &asked) {
+            (Ok(Some(text)), Some(asked))
+                if crate::core::rql::lock_set::is_declaration(stmt) && !crate::core::rql::lock_set::declared_queries(stmt).1 =>
+            {
+                Ok(Some(asked.as_kept(&text)))
+            }
+            (inlined, _) => inlined,
+        };
+        match inlined {
             Ok(None) => stmt,
             Ok(Some(text)) => match rewrite_statement_text(database, &text) {
                 Ok(again) => {

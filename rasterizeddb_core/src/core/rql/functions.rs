@@ -765,6 +765,27 @@ pub(crate) fn sequence_calls(sql: &str) -> Vec<(std::ops::Range<usize>, &'static
         .collect()
 }
 
+/// `sql` without the marks on its sequence calls that `made` knows, but for
+/// those of the calls inside `kept`.
+pub(crate) fn unlent_calls(sql: &str, made: &dyn Fn(&str) -> bool, kept: &[std::ops::Range<usize>]) -> String {
+    use crate::core::rql::sequence_rights::LENT;
+    let mut gone: Vec<std::ops::Range<usize>> = Vec::new();
+    for (span, _, _, mark) in sequence_calls(sql) {
+        let Some(mark) = mark.filter(|mark| made(mark)) else { continue };
+        let written = format!(", '{LENT}{mark}'");
+        let end = span.end - 1;
+        if sql[..end].ends_with(&written) && !kept.iter().any(|q| q.start <= span.start && span.end <= q.end) {
+            gone.push(end - written.len()..end);
+        }
+    }
+    gone.sort_by_key(|mark| std::cmp::Reverse(mark.start));
+    let mut out = sql.to_string();
+    for mark in gone {
+        out.replace_range(mark, "");
+    }
+    out
+}
+
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here).
@@ -1785,6 +1806,15 @@ mod tests {
             "SELECT nextval('s', '_lent_by_m0'), pg_catalog.currval(lower('S'), '_lent_by_m0'), \
              setval('s', g_lent_by_m0(1), true, '_lent_by_m0'), setval('s', 2, false, '_lent_by_m0'), 'nextval(1)'"
         );
+        let body = "(setval('s', nextval('t'))), (SELECT nextval('s'))";
+        assert_eq!(
+            unlent_calls(&marked(body), &|mark: &str| mark == "m0", &[]),
+            "(setval('s', nextval('t'), true)), (SELECT nextval('s'))"
+        );
+        assert_eq!(unlent_calls("nextval('s', '_lent_by_m1')", &|mark: &str| mark == "m0", &[]), "nextval('s', '_lent_by_m1')");
+        let query = marked("SELECT nextval('s')");
+        let whole = 0..query.len();
+        assert_eq!(unlent_calls(&query, &|_: &str| true, &[whole]), query);
         assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1), \"g_lent_by_m0\"(2), t.g(3), h(4)");
     }
 
