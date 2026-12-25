@@ -10826,6 +10826,18 @@ where
         Some(worded) => ("42804", worded.as_str()),
         None => (sqlstate, message),
     };
+    // PostgreSQL looks a statement's names up before it reads its patterns.
+    let unnamed = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "2201B" && !raised => {
+            let text = state.error_text.clone();
+            Box::pin(undefined_when_prepared(&database, state, &text)).await
+        }
+        _ => None,
+    };
+    let (sqlstate, message) = match &unnamed {
+        Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `'(1,x)'::t`: a table's row type is one, though nothing casts to it
     // yet; the cast's reader does not know the tables.
     let row_type = message

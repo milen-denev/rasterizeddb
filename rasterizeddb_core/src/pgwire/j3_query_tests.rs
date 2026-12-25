@@ -547,3 +547,23 @@ async fn a_case_insensitive_text_in_groups_of_a_join() {
     )
     .await;
 }
+
+/// A name there is none of is told before a pattern that is wrong.
+#[tokio::test]
+async fn an_undefined_name_is_told_before_a_wrong_pattern() {
+    let (db, mut s) = with_tables().await;
+    ok(&db, &mut s, "CREATE TABLE pt (id int PRIMARY KEY, w text)").await;
+    ok(&db, &mut s, "INSERT INTO pt VALUES (1, 'a')").await;
+    let wrong = "invalid regular expression: parentheses () not balanced";
+    all_refused(
+        &db,
+        &mut s,
+        &[
+            ("SELECT id FROM pt WHERE w ~ '('", "2201B", wrong),
+            ("SELECT nosuch FROM pt WHERE w ~ '('", "42703", "column \"nosuch\" does not exist"),
+            ("SELECT id FROM pt WHERE nosuch ~ '('", "42703", "column \"nosuch\" does not exist"),
+            ("SELECT id FROM pt WHERE w ~ '(' AND nosuch = 1", "42703", "column \"nosuch\" does not exist"),
+        ],
+    )
+    .await;
+}
