@@ -648,8 +648,8 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             | WindowFunc::BoolOr
             | WindowFunc::Aggregate(_) => None,
             _ => Some(Err(format!(
-                "{}() is a window function and needs an OVER clause",
-                name
+                "42809: window function {} requires an OVER clause",
+                name.to_ascii_lowercase()
             ))),
         };
     }
@@ -693,7 +693,7 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
     if func == WindowFunc::Ntile {
         let (n, by_row) = match arguments[0].trim().parse::<i64>() {
             Ok(n) if n > 0 => (n, None),
-            Ok(_) => return Some(Err("argument of ntile must be greater than zero".to_string())),
+            Ok(_) => return Some(Err("22014: argument of ntile must be greater than zero".to_string())),
             Err(_) => match offset_expression(name, None, arguments[0], schema) {
                 Ok(expr) => (1, Some((expr, schema.to_vec()))),
                 Err(e) => return Some(Err(e)),
@@ -1389,7 +1389,11 @@ fn parse_frame(text: &str, key: Option<&DbType>) -> Result<Frame, String> {
     // (Of a `ROWS` frame it is a number whatever the key.)
     let numbered = mode != FrameMode::Range || key.and_then(offset_family).is_some_and(|family| family < 4);
     let read = |at: &mut usize, which: &str| {
-        let bound = parse_bound(&words, at, numbered, which)?;
+        // (PostgreSQL words a negative number of rows by the bound.)
+        let bound = parse_bound(&words, at, numbered, which).map_err(|e| match mode != FrameMode::Range && e.starts_with("22013: ") {
+            true => format!("22013: frame {which} offset must not be negative"),
+            false => e,
+        })?;
         if mode == FrameMode::Range { Ok(bound) } else { bound.in_rows() }
     };
     let start = read(&mut at, "starting")?;
@@ -1424,6 +1428,19 @@ fn parse_frame(text: &str, key: Option<&DbType>) -> Result<Frame, String> {
     }
     if end == FrameBound::UnboundedPreceding {
         return Err("frame end cannot be UNBOUNDED PRECEDING".to_string());
+    }
+    let back = |bound: FrameBound| {
+        matches!(bound, FrameBound::Preceding(_) | FrameBound::PrecedingPart(_) | FrameBound::PrecedingBy(_))
+    };
+    let ahead = matches!(start, FrameBound::Following(_) | FrameBound::FollowingPart(_) | FrameBound::FollowingBy(_));
+    if start == FrameBound::CurrentRow && back(end) {
+        return Err("42P20: frame starting from current row cannot have preceding rows".to_string());
+    }
+    if ahead && !between {
+        return Err("42P20: frame starting from following row cannot end with current row".to_string());
+    }
+    if ahead && (back(end) || end == FrameBound::CurrentRow) {
+        return Err("42P20: frame starting from following row cannot have preceding rows".to_string());
     }
     Ok(Frame { mode, start, end, exclude })
 }
@@ -1736,7 +1753,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                             let n = usize::try_from(n)
                                 .ok()
                                 .filter(|n| *n > 0)
-                                .ok_or_else(|| "argument of ntile must be greater than zero".to_string())?;
+                                .ok_or_else(|| "22014: argument of ntile must be greater than zero".to_string())?;
                             *buckets.insert((n, position))
                         }
                     };
@@ -1782,7 +1799,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                             Some(n) => usize::try_from(n)
                                 .ok()
                                 .filter(|n| *n > 0)
-                                .ok_or_else(|| "argument of nth_value must be greater than zero".to_string())?,
+                                .ok_or_else(|| "22016: argument of nth_value must be greater than zero".to_string())?,
                         },
                         _ => 1,
                     };

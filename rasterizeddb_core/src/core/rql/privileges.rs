@@ -483,7 +483,8 @@ pub enum PrivilegeStatement {
     /// TABLES|SEQUENCES|FUNCTIONS|ROUTINES|TYPES|SCHEMAS …`; `for_role`
     /// `None` for the current role. `grant` false for REVOKE. `kind`
     /// [`DefaultKind::Other`] for types and schemas (accepted, unenforced).
-    DefaultPrivileges { for_role: Option<String>, grant: bool, privileges: Vec<String>, grantees: Vec<String>, kind: DefaultKind },
+    /// `grant_option`: `WITH GRANT OPTION`, or a REVOKE of the option alone.
+    DefaultPrivileges { for_role: Option<String>, grant: bool, privileges: Vec<String>, grantees: Vec<String>, kind: DefaultKind, grant_option: bool },
     /// `ALTER TABLE | VIEW | SEQUENCE … OWNER TO role`.
     /// `tag` is the command tag PostgreSQL answers for the form written.
     OwnerTo { relation: String, owner: String, tag: &'static str },
@@ -787,7 +788,13 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         if !grant && !u.starts_with("REVOKE ") {
             return Some(Err(("42601", "syntax error in ALTER DEFAULT PRIVILEGES".to_string())));
         }
-        let body = if grant { &rest[6..] } else { &rest[7..] };
+        let mut body = if grant { &rest[6..] } else { &rest[7..] };
+        let mut grant_option = false;
+        const OPTION_FOR: &str = "GRANT OPTION FOR ";
+        if !grant && body.get(..OPTION_FOR.len()).is_some_and(|h| h.eq_ignore_ascii_case(OPTION_FOR)) {
+            grant_option = true;
+            body = &body[OPTION_FOR.len()..];
+        }
         let (on, sep) = match (kw(body, "ON"), kw(body, if grant { "TO" } else { "FROM" })) {
             (Some(on), Some(sep)) if on < sep => (on, sep),
             _ => return Some(Err(("42601", "syntax error in ALTER DEFAULT PRIVILEGES".to_string()))),
@@ -803,6 +810,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         for suffix in ["WITH GRANT OPTION", "CASCADE", "RESTRICT"] {
             if let Some(at) = grantees_text.to_ascii_uppercase().find(suffix) {
                 grantees_text.truncate(at);
+                grant_option |= suffix == "WITH GRANT OPTION";
             }
         }
         let privileges = if kind != DefaultKind::Other {
@@ -820,6 +828,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
             privileges,
             grantees: grantee_list(&grantees_text),
             kind,
+            grant_option,
         }));
     }
     if upper.starts_with("ALTER ") {
@@ -2056,6 +2065,7 @@ mod tests {
                 privileges: vec!["SELECT".into()],
                 grantees: vec!["app".into()],
                 kind: DefaultKind::Tables,
+                grant_option: false,
             }
         );
         assert_eq!(

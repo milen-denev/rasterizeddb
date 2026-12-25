@@ -407,12 +407,66 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         schema_qualified_columns,
         scalar_functions_as_relations,
         whole_row_json,
+        catalogue_shapes,
     ] {
         if let Some(rewritten) = pass(&text) {
             text = Cow::Owned(rewritten);
         }
     }
     text
+}
+
+/// Two spellings of psql's: `pg_available_extensions() ae` (`\dx`), a
+/// relation here as it is without the parentheses, and `p.proargtypes[0]`
+/// (`\df f int`), an `oidvector`, whose text is kept here.
+fn catalogue_shapes(sql: &str) -> Option<String> {
+    let extensions = contains_ignore_ascii_case(sql, b"pg_available_extensions");
+    if !extensions && !contains_ignore_ascii_case(sql, b"proargtypes") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let mut start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        if word.eq_ignore_ascii_case("pg_available_extensions") {
+            let Some(rest) = sql[i..].trim_start().strip_prefix('(').and_then(|r| r.trim_start().strip_prefix(')')) else { continue };
+            let after = rest.trim_start();
+            let next: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            const NO_ALIAS: [&str; 14] = [
+                "WHERE", "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT", "INTERSECT", "JOIN", "LEFT", "ON", "INNER", "CROSS",
+            ];
+            let aliased = after.starts_with('"') || !next.is_empty() && !NO_ALIAS.iter().any(|w| next.eq_ignore_ascii_case(w));
+            let alias = if aliased { "" } else { " pg_available_extensions" };
+            let end = sql.len() - rest.len();
+            edits.push((start..end, format!("(SELECT name, default_version, comment FROM pg_available_extensions){alias}")));
+            i = end;
+        } else if word.eq_ignore_ascii_case("proargtypes") {
+            let Some(rest) = sql[i..].strip_prefix('[') else { continue };
+            let Some((at, rest)) = rest.split_once(']') else { continue };
+            let Ok(at) = at.trim().parse::<u16>() else { continue };
+            if start > 0 && bytes[start - 1] == b'.' {
+                start = sql[..start - 1].bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+            }
+            let end = sql.len() - rest.len();
+            let name = &sql[start..i];
+            edits.push((start..end, format!("CAST(nullif(split_part({name}, ' ', {}), '') AS bigint)", u32::from(at) + 1)));
+            i = end;
+        }
+    }
+    (!edits.is_empty()).then(|| put_in(sql, edits))
 }
 
 /// `text` with each of `edits`, parts of it that are apart, in any order, as
@@ -2147,7 +2201,8 @@ pub(crate) fn row_value_at(inner: &str) -> Option<(usize, String)> {
 /// a subquery) has a clause of its own, which names nothing outside it.
 ///
 /// `Ok(None)` when there is none; 42704's message for an `OVER` naming a
-/// window the clause does not define.
+/// window the clause does not define, and a 42P20 (which it leads with) for
+/// one defined twice or extended with what it has.
 pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
     if !contains_ignore_ascii_case(sql, b"over") {
         return Ok(None);
@@ -2249,8 +2304,10 @@ fn outer_named_windows(sql: &str, most: usize) -> Result<Option<String>, String>
         }
         let spec = expand_window_spec(rest[1..rest.len() - 1].trim(), &windows, most.saturating_sub(held))?;
         held += spec.len();
-        // The first of a name counts.
-        windows.entry(name).or_insert(spec);
+        if windows.contains_key(&name) {
+            return Err(format!("42P20: window \"{name}\" is already defined"));
+        }
+        windows.insert(name, spec);
     }
     let body = if at == sql.len() {
         sql.to_string()
@@ -2328,7 +2385,19 @@ fn expand_window_spec(spec: &str, windows: &HashMap<String, String>, room: usize
         Some(base) => {
             crate::core::cancel::text_read(base.len());
             crate::core::stack_limit::must_fit_text(room, base.len() + spec.len());
-            Ok(format!("{} {}", base, spec[name_len..].trim()).trim().to_string())
+            let more = spec[name_len..].trim();
+            let has = |text: &str, word: &str| crate::core::rql::join::find_keyword(text, word, 0).is_some();
+            if has(more, "PARTITION") {
+                return Err(format!("42P20: cannot override PARTITION BY clause of window \"{first}\""));
+            }
+            if has(more, "ORDER") && has(base, "ORDER") {
+                return Err(format!("42P20: cannot override ORDER BY clause of window \"{first}\""));
+            }
+            if ["ROWS", "RANGE", "GROUPS"].iter().any(|w| has(base, w)) && ["PRECEDING", "FOLLOWING", "CURRENT"].iter().any(|w| has(base, w)) {
+                let hint = if more.is_empty() { " (HINT: Omit the parentheses in this OVER clause.)" } else { "" };
+                return Err(format!("42P20: cannot copy window \"{first}\" because it has a frame clause{hint}"));
+            }
+            Ok(format!("{base} {more}").trim().to_string())
         }
         None => Err(format!("window \"{first}\" does not exist")),
     }
@@ -5500,6 +5569,27 @@ pub fn without_outer_parentheses(text: &str) -> &str {
         text = text[1..text.len() - 1].trim();
     }
     text
+}
+
+/// `text`, a condition or a key, as PostgreSQL prints one that stands alone:
+/// a name and a call bare, all else in one pair of parentheses, however many
+/// it was written in. A pair added to those there grew by one at each dump.
+pub fn in_own_parentheses(text: &str) -> String {
+    let inner = without_outer_parentheses(text);
+    let bytes = inner.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        at = match bytes[at] {
+            b'"' => skip_quoted(bytes, at).unwrap_or(bytes.len()).max(at + 1),
+            b if is_identifier_byte(b) || b == b'.' => at + 1,
+            _ => break,
+        };
+    }
+    let call = at > 0
+        && bytes.get(at) == Some(&b'(')
+        && matching_close(inner, at) == Some(inner.len() - 1)
+        && !["NOT", "ROW", "IN"].iter().any(|word| inner[..at].eq_ignore_ascii_case(word));
+    if !inner.is_empty() && at >= inner.len() || call { inner.to_string() } else { format!("({inner})") }
 }
 
 /// The words that begin a clause after the parentheses around a query.
@@ -10668,6 +10758,27 @@ mod tests {
             "WHERE c.relname  ~  '^(t)$'  AND TRUE"
         );
         assert_eq!(catalog_syntax("SELECT x COLLATE \"C\", y COLLATE \"de_DE\""), "SELECT x , y COLLATE \"de_DE\"");
+        // psql 18's `\dx`, and `\df f int`.
+        assert_eq!(
+            catalog_syntax("SELECT ae.name FROM pg_catalog.pg_available_extensions() ae(name, default_version, comment)"),
+            "SELECT ae.name FROM (SELECT name, default_version, comment FROM pg_available_extensions) ae(name, default_version, comment)"
+        );
+        assert_eq!(
+            catalog_syntax("SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = p.proargtypes[0]"),
+            "SELECT 1 FROM pg_proc p LEFT JOIN pg_type t0 ON t0.oid = CAST(nullif(split_part(p.proargtypes, ' ', 1), '') AS bigint)"
+        );
+        for (text, shown) in [
+            ("((a > 5))", "(a > 5)"),
+            ("(a > 5) AND (b < 3)", "((a > 5) AND (b < 3))"),
+            ("(flag)", "flag"),
+            ("t.\"Odd (one\"", "t.\"Odd (one\""),
+            ("(is_ok(a, ')'))", "is_ok(a, ')')"),
+            ("is_ok(a) OR is_ok(b)", "(is_ok(a) OR is_ok(b))"),
+            ("not (a)", "(not (a))"),
+        ] {
+            assert_eq!(in_own_parentheses(text), shown);
+            assert_eq!(in_own_parentheses(shown), shown);
+        }
         assert_eq!(catalog_syntax("SELECT 'r'::\"char\", c.oid::oid, t.oidx"), "SELECT 'r'::text, c.oid::bigint, t.oidx");
         assert_eq!(catalog_syntax("SELECT 'a'::name, b::pg_catalog.name, c::names"), "SELECT 'a'::varchar(63), b::varchar(63), c::names");
         assert_eq!(
@@ -11780,9 +11891,25 @@ mod spaced_identifier_tests {
         assert_eq!(constant_order_terms("SELECT 1 AS x, a AS x, b FROM t ORDER BY x, b").as_deref(), Some("SELECT 1 AS x, a AS x, b FROM t ORDER BY b"));
         assert_eq!(constant_order_terms("SELECT a AS x, 1 AS x, b FROM t ORDER BY x, b"), None);
         assert_eq!(constant_order_terms("SELECT a, 1, b FROM t ORDER BY 2, b").as_deref(), Some("SELECT a, 1, b FROM t ORDER BY b"));
+    }
+
+    #[test]
+    fn a_window_is_defined_once_and_extended_by_what_it_has_not() {
+        for (over, defined, refusal) in [
+            ("OVER w", "w AS (ORDER BY b), w AS (ORDER BY c)", "42P20: window \"w\" is already defined"),
+            ("OVER (w PARTITION BY a)", "w AS (ORDER BY b)", "42P20: cannot override PARTITION BY clause of window \"w\""),
+            ("OVER (w ORDER BY a)", "w AS (ORDER BY b)", "42P20: cannot override ORDER BY clause of window \"w\""),
+            (
+                "OVER (w)",
+                "w AS (ORDER BY b ROWS 1 PRECEDING)",
+                "42P20: cannot copy window \"w\" because it has a frame clause (HINT: Omit the parentheses in this OVER clause.)",
+            ),
+        ] {
+            assert_eq!(named_windows(&format!("SELECT sum(a) {over} FROM t WINDOW {defined}")).unwrap_err(), refusal);
+        }
         assert_eq!(
-            named_windows("SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY b), w AS (ORDER BY c)").unwrap().as_deref(),
-            Some("SELECT sum(a) OVER (ORDER BY b) FROM t ")
+            named_windows("SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY b ROWS 1 PRECEDING)").unwrap().as_deref(),
+            Some("SELECT sum(a) OVER (ORDER BY b ROWS 1 PRECEDING) FROM t ")
         );
     }
 }

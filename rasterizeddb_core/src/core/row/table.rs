@@ -1914,17 +1914,21 @@ impl<S: StorageIO> Table<S> {
         columns: Vec<CreateColumnData>,
         unique_columns: &[String],
     ) -> Self {
-        Self::new_with_constraints_sized(table_name, initial_io, columns, unique_columns, &[]).await
+        let creating = !columns.is_empty();
+        Self::new_with_constraints_sized(table_name, initial_io, columns, unique_columns, &[], creating).await
     }
 
     /// [`Self::new_with_constraints`], the NUMERIC columns named in `own_scale`
     /// keeping each value at its own scale ([`Self::create_schema_files_with`]).
+    /// `creating`: a schema that is not there is written, of no columns too
+    /// (`CREATE TABLE t ()`), where an open takes it for one that is lost.
     pub async fn new_with_constraints_sized(
         table_name: &str,
         initial_io: Arc<S>,
         columns: Vec<CreateColumnData>,
         unique_columns: &[String],
         own_scale: &[String],
+        creating: bool,
     ) -> Self {
         let io_pointers = Arc::new(
             initial_io
@@ -1974,8 +1978,8 @@ impl<S: StorageIO> Table<S> {
             services_released.clone(),
         );
 
-        // An open passes no columns; only `CREATE TABLE` passes them. So a
-        // failed load with no columns to build from is a table whose schema
+        // Only a CREATE writes a schema. So a load that failed for an open
+        // is a table whose schema
         // should have been there and was not — a recovery failure, not a new
         // table — and fabricating one both answers every later query wrongly
         // and *overwrites* whatever was still on disk.
@@ -1987,7 +1991,7 @@ impl<S: StorageIO> Table<S> {
             let unread = loaded.as_ref().is_err_and(|e| !crate::core::torn_tail::says_no_schema(e));
             if let Ok(schema) = loaded {
                 schema
-            } else if columns.is_empty() || unread {
+            } else if !creating || unread {
                 let why = loaded.err().map(|e| e.to_string()).unwrap_or_default();
                 error!(
                     "table '{}' was opened but its schema could not be read; it is left \

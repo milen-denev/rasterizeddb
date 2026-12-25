@@ -262,6 +262,11 @@ pub(super) fn is_superusers(name: &str) -> bool {
     SUPERUSERS.split(' ').any(|n| n == name)
 }
 
+/// Their names.
+pub(super) fn names() -> Vec<&'static str> {
+    SETTINGS.iter().map(|(name, _)| *name).collect()
+}
+
 /// The value `name`, in lower case, has until it is set.
 pub(super) fn value(name: &str) -> Option<&'static str> {
     SETTINGS.binary_search_by(|(known, _)| (*known).cmp(name)).ok().map(|at| SETTINGS[at].1)

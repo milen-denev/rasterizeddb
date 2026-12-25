@@ -745,6 +745,15 @@ fn whole_call(text: &str, span: &std::ops::Range<usize>) -> std::ops::Range<usiz
         head.ends_with('(').then(|| head.len() - 1)
     };
     let after = |at: usize| at + (text[at..].len() - text[at..].trim_start().len());
+    // `(CASE WHEN (call) IS NULL THEN CAST(NULL AS text) END)`.
+    let nothing = || {
+        const END: &str = ") IS NULL THEN CAST(NULL AS text) END)";
+        let head = text[..open_before(span.start)?].trim_end();
+        let from = head.len().checked_sub("(CASE WHEN".len())?;
+        let close = after(span.end);
+        (head.get(from..)?.eq_ignore_ascii_case("(CASE WHEN") && text.get(close..close + END.len())?.eq_ignore_ascii_case(END))
+            .then_some(from..close + END.len())
+    };
     let around = || {
         let inner = open_before(span.start)?;
         let outer = open_before(inner)?;
@@ -762,7 +771,7 @@ fn whole_call(text: &str, span: &std::ops::Range<usize>) -> std::ops::Range<usiz
         let whole_word = cast == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[cast - 1]);
         (whole_word && crate::core::sql_scan::starts_with_keyword(between, "AS")).then_some(cast..outer_close + 1)
     };
-    around().unwrap_or_else(|| span.clone())
+    nothing().or_else(around).unwrap_or_else(|| span.clone())
 }
 
 /// A statement as its client sent it, before its calls are put in.
@@ -823,8 +832,8 @@ pub(crate) fn is_declaration(sql: &str) -> bool {
     let index = word(1) == "INDEX" || (word(1) == "UNIQUE" && word(2) == "INDEX");
     if index {
         // The predicate of an index the engine builds is kept as it is
-        // evaluated (`unique_key`).
-        return crate::core::rql::join::find_keyword(sql, "WHERE", 0).is_none();
+        // evaluated (`unique_key`): a unique one's.
+        return word(1) == "INDEX" || crate::core::rql::join::find_keyword(sql, "WHERE", 0).is_none();
     }
     let table = words.iter().skip(1).take(5).find(|w| {
         !matches!(w.as_str(), "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL" | "UNLOGGED" | "ANALYTICS" | "LEDGER")
@@ -922,6 +931,7 @@ mod tests {
             volatility: 'v',
             types: StdArc::default(),
             settings: Vec::new(),
+            planning: Default::default(),
         }
     }
 
@@ -937,6 +947,7 @@ mod tests {
         assert_eq!(as_written(&nested), "\"Odd Name\"(j_dbl(b), 'x, )')");
         // A void function, no arguments, and the client's own cast around it.
         assert_eq!(as_written(&format!("((__rdb_js('v:-', '{f}')) IS NULL AND NULL)")), "j_dbl()");
+        assert_eq!(as_written(&format!("(CASE WHEN (__rdb_js('v:-', '{f}')) IS NULL THEN CAST(NULL AS text) END)")), "j_dbl()");
         assert_eq!(as_written(&format!("CAST({one} AS numeric)")), "CAST(j_dbl(b) AS numeric)");
         // Nothing else is touched, a literal that names it included.
         assert!(matches!(as_written("lower(name)"), Cow::Borrowed(_)));
@@ -1027,6 +1038,7 @@ mod tests {
             "ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (f(a)) STORED",
             "CREATE UNIQUE INDEX i ON t (f(a))",
             "CREATE INDEX ON t (f(a))",
+            "CREATE INDEX i ON t (a) WHERE f(a) > 0",
         ] {
             assert!(is_declaration(sql), "{sql}");
         }

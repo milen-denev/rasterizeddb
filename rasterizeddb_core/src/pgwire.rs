@@ -337,6 +337,8 @@ mod k1_function_tests;
 #[cfg(test)]
 mod m1_feature_tests;
 #[cfg(test)]
+mod n1_catalog_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
@@ -10962,7 +10964,18 @@ where
     let subject = undefined_names::subject(message).or_else(|| undefined_names::subject(whole));
     let diagnosed = subject.filter(|_| !raised).and_then(|function| {
         let database = state.catalog.get(&state.database_name)?;
-        undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
+        undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table)).or_else(|| {
+            // A statement it does not read (a `WITH`, an `EXECUTE`).
+            let function = function.filter(|f| !f.builtin && !database.functions.may_hold(&f.name))?;
+            undefined_names::undefined_call(&state.error_text, &function.name, false)
+        })
+    });
+    // `FROM f(1)`, read as a relation `f`.
+    let diagnosed = diagnosed.or_else(|| {
+        let name = message.strip_prefix("relation \"")?.strip_suffix("\" does not exist")?;
+        let database = state.catalog.get(&state.database_name).filter(|_| !raised && sqlstate == "42P01")?;
+        let none = !undefined_names::is_postgres_function(name) && !database.functions.may_hold(name);
+        none.then(|| undefined_names::undefined_call(&state.error_text, name, true)).flatten()
     });
     // An aggregate or a window function where none may stand.
     let diagnosed = diagnosed.or_else(|| {
@@ -10978,6 +10991,18 @@ where
         None => (sqlstate, message),
     };
     let message = error_position::plain_words(message);
+    // A procedure called as a function is: 42809.
+    let procedure = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "42883" && !raised && crate::core::rql::functions::has_functions(&database) => {
+            let tx = state.current_tx();
+            Box::pin(crate::core::rql::functions::procedure_as_function(&database, message, tx)).await
+        }
+        _ => None,
+    };
+    let (sqlstate, message) = match &procedure {
+        Some(worded) => ("42809", worded.as_str()),
+        None => (sqlstate, message),
+    };
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
     let no_cursor = (!raised && matches!(sqlstate, "42703" | "42601"))
         .then(|| cursors::no_cursor(state, &state.error_text))
@@ -11090,6 +11115,8 @@ where
 pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'a str {
     if sqlstate != "42601" {
         sqlstate
+    } else if let Some(own) = leading_code(message) {
+        own
     } else if crate::core::rql::expr::is_input_error(message) {
         // A constant that is not a value of the type it meets (`n = 'q'`):
         // 22P02, or 22003 past the type's range, as PostgreSQL's input.
@@ -12055,6 +12082,11 @@ where
         false => None,
         true => Box::pin(crate::core::rql::collations::given(database, stmt)).await,
     };
+    // And what it says of an index that the engine does not build it from.
+    let index_forms = match !state.system_catalog && !state.view_internal && crate::core::rql::index_forms::may_give(stmt) {
+        false => None,
+        true => Box::pin(crate::core::rql::index_forms::given(database, stmt, state.current_tx())).await,
+    };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
@@ -12523,6 +12555,13 @@ where
         && let Err(e) = Box::pin(crate::core::rql::collations::note(database, given, state.current_tx())).await
     {
         log::warn!("the collations of a table's columns were not kept by name: {e}");
+    }
+    if let Some(given) = index_forms
+        && result.is_ok()
+        && !state.statement_failed
+        && let Err(e) = Box::pin(crate::core::rql::index_forms::note(database, given, state.current_tx())).await
+    {
+        log::warn!("the columns an index includes were not kept: {e}");
     }
     // A branch records the schema changes it makes, for a merge to replay
     // (`branch::note_ddl`). Inside a block, kept until the block commits.
@@ -14912,7 +14951,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // A `WINDOW` clause's names written into each `OVER`
     // (`sql_scan::named_windows`).
-    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42704", e))? {
+    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| (if e.starts_with("42P20: ") { "42P20" } else { "42704" }, e))? {
         stmt = Cow::Owned(text);
     }
     // Unquoted names folded to lowercase, as PostgreSQL's lexer folds them,
@@ -15147,10 +15186,37 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    // The keys on it that are not enforced depend on it as the others do.
+    let unenforced = match &ddl {
+        crate::core::rql::views::TableDdl::Drop { names, .. } => Box::pin(unenforced_keys_on(database, state, names)).await,
+        _ => Vec::new(),
+    };
+    if let crate::core::rql::views::TableDdl::Drop { cascade: false, .. } = &ddl
+        && let Some((table, child, key)) = unenforced.first()
+    {
+        let shown = crate::core::rql::catalog_views::pg_ident;
+        let message = format!(
+            "cannot drop table {table} because other objects depend on it: constraint {} on table {} depends on table \
+             {table} (HINT: use DROP ... CASCADE to drop the dependent objects too)",
+            shown(key),
+            shown(child)
+        );
+        fail_statement(state, stream, "2BP01", &message).await?;
+        return Ok(true);
+    }
     if crate::core::rql::views::has_any(database)
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
         return Ok(true);
+    }
+    for (_, child, key) in unenforced {
+        let shown = crate::core::rql::catalog_views::pg_ident;
+        crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {}", shown(&key), shown(&child)));
+        let target = crate::core::rql::comments::Target::Unenforced { table: child, name: key };
+        if let Err(e) = crate::core::rql::comments::note(database, target, None, state.current_tx()).await {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            return Ok(true);
+        }
     }
     if let crate::core::rql::views::TableDdl::Drop { names, cascade: true, .. } = &ddl {
         for (child, key) in keys_going_with(database, state, names) {
@@ -15257,6 +15323,25 @@ fn keys_going_with(database: &Database, state: &SessionState, names: &[String]) 
             if !key.is_deleted && !going && !partitioned && !keys.contains(&(child.clone(), key.name.clone())) {
                 keys.push((child, key.name));
             }
+        }
+    }
+    keys
+}
+
+/// The foreign keys `NOT ENFORCED` other tables have on `names`, which are
+/// being dropped: the table referred to, the key's own table and its name.
+async fn unenforced_keys_on(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Vec<(String, String, String)> {
+    // (The engine's own tables have none on them.)
+    if names.iter().all(|n| n.starts_with("__")) {
+        return Vec::new();
+    }
+    let gone = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let mut keys = Vec::new();
+    for (child, key) in crate::core::rql::unenforced::load(database, state.current_tx()).await {
+        let Some(parent) = key.parent() else { continue };
+        let going = names.iter().chain(&gone).any(|n| n.eq_ignore_ascii_case(&child));
+        if let Some(table) = names.iter().find(|n| **n == parent).filter(|_| !going) {
+            keys.push((table.clone(), child, key.name));
         }
     }
     keys
@@ -20375,6 +20460,32 @@ pub(crate) fn without_code<'m>(message: &'m str, sqlstate: &str) -> &'m str {
     }
 }
 
+/// The code a message leads with (`42P20: …`), one this server gives.
+fn leading_code(message: &str) -> Option<&'static str> {
+    // Without regard to case: `sqlstate_in` hands this its message
+    // lowercased (`blank_client_texts`), and a code with a letter in it
+    // (`0A000`, `XX001`, `RDB02`) matched nothing then, so every encrypted
+    // column refusal, tampered chain and stale shard map reached the client
+    // as XX000. The vaults' own codes are here too (an unknown key 42704, an
+    // existing one 42710, a bad argument 22023, …), which matched no phrase.
+    for code in [
+        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "22004", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
+        "22016", "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",
+    ] {
+        // (Said first by the statement a subquery runs as.)
+        let message = message.trim_start_matches("subquery failed: ");
+        if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
+            && message[code.len()..].starts_with(':')
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
 pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let raw = message.to_ascii_lowercase();
     // Matched outside quoted text: a message quotes the value or statement
@@ -20416,26 +20527,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // Ledger tables and vaults (`ledger_hooks`) lead with theirs too: a
     // retention lock or hold (55000), a policy that does not verify (XX001),
     // a clause that does not parse (42601).
-    // Without regard to case: `sqlstate_in` hands this its message
-    // lowercased (`blank_client_texts`), and a code with a letter in it
-    // (`0A000`, `XX001`, `RDB02`) matched nothing then, so every encrypted
-    // column refusal, tampered chain and stale shard map reached the client
-    // as XX000. The vaults' own codes are here too (an unknown key 42704, an
-    // existing one 42710, a bad argument 22023, …), which matched no phrase.
-    for code in [
-        "RDB02", "RDB03", "57P01", "57P03", "3F000", "0A000", "22003", "22004", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
-        "42710", "22023", "22013", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514", "23P01",
-        "25P01", "28000", "2BP01", "40001", "42701", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53000", "53200", "53400", "54000", "54001", "55006", "57014", "22011", "23001",
-    ] {
-        // (Said first by the statement a subquery runs as.)
-        let message = message.trim_start_matches("subquery failed: ");
-        if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
-            && message[code.len()..].starts_with(':')
-        {
-            return code;
-        }
+    if let Some(code) = leading_code(message) {
+        return code;
     }
     #[cfg(feature = "sharding")]
     if one_shard::is_refusal(message) {
@@ -21258,7 +21351,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "55000"
     } else if has("setval: value") && has("is out of bounds for sequence") {
         "22003"
-    } else if has("both default and identity specified") || has("drop identity instead") {
+    } else if has("both default and identity specified") || has("both identity and generation expression") || has("drop identity instead") {
         // PostgreSQL's codes for an identity declaration it refuses.
         "42601"
     } else if has("identity column type must be") {
@@ -25339,10 +25432,8 @@ where
             if !omit_description {
                 send_row_description(stream, &SHOW_ALL_COLUMNS.map(|name| (name, DbType::STRING)), &[]).await?;
             }
-            let mut names = session_values::SETTINGS.to_vec();
-            names.sort_unstable();
-            for name in names {
-                let Some(value) = show_parameter(state, name) else { continue };
+            for name in session_values::listed_settings() {
+                let Some(value) = show_parameter(state, &name.to_ascii_lowercase()) else { continue };
                 send_data_row(stream, &[Some(name.as_bytes()), Some(value.as_bytes()), Some(b"")]).await?;
             }
             send_command_complete(stream, "SHOW").await?;

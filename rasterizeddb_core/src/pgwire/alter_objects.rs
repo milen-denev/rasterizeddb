@@ -40,9 +40,9 @@ pub(super) enum Attribute {
     Volatility(char),
     Definer(bool),
     Setting(routine_settings::Change),
-    /// `COST`, `ROWS`, `PARALLEL`, `LEAKPROOF`: what PostgreSQL plans with,
-    /// taken as `CREATE FUNCTION` takes it.
-    Planning(&'static str),
+    /// `COST`, `ROWS`, `PARALLEL`, `LEAKPROOF`, and its value (`NOT` before
+    /// the last): `functions::Planning`.
+    Planning(&'static str, String),
 }
 
 /// The attributes in `text`, all there is after the routine's name.
@@ -69,13 +69,13 @@ fn attributes(kind: Option<RoutineKind>, text: &str) -> Result<Vec<Attribute>, F
             (&["EXTERNAL", "SECURITY", "INVOKER"], Attribute::Definer(false)),
             (&["SECURITY", "DEFINER"], Attribute::Definer(true)),
             (&["SECURITY", "INVOKER"], Attribute::Definer(false)),
-            (&["NOT", "LEAKPROOF"], Attribute::Planning("LEAKPROOF")),
-            (&["LEAKPROOF"], Attribute::Planning("LEAKPROOF")),
-            (&["PARALLEL"], Attribute::Planning("PARALLEL")),
-            (&["COST"], Attribute::Planning("COST")),
-            (&["ROWS"], Attribute::Planning("ROWS")),
+            (&["NOT", "LEAKPROOF"], Attribute::Planning("LEAKPROOF", "NOT".to_string())),
+            (&["LEAKPROOF"], Attribute::Planning("LEAKPROOF", String::new())),
+            (&["PARALLEL"], Attribute::Planning("PARALLEL", String::new())),
+            (&["COST"], Attribute::Planning("COST", String::new())),
+            (&["ROWS"], Attribute::Planning("ROWS", String::new())),
         ];
-        let Some((words, attribute)) = known.into_iter().find(|(words, _)| is(words)) else {
+        let Some((words, mut attribute)) = known.into_iter().find(|(words, _)| is(words)) else {
             // (`RESTRICT` may end the statement, and says nothing.)
             if !out.is_empty() && is(&["RESTRICT"]) && w.len() == 1 {
                 break;
@@ -86,30 +86,17 @@ fn attributes(kind: Option<RoutineKind>, text: &str) -> Result<Vec<Attribute>, F
             return Err(("42601", format!("syntax error at or near \"{}\"", w[0])));
         };
         let mut taken = words.len();
-        match (&attribute, w.get(taken)) {
-            (Attribute::Planning("PARALLEL"), Some(value)) => {
-                if !["SAFE", "RESTRICTED", "UNSAFE"].iter().any(|v| v.eq_ignore_ascii_case(value)) {
-                    return Err(("22023", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string()));
-                }
-                taken += 1;
-            }
-            (Attribute::Planning(what @ ("COST" | "ROWS")), Some(value)) => {
-                if value.parse::<f64>().is_err() {
-                    return Err(("42601", format!("syntax error at or near \"{value}\"")));
-                }
-                if value.parse::<f64>().is_ok_and(|n| n <= 0.0) {
-                    return Err(("22023", format!("{what} must be positive")));
-                }
-                taken += 1;
-            }
-            (Attribute::Planning("PARALLEL" | "COST" | "ROWS"), None) => return Err(("42601", "syntax error at end of input".to_string())),
-            _ => {}
+        if let Attribute::Planning(what @ ("PARALLEL" | "COST" | "ROWS"), given) = &mut attribute {
+            let Some(value) = w.get(taken) else { return Err(("42601", "syntax error at end of input".to_string())) };
+            functions::Planning::default().set(what, value)?;
+            *given = value.to_string();
+            taken += 1;
         }
         if kind == Some(RoutineKind::Procedure) && !matches!(attribute, Attribute::Definer(_)) {
             return Err(("42P13", "invalid attribute in procedure definition".to_string()));
         }
         let same = |a: &Attribute| match (a, &attribute) {
-            (Attribute::Planning(a), Attribute::Planning(b)) => a == b,
+            (Attribute::Planning(a, _), Attribute::Planning(b, _)) => a == b,
             _ => std::mem::discriminant(a) == std::mem::discriminant(&attribute),
         };
         if out.iter().any(same) {
@@ -442,10 +429,10 @@ async fn with_attributes(
             Attribute::Volatility(volatility) => routine.volatility = volatility,
             Attribute::Definer(on) => definer = Some(on),
             Attribute::Setting(change) => routine_settings::change(&mut routine.settings, change),
-            Attribute::Planning("ROWS") if !routine.returns_set => {
+            Attribute::Planning("ROWS", _) if !routine.returns_set => {
                 return Err(("22023", "ROWS is not applicable when function does not return a set".to_string()));
             }
-            Attribute::Planning(_) => {}
+            Attribute::Planning(what, value) => routine.planning.set(what, &value)?,
         }
     }
     let checked = function_settings::checked(database, state, &routine.settings).await.map_err(|e| internal(e.to_string()))?;
@@ -834,7 +821,7 @@ mod tests {
             ),
             (
                 "alter function \"a (b\" called on null input immutable cost 5",
-                vec![Attribute::Strict(false), Attribute::Volatility('i'), Attribute::Planning("COST")],
+                vec![Attribute::Strict(false), Attribute::Volatility('i'), Attribute::Planning("COST", "5".to_string())],
             ),
             ("ALTER PROCEDURE public.p() RESET ALL", vec![Attribute::Setting(routine_settings::Change::ResetAll)]),
             ("ALTER ROUTINE f SET SCHEMA_x TO 'a' STRICT", vec![set("schema_x=a"), Attribute::Strict(true)]),

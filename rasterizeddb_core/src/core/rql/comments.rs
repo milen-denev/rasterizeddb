@@ -47,6 +47,12 @@ pub enum Target {
     /// A server that knows no such kind passes over it.
     Collated { table: String, column: String },
     Index { table: String, name: String },
+    /// What an index was declared with that it is not built from, kept in the
+    /// same way (`rql::index_forms`).
+    IndexForm { table: String, name: String },
+    /// A constraint `NOT ENFORCED`, kept in the same way
+    /// (`rql::unenforced`).
+    Unenforced { table: String, name: String },
     Sequence(String),
     Constraint { table: String, name: String },
     DomainConstraint { domain: String, name: String },
@@ -89,6 +95,8 @@ impl Target {
             Target::Column { table, column } => (table.clone(), Some(column.clone())),
             Target::Collated { table, column } => on("collation", table, column),
             Target::Index { table, name } => on("index", table, name),
+            Target::IndexForm { table, name } => on("index form", table, name),
+            Target::Unenforced { table, name } => on("unenforced", table, name),
             Target::Sequence(name) => plain("sequence", name),
             Target::Constraint { table, name } => on("constraint", table, name),
             Target::DomainConstraint { domain, name } => on("domain constraint", domain, name),
@@ -117,6 +125,8 @@ impl Target {
         Some(match kind {
             "collation" => Target::Collated { table: parent, column: name },
             "index" => Target::Index { table: parent, name },
+            "index form" => Target::IndexForm { table: parent, name },
+            "unenforced" => Target::Unenforced { table: parent, name },
             "sequence" => Target::Sequence(name),
             "constraint" => Target::Constraint { table: parent, name },
             "domain constraint" => Target::DomainConstraint { domain: parent, name },
@@ -148,8 +158,8 @@ impl Target {
             Target::Relation(name) | Target::Sequence(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => {
                 (oid_of(name), 1259)
             }
-            Target::Index { table, name } => (model::index_oid(table, name), 1259),
-            Target::Constraint { table, name } => (model::constraint_oid(table, name), 2606),
+            Target::Index { table, name } | Target::IndexForm { table, name } => (model::index_oid(table, name), 1259),
+            Target::Constraint { table, name } | Target::Unenforced { table, name } => (model::constraint_oid(table, name), 2606),
             Target::DomainConstraint { domain, name } => (model::domain_constraint_oid(domain, name), 2606),
             Target::Trigger { table, name } => (model::trigger_oid(table, name), 2620),
             Target::Policy { table, name } => (model::policy_oid(table, name), 3256),
@@ -161,6 +171,11 @@ impl Target {
             Target::Role(name) => (oid_of(name), 1260),
             Target::Schema(_) => (model::NS_PUBLIC, 2615),
         }
+    }
+
+    /// Whether it is a comment, and not what is kept as one.
+    fn is_comment(&self) -> bool {
+        !matches!(self, Target::Collated { .. } | Target::IndexForm { .. } | Target::Unenforced { .. })
     }
 
     /// Whether the comment is on an object every database shares.
@@ -594,7 +609,7 @@ impl Objects {
                     _ => Target::Column { table, column },
                 }
             }
-            Target::Index { table, name } => {
+            Target::Index { table, name } | Target::IndexForm { table, name } => {
                 if self.indexes.is_none() {
                     // The list leaves out declared ones it could not read.
                     crate::core::rql::declared_indexes::try_load(database, tx).await.map_err(unread)?;
@@ -613,8 +628,12 @@ impl Objects {
                     .or_else(|| found.iter().find(|(_, i)| shown_spaces(i).eq_ignore_ascii_case(&shown_spaces(name))))
                     .map(|(t, i)| (t.clone(), i.clone()))
                     .ok_or_else(|| missing_relation(name))?;
-                Target::Index { table, name }
+                match target {
+                    Target::IndexForm { .. } => Target::IndexForm { table, name },
+                    _ => Target::Index { table, name },
+                }
             }
+            Target::Unenforced { table, name } => Target::Unenforced { table: self.relation(database, table, tx).await?.0, name: name.clone() },
             Target::Sequence(name) => {
                 if self.sequences.is_none() {
                     let mut names: Vec<String> = sequence_catalog::load(database, None, tx)
@@ -638,7 +657,11 @@ impl Objects {
                 let names: Vec<String> = catalog_model::table_parts(database, &table)
                     .map(|(_, _, constraints)| constraints.into_iter().map(|c| c.name).collect())
                     .unwrap_or_default();
-                let names: Vec<String> = names.into_iter().filter(|n| !catalog_model::is_type_check(n)).collect();
+                let mut names: Vec<String> = names.into_iter().filter(|n| !catalog_model::is_type_check(n)).collect();
+                names.extend(all(database, tx).await.into_iter().filter_map(|stored| match stored.target {
+                    Target::Unenforced { table: of, name } if of == table => Some(name),
+                    _ => None,
+                }));
                 let name = pick(&names, name).ok_or_else(|| {
                     ("42704", format!("constraint \"{}\" for table \"{}\" does not exist", shown_spaces(name), shown_spaces(&table)))
                 })?;
@@ -777,7 +800,7 @@ fn database_exists(database: &Arc<Database>, name: &str) -> bool {
 
 /// Whether this session may comment on `target`: its owner or a superuser,
 /// as PostgreSQL asks. A session of no one (an internal statement) may.
-async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
+pub(crate) async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     use crate::core::sql_scan::shown_spaces;
     let viewer = crate::core::cancel::reader()?;
@@ -792,8 +815,8 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     let of = |key: &str, what: String| (!privileges::owns(&rows, me, key)).then(|| ("42501", format!("must be owner of {what}")));
     match target {
         Target::Relation(t) | Target::Column { table: t, .. } | Target::Collated { table: t, .. } => of(t, format!("table {}", shown_spaces(t))),
-        Target::Index { table, name } => of(table, format!("index {}", shown_spaces(name))),
-        Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => {
+        Target::Index { table, name } | Target::IndexForm { table, name } => of(table, format!("index {}", shown_spaces(name))),
+        Target::Constraint { table, .. } | Target::Unenforced { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => {
             of(table, format!("table {}", shown_spaces(table)))
         }
         // A column's own sequence is its table's owner's.
@@ -981,14 +1004,19 @@ pub(crate) fn note_collation<'a>(
     collation: Option<&'a str>,
     tx: Option<TxId>,
 ) -> Boxed<'a, Result<(), String>> {
+    note(database, Target::Collated { table: table.to_string(), column: column.to_string() }, collation, tx)
+}
+
+/// Keeps `body` as what `named` was declared with, in the place of what is
+/// kept of it; nothing for `None`.
+pub(crate) fn note<'a>(database: &'a Arc<Database>, named: Target, body: Option<&'a str>, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
     Box::pin(async move {
         if !database.has_table(COMMENT_TABLE) {
-            if collation.is_none() {
+            if body.is_none() {
                 return Ok(());
             }
             crate::core::rql::user_types::there_now(database, COMMENT_TABLE, run(database, COMMENT_TABLE_DDL, None).await)?;
         }
-        let named = Target::Collated { table: table.to_string(), column: column.to_string() };
         // (A temporary table's is no relation of this list, nor what a word
         // that begins a constraint would name.)
         let target = match Objects::default().resolve(database, &named, tx).await {
@@ -997,10 +1025,27 @@ pub(crate) fn note_collation<'a>(
             Err(_) => return Ok(()),
         };
         delete_row(database, &target, tx).await?;
-        match collation {
-            Some(name) => insert_row(database, &target, name, tx).await,
+        match body {
+            Some(body) => insert_row(database, &target, body, tx).await,
             None => Ok(()),
         }
+    })
+}
+
+/// What is kept of the indexes and constraints there are that is no comment
+/// ([`Target::IndexForm`], [`Target::Unenforced`]).
+pub(crate) fn forms(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Result<Vec<Stored>, String>> {
+    Box::pin(async move {
+        let mut objects = Objects::default();
+        let mut out = Vec::new();
+        for stored in try_all(database, tx).await? {
+            if matches!(stored.target, Target::IndexForm { .. } | Target::Unenforced { .. })
+                && !is_gone(&stored.target, &objects.resolve(database, &stored.target, tx).await)
+            {
+                out.push(stored);
+            }
+        }
+        Ok(out)
     })
 }
 
@@ -1023,7 +1068,7 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
         let mut objects = Objects::default();
         let mut out = Vec::new();
         for mut stored in all(database, tx).await {
-            if matches!(stored.target, Target::Collated { .. }) {
+            if !stored.target.is_comment() {
                 continue;
             }
             // Its own name still, not another's that differs by case.
@@ -1082,9 +1127,10 @@ fn may_make(sql: &str, target: &Target) -> bool {
     match target {
         Target::Relation(name) | Target::Type(name) | Target::Database(name) | Target::Role(name) | Target::Schema(name) => has(name),
         Target::Routine { name, .. } => has(name),
-        Target::Index { table, name } => has(table) || has(name),
+        Target::Index { table, name } | Target::IndexForm { table, name } => has(table) || has(name),
         Target::Column { table: on, .. }
         | Target::Collated { table: on, .. }
+        | Target::Unenforced { table: on, .. }
         | Target::Constraint { table: on, .. }
         | Target::Trigger { table: on, .. }
         | Target::Policy { table: on, .. }
@@ -1129,7 +1175,12 @@ fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
     let mut target = target.clone();
     let name = match &mut target {
         Target::Relation(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => name,
-        Target::Index { table, .. } | Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => table,
+        Target::Index { table, .. }
+        | Target::IndexForm { table, .. }
+        | Target::Unenforced { table, .. }
+        | Target::Constraint { table, .. }
+        | Target::Trigger { table, .. }
+        | Target::Policy { table, .. } => table,
         _ => return None,
     };
     if name.as_str() != from {
@@ -1144,7 +1195,57 @@ fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
 pub(crate) fn rename<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
     let to = to.to_string();
     let from = from.to_string();
-    follow(database, tx, move |target| moved(target, &from, &to))
+    Box::pin(async move {
+        for stored in all(database, tx).await {
+            if matches!(stored.target, Target::Unenforced { .. })
+                && let Some(body) = crate::core::rql::unenforced::with_parent(&stored.body, &from, &to)
+            {
+                delete_row(database, &stored.target, tx).await?;
+                insert_row(database, &stored.target, &body, tx).await?;
+            }
+        }
+        follow(database, tx, move |target| moved(target, &from, &to)).await
+    })
+}
+
+/// The comments on the index or constraint `from`, once it is called `to`: a
+/// key's index and the constraint are one name.
+pub(crate) fn rename_index<'a>(database: &'a Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
+    let (from, to) = (from.to_string(), to.to_string());
+    follow(database, tx, move |target| {
+        let mut target = target.clone();
+        match &mut target {
+            Target::Index { name, .. } | Target::IndexForm { name, .. } if name.eq_ignore_ascii_case(&from) => *name = to.clone(),
+            _ => return None,
+        }
+        Some(target)
+    })
+}
+
+/// The comments on the constraint `from` of `table`, once it is called `to`.
+pub(crate) fn rename_constraint<'a>(
+    database: &'a Arc<Database>,
+    table: &str,
+    from: &str,
+    to: &str,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
+    follow(database, tx, move |target| {
+        let mut target = target.clone();
+        match &mut target {
+            Target::Index { table: t, name }
+            | Target::IndexForm { table: t, name }
+            | Target::Constraint { table: t, name }
+            | Target::Unenforced { table: t, name }
+                if t.eq_ignore_ascii_case(&table) && name.eq_ignore_ascii_case(&from) =>
+            {
+                *name = to.clone();
+            }
+            _ => return None,
+        }
+        Some(target)
+    })
 }
 
 /// The comment on column `from` of `table`, once that is called `to`.
@@ -1160,7 +1261,8 @@ pub(crate) fn rename_column<'a>(
         return Box::pin(async move { done });
     }
     let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
-    follow(database, tx, move |target| match target {
+    let texts = in_texts(database, table.clone(), from.clone(), to.clone(), tx);
+    let names = follow(database, tx, move |target| match target {
         Target::Column { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
             Some(Target::Column { table: t.clone(), column: to.clone() })
         }
@@ -1168,6 +1270,31 @@ pub(crate) fn rename_column<'a>(
             Some(Target::Collated { table: t.clone(), column: to.clone() })
         }
         _ => None,
+    });
+    Box::pin(async move {
+        names.await?;
+        texts.await
+    })
+}
+
+/// Column `from` of `table` as `to` in what is kept of its indexes and
+/// constraints.
+fn in_texts(database: &Arc<Database>, table: String, from: String, to: String, tx: Option<TxId>) -> Boxed<'_, Result<(), String>> {
+    Box::pin(async move {
+        for stored in all(database, tx).await {
+            let (Target::IndexForm { table: of, .. } | Target::Unenforced { table: of, .. }) = &stored.target else { continue };
+            if !of.eq_ignore_ascii_case(&table) {
+                continue;
+            }
+            // (What a foreign key refers to is another table's.)
+            let own = stored.body.find(" REFERENCES ").filter(|_| stored.body.starts_with("FOREIGN KEY ")).unwrap_or(stored.body.len());
+            let (own, others) = stored.body.split_at(own);
+            if let Some(body) = crate::core::rql::declared_indexes::with_column(own, &from, &to).map(|own| format!("{own}{others}")) {
+                delete_row(database, &stored.target, tx).await?;
+                insert_row(database, &stored.target, &body, tx).await?;
+            }
+        }
+        Ok(())
     })
 }
 

@@ -3487,7 +3487,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         // `pg_get_expr(adbin, relid)`: a stored expression is its text here.
         PgGetExpr => text_value(s(0)),
-        PgEncodingToChar => text_value(if int_of(&args[0], "the encoding")? == 6 { "UTF8" } else { "" }.to_string()),
+        PgEncodingToChar => text_value(more::encoding_name(int_of(&args[0], "the encoding")?).to_string()),
         Description => Value::Null,
         RelationIsPublishable => data(vec![crate::core::rql::catalog_model::relation_is_publishable(int_of(&args[0], "the relation's oid")?) as u8], DbType::BOOL),
         RelationIsUpdatable => {

@@ -2383,7 +2383,8 @@ impl<'a> Pass<'a> {
                         _ => refused(wire_types::no_such_call(&name, &types))?,
                     }
                 }
-                prim.ty = wire_types::of_call(&name, &types);
+                let nothing = || (self.table)(&format!("{}{} {name}", wire_types::A_VOID, types.len())).and_then(|found| found.first()?.1);
+                prim.ty = wire_types::of_call(&name, &types).or_else(nothing);
             }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
             "max" | "min" | "greatest" | "least" => {

@@ -446,6 +446,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 };
             let col_def = col_def_owned.as_str();
+            let computed_too = identity.is_some() && crate::core::rql::generated::split_clause(col_def).1.is_some();
 
             // The DEFAULT clause is taken out before the type and constraints
             // are read, so its expression cannot be mistaken for either.
@@ -651,7 +652,11 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
 
             if identity.is_some() {
                 // PostgreSQL's checks, in its words.
-                let refusal = if default_expression.is_some() {
+                let refusal = if computed_too {
+                    Some(format!(
+                        "both identity and generation expression specified for column \"{name}\" of table \"{table_name}\""
+                    ))
+                } else if default_expression.is_some() {
                     Some(format!(
                         "both default and identity specified for column \"{name}\" of table \"{table_name}\""
                     ))

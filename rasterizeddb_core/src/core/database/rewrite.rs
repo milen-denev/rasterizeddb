@@ -396,7 +396,7 @@ impl Database {
         let columns = std::mem::take(&mut create.columns);
         let seed = self.seed_of(&create.table_name).await;
         let mut table =
-            Table::new_with_constraints_sized(&create.table_name, seed, columns, &create.unique_columns, &own_scale)
+            Table::new_with_constraints_sized(&create.table_name, seed, columns, &create.unique_columns, &own_scale, true)
                 .await;
         // Its schema or a field record could not be written: the table holds
         // an empty schema, and going on wrote the rows under none of their

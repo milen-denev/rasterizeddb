@@ -2779,6 +2779,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             let close = matching_paren(text, open)
                 .ok_or_else(|| format!("unterminated call in '{}'", text))?;
             if close + 1 != text.len() {
+                let after = text[close + 1..].trim_start();
+                let word = after.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
+                if word.eq_ignore_ascii_case("OVER") && is_function(name)
+                {
+                    return Err(format!(
+                        "42809: OVER specified, but {} is not a window function nor an aggregate function",
+                        name.to_ascii_lowercase()
+                    ));
+                }
                 return Err(format!("trailing text after '{}'", &text[..close + 1]));
             }
             let args_text = &text[open + 1..close];

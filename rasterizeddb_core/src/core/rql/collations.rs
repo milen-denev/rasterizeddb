@@ -81,7 +81,7 @@ fn syntax(text: &str) -> Refusal {
 }
 
 /// `text` past the keyword `word`, when it begins with it.
-fn past<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+pub(super) fn past<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let t = text.trim_start();
     let head = t.get(..word.len())?;
     let ends = t.as_bytes().get(word.len()).is_none_or(|b| !is_identifier_byte(*b));
@@ -442,7 +442,7 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
 pub(crate) struct Given {
     table: String,
     /// Each column it makes or gives a collation, and the client's own one it
-    /// names.
+    /// names, or PostgreSQL's `"C"`.
     columns: Vec<(String, Option<String>)>,
     /// The tables a `LIKE` takes columns from.
     like: Vec<String>,
@@ -450,7 +450,9 @@ pub(crate) struct Given {
 
 /// The cheap first test of [`given`]: every statement passes it.
 pub(crate) fn may_give(database: &Database, sql: &str) -> bool {
-    if database.collations.loaded.load(Ordering::Acquire) && database.collations.is_empty() {
+    // (A `LIKE` takes what the other table's columns were given.)
+    let none = database.collations.loaded.load(Ordering::Acquire) && database.collations.is_empty();
+    if none && !contains_ignore_ascii_case(sql, b"collate") && !contains_ignore_ascii_case(sql, b"like") {
         return false;
     }
     let text = crate::core::sql_scan::after_leading_comments(sql);
@@ -466,7 +468,8 @@ pub(crate) async fn given(database: &Arc<Database>, sql: &str) -> Option<Given> 
     let has_column = |table: &str, column: &str| {
         database.schema_view(table).is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
     };
-    let own = |name: &str| !built_in(name) && database.collations.contains(name);
+    // `"C"` is how a text is ordered without it: kept to be shown.
+    let own = |name: &str| matches!(name, "C" | "POSIX") || !built_in(name) && database.collations.contains(name);
     let given = given_by(sql, &|table| database.schema_view(table).is_some(), &has_column, &own)?;
     (!given.columns.is_empty() || !given.like.is_empty()).then_some(given)
 }

@@ -47,6 +47,13 @@ pub fn shown(name: &str, generated: &[GeneratedColumn]) -> String {
     name.to_string()
 }
 
+/// `expression` as an index's list of keys has it: a call bare, any other in
+/// parentheses of its own, without which it is no key.
+pub(crate) fn as_key(expression: &str) -> String {
+    let own = crate::core::sql_scan::in_own_parentheses(expression);
+    if own.starts_with('(') { format!("({own})") } else { own }
+}
+
 /// A message naming key columns, each expression's column as the expression
 /// it holds.
 pub fn shown_in(message: &str, generated: &[GeneratedColumn]) -> String {

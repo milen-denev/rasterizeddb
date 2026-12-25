@@ -81,10 +81,7 @@ impl UserTypes {
         UserTypes {
             enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
             domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
-            collated: match collations.is_empty() {
-                true => Vec::new(),
-                false => crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
-            },
+            collated: crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
             collations,
         }
     }
@@ -165,6 +162,76 @@ impl UserTypes {
         let text = |cast: &str| matches!(cast.trim().to_ascii_lowercase().as_str(), "text" | "text[]");
         (casts.next()?.trim().is_empty() && casts.next().is_some_and(text) && casts.all(text))
             .then(|| format!("{}::{}{array}", &written[..end], user_types::display_name(&e.name)))
+    }
+
+    /// A domain's default, as [`Self::constant_shown`] prints one.
+    pub(crate) fn domain_default(&self, d: &Domain) -> Option<String> {
+        let written = d.default.as_ref()?;
+        Some(self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone()))
+    }
+
+    /// The default `written` of a column of the type `oid` as PostgreSQL's
+    /// deparser prints a constant: a string with the column's type, which a
+    /// dump and an ORM's scaffolding read it by. `None` for any other
+    /// expression, which is shown as it was written.
+    pub(crate) fn constant_shown(&self, written: &str, oid: i64) -> Option<String> {
+        let text = crate::core::rql::column_default::peel_enclosing_parens(written);
+        let oid = self.domain(oid).map_or(oid, |d| self.base_of(d).0);
+        if crate::core::rql::expr::is_one_literal(text) {
+            let inner = &text[1..text.len() - 1];
+            // Bare are an `integer` and a `numeric` with a point; a number of
+            // another type is quoted, for without it it reads as one of those.
+            let digits = inner.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            if digits && matches!((oid, inner.contains('.')), (23, false) | (1700, true)) && inner.parse::<f64>().is_ok() {
+                let number = inner.parse::<i32>().map_or_else(|_| inner.to_string(), |n| n.to_string());
+                return Some(if number.starts_with('.') { format!("0{number}") } else { number });
+            }
+            if oid == 16 {
+                match inner.trim().to_ascii_lowercase().as_str() {
+                    "t" | "true" => return Some("true".to_string()),
+                    "f" | "false" => return Some("false".to_string()),
+                    _ => {}
+                }
+            }
+            let ty = match oid {
+                // `character` and `bit` alone are of one character or bit.
+                1042 => "bpchar".to_string(),
+                1560 => "\"bit\"".to_string(),
+                _ => self.display(oid).or_else(|| type_display(oid))?,
+            };
+            return Some(format!("{text}::{ty}"));
+        }
+        let whole_part;
+        let (sign, unsigned) = text.strip_prefix('-').map_or(("", text), |rest| ("-", rest));
+        let text = match unsigned.strip_prefix('.') {
+            Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                whole_part = format!("{sign}0{unsigned}");
+                whole_part.as_str()
+            }
+            _ => text,
+        };
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.starts_with(|c: char| c.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            let negative = digits.len() < text.len();
+            let whole = !digits.contains('.');
+            // A leading zero is dropped, as the number is what is kept.
+            let number = if whole { text.parse::<i128>().ok()?.to_string() } else { text.to_string() };
+            let ty = match number.parse::<i64>() {
+                _ if !whole => "numeric",
+                Ok(n) if i32::try_from(n).is_ok() => "integer",
+                Ok(_) => "bigint",
+                Err(_) => "numeric",
+            };
+            let bare = !negative && (ty == "integer" || !whole);
+            return Some(if bare { number } else { format!("'{number}'::{ty}") });
+        }
+        let word = text.to_ascii_uppercase();
+        match word.as_str() {
+            "TRUE" | "FALSE" => Some(word.to_ascii_lowercase()),
+            "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "CURRENT_TIME" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_USER" | "SESSION_USER"
+            | "CURRENT_ROLE" => Some(word),
+            _ => None,
+        }
     }
 
     /// Gives each of a table's columns that is of an enum or a domain that
@@ -284,6 +351,11 @@ impl UserTypes {
 pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Column> {
     let mut columns = table_columns(schema);
     types.apply(schema, &mut columns);
+    for c in columns.iter_mut().filter(|c| c.generated.is_empty()) {
+        if let Some(shown) = c.default.as_deref().and_then(|d| types.constant_shown(d, c.type_oid)) {
+            c.default = Some(shown);
+        }
+    }
     columns
 }
 
@@ -345,7 +417,7 @@ pub(crate) async fn view_columns_in(
                     typmod: ty.pg_typmod() as i64,
                     len,
                     not_null: false,
-                    default: default.map(|(_, value)| value.clone()),
+                    default: default.map(|(_, value)| types.constant_shown(value, oid).unwrap_or_else(|| value.clone())),
                     identity: "",
                     generated: "",
                     collation,
@@ -528,6 +600,7 @@ pub(crate) struct ProcRow {
     pub volatility: char,
     /// `proconfig`: `Routine::settings`.
     pub settings: Vec<String>,
+    pub planning: crate::core::rql::functions::Planning,
 }
 
 /// What a parameter of `mode` is written with before its name: a function's
@@ -612,6 +685,25 @@ impl ProcRow {
         out
     }
 
+    /// `procost`.
+    pub(crate) fn cost(&self) -> String {
+        self.planning.cost.clone().unwrap_or_else(|| "100".to_string())
+    }
+
+    /// `prorows`: 0 for one that returns no set.
+    pub(crate) fn rows(&self) -> String {
+        match &self.planning.rows {
+            _ if !self.returns_set => "0".to_string(),
+            Some(rows) => rows.clone(),
+            None => "1000".to_string(),
+        }
+    }
+
+    /// `proparallel`.
+    pub(crate) fn parallel(&self) -> char {
+        self.planning.parallel.unwrap_or('u')
+    }
+
     /// `IMMUTABLE STRICT SECURITY DEFINER`: what is not the default.
     pub(crate) fn attributes(&self) -> String {
         let mut words = Vec::new();
@@ -620,13 +712,27 @@ impl ProcRow {
             's' => words.push("STABLE"),
             _ => {}
         }
+        match self.planning.parallel {
+            Some('s') => words.push("PARALLEL SAFE"),
+            Some('r') => words.push("PARALLEL RESTRICTED"),
+            _ => {}
+        }
         if self.strict {
             words.push("STRICT");
         }
         if self.definer {
             words.push("SECURITY DEFINER");
         }
-        words.join(" ")
+        if self.planning.leakproof {
+            words.push("LEAKPROOF");
+        }
+        let mut out = words.join(" ");
+        for (word, number) in [("COST", &self.planning.cost), ("ROWS", &self.planning.rows)] {
+            if let Some(number) = number {
+                out.push_str(&format!(" {word} {number}"));
+            }
+        }
+        out.trim_start().to_string()
     }
 }
 
@@ -770,6 +876,7 @@ pub(super) async fn procs(
                 strict: r.strict,
                 volatility: r.volatility,
                 settings: r.settings,
+                planning: r.planning,
             }
         })
         .collect()
@@ -854,7 +961,7 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
         if pretty { "" } else { schema },
         quote_ident(table),
         if t.row_level { "ROW" } else { "STATEMENT" },
-        if t.when.is_empty() { String::new() } else { format!(" WHEN (({}))", t.when) },
+        if t.when.is_empty() { String::new() } else { format!(" WHEN ({})", crate::core::sql_scan::in_own_parentheses(&t.when)) },
         trigger_action(t, qualified)
     )
 }

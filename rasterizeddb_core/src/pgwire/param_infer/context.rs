@@ -629,7 +629,7 @@ impl Context<'_> {
             "to_json" | "json_build_object" | "json_build_array" | "json_agg" | "json_object_agg" | "row_to_json" => JSON,
             "string_to_array" => TEXT_ARRAY,
             "array_append" | "array_remove" | "array_cat" | "array_replace" => argument(0)?,
-            _ => return None,
+            own => i32::try_from(self.database.functions.result_oid(own, items.len())?).ok()?,
         })
     }
 

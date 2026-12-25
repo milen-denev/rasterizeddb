@@ -67,6 +67,7 @@ const NUMERIC: i32 = 1700;
 const BIT: i32 = 1560;
 const VARBIT: i32 = 1562;
 const REFCURSOR: i32 = 1790;
+const VOID: i32 = 2278;
 
 /// The array types that matter here, each with its element's.
 const ARRAYS: &[(i32, i32)] = &[
@@ -759,6 +760,10 @@ fn of_enum(name: &str) -> Option<usize> {
 /// way to ask.
 pub(crate) const A_TYPE: &str = "\u{1}type ";
 
+/// The same before the number of arguments and the name of a call, where it
+/// is asked whether a function of the database's own returns `void`.
+pub(crate) const A_VOID: &str = "\u{1}void ";
+
 /// PostgreSQL's words for a `DISTINCT`, a `GROUP BY` or a `UNION` of a value
 /// of `ty`, when it is a `json` or an array of them.
 pub(crate) fn not_told_apart(ty: Option<usize>) -> Option<String> {
@@ -948,6 +953,8 @@ pub(crate) fn of_call(name: &str, types: &[Option<usize>]) -> Option<usize> {
         "to_regoper" => typed(REGOPER, -1),
         "to_regoperator" => typed(REGOPERATOR, -1),
         "to_regcollation" => typed(REGCOLLATION, -1),
+        "pg_sleep" | "pg_sleep_for" | "pg_sleep_until" | "pg_notify" | "pg_advisory_lock" | "pg_advisory_lock_shared"
+        | "pg_advisory_xact_lock" | "pg_advisory_xact_lock_shared" | "pg_advisory_unlock_all" => typed(VOID, -1),
         _ => None,
     }
 }
@@ -992,6 +999,7 @@ pub(crate) fn may_say_more<N>(database: &Database, sql: &str, fields: &[(N, DbTy
     let kept = || KEEP.iter().any(|word| contains_ignore_ascii_case(rest, word));
     (open(&[25, 1009, 1042, 1231, 1700, 1083, 1114, 1184, 1266]) && ((origins.is_none() && (has(b"from") || has(b"user"))) || kept()))
         || (open(&[20, 25]) && super::type_modifier::has_catalogue_columns())
+        || (open(&[25]) && (has(b"pg_sleep") || has(b"pg_notify") || has(b"pg_advisory_") || database.functions.some_void()))
         || (open(&[20, 23, 1007, 1016]) && (has(b"oid") || has(b"xid") || has(b"cid") || has(b"xmin") || has(b"pg_") || !views::names_no_view(database, sql)))
         || (open(&[20, 23]) && crate::pgwire::names_reg_types() && (has(b"reg") || super::type_modifier::has_reg_columns()))
 }
@@ -1108,7 +1116,7 @@ pub(crate) async fn cast_names<N: AsRef<str>>(database: &Arc<Database>, sql: &st
 fn accepted(own: &DbType, ty: (i32, i32)) -> Option<(i32, i32)> {
     let stands = match (own.pg_oid(), ty.0) {
         (25, CHAR | NAME | BPCHAR | VARCHAR | REFCURSOR) | (20 | 23, OID | XID | CID) => *own != DbType::U8,
-        (25, oid) if shows_a_name(oid) => *own != DbType::U8,
+        (25, oid) if shows_a_name(oid) || oid == VOID => *own != DbType::U8,
         // A statement of a body is given the oid, and reads whose it is.
         (20 | 23, oid) if shows_a_name(oid) => *own != DbType::U8 && crate::pgwire::names_reg_types(),
         (20, XID8) | (1016, 271) => true,
@@ -1128,7 +1136,7 @@ pub(crate) fn size(oid: i32, own: &DbType) -> i16 {
     match oid {
         CHAR => 1,
         NAME => 64,
-        OID | XID | CID => 4,
+        OID | XID | CID | VOID => 4,
         _ if shows_a_name(oid) => 4,
         _ => own.pg_type_size(),
     }
@@ -1231,6 +1239,11 @@ pub(crate) fn table(database: &Database, name: &str) -> Option<Columns> {
 fn relation(database: &Database, name: &str) -> Option<Columns> {
     if let Some(asked) = name.strip_prefix(A_TYPE) {
         return database.types.contains(asked).then(|| vec![(asked.to_string(), of_enum(asked))]);
+    }
+    if let Some(asked) = name.strip_prefix(A_VOID) {
+        let (arguments, called) = asked.split_once(' ')?;
+        let void = database.functions.is_void(called, arguments.parse().ok()?);
+        return void.then(|| vec![(called.to_string(), typed(VOID, -1))]);
     }
     // The one is the other here (`sql_scan::keyword_spellings`).
     let name = if name == "pg_stat_all_tables" { "pg_stat_user_tables" } else { name };

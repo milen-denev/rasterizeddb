@@ -398,7 +398,53 @@ pub static MORE: &[More] = &[
         Ok(float_value(x.log2()))
     }),
     f("ENDS_WITH", (2, 2), bool_, |a| Ok(bool_value(text_of(&a[0]).ends_with(&text_of(&a[1]))))),
+    f("GETDATABASEENCODING", (0, 0), text_, |_| Ok(text_value("UTF8".to_string()))),
+    f("PG_CLIENT_ENCODING", (0, 0), text_, |_| Ok(text_value("UTF8".to_string()))),
+    f("PG_CHAR_TO_ENCODING", (1, 1), i32_, |a| Ok(i32_value(encoding_number(&text_of(&a[0]))))),
 ];
+
+/// The encodings' names, each at its number.
+const ENCODINGS: [&str; 42] = [
+    "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL", "LATIN1", "LATIN2", "LATIN3",
+    "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R",
+    "WIN1251", "WIN1252", "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250", "WIN1253", "WIN1254", "WIN1255",
+    "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
+];
+
+/// `pg_encoding_to_char`: empty for a number that is none's.
+pub(super) fn encoding_name(number: i64) -> &'static str {
+    usize::try_from(number).ok().and_then(|n| ENCODINGS.get(n)).copied().unwrap_or("")
+}
+
+/// `pg_char_to_encoding`: -1 for a name that is none's. As PostgreSQL reads
+/// one, only its letters and digits count.
+fn encoding_number(name: &str) -> i32 {
+    let plain = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let mut asked = plain(name);
+    if let Some(page) = asked.strip_prefix("windows") {
+        asked = format!("win{page}");
+    }
+    let known = match asked.as_str() {
+        "unicode" => "utf8",
+        "iso88591" => "latin1",
+        "iso88592" => "latin2",
+        "iso88593" => "latin3",
+        "iso88594" => "latin4",
+        "iso88599" => "latin5",
+        "iso885910" => "latin6",
+        "iso885913" => "latin7",
+        "iso885914" => "latin8",
+        "iso885915" => "latin9",
+        "iso885916" => "latin10",
+        "koi8" => "koi8r",
+        "abc" | "tcvn" | "tcvn5712" | "vscii" => "win1258",
+        "alt" => "win866",
+        "win" => "win1251",
+        "mskanji" | "shiftjis" => "sjis",
+        other => other,
+    };
+    ENCODINGS.iter().position(|e| plain(e) == known).map_or(-1, |at| at as i32)
+}
 
 /// The entry `upper` names, called with `n` arguments: `Some(Err(()))` for
 /// one that takes another number of them.

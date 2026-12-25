@@ -96,6 +96,88 @@ pub struct Declared {
     pub ty: String,
 }
 
+/// What PostgreSQL plans a call by. Nothing here reads it: it is kept for the
+/// catalogues and a dump. A number is as `real` prints it, and `None` is the
+/// default (100 for a call, 1000 for the rows of a set).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Planning {
+    pub cost: Option<String>,
+    pub rows: Option<String>,
+    /// `s` safe, `r` restricted; unsafe when it is neither.
+    pub parallel: Option<char>,
+    pub leakproof: bool,
+}
+
+impl Planning {
+    /// Takes the clause `word`, in capitals, with its `value`.
+    pub(crate) fn set(&mut self, word: &str, value: &str) -> Result<(), Refusal> {
+        match word {
+            "PARALLEL" => {
+                self.parallel = match value.to_ascii_lowercase().as_str() {
+                    "safe" => Some('s'),
+                    "restricted" => Some('r'),
+                    "unsafe" => None,
+                    _ => return Err(("22023", "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE".to_string())),
+                };
+            }
+            "COST" | "ROWS" => {
+                let number = value.parse::<f32>().ok().filter(|n| n.is_finite());
+                let number = number.ok_or_else(|| ("42601", format!("syntax error at or near \"{value}\"")))?;
+                if number <= 0.0 {
+                    return Err(("22023", format!("{word} must be positive")));
+                }
+                let (kept, default) = if word == "COST" { (&mut self.cost, 100.0) } else { (&mut self.rows, 1000.0) };
+                *kept = (number != default).then(|| number.to_string());
+            }
+            _ => self.leakproof = value != "NOT",
+        }
+        Ok(())
+    }
+
+    /// As [`Routine::kind_code`] keeps it: in capitals, for the attributes
+    /// before it are found by their letter.
+    fn code(&self) -> String {
+        let mut code = String::new();
+        for (letter, number) in [('C', &self.cost), ('R', &self.rows)] {
+            if let Some(number) = number {
+                code.push(letter);
+                code.push_str(number);
+            }
+        }
+        if let Some(parallel) = self.parallel {
+            code.push('P');
+            code.push(parallel.to_ascii_uppercase());
+        }
+        if self.leakproof {
+            code.push('L');
+        }
+        code
+    }
+
+    fn read(attributes: &str) -> Planning {
+        let mut planning = Planning::default();
+        let mut rest = attributes;
+        while let Some(letter) = rest.chars().next() {
+            rest = &rest[letter.len_utf8()..];
+            let number = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').len();
+            match letter {
+                'C' => planning.cost = Some(rest[..number].to_string()),
+                'R' => planning.rows = Some(rest[..number].to_string()),
+                'P' => {
+                    planning.parallel = rest.chars().next().map(|c| c.to_ascii_lowercase());
+                    rest = rest.get(1..).unwrap_or_default();
+                }
+                'L' => planning.leakproof = true,
+                _ => {}
+            }
+            if matches!(letter, 'C' | 'R') {
+                rest = &rest[number..];
+            }
+        }
+        planning
+    }
+}
+
 /// A stored routine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routine {
@@ -137,6 +219,7 @@ pub struct Routine {
     /// (`rql::routine_settings`); of a statement just read, a name alone for
     /// `FROM CURRENT`.
     pub settings: Vec<String>,
+    pub planning: Planning,
 }
 
 impl Routine {
@@ -237,7 +320,8 @@ impl Routine {
 
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
-    /// default, then after a `~` what is around the body ([`spaces_code`]),
+    /// default, and what it is planned by ([`Planning::code`]), then after a
+    /// `~` what is around the body ([`spaces_code`]),
     /// then after a `#` the parameters' modes, `n` for in, when one
     /// is not `IN`. A row written before the attributes were kept reads as a
     /// plain `f` or `p`, and a release from before them reads these as it
@@ -252,6 +336,7 @@ impl Routine {
             's' => code.push('t'),
             _ => {}
         }
+        code.push_str(&self.planning.code());
         let (before, after) = &self.around;
         if !(before.is_empty() && after.is_empty()) && before.len() + after.len() <= MOST_AROUND {
             code.push_str(&format!("~{}|{}", spaces_code(before), spaces_code(after)));
@@ -394,6 +479,8 @@ pub struct FunctionRegistry {
     /// The parameters of the routines of a name, for the types of those a
     /// client's statement gives as `$n`.
     parameters: dashmap::DashMap<String, Vec<CallParameters>>,
+    /// Whether one that returns `void` was among them.
+    void: std::sync::atomic::AtomicBool,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -411,15 +498,26 @@ struct CallParameters {
     each: Vec<(String, i64)>,
     left_out: usize,
     variadic: bool,
+    /// The oid of the one value it gives, 0 for a row, none or an unknown
+    /// type.
+    result: i64,
+    /// Whether it returns `void`.
+    void: bool,
 }
 
 impl CallParameters {
     fn of(routine: &Routine) -> Self {
         let oid = |ty: &String| crate::core::rql::catalog_model::type_oid_by_name(&base_type(&routine.types, ty));
+        let void = routine.return_type.trim().eq_ignore_ascii_case("void");
         CallParameters {
+            void,
             each: routine.arg_names.iter().cloned().zip(routine.arg_types.iter().map(oid)).collect(),
             left_out: routine.left_out(),
             variadic: routine.variadic,
+            result: match routine.kind {
+                RoutineKind::Function if !void => oid(&routine.return_type),
+                _ => 0,
+            },
         }
     }
 }
@@ -433,6 +531,9 @@ impl FunctionRegistry {
         }
         // (A routine is its name and the number of its parameters.)
         let given = CallParameters::of(routine);
+        if given.void {
+            self.void.store(true, Ordering::Relaxed);
+        }
         let mut parameters = self.parameters.entry(routine.name.clone()).or_default();
         parameters.retain(|p| p.each.len() != given.each.len());
         parameters.push(given);
@@ -482,6 +583,27 @@ impl FunctionRegistry {
             found = Some(oid);
         }
         found
+    }
+
+    /// The type of what a call of `name` with `args` arguments gives, as
+    /// [`Self::argument_oid`] knows theirs.
+    pub(crate) fn result_oid(&self, name: &str, args: usize) -> Option<i64> {
+        let routines = self.parameters.get(name)?;
+        let called = |p: &&CallParameters| args + p.left_out >= p.each.len() && (args <= p.each.len() || p.variadic);
+        let mut results = routines.iter().filter(called).map(|p| p.result);
+        let first = results.next().filter(|oid| *oid != 0)?;
+        results.all(|oid| oid == first).then_some(first)
+    }
+
+    /// Whether a call of `name` with `args` arguments returns `void`.
+    pub(crate) fn is_void(&self, name: &str, args: usize) -> bool {
+        let of = |p: &CallParameters| p.void && args + p.left_out >= p.each.len() && (args <= p.each.len() || p.variadic);
+        self.parameters.get(name).is_some_and(|routines| routines.iter().any(of))
+    }
+
+    /// Whether any function returned `void` when they were read last.
+    pub(crate) fn some_void(&self) -> bool {
+        self.void.load(Ordering::Relaxed)
     }
 
     /// Notes a write of the catalogue by `tx`, or by a transaction of its
@@ -980,6 +1102,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let mut security_definer = false;
     let mut strict = false;
     let mut volatility = 'v';
+    let (mut planning, mut rows_given) = (Planning::default(), false);
     let mut language: Option<String> = None;
     let mut body: Option<String> = None;
     let mut settings: Vec<String> = Vec::new();
@@ -1008,7 +1131,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                     }
                     // The type runs to the next clause keyword.
                     let upper = tail.to_ascii_uppercase();
-                    let end = [" LANGUAGE ", " AS ", " IMMUTABLE", " STABLE", " VOLATILE", " STRICT", " RETURN ", " BEGIN ", " SECURITY ", " COST ", " PARALLEL ", " CALLED ", " LEAKPROOF", " SET ", " RETURNS NULL"]
+                    let end = [" LANGUAGE ", " AS ", " IMMUTABLE", " STABLE", " VOLATILE", " STRICT", " RETURN ", " BEGIN ", " SECURITY ", " COST ", " ROWS ", " PARALLEL ", " CALLED ", " LEAKPROOF", " NOT LEAKPROOF", " SET ", " RETURNS NULL"]
                         .iter()
                         .filter_map(|k| upper.find(k))
                         .min()
@@ -1060,7 +1183,10 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
                 strict = true;
                 tail = tail[word_end..].trim_start();
             }
-            "LEAKPROOF" => tail = tail[word_end..].trim_start(),
+            "LEAKPROOF" => {
+                planning.leakproof = true;
+                tail = tail[word_end..].trim_start();
+            }
             "NOT" if upper.starts_with("NOT LEAKPROOF") => tail = tail["NOT LEAKPROOF".len()..].trim_start(),
             "CALLED" if upper.starts_with("CALLED ON NULL INPUT") => {
                 strict = false;
@@ -1074,6 +1200,11 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
             "PARALLEL" | "COST" | "ROWS" => {
                 let after = tail[word_end..].trim_start();
                 let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                if kind == RoutineKind::Procedure {
+                    return Err(("42P13", "invalid attribute in procedure definition".to_string()));
+                }
+                planning.set(word, &after[..end])?;
+                rows_given |= word == "ROWS";
                 tail = after[end..].trim_start();
             }
             "WINDOW" => return Err(("0A000", "window functions defined by CREATE FUNCTION are not supported".to_string())),
@@ -1104,6 +1235,9 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
+    }
+    if rows_given && !returns_set {
+        return Err(("22023", "ROWS is not applicable when function does not return a set".to_string()));
     }
     // (A JavaScript function's result is rounded to what it declares.)
     let (mut arg_types, return_type) = match language == crate::core::js::LANGUAGE {
@@ -1144,6 +1278,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         volatility,
         types: std::sync::Arc::default(),
         settings,
+        planning,
     };
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
@@ -1283,6 +1418,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 language,
                 types: std::sync::Arc::default(),
                 settings: settings.collect(),
+                planning: Planning::read(attributes),
             };
             routine.read_more();
             routine
@@ -2159,7 +2295,7 @@ impl RunCall {
                 _ => "NULL".to_string(),
             };
             let value = match json {
-                _ if ty == "void" => "NULL".to_string(),
+                _ if ty == "void" => "CAST(NULL AS text)".to_string(),
                 Some(_) => returned_as(&self.routine, &value, ty)?,
                 None => cast_as(&self.routine, &value, ty)?,
             };
@@ -2916,7 +3052,7 @@ async fn described_rows(database: &Arc<Database>, sql: &str) -> Option<String> {
             continue;
         }
         let mut value = match call.routine.return_type.eq_ignore_ascii_case("void") {
-            true => "NULL".to_string(),
+            true => "CAST(NULL AS text)".to_string(),
             false => format!("CAST(NULL AS {})", call.routine.return_type),
         };
         if call.bare {
@@ -3224,6 +3360,12 @@ fn call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, fro
     call_text_of(routine, None, args, in_from, alias, from)
 }
 
+/// A `void` function's NULL: the call is computed and its value is not given.
+/// ([`super::stored_calls`] knows the words.)
+fn nothing_of(call: &str) -> String {
+    format!("(CASE WHEN ({call}) IS NULL THEN CAST(NULL AS text) END)")
+}
+
 /// What a call of `routine` with `args` is written as in a statement, its
 /// body being `body` when that is given.
 fn call_text_of(
@@ -3242,6 +3384,13 @@ fn call_text_of(
     }
     if routine.language == crate::core::js::LANGUAGE {
         return js_call_text(routine, args, in_from, alias, from);
+    }
+    if in_from && routine.return_type == "void" && !routine.returns_set {
+        // One row of nothing, whatever the body's query gives.
+        let value = call_text_of(routine, body, args, false, "", from)?;
+        let quoted = crate::core::rql::views::quote_ident;
+        let one = format!("(SELECT {value} AS {})", quoted(from.value.as_deref().unwrap_or(&routine.name)));
+        return Ok(if alias.is_empty() { one } else { format!("{one} AS {}", quoted(alias)) });
     }
     let body = match body {
         Some(body) => body,
@@ -3295,7 +3444,7 @@ fn call_text_of(
         if sorted { format!("{body} LIMIT 1") } else { body }
     };
     if routine.return_type == "void" {
-        return Ok(format!("(({value}) IS NULL AND NULL)"));
+        return Ok(nothing_of(&value));
     }
     let value = cast_as(routine, &value, &routine.return_type)?;
     Ok(match maybe_null {
@@ -3485,7 +3634,7 @@ fn js_value(routine: &Routine, args: &[String]) -> Result<String, Refusal> {
     }
     let call = js_call(routine, args, None)?;
     if routine.return_type == "void" {
-        return Ok(format!("(({call}) IS NULL AND NULL)"));
+        return Ok(nothing_of(&call));
     }
     cast_as(routine, &call, &routine.return_type)
 }
@@ -4240,8 +4389,24 @@ fn called(kind: RoutineKind, name: &str, found: &[Routine], args: &[String], var
     match fits.pop() {
         Some(fit) if fits.is_empty() => Ok((fit.routine.clone(), fit.args)),
         Some(_) => Err(("42725", format!("{} {name}({}) is not unique", kind.noun(), types()))),
-        None => Err(("42883", format!("{} {name}({}) does not exist", kind.noun(), types()))),
+        None => {
+            let other = found.iter().filter(|r| r.kind != kind).any(|r| matches!(fitted(r, &by_place, &by_name, variadic), Ok(Some(_))));
+            Err(match (other, kind) {
+                (true, RoutineKind::Procedure) => ("42809", format!("{name}({}) is not a procedure (HINT: To call a function, use SELECT.)", types())),
+                _ => ("42883", format!("{} {name}({}) does not exist", kind.noun(), types())),
+            })
+        }
     }
+}
+
+/// PostgreSQL's refusal (42809) in place of `message`, that a function called
+/// does not exist, where it is a procedure of the name.
+pub async fn procedure_as_function(database: &Arc<Database>, message: &str, tx: Option<TxId>) -> Option<String> {
+    let call = message.strip_prefix("function ")?.strip_suffix(" does not exist").filter(|call| call.ends_with(')'))?;
+    let name = call.split('(').next()?;
+    let found = load(database, Some(name), tx).await.ok()?;
+    (!found.is_empty() && found.iter().all(|r| r.kind == RoutineKind::Procedure))
+        .then(|| format!("{call} is a procedure (HINT: To call a procedure, use CALL.)"))
 }
 
 /// The query a `CALL` of a procedure with `OUT` or `INOUT` parameters is
@@ -4317,6 +4482,20 @@ mod tests {
         assert_eq!(f.table_columns().unwrap().unwrap(), [("a".to_string(), "bpchar".to_string()), ("b".to_string(), "numeric".to_string())]);
         let js = create("CREATE FUNCTION f(a int) RETURNS numeric(12,2) LANGUAGE javascript AS 'return a'");
         assert_eq!(js.return_type, "numeric(12,2)");
+    }
+
+    #[test]
+    fn what_a_call_is_planned_by_is_kept() {
+        let mut planning = Planning::default();
+        for (word, value) in [("COST", "0.5"), ("ROWS", "7"), ("PARALLEL", "Restricted"), ("LEAKPROOF", "")] {
+            planning.set(word, value).unwrap();
+        }
+        assert_eq!(planning.code(), "C0.5R7PRL");
+        assert_eq!(Planning::read(&format!("si{}", planning.code())), planning);
+        planning.set("COST", "100").unwrap();
+        planning.set("LEAKPROOF", "NOT").unwrap();
+        assert_eq!(planning.code(), "R7PR");
+        assert_eq!(planning.set("ROWS", "0").unwrap_err().0, "22023");
     }
 
     #[test]
