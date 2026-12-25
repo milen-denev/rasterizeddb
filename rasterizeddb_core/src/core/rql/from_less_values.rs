@@ -60,16 +60,32 @@ const OPERATORS: [char; 16] = ['=', '<', '>', '!', '+', '-', '/', '%', '|', '&',
 const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
 
 /// Words that name no column though they are not keywords above.
-const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA", "SYSTEM_USER", "LIKE_REGEX", "OVERLAPS"];
+pub(super) const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA", "SYSTEM_USER", "LIKE_REGEX", "OVERLAPS"];
 
 /// `sql` with its subqueries of this kind as the values they are; `None`
 /// where it has none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
+    // (A routine's body is read where it is called, its parameters known.)
+    if defines_a_routine(sql) {
+        return None;
+    }
     let own = |name: &str| database.functions.may_hold(name);
     match folds_over_one_row(sql, None) {
         Some(text) => Some(rewrite(&text, &own, Aggregates::Kept).unwrap_or(text)),
         None => rewrite(sql, &own, Aggregates::Kept),
     }
+}
+
+/// Whether `sql` is a `CREATE [OR REPLACE] FUNCTION | PROCEDURE`. A name in the
+/// body it may hold (`BEGIN ATOMIC …`) can be a parameter's.
+pub(super) fn defines_a_routine(sql: &str) -> bool {
+    let mut words = sql.split_ascii_whitespace();
+    let mut next_is = |any: &[&str]| words.next().is_some_and(|word| any.iter().any(|w| word.eq_ignore_ascii_case(w)));
+    next_is(&["CREATE"])
+        && (next_is(&["FUNCTION", "PROCEDURE"])
+            || sql.split_ascii_whitespace().nth(1).is_some_and(|word| word.eq_ignore_ascii_case("OR"))
+                && next_is(&["REPLACE"])
+                && next_is(&["FUNCTION", "PROCEDURE"]))
 }
 
 /// The body of a function that is put in place of its call, with the relation
@@ -416,6 +432,10 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool, aggregates: A
     }
     // An aggregate of columns around it is of the query those are in.
     if aggregates == Aggregates::Placed {
+        // (One of no column in the condition is the subquery's own, and refused.)
+        if let Some(condition) = condition {
+            whole |= more_than_a_value(condition, own)?.0;
+        }
         // (Elsewhere it may not stand: `outer_aggregates` says so.)
         let stands = clause_around(t, open).is_some_and(|c| t.is_any(c, &["SELECT", "HAVING", "ORDER"]));
         if !folds_around || whole || !stands || !rows_around(t, open) {
@@ -657,8 +677,8 @@ fn names_a_column(t: &Text<'_>, lo: usize, hi: usize) -> bool {
     outside_subqueries(t).into_iter().filter(|i| (lo..hi).contains(i)).any(|i| {
         let after = t.kind(i + 1);
         let before = |n: usize| i.checked_sub(n);
-        // A type, the last part of a longer name, a call.
-        if before(1).is_some_and(|p| t.kind(p) == Some(Kind::Dot) || t.is(p, "AS") || t.text(p) == ":" && p > 0 && t.text(p - 1) == ":")
+        // A type, a collation, the last part of a longer name, a call.
+        if before(1).is_some_and(|p| t.kind(p) == Some(Kind::Dot) || t.is_any(p, &["AS", "COLLATE"]) || t.text(p) == ":" && p > 0 && t.text(p - 1) == ":")
             || t.paren(i + 1)
         {
             return false;
@@ -743,14 +763,28 @@ mod tests {
             "SELECT (SELECT sum(t.a)) FROM t",
             "SELECT (SELECT sum(1) FILTER (WHERE t.a > 1)) FROM t",
             "SELECT (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.a)) FROM t",
+            "SELECT (SELECT max(t.a COLLATE \"C\")) FROM t",
         ] {
             assert_eq!(folds_over_one_row(sql, None), None, "{sql}");
         }
         for (sql, expected) in [
             ("SELECT (SELECT sum(1)) FROM t", format!("SELECT (SELECT sum(1){ROW}) FROM t")),
             ("SELECT (SELECT sum(t.a) OVER ()) FROM t", format!("SELECT (SELECT sum(t.a) OVER (){ROW}) FROM t")),
+            (
+                "SELECT (SELECT string_agg('a', ',' ORDER BY 'x' COLLATE \"C\")) FROM t",
+                format!("SELECT (SELECT string_agg('a', ',' ORDER BY 'x' COLLATE \"C\"){ROW}) FROM t"),
+            ),
         ] {
             assert_eq!(folds_over_one_row(sql, None).as_deref(), Some(expected.as_str()), "{sql}");
+        }
+        assert_eq!(folds_as_values("SELECT (SELECT sum(t.a) WHERE count(*) > 1) FROM t", &|_| false), None);
+        for (sql, defines) in [
+            ("create or replace function f(x int) returns bigint begin atomic select (select sum(x)) from t; end", true),
+            ("CREATE PROCEDURE p() LANGUAGE sql AS ''", true),
+            ("CREATE VIEW function AS SELECT 1", false),
+            ("SELECT 1", false),
+        ] {
+            assert_eq!(defines_a_routine(sql), defines, "{sql}");
         }
         // A body's names are its parameters.
         let parameters = ["x".to_string()];

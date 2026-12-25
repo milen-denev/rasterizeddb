@@ -41,7 +41,9 @@ pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>, own: &dyn Fn(&str) -
     // A bare name is qualified where it is an outer column's.
     let mut text = super::outer_columns::qualify(sql, columns_of).unwrap_or_else(|| sql.to_string());
     let mut changed = false;
-    if let Some(inlined) = super::from_less_values::folds_as_values(&text, own) {
+    if !super::from_less_values::defines_a_routine(sql)
+        && let Some(inlined) = super::from_less_values::folds_as_values(&text, own)
+    {
         text = inlined;
         changed = true;
     }
@@ -223,6 +225,10 @@ impl<'a> Read<'a> {
             })
             .is_some()
         };
+        // (Of a routine's body it may be a parameter.)
+        if super::from_less_values::defines_a_routine(self.sql) {
+            return None;
+        }
         let mut own = query.clone();
         while !reads_rows(&own) {
             let (around, open) = self.outside(&own)?;
@@ -624,6 +630,13 @@ fn qualifiers<'a>(toks: &[Tok<'a>], range: std::ops::Range<usize>) -> Option<Vec
         if is_kw(&toks[i], "SELECT") {
             return None;
         }
+        if names_no_column(toks, i) {
+            i += 1;
+            while i + 1 < range.end && toks[i] == Tok::Punct('.') {
+                i += 2;
+            }
+            continue;
+        }
         let next = toks.get(i + 1).filter(|_| i + 1 < range.end);
         if next == Some(&Tok::Punct('.')) {
             // `a.b`; of `s.a.b` the table is not told here.
@@ -645,6 +658,13 @@ fn qualifiers<'a>(toks: &[Tok<'a>], range: std::ops::Range<usize>) -> Option<Vec
     Some(found)
 }
 
+/// Whether the word `toks[i]` begins the name of a type (`a::mood`, `CAST(a AS
+/// mood)`) or of a collation.
+fn names_no_column(toks: &[Tok<'_>], i: usize) -> bool {
+    let Some(before) = i.checked_sub(1).map(|p| &toks[p]) else { return false };
+    is_kw(before, "AS") || is_kw(before, "COLLATE") || *before == Tok::Punct(':') && i > 1 && toks[i - 2] == Tok::Punct(':')
+}
+
 /// Whether `toks[range]`, a call's arguments and what is read with them, names
 /// a column without its table outside a query of its own.
 fn reads_a_bare_name(toks: &[Tok<'_>], range: Range<usize>) -> bool {
@@ -660,12 +680,13 @@ fn reads_a_bare_name(toks: &[Tok<'_>], range: Range<usize>) -> bool {
             i += 1;
             continue;
         };
-        let before = i.checked_sub(1).map(|p| &toks[p]);
         let after = toks.get(i + 1);
-        // (A type, `CAST(a AS mood)` and `a::mood`; a call; `date '…'`.)
-        let named = !before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':')) || is_kw(t, "AS"))
+        // (The last part of a longer name; a call; `date '…'`.)
+        let named = !names_no_column(toks, i)
+            && !(i > 0 && toks[i - 1] == Tok::Punct('.'))
             && !matches!(after, Some(Tok::Punct('(' | '.') | Tok::Other));
-        if named && (*quoted || !KEYWORDS.iter().any(|k| text.eq_ignore_ascii_case(k))) {
+        let word = || KEYWORDS.iter().chain(super::from_less_values::NO_COLUMN).any(|k| text.eq_ignore_ascii_case(k));
+        if named && (*quoted || !word()) {
             return true;
         }
         i += 1;
@@ -958,6 +979,8 @@ mod tests {
             "SELECT (SELECT count(t.n)) FROM t",
             "SELECT (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.id) FROM u) FROM t",
             "SELECT (SELECT count(*) FILTER (WHERE t.id > 1)) FROM t",
+            "SELECT (SELECT max(t.n COLLATE \"C\") FROM u) FROM t",
+            "SELECT (SELECT max(CAST(t.id AS public.mood)) LIMIT 1) FROM t",
         ] {
             assert!(run(sql), "{sql}");
         }
@@ -974,6 +997,9 @@ mod tests {
             "SELECT (SELECT max(t.id) OVER () FROM u LIMIT 1) FROM t",
             "SELECT (SELECT sum(1)), (SELECT count(*)), (SELECT sum(t.id) OVER ()) FROM t",
             "SELECT (SELECT sum(id))",
+            "SELECT (SELECT max(current_schema)), (SELECT string_agg('a', ',' ORDER BY 'x' COLLATE \"C\")) FROM t",
+            "CREATE FUNCTION f(x int) RETURNS bigint BEGIN ATOMIC SELECT (SELECT sum(x)) FROM t; END",
+            "CREATE FUNCTION f(x int) RETURNS bigint BEGIN ATOMIC SELECT (SELECT sum(x) LIMIT 1) FROM t; END",
             "SELECT x.a FROM t, (SELECT sum(z) AS a) x",
             "WITH x AS (SELECT sum(z) AS a) SELECT a FROM x",
             "SELECT (SELECT max(t.id) FROM t) FROM t",

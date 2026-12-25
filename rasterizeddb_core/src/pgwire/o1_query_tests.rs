@@ -394,6 +394,8 @@ async fn an_aggregate_is_of_the_query_whose_columns_it_reads() {
         ("create table af (id int primary key, g int, v int)", &[]),
         ("insert into af values (1,1,10),(2,1,20),(3,2,30),(4,2,null)", &[]),
         ("create function af_sum(x int) returns bigint language sql as 'select sum(x)'", &[]),
+        ("create function af_own(x int) returns bigint language sql begin atomic select (select sum(x)) from af limit 1; end", &[]),
+        ("select af_own(5)", &["5"]),
         ("select (select sum(af.v)) from af", &["60"]),
         ("select g, (select sum(af.v)) from af group by g order by 1", &["1,30", "2,30"]),
         ("select g, (select sum(v) + 1 as s) from af group by g order by 1", &["1,31", "2,31"]),
