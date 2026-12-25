@@ -17701,11 +17701,17 @@ where
             return Ok(Deferral::Answered);
         }
     };
+    let names = drops.iter().map(|(table, _)| table.clone()).collect();
     let deferred = crate::core::rights::held(state.opens(database, stmt), database.block_drop_defer(root, drops)).await;
     if let Err(e) = deferred {
         fail_statement(state, stream, sqlstate_for(&e), &e).await?;
         return Ok(Deferral::Answered);
     }
+    // What the statement path does after it, in the block's transaction: a
+    // settling table dropped here was one still, and so was the next table
+    // of its name.
+    let ddl = crate::core::rql::views::TableDdl::Drop { names, if_exists: false, cascade: false };
+    Box::pin(declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl)).await;
     Ok(Deferral::Deferred)
 }
 

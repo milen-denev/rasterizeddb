@@ -727,6 +727,28 @@ async fn a_role_has_a_settling_table_of_its_own() {
     }
 }
 
+/// A settling table dropped in a block is one no longer: the next table of
+/// its name, another role's, has none of its rows moved.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settling_table_dropped_in_a_block_settles_no_more() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    for sql in ["BEGIN", "DROP TABLE carts CASCADE", "ROLLBACK", "SETTLE TABLE carts", "BEGIN", "DROP TABLE carts CASCADE", "COMMIT"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "CREATE TABLE carts (id INT PRIMARY KEY, done BOOLEAN)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true)").await;
+    assert!(refused(&db, &mut s, "SETTLE TABLE carts").await.contains("not a settling table"));
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM carts").await, 1);
+}
+
 /// A `.crdb` file is taken and written with the rights the role has on the
 /// table it names, whatever kind of table that is: INSERT, SELECT, and
 /// DELETE to drain. Any but a plain column-only table was a superuser's
