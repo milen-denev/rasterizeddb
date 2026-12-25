@@ -507,6 +507,15 @@ mod tests {
         check("UPDATE emp SET name = 'x' RETURNING old.salary", "salary");
         check("UPDATE emp SET name = 'x' RETURNING to_jsonb(emp)", "*");
         check("DELETE FROM emp e USING oth o WHERE o.salary = e.id", "id");
+        check("UPDATE emp SET salary = (ARRAY[1, id])[2]", "id");
+        check("UPDATE emp SET salary = cardinality(ARRAY[1]), id = ARRAY[1, salary][1]", "salary");
+        check("UPDATE emp SET name = 'x' RETURNING 1, emp.*", "*");
+        check("DELETE FROM emp RETURNING 1 AS salary", "");
+        check("UPDATE emp SET salary = d.id FROM (SELECT 1 AS id) d", "");
+        check("UPDATE emp SET name = (SELECT e FROM oth WHERE e = name)", "name");
+        check("UPDATE emp SET salary = (SELECT id FROM oth o (a, b))", "id");
+        check("INSERT INTO emp (id) VALUES (1) ON CONFLICT (id) DO NOTHING", "id");
+        check("INSERT INTO emp (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET name = 'a' RETURNING *", "*");
         check("WITH d AS (DELETE FROM emp WHERE id = 1 RETURNING salary) SELECT * FROM d", "id salary");
         check("CREATE TABLE z AS SELECT id FROM emp", "id");
         check("EXPLAIN UPDATE emp SET name = 'x' WHERE salary = 1", "salary");

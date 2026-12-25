@@ -71,6 +71,35 @@ async fn ranges_compare_with_the_kinds_of_their_bounds() {
     }
 }
 
+/// Ranges of the same bounds, inclusive or not, are different values to `<>`,
+/// `IN`, a join, `GROUP BY` and the condition of an UPDATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn ranges_of_the_same_bounds_are_different_values() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, ty, lo, hi) in [
+        ("rk_n", "NUMRANGE", "1", "5"),
+        ("rk_t", "TSRANGE", "2026-01-01", "2026-01-05"),
+        ("rk_z", "TSTZRANGE", "2026-01-01 00:00+00", "2026-01-05 00:00+00"),
+    ] {
+        let (closed, half, other, open) = (format!("[{lo},{hi}]"), format!("[{lo},{hi})"), format!("({lo},{hi}]"), format!("({lo},{hi})"));
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, r {ty})")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, '{closed}'), (2, '{half}'), (3, '{other}'), (4, '{open}'), (5, 'empty'), (6, NULL)")).await;
+        for (condition, ids) in [
+            (format!("r <> '{half}'"), "1;3;4;5"),
+            (format!("r IN ('{closed}', '{other}')"), "1;3"),
+            ("r = 'empty'".to_string(), "5"),
+        ] {
+            assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE {condition} ORDER BY id")).await, ids, "{t}: {condition}");
+        }
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*) FROM {t} a JOIN {t} b ON a.r = b.r")).await, "5", "{t}");
+        let groups = read(&db, &mut s, &format!("SELECT r, count(*) FROM {t} WHERE id < 5 GROUP BY r")).await;
+        assert_eq!(groups.split(';').count(), 4, "{t}: {groups}");
+        ok(&db, &mut s, &format!("UPDATE {t} SET r = 'empty' WHERE r = '{open}'")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE isempty(r) ORDER BY id")).await, "4;5", "{t}");
+    }
+}
+
 /// `DELETE … WHERE r = '[1,2)'` took the row that holds `(1,2)` too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_by_a_range_takes_that_range_alone() {

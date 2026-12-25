@@ -7342,6 +7342,9 @@ mod tests {
             ("DELETE a FROM a y JOIN a z ON y.x = z.x AND y.id < z.id", 1109),
             ("DELETE FROM a USING a z JOIN b ON z.id = b.id", 1109),
             ("DELETE a FROM a z WHERE z.id = 1", 1109),
+            ("DELETE a FROM a z JOIN b ON z.id = b.id", 1109),
+            // The USING list names the target too.
+            ("DELETE FROM a USING b WHERE a.id = b.id", 1109),
             ("DELETE b FROM b z JOIN (a JOIN b ON a.id = b.id) ON z.id = a.id", 1235),
             ("DELETE b FROM heap JOIN (a JOIN b ON a.id = b.id) ON heap.id = a.id", 1235),
             ("DELETE heap FROM heap LEFT JOIN b ON heap.id = b.id", 1235),
