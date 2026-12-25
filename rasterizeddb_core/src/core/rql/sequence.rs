@@ -1393,7 +1393,7 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
     // is this one: when it is by now by none, the change may have been undone
     // since the value was taken, which is of a count that is no more then.
     while signs >= CHANGED {
-        let before = changes();
+        let before = changes(database);
         match (is_anothers(database, name), &of) {
             (Some(false), _) => break,
             (Some(true), _) => return Err(changed_meanwhile(name)),
@@ -1404,7 +1404,7 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
                 return Err(changed_meanwhile(name));
             }
             (None, None) if current(database, name) == Some(value) => {
-                if changes() == before {
+                if changes(database) == before {
                     break;
                 }
                 // Some sequence was changed during the look, of any database:
@@ -1415,7 +1415,7 @@ fn take(database: u64, name: &str, called: bool) -> Result<i64, String> {
             (None, None) => {}
         }
         (value, signs, of) = draw(database, name)?;
-        if changes() == before {
+        if changes(database) == before {
             break;
         }
     }
@@ -1441,11 +1441,11 @@ fn draw(database: u64, name: &str) -> Result<(i64, u64, Option<std::sync::Arc<Ex
         }
         // The first value of a name. Not of a sequence that another
         // transaction has dropped, or has put back since it was looked for.
-        let before = changes();
+        let before = changes(database);
         if is_anothers(database, name) == Some(true) {
             return Err(changed_meanwhile(name));
         }
-        if !EXPLICIT.contains_key(&at) && changes() == before {
+        if !EXPLICIT.contains_key(&at) && changes(database) == before {
             SEQUENCES.entry(at.clone()).or_insert_with(|| AtomicI64::new(0));
         }
     }
