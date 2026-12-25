@@ -58,13 +58,18 @@ column does, the client writes the parameter's own type, so that
 * a whole [`Numeric`](crate::Numeric) is `5::numeric` in arithmetic, in a
   call, in a `CASE` branch and as a select item;
 * an `i64` (also `u32`, and a `u64` or `i128` that fits) is `5::bigint` in
-  arithmetic, also around the call it stands in, and as a select item, so
-  `$1 * 100000` does not overflow an `INTEGER`;
+  arithmetic, beside `<<`, `>>`, `&`, `|`, `#` and `~`, and anywhere in a
+  select list, `GROUP BY`, `HAVING` or `ORDER BY`, so `$1 * 100000` does not
+  overflow an `INTEGER` and `$1 << 40` is not computed in 32 bits;
 * an `f64` that is `NaN` or infinite is `'NaN'::float8` in the same places as
   a `Numeric`.
 
 It stays bare in a comparison, an `IN` list, an `INSERT`'s row, `LIMIT` and
-`OFFSET`, and in `SET n = n + $1`. A finite `f64` is always the exact decimal
+`OFFSET`, as the places of `round` and `trunc`, beside a date or an interval
+written out (`'2026-01-01'::date + $1`), and in `SET n = n + $1`. An `i64`
+stays bare in a `SUM` too, whose result over a `BIGINT` would be a `NUMERIC`,
+and alone in a call of a `WHERE`. A `date` column takes no `Numeric`:
+`day + $1` needs an integer. A finite `f64` is always the exact decimal
 of its digits. A cast you write (`$1::int`) is left as it is.
 
 ## `jsonb`, arrays, `bytea` and `NUMERIC`

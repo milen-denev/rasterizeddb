@@ -75,6 +75,7 @@ test('values survive the trip', { skip }, async () => {
 
 test('a bigint is 64 bits wide in arithmetic', { skip }, async () => {
   assert.deepEqual((await db.query(sql`SELECT ${5000000n} * 100000 AS x`)).rows, [{ x: 500000000000n }]);
+  assert.deepEqual((await db.query(sql`SELECT ${1n} << 40 AS x`)).rows, [{ x: 1099511627776n }]);
 });
 
 test('a value that looks like SQL stays a value', { skip }, async () => {

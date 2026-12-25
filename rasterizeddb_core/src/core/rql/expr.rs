@@ -11996,6 +11996,15 @@ mod tests {
         assert!(err.ends_with("cannot be matched"), "{err}");
     }
 
+    /// A client writes a decimal with its type: `j - 1::numeric` is `j - 1`,
+    /// not `j - '1'`, which removes nothing from an array.
+    #[test]
+    fn a_whole_decimal_is_an_index_into_a_json_array() {
+        let value = |text: &str| format!("{:?}", eval(&parse(text, &[]).unwrap(), &Row::default(), &[]).unwrap());
+        assert_eq!(value("'[1,2,3]'::jsonb - 1::numeric"), value("'[1,2,3]'::jsonb - 1"));
+        assert_ne!(value("'[1,2,3]'::jsonb - 1::numeric"), value("'[1,2,3]'::jsonb - '1'"));
+    }
+
     #[test]
     fn needs_evaluation_distinguishes_expressions_from_literals() {
         assert!(needs_evaluation("COALESCE(a, 1)"));

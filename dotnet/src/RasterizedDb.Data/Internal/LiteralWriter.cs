@@ -185,21 +185,22 @@ internal static class LiteralWriter
     /// </summary>
     public static ReadOnlySpan<byte> Cast(object? value, DbType? declared, Keeps keeps)
     {
+        var typed = keeps is not (Keeps.Bare or Keeps.Wide);
         var whole = value is int or long or short or byte or sbyte or ushort or uint or ulong;
         if ((whole && declared is DbType.Decimal or DbType.VarNumeric or DbType.Currency)
             || (value is decimal number && number.Scale == 0))
         {
-            return "::numeric"u8;
+            return typed ? "::numeric"u8 : default;
         }
 
         if (whole && declared is DbType.Double)
         {
-            return "::float8"u8;
+            return typed ? "::float8"u8 : default;
         }
 
         if (value is double floating)
         {
-            return double.IsFinite(floating) ? default : "::float8"u8;
+            return !typed || double.IsFinite(floating) ? default : "::float8"u8;
         }
 
         var bigint = value is long or uint
@@ -207,7 +208,7 @@ internal static class LiteralWriter
             || (value is Int128 wide && wide >= long.MinValue && wide <= long.MaxValue)
             || (value is BigInteger big && big >= long.MinValue && big <= long.MaxValue)
             || (whole && declared is DbType.Int64);
-        return bigint && keeps == Keeps.Typed ? "::bigint"u8 : default;
+        return bigint && keeps is (Keeps.Typed or Keeps.Wide) ? "::bigint"u8 : default;
     }
 
     public static void WriteBool(ByteWriter w, bool value) => w.Write(value ? "true"u8 : "false"u8);

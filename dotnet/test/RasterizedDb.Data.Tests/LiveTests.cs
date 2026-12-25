@@ -188,7 +188,7 @@ public class LiveTests(ServerFixture servers)
 
         foreach (var format in (RasterizedDbResultFormat[])[RasterizedDbResultFormat.Binary, RasterizedDbResultFormat.Text])
         {
-            await using var command = new RasterizedDbCommand("SELECT @d / 2, coalesce(@d, 0) / 2, @n * 100000", connection) { ResultFormat = format };
+            await using var command = new RasterizedDbCommand("SELECT @d / 2, coalesce(@d, 0) / 2, @n * 100000, @n << 40, round(2.345, @d)", connection) { ResultFormat = format };
             command.Parameters.Add("d", 5m);
             command.Parameters.Add("n", 5_000_000L);
             await using var reader = await command.ExecuteReaderAsync();
@@ -196,6 +196,8 @@ public class LiveTests(ServerFixture servers)
             Assert.Equal(2.5m, reader.GetDecimal(0));
             Assert.Equal(2.5m, reader.GetDecimal(1));
             Assert.Equal(500_000_000_000L, reader.GetInt64(2));
+            Assert.Equal(5_000_000L << 40, reader.GetInt64(3));
+            Assert.Equal(2.345m, reader.GetDecimal(4));
         }
     }
 

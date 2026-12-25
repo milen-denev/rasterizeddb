@@ -89,17 +89,24 @@ test('a bigint keeps its type where no column says it', () => {
     'SELECT ($1@) / 2, a FROM t',
     'SELECT DISTINCT a, $1@ AS c FROM t',
     'SELECT 1 UNION ALL SELECT $1@',
-    'SELECT coalesce($1#, 0) FROM t',
+    'SELECT coalesce($1@, 0), to_hex($1@), sum(coalesce(a, $1#)) FROM t',
     'SELECT coalesce($1@, 0) /* c */ * 9 FROM t',
     'SELECT 9 * (abs($1@)), 9 * abs($1@) FROM t',
-    'SELECT CASE WHEN a = $1 THEN $1# ELSE $1# END, $1@ FROM t',
+    'SELECT CASE WHEN a = $1 THEN $1@ ELSE $1@ END, $1@ FROM t',
     'SELECT CASE WHEN a THEN $1@ END / 2 FROM t',
     'SELECT ARRAY[$1#, 2]',
     'SELECT x.p / 2 FROM (VALUES (1, $1@), (2, $1@)) x(id, p)',
     'SELECT a IS DISTINCT FROM $1, $1@ FROM t',
     "SELECT 'é''s (' || a, $1@ -- don't (\n FROM t",
     'SELECT a FROM t WHERE b = $1@ * 100000 AND c = $1',
-    'SELECT a FROM t GROUP BY coalesce(a, $1#) HAVING sum(a) / $1@ > $1',
+    'SELECT a FROM t GROUP BY coalesce(a, $1@) HAVING sum(a) / $1@ > $1 AND coalesce(a, $1@) * 2 > 5',
+    'SELECT coalesce(a, $1@) * 2, sum(a * $1#) * $1@ FROM t GROUP BY coalesce(a, $1@) ORDER BY coalesce(a, $1@)',
+    'SELECT a FROM t WHERE b = coalesce($1#, 0) AND c = coalesce($1@, 0) * 2',
+    'SELECT round($1@, 2), round(a, $1), trunc(a / $1@, $1 + 1) * 2 FROM t',
+    'SELECT n AS offset, a AS limit, $1@ / 2 FROM t',
+    'CREATE TABLE u AS SELECT $1@ AS n',
+    "SELECT a FROM t WHERE d < '2026-01-01'::date + $1 AND e > now() - interval '1 day' * $1 AND f < $1 * INTERVAL '1 day'",
+    "SELECT date '2026-01-01' + $1@ * 2, 1 / $1@ * interval '1 day', '5'::int * $1@, b.date + $1@ FROM b",
     'UPDATE t SET p = $1@ / 2, q = $1 WHERE id = $1',
     'UPDATE t SET p = q + $1@ WHERE id = $1',
     'UPDATE t SET p = p + $1@ / 2',
@@ -131,6 +138,22 @@ test('a bigint keeps its type where no column says it', () => {
       assert.equal(new TextDecoder().decode(plain.take()), expected);
       assert.equal(renderExec(st), expected);
     }
+  }
+});
+
+// `1 << 40` is 256 in 32 bits. A decimal is no operand of these.
+test('a bigint is 64 bits wide beside a bit operator', () => {
+  for (const marked of [
+    'SELECT $1@ << 40, ($1@) >> 2, a << $1, sum($1@ << a), sum(a & $1) FROM t',
+    'SELECT a & $1@, $1@ | a, a # $1@, ~$1@, a & -$1@, a & ($1@ | 1)',
+    'UPDATE t SET mask = $1@ << a WHERE b = $1@ << 4 AND (c & $1@) <> 0 AND d = ~$1@',
+    // Beside a column there `<<` is a network's operator to the server.
+    'SELECT a FROM t WHERE b = $1 << a AND c = ($1@ << a)',
+    "SELECT a FROM t WHERE b && $1 AND c ~ $1 AND d #- $1 AND e || $1 = 'x' AND f #> $1 = g",
+  ]) {
+    const text = marked.replaceAll('@', '');
+    assert.equal(renderStatement({ sql: text, params: [1n] }), marked.replaceAll('$1', '1').replaceAll('@', '::bigint'));
+    assert.equal(renderStatement({ sql: text, params: [NaN] }), text.replaceAll('$1', "'NaN'"));
   }
 });
 

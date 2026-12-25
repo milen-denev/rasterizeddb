@@ -80,10 +80,10 @@ public class PlaceTests
     [InlineData("SELECT (@p~) / 2, a FROM t")]
     [InlineData("SELECT DISTINCT a, @p~ AS c FROM t")]
     [InlineData("SELECT 1 UNION ALL SELECT @p~")]
-    [InlineData("SELECT coalesce(@p#, 0) FROM t")]
+    [InlineData("SELECT coalesce(@p~, 0), to_hex(@p~), sum(coalesce(a, @p#)) FROM t")]
     [InlineData("SELECT coalesce(@p~, 0) /* c */ * 9 FROM t")]
     [InlineData("SELECT 9 * (abs(@p~)), 9 * abs(@p~) FROM t")]
-    [InlineData("SELECT CASE WHEN a = @p THEN @p# ELSE @p# END, @p~ FROM t")]
+    [InlineData("SELECT CASE WHEN a = @p THEN @p~ ELSE @p~ END, @p~ FROM t")]
     [InlineData("SELECT CASE WHEN a THEN @p~ END / 2 FROM t")]
     [InlineData("SELECT ARRAY[@p#, 2]")]
     [InlineData("SELECT x.p / 2 FROM (VALUES (1, @p~), (2, @p~)) x(id, p)")]
@@ -91,7 +91,14 @@ public class PlaceTests
     [InlineData("SELECT 'é''s (' || a, @p~ -- don't (\n FROM t")]
     [InlineData("SELECT $$ it's ( $$, @p~ FROM t")]
     [InlineData("SELECT a FROM t WHERE b=@p~*100000 AND c=@p")]
-    [InlineData("SELECT a FROM t GROUP BY coalesce(a, @p#) HAVING sum(a) / @p~ > @p")]
+    [InlineData("SELECT a FROM t GROUP BY coalesce(a, @p~) HAVING sum(a) / @p~ > @p AND coalesce(a, @p~) * 2 > 5")]
+    [InlineData("SELECT coalesce(a, @p~) * 2, sum(a * @p#) * @p~ FROM t GROUP BY coalesce(a, @p~) ORDER BY coalesce(a, @p~)")]
+    [InlineData("SELECT a FROM t WHERE b = coalesce(@p#, 0) AND c = coalesce(@p~, 0) * 2")]
+    [InlineData("SELECT round(@p~, 2), round(a, @p), trunc(a / @p~, @p + 1) * 2 FROM t")]
+    [InlineData("SELECT n AS offset, a AS limit, @p~ / 2 FROM t")]
+    [InlineData("CREATE TABLE u AS SELECT @p~ AS n")]
+    [InlineData("SELECT a FROM t WHERE d < '2026-01-01'::date + @p AND e > now() - interval '1 day' * @p AND f < @p * INTERVAL '1 day'")]
+    [InlineData("SELECT date '2026-01-01' + @p~ * 2, 1 / @p~ * interval '1 day', '5'::int * @p~, b.date + @p~ FROM b")]
     [InlineData("UPDATE t SET p = @p~ / 2, q = @p WHERE id = @p")]
     [InlineData("UPDATE t SET p = q + @p~ WHERE id = @p")]
     [InlineData("UPDATE t SET p = p + @p~ / 2")]
@@ -118,6 +125,26 @@ public class PlaceTests
         Check(marked, new RasterizedDbParameter("p", 5.0), "5.0", "", "");
         Check(marked, new RasterizedDbParameter("p", 5), "5", "", "");
         Check(marked, new RasterizedDbParameter("p", null), "NULL", "", "");
+    }
+
+    /// <summary><c>1 &lt;&lt; 40</c> is 256 in 32 bits. A decimal is no operand of these.</summary>
+    [Theory]
+    [InlineData("SELECT @p! << 40, (@p!) >> 2, a << @p, sum(@p! << a), sum(a & @p) FROM t")]
+    [InlineData("SELECT a & @p!, @p! | a, a # @p!, ~@p!, a & -@p!, a & (@p! | 1)")]
+    [InlineData("UPDATE t SET mask = @p! << a WHERE b = @p! << 4 AND (c & @p!) <> 0 AND d = ~@p!")]
+    // Beside a column there `<<` is a network's operator to the server.
+    [InlineData("SELECT a FROM t WHERE b = @p << a AND c = (@p! << a)")]
+    [InlineData("SELECT a FROM t WHERE b && @p AND c ~ @p AND d #- @p AND e || @p = 'x' AND f #> @p = g")]
+    public void A_long_is_64_bits_wide_beside_a_bit_operator(string marked)
+    {
+        foreach (var (value, cast) in new (object, string)[] { (1L, "::bigint"), (1m, "") })
+        {
+            using var command = new RasterizedDbCommand(marked.Replace("!", ""));
+            command.Parameters.Add(new RasterizedDbParameter("p", value));
+            using var text = new ByteWriter();
+            RasterizedDbCommand.WriteRendered(text, ParsedSql.Parse(command.CommandText), command.Parameters.Items);
+            Assert.Equal(marked.Replace("@p", "1").Replace("!", cast), Encoding.UTF8.GetString(text.WrittenSpan));
+        }
     }
 
     private static void Check(string marked, RasterizedDbParameter parameter, string value, string inCall, string typed)
