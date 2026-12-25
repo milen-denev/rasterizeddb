@@ -289,15 +289,37 @@ fn lasting(temps: &[TempTable]) -> Vec<TempTable> {
     temps.iter().filter(|t| t.on_commit != OnCommit::Transition).cloned().collect()
 }
 
-/// What a statement that drops, alters or comments on a trigger or a policy of
-/// a temporary relation is answered: none is made on one here, and one that the
-/// permanent relation of the name has is not meant.
+/// What a statement that drops, alters, switches or comments on a trigger or a
+/// policy of a temporary relation is answered: none is made on one here, and
+/// one that the permanent relation of the name has is not meant.
 fn of_none_made(temps: &[TempTable], stmt: &str, notices: &mut Vec<Notice>) -> Option<Meant> {
     if temps.is_empty() || !["DROP", "ALTER", "COMMENT"].iter().any(|w| starts_with_keyword(stmt, w)) {
         return None;
     }
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let of = |at: usize| {
+        let (_, first, next) = lock_set::relation_span_at(&toks, at)?;
+        let one = temp_tables::meant_by(temps, &stmt[spans.get(first)?.start..spans.get(next.checked_sub(1)?)?.end])?;
+        Some((one, next))
+    };
+    if kw(0, "ALTER") && kw(1, "TABLE") {
+        let (one, next) = of(if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 })?;
+        let next = if toks.get(next) == Some(&Tok::Punct('*')) { next + 1 } else { next };
+        let at = match () {
+            () if kw(next, "ENABLE") && (kw(next + 1, "ALWAYS") || kw(next + 1, "REPLICA")) => next + 2,
+            () if kw(next, "ENABLE") || kw(next, "DISABLE") => next + 1,
+            () => return None,
+        };
+        // (`ALL` and `USER` are those there are: none.)
+        return match toks.get(at + 1) {
+            Some(Tok::Word { text, quoted }) if kw(at, "TRIGGER") && !one.view && !kw(at + 1, "ALL") && !kw(at + 1, "USER") => {
+                let name = lock_set::column_key(text, *quoted);
+                Some(Meant::Refused("42704", format!("trigger \"{name}\" for table \"{}\" does not exist", one.name)))
+            }
+            _ => None,
+        };
+    }
     let at = if kw(0, "COMMENT") && kw(1, "ON") { 2 } else { 1 };
     let (noun, tag) = match () {
         () if kw(at, "TRIGGER") => ("trigger", "DROP TRIGGER"),
@@ -310,8 +332,11 @@ fn of_none_made(temps: &[TempTable], stmt: &str, notices: &mut Vec<Notice>) -> O
     if !kw(at + 1, "ON") {
         return None;
     }
-    let (_, first, next) = lock_set::relation_span_at(&toks, at + 2)?;
-    let one = temp_tables::meant_by(temps, &stmt[spans.get(first)?.start..spans.get(next.checked_sub(1)?)?.end])?;
+    let (one, _) = of(at + 2)?;
+    // (PostgreSQL asks this one for a table first: `refusal`.)
+    if noun == "policy" && kw(0, "ALTER") && one.view {
+        return None;
+    }
     let (name, of) = (lock_set::column_key(text, *quoted), &one.name);
     if if_exists {
         notices.push(("NOTICE", "00000", format!("{noun} \"{name}\" for relation \"{of}\" does not exist, skipping")));
@@ -571,12 +596,15 @@ mod tests {
             "ALTER TRIGGER g ON t RENAME TO h",
             "ALTER POLICY p ON t USING (true)",
             "COMMENT ON TRIGGER g ON t IS 'x'",
+            "DROP TRIGGER g ON T",
+            "ALTER TABLE t DISABLE TRIGGER g",
+            "ALTER TABLE IF EXISTS ONLY t ENABLE ALWAYS TRIGGER g",
         ] {
             assert!(matches!(of(sql), (Some(Meant::Refused("42704", _)), 0)), "{sql}");
         }
         assert_eq!(of("DROP TRIGGER IF EXISTS g ON t"), (Some(Meant::Done("DROP TRIGGER")), 1));
         assert_eq!(of("DROP POLICY IF EXISTS p ON v"), (Some(Meant::Done("DROP POLICY")), 1));
-        for sql in ["DROP TRIGGER g ON public.t", "DROP TRIGGER t ON x", "CREATE POLICY p ON t", "COMMENT ON TABLE t IS 'x'", "ALTER TABLE t RENAME TO g"] {
+        for sql in ["DROP TRIGGER g ON public.t", "DROP TRIGGER t ON x", "CREATE POLICY p ON t", "COMMENT ON TABLE t IS 'x'", "ALTER TABLE t RENAME TO g", "ALTER TABLE t DISABLE TRIGGER ALL", "ALTER POLICY p ON v USING (true)"] {
             assert_eq!(of(sql), (None, 0), "{sql}");
         }
     }

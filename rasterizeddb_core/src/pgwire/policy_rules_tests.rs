@@ -531,6 +531,8 @@ async fn a_triggered_write_goes_to_the_table_named() {
     ok(&db, &mut s, "DELETE FROM public.tk WHERE id = 5").await;
     // The temporary table's name is not the trigger's table's.
     refused(&db, &mut s, "DROP TRIGGER d ON tk", "trigger \"d\" for table \"tk\" does not exist").await;
+    refused(&db, &mut s, "DROP TRIGGER d ON Tk", "trigger \"d\" for table \"tk\" does not exist").await;
+    refused(&db, &mut s, "ALTER TABLE tk DISABLE TRIGGER d", "trigger \"d\" for table \"tk\" does not exist").await;
     ok(&db, &mut s, "DROP TRIGGER IF EXISTS d ON tk").await;
     // No trigger for the event: run again as an ordinary statement.
     all(&db, &mut s, &["DROP TRIGGER d ON public.tk", "DELETE FROM public.tk WHERE id = 4"]).await;

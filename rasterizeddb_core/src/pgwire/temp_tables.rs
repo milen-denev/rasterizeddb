@@ -482,7 +482,9 @@ pub(super) fn places_of_objects(toks: &[Tok<'_>]) -> Option<Vec<std::ops::Range<
 /// The one of `temps` that `written`, a relation's name in a statement,
 /// means: by its name, or as `pg_temp`'s. `public.t` is the permanent table.
 pub(super) fn meant_by<'t>(temps: &'t [TempTable], written: &str) -> Option<&'t TempTable> {
-    let (toks, _) = lock_set::tokens_spanned(written);
+    // (`DROP VIEW V` comes as it was written.)
+    let written = crate::core::sql_scan::fold_unquoted_identifiers(written);
+    let (toks, _) = lock_set::tokens_spanned(&written);
     let (name, first, next) = lock_set::relation_span_at(&toks, 0)?;
     if next - first > 1 && !is_own_schema(toks.get(first)?) {
         return None;
@@ -619,6 +621,11 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     if temps.is_empty() || !temps.iter().any(|t| crate::core::sql_scan::contains_ignore_ascii_case(sql, t.name.as_bytes())) {
         return None;
     }
+    // `COPY T` and a view's query come as they were written, and named the
+    // permanent table with a capital. (Folding moves no byte.)
+    let given = sql;
+    let folded = crate::core::sql_scan::fold_unquoted_identifiers(sql);
+    let sql: &str = &folded;
     // The rows of a trigger are no relation of the catalogue, which DDL names.
     let of_the_catalogue: Vec<TempTable>;
     let temps: &[TempTable] = if temps.iter().any(|t| t.on_commit == OnCommit::Transition) && names_the_catalogue(sql) {
@@ -643,7 +650,7 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
             }
         }
         if !edits.is_empty() || !lock_set::is_kw(&toks[0], "CREATE") {
-            return written_with(sql, edits);
+            return written_with(given, edits);
         }
     }
     if let Some(places) = placed(&toks) {
@@ -664,7 +671,7 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
                 edits.push((to, crate::core::rql::views::quote_ident(&new)));
             }
         }
-        return written_with(sql, edits);
+        return written_with(given, edits);
     }
     let words = std::cell::OnceCell::new();
     let qualified = |name: &str| {
@@ -758,7 +765,7 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
             }
         }
     }
-    written_with(sql, edits)
+    written_with(given, edits)
 }
 
 /// Whether `sql` is DDL or one of the statements that name tables as it does.
@@ -1048,6 +1055,11 @@ mod tests {
             ("REVOKE ALL ON v FROM w", Some(format!("REVOKE ALL ON {v} FROM w"))),
             ("GRANT USAGE ON SCHEMA v TO w", None),
             ("DROP VIEW public.v", None),
+            // With capitals: folded to be read, and left as they are.
+            ("DROP VIEW V", Some(format!("DROP VIEW {v}"))),
+            ("DROP VIEW \"V\"", None),
+            ("COPY V TO STDOUT", Some(format!("COPY {v} TO STDOUT"))),
+            ("SELECT A FROM V", Some(format!("SELECT A FROM {v} AS v"))),
             ("DROP TABLE v", Some(format!("DROP TABLE {v}"))),
             ("SELECT * FROM v FOR UPDATE", Some(format!("SELECT * FROM {v} AS v FOR UPDATE"))),
         ] {
