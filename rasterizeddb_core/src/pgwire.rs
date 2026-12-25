@@ -22964,10 +22964,10 @@ where
         return Ok(Some(true));
     }
     let mut held = None;
-    let finished = database.finish_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
+    let finished = database.end_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
-        Ok(tx) => {
-            advisory::prepared::release(database, tx);
+        Ok(ended) => {
+            advisory::prepared::release(database, ended.tx);
             if kind == 1
                 && let Some((pid, notes)) = held
             {
@@ -22979,6 +22979,14 @@ where
             #[cfg(feature = "broker")]
             if kind == 1 {
                 broker_outbox::drain(database).await;
+            }
+            // Last, its locks and all else let go: the peers may take their
+            // time. One they missed (08007) is committed here, and its
+            // identifier is gone, as after a COMMIT.
+            if let Err(e) = Box::pin(database.publish_ended(ended)).await {
+                let (code, msg) = fail(e);
+                fail_statement(state, stream, &code, &msg).await?;
+                return Ok(Some(true));
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }

@@ -580,7 +580,11 @@ today:
   the database serves. A statement that needs one waits, up to its
   `lock_timeout`. `pg_locks` lists them without a `pid`.
 - What `COMMIT` would refuse (a deferred foreign key, a serialization failure)
-  is refused at `PREPARE`.
+  is refused at `PREPARE`. So is what statement replication would refuse, and
+  `COMMIT PREPARED` waits for the replication peers (docs/replication.md §3.3).
+- What a serializable transaction read and wrote is kept in `rdb_prepared.<id>`
+  as well. After a restart it conflicts with every serializable transaction that
+  reads what it wrote or writes what it read, until it ends (docs/mvcc.md).
 - A block that changed the schema is refused with `0A000`, and rolled back: its
   undo ends with the session. Temporary tables do not count.
 - A start records a PREPARED id that `rdb_prepared` does not name as Aborted:

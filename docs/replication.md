@@ -222,6 +222,22 @@ more than half of the cluster, and the number follows the peers as they are
 added and removed. `quorum:N` sets the number by hand. Refusals are counted as
 `strict_refusals` in `SHOW REPLICATION STATS`.
 
+**Prepared transactions** (`PREPARE TRANSACTION`, builds with `sharding_2pc`)
+reach the peers at their `COMMIT PREPARED`, which waits for them as a `COMMIT`
+does, its locks already released, and answers `08007` where that would. The
+transaction is then committed here and its identifier is gone.
+
+- Under strict, a transaction that wrote is refused with `25006` at `PREPARE
+  TRANSACTION` too. A `COMMIT PREPARED` that is refused leaves it prepared: ask
+  again when the peers are back.
+- `PREPARE TRANSACTION` refuses one that began before replication was turned on
+  (`55000`), and one whose statements do not fit one record (`54000`).
+- `COMMIT PREPARED` is refused (`55000`) while the node replicates if the
+  transaction's statements were not kept: it was prepared while replication was
+  off or by a server older than 1.2.10, or restored at a backup mark. It stays
+  prepared. `ROLLBACK PREPARED` undoes it; after `REPLICATION DISABLE` it can be
+  committed on this node alone, and the peers then lack its rows (§7.1).
+
 ## 4. The wire
 
 ```text
@@ -815,7 +831,28 @@ its catalogues exist first (tools/compat).
 `last-writer-wins` resolves per table, not per row (§5.1). Row-level resolution
 would need a per-row commit stamp, which the storage format does not carry.
 
-### 9.7 Nodes of different releases
+### 9.7 Rows that others wrote while a transaction was open
+
+An `UPDATE` or `DELETE` travels as its statement, at the place of its
+transaction's commit. The peers run it after every transaction that committed
+before that, also those whose rows it did not see here. `UPDATE t SET n = 1
+WHERE n < 5` in an open transaction does not change a row that another session
+inserts and commits meanwhile, and on a peer it does.
+
+The longer the transaction is open, the likelier this is, and a prepared one may
+be open for days. When a `COMMIT PREPARED` finds that others have written to a
+table of the transaction since its `PREPARE`, and one of its statements may take
+more than the rows it names, it commits and says so (a `WARNING`, and a line in
+the server log). It knows the tables the transaction wrote, not those it only
+read, and not a write that another node had committed before the `PREPARE` and
+that arrived after it. An ordinary block is not checked. Compare the nodes with
+`REPLICATION CHECK` (§7.1).
+
+To avoid it, name the rows by primary key in such transactions, or lock the
+table first (`LOCK TABLE t IN SHARE ROW EXCLUSIVE MODE`), which holds off the
+writers of this node until the transaction ends.
+
+### 9.8 Nodes of different releases
 
 A node runs each statement again, so it has to know it. Bring every node to
 1.2.10 before you use what is new in it.
@@ -843,6 +880,9 @@ In a column-only table, `UPDATE`, `INSERT … ON CONFLICT` and most forms of
 
 These are not checked. While a 1.2.9 node is among them:
 
+- End every prepared transaction of a node before you update it. 1.2.9 did not
+  keep the statements, so 1.2.10 refuses to commit it while it replicates
+  (§3.3). One that 1.2.10 prepared reaches a 1.2.9 peer as any transaction does.
 - Keep the sessions that write in UTC, and `DateStyle` at `ISO`. A 1.2.9 node
   reads a time written without an offset as UTC, whatever `TimeZone` the
   session has that wrote it, and refuses a date written day first.

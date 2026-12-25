@@ -2949,7 +2949,9 @@ impl Database {
         if let Some(streamed) = before {
             return Ok((streamed, own_entry));
         }
-        match self.prepare_streams(tx, family, began_here, true) {
+        // (Strict replication was asked before the group, by `finish_prepared`:
+        // refused now, the entry would halt this replica.)
+        match self.prepare_streams(tx, family, false, true) {
             Ok(streamed) => Ok((streamed, own_entry)),
             Err(e) => {
                 #[cfg(feature = "sharding_raft")]
@@ -3504,7 +3506,7 @@ impl Database {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         database.open_replication_storage()?;
-        replication.set_active(true);
+        replication.start_gathering(&database.transactions);
         // Numbers the key/value cache's writes, on this (the main) runtime.
         replication.ensure_kv_flusher();
 

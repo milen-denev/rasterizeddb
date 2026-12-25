@@ -339,6 +339,12 @@ pub struct Replication {
     log: ArcSwapOption<ReplicationLog>,
     applied: ArcSwap<AppliedState>,
     capture: DashMap<TxId, Capture, ahash::RandomState>,
+    /// The first transaction that began after this node was told to gather
+    /// statements: of an older one, some may be missing ([`Self::gathered_whole`]).
+    gathers_from: AtomicU64,
+    /// Asked for the next transaction's id. Weak: a link's task may outlive
+    /// the database, whose files must not stay open for it.
+    ids: std::sync::OnceLock<std::sync::Weak<crate::core::mvcc::TransactionManager>>,
     /// Whether `capture` has ever held anything; see [`Self::nothing_captured`].
     ever_captured: AtomicBool,
     /// Transactions currently applying a remote record, and which origin they
@@ -488,6 +494,8 @@ impl Replication {
             log: ArcSwapOption::empty(),
             applied: ArcSwap::from_pointee(AppliedState::in_memory()),
             capture: DashMap::with_hasher(ahash::RandomState::new()),
+            gathers_from: AtomicU64::new(0),
+            ids: std::sync::OnceLock::new(),
             ever_captured: AtomicBool::new(false),
             applying: DashMap::with_hasher(ahash::RandomState::new()),
             applying_now: std::sync::atomic::AtomicUsize::new(0),
@@ -521,7 +529,7 @@ impl Replication {
     /// and a link to each configured peer starts. Its storage is still open
     /// from the first start.
     pub fn resume(self: &Arc<Self>) {
-        self.set_active(true);
+        self.gather();
         let config = self.config();
         for peer_config in &config.peers {
             if self.peer(&peer_config.name).is_none() {
@@ -672,6 +680,31 @@ impl Replication {
                 return Ok(next);
             }
         }
+    }
+
+    /// Turns the gathering of statements on. `ids` gives the transactions of
+    /// this database their ids.
+    pub fn start_gathering(&self, ids: &Arc<crate::core::mvcc::TransactionManager>) {
+        let _ = self.ids.set(Arc::downgrade(ids));
+        self.gather();
+    }
+
+    fn gather(&self) {
+        if self.is_active() {
+            return;
+        }
+        // None is whole until the first id is known: one that begins between
+        // the two lines below is taken for an older one.
+        self.gathers_from.store(u64::MAX, Ordering::SeqCst);
+        self.set_active(true);
+        let first = self.ids.get().and_then(std::sync::Weak::upgrade).map_or(0, |ids| ids.next_id());
+        self.gathers_from.store(first, Ordering::SeqCst);
+    }
+
+    /// Whether `tx`, a transaction and no savepoint, began while this node
+    /// was gathering statements, and it has done so since.
+    pub fn gathered_whole(&self, tx: TxId) -> bool {
+        tx >= self.gathers_from.load(Ordering::SeqCst)
     }
 
     #[inline]
@@ -1307,21 +1340,7 @@ impl Replication {
         // row here has nothing on this node a peer could be missing.
         let sync_now = !wrote && !statements.iter().all(|sql| plain_row_write(sql));
 
-        // One transaction is one record, and a record travels whole. Refused
-        // here, before the commit, it is a transaction that does not happen;
-        // let through, it would be one no peer could ever be sent.
-        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
-        if size > super::protocol::MAX_PAYLOAD / 2 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the transaction's statements come to {} bytes, more than the {} a replicated \
-                     transaction may hold; commit it in smaller transactions",
-                    size,
-                    super::protocol::MAX_PAYLOAD / 2
-                ),
-            ));
-        }
+        Self::fits(&statements)?;
 
         let log = self.log.load_full();
         let record = {
@@ -1366,6 +1385,25 @@ impl Replication {
         );
 
         Ok(Some(Prepared { record }))
+    }
+
+    /// One transaction is one record, and a record travels whole. Refused
+    /// before the commit, it is a transaction that does not happen; let
+    /// through, it would be one no peer could ever be sent.
+    pub fn fits(statements: &[String]) -> std::io::Result<()> {
+        let size: usize = statements.iter().map(|sql| sql.len() + 4).sum::<usize>() + 64;
+        if size <= super::protocol::MAX_PAYLOAD / 2 {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the transaction's statements come to {} bytes, more than the {} a replicated \
+                 transaction may hold; commit it in smaller transactions",
+                size,
+                super::protocol::MAX_PAYLOAD / 2
+            ),
+        ))
     }
 
     /// Notes that a statement ran and could not be recorded.
@@ -1523,6 +1561,16 @@ impl Replication {
             return Ok(());
         };
         self.wait_for_peers(seq).await
+    }
+
+    /// [`Replication::publish_prepared`] for a transaction an earlier call
+    /// committed and handed over: its place in the stream is not known any
+    /// more, so for every one given so far.
+    pub async fn wait_for_earlier(&self) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.wait_for_peers(self.local_seq()).await
     }
 
     /// Under `strict` and a synchronous mode, whether this node may commit a
@@ -1889,6 +1937,24 @@ mod tests {
             assert_eq!(replication.open_captures(), 0);
         }
         assert_eq!(Replication::new().copy_capture(&members), None);
+    }
+
+    /// Breaks when a transaction that wrote before replication was turned on
+    /// passes for one whose statements are all here.
+    #[test]
+    fn a_transaction_older_than_the_gathering_is_not_whole() {
+        let ids = Arc::new(crate::core::mvcc::TransactionManager::in_memory());
+        let replication = Replication::new();
+        let before = ids.begin();
+        replication.start_gathering(&ids);
+        let during = ids.begin();
+        assert!(!replication.gathered_whole(before) && replication.gathered_whole(during));
+        // Told again while it gathers, nothing was missed.
+        replication.start_gathering(&ids);
+        assert!(replication.gathered_whole(during));
+        replication.set_active(false);
+        replication.start_gathering(&ids);
+        assert!(!replication.gathered_whole(during) && replication.gathered_whole(ids.begin()));
     }
 
     #[test]

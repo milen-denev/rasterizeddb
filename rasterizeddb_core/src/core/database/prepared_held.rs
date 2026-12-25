@@ -1,20 +1,29 @@
 //! What a prepared transaction needs again after a restart and only memory
-//! held: its locks, in a Raft group its captured changes, and under statement
-//! replication its statements. One file per
+//! held: its locks, in a Raft group its captured changes, under statement
+//! replication its statements, and of a serializable one what it read and
+//! wrote (`mvcc::ssi`). One file per
 //! transaction beside `rdb_prepared`, `rdb_prepared.<id>`, written and
 //! synced before the transaction's line is, removed after it. Its name
 //! becomes durable with the sync of the directory that ends the write of
 //! `rdb_prepared`, which `PREPARE TRANSACTION` waits for. A server older than
 //! 1.2.10 does not look at it.
+//!
+//! The first builds of 1.2.10 wrote it without a word on isolation
+//! ([`OLD_MAGIC`]). Such a transaction is taken for a serializable one that
+//! read every table it locked and wrote those it did not only read: at worst
+//! others are told to try again.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::mvcc::TxId;
 use crate::core::mvcc::row_locks::{HeldKey, HeldLocks};
+use crate::core::mvcc::ssi::{Access, Key, Touched};
 use crate::core::mvcc::table_locks::TableMode;
 
-const MAGIC: &[u8; 8] = b"RDBPREP1";
+const MAGIC: &[u8; 8] = b"RDBPREP2";
+const OLD_MAGIC: &[u8; 8] = b"RDBPREP1";
 /// In the place of all that, once the Raft group ended the transaction: this
 /// and a byte, 1 for committed ([`note_ended`]).
 const ENDED: &[u8; 8] = b"RDBPEND1";
@@ -29,6 +38,10 @@ pub(super) struct Kept {
     /// Its statements and their tables, for the replication peers
     /// (`Replication::copy_capture`); `None` when replication was off.
     pub statements: Option<(Vec<String>, Vec<String>)>,
+    /// The replication clock at its PREPARE; 0 where that is not known.
+    pub at: u64,
+    /// What it read and wrote, of a serializable one (`Ssi::touched`).
+    pub touched: Option<Vec<Touched>>,
 }
 
 pub(super) fn path(dir: &Path, tx: TxId) -> PathBuf {
@@ -156,7 +169,8 @@ fn encode(kept: &Kept) -> Vec<u8> {
         out.extend_from_slice(&(changes.len() as u64).to_le_bytes());
         out.extend_from_slice(changes);
     }
-    // Last, and only when there are any: a file without them ends here.
+    out.extend_from_slice(&kept.at.to_le_bytes());
+    out.push(u8::from(kept.statements.is_some()));
     if let Some((statements, tables)) = &kept.statements {
         for list in [statements, tables] {
             count(&mut out, list.len());
@@ -165,9 +179,57 @@ fn encode(kept: &Kept) -> Vec<u8> {
             }
         }
     }
+    out.push(u8::from(kept.touched.is_some()));
+    if let Some(touched) = &kept.touched {
+        count(&mut out, touched.len());
+        for of in touched {
+            put(&mut out, of.table.as_bytes());
+            put_access(&mut out, of.read.as_ref());
+            put_access(&mut out, of.write.as_ref());
+        }
+    }
     let sum = crc32fast::hash(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
+}
+
+fn put_access(out: &mut Vec<u8>, access: Option<&Access>) {
+    match access {
+        None => out.push(0),
+        Some(Access::All) => out.push(1),
+        Some(Access::Keys { column, values }) => {
+            out.push(2);
+            put(out, column.as_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            for key in values {
+                match key {
+                    Key::Int(n) => {
+                        out.push(0);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    Key::Uuid(text) => {
+                        out.push(1);
+                        put(out, text.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a transaction that holds `locks` may have read and written, where
+/// nothing says it was not serializable.
+fn touched_by(locks: &HeldLocks) -> Vec<Touched> {
+    let of = |(table, mode): &(String, TableMode)| Touched {
+        table: crate::core::mvcc::fold_lock_name(table).into_owned(),
+        read: Some(Access::All),
+        write: (*mode != TableMode::AccessShare).then_some(Access::All),
+    };
+    let mut all: Vec<Touched> = locks.tables.iter().map(of).collect();
+    // One table held in two modes is there twice: the one that writes counts.
+    all.sort_by(|a, b| (&a.table, a.write.is_none()).cmp(&(&b.table, b.write.is_none())));
+    all.dedup_by(|a, b| a.table == b.table);
+    all
 }
 
 fn decode(bytes: &[u8]) -> Option<Kept> {
@@ -175,7 +237,9 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
     if crc32fast::hash(body).to_le_bytes() != *sum {
         return None;
     }
-    let mut at = Reader(body.strip_prefix(MAGIC.as_slice())?);
+    let old = body.starts_with(OLD_MAGIC);
+    let magic: &[u8] = if old { OLD_MAGIC } else { MAGIC };
+    let mut at = Reader(body.strip_prefix(magic)?);
     let mut kept = Kept::default();
     for _ in 0..at.count()? {
         let mode = *TableMode::ALL.get(at.byte()? as usize)?;
@@ -201,9 +265,23 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         let len = usize::try_from(at.long()?).ok()?;
         kept.changes = Some((snapshot, at.take(len)?.to_vec()));
     }
-    if !at.0.is_empty() {
-        let mut list = || (0..at.count()?).map(|_| at.text()).collect::<Option<Vec<String>>>();
-        kept.statements = Some((list()?, list()?));
+    if old {
+        if !at.0.is_empty() {
+            kept.statements = Some((at.texts()?, at.texts()?));
+        }
+        kept.touched = Some(touched_by(&kept.locks));
+        return at.0.is_empty().then_some(kept);
+    }
+    kept.at = at.long()?;
+    if at.byte()? != 0 {
+        kept.statements = Some((at.texts()?, at.texts()?));
+    }
+    if at.byte()? != 0 {
+        let mut touched = Vec::new();
+        for _ in 0..at.count()? {
+            touched.push(Touched { table: at.text()?, read: at.access()?, write: at.access()? });
+        }
+        kept.touched = Some(touched);
     }
     at.0.is_empty().then_some(kept)
 }
@@ -232,6 +310,29 @@ impl<'a> Reader<'a> {
     fn text(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?.to_vec()).ok()
     }
+    fn texts(&mut self) -> Option<Vec<String>> {
+        (0..self.count()?).map(|_| self.text()).collect()
+    }
+    fn access(&mut self) -> Option<Option<Access>> {
+        match self.byte()? {
+            0 => Some(None),
+            1 => Some(Some(Access::All)),
+            2 => {
+                let column = self.text()?.into_boxed_str();
+                let mut values = HashSet::new();
+                for _ in 0..self.count()? {
+                    let key = match self.byte()? {
+                        0 => Key::Int(i128::from_le_bytes(self.take(16)?.try_into().ok()?)),
+                        1 => Key::Uuid(self.text()?.into_boxed_str()),
+                        _ => return None,
+                    };
+                    values.insert(key);
+                }
+                Some(Some(Access::Keys { column, values }))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +352,55 @@ mod tests {
             },
             changes: Some((u64::MAX, vec![9; 300])),
             statements: Some((vec!["INSERT INTO par VALUES (1)".into(), "é".into()], vec!["par".into()])),
+            at: 77 << 16,
+            touched: Some(vec![
+                Touched {
+                    table: "ch".into(),
+                    read: Some(Access::Keys {
+                        column: "id".into(),
+                        values: HashSet::from([Key::Int(-5), Key::Uuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())]),
+                    }),
+                    write: None,
+                },
+                Touched { table: "par".into(), read: None, write: Some(Access::All) },
+            ]),
+        }
+    }
+
+    /// As the first builds of 1.2.10 wrote it.
+    fn encode_old(kept: &Kept) -> Vec<u8> {
+        let bare = Kept { statements: None, at: 0, touched: None, ..kept.clone() };
+        let new = encode(&bare);
+        // Without the magic, the clock, two flags and the sum.
+        let mut out = OLD_MAGIC.to_vec();
+        out.extend_from_slice(&new[MAGIC.len()..new.len() - 14]);
+        if let Some((statements, tables)) = &kept.statements {
+            for list in [statements, tables] {
+                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                list.iter().for_each(|text| put(&mut out, text.as_bytes()));
+            }
+        }
+        let sum = crc32fast::hash(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    /// Breaks when a transaction an earlier build prepared loses its locks,
+    /// or passes for one that was not serializable.
+    #[test]
+    fn a_file_without_a_word_on_isolation_is_read_as_a_serializable_ones() {
+        let all = Some(Access::All);
+        let touched = Some(vec![
+            Touched { table: "ch".into(), read: all.clone(), write: all.clone() },
+            Touched { table: "par".into(), read: all.clone(), write: all },
+            Touched { table: "seen".into(), read: Some(Access::All), write: None },
+        ]);
+        let mut kept = kept();
+        kept.locks.tables.push(("par".into(), TableMode::AccessShare));
+        kept.locks.tables.push(("Seen".into(), TableMode::AccessShare));
+        for kept in [Kept { statements: None, ..kept.clone() }, kept] {
+            let read = decode(&encode_old(&kept)).unwrap();
+            assert_eq!(read, Kept { at: 0, touched: touched.clone(), ..kept });
         }
     }
 
@@ -258,7 +408,16 @@ mod tests {
     fn what_is_kept_reads_back_and_a_torn_file_does_not() {
         let none = Some((vec![], vec![]));
         let without = Kept { statements: None, ..kept() };
-        for kept in [kept(), Kept::default(), Kept { changes: None, ..kept() }, without, Kept { statements: none, ..Kept::default() }] {
+        let not_serializable = Kept { touched: None, ..kept() };
+        let all = [
+            kept(),
+            Kept::default(),
+            Kept { changes: None, ..kept() },
+            without,
+            not_serializable,
+            Kept { statements: none, ..Kept::default() },
+        ];
+        for kept in all {
             let bytes = encode(&kept);
             assert_eq!(decode(&bytes).as_ref(), Some(&kept));
             for cut in 0..bytes.len() {

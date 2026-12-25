@@ -193,6 +193,52 @@ async fn a_column_only_tables_rows_follow_the_outcome_over_a_restart() {
     .await;
 }
 
+/// Breaks when a write skew passes because one of its two halves was
+/// prepared before a restart: that half read `x` and wrote `y`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serializable_one_counts_for_others_after_a_restart() {
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path()).await;
+        let mut s = session(&db);
+        all(
+            &db,
+            &mut s,
+            &[
+                "CREATE TABLE x (v INT)",
+                "CREATE TABLE y (v INT)",
+                "CREATE TABLE z (v INT)",
+                "INSERT INTO x VALUES (1)",
+                "INSERT INTO y VALUES (1)",
+                BEGIN,
+                "SELECT v FROM x",
+                "UPDATE y SET v = 2",
+                "PREPARE TRANSACTION 'g'",
+            ],
+        )
+        .await;
+        drop(s);
+        let (db, dir) = next_start(db, dir, crash).await;
+        let mut s = session(&db);
+        for sql in ["SELECT v FROM y", "UPDATE x SET v = 2"] {
+            ok(&db, &mut s, BEGIN).await;
+            let e = send(&db, &mut s, sql).await.expect_err(sql);
+            assert!(e.contains("40001"), "{sql}: {e}");
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        // Tables it did not touch are free, and so is every lower level.
+        all(&db, &mut s, &[BEGIN, "INSERT INTO z VALUES (1)", "SELECT v FROM z", "COMMIT"]).await;
+        all(&db, &mut s, &["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT v FROM y", "COMMIT"]).await;
+        ok(&db, &mut s, "COMMIT PREPARED 'g'").await;
+        assert_eq!(db.transactions.ssi.recorded(), 0);
+        all(&db, &mut s, &[BEGIN, "SELECT v FROM y", "UPDATE x SET v = 2", "COMMIT"]).await;
+        assert_eq!(text(&db, "SELECT x.v, y.v FROM x, y").await, "2|2");
+        drop(s);
+        close(db, &dir);
+    }
+}
+
 /// What an open block's locks hold off, a prepared one's do, whichever
 /// session or start gives the outcome; and nothing of them is left after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -28,8 +28,11 @@ async fn count(database: &Arc<Database>) -> u64 {
 
 /// A node with one peer that never answers, under `mode`, strict or not.
 async fn isolated(strict: bool, mode: SyncMode) -> Arc<Database> {
+    isolate(super::test_support::in_memory_database().await, strict, mode).await
+}
+
+async fn isolate(one: Arc<Database>, strict: bool, mode: SyncMode) -> Arc<Database> {
     let (socket, port) = listener();
-    let one = super::test_support::in_memory_database().await;
     let config = ReplicationConfig {
         node_id: 1,
         listen_port: port,
@@ -79,6 +82,64 @@ async fn without_strict_the_same_node_still_commits_and_counts_a_timeout() {
     assert_ne!(response.first(), Some(&3), "{}", String::from_utf8_lossy(&response[1..]));
     assert_eq!(count(&one).await, 1);
     assert!(one.replication.stats().ack_timeouts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+/// Breaks when a transaction is prepared that this node may not commit, when
+/// one it may not commit now is lost, or when COMMIT PREPARED answers before
+/// the peers it has to wait for.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_transaction_is_held_to_the_peers_as_a_commit_is() {
+    use std::sync::atomic::Ordering;
+
+    super::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = Database::try_new_named(&dir.path().to_string_lossy(), false, "strict_prepared").await;
+    let one = isolate(Arc::new(on_disk.expect("the database should open")), false, SyncMode::Quorum(1)).await;
+    let strict = |on: bool| {
+        let config = ReplicationConfig { strict: on, ..(*one.replication.config()).clone() };
+        one.replication.set_config(config).unwrap();
+    };
+    let prepare = async |id: u32| {
+        let tx = one.transactions.begin();
+        let sql = format!("INSERT INTO strict_t (id, v) VALUES ({id}, 'p')");
+        let purpose = recognize_query_purpose(&sql).unwrap();
+        let r = crate::core::rql::executor::execute_in_txn(purpose, one.clone(), tx).await;
+        assert_ne!(r.first(), Some(&3), "{}", String::from_utf8_lossy(&r[1..]));
+        let prepared = one.prepare_transaction(tx, &format!("g{id}"), || Ok(()));
+        if prepared.is_err() {
+            one.abort_transaction(tx);
+        }
+        prepared.map(drop)
+    };
+
+    prepare(1).await.unwrap();
+    prepare(2).await.unwrap();
+    strict(true);
+    let e = prepare(3).await.unwrap_err();
+    assert!(e.starts_with("25006"), "{e}");
+    let e = one.end_prepared("g1", true, None, || panic!("it did not end")).unwrap_err();
+    assert!(e.starts_with("25006"), "{e}");
+    assert_eq!(one.prepared().unwrap().into_keys().collect::<Vec<_>>(), ["g1", "g2"]);
+    assert_eq!(count(&one).await, 0);
+
+    // Its peer does not answer: waited for, and counted.
+    strict(false);
+    let waits = || one.replication.stats().ack_timeouts.load(Ordering::Relaxed);
+    let before = waits();
+    let ended = one.end_prepared("g1", true, None, || {}).unwrap();
+    assert_eq!(waits(), before);
+    one.publish_ended(ended).await.unwrap();
+    assert_eq!((waits(), count(&one).await), (before + 1, 1));
+
+    // Under strict the client is told, and the commit stands. (Turned on
+    // after the question whether the write is taken, as a peer lost then.)
+    let ended = one.end_prepared("g2", true, None, || {}).unwrap();
+    strict(true);
+    let e = one.publish_ended(ended).await.unwrap_err();
+    assert_eq!(crate::pgwire::sqlstate_for(&e), "08007", "{e}");
+    assert_eq!(count(&one).await, 2);
+    assert!(one.prepared().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

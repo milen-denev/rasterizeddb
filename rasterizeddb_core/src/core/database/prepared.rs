@@ -47,6 +47,14 @@
 //! until its outcome is asked for here, and with it how the group ended it
 //! (`prepared_held::note_ended`): `COMMIT PREPARED` answers by that, after a
 //! restart too.
+//!
+//! **Under statement replication** the peers get it at its `COMMIT PREPARED`,
+//! as they get any transaction at its commit, and that waits for them where a
+//! `COMMIT` would. What stands in the way of its commit there is asked at
+//! `PREPARE`: whether this node may take writes (`Replication::admit_write`),
+//! and whether its statements are all there and fit one record. The peers run
+//! them after everything committed since, whose rows an `UPDATE` over many
+//! rows did not see here ([`Database::written_since`] tells of it).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,7 +63,7 @@ use crate::core::mvcc::owner::LockOwner;
 use crate::core::mvcc::transaction::TransactionManager;
 use crate::core::mvcc::{TxId, TxOutcome};
 
-use super::Database;
+use super::{Database, TransactionFamily};
 use super::prepared_held::{self as held, Kept};
 pub(crate) use super::prepared_held::for_a_mark as prepared_held_for_a_mark;
 
@@ -164,6 +172,18 @@ fn what_to_wait_for(certified: bool, settled: bool, commit: bool, lost: bool, ea
         (false, false) if commit || earlier_run => Wait::Log,
         (false, false) => Wait::Nothing,
     }
+}
+
+/// A prepared transaction that [`Database::end_prepared`] ended.
+#[must_use = "its peers are waited for by Database::publish_ended"]
+#[derive(Debug)]
+pub struct Ended {
+    pub tx: TxId,
+    /// Of one it committed. Dropped, its record goes to the peers, and
+    /// nobody waits for them.
+    family: Option<TransactionFamily>,
+    /// An earlier call committed it and failed after that.
+    earlier: bool,
 }
 
 /// A prepared transaction, as its line has it.
@@ -329,6 +349,19 @@ impl Database {
                 return Err(in_use());
             }
         }
+        // A transaction that could not be committed is not prepared.
+        self.replicated_writes_taken(tx)?;
+        if self.replication.is_active() && self.transactions.wrote_family(tx) && !self.replication.gathered_whole(tx) {
+            return Err("55000: the transaction began before replication was turned on, and the peers would not get all of it; \
+                        run it again"
+                .to_string());
+        }
+        // The clock first: what is stamped after it was committed by others.
+        let at = self.replication.clock().read();
+        let statements = self.replication.copy_capture(&self.members_of(tx));
+        if let Some((statements, _)) = &statements {
+            crate::replication::Replication::fits(statements).map_err(|e| format!("54000: {e}"))?;
+        }
         // As its COMMIT would be: the COMMIT PREPARED is not to fail for the
         // ids it took. (Those another leader gives while it is prepared are
         // not held against it.)
@@ -360,7 +393,9 @@ impl Database {
         let kept = Kept {
             locks: self.row_locks.held_by_block(tx),
             changes: self.changes_of(tx),
-            statements: self.replication.copy_capture(&self.members_of(tx)),
+            statements,
+            at,
+            touched: self.transactions.ssi.touched(tx),
         };
         let named = held::write(&dir, tx, &kept)
             .map_err(|e| format!("58030: the transaction's locks could not be kept for its outcome: {e}"))
@@ -427,6 +462,9 @@ impl Database {
                     if let Err(refused) = self.row_locks.retake(t.tx, &kept.locks) {
                         log::error!("prepared transaction \"{gid}\": these of its locks could not be taken again: {refused}");
                     }
+                    if let Some(touched) = kept.touched {
+                        self.transactions.ssi.restore_prepared(t.tx, touched);
+                    }
                     #[cfg(feature = "sharding_raft")]
                     if let Some(changes) = &kept.changes
                         && let Err(e) = self.put_changes_back(t.tx, changes)
@@ -436,7 +474,8 @@ impl Database {
                 }
                 Ok(None) => log::warn!(
                     "prepared transaction \"{gid}\" has no record of its locks (it was prepared by a server older than 1.2.10, \
-                     or restored at a backup mark): until it ends, rows it only locked and the tables it wrote are not protected"
+                     or restored at a backup mark): until it ends, rows it only locked and the tables it wrote are not protected, \
+                     and a serializable transaction is not checked against it"
                 ),
                 Err(e) => log::error!("prepared transaction \"{gid}\": its locks could not be read, so it holds none: {e}"),
             }
@@ -602,10 +641,8 @@ impl Database {
         }
     }
 
-    /// `COMMIT PREPARED 'gid' [AT '<timestamp>']` (`commit`, with the
-    /// transaction's commit timestamp, `shard::clock`) or `ROLLBACK PREPARED
-    /// 'gid'`: the transaction it ended. `ended` takes what was kept under
-    /// `gid`, before another transaction can be prepared under it.
+    /// [`Self::end_prepared`] for a caller that does not wait for the
+    /// replication peers: they get it all the same.
     pub fn finish_prepared(
         &self,
         gid: &str,
@@ -613,6 +650,43 @@ impl Database {
         at: Option<u64>,
         ended: impl FnOnce(),
     ) -> Result<TxId, String> {
+        self.end_prepared(gid, commit, at, ended).map(|ended| ended.tx)
+    }
+
+    /// Hands a prepared transaction that was committed to the peers, and
+    /// waits for them as a `COMMIT` does (`Database::publish_transaction`).
+    /// An error (08007) says that it is committed here, and that the peers
+    /// did not acknowledge it in time.
+    pub async fn publish_ended(&self, ended: Ended) -> Result<(), String> {
+        match ended.family {
+            Some(family) => self.publish_transaction(family).await,
+            None if ended.earlier => self.replication.wait_for_earlier().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether strict replication lets this node commit what `tx` wrote. The
+    /// error leads with 25006.
+    fn replicated_writes_taken(&self, tx: TxId) -> Result<(), String> {
+        if self.replication.is_active() && self.transactions.wrote_family(tx) {
+            self.replication.admit_write()?;
+        }
+        Ok(())
+    }
+
+    /// `COMMIT PREPARED 'gid' [AT '<timestamp>']` (`commit`, with the
+    /// transaction's commit timestamp, `shard::clock`) or `ROLLBACK PREPARED
+    /// 'gid'`: the transaction it ended, for [`Self::publish_ended`]. `ended`
+    /// takes what was kept under `gid`, before another transaction can be
+    /// prepared under it. After an error it is still prepared, or a second
+    /// call finishes what this one committed.
+    pub fn end_prepared(
+        &self,
+        gid: &str,
+        commit: bool,
+        at: Option<u64>,
+        ended: impl FnOnce(),
+    ) -> Result<Ended, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
         let _claim = Finishing::claim(finishing_key(&self.prepared_path()?, gid))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
@@ -624,6 +698,8 @@ impl Database {
         let _gate = GATE.read();
         // Whether its outcome is in the log already.
         let mut logged = false;
+        // Its record for the peers, let go once the commit is durable.
+        let mut family = None;
         let running = || self.transactions.outcome(tx) == TxOutcome::InProgress;
         let committed = || in_set(&COMMITTED, |c| c.contains(&(self.id, tx)));
         if running() {
@@ -653,19 +729,22 @@ impl Database {
             if !running() {
                 return Err(gone());
             }
-            let unsent = !self.statements_ready(tx);
+            // Before anything is told of the commit, the Raft group first of
+            // all: refused here, it stays prepared.
+            self.replicated_writes_taken(tx)?;
+            let met = self.statements_ready(gid, tx)?;
             crate::core::shard::clock::note_decided(self.id, tx, at);
             match self.commit_written_transaction(tx) {
-                Ok(mut family) => {
+                Ok(mut own) => {
                     // One aborted since the check above stays aborted.
                     if self.transactions.outcome(tx) != TxOutcome::Committed {
                         return Err(gone());
                     }
                     in_set(&COMMITTED, |c| c.insert((self.id, tx)));
-                    logged = family.logged;
+                    logged = own.logged;
                     #[cfg(feature = "logical_replication")]
-                    self.tell_slots(&mut family, logged);
-                    drop(family);
+                    self.tell_slots(&mut own, logged);
+                    family = Some(own);
                 }
                 Err(e) => {
                     let said = self.not_committed(gid, tx, e);
@@ -676,7 +755,10 @@ impl Database {
                     }
                 }
             }
-            self.note_unsent(gid, tx, unsent, tx < self.transactions.opened_at());
+            self.note_unstreamed(gid, tx);
+            if family.is_some() && !met.is_empty() {
+                tell_of_drift(gid, &met);
+            }
         } else if !commit {
             if committed() {
                 return Err(format!("55000: prepared transaction \"{gid}\" has been committed; COMMIT PREPARED ends it"));
@@ -711,7 +793,8 @@ impl Database {
         #[cfg(feature = "sharding_raft")]
         in_set(&UNKNOWN, |u| u.remove(&(self.id, tx)));
         ended();
-        Ok(tx)
+        let earlier = commit && family.is_none();
+        Ok(Ended { tx, family, earlier })
     }
 
     /// The outcome of a transaction that was prepared, into the log without a
@@ -745,43 +828,89 @@ impl Database {
         said
     }
 
-    /// Before a COMMIT PREPARED: `tx`'s statements where the commit takes
-    /// them from for the peers. A restart emptied that, or an attempt before
-    /// this one took them. `false` when they were not kept.
-    fn statements_ready(&self, tx: TxId) -> bool {
+    /// Before a COMMIT PREPARED on a node that replicates: `tx`'s statements
+    /// where the commit takes them from for the peers (a restart emptied
+    /// that, or an attempt before this one took them), or why it cannot be
+    /// committed: without them no peer would ever get it. Answers
+    /// [`Self::written_since`].
+    fn statements_ready(&self, gid: &str, tx: TxId) -> Result<Vec<String>, String> {
         if !self.replication.is_active() {
-            return true;
+            return Ok(Vec::new());
         }
         let kept = self.prepared_dir().and_then(|dir| held::read(&dir, tx).map_err(|e| e.to_string()));
-        if let Err(e) = &kept {
-            log::error!("the statements of prepared transaction {tx} could not be read: {e}");
-        }
-        match kept.ok().flatten().and_then(|kept| kept.statements) {
-            Some(statements) => self.replication.put_capture_back(tx, &self.members_of(tx), statements),
-            // Of this run, they are still where they were gathered.
-            None => return tx >= self.transactions.opened_at(),
-        }
-        true
+        let why = match kept {
+            Ok(Some(Kept { statements: Some(statements), at, .. })) => {
+                let met = self.written_since(&statements, at);
+                self.replication.put_capture_back(tx, &self.members_of(tx), statements);
+                return Ok(met);
+            }
+            // It only locked rows: the peers miss nothing.
+            Ok(_) if !self.transactions.wrote_family(tx) => return Ok(Vec::new()),
+            Ok(_) => "were not kept (it was prepared while replication was off or by a server older than 1.2.10, or restored at \
+                      a backup mark)"
+                .to_string(),
+            Err(e) => format!("could not be read ({e})"),
+        };
+        Err(format!(
+            "55000: prepared transaction \"{gid}\" cannot be committed while this server replicates: its statements for the \
+             peers {why}. After REPLICATION DISABLE it can be, on this server alone; ROLLBACK PREPARED undoes it"
+        ))
     }
 
-    /// A prepared transaction has committed: says what will not get it.
-    /// `statements`: the peers, as nothing was kept for them. `earlier_run`:
-    /// it was prepared before this start, and the change streams have only
-    /// what was kept for them (`cdc::keep_prepared`).
-    fn note_unsent(&self, gid: &str, tx: TxId, statements: bool, earlier_run: bool) {
-        if statements {
-            self.replication.note_capture_failure(format!(
-                "Prepared transaction \"{gid}\" was committed after a restart, and its statements had not been kept (it was \
-                 prepared by a server older than 1.2.10, or while replication was off); the peers will not receive them"
-            ));
+    /// The tables a prepared transaction wrote that others have written since
+    /// its PREPARE (`at`), when it has a statement whose rows the peers look
+    /// for again: they run it after those writes, and it may take rows that
+    /// it did not meet here. By what this node knows: another node's write
+    /// that was committed there before `at` and arrived after it is not told
+    /// from an earlier one.
+    fn written_since(&self, (statements, tables): &(Vec<String>, Vec<String>), at: u64) -> Vec<String> {
+        // Not known when it was prepared.
+        if at == 0 {
+            return Vec::new();
         }
+        let since = |table: &&String| self.replication.table_stamp(table.as_str()).is_some_and(|stamp| stamp.hlc > at);
+        let met: Vec<String> = tables.iter().filter(since).cloned().collect();
+        if met.is_empty() || statements.iter().all(|sql| self.names_its_rows(sql)) {
+            return Vec::new();
+        }
+        met
+    }
+
+    /// Whether `sql`, a statement of a transaction's record, writes the same
+    /// rows whatever else its table holds.
+    fn names_its_rows(&self, sql: &str) -> bool {
+        if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "INSERT") {
+            let mut words = sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            return !words.any(|word| word.eq_ignore_ascii_case("SELECT"));
+        }
+        crate::core::rql::executor::writes_at_most_one_row(self, sql)
+    }
+
+    /// `tx`, prepared, has committed: says so if the change streams do not
+    /// carry it. Of one prepared before this start they have only what was
+    /// kept for them (`cdc::keep_prepared`).
+    fn note_unstreamed(&self, gid: &str, tx: TxId) {
         #[cfg(not(feature = "logical_replication"))]
-        let _ = (tx, earlier_run);
+        let _ = (gid, tx);
         #[cfg(feature = "logical_replication")]
-        if earlier_run && crate::core::cdc::active() && !crate::core::cdc::was_kept(self.id, tx) {
+        if tx < self.transactions.opened_at() && crate::core::cdc::active() && !crate::core::cdc::was_kept(self.id, tx) {
             log::error!("prepared transaction \"{gid}\" was committed after a restart: the change streams do not carry it");
         }
     }
+}
+
+/// Tells the client and the log that the peers may end with other rows
+/// ([`Database::written_since`]). Not refused: whoever sends a `COMMIT
+/// PREPARED` has decided, and may have committed the other parts.
+fn tell_of_drift(gid: &str, tables: &[String]) {
+    let message = format!(
+        "prepared transaction \"{gid}\" was committed, and others had written to {} since it was prepared: the replication peers \
+         run its statements after those writes, and may change rows there that it did not change here; compare the nodes with \
+         REPLICATION CHECK",
+        tables.join(", ")
+    );
+    log::warn!("{message}");
+    crate::core::notice::push("WARNING", "01000", message);
 }
 
 #[cfg(feature = "sharding_raft")]
