@@ -286,7 +286,7 @@ pub(crate) fn parse_cursor(tokens: &[Token]) -> Option<Result<CursorDecl, TsqlEr
             select.truncate(f);
         }
     }
-    if !kw(&select, 0, "SELECT") && !kw(&select, 0, "WITH") {
+    if !kw(&select, 0, "SELECT") && !kw(&select, 0, "WITH") || super::translate::with_write::verb(&select).is_some() {
         return Some(Err(TsqlError::syntax("a cursor's FOR needs a SELECT")));
     }
     Some(Ok(CursorDecl {

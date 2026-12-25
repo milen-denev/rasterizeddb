@@ -602,6 +602,21 @@ mod tests {
         assert!(render_text(&insert).starts_with("SELECT s.Id, s.Qty FROM"));
     }
 
+    /// A MERGE behind a WITH reads its CTEs from tables they are copied to
+    /// (`with_write::merge_copies`), also in a condition's subquery.
+    #[test]
+    fn parses_a_merge_over_copied_ctes() {
+        let m = parse(&t(
+            r##"MERGE INTO dbo.T USING "#rdb_merge1" AS n ON T.id = n.i
+            WHEN MATCHED AND EXISTS (SELECT 1 FROM "#rdb_merge2" AS x WHERE x.i = n.i) THEN DELETE
+            WHEN MATCHED THEN UPDATE SET v = n.v"##,
+        ))
+        .unwrap();
+        assert!(!m.derived_source());
+        assert_eq!((m.source_alias.as_str(), m.clauses.len()), ("n", 2));
+        assert!(m.clauses[0].condition.as_ref().unwrap().iter().any(|t| t.ident() == Some("#rdb_merge2")));
+    }
+
     #[test]
     fn refuses_what_would_answer_differently() {
         let m = parse(&t(

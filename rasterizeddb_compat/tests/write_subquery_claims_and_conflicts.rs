@@ -302,6 +302,21 @@ async fn an_assignment_reading_target_and_source_in_a_block_loses_no_increment()
     }
 }
 
+/// The SQL Server front end's write to a CTE (`executor::CHOSEN_BEFORE`): the
+/// value was worked out before the write, whose text reads nothing of the row
+/// but its key.
+///
+/// Mutation: without the alias's rule the stale number is stored, and every
+/// increment made between the two is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_worked_out_before_the_write_loses_no_increment() {
+    let stmt = "WITH q AS (SELECT id AS k, v + 1 AS n FROM t WHERE id = 1) \
+                UPDATE t AS rdb_target SET v = q.n FROM q WHERE rdb_target.id = q.k";
+    for block in [false, true] {
+        counts_every_increment(stmt, block, 40, 0).await;
+    }
+}
+
 /// The values a correlated subquery of the SET list gives are looked up by
 /// the row's own columns: read under another snapshot than the rows, a row
 /// changed between the two found none and was set to NULL.

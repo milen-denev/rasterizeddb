@@ -5798,6 +5798,279 @@ async fn tiberius_a_recursions_columns_are_told_past_its_limit() {
     assert_eq!(number(&e), Some(310), "{e}");
 }
 
+/// INSERT, UPDATE and DELETE behind a WITH: each was cut in two or sent as
+/// T-SQL writes it. What a plain one does (identity, counts, OUTPUT, joins,
+/// TOP) is done, and what follows with no semicolon is its own statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_with_in_front_of_a_write() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Ww (Id int IDENTITY(1,1) PRIMARY KEY, A int, B nvarchar(20)); \
+         CREATE TABLE Wn (I int PRIMARY KEY, X int); INSERT INTO Wn VALUES (1, 100), (2, 200)",
+    )
+    .await
+    .unwrap();
+    // No INTO, a column list, a UNION, the identity and the count.
+    let r = batch(
+        &mut c,
+        "WITH n AS (SELECT 1 AS i), m (j) AS (SELECT 2) INSERT Ww (A, B) SELECT i, N'x' FROM n UNION ALL SELECT j, N'y' FROM m \
+         SELECT @@ROWCOUNT AS n, CAST(SCOPE_IDENTITY() AS int) AS id SELECT A FROM Ww ORDER BY A",
+    )
+    .await
+    .unwrap();
+    assert_eq!((r[0][0].get::<i32, _>(0), r[0][0].get::<i32, _>(1)), (Some(2), Some(2)));
+    assert_eq!(int(&r[1]), [1, 2]);
+    let r = batch(&mut c, "WITH n AS (SELECT 3 AS i) INSERT INTO Ww (A) OUTPUT inserted.Id, inserted.A SELECT i FROM n").await.unwrap();
+    assert_eq!((r[0][0].get::<i32, _>("Id"), r[0][0].get::<i32, _>("A")), (Some(3), Some(3)));
+    let r = batch(&mut c, "WITH n AS (SELECT 1 AS i) INSERT INTO Ww (A) VALUES (4) SELECT 2").await.unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    // An UPDATE and a DELETE over a join, the target named by its alias.
+    let r = batch(
+        &mut c,
+        "WITH n AS (SELECT I, X FROM Wn WHERE I < 9) UPDATE a SET a.A = n.X, B = N'set' FROM Ww a JOIN n ON a.Id = n.I \
+         SELECT @@ROWCOUNT SELECT A FROM Ww ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    assert_eq!(int(&r[1]), [100, 200, 3, 4]);
+    // The target second in the FROM clause.
+    let r = batch(
+        &mut c,
+        "WITH n AS (SELECT I, X FROM Wn WHERE I = 2) UPDATE Ww SET A += n.X FROM n JOIN Ww ON Ww.Id = n.I SELECT A FROM Ww ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [100, 400, 3, 4]);
+    let r = batch(&mut c, "WITH n AS (SELECT 1 AS i) DELETE a OUTPUT deleted.Id FROM Ww a JOIN n ON a.Id = n.i").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    // An outer join keeps the rows without a match.
+    let r = batch(
+        &mut c,
+        "WITH n AS (SELECT I FROM Wn) DELETE a FROM Ww a LEFT JOIN n ON a.Id = n.I WHERE n.I IS NULL AND a.Id = 4 \
+         SELECT @@ROWCOUNT SELECT Id FROM Ww ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    assert_eq!(int(&r[1]), [2, 3]);
+    let r = batch(&mut c, "WITH n AS (SELECT 1 AS i) DELETE TOP (1) FROM Ww WHERE Id > (SELECT i FROM n) SELECT COUNT(*) FROM Ww").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
+    // A parameter in the CTE and one behind it.
+    let n = c
+        .execute("WITH n AS (SELECT @P1 AS i) INSERT INTO Ww (A, B) SELECT i, @P2 FROM n", &[&7i32, &"p"])
+        .await
+        .unwrap();
+    assert_eq!(n.total(), 1);
+    // Over the limit of SET ROWCOUNT, or refused: nothing is written.
+    let before = int(&batch(&mut c, "SELECT COUNT(*) FROM Ww").await.unwrap()[0]);
+    assert!(batch(&mut c, "SET ROWCOUNT 1; WITH n AS (SELECT I FROM Wn) INSERT INTO Ww (A) SELECT I FROM n").await.is_err());
+    batch(&mut c, "SET ROWCOUNT 0").await.unwrap();
+    let e = batch(&mut c, "WITH n AS (SELECT 1 AS i) INSERT INTO n SELECT 1").await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
+    assert_eq!(int(&batch(&mut c, "SELECT COUNT(*) FROM Ww").await.unwrap()[0]), before);
+    // A CTE's name hides the table's; a SELECT and a SELECT INTO go on.
+    let r = batch(
+        &mut c,
+        "WITH Wn AS (SELECT 55 AS I) INSERT INTO Ww (A) SELECT I FROM Wn SELECT A FROM Ww WHERE A = 55; \
+         WITH n AS (SELECT I FROM Wn) SELECT I FROM n ORDER BY I; \
+         WITH n AS (SELECT I FROM Wn) SELECT I INTO Winto FROM n; SELECT COUNT(*) FROM Winto",
+    )
+    .await
+    .unwrap();
+    assert_eq!((int(&r[0]), int(&r[1]), int(&r[2])), (vec![55], vec![1, 2], vec![2]));
+}
+
+/// A CTE that is the target of the write: the rows it takes of its table,
+/// by the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_cte_is_the_target_of_a_write() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Dup (Id int PRIMARY KEY, Email nvarchar(50) NULL, N int NULL, Seen datetime2 NULL); \
+         CREATE TABLE Heap (Id int, N int); INSERT INTO Heap VALUES (1, 1), (1, 1)",
+    )
+    .await
+    .unwrap();
+    let fill = "DELETE FROM Dup; INSERT INTO Dup (Id, Email, N) VALUES (1, N'a', 1), (2, N'a', 2), (3, N'b', 3), (4, NULL, 4), (5, NULL, NULL), (6, N'a', 6)";
+    batch(&mut c, fill).await.unwrap();
+    // The de-duplication: NULLs are one group; `*` reads a datetime2(7).
+    let r = batch(
+        &mut c,
+        "WITH c AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY Email ORDER BY Id) AS rn FROM Dup) DELETE FROM c WHERE rn > 1 \
+         SELECT @@ROWCOUNT SELECT Id FROM Dup ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    assert_eq!(int(&r[1]), [1, 3, 4]);
+    batch(&mut c, fill).await.unwrap();
+    // The first rows of an order; NULL sorts first.
+    let r = batch(&mut c, "WITH c AS (SELECT TOP (2) * FROM Dup ORDER BY N) DELETE FROM c SELECT Id FROM Dup ORDER BY Id").await.unwrap();
+    assert_eq!(int(&r[0]), [2, 3, 4, 6]);
+    batch(&mut c, fill).await.unwrap();
+    // Columns renamed and computed, a NULL and a time assigned.
+    let r = batch(
+        &mut c,
+        "WITH c (k, mail, num, seq) AS (SELECT Id, Email, N, ROW_NUMBER() OVER (ORDER BY Id DESC) FROM Dup) \
+         UPDATE c SET num = seq * 10, mail = NULL WHERE k < 3 SELECT @@ROWCOUNT SELECT N FROM Dup WHERE Id < 4 ORDER BY Id \
+         SELECT Id FROM Dup WHERE Email IS NULL ORDER BY Id; \
+         WITH c AS (SELECT Id, Seen FROM Dup WHERE Id = 1) UPDATE c SET Seen = '2026-01-02T03:04:05.1234567'; \
+         SELECT Id FROM Dup WHERE Seen IS NOT NULL",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [2]);
+    assert_eq!(int(&r[1]), [60, 50, 3]);
+    assert_eq!(int(&r[2]), [1, 2, 4, 5]);
+    assert_eq!(int(&r[3]), [1]);
+    // Joined to another CTE, and answered by OUTPUT under the CTE's name.
+    let r = batch(
+        &mut c,
+        "WITH c AS (SELECT Id AS k, N FROM Dup), v AS (SELECT 3 AS i, 33 AS w) UPDATE x SET N = v.w OUTPUT inserted.k, inserted.N FROM c x JOIN v ON x.k = v.i",
+    )
+    .await
+    .unwrap();
+    assert_eq!((r[0][0].get::<i32, _>("k"), r[0][0].get::<i32, _>("N")), (Some(3), Some(33)));
+    for (sql, want) in [
+        ("WITH c AS (SELECT *, ROW_NUMBER() OVER (ORDER BY Id) AS rn FROM Heap) DELETE FROM c WHERE rn > 1", 40000),
+        ("WITH c AS (SELECT Email, COUNT(*) AS n FROM Dup GROUP BY Email) DELETE FROM c", 4403),
+        ("WITH c AS (SELECT Id, N + 1 AS m FROM Dup) UPDATE c SET m = 1", 4406),
+        ("WITH c AS (SELECT d.Id FROM Dup d JOIN Heap h ON h.Id = d.Id) DELETE FROM c", 4405),
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(want), "{sql}: {e}");
+    }
+    let r = batch(&mut c, "SELECT COUNT(*) FROM Dup SELECT COUNT(*) FROM Heap").await.unwrap();
+    assert_eq!((int(&r[0]), int(&r[1])), (vec![6], vec![2]));
+}
+
+/// A write to a CTE beside a session that changes its rows: what was chosen
+/// before the change is not written over it, no two workers take one job, and
+/// a row that no longer matches is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_to_a_cte_sees_its_rows_as_they_are() {
+    let wait = std::time::Duration::from_secs(30);
+    let s = start();
+    let mut other = connect(&s).await;
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Cw (Id int PRIMARY KEY, V int, Status int)").await.unwrap();
+    let claim = "WITH q AS (SELECT TOP (1) * FROM Cw WITH (ROWLOCK, UPDLOCK, READPAST) WHERE Status = 0 ORDER BY Id) \
+                 UPDATE q SET Status = 1 OUTPUT inserted.Id";
+    for (held, sql, answer, left) in [
+        ("UPDATE Cw SET V = 10 WHERE Id = 1", "WITH x AS (SELECT * FROM Cw WHERE Id = 1) UPDATE x SET V = V + 1 SELECT 0", vec![0], "11 0 0"),
+        (claim, claim, vec![2], "0 0 0"),
+        ("UPDATE Cw SET V = 500 WHERE Id = 2", "WITH x AS (SELECT * FROM Cw WHERE V < 100) DELETE FROM x WHERE Id = 2 SELECT 0", vec![0], "0 500 0"),
+    ] {
+        batch(&mut c, "DELETE FROM Cw; INSERT INTO Cw VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0)").await.unwrap();
+        batch(&mut other, &format!("BEGIN TRAN; {held}")).await.unwrap();
+        let running = tokio::spawn(async move {
+            let got = batch(&mut c, sql).await.map(|r| int(&r[0]));
+            (got, c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "it waits: {sql}");
+        batch(&mut other, "COMMIT").await.unwrap();
+        let got;
+        (got, c) = tokio::time::timeout(wait, running).await.expect("it goes on").unwrap();
+        assert_eq!(got.unwrap_or_else(|e| panic!("{sql}: {e}")), answer, "{sql}");
+        let values = int(&batch(&mut c, "SELECT V FROM Cw ORDER BY Id").await.unwrap()[0]);
+        assert_eq!(values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" "), left, "{sql}");
+    }
+    // And in a transaction of its own, which goes on.
+    batch(&mut c, "UPDATE Cw SET V = 0").await.unwrap();
+    batch(&mut other, "BEGIN TRAN; UPDATE Cw SET V = 10 WHERE Id = 1").await.unwrap();
+    let running = tokio::spawn(async move {
+        let sql = "BEGIN TRAN; UPDATE Cw SET V = 7 WHERE Id = 3; WITH x AS (SELECT * FROM Cw WHERE Id = 1) UPDATE x SET V = V + 1; COMMIT";
+        let failed = batch(&mut c, sql).await.err();
+        (failed, c)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    batch(&mut other, "COMMIT").await.unwrap();
+    let (failed, mut c) = tokio::time::timeout(wait, running).await.expect("it goes on").unwrap();
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(int(&batch(&mut c, "SELECT V FROM Cw WHERE Id <> 2 ORDER BY Id").await.unwrap()[0]), [11, 7]);
+}
+
+/// UPDATE and DELETE whose FROM is a join in parentheses write the joined
+/// rows, not every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_write_over_a_join_in_parentheses() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE Pj (Id int PRIMARY KEY, V int); INSERT INTO Pj VALUES (1, 1), (2, 2), (3, 3); \
+         CREATE TABLE Pn (I int PRIMARY KEY); INSERT INTO Pn VALUES (2)",
+    )
+    .await
+    .unwrap();
+    let r = batch(
+        &mut c,
+        "UPDATE Pj SET V = 20 FROM (Pj INNER JOIN Pn ON Pj.Id = Pn.I) SELECT @@ROWCOUNT \
+         SELECT V FROM Pj ORDER BY Id; \
+         WITH n AS (SELECT 3 AS i) UPDATE a SET V = 30 FROM Pn CROSS JOIN (Pj a JOIN n ON a.Id = n.i) SELECT @@ROWCOUNT; \
+         DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I) SELECT V FROM Pj ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!((int(&r[0]), int(&r[1])), (vec![1], vec![1, 20, 3]));
+    assert_eq!((int(&r[2]), int(&r[3])), (vec![1], vec![1, 30]));
+    // What else reads the target CTE reads its own columns: one email.
+    let r = batch(
+        &mut c,
+        "CREATE TABLE Pd (Id int PRIMARY KEY, Email nvarchar(20)); INSERT INTO Pd VALUES (1, N'a'), (2, N'a'); \
+         WITH c AS (SELECT Email FROM Pd), u AS (SELECT DISTINCT * FROM c) DELETE FROM c WHERE (SELECT COUNT(*) FROM u) > 1; \
+         SELECT COUNT(*) FROM Pd",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [2]);
+}
+
+/// A MERGE behind a WITH: its CTEs as the source, inside a derived source
+/// and in a condition's subquery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_with_in_front_of_a_merge() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE Wm (Id int PRIMARY KEY, V int); INSERT INTO Wm VALUES (1, 10), (2, 20), (3, 30)").await.unwrap();
+    let r = batch(
+        &mut c,
+        "WITH n AS (SELECT 1 AS i, 11 AS v UNION ALL SELECT 4, 44), gone AS (SELECT 3 AS g) \
+         MERGE INTO Wm USING n ON Wm.Id = n.i \
+         WHEN MATCHED THEN UPDATE SET V = n.v \
+         WHEN NOT MATCHED THEN INSERT (Id, V) VALUES (n.i, n.v) \
+         WHEN NOT MATCHED BY SOURCE AND Wm.Id IN (SELECT g FROM gone) THEN DELETE; \
+         SELECT @@ROWCOUNT; SELECT V FROM Wm ORDER BY Id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(int(&r[0]), [3]);
+    assert_eq!(int(&r[1]), [11, 20, 44]);
+    // Inside a transaction, from a query over the CTE, with parameters; the
+    // tables the CTEs were copied to are gone.
+    for _ in 0..2 {
+        let n = c
+            .execute(
+                "BEGIN TRAN; WITH n AS (SELECT @P1 AS i) MERGE Wm AS t USING (SELECT i + 1 AS k FROM n) AS s ON t.Id = s.k \
+                 WHEN MATCHED THEN UPDATE SET V = V + @P2; COMMIT",
+                &[&1i32, &5i32],
+            )
+            .await
+            .unwrap();
+        assert_eq!(n.total(), 1);
+    }
+    let r = batch(&mut c, "SELECT V FROM Wm WHERE Id = 2 SELECT COUNT(*) FROM sys.tables WHERE name LIKE '%rdb_merge%'").await.unwrap();
+    assert_eq!((int(&r[0]), int(&r[1])), (vec![30], vec![0]));
+    let e = batch(&mut c, "WITH n AS (SELECT Id FROM Wm) MERGE n USING Wm ON n.Id = Wm.Id WHEN MATCHED THEN DELETE;").await.unwrap_err();
+    assert_eq!(number(&e), Some(40000), "{e}");
+}
+
 /// What drivers and tools SET at connect is taken; a name that is no option
 /// is 195 and a value the engine does not work by is refused, where both
 /// were passed over.

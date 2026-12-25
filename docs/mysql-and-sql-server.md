@@ -80,7 +80,7 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
-| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING` |
+| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
@@ -311,7 +311,9 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 | `IDENTITY(1,1)`, `SCOPE_IDENTITY()`, `@@IDENTITY` | `serial`, the captured value |
 | `OUTPUT INSERTED.x` / `DELETED.x` | `RETURNING x` |
 | EF Core's `MERGE … ON 1=0 WHEN NOT MATCHED THEN INSERT … OUTPUT` | a multi-row `INSERT … RETURNING` |
-| `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p` |
+| `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p`; a `DELETE` over an outer join or `APPLY` by the table's key |
+| `WITH c AS (…) INSERT/UPDATE/DELETE …` | the statement as it is sent alone, the CTEs in front |
+| `WITH c AS (…) DELETE FROM c`, `UPDATE c SET …` | the rows of the CTE's table, by its key |
 | `ISNULL`, `LEN`, `GETDATE`, `DATEADD`, `DATEDIFF` (boundaries), `CONVERT(…, style)`, `IIF`, `CHARINDEX`, `COUNT` (an `int`), … | engine functions |
 | `WITH (UPDLOCK)`, `WITH (XLOCK)` on a `SELECT` | `FOR UPDATE` (since 1.2.3; it was dropped before): the rows read stay locked until the transaction ends, so a read-then-write cannot lose another transaction's write. Not applied with aggregates, `GROUP BY`, `DISTINCT` or set operations |
 | `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3). The login needs the `UPDATE` right on at least one column of the table, besides `SELECT` |
@@ -339,6 +341,26 @@ no option, `SET CONSTRAINTS` and `SET ROLE` among them, is error 195.
 **Deferred constraints.** T-SQL has none: `DEFERRABLE` or `INITIALLY DEFERRED`
 on a `PRIMARY KEY`, `UNIQUE` or index is error 102. After a foreign key's
 `REFERENCES …` the clause reaches the engine and is honoured.
+
+**A CTE as the target of a write.** `WITH c AS (SELECT *, ROW_NUMBER() OVER
+(PARTITION BY email ORDER BY id) AS rn FROM t) DELETE FROM c WHERE rn > 1`
+and `UPDATE c SET …` write the one table the CTE reads, directly or through
+another CTE, with `TOP`, `WHERE`, `ORDER BY`, renamed columns, joins behind it
+and `OUTPUT`. The table needs a primary key or a unique key of `NOT NULL`
+columns: without one two equal rows cannot be told apart, and the write is
+refused. `DISTINCT`, `GROUP BY` or an aggregate in the CTE is error 4403, a
+set operation 4426, several tables 4405 (also where SQL Server would write
+one of them), a computed column assigned 4406. An `INSERT` or a `MERGE` into
+a CTE is refused. A `datetime2(7)` column the statement reads through a CTE
+is refused, as in a `SELECT`.
+
+A row another session changes between the CTE's reading and the write is
+waited for and never written over: the statement then runs again, so two
+workers that take the next row of a queue this way get two rows. After a few
+times, and inside a transaction under `SET XACT_ABORT ON` at once, it ends in
+error 1205, where SQL Server's update locks would have made it wait before it
+read. The hints `UPDLOCK` and `READPAST` in such a CTE change nothing: a row
+another session holds is waited for, not passed over.
 
 **Computed rows.** `GENERATE_SERIES(1, 3)` gives a column `value`, also inside
 `INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's
@@ -524,7 +546,8 @@ a filtered index that is not unique is built over every row.
   client asks for; the client is told so.
 - **`MERGE`** with `WHEN MATCHED [AND …] THEN UPDATE/DELETE`, `WHEN NOT
   MATCHED [BY TARGET] THEN INSERT`, `WHEN NOT MATCHED BY SOURCE [AND …]`,
-  from a table, a subquery or `VALUES`: run atomically as statements the
+  from a table, a subquery, `VALUES` or the CTEs of a `WITH` in front, which
+  its conditions may read too: run atomically as statements the
   engine has; a target row matched twice is error 8672.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
@@ -590,7 +613,8 @@ that updates a column its `ON` reads, `FOR XML RAW/AUTO/EXPLICIT`, stored
 functions and triggers, `rowversion`, computed columns, sequences, synonyms, unique indexes
 with any other filter, `APPLY` of a table-valued function other than `OPENJSON`, `OPENJSON` over a
 row's JSON in a plain join,
-`TOP … PERCENT/WITH TIES`, `OUTPUT … INTO`, `SELECT @v = @v
+`TOP … PERCENT/WITH TIES`, `INSERT TOP`, `UPDATE`/`DELETE TOP` over a join, an
+outer join in `UPDATE … FROM`, `OUTPUT … INTO`, `SELECT @v = @v
 + … FROM` over more than one row, and Windows authentication.
 `TRY_CAST`/`TRY_CONVERT` raise the conversion error where SQL Server would
 return NULL.

@@ -1724,7 +1724,7 @@ impl Session {
     async fn load_on_update(&mut self, tokens: &[Token]) {
         self.on_update.clear();
         let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
-        if !matches!(head.as_str(), "UPDATE" | "INSERT" | "REPLACE") {
+        if !matches!(head.as_str(), "UPDATE" | "INSERT" | "REPLACE") && translate::write_behind_with(tokens).is_none() {
             return;
         }
         if !self.bridge().database.has_table(translate::ON_UPDATE_TABLE) {
@@ -2422,6 +2422,7 @@ impl Session {
         };
         let locks = tokens.iter().any(|t| t.is_word("FOR") || t.is_word("LOCK") || t.is_word("INTO"));
         if matches!(head.as_str(), "SELECT" | "WITH")
+            && translate::write_behind_with(tokens).is_none()
             && !locks
             && matches!(level.to_ascii_uppercase().as_str(), "READ COMMITTED" | "READ UNCOMMITTED")
         {

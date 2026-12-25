@@ -104,11 +104,7 @@ fn statements<'t>(stmts: &[Stmt], text: &'t str, out: &mut Vec<(&'t str, String)
             Stmt::Simple(tokens) => {
                 let kind = match tokens.first().and_then(|t| t.upper()).as_deref() {
                     Some("SELECT") if tokens.iter().any(|t| t.is_word("INTO")) => "SELECT INTO".to_string(),
-                    Some("WITH") => ["INSERT", "UPDATE", "DELETE", "MERGE"]
-                        .into_iter()
-                        .find(|w| tokens.iter().any(|t| t.is_word(w)))
-                        .unwrap_or("SELECT")
-                        .to_string(),
+                    Some("WITH") => super::translate::with_write::verb(tokens).unwrap_or("SELECT").to_string(),
                     Some(w @ ("CREATE" | "ALTER" | "DROP")) => {
                         let object = tokens.get(1).and_then(|t| t.upper()).unwrap_or_default();
                         format!("{w} {object}").trim_end().to_string()
@@ -268,6 +264,18 @@ mod tests {
         assert!(matches!(showplan(&tokens("set showplan_text off")), Some(Ok(PlanMode::Off))));
         assert!(matches!(showplan(&tokens("SET SHOWPLAN_ALL OFF DELETE t")), Some(Err(e)) if e.number == 1067));
         assert!(showplan(&tokens("UPDATE t SET showplan_all = 1")).is_none());
+    }
+
+    /// Mutation: the first verb found anywhere called a MERGE an INSERT.
+    #[test]
+    fn a_plan_names_the_write_behind_a_with() {
+        let sql = "WITH n AS (SELECT 1 AS i) MERGE t USING n ON t.id = n.i WHEN NOT MATCHED THEN INSERT (id) VALUES (n.i); \
+                   WITH n AS (SELECT 1 AS i) DELETE FROM t WHERE id IN (SELECT i FROM n); WITH n AS (SELECT 1 AS i) SELECT i FROM n";
+        let stmts = translate::parse_batch(&tokens(sql)).unwrap_or_else(|e| panic!("{}", e.message));
+        let mut out = Vec::new();
+        statements(&stmts, sql, &mut out);
+        let kinds: Vec<&str> = out.iter().map(|(_, kind)| kind.as_str()).collect();
+        assert_eq!(kinds, ["MERGE", "DELETE", "SELECT"]);
     }
 
     /// Mutation: dropping `attribute` makes a document no reader parses.

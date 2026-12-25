@@ -42,6 +42,9 @@ const SERVER_NAME: &str = "rasterizeddb";
 const TOO_MANY_CONNECTIONS: &str =
     "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
+/// How often a write to a CTE that met another session's write is run again
+/// inside a transaction (`Session::forward_whole`).
+const CTE_WRITE_REPLAYS: usize = 8;
 
 /// The levels a recursive CTE fills with no `MAXRECURSION`: the anchor's and
 /// 100 more.
@@ -2838,20 +2841,44 @@ impl Session {
         self.aliases = forward.aliases.clone();
         self.ticks = forward.ticks.clone();
         self.binary_lengths = forward.binary_lengths.clone();
-        // The statement's verb, as SQL Server's messages name it.
-        self.verb = forward
-            .statements
-            .iter()
-            .rev()
-            .find(|s| !s.is_empty())
-            .and_then(|s| s.split_whitespace().next())
+        // The statement's verb, as SQL Server's messages name it: behind
+        // its CTEs.
+        let last_sql = forward.statements.iter().rev().find(|s| !s.is_empty()).map_or("", |s| s.as_str());
+        let behind = match crate::core::rql::cte::split_with(last_sql) {
+            Ok(Some((_, rest))) => Some(rest),
+            _ => None,
+        };
+        self.verb = behind
+            .as_deref()
+            .unwrap_or(last_sql)
+            .split_whitespace()
+            .next()
             .and_then(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|v| w.eq_ignore_ascii_case(v)))
             .unwrap_or("INSERT");
+        // A write to a CTE is held to the rows as it chose them, and one that
+        // another session changed is a conflict. The engine runs it again
+        // outside a block only; in one it is undone to its savepoint and
+        // run again here, where SQL Server would have waited for the row.
+        let again = guarded
+            && forward.statements.len() == 1
+            && behind.is_some()
+            && last_sql.contains(&format!(" AS {} ", crate::core::rql::executor::CHOSEN_BEFORE));
+        let mut replays = if again { CTE_WRITE_REPLAYS } else { 0 };
         self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
-            let outcome = self
-                .exchange(sql, &bound, capture, forward.extra_column.as_ref())
-                .await;
+            let outcome = loop {
+                let outcome = self
+                    .exchange(sql, &bound, capture, forward.extra_column.as_ref())
+                    .await;
+                let conflict = matches!(&outcome, Ok(Outcome::Failed(n, false)) if n.code == "40001");
+                if !conflict || replays == 0 {
+                    break outcome;
+                }
+                replays -= 1;
+                if self.silent(&format!("ROLLBACK TO SAVEPOINT {STATEMENT_SAVEPOINT}")).await.is_err() {
+                    break outcome;
+                }
+            };
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
@@ -3520,11 +3547,13 @@ impl Session {
         };
         let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
         let next = tokens.get(1).and_then(|t| t.upper()).unwrap_or_default();
+        // The write behind a WITH.
+        let behind = translate::with_write::verb(tokens);
         // It may make or drop what a later statement reads of the
         // catalogue: that one reads again (`fresh_extras`).
         if self.extras_wants.any
             && matches!(
-                head.as_str(),
+                behind.unwrap_or(&head),
                 "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "EXEC" | "EXECUTE" | "USE" | "ROLLBACK" | "INSERT" | "DELETE"
             )
         {
@@ -3597,8 +3626,12 @@ impl Session {
             "OPEN" | "CLOSE" | "FETCH" | "DEALLOCATE" => {
                 self.cursor_statement(&head, tokens, params).await
             }
-            "MERGE" if self.rowcount_limit.is_some() => Err(TsqlError::unsupported("MERGE under SET ROWCOUNT")),
-            "MERGE" if !super::merge::is_insert_only(tokens) => self.merge(tokens, params).await,
+            _ if (head == "MERGE" || behind == Some("MERGE")) && self.rowcount_limit.is_some() => {
+                Err(TsqlError::unsupported("MERGE under SET ROWCOUNT"))
+            }
+            _ if behind == Some("MERGE") || (head == "MERGE" && !super::merge::is_insert_only(tokens)) => {
+                self.merge(tokens, params).await
+            }
             "SET" if matches!(tokens.get(1).map(|t| &t.tok), Some(Tok::UserVar(_))) => {
                 let Some(Tok::UserVar(name)) = tokens.get(1).map(|t| &t.tok) else {
                     unreachable!()
@@ -4569,7 +4602,12 @@ impl Session {
         drop(room);
         let stmts = self.statements_of(&tokens)?;
         let query = match &stmts[..] {
-            [Stmt::Simple(t)] if (kw(t, 0, "SELECT") || kw(t, 0, "WITH")) && find_top(t, 0, &["INTO"]).is_none() => Some(t.clone()),
+            [Stmt::Simple(t)] if (kw(t, 0, "SELECT") || kw(t, 0, "WITH"))
+                && find_top(t, 0, &["INTO"]).is_none()
+                && translate::with_write::verb(t).is_none() =>
+            {
+                Some(t.clone())
+            }
             _ => None,
         };
         let Some(query) = query else {
@@ -6657,7 +6695,21 @@ impl Session {
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
         let levels = translate::recursion_levels(tokens)?;
-        let m = super::merge::parse(tokens)?;
+        // The CTEs in front of it that it reads, each a table filled first.
+        let (copies, tokens) = if kw(tokens, 0, "WITH") {
+            let mut seq = self.temp_seq;
+            let read = self.translated(tokens.to_vec(), params, |t, env| {
+                translate::with_write::merge_copies(t, env, || {
+                    seq += 1;
+                    format!("#rdb_merge{seq}")
+                })
+            });
+            self.temp_seq = seq;
+            read?
+        } else {
+            (Vec::new(), tokens.to_vec())
+        };
+        let m = super::merge::parse(&tokens)?;
         let database = self.bridge().database.clone();
         if !database.has_table(&m.target_name) {
             return Err(TsqlError::new(
@@ -6677,8 +6729,17 @@ impl Session {
         .await
         .map_err(|e| self.engine_error(&e))?;
         self.merge_levels = levels;
-        let r = self.merge_steps(&m, pk.as_deref(), params).await;
+        let r = match self.copy_ctes(&copies, params).await {
+            Ok(()) => self.merge_steps(&m, pk.as_deref(), params).await,
+            Err(e) => Err(e),
+        };
         self.merge_levels = None;
+        if r.is_ok() {
+            for (table, _) in &copies {
+                let table = ident_sql(&self.temp_name(table));
+                let _ = self.silent(&format!("DROP TABLE IF EXISTS {table}")).await;
+            }
+        }
         let end = match (&r, outer) {
             (Ok(_), true) => "RELEASE SAVEPOINT rdb_tds_merge",
             (Ok(_), false) => "COMMIT",
@@ -6694,6 +6755,26 @@ impl Session {
         self.rowcount = n as i64;
         self.statement_done(if self.nocount { 0 } else { tds::DONE_COUNT }, 0xc1, n);
         Ok(Flow::Next)
+    }
+
+    /// Fills the tables a MERGE reads its CTEs from
+    /// ([`translate::with_write::merge_copies`]).
+    async fn copy_ctes(&mut self, copies: &[(String, Vec<Token>)], params: Option<&ParamCtx>) -> Result<(), TsqlError> {
+        for (table, query) in copies {
+            let query = self.bind_names(query).unwrap_or_else(|| query.clone());
+            if let Some(p) = params {
+                p.used.lock().clear();
+            }
+            let forward = self.translated(query, params, |t, env| translate::translate("", t, env))?;
+            let bound = bound_values(params);
+            let table = ident_sql(&self.temp_name(table));
+            for sql in forward.statements {
+                self.query_bound(&format!("CREATE TABLE {table} AS {sql}"), &bound)
+                    .await
+                    .map_err(|e| self.engine_error(&e))?;
+            }
+        }
+        Ok(())
     }
 
     async fn merge_steps(
@@ -7515,7 +7596,8 @@ fn first_query(stmts: &[Stmt]) -> Option<&[Token]> {
     stmts.iter().find_map(|s| match s {
         Stmt::Simple(t) => {
             let assigns = matches!(t.get(1).map(|t| &t.tok), Some(Tok::UserVar(_))) && t.get(2).is_some_and(|t| t.is_op("="));
-            let query = (kw(t, 0, "SELECT") && !assigns && find_top(t, 0, &["INTO"]).is_none()) || kw(t, 0, "WITH");
+            let query = (kw(t, 0, "SELECT") && !assigns && find_top(t, 0, &["INTO"]).is_none())
+                || (kw(t, 0, "WITH") && translate::with_write::verb(t).is_none());
             query.then_some(&t[..])
         }
         Stmt::Block(b) => first_query(b),
