@@ -32,6 +32,10 @@ pub(super) fn written(name: &str) -> &str {
     }
 }
 
+/// The most entries PostgreSQL takes in a select list. Stars that double the
+/// columns at each level are refused here, and not written out first.
+const MOST_ENTRIES: usize = 1664;
+
 type Edit = (usize, usize, String);
 /// The columns, under the names they have now, of the relations that start at
 /// these tokens.
@@ -124,6 +128,10 @@ fn one_round(r: &Reader<'_>) -> Result<Vec<Edit>, Stop> {
         if !edits.is_empty() {
             return Ok(edits);
         }
+    }
+    let too_many = |c: &Vec<Column>| c.len() > MOST_ENTRIES && repeats(c);
+    if scopes.iter().flat_map(|s| &s.relations).any(|x| !x.function && x.table.is_none() && x.columns.as_ref().is_some_and(too_many)) {
+        return Err(Stop::Refused("54011", format!("target lists can have at most {MOST_ENTRIES} entries")));
     }
     let mut stop = None;
     let mut tried: Vec<(usize, usize)> = Vec::new();
