@@ -2226,3 +2226,19 @@ async fn an_interval_column_is_added_in_a_where() {
         assert_eq!(one(&db, &mut s, sql).await, want, "{sql}");
     }
 }
+
+/// A date of the joined source in an assigned expression is a date.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_date() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE ud_t (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "CREATE TABLE ud_s (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "INSERT INTO ud_t VALUES (1, NULL), (2, NULL)").await;
+    ok(&db, &mut s, "INSERT INTO ud_s VALUES (1, '2026-01-31'), (2, '2026-02-10')").await;
+    ok(&db, &mut s, "UPDATE ud_t t SET d = s.d + 1 FROM ud_s s WHERE s.id = t.id").await;
+    assert_eq!(
+        one(&db, &mut s, "SELECT id, d FROM ud_t ORDER BY id").await,
+        vec![r(&[Some("1"), Some("2026-02-01")]), r(&[Some("2"), Some("2026-02-11")])]
+    );
+}
