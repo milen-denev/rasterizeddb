@@ -69,7 +69,7 @@ async fn a_dropped_customers_sessions_end_first() {
     next.execute("CREATE TABLE theirs (id INT PRIMARY KEY)", &[]).await.unwrap();
     for old in [&unused, &idle] {
         let e = old.query("SELECT id FROM theirs", &[]).await.map(|_| ()).expect_err("a login to the database that was dropped").to_string();
-        assert!(e.contains("57P01") || e.contains("password authentication failed"), "{e}");
+        assert!(e.contains("57P01") || e.contains("authentication failed for user"), "{e}");
     }
 
     // Another customer, and the operator, go on.
