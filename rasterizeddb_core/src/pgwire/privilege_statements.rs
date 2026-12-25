@@ -3783,24 +3783,33 @@ fn owners_bodies_refusal<'a>(
                     }
                     // (Its functions are called by who reads it.)
                     if view.kind == ViewKind::View {
-                        texts.push(view.definition);
+                        match functions::marked_for_owner_of(database, view.definition, rows, &view.name, tx).await {
+                            Ok(text) => texts.push(text),
+                            Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+                        }
                     }
                 }
             }
             if !functions::may_call_a_routine(database, &text).await {
                 continue;
             }
-            for (name, args) in functions::called_with(database, &text) {
+            for called in functions::called_with(database, &text) {
+                let name = called.name.clone();
                 let routines = match functions::load(database, Some(&name), tx).await {
                     Ok(routines) => routines,
                     Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
                 };
-                let Some(routine) = functions::called_one(&routines, args) else { continue };
+                let Some(routine) = functions::called_function(database, &routines, &called, rows, tx).await else { continue };
                 let key = crate::core::rql::routine_rights::key_for(rows, routine);
-                if !seen.insert(format!("{key}/{args}")) {
+                if !seen.insert(format!("{key}/{}", called.args)) {
                     continue;
                 }
                 let Some(body) = functions::query_put_in(routine) else { continue };
+                // (Its calls are its owner's, as they are where it is put in.)
+                let body = match functions::marked_for_owner_of(database, body, rows, &key, tx).await {
+                    Ok(body) => body,
+                    Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+                };
                 let owner = match privileges::owner_of(rows, &key) {
                     Some(owner) if role_on_record(database, owner, tx).await == Some(false) => owner,
                     _ => {
