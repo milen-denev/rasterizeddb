@@ -5,7 +5,7 @@ import { sql, join, raw, RasterizedDbError, IntervalValue } from '../dist/index.
 import { scanSql } from '../dist/core/sqlscan.js';
 import { literalString } from '../dist/core/literals.js';
 import { renderStatement, writeStatement, readRows, rowBuilder } from '../dist/core/protocol.js';
-import { parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
+import { cidrText, parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
 import { parseUrl, resolveConfig } from '../dist/core/config.js';
 import { Writer } from '../dist/core/bytes.js';
 import { nodeTransport } from '../dist/index.js';
@@ -251,6 +251,28 @@ test('native cells', () => {
   assert.equal(t.b, '9007199254740993');
   assert.equal(t.d, '2024-01-02 03:04:05.006+00');
   assert.equal(t.e, '2024-01-02');
+});
+
+// The server's layout (`value_codec::parse_inet`): a family byte, sixteen
+// address bytes with an IPv4 address in the first four, the prefix length.
+// Reading the last four instead made every IPv4 address 0.0.0.0.
+test('inet cells: IPv4, IPv6, and a prefix length', () => {
+  const inet = (family, address, bits) => {
+    const out = new Uint8Array(18);
+    out[0] = family;
+    out.set(address, 1);
+    out[17] = bits;
+    return cell(Tag.Inet, out);
+  };
+  const v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  const mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4];
+  const buf = row(inet(4, [10, 0, 0, 1], 32), inet(4, [192, 168, 0, 0], 16), inet(6, v6, 128), inet(6, v6, 64), inet(6, mapped, 128), inet(4, [10, 1, 2, 3], 32));
+  const post = [undefined, undefined, undefined, undefined, undefined, cidrText];
+  const [r] = readRows(buf, 0, rowBuilder(['a', 'b', 'c', 'd', 'e', 'f'], post), DEFAULT_DECODE);
+  assert.deepEqual(r, { a: '10.0.0.1', b: '192.168.0.0/16', c: '2001:db8::1', d: '2001:db8::1/64', e: '::ffff:1.2.3.4', f: '10.1.2.3/32' });
+  assert.equal(cidrText('10.0.0.0/8'), '10.0.0.0/8');
+  assert.equal(cidrText('::1'), '::1/128');
+  assert.equal(cidrText(null), null);
 });
 
 test('a row with more cells than names is refused', () => {

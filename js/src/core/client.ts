@@ -16,7 +16,7 @@ import {
   type ColumnInfo, type RowBuilder, type Statement,
 } from './protocol.js';
 import { Sql } from './sql.js';
-import { arrayElementOid, MissingScale, Oid, textParser, type DecodeOptions, type ElementParser } from './values.js';
+import { arrayElementOid, cidrText, MissingScale, Oid, textParser, type DecodeOptions, type ElementParser } from './values.js';
 import type { Transport } from '../transport/types.js';
 
 export interface QueryOptions {
@@ -590,7 +590,8 @@ export class Client implements Executor {
             return inner === undefined ? undefined : textParser(inner, this.decode) ?? ((t: string) => t);
           });
           const scales = columns.map((c) => (c.oid === Oid.numeric && c.typmod >= 4 ? (c.typmod - 4) & 0xffff : undefined));
-          d = { columns, build: rowBuilder(columns.map((c) => c.name), undefined, element), scales };
+          const post = columns.map((c) => (c.oid === Oid.cidr ? cidrText : undefined));
+          d = { columns, build: rowBuilder(columns.map((c) => c.name), post, element), scales };
         }
       }
     } catch (e) {
