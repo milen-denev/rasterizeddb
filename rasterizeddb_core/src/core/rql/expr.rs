@@ -6568,7 +6568,8 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
                     .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                 && raw
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !crate::core::rql::catalog_views::is_quoted_word(&raw);
             string(if plain {
                 raw
             } else {

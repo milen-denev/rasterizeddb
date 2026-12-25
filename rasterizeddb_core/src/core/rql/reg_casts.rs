@@ -249,7 +249,7 @@ pub(crate) fn pg_catalog_function_of(oid: i64) -> Option<&'static str> {
 }
 
 /// The same for the catalogues and their indexes, `pg_class` for 1259.
-fn pg_catalog_relation_of(oid: i64) -> Option<&'static str> {
+pub(crate) fn pg_catalog_relation_of(oid: i64) -> Option<&'static str> {
     listed(include_str!("../../pgwire/pg18_relation_oids.txt"), oid)
 }
 
@@ -257,6 +257,12 @@ fn pg_catalog_relation_of(oid: i64) -> Option<&'static str> {
 /// information schema among others: what has it is not known here.
 fn given_by_initdb(oid: i64) -> bool {
     (12_000..16_384).contains(&oid)
+}
+
+/// Whether `name` is a type's of the database: an enum's, a domain's, or that
+/// of the rows of a table or a view.
+pub(crate) fn names_a_type(database: &Database, name: &str) -> bool {
+    database.types.contains(name) || database.domains.contains(name) || database.schema_view(name).is_some() || database.views.contains(name)
 }
 
 /// An enum's or a domain's name as `regtype` reads it, `mood`, `public.mood`
@@ -364,6 +370,10 @@ fn rewrite_as(
     user_function: &dyn Fn(&str) -> bool,
     runs: bool,
 ) -> Result<Option<String>, (&'static str, String)> {
+    if let Some(plain) = plain_constants(sql) {
+        let read = rewrite_as(&plain, relation_exists, user_type, user_function, runs)?;
+        return Ok(Some(read.unwrap_or(plain)));
+    }
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("reg") {
         return Ok(None);
@@ -394,6 +404,138 @@ fn rewrite_as(
         }
     }
     Ok(named.or(ordered).or(arrays))
+}
+
+/// `sql` with each constant of [`REG_TYPES`] as `'t'::regclass` and what it
+/// is cast on to: without parentheses around it, nor a second cast to its own
+/// type. `None` where they are so already. A function's argument and a
+/// variable are put into a statement in them, `CAST(('t') AS regclass)`, and
+/// what is beside the constant tells whether it is a name or an oid.
+pub(crate) fn plain_constants(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
+    if !contains_ignore_ascii_case(sql, b"reg") {
+        return None;
+    }
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if ["CREATE", "ALTER", "COMMENT", "DROP"].iter().any(|word| starts_with_keyword(head, word)) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let from = i;
+        let after_a_word = i > 0 && (is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.');
+        if bytes[i] == b'\'' && !after_a_word {
+            i = quoted_end(bytes, i, b'\'').max(i + 1).min(bytes.len());
+        } else if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        } else if bytes[i].is_ascii_digit() && !after_a_word {
+            i += bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if bytes.get(i).is_some_and(|b| is_identifier_byte(*b) || *b == b'.') {
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        if let Some((span, text)) = plain_constant(sql, from, i) {
+            i = span.end.max(i);
+            edits.push((span, text));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
+}
+
+/// The value the literal at `from..to` is the constant of, and how it is
+/// written plainly, where it is not ([`plain_constants`]).
+fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<usize>, String)> {
+    use crate::core::sql_scan::starts_with_keyword;
+    const NUMBERS: [&str; 6] = ["oid", "bigint", "int8", "integer", "int4", "int"];
+    /// What a value in parentheses stands behind, and no call's name or list.
+    const BEFORE: [&str; 12] = ["SELECT", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "CASE", "WHERE", "BY", "HAVING", "LIKE"];
+    let bytes = sql.as_bytes();
+    let (mut start, mut end) = (from, to);
+    let mut kind: Option<&'static str> = None;
+    let mut on = String::new();
+    let mut changed = false;
+    let same = |text: &str| REG_TYPES.into_iter().find(|ty| text.trim().eq_ignore_ascii_case(ty));
+    let is_text = |text: &str| ["text", "varchar", "character", "char", "bpchar", "name"].iter().any(|word| starts_with_keyword(text, word));
+    // (`char` alone is of one.)
+    let has_length = |text: &str| match text.split_once('(') {
+        Some(_) => true,
+        None => !["text", "varchar", "name"].iter().any(|word| starts_with_keyword(text, word)),
+    };
+    loop {
+        let after = sql[end..].trim_start();
+        if let Some(ty) = after.strip_prefix("::").map(str::trim_start) {
+            let word = ty.bytes().take_while(|b| is_identifier_byte(*b)).count();
+            let past = sql.len() - ty.len() + word;
+            match same(&ty[..word]) {
+                Some(ty) if array_mark(&sql[past..]) == 0 && kind.is_none_or(|kind| kind == ty) => {
+                    changed |= kind.is_some();
+                    kind = Some(ty);
+                    end = past;
+                    continue;
+                }
+                // Cut to its length, it is the name that is cut.
+                None if kind.is_some() && is_text(ty) && has_length(&ty[..ty.find([')', ',', ':']).unwrap_or(ty.len())]) => {
+                    on = "::text".to_string();
+                    changed = true;
+                }
+                _ => {}
+            }
+            break;
+        }
+        let Some(before) = sql[..start].trim_end().strip_suffix('(') else { break };
+        if strip_word(before, "CAST").is_some() {
+            if !starts_with_keyword(after, "AS") {
+                break;
+            }
+            let Some(close) = matching_close(sql, before.len()) else { break };
+            let ty = sql[sql.len() - after.len() + 2..close].trim();
+            match (same(ty), kind) {
+                (Some(ty), None) => kind = Some(ty),
+                (Some(ty), Some(kind)) if ty == kind => changed = true,
+                (None, Some(_)) if NUMBERS.iter().any(|word| ty.eq_ignore_ascii_case(word)) => {
+                    on = format!("::{ty}");
+                    changed = true;
+                }
+                (None, Some(_)) if is_text(ty) && !ty.ends_with(']') => {
+                    on = if has_length(ty) { format!("::text::{ty}") } else { format!("::{ty}") };
+                    changed = true;
+                }
+                _ => break,
+            }
+            start = before.trim_end().len() - "CAST".len();
+            end = close + 1;
+            if !on.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let Some(rest) = after.strip_prefix(')') else { break };
+        let operand = || rest.trim_start().starts_with("::") || rest.trim_start().starts_with("||");
+        let alone = match before.trim_end().bytes().last() {
+            None | Some(b')' | b']' | b'"' | b'\'') => false,
+            Some(b',') => operand(),
+            Some(b) if is_identifier_byte(b) => BEFORE.iter().any(|word| strip_word(before, word).is_some()),
+            Some(_) => true,
+        };
+        if !alone {
+            break;
+        }
+        changed = true;
+        start = before.len();
+        end = sql.len() - rest.len();
+    }
+    let kind = kind.filter(|_| changed)?;
+    let literal = &sql[from..to];
+    let word = |at: Option<&u8>| at.is_some_and(|b| is_identifier_byte(*b));
+    let left = if start > 0 && word(bytes.get(start - 1)) { " " } else { "" };
+    let right = if word(bytes.get(end)) { " " } else { "" };
+    Some((start..end, format!("{left}{literal}::{kind}{on}{right}")))
 }
 
 /// Whether the value at `start..end` is what the statement puts out: a whole
@@ -1644,7 +1786,8 @@ fn rewrite_literals(
         // name here, so the type it is compared with is its name too. As an
         // oid it was "operator does not exist: text = integer".
         let shown = shown || (kind == "regtype" && compared_with_pg_typeof(sql, span_start, end));
-        let shown = shown || (end == cast_end && read_as_text(sql, span_start, end, &kind));
+        let cast_on = next.starts_with("::");
+        let shown = shown || (end == cast_end && !cast_on && read_as_text(sql, span_start, end, &kind));
         let replacement = if kind == "regclass" {
             let known = |name: &str| relation_exists(name) || crate::core::rql::catalog_model::catalogue_relation_oid(name).is_some();
             let name = match relation_name(&text) {
@@ -1937,7 +2080,11 @@ pub(crate) async fn resolve(
             }
         } else if call == TYPE_OID_OR_NULL || call == TYPE_TEXT_OR_NULL {
             match user_type_name(&text) {
-                Some((name, array)) if type_exists(database, &name, tx).await.map_err(|e| ("XX000", e))? => {
+                Some((name, array))
+                    if database.schema_view(&name).is_some()
+                        || database.views.contains(&name)
+                        || type_exists(database, &name, tx).await.map_err(|e| ("XX000", e))? =>
+                {
                     if call == TYPE_OID_OR_NULL {
                         (crate::core::rql::user_types::oid_of(&name) + i64::from(array)).to_string()
                     } else {

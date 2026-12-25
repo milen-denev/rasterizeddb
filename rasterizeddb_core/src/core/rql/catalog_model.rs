@@ -2884,6 +2884,8 @@ pub fn regclass_name(oid: i64) -> String {
     lookup()
         .and_then(|m| m.relation_name(oid))
         .map(|name| crate::core::rql::reg_casts::regclass_text(&name))
+        // (`pg_class` does not list the catalogues here.)
+        .or_else(|| crate::core::rql::reg_casts::pg_catalog_relation_of(oid).or_else(|| crate::core::rql::catalog_views::relation_of(oid)).map(str::to_string))
         .unwrap_or_else(|| oid.to_string())
 }
 

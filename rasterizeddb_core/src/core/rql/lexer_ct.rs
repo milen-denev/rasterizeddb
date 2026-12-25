@@ -426,7 +426,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             // SQL Server front end; and a row's version, by a statement's own
             // copy of whole rows (`cte::whole_rows_with_hidden`).
             let copied = name == crate::core::rql::row_version::COLUMN
-                && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+                && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+                // And a function's oid, by a statement's catalogue relation.
+                || name.starts_with(crate::core::rql::catalog_model::OID_BESIDE)
+                    && table_name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX);
             if crate::core::rql::nullable::is_hidden(&name) && !crate::core::rql::nullable::is_tick_digit(&name) && !copied {
                 rejection.replace(format!(
                     "column names beginning with __null_ are reserved: '{}'",
