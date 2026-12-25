@@ -10973,7 +10973,10 @@ where
     };
     // (Not with an error of a statement run for the COPY.)
     let place = if INTERNAL_RUN.try_with(|_| ()).is_err() { state.copy_place.take() } else { None };
-    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref(), place.as_deref()).await
+    let temporary = shown.is_some() || table.as_ref().is_some_and(|(_, temporary)| *temporary);
+    let schema = if temporary { crate::core::rql::own_temporaries::SCHEMA } else { "public" };
+    let table = table.as_ref().map(|(table, _)| table.as_str());
+    send_error_response_at(stream, sqlstate, message, position, called, (schema, table), place.as_deref()).await
 }
 
 /// [`fail_statement`] for the block a batch shares, which did not commit at
@@ -27894,19 +27897,20 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true, None, None).await
+    send_error_response_at(stream, sqlstate, message, None, true, ("public", None), None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
 /// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
-/// is `error_position::told`'s, `table` that of a duplicate key.
+/// is `error_position::told`'s, `(schema, table)` that of the table it is
+/// about, which is named here for a duplicate key alone.
 async fn send_error_response_at<S>(
     stream: &mut S,
     sqlstate: &str,
     message: &str,
     position: Option<usize>,
     called: bool,
-    table: Option<&str>,
+    (schema, table): (&str, Option<&str>),
     context: Option<&str>,
 ) -> io::Result<()>
 where
@@ -28011,7 +28015,7 @@ where
             payload.push(0);
         }
         payload.push(b's');
-        payload.extend_from_slice(b"public");
+        payload.extend_from_slice(schema.as_bytes());
         payload.push(0);
         payload.push(b't');
         let table = foreign_key_fields(stored).map_or_else(|| f.table.clone(), |f| shown(&f.table));
@@ -28035,13 +28039,13 @@ where
     if matches!(sqlstate, "23502" | "23514") && raised.is_none() {
         for (field, name) in violated(message) {
             payload.push(field);
-            payload.extend_from_slice(name.as_bytes());
+            payload.extend_from_slice(if field == b's' { schema.as_bytes() } else { name.as_bytes() });
             payload.push(0);
         }
     }
 
     if let Some(table) = table {
-        for (field, name) in [(b's', "public"), (b't', table)] {
+        for (field, name) in [(b's', schema), (b't', table)] {
             payload.push(field);
             payload.extend_from_slice(name.as_bytes());
             payload.push(0);

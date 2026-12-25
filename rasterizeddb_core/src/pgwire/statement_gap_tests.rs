@@ -157,3 +157,27 @@ async fn the_stream_names_an_old_row_by_the_replica_identity() {
     }
     one(&db, &mut s, "SELECT pg_drop_replication_slot('gap_ri')").await;
 }
+
+/// Breaks when an error about a temporary table's row does not name the table
+/// and its schema, at the statement and at the `COMMIT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_names_the_temporary_table_it_is_about() {
+    let db = db().await;
+    let mut s = session(&db);
+    let ok = one(&db, &mut s, "CREATE TEMP TABLE tq (a int primary key, b int check (b > 0), c int unique deferrable initially deferred)").await;
+    assert_eq!(ok, "");
+    assert_eq!(one(&db, &mut s, "INSERT INTO tq VALUES (1, 1, 1)").await, "");
+    for (begin, sql, constraint) in [
+        ("", "INSERT INTO tq VALUES (1, 1, 2)", "tq_pkey"),
+        ("", "INSERT INTO tq VALUES (2, -1, 2)", "tq_b_check"),
+        ("INSERT INTO tq VALUES (2, 1, 1)", "COMMIT", "tq_c_key"),
+    ] {
+        if !begin.is_empty() {
+            assert_eq!(one(&db, &mut s, "BEGIN").await, "");
+            assert_eq!(one(&db, &mut s, begin).await, "");
+        }
+        let error = q(&db, &mut s, sql).await.expect_err(sql);
+        let field = |k: char| error.split('\0').find_map(|f| f.strip_prefix(k)).unwrap_or("").to_string();
+        assert_eq!((field('s'), field('t'), field('n')), ("pg_temp_3".to_string(), "tq".to_string(), constraint.to_string()), "{sql}");
+    }
+}
