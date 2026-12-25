@@ -9883,6 +9883,10 @@ where
     state.statement_failed = false;
     state.statement_error = None;
     state.statement_sqlstate = None;
+    if let Some(own) = drops_an_index(state, stmt) {
+        let run = Box::pin(execute_recorded(database, state, stream, stmt, result_formats, omit_description, prepared));
+        return crate::core::database::block_ddl::with_own_temporaries(own, run).await;
+    }
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
     if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
@@ -12391,6 +12395,10 @@ async fn execute_single_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Some(own) = drops_an_index(state, stmt) {
+        let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+        return crate::core::database::block_ddl::with_own_temporaries(own, run).await;
+    }
     // (A routine's body comes here as written.)
     let plain = uncommented_ddl(stmt);
     let stmt = plain.as_deref().unwrap_or(stmt);
@@ -12488,6 +12496,21 @@ where
 fn stored_ddl(stmt: &str) -> Option<String> {
     crate::core::rql::views::table_ddl(stmt)?;
     crate::core::sql_scan::spaced_identifiers(stmt)
+}
+
+/// For a client's `DROP INDEX`, a routine's body's too, that does not run
+/// among them yet: the session's own temporary tables, whose indexes it means
+/// before others of the name (`block_ddl::with_own_temporaries`).
+fn drops_an_index(state: &SessionState, stmt: &str) -> Option<Vec<String>> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if !starts_with_keyword(after_leading_comments(stmt), "DROP")
+        || !contains_ignore_ascii_case(stmt, b"INDEX")
+        || !state.role_rights()
+        || crate::core::database::block_ddl::among_own_temporaries()
+    {
+        return None;
+    }
+    Some(state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone())).collect())
 }
 
 /// An `ALTER TABLE` or a `DROP TABLE` with a comment in it, without: those

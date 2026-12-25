@@ -82,6 +82,7 @@ use super::rewrite::FileSet;
 use super::{Database, RENAMED_SUFFIXES, copy_files_between, discard_files_in};
 use crate::core::mvcc::TxId;
 use crate::core::mvcc::transaction::ForgetPause;
+use crate::core::row::schema::TableSchema;
 use crate::core::storage_providers::traits::StorageIO;
 
 const INTENT_PREFIX: &str = "__txddl_";
@@ -142,6 +143,35 @@ impl std::fmt::Debug for SwapHold {
 /// creates a table of its name: `__txd_<tx>_<seq>`, which the catalogue views
 /// do not list (a `__` name is the engine's own).
 pub(crate) const ASIDE_PREFIX: &str = "__txd_";
+
+tokio::task_local! {
+    /// The temporary tables of the session whose `DROP INDEX` runs.
+    static OWN_TEMPORARIES: Vec<String>;
+}
+
+/// Runs a session's `DROP INDEX`, whose temporary tables are `own`: an index
+/// it names is one of theirs before another table's
+/// ([`Database::index_table`]).
+pub(crate) async fn with_own_temporaries<F: std::future::Future>(own: Vec<String>, run: F) -> F::Output {
+    OWN_TEMPORARIES.scope(own, run).await
+}
+
+/// Whether this runs inside [`with_own_temporaries`].
+pub(crate) fn among_own_temporaries() -> bool {
+    OWN_TEMPORARIES.try_with(|_| ()).is_ok()
+}
+
+/// Whether `table` is a session's temporary table, or a statement's.
+pub(crate) fn is_temporary(table: &str) -> bool {
+    table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+}
+
+/// Whether `schema` has an index `name` that a `DROP INDEX` takes.
+fn declares_index(schema: &TableSchema, name: &str) -> bool {
+    schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
+        || schema.path_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
+        || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(name))
+}
 
 /// A deferred drop taken out of its block to run ([`Database::block_drops_take`]).
 pub(crate) struct TakenDrop {
@@ -441,20 +471,42 @@ impl Database {
     /// `CREATE INDEX` over columns or a path, or a unique key `CREATE UNIQUE
     /// INDEX` made, partial or not (`UniqueKey::is_index`).
     pub(crate) fn index_owner(&self, name: &str) -> Option<String> {
-        let mut owner: Option<String> = None;
+        self.index_table(name, |schema| declares_index(schema, name))
+    }
+
+    /// The table whose index `name` a statement means, of those `has` finds
+    /// it on. For a session's `DROP INDEX` ([`with_own_temporaries`]): its own
+    /// temporary table's when one has an index of the name, whatever its
+    /// kind, and never another session's temporary table's.
+    pub(crate) fn index_table(&self, name: &str, has: impl Fn(&TableSchema) -> bool) -> Option<String> {
+        let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
+        let mine = own.as_ref().and_then(|own| self.own_index_table(name, |table| own.iter().any(|o| o == table)));
+        let mut found: Option<String> = None;
         self.each_schema(|table, schema| {
-            if owner.is_none()
-                && (schema.secondary_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
-                    || schema.path_indexes.iter().any(|i| !i.is_deleted && i.name.eq_ignore_ascii_case(name))
-                    || schema
-                        .unique_keys
-                        .iter()
-                        .any(|k| !k.is_deleted && k.is_index() && k.name.eq_ignore_ascii_case(name)))
-            {
-                owner = Some(table.to_string());
+            let asked = match &mine {
+                Some(mine) => table == mine,
+                None => own.is_none() || !is_temporary(table),
+            };
+            if found.is_none() && asked && has(schema) {
+                found = Some(table.to_string());
             }
         });
-        owner
+        found
+    }
+
+    /// The temporary table with an index `name` that is `own`.
+    pub(crate) fn own_index_table(&self, name: &str, own: impl Fn(&str) -> bool) -> Option<String> {
+        let mut mine: Option<String> = None;
+        self.each_schema(|table, schema| {
+            if is_temporary(table)
+                && own(table)
+                && declares_index(schema, name)
+                && mine.as_deref().is_none_or(|held| table < held)
+            {
+                mine = Some(table.to_string());
+            }
+        });
+        mine
     }
 
     /// Drops a table a block created and then rolled back: the block (or, at

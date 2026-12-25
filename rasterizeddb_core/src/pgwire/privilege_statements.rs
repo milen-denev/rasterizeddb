@@ -2363,13 +2363,17 @@ fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<S
 /// Every table with an index a `DROP INDEX` of `name` may take: it finds one
 /// whatever the case, and two tables may each have one (over a path of a
 /// document). Not what a block has set aside of a table for its ROLLBACK.
-/// Nor of one the block has dropped.
-async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Vec<String> {
-    use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX};
+/// Nor of one the block has dropped, nor another session's temporary table;
+/// the session's own temporary table that has one is the one it is of
+/// (`Database::index_table`, which the DROP asks too).
+async fn index_holders(database: &Arc<Database>, rows: &[AclRow], me: &str, name: &str, tx: Option<TxId>) -> Vec<String> {
+    use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX, is_temporary};
     let is = |index: &str| name.eq_ignore_ascii_case(index);
+    let own = |table: &str| privileges::owns(rows, me, table);
     let mut held: Vec<String> = Vec::new();
+    let mine = database.own_index_table(name, own);
     database.each_schema(|table, schema| {
-        if table.starts_with(ASIDE_PREFIX) || table.starts_with(COPY_PREFIX) {
+        if table.starts_with(ASIDE_PREFIX) || table.starts_with(COPY_PREFIX) || mine.is_some() || is_temporary(table) {
             return;
         }
         if schema.secondary_indexes.iter().any(|i| !i.is_deleted && is(&i.name))
@@ -2418,7 +2422,7 @@ async fn object_ddl_refusal(
             return unread("index");
         };
         for name in names {
-            let tables = index_holders(database, &name, tx).await;
+            let tables = index_holders(database, rows, me, &name, tx).await;
             if tables.iter().any(|table| !privileges::owns(rows, me, table)) {
                 return Some(("42501", format!("must be owner of index {name}")));
             }
