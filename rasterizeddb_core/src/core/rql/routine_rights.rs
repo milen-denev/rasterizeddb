@@ -21,7 +21,7 @@ pub(crate) const SIGNED: &str = "SIGNED";
 
 /// What the rights of a function of these types are kept under, where it has
 /// its own: `@function:f(integer,text)`.
-fn signed(noun: &str, name: &str, types: &[String]) -> String {
+pub(crate) fn signed(noun: &str, name: &str, types: &[String]) -> String {
     format!("@{noun}:{name}({})", types.join(","))
 }
 

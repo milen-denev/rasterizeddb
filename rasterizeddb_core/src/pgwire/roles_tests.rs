@@ -1059,6 +1059,15 @@ async fn what_a_write_reads_is_asked_of_every_front_end() {
         assert!(e.contains("permission denied"), "{e}");
         act_as(&mut s, Some("wo"));
         ok(&db, &mut s, "UPDATE sec SET a = 1").await;
+        // The key it names and the row it gives are no reads of the table.
+        for set in ["a = 9", "a = excluded.a"] {
+            ok(&db, &mut s, &format!("INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET {set}")).await;
+        }
+        for set in ["a = sec.a + 1", "a = 9 WHERE sec.secret LIKE 'x%'", "a = (SELECT excluded.a FROM sec excluded LIMIT 1)"] {
+            let sql = format!("INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET {set}");
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("permission denied for table sec"), "{sql}: {e}");
+        }
         // The id of a row that was there is not its own.
         let upsert = "INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9 RETURNING id";
         let e = refused(&db, &mut s, upsert).await;
@@ -1446,4 +1455,386 @@ async fn a_bodys_select_into_behind_a_with_makes_no_table() {
     ok(&db, &mut s, body).await;
     assert!(!db.has_table("r"));
     assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM src").await.as_deref(), Some("12"));
+}
+
+/// Every spelling of a write asks for the right to it: a verb is a whole
+/// word, a WITH holds queries and changes of rows alone, and a TRUNCATE is
+/// read as it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_asked_for_however_it_is_spelled() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["nobody_r", "reader_r", "writer_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO sec VALUES (1, 10), (2, 20)",
+        "CREATE TABLE oth (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE par (id INT PRIMARY KEY)",
+        "CREATE TABLE chi (id INT PRIMARY KEY, p INT REFERENCES par (id))",
+        "INSERT INTO par VALUES (1)",
+        "INSERT INTO chi VALUES (1, 1)",
+        "GRANT SELECT ON sec TO reader_r",
+        "GRANT ALL ON oth TO nobody_r",
+        "GRANT ALL ON oth TO reader_r",
+        "GRANT ALL ON par TO nobody_r",
+        "GRANT ALL ON par TO reader_r",
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON sec TO writer_r",
+        "GRANT TRUNCATE ON oth TO writer_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["nobody_r", "reader_r"] {
+        for sql in [
+            "UPDATEX sec SET v = 0",
+            "UPDATEX sec SET v = v RETURNING *",
+            "DELETE FROMX sec",
+            "INSERT INTOX sec VALUES (3, 3)",
+            "DROP TABLEX sec",
+            "ALTER TABLEX sec ADD COLUMN z INT",
+            "EXPLAIN ANALYZE UPDATEX sec SET v = 0",
+            "WITH q AS (UPDATEX sec SET v = 0) SELECT 1",
+            "WITH q AS (TRUNCATE sec) SELECT 1",
+            "WITH q AS (TRUNCATE TABLE sec) SELECT 1",
+            "WITH q AS (DROP TABLE sec) SELECT 1",
+            "WITH q AS (ALTER TABLE sec ADD COLUMN z INT) SELECT 1",
+            "WITH q AS (SELECT 1) TRUNCATE sec",
+            "WITH q AS (SELECT 1) DROP TABLE sec",
+            "EXPLAIN ANALYZE WITH q AS (TRUNCATE sec) SELECT 1",
+            "WITH q AS (DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS ( DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS (UPDATE sec SET v = 0 RETURNING id) SELECT * FROM q",
+            "WITH q AS (INSERT INTO sec VALUES (9, 9) RETURNING id) SELECT * FROM q",
+            "EXPLAIN ANALYZE WITH q AS (DELETE FROM sec RETURNING id) SELECT * FROM q",
+            "WITH q AS (SELECT 1)DELETE FROM sec",
+            "WITH q AS (SELECT 1)UPDATE sec SET v = 0",
+            "WITH q AS (SELECT 1)INSERT INTO sec VALUES (9, 9)",
+            "TRUNCATE sec",
+            "TRUNCATE oth,sec",
+            "TRUNCATE sec,oth",
+            "TRUNCATE TABLE sec*",
+            "TRUNCATE ONLY sec",
+            "TRUNCATE par CASCADE",
+        ] {
+            act_as(&mut s, Some(role));
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42501") || e.contains("42601"), "{role}: {sql}: {e}");
+            act_as(&mut s, None);
+            let kept = first_cell(&db, &mut s, "SELECT count(*) || ':' || sum(v) FROM sec").await;
+            assert_eq!(kept.as_deref(), Some("2:30"), "{role}: {sql}");
+            assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM chi").await.as_deref(), Some("1"), "{role}: {sql}");
+        }
+    }
+    // With the rights, the same forms run.
+    act_as(&mut s, Some("writer_r"));
+    for sql in [
+        "WITH q AS (UPDATE sec SET v = 11 WHERE id = 1 RETURNING id) SELECT * FROM q",
+        "WITH q AS (SELECT 1)UPDATE sec SET v = 12 WHERE id = 1",
+        "WITH q AS (DELETE FROM sec WHERE id = 2 RETURNING id) SELECT * FROM q",
+        "WITH q AS (SELECT 1)DELETE FROM sec WHERE id = 1",
+        "WITH q AS (INSERT INTO sec VALUES (5, 5) RETURNING id) SELECT * FROM q",
+        "TRUNCATE oth,sec",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM sec").await.as_deref(), Some("0"));
+    // A CREATE TABLE AS keeps its WITH, and asks for CREATE as any does.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO writer_r").await;
+    act_as(&mut s, Some("writer_r"));
+    ok(&db, &mut s, "CREATE TABLE made AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+}
+
+/// What is done to a table, its indexes, triggers and sequences, and to a
+/// function, is its owner's, whichever statement does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_is_changed_by_its_owner_alone() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["other_r", "owner_r"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO other_r").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO owner_r").await;
+    act_as(&mut s, Some("owner_r"));
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO sec VALUES (1, 10), (2, 20)",
+        "CREATE INDEX sec_v_idx ON sec (v)",
+        "CREATE UNIQUE INDEX sec_uq ON sec (v)",
+        "CREATE SEQUENCE sec_seq",
+        "CREATE TABLE __notes (id INT PRIMARY KEY)",
+        "CREATE FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TYPE mood AS ENUM ('a')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("other_r"));
+    ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE FUNCTION fires() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'").await;
+    for sql in [
+        "WITH \"x\tAS\t(DELETE\tFROM\tsec\tRETURNING\tid),\ty\" AS (SELECT 1) SELECT 1",
+        "ALTER TABLE sec ADD COLUMN z SERIAL",
+        "ALTER TABLE /**/sec ADD COLUMN z SERIAL",
+        "ALTER TABLE sec DROP COLUMN v, ADD CONSTRAINT c UNIQUE USING INDEX sec_uq",
+        "ALTER TABLE IF x sec DROP COLUMN v",
+        "CREATE TRIGGER on AFTER INSERT ON sec FOR EACH ROW EXECUTE FUNCTION fires()",
+        "CREATE OR REPLACE FUNCTION public . theirs() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "DROP FUNCTION mine(), theirs()",
+        "DROP TYPE mood",
+        "DROP INDEX sec_v_idx",
+        "DROP INDEX\"sec_v_idx\"",
+        "ALTER INDEX sec_v_idx RENAME TO x",
+        "CREATE INDEX\"i\" ON sec (v)",
+        "ALTER SEQUENCE sec_seq RESTART WITH 1",
+        "DROP SEQUENCE sec_seq CASCADE",
+        "LOCK TABLE sec IN ACCESS EXCLUSIVE MODE",
+        "VACUUM sec",
+        "VACUUM FULL sec",
+        "VACUUM FULL",
+        "SELECT * FROM __notes",
+        "INSERT INTO __notes VALUES (1)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") || e.contains("42601") || e.contains("0A000"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) || ':' || sum(v) FROM sec").await.as_deref(), Some("2:30"));
+    // Its owner may do each.
+    act_as(&mut s, Some("owner_r"));
+    for sql in [
+        "ALTER TABLE sec ADD COLUMN z SERIAL",
+        "CREATE OR REPLACE FUNCTION public . theirs() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "ALTER INDEX sec_v_idx RENAME TO sec_v2_idx",
+        "DROP INDEX sec_v2_idx",
+        "ALTER TABLE sec ADD CONSTRAINT c UNIQUE USING INDEX sec_uq",
+        "ALTER SEQUENCE sec_seq RESTART WITH 5",
+        "ALTER SEQUENCE sec_seq RENAME TO sec_seq2",
+        "DROP SEQUENCE sec_seq2",
+        "VACUUM FULL sec",
+        "SELECT * FROM __notes",
+        "DROP FUNCTION theirs()",
+        "DROP TYPE mood",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+}
+
+/// A write asks for SELECT on what it reads of its target, and an INSERT for
+/// UPDATE where it updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_asks_for_what_it_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["adds_r", "blind_r", "part_r", "temp_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO sec VALUES (1, 10), (2, 20)",
+        "GRANT INSERT ON sec TO adds_r",
+        "GRANT INSERT, UPDATE, DELETE ON sec TO blind_r",
+        "GRANT UPDATE ON sec TO part_r",
+        "GRANT SELECT (id) ON sec TO part_r",
+        "GRANT SELECT ON sec TO temp_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("adds_r"));
+    ok(&db, &mut s, "INSERT INTO sec VALUES (3, 30)").await;
+    let e = refused(&db, &mut s, "INSERT INTO sec (id, v) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = 0").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("blind_r"));
+    for sql in [
+        "UPDATE sec SET v = v RETURNING *",
+        "UPDATE sec SET v = 1 WHERE v > 5",
+        "DELETE FROM sec RETURNING *",
+        "INSERT INTO sec (id, v) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = 0 RETURNING *",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // The key it names and the values it reads are asked for too.
+    let upsert = "INSERT INTO sec (id, v) VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v";
+    let e = refused(&db, &mut s, upsert).await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "UPDATE sec SET v = 7").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT (id, v) ON sec TO blind_r").await;
+    act_as(&mut s, Some("blind_r"));
+    ok(&db, &mut s, upsert).await;
+    act_as(&mut s, Some("part_r"));
+    ok(&db, &mut s, "UPDATE sec SET v = 8 WHERE id = 1 RETURNING id").await;
+    let e = refused(&db, &mut s, "UPDATE sec SET v = 8 WHERE id = 1 RETURNING v").await;
+    assert!(e.contains("42501"), "{e}");
+    // A temporary table needs no CREATE on the schema, with a WITH or without.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    act_as(&mut s, Some("temp_r"));
+    ok(&db, &mut s, "CREATE TEMP TABLE x AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+    let e = refused(&db, &mut s, "CREATE TABLE y AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
+    assert!(e.contains("42501"), "{e}");
+}
+
+/// A VACUUM of a table is its owner's, or a role's that may MAINTAIN it; one
+/// that names no table and rewrites none is anyone's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vacuum_is_its_tables_owners_or_a_maintainers() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["keeps_r", "reads_r"]).await;
+    ok(&db, &mut s, "CREATE TABLE sec (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "GRANT ALL ON sec TO reads_r").await;
+    ok(&db, &mut s, "REVOKE MAINTAIN ON sec FROM reads_r").await;
+    ok(&db, &mut s, "GRANT MAINTAIN ON sec TO keeps_r").await;
+    act_as(&mut s, Some("reads_r"));
+    let e = refused(&db, &mut s, "VACUUM sec").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "VACUUM").await;
+    act_as(&mut s, Some("keeps_r"));
+    ok(&db, &mut s, "VACUUM sec").await;
+}
+
+/// The owner of a type or a domain goes with it, and with its new name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_types_owner_goes_with_it() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    for (kind, create) in [("type", "CREATE TYPE old_n AS ENUM ('a')"), ("domain", "CREATE DOMAIN old_n AS int")] {
+        let (old, new) = (format!("@{kind}:old_n"), format!("@{kind}:new_n"));
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, create).await;
+        ok(&db, &mut s, &format!("ALTER {kind} old_n RENAME TO new_n")).await;
+        let rows = privileges::load(&db, None).await.unwrap();
+        assert_eq!((privileges::owner_of(&rows, &old), privileges::owner_of(&rows, &new)), (None, Some("alice")), "{kind}");
+        act_as(&mut s, Some("bob"));
+        for sql in [format!("DROP {kind} new_n"), format!("ALTER {kind} new_n RENAME TO x")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("DROP {kind} new_n")).await;
+        let rows = privileges::load(&db, None).await.unwrap();
+        assert!(!rows.iter().any(|r| r.relation == old || r.relation == new), "{kind}");
+        // The name is free: whoever takes it owns it.
+        act_as(&mut s, Some("bob"));
+        ok(&db, &mut s, &create.replace("old_n", "new_n")).await;
+        ok(&db, &mut s, &format!("DROP {kind} new_n")).await;
+    }
+}
+
+/// A function of `pg_temp` asks for no CREATE on the schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_function_needs_no_create_on_the_schema() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["temp_r"]).await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    act_as(&mut s, Some("temp_r"));
+    ok(&db, &mut s, "CREATE FUNCTION pg_temp.f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT pg_temp.f()").await.as_deref(), Some("1"));
+    let e = refused(&db, &mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    assert!(e.contains("42501"), "{e}");
+}
+
+/// `ON CONFLICT DO UPDATE` asks for UPDATE wherever the words of its clause
+/// end: a quote ends one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conflicts_update_is_asked_for_beside_a_quoted_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["adds_r", "part_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, a TEXT, b TEXT)",
+        "INSERT INTO sec VALUES (1, 'kept', 'kept')",
+        "GRANT INSERT, SELECT ON sec TO adds_r",
+        "GRANT INSERT (id, a, b), SELECT, UPDATE (b) ON sec TO part_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for role in ["adds_r", "part_r"] {
+        for clause in [
+            "ON CONFLICT (id) DO UPDATE SET a = 'taken'",
+            "ON CONFLICT (id) DO UPDATE SET\"a\" = 'taken'",
+            "ON CONFLICT(id)DO UPDATE SET\"a\"='taken'",
+            "ON CONFLICT (id) DO UPDATE SET/**/\"a\" = 'taken'",
+            "ON CONFLICT (id) DO UPDATE SET(\"a\", b) = ('taken', 'x')",
+        ] {
+            let sql = format!("INSERT INTO sec (id, a) VALUES (1, 'x') {clause}");
+            act_as(&mut s, Some(role));
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{role}: {sql}: {e}");
+            act_as(&mut s, None);
+            assert_eq!(first_cell(&db, &mut s, "SELECT a || b FROM sec").await.as_deref(), Some("keptkept"), "{role}: {sql}");
+        }
+    }
+    // The column it may update.
+    act_as(&mut s, Some("part_r"));
+    ok(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET b = 'new'").await;
+    if let Err(e) = send(&db, &mut s, "INSERT INTO sec (id, a) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET\"b\" = 'new'").await {
+        assert!(!e.contains("42501"), "{e}");
+    }
+}
+
+/// A space that is not ASCII is part of a word: a DDL statement with one
+/// outside quotes is a syntax error, whichever words it stands between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ddl_with_a_space_that_is_not_ascii_is_a_syntax_error() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["owner_r", "other_r"]).await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO owner_r").await;
+    act_as(&mut s, Some("owner_r"));
+    ok(&db, &mut s, "CREATE FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('a')").await;
+    act_as(&mut s, Some("other_r"));
+    for space in ['\u{a0}', '\u{2003}'] {
+        for sql in [
+            "DROP FUNCTION~theirs()",
+            "DROP~FUNCTION theirs()",
+            "~DROP FUNCTION theirs()",
+            "CREATE~OR REPLACE FUNCTION theirs() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 2'",
+            "CREATE OR REPLACE~FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "CREATE~FUNCTION fresh() RETURNS int LANGUAGE sql AS 'SELECT 2'",
+            "CREATE~VIEW fresh AS SELECT 1 AS a",
+            "DROP~TYPE mood",
+            "DROP TYPE~mood",
+        ] {
+            let sql = sql.replace('~', &space.to_string());
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42601") || e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT theirs()").await.as_deref(), Some("1"));
+    refused(&db, &mut s, "SELECT fresh()").await;
+    refused(&db, &mut s, "SELECT * FROM fresh").await;
+    // Inside quotes it is data.
+    act_as(&mut s, Some("owner_r"));
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION theirs() RETURNS int LANGUAGE sql AS 'SELECT length(''\u{a0}'')'").await;
+    ok(&db, &mut s, "DROP TYPE mood").await;
+}
+
+/// A label with a line break or a tab is answered to a role as to a
+/// superuser: it names no relation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_may_hold_a_line_break() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reads_r"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (region TEXT, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES ('n', 1), ('n', 2), ('s', 3)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO reads_r").await;
+    for sql in [
+        "SELECT region AS \"Sales\nregion\", sum(v) AS \"Total\nsales\" FROM t GROUP BY region ORDER BY \"Total\nsales\"",
+        "SELECT q.\"a\tb\" FROM (SELECT v AS \"a\tb\" FROM t) q",
+        "SELECT v AS \"a\u{a0}b\" FROM t ORDER BY \"a\u{a0}b\"",
+    ] {
+        act_as(&mut s, None);
+        let own = send(&db, &mut s, sql).await;
+        act_as(&mut s, Some("reads_r"));
+        let theirs = send(&db, &mut s, sql).await;
+        assert_eq!(format!("{theirs:?}"), format!("{own:?}"), "{sql}");
+    }
+    let e = refused(&db, &mut s, "SELECT * FROM \"t\tu\"").await;
+    assert!(e.contains("0A000") || e.contains("42P01"), "{e}");
 }

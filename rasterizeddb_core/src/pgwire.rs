@@ -16322,16 +16322,17 @@ where
     // Row-level security (R3): a condition that closes a parenthesis it did
     // not open ends the one the passes below put it in, and what follows it
     // is held to nothing. Refused before the first of them, as PostgreSQL
-    // refuses it; the text of a role exempt from policies is not read.
+    // refuses it; the text of a role exempt from policies is not read. Of a
+    // statement with a space that is not ASCII, whatever it begins with: such
+    // a space is part of a word to some of its readers.
     if !state.principal.may_administer()
-        && database.has_table(crate::core::rql::privileges::ACL_TABLE)
-        && {
+        && (!stmt.is_ascii() || database.has_table(crate::core::rql::privileges::ACL_TABLE) && {
             let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
             head.starts_with('(')
                 || ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "COPY", "EXPLAIN", "CREATE", "VALUES", "TABLE"]
                     .iter()
                     .any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
-        }
+        })
         && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
     {
         return fail_statement(state, stream, "42601", &problem).await;
@@ -22959,7 +22960,7 @@ where
         };
         t.owner.settle();
         database.note_temporaries(t.id, &temp_tables::emptied_at_the_end(state));
-        let clock = match database.prepare_transaction(t.id, &gid, keep) {
+        let clock = match database.prepare_transaction_as(t.id, &gid, Some(&state.principal.name), keep) {
             Ok(clock) => clock,
             Err(e) => {
                 let (code, msg) = fail(e);
@@ -23000,7 +23001,9 @@ where
         return Ok(Some(true));
     }
     let mut held = None;
-    let finished = database.end_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
+    // Its own role's to end, or a superuser's (`rdb-shard resolve`).
+    let by = (!state.principal.may_administer()).then_some(state.principal.name.as_str());
+    let finished = database.end_prepared_as(&gid, by, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
         Ok(ended) => {
             advisory::prepared::release(database, ended.tx);

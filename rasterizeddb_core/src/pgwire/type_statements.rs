@@ -280,7 +280,7 @@ async fn dependents(
     };
     let foreign = |kind: &str, name: &str| {
         rights.as_ref().is_some_and(|rows| {
-            crate::core::rql::privileges::owner_of(rows, &format!("@{kind}:{name}")).is_none_or(|owner| owner != state.principal.name)
+            !crate::core::rql::privileges::owns(rows, &state.principal.name, &format!("@{kind}:{name}"))
         })
     };
     let mut out = Dropping::default();
@@ -433,6 +433,15 @@ pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState,
         if let Err(e) = user_types::remove(database, name, tx).await {
             return coded(sqlstate_for(&e), e);
         }
+    }
+    // Who owned them goes with them.
+    let domains = dropping.domains.iter().map(|name| format!("@domain:{name}"));
+    let enums = dropping.enums.iter().map(|name| format!("@type:{name}"));
+    let keys: Vec<String> = domains.chain(enums).map(|key| crate::auth::quote(&key)).collect();
+    if !keys.is_empty()
+        && let Err(e) = privileges::delete_where(database, &format!("relation IN ({})", keys.join(", ")), tx).await
+    {
+        return coded(sqlstate_for(&e), e);
     }
     Ok(Ok(()))
 }

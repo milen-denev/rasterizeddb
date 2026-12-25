@@ -41,6 +41,14 @@
 - **Changes of policies, views and triggers wait for the statements that use the table.** Set a `lock_timeout` in migrations; one that ends with `55P03` can be run again.
 - **`FOR UPDATE` on a row table without a key locks the whole table**, and is refused there with `SKIP LOCKED` or under `REPEATABLE READ` (`0A000`). Give a table that serves as a queue a primary key.
 - **Some statements ask for a privilege** (`42501`): a foreign key for `REFERENCES` on the table it names, `LOCK TABLE` for one that fits its mode, `MERGE` for all that its clauses do. Roles that run migrations may need a `GRANT` first.
+- **A role needs `SELECT` on the columns that its `UPDATE`, `DELETE` or `INSERT … ON CONFLICT DO UPDATE` reads**, in `WHERE`, `SET` or `RETURNING`, and `UPDATE` for `ON CONFLICT DO UPDATE`, as in PostgreSQL. Grant them to roles that only write.
+- **`VACUUM t` is for the owner of the table or a role with `MAINTAIN` on it**, and `VACUUM FULL` without a table for the owner of the database. Indexes, triggers, functions, types and sequences are changed and dropped by their owners.
+- **A table whose name begins with `__` has an owner like any other**, and other roles need a `GRANT` to use it.
+- **A `WITH` holds queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE` only** (`42601`). Run other statements on their own.
+- **`COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared the transaction or a superuser** (`42501`), as in PostgreSQL. A transaction prepared before the upgrade is ended by a superuser.
+- **A table, view or function whose name holds a tab, a line break or a no-break space is refused** (`0A000`) for roles that are not superusers. Columns and aliases may have such names.
+- **A no-break space or another space outside ASCII between the words of a statement is a syntax error** (`42601`) for roles that are not superusers.
+- **Over the MySQL protocol, an account without `SELECT` on the `AUTO_INCREMENT` column gets no insert id from `ON DUPLICATE KEY UPDATE` or `REPLACE`.** Grant `SELECT` on that column where a program reads the id.
 - **A view reads its tables under the row-level security policies of its owner**, as in PostgreSQL. Check views over such tables, and use `ALTER VIEW v SET (security_invoker = true)` where the reader's policies should hold.
 - **On a replicated shard, `08007` says that the outcome of a commit is not known.** A program that repeats a transaction on `40001` must look for its rows first when it gets `08007`.
 - **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.

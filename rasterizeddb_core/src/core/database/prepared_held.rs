@@ -12,6 +12,10 @@
 //! whether it wrote ([`OLD_MAGIC`]). Such a transaction is taken for a
 //! serializable one that read every table it locked and wrote those it did not
 //! only read: at worst others are told to try again.
+//!
+//! Its last word is the role that prepared it ([`Kept::by`]), which the file
+//! keeps once the group has ended the transaction, too. An earlier build of
+//! 1.2.10 wrote none, and reads no file that has one.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -24,8 +28,8 @@ use crate::core::mvcc::table_locks::TableMode;
 
 const MAGIC: &[u8; 8] = b"RDBPREP2";
 const OLD_MAGIC: &[u8; 8] = b"RDBPREP1";
-/// In the place of all that, once the Raft group ended the transaction: this
-/// and a byte, 1 for committed ([`note_ended`]).
+/// In the place of all that, once the Raft group ended the transaction: this,
+/// a byte, 1 for committed, and the role that prepared it ([`note_ended`]).
 const ENDED: &[u8; 8] = b"RDBPEND1";
 const PREFIX: &str = "rdb_prepared.";
 
@@ -45,6 +49,9 @@ pub(super) struct Kept {
     pub wrote: bool,
     /// What it read and wrote, of a serializable one (`Ssi::touched`).
     pub touched: Option<Vec<Touched>>,
+    /// The role that prepared it, which may end it; `None` where that is not
+    /// known.
+    pub by: Option<String>,
 }
 
 pub(super) fn path(dir: &Path, tx: TxId) -> PathBuf {
@@ -64,10 +71,13 @@ pub(super) fn write(dir: &Path, tx: TxId, kept: &Kept) -> io::Result<()> {
 #[cfg(feature = "sharding_raft")]
 pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()> {
     let path = path(dir, tx);
+    // (Of one whose file does not read, a superuser's to end.)
+    let by = prepared_by(dir, tx).ok().flatten().unwrap_or_default();
     let tmp = dir.join(format!("{PREFIX}{tx}.tmp"));
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(ENDED)?;
     file.write_all(&[u8::from(committed)])?;
+    file.write_all(by.as_bytes())?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, &path)?;
@@ -79,9 +89,20 @@ pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()
 pub(super) fn ended(dir: &Path, tx: TxId) -> Option<bool> {
     let bytes = std::fs::read(path(dir, tx)).ok()?;
     match bytes.strip_prefix(ENDED.as_slice())? {
-        [committed] => Some(*committed != 0),
-        _ => None,
+        [committed, ..] => Some(*committed != 0),
+        [] => None,
     }
+}
+
+/// The role that prepared `tx`; `None` where no file says it: the transaction
+/// is of an older server.
+pub(super) fn prepared_by(dir: &Path, tx: TxId) -> io::Result<Option<String>> {
+    if ended(dir, tx).is_some() {
+        let bytes = std::fs::read(path(dir, tx))?;
+        let by = bytes.get(ENDED.len() + 1..).unwrap_or_default();
+        return Ok(String::from_utf8(by.to_vec()).ok().filter(|by| !by.is_empty()));
+    }
+    Ok(read(dir, tx)?.and_then(|kept| kept.by))
 }
 
 /// `tx`'s file as a backup mark keeps it. The log its changes were certified
@@ -192,6 +213,9 @@ fn encode(kept: &Kept) -> Vec<u8> {
             put_access(&mut out, of.write.as_ref());
         }
     }
+    if let Some(by) = &kept.by {
+        put(&mut out, by.as_bytes());
+    }
     let sum = crc32fast::hash(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     out
@@ -289,6 +313,9 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         }
         kept.touched = Some(touched);
     }
+    if !at.0.is_empty() {
+        kept.by = Some(at.text()?);
+    }
     at.0.is_empty().then_some(kept)
 }
 
@@ -371,6 +398,7 @@ mod tests {
                 },
                 Touched { table: "par".into(), read: None, write: Some(Access::All) },
             ]),
+            by: None,
         }
     }
 
@@ -423,6 +451,8 @@ mod tests {
             without,
             not_serializable,
             Kept { statements: none, ..Kept::default() },
+            Kept { by: Some("ada".into()), ..kept() },
+            Kept { by: Some("é".into()), ..Kept::default() },
         ];
         for kept in all {
             let bytes = encode(&kept);
@@ -439,7 +469,7 @@ mod tests {
     #[test]
     fn how_the_group_ended_one_is_kept_in_the_place_of_its_locks() {
         let dir = tempfile::tempdir().unwrap();
-        let certified = Kept { changes: Some((40, vec![9])), ..kept() };
+        let certified = Kept { changes: Some((40, vec![9])), by: Some("ada".into()), ..kept() };
         write(dir.path(), 7, &certified).unwrap();
         assert_eq!((ended(dir.path(), 7), ended(dir.path(), 8)), (None, None));
         let marked = decode(&for_a_mark(dir.path(), 7).unwrap().unwrap()).unwrap();
@@ -447,6 +477,7 @@ mod tests {
         for committed in [true, false] {
             note_ended(dir.path(), 7, committed).unwrap();
             assert_eq!(ended(dir.path(), 7), Some(committed));
+            assert_eq!(prepared_by(dir.path(), 7).unwrap().as_deref(), Some("ada"));
             assert_eq!(for_a_mark(dir.path(), 7).unwrap(), Some(std::fs::read(path(dir.path(), 7)).unwrap()));
         }
         remove_others(dir.path(), &[7]);
