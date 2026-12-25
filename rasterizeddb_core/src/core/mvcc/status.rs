@@ -1837,7 +1837,10 @@ impl Settled {
     #[inline]
     fn outcome(&self, tx: TxId) -> TxOutcome {
         if tx < self.forgotten {
-            return TxOutcome::Committed;
+            // Id 0 is no transaction. Forgotten with the rest, it read as
+            // committed, and a record torn before its creator was written
+            // became a row.
+            return if tx == 0 { TxOutcome::InProgress } else { TxOutcome::Committed };
         }
         let b = (tx >> SETTLED_BLOCK_SHIFT) as usize;
         let chunk = &self.chunks[b / CHUNK_BLOCKS - self.first_chunk];
@@ -3561,6 +3564,19 @@ mod tests {
         // slack — and the settled set is a few bytes per abort and per block.
         assert!(peak < 512 * 1024, "peak {} bytes", peak);
         assert!(settled * 4 < plain, "settled {} vs plain {}", settled, plain);
+    }
+
+    /// Id 0 is no transaction, and does not become a committed one with the
+    /// ids forgotten around it.
+    #[test]
+    fn no_transaction_never_reads_as_committed() {
+        let mut settled = Settled::empty();
+        settled.push_sparse(&[(0, 0), (5, BITS_ABORTED)]);
+        assert_eq!(settled.outcome(0), TxOutcome::InProgress);
+        assert_eq!(settled.outcome(5), TxOutcome::Aborted);
+        let forgot = settled.forgetting(BLOCK_IDS);
+        assert_eq!(forgot.outcome(0), TxOutcome::InProgress);
+        assert_eq!(forgot.outcome(5), TxOutcome::Committed);
     }
 
     /// One transaction in ten aborting: without forgetting, the settled
