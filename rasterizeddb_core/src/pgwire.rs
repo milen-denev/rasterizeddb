@@ -5644,7 +5644,9 @@ async fn description_with(
                 let query = bound.as_deref().unwrap_or(query);
                 // A temporary table is described under its real name, as it runs.
                 let temp_rewritten = temp_tables::rewrite(&session.temp_tables, query);
-                describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
+                let query = temp_rewritten.as_deref().unwrap_or(query);
+                let unread = privilege_statements::unread_versions(database, session, query).await;
+                describe_versioned(database, query, &unread).await
             });
             match until_stopped(own, fresh).await? {
                 Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
@@ -6384,6 +6386,23 @@ fn dml_ctes_as_reads(query: &str) -> Option<String> {
     changed.then(|| format!("WITH {} {}", parts.join(", "), outer))
 }
 
+/// [`describe_for_wire`], once the tables `query` reads `xmin` of have the
+/// column it is read from. `unread` are those the role may not read
+/// (`privilege_statements::unread_versions`): with one there nothing is
+/// changed and nothing described, and running the statement refuses it.
+async fn describe_versioned(
+    database: &Arc<Database>,
+    query: &str,
+    unread: &[String],
+) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    if !unread.is_empty() {
+        return Ok(None);
+    }
+    // (One that fails is the statement's to report.)
+    let _ = crate::core::rql::row_version::ensure(database, query, &[]).await;
+    describe_for_wire(database, query).await
+}
+
 /// Describes `query` the way a `Describe` message must: with its unbound
 /// placeholders replaced by a stand-in that parses.
 ///
@@ -6412,13 +6431,10 @@ async fn describe_for_wire(
     if let Some(joined) = crate::core::rql::subquery::comma_derived_tables(query) {
         return Box::pin(describe_for_wire(database, &joined)).await;
     }
-    // `xmin` (`rql::row_version`), as the statement will run.
-    if crate::core::rql::row_version::mentions_xmin(query) {
-        if crate::core::rql::row_version::ensure(database, query).await.is_ok()
-            && let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query)
-        {
-            return Box::pin(describe_for_wire(database, &read)).await;
-        }
+    // `xmin` (`rql::row_version`), as the statement will run: whoever asks
+    // gave the tables their column (`describe_versioned`).
+    if let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query) {
+        return Box::pin(describe_for_wire(database, &read)).await;
     }
     // `ctid IN (SELECT ctid …)` (`rql::row_address`), as the statement will run.
     if let Some(keyed) = crate::core::rql::row_address::rewrite(database, query) {
@@ -12783,7 +12799,10 @@ where
     let stmt = keyed.as_deref().unwrap_or(stmt);
     // `xmin` (`rql::row_version`): the tables read get their hidden version
     // column, `xmin` reads it, and each UPDATE of such a table moves it.
-    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {
+    // Only tables this role may read: a statement that is refused leaves them
+    // as they are.
+    let unread = Box::pin(privilege_statements::unread_versions(database, state, stmt)).await;
+    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt, &unread).await {
         return fail_statement(state, stream, "XX000", &e).await;
     }
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);

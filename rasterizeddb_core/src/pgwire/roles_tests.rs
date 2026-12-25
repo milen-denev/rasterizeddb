@@ -1570,3 +1570,27 @@ async fn watched(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize
         }
     }
 }
+
+/// A statement that is refused changes nothing of the table it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_read_of_xmin_leaves_the_table_as_it_is() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app", "other"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO t (id) VALUES (1)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO app").await;
+    let sql = "SELECT xmin FROM t";
+    let unversioned = || crate::core::rql::row_version::unversioned(&db, sql);
+    act_as(&mut s, Some("other"));
+    let e = refused(&db, &mut s, sql).await;
+    assert!(e.contains("42501"), "{e}");
+    let unread = privilege_statements::unread_versions(&db, &s.state, sql).await;
+    assert_eq!(unread, ["t"]);
+    assert!(describe_versioned(&db, sql, &unread).await.unwrap().is_none());
+    assert_eq!(unversioned(), ["t"]);
+    act_as(&mut s, Some("app"));
+    assert!(privilege_statements::unread_versions(&db, &s.state, sql).await.is_empty());
+    assert_eq!(ok(&db, &mut s, sql).await, 1);
+    assert!(unversioned().is_empty());
+}

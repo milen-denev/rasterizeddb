@@ -163,21 +163,35 @@ fn versioned(database: &Database, name: &str) -> Option<bool> {
     Some(view.schema().fields.iter().any(|f| !f.is_deleted && f.name == COLUMN))
 }
 
-/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
-/// (every row it has reads 0). A table with a column of its own named `xmin`
-/// is left alone: `xmin` names that there.
-pub async fn ensure(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+/// The tables `sql` names, when it reads `xmin`, that have no [`COLUMN`] yet.
+/// A table with a column of its own named `xmin` is none: `xmin` names that
+/// there.
+pub(crate) fn unversioned(database: &Database, sql: &str) -> Vec<String> {
     if !mentions_xmin(sql) {
-        return Ok(());
+        return Vec::new();
     }
+    let mut out: Vec<String> = Vec::new();
     for name in relations_named(sql) {
         let Some(view) = database.schema_view(&name) else { continue };
-        let fields = &view.schema().fields;
-        if fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
+        let schema = view.schema();
+        if schema.fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
             continue;
         }
-        let table = view.schema().name.clone();
-        drop(view);
+        if !out.contains(&schema.name) {
+            out.push(schema.name.clone());
+        }
+    }
+    out
+}
+
+/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
+/// (every row it has reads 0), but those in `except`, which the role that
+/// runs `sql` may not read.
+pub async fn ensure(database: &Arc<Database>, sql: &str, except: &[String]) -> Result<(), String> {
+    for table in unversioned(database, sql) {
+        if except.contains(&table) {
+            continue;
+        }
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
             crate::core::rql::ctas::quote_ident(&table)

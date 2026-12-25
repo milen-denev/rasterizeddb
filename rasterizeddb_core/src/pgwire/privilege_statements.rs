@@ -865,6 +865,40 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
+/// The tables `stmt` reads `xmin` of that would be given its column
+/// (`rql::row_version`) and that the session's role may not read: the
+/// statement is refused, and changes none of them.
+pub(super) async fn unread_versions(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Vec<String> {
+    if state.principal.may_administer() || state.system_statement || state.partition_internal || !state.role_rights() {
+        return Vec::new();
+    }
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    unread_versions_of(database, state.principal.name.as_str(), state.current_tx(), &own, stmt).await
+}
+
+/// [`unread_versions`] for `me`, a role that does not administer, with the
+/// tables in `own` its own.
+pub(super) async fn unread_versions_of(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<TxId>,
+    own: &[&str],
+    stmt: &str,
+) -> Vec<String> {
+    let none = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for table in crate::core::rql::row_version::unversioned(database, stmt) {
+        // The right to all of it: `xmin` is none of the columns a grant on
+        // some of them names.
+        let read = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&table));
+        let asks = Asks { asked: &none, own, engines: false };
+        if Box::pin(check_reading(database, me, tx, &read, &asks)).await.is_some() {
+            out.push(table);
+        }
+    }
+    out
+}
+
 /// [`check`] of table DDL the engine runs in parts of its own, before the
 /// first of them: as the client's statement is, with the names in it the
 /// temporary tables' own (unless `resolved`: they are already).

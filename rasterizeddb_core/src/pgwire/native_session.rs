@@ -1326,7 +1326,13 @@ impl NativeSession {
         }
         // Without the `lock_timeout`, as pgwire's (`text_signal`).
         let signal = std::sync::Arc::new(self.statement_cancel(None).with_lock_timeout(0));
-        let described = until_stopped(Some(signal), Box::pin(describe_for_wire(&self.database, query)));
+        let described = until_stopped(Some(signal), Box::pin(async {
+            let unread = match self.resolve_admin().await {
+                true => Vec::new(),
+                false => super::privilege_statements::unread_versions_of(&self.database, &self.user, None, &[], query).await,
+            };
+            super::describe_versioned(&self.database, query, &unread).await
+        }));
         let described = {
             use futures::FutureExt;
             match std::panic::AssertUnwindSafe(described).catch_unwind().await {
