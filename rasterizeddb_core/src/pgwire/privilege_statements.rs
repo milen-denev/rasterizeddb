@@ -828,7 +828,8 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights() };
+    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
 }
 
 /// [`check`] of table DDL the engine runs in parts of its own, before the
@@ -977,20 +978,31 @@ pub(crate) async fn check_role(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &none, &[]).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false }).await
 }
 
-/// [`check_role`], but for the reads of the relations in `asked`: those a
-/// row security policy put in the statement, asked for when it did. `me`
-/// owns the tables `own` besides those the catalogue says it does.
+/// What [`check_reading`] is told of a statement besides its text.
+struct Asks<'a> {
+    /// The relations a row security policy put in the statement, whose reads
+    /// were asked for when it did.
+    asked: &'a std::collections::HashSet<String>,
+    /// Tables that are the role's besides those the catalogue says are.
+    own: &'a [&'a str],
+    /// The text is the engine's own, a step of a statement that was asked:
+    /// what a write in it reads, and what it does to an index, is not the
+    /// role's to be asked.
+    engines: bool,
+}
+
+/// [`check_role`], as `asks` says.
 async fn check_reading(
     database: &Arc<Database>,
     me: &str,
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
-    asked: &std::collections::HashSet<String>,
-    own: &[&str],
+    asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
+    let Asks { asked, own, engines } = *asks;
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1041,7 +1053,9 @@ async fn check_reading(
     };
     // Indexes, triggers and the non-relation objects (roles plan R1).
     let words = ddl_words(stmt);
+    let engines_drop = engines && matches!(words.as_slice(), [verb, object, ..] if verb == "DROP" && object == "INDEX");
     if !words.is_empty()
+        && !engines_drop
         && let Some(refusal) = Box::pin(object_ddl_refusal(database, rows, me, stmt, tx)).await
     {
         return Some(refusal);
@@ -1081,7 +1095,7 @@ async fn check_reading(
         }
         return None;
     }
-    if let Some(refusal) = maintenance_refusal(database, rows, me, stmt, tx).await {
+    if !engines && let Some(refusal) = maintenance_refusal(database, rows, me, stmt, tx).await {
         return Some(refusal);
     }
     let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
@@ -1167,7 +1181,12 @@ async fn check_reading(
         }
         // What a write reads of its own target, and what an INSERT does to a
         // row that is there.
-        if r.is_written() && view.is_none() && !target_use_allowed(database, rows, me, stmt, &r, privilege, asked.contains(&r.name)) {
+        if r.is_written()
+            && view.is_none()
+            && !engines
+            && !asked.contains(&r.name)
+            && !target_use_allowed(database, rows, me, stmt, &r, privilege)
+        {
             return Some(("42501", format!("permission denied for table {}", r.name)));
         }
         // What a view reads is read with its owner's rights (PostgreSQL's):
@@ -1185,8 +1204,12 @@ async fn check_reading(
 /// Whether `name` is a relation the engine keeps for itself and names in the
 /// statements it writes: a catalogue, which the catalogue guard keeps clients
 /// off, or a statement's own temporary. A table a client made under such a
-/// name has an owner, and is asked about as any.
+/// name has an owner, and is asked about as any, but for SQL Server's `##t`,
+/// which is every session's (`mssql::conn`, `temp_name`).
 fn engines_own(rows: &[AclRow], name: &str) -> bool {
+    if name.starts_with("__rdb_tmp_tds_global_") {
+        return true;
+    }
     ["__rdb_", crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::rql::catalog_views::TEMP_PREFIX]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -1236,8 +1259,9 @@ fn changed_tables(stmt: &str) -> Option<Vec<String>> {
 }
 
 /// The refusal of a `COMMENT ON`, `LOCK` or `VACUUM` of a table by a role
-/// that may not: a comment and a vacuum are the owner's, a lock takes a right
-/// to write the table (`ACCESS SHARE` to read it), as in PostgreSQL. A
+/// that may not: a comment is the owner's, a vacuum too or a role's that may
+/// MAINTAIN the table, a lock takes a right to write the table (`ACCESS
+/// SHARE` to read it) or to MAINTAIN it, as in PostgreSQL. A
 /// `VACUUM` that names no table and only frees rows is anyone's; one that
 /// rewrites every table is the database's owner's.
 async fn maintenance_refusal(
@@ -1261,9 +1285,9 @@ async fn maintenance_refusal(
             return None;
         };
         let enough: &[&str] = match lock.mode {
-            PgLockMode::AccessShare => &["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"],
-            PgLockMode::RowShare | PgLockMode::RowExclusive => &["INSERT", "UPDATE", "DELETE", "TRUNCATE"],
-            _ => &["UPDATE", "DELETE", "TRUNCATE"],
+            PgLockMode::AccessShare => &["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "MAINTAIN"],
+            PgLockMode::RowShare | PgLockMode::RowExclusive => &["INSERT", "UPDATE", "DELETE", "TRUNCATE", "MAINTAIN"],
+            _ => &["UPDATE", "DELETE", "TRUNCATE", "MAINTAIN"],
         };
         for name in lock.tables {
             let name = database.resolve_key(&name).unwrap_or(name);
@@ -1277,7 +1301,13 @@ async fn maintenance_refusal(
         && let Some(crate::core::rql::lexer_s1::QueryPurpose::Vacuum(vacuum)) = recognize_query_purpose(stmt)
     {
         return match vacuum.table_name {
-            Some(name) => table_owner_refusal(database, rows, me, &name, tx).await,
+            Some(name) => {
+                let kept = database.resolve_key(&name).unwrap_or_else(|| name.clone());
+                match privileges::allows(rows, me, &kept, "MAINTAIN") {
+                    true => None,
+                    false => table_owner_refusal(database, rows, me, &name, tx).await,
+                }
+            }
             None if (vacuum.full || vacuum.recompress) && !privileges::owns(rows, me, privileges::DATABASE_KEY) => {
                 Some(("42501", format!("must be owner of database {} to rewrite all its tables", database.name)))
             }
@@ -1455,8 +1485,9 @@ fn target_use(
 
 /// Whether `me`, who may do to `target` what its verb asks (`privilege`), may
 /// do the rest of what `stmt` does with it ([`TargetUse`]): SELECT on what it
-/// reads, on the table or by column, unless that was `asked` for already, and
-/// UPDATE where an INSERT updates.
+/// reads, on the table or by column, and UPDATE where an INSERT updates. An
+/// INSERT that sets every column of a row that was there takes it away and
+/// puts another in its place (MySQL's REPLACE): DELETE will do for it.
 fn target_use_allowed(
     database: &Arc<Database>,
     rows: &[AclRow],
@@ -1464,10 +1495,13 @@ fn target_use_allowed(
     stmt: &str,
     target: &crate::core::rql::lock_set::RelationRef,
     privilege: &str,
-    asked: bool,
 ) -> bool {
     let insert = privilege == "INSERT";
-    let reads_all = asked || privileges::allows(rows, me, &target.name, "SELECT");
+    // Most INSERTs, whose rows may be many: nothing that was there is read.
+    if insert && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"conflict") {
+        return true;
+    }
+    let reads_all = privileges::allows(rows, me, &target.name, "SELECT");
     if reads_all && (!insert || privileges::allows(rows, me, &target.name, "UPDATE")) {
         return true;
     }
@@ -1483,7 +1517,12 @@ fn target_use_allowed(
     };
     if used.updates && !privileges::allows(rows, me, &target.name, "UPDATE") {
         let granted = privileges::granted_columns(rows, me, &target.name, "UPDATE");
-        if used.set.is_empty() || !used.set.iter().all(|c| granted.contains(c)) {
+        let replaces = || {
+            !columns.is_empty()
+                && columns.iter().all(|c| used.set.contains(c))
+                && privileges::allows(rows, me, &target.name, "DELETE")
+        };
+        if (used.set.is_empty() || !used.set.iter().all(|c| granted.contains(c))) && !replaces() {
             return false;
         }
     }
@@ -1670,7 +1709,7 @@ pub(super) async fn object_ddl_gate(
     let Some(name) = names.into_iter().next() else {
         return Ok(None);
     };
-    let new = privileges::owner_of(&rows, &format!("@{kind}:{name}")).is_none() && !Box::pin(object_exists(database, kind, &name, tx)).await;
+    let new = !Box::pin(object_exists(database, kind, &name, tx)).await;
     Ok(new.then_some(Object { kind, name }))
 }
 
@@ -1778,12 +1817,17 @@ fn dropped_indexes(toks: &[crate::core::rql::lock_set::Tok<'_>]) -> Option<Vec<S
     toks.get(at..).unwrap_or(&[]).iter().all(|t| *t == Tok::Punct(';')).then_some(names)
 }
 
-/// The tables that hold an index named in `names`, found as `DROP INDEX`
-/// finds them.
-async fn index_holders(database: &Arc<Database>, names: &[String], tx: Option<TxId>) -> Vec<String> {
-    let is = |index: &str| names.iter().any(|n| n.eq_ignore_ascii_case(index));
+/// Every table with an index a `DROP INDEX` of `name` may take: it finds one
+/// whatever the case, and two tables may each have one (over a path of a
+/// document). Not what a block has set aside of a table for its ROLLBACK.
+async fn index_holders(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Vec<String> {
+    use crate::core::database::block_ddl::{ASIDE_PREFIX, COPY_PREFIX};
+    let is = |index: &str| name.eq_ignore_ascii_case(index);
     let mut held: Vec<String> = Vec::new();
     database.each_schema(|table, schema| {
+        if table.starts_with(ASIDE_PREFIX) || table.starts_with(COPY_PREFIX) {
+            return;
+        }
         if schema.secondary_indexes.iter().any(|i| !i.is_deleted && is(&i.name))
             || schema.unique_keys.iter().any(|k| !k.is_deleted && k.is_index() && is(&k.name))
             || schema.path_indexes.iter().any(|p| !p.is_deleted && is(&p.name))
@@ -1827,9 +1871,10 @@ async fn object_ddl_refusal(
         let Some(names) = dropped_indexes(&tokens_spanned(stmt).0) else {
             return unread("index");
         };
-        for table in index_holders(database, &names, tx).await {
-            if let Some(refusal) = table_owner_refusal(database, rows, me, &table, tx).await {
-                return Some(refusal);
+        for name in names {
+            let tables = index_holders(database, &name, tx).await;
+            if tables.iter().any(|table| !privileges::owns(rows, me, table)) {
+                return Some(("42501", format!("must be owner of index {name}")));
             }
         }
         return None;
@@ -1868,16 +1913,19 @@ async fn object_ddl_refusal(
     };
     let kind = named.kind;
     for name in named.names {
-        match privileges::owner_of(rows, &format!("@{kind}:{name}")) {
-            Some(owner) if owner == me => {}
-            Some(owner) => return Some(("42501", format!("must be owner of {kind} {name} (owned by {owner})"))),
-            // Unowned: a new one is its creator's once it is made. A second
-            // type or domain of a name is refused by who makes it; a second
-            // function of one, or a change of it, is the owner's.
-            None if named.creates && matches!(kind, "type" | "domain") => {}
-            None if !object_exists(database, kind, &name, tx).await => {}
-            None => return Some(("42501", format!("must be owner of {kind} {name}"))),
+        // A new one is its creator's once it is made ([`record_object_owner`]),
+        // whoever is written as the owner of one that is not there. A second
+        // type or domain of a name is refused by who makes it; a second
+        // function of one, or a change of it, is the owner's.
+        let made = named.creates && matches!(kind, "type" | "domain");
+        let key = format!("@{kind}:{name}");
+        if made || privileges::owns(rows, me, &key) || !object_exists(database, kind, &name, tx).await {
+            continue;
         }
+        return Some(match privileges::owner_of(rows, &key) {
+            Some(owner) => ("42501", format!("must be owner of {kind} {name} (owned by {owner})")),
+            None => ("42501", format!("must be owner of {kind} {name}")),
+        });
     }
     None
 }
@@ -1902,7 +1950,18 @@ pub(super) async fn record_object_owner(database: &Arc<Database>, state: &Sessio
         grantor: me.to_string(),
         grantable: false,
     };
-    if let Err(e) = privileges::put(database, &owner, tx).await {
+    // What an older release left under the name is of one that is gone, or of
+    // a CREATE that failed. (Not the mark this CREATE has just written.)
+    let left = format!(
+        "relation = {} AND privilege <> {}",
+        crate::auth::quote(&relation),
+        crate::auth::quote(privileges::DEFINER)
+    );
+    let recorded = match privileges::delete_where(database, &left, tx).await {
+        Ok(()) => privileges::put(database, &owner, tx).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = recorded {
         log::warn!("the owner of {kind} \"{name}\" could not be recorded: {e}");
         return;
     }

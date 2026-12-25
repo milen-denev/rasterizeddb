@@ -934,3 +934,99 @@ async fn a_write_asks_for_what_it_reads() {
     let e = refused(&db, &mut s, "CREATE TABLE y AS WITH q AS (SELECT id FROM sec) SELECT id FROM q").await;
     assert!(e.contains("42501"), "{e}");
 }
+
+/// The owner of an object is who made it, whatever was kept under the name of
+/// one that is gone; a DROP INDEX asks every table that has an index of the
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_object_is_its_makers_and_an_index_name_of_two_tables_both_owners() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    // A row an older release left behind: no such function is there.
+    let left = crate::core::rql::privileges::AclRow {
+        relation: "@function:f".to_string(),
+        grantee: "alice".to_string(),
+        privilege: "OWNER".to_string(),
+        grantor: "alice".to_string(),
+        grantable: false,
+    };
+    crate::core::rql::privileges::put(&db, &left, None).await.unwrap();
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    act_as(&mut s, Some("alice"));
+    let e = refused(&db, &mut s, "DROP FUNCTION f()").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "DROP FUNCTION f()").await;
+    for (role, table) in [("alice", "ta"), ("bob", "tb")] {
+        act_as(&mut s, Some(role));
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT PRIMARY KEY, v INT, doc JSONB)")).await;
+        ok(&db, &mut s, &format!("CREATE INDEX same ON {table} ((doc->>'a'))")).await;
+    }
+    for role in ["alice", "bob"] {
+        act_as(&mut s, Some(role));
+        let e = refused(&db, &mut s, "DROP INDEX same").await;
+        assert!(e.contains("42501") && e.contains("must be owner of index same"), "{role}: {e}");
+    }
+}
+
+/// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
+/// owner or a role that may MAINTAIN it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_and_a_vacuum_ask_for_a_right_that_fits() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["none_r", "reads_r", "adds_r", "sets_r", "keeps_r"]).await;
+    for sql in [
+        "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+        "GRANT SELECT ON sec TO reads_r",
+        "GRANT INSERT ON sec TO adds_r",
+        "GRANT UPDATE ON sec TO sets_r",
+        "GRANT MAINTAIN ON sec TO keeps_r",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    const MODES: [&str; 5] = ["ACCESS SHARE", "ROW SHARE", "ROW EXCLUSIVE", "SHARE", "ACCESS EXCLUSIVE"];
+    // How many of the modes, from the weakest on, each role may take.
+    for (role, may) in [("none_r", 0), ("reads_r", 1), ("adds_r", 3), ("sets_r", 5), ("keeps_r", 5)] {
+        act_as(&mut s, Some(role));
+        for (n, mode) in MODES.iter().enumerate() {
+            let sql = format!("LOCK TABLE sec IN {mode} MODE");
+            ok(&db, &mut s, "BEGIN").await;
+            if n < may {
+                ok(&db, &mut s, &sql).await;
+            } else {
+                let e = refused(&db, &mut s, &sql).await;
+                assert!(e.contains("42501"), "{role}: {sql}: {e}");
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        ok(&db, &mut s, "VACUUM").await;
+        match role {
+            "keeps_r" => {
+                ok(&db, &mut s, "VACUUM sec").await;
+            }
+            _ => assert!(refused(&db, &mut s, "VACUUM sec").await.contains("42501"), "{role}"),
+        }
+    }
+}
+
+/// An INSERT that sets every column of the row in its way (MySQL's REPLACE)
+/// runs with INSERT and DELETE; one that keeps a column of it needs UPDATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_is_replaced_with_insert_and_delete() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["swaps_r"]).await;
+    ok(&db, &mut s, "CREATE TABLE sec (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO sec VALUES (1, 10)").await;
+    ok(&db, &mut s, "GRANT INSERT, DELETE ON sec TO swaps_r").await;
+    act_as(&mut s, Some("swaps_r"));
+    ok(&db, &mut s, "INSERT INTO sec (id, v) VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET id = excluded.id, v = excluded.v").await;
+    let e = refused(&db, &mut s, "INSERT INTO sec (id, v) VALUES (1, 12) ON CONFLICT (id) DO UPDATE SET v = excluded.v").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT v FROM sec").await.as_deref(), Some("11"));
+}

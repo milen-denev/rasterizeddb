@@ -1341,7 +1341,7 @@ const UPGRADE_MARKER: &str = "@upgrade:r0";
 /// catalogues, a statement's temporaries, JSON shadow tables, and the copies
 /// a block's DDL, a rewrite and a hash partition keep.
 fn engine_relation(name: &str) -> bool {
-    ["__rdb_", "__cte_", "__cat_", "__json_", "__tx", "__rwb_", "__pt_"].iter().any(|prefix| name.starts_with(prefix))
+    ["__rdb_", "__cte_", "__cat_", "__json_", "__tx", "__rwb_", "__rewrite_", "__create_", "__pt_"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// The relations a client names and owners are kept for: tables, views and
@@ -1469,7 +1469,9 @@ pub async fn mark_current(database: &Arc<Database>, owner: &str) -> Result<(), S
 /// as rows an owner can `REVOKE`, rather than as a rule that let any role
 /// take the relation over (`OWNER TO`) or read it when the ACL failed to
 /// load. After the marker a relation found without an owner gets the owner
-/// alone, closed to the other roles until granted.
+/// alone, closed to the other roles until granted, but for a table whose
+/// name begins with `__`: releases before this one gave it no owner here and
+/// kept it open to every role, and it keeps those rights as such rows.
 ///
 /// Returns how many relations it gave an owner. Run where a database's roles
 /// are prepared (`auth::ensure_role_catalogue`, pgwire's `seed_roles`).
@@ -1489,7 +1491,7 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
             grantable: false,
         };
         put(database, &row, None).await?;
-        if legacy {
+        if legacy || name.starts_with("__") {
             for privilege in TABLE_PRIVILEGES {
                 let grant = AclRow {
                     relation: name.clone(),
@@ -1898,5 +1900,14 @@ mod legacy_owner_tests {
         assert!(!allows(&rows, "app", "later", "SELECT"), "an ownerless relation after the upgrade must be closed");
         // And the legacy one keeps its grants: the upgrade ran once.
         assert!(allows(&rows, "app", "legacy_free", "SELECT"));
+        // One whose name begins with two underscores had no owner in releases
+        // before 1.2.10, which let every role use it: it keeps that, as rows.
+        run(&db, "CREATE TABLE __history (a INT)").await;
+        delete_where(&db, "relation = '__history'", None).await.unwrap();
+        assert_eq!(assign_owners(&db, "boss").await.unwrap(), 1);
+        let rows = load(&db, None).await.unwrap();
+        assert_eq!(owner_of(&rows, "__history"), Some("boss"));
+        assert!(allows(&rows, "app", "__history", "INSERT") && !owns(&rows, "app", "__history"));
+        assert_eq!(assign_owners(&db, "boss").await.unwrap(), 0);
     }
 }
