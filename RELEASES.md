@@ -2,109 +2,235 @@
 
 ## 1.2.10 (not released yet)
 
-### Servers and gateways shared by several customers: read this before you update
+A release of corrections. It repairs faults that could lose or change stored data, checks the rights of roles in more places, and keeps the customers of a shared server further apart.
 
-This release keeps the databases of different customers on one server further apart. A server without a tenancy policy (`tenant_mode strict` in the enterprise configuration) keeps its behaviour, except where it is said below.
+**Update soon** if several roles or several customers work on a server. Read first what to do before and after the update, and then [what an application may notice](#what-an-application-may-notice).
 
-**Before the update**
+"A server with a tenancy policy" below is one with `tenant_mode strict` in its enterprise configuration. Columnar tables of every kind and `.crdb` files are still a **preview**.
 
-- **Name the key providers of existing vaults.** On a server with a tenancy policy, a vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust, before the update: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator afterwards. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
+### Before the update
+
+On every server:
+
+- **Finish prepared transactions.** Run `SHOW PREPARED TRANSACTIONS` in each database, and end each one with `COMMIT PREPARED` or `ROLLBACK PREPARED` on 1.2.9, before you stop it. 1.2.9 keeps too little of them on disk: after a restart, the rows of an `UPDATE` or `DELETE` of several rows, or of a savepoint, can be missing from the commit. One that 1.2.9 prepared can be ended only by a superuser afterwards.
+- **Give a password to every role that logs in over the MySQL or SQL Server port.** A role without one is refused there.
+- **Plan one update for servers that replicate to each other.** Each evaluates a statement by its own release's rules, so bring them to 1.2.10 soon after one another. Until all are there, write dates as `'2024-01-31'` and not as `'20240131'` for a `timestamp` column. A Raft group ships rows and is not affected. See [docs/replication.md](docs/replication.md).
+
+On a server with a tenancy policy:
+
+- **Name the key providers of existing vaults.** A vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator after the update. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
+- **Name the operator's role where it is not `rasterized`.** `operator_role` in the server's enterprise configuration and `--api-shard-role` of the gateway must name the same role. Only that role's own login may run `STORAGE ADD` in a customer's database, name a vault's key provider there, or change a superuser's role.
 - **Look at your connection limits.** A tenant's `connections` limit counts its MySQL, SQL Server, Redis and broker connections too, together with its PostgreSQL ones. Raise it for a tenant that is near it.
-- **Reset passwords whose stored form has more than 100,000 SCRAM iterations**, on a server with a tenancy policy. Such a role can no longer log in through a gateway or with the password sent as text, and a statement that sets one is refused (22023). RasterizedDB's own have far fewer; one brought from elsewhere (`PASSWORD 'SCRAM-SHA-256$…'`) may have more.
-- **Give a password to roles that have none.** A role without a password can no longer log in over the MySQL and SQL Server ports. This holds on every server.
+- **Reset passwords whose stored form has more than 100,000 SCRAM iterations.** Such a role can no longer log in through a gateway or with the password sent as text, and a statement that sets one is refused (22023). RasterizedDB's own have far fewer; one brought from elsewhere (`PASSWORD 'SCRAM-SHA-256$…'`) may have more.
+- **Move tables off a former mirror that lies inside the data directory**, beside the databases, with `STORAGE MOVE TABLE`. Such a location cannot be confirmed after the update.
 
-**The update**
+### The update
 
-- **Update the shards first and the gateways last.** This is the reverse of the usual order: a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway passes on. Gateways and shards of 1.2.9 and 1.2.10 otherwise work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+- **Update the shards first and the gateways last**, one at a time. This is the reverse of the usual order: a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway passes on. Gateways and shards of the two releases otherwise work together, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+- **The data directory needs no conversion.** 1.2.10 opens that of 1.2.9 as it is.
 
-**After the update**
+### After the update
 
-- **Take a snapshot of every server.** A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
-- **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
+On every server:
+
+- **Stored values are not corrected.** What 1.2.9 stored stays as it is: rows that one of the faults below lost or changed, and what materialized views, continuous views and partitions hold, also where the owner's rights no longer cover it. Refresh a materialized view, and make a continuous view again, where you doubt what is in it.
+- **Look over the defaults of columns.** A default declared on 1.2.9 is not asked about again, also where it takes values from another role's sequence. `SELECT table_name, column_name, column_default FROM information_schema.columns WHERE column_default LIKE '%val%'` lists those that name a sequence. A default that calls a function which does so is not in that list: read `column_default` of the others for function calls. Change a default you do not want with `ALTER TABLE … ALTER COLUMN … SET DEFAULT`.
+- **Look for sequence names that two roles' tables share.** A `SERIAL` or identity column's sequence is called `<table>_<column>_seq`, so `ord_items.id` and `ord.items_id` have one sequence, `ord_items_id_seq`. Where the two tables have different owners, grants that 1.2.9 recorded on that name stay. Take away those you do not want, as a superuser: `REVOKE ALL ON SEQUENCE ord_items_id_seq FROM role`.
+- **Give renamed sequences an owner.** A sequence that 1.2.9 renamed has none under its new name, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. At the start the log names an owner whose relation is no longer there.
+- **Give an owner to a table whose creator is refused.** A table with a space in its name, or with a column called `temp`, had none: run `ALTER TABLE … OWNER TO …` as a superuser. New ones belong to whoever creates them.
+- **Look at tables whose name begins with two underscores**, such as `__EFMigrationsHistory`. One made on an earlier release keeps the rights it was made with. To have it follow the rule for other tables, run `REVOKE ALL ON "__EFMigrationsHistory" FROM PUBLIC` and grant what is needed. One made from now on is its owner's, as any table is.
+- **Set defaults again on columns whose name has anything but ASCII letters, digits and underscores**, a space for example. 1.2.9 recorded such a default, or the expression of a generated column, under a shortened name. A `DEFAULT` can be set again with `ALTER TABLE`; a generated column has to be made again.
+
+On a server with a tenancy policy:
+
+- **Look for members of a superuser role, and superusers, in every customer's database.** Run in each, as the operator, `SELECT r.rolname, m.rolname FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolsuper`, and `SELECT rolname FROM pg_roles WHERE rolsuper`. Neither should name a role of the customer. End a membership with `REVOKE`, and take SUPERUSER from a role with `ALTER ROLE … NOSUPERUSER`. The update keeps the memberships and roles that are there.
+- **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`).
 - **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
-- **Look at the members of the operator's role in every customer's database.** Run, as the operator in each, `SELECT m.rolname FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolsuper`, and `SELECT rolname FROM pg_roles WHERE rolsuper`. Neither should name a role of the customer. End a membership with `REVOKE`, and take SUPERUSER from a role with `ALTER ROLE … NOSUPERUSER`. The update keeps the memberships and roles that are there.
-- **Name the operator's role in the configuration where it is not `rasterized`**: `operator_role` of the server's enterprise configuration and `--api-shard-role` of the gateway must be the same role. Only that role's own login may run `STORAGE ADD` in a customer's database, name a vault's key provider there, or change a superuser's role.
-- **Confirm the storage locations of customers' databases**, on a server that several customers share. Run `STORAGE ADD LOCATION '<path>' FOR DATABASE name` again for each; the log names them at start, and `SHOW STORAGE FOR DATABASE name` marks them. Until then the tables already there go on working, no new ones are placed there, and a backup location is not mirrored into. See [Locations the operator has confirmed](docs/storage-pools.md#locations-the-operator-has-confirmed).
+- **Confirm the storage locations of customers' databases.** Run `STORAGE ADD LOCATION '<path>' FOR DATABASE name` again for each; the log names them at every start, and `SHOW STORAGE FOR DATABASE name` marks them. Until then the tables already there go on working, no new ones are placed there, and a backup location is not mirrored into. See [Locations the operator has confirmed](docs/storage-pools.md#locations-the-operator-has-confirmed).
+- **Take a snapshot of every server**, after the locations are confirmed. A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
 
-### Gateway
+### Data and correctness fixes
 
-- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `database_reply_memory`, `database_session_memory`, `session_memory` (64 MiB), `listener_queue_memory` (8 MiB), `max_logins_kept` (2500), `login_salt_secret_file` and `operator_logins`. `large_message_memory` is a quarter of what the process may use when that is under 4 GiB and it is not set. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
+**Rows and transactions**
+
+- **Compaction no longer loses rows.** `VACUUM FULL` and the automatic compaction could take an emptied place in a table for a row when a delete had been rolled back or a snapshot was still open, and a later compaction then dropped rows. Every server with 1.2.9's default settings can meet this. A compaction now checks the whole table before it moves anything. It refuses a table in which two rows overlap, or in which a row is not whole, and leaves its files as they are. A bare `VACUUM FULL` goes on to the next table.
+- **What was committed or rolled back stays so after a crash and after old transactions are forgotten.** A checkpoint, a commit with savepoints, a table that could not be opened, or a schema change that was undone could each leave a rolled-back change visible or a committed one missing. A table that is not open now holds back the forgetting; `SHOW DATABASE STATS` names it under `forgetting_held_by`. See [docs/introspection.md](docs/introspection.md).
+- **`UPDATE … FROM` and `DELETE … USING` outside a transaction block are kept or lost as one** in a crash. They write in groups of rows, and the first group could count for the whole.
+- **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
+- **A row lock no longer waits for a transaction that a crash cut off.**
+- **On ARM servers a reader no longer sees a row while it is being written in place.**
+- **The repair of a damaged row from a peer** cannot write over a row that a compaction moved there meanwhile.
+
+**Raft groups and replication**
+
+- **A member of a Raft group applies every entry.** It could take an entry for applied after a restart or a snapshot, and lack its rows from then on.
+- **A commit that the group has accepted is not undone on one member.** A member that cannot finish it halts (57P03) and another one leads; a restart applies the entry. The client is told 08007 where the outcome was in question: every member gets the write, so do not run it again.
+- **A transaction block left open on a leader that is replaced is rolled back**, and its `COMMIT` answers 40001: run it again. It halted the member.
+- **A new leader waits until it has applied its log** before it commits, and refuses only after 60 seconds without progress.
+- **Rows written to a partitioned table just after it arrived from a peer are stored in its partitions.** For up to two seconds they went into the parent, where no query finds them.
+- **Last-writer-wins compares every row write.** One fed by a `WITH` could replace a newer row.
+
+**Queries and writes with a wrong result**
+
+- **`ORDER BY` a position in a grouped join** sorts by the item at that position. Where two items had one name, it could sort by the other.
+- **`UPDATE … FROM (SELECT …)`** writes its rows when a subquery in its `WHERE` compares by something other than `=`. It wrote none and gave no error. An array, a `numeric`, a date, a time or an address of the source keeps its type in the assigned expression.
+- **`MERGE … WHEN MATCHED AND t.k = s.vc`** compares a `CHAR(n)` without its padding, so the right clause runs.
+- **`$1::float8 / 2` divides as a float**, also when the value is a whole number: 7 gave 3.
+- **`'20240131'` written for a `timestamp` column is that day.** It was read as microseconds after 1970. The number `20240131` without quotes still is.
+- **`x < ANY ('{…}')`** takes the whole expression before it; with a cast or a sum it took a part.
+- **Ranges of `numeric` and of timestamps** compare and sort by whether each bound is included, as in PostgreSQL.
+- **An interval column in arithmetic in a `WHERE`** is computed as an interval, and a grouped timestamp keeps its type in a `UNION`.
+- **A search ordered by `search_score()`** no longer changes the answer of a later count with the same condition.
+
+**MySQL and SQL Server ports**
+
+- **MySQL assigns the columns of an `UPDATE` from left to right**: `SET a = a + 1, b = a` gives `b` the new `a`. So does `ON DUPLICATE KEY UPDATE`. A column that was given a `DEFAULT` or a random value cannot be read later in the same `SET`.
+- **A MySQL versioned comment for a later server is a comment**: the text of `/*!99999 … */` was run as part of the statement.
+- **`UPDATE` and `DELETE` over joined tables** write the table and the rows the statement names, over both ports. Forms without a sure meaning are refused and not run in part: an `UPDATE` of a column of a second table (MySQL), an `UPDATE` over an outer join (SQL Server).
+- **An `UPDATE` or `DELETE` with `ORDER BY … LIMIT` and an alias over MySQL** takes the rows it orders first.
+
+**Backups and clients**
+
+- **Snapshots taken for a change are kept beside the retained ones**, and a snapshot is not removed while a restore reads it.
+- **A check of a backup is refused when its copy would leave the disk short of space**, and what a check that was cut off left behind is removed at the next start.
+- **The .NET and JavaScript clients read IPv4 addresses in an `inet` column.** Both showed `0.0.0.0`. If a program wrote such a value back, look for it in the table. `cidr` columns can be read too.
+- **The Rust, .NET and JavaScript clients keep the type of a parameter** where no column says it: `$1 / 2` with the decimal 5 is 2.5, and a `bigint` does not overflow an `integer`. JavaScript has no decimal type: write `${5}::numeric / 2`. This needs the new clients, and works with a 1.2.9 server.
+
+### Security
+
+- **The rights of roles are checked in more places**, and as each table is opened as well as when the statement is read. A statement that needs a right its role does not have is refused (42501).
+- **Functions, views, domains, types and sequences of one role have less effect on the statements of others.** What that changes for an application is in the next section.
+- **Customers of one server are kept further apart**: names, limits, storage, backups and the work of each. See [Servers and gateways with several customers](#servers-and-gateways-with-several-customers).
+
+### What an application may notice
+
+**Rights and owners**
+
+- **Grant what a statement needs, as PostgreSQL asks for it**, where one that ran on 1.2.9 is refused with 42501. The usual cases:
+
+  | Statement | What the role needs |
+  |---|---|
+  | `UPDATE` or `DELETE` with a `WHERE`, a `RETURNING`, or a value read from a column | `SELECT` on the columns it reads |
+  | `INSERT … ON CONFLICT DO UPDATE` | `UPDATE` on the columns it sets |
+  | `SELECT … FOR UPDATE` or `FOR SHARE` | `UPDATE` on at least one column |
+  | A foreign key to another role's table | `REFERENCES` on that table |
+  | `CREATE TABLE … (LIKE t)`, `VERIFY LEDGER t`, `SHOW LEDGER` of a table | `SELECT` on the table |
+  | `EXPLAIN` | What the statement in it needs |
+  | `nextval` | `USAGE` or `UPDATE` on the sequence |
+  | `setval` | `UPDATE` on the sequence |
+  | `ALTER SEQUENCE`, `DROP SEQUENCE`, `CREATE INDEX`, `DROP INDEX` | To own the sequence or the table |
+  | `COMMIT PREPARED`, `ROLLBACK PREPARED` | To have prepared it, or to be a superuser |
+
+- **A line `relation guard: …` in the server's log** says that the check made when a table is opened has refused a statement. If the statement is a rightful one, please report it. As a way out until then, `RDB_RELATION_GUARD=log` in the server's environment lets such statements run and logs them. It switches a protection off for every role, so take it out again.
+- **A sequence's privilege is asked for wherever the call is written**: in a function's body, in a view's query, or with a computed name (`nextval(n)`). Grant it to the roles that call such a function or read such a view, or make the function `SECURITY DEFINER`: its calls are then its owner's.
+- **A default on another role's sequence** is refused when it is declared, also through a function it calls, a domain or a partitioned table. Grant the role that declares it USAGE on the sequence. Whoever writes the row still needs only the right to write it, unless the default computes the sequence's name for each row: then that role needs the grant.
+- **A superuser's grant on a `SERIAL` or identity column's sequence counts.** It was accepted and did nothing.
+- **`pg_sequences.last_value` is NULL for a role that may not read the sequence**, as in PostgreSQL. It takes USAGE or SELECT on it, or SELECT on the table for a `SERIAL` or identity column's. `pg_dump` needs the same.
+- **`REVOKE` on a table takes the role's grants on its columns too**, as in PostgreSQL. Grant the columns again after it if they were meant to stay.
+- **A function that a view calls needs EXECUTE from the role that reads the view**, as in PostgreSQL. Every role has it unless it was revoked from PUBLIC: where it was, grant it to the readers of the view. What a `SECURITY DEFINER` function reads is asked of its owner in a view too. For a view over another view, the owner of the inner one needs its rights, whoever owns the outer one.
+- **`REFRESH MATERIALIZED VIEW` and continuous views run with the rights of the view's owner**, for the functions the query calls too. An owner that has `SELECT` on some columns, or reads through a view, can refresh. A continuous view asks at each refresh: where the owner may no longer read what the query does, the refresh fails (42501, in `last_error` of `pg_rdb_analytics_jobs`, which the owner and a superuser can read) and the view keeps the rows it has. **Retention waits then**: the partitions the view has not taken are not dropped, so watch the disk. Give the owner its right back, or drop the view.
+- **The `DEFAULT`s and `CHECK`s of a partition that an analytics table makes** run with the rights of the table's owner.
+- **`VACUUM` of another role's table warns and passes over it**, as in PostgreSQL. Run it as the owner or a superuser, or grant `MAINTAIN`.
+
+**Functions and procedures**
+
+- **`CREATE FUNCTION` and the function's owner are written together**: there is no moment at which a function has no owner, and one whose `CREATE` failed leaves none behind.
+- **Each overload of a function has its own owner, `EXECUTE` grants and `SECURITY DEFINER`**, as in PostgreSQL. They were kept for the name. `GRANT` and `REVOKE` that name argument types are for that overload, and fail with 42883 where there is none that takes as many; without a list of types they are for all of the name. What 1.2.9 recorded holds for every overload until one is changed.
+- **Procedures made over MySQL and SQL Server have an owner**, the login that creates them. Only it and a superuser may alter, replace or drop one (error 1142 or 229), and creating one needs CREATE on the schema. One made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed.
+- **A function with the name of one of the engine's is called by its owner alone**, unless a superuser owns it. For every other role the bare name is the engine's function. The engine's additions count too, such as `first`, `last`, `arg_max` and `count_if`. If roles share such a function, write its schema, `public.first(x)`, which is the role's function for everyone, or let a superuser own it: `ALTER FUNCTION … OWNER TO`. Functions the engine does not have are called as before. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is.
+- **A function named like a word of the grammar** is not called by its bare name where the grammar has a meaning for it (`values (…)`, `exists (…)`, a type's length). Where the word can only be a call, it follows the rule above. Write `public.name(…)`, or give the function another name.
+- **The body of a function cannot use a column of the statement that calls it**, as in PostgreSQL, where the function is `SECURITY DEFINER` or is called in a view or a policy. `AS 'SELECT price * 2'` with no `FROM` is an error there (42703): give the function the column as an argument. A call of another function directly in a statement works as before.
+- **A name in an argument of a `SECURITY DEFINER` function must be a column of the calling query** (42703, or 42P01 for a name with a dot). Where it cannot be told which table it is of, the call is refused (0A000): write the column with its table, `t.col`. For the same reason such a function that reads tables may be refused in a `CHECK` or an index (0A000): use a trigger, or a foreign key. A superuser and the function's owner are not asked.
+- **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or a function keeps its error code.
+
+**Types, domains and names**
+
+- **A domain has one type and one default.** `CREATE DOMAIN` and `ALTER DOMAIN … SET DEFAULT` with more than one expression are syntax errors (42601), as in PostgreSQL. A domain that 1.2.9 took this way is refused where it is used: correct its default with `ALTER DOMAIN … SET DEFAULT`, or, where the type itself is refused, drop the domain and create it again.
+- **`ALTER TYPE … RENAME VALUE` fires no triggers** of the tables that use the type, as in PostgreSQL. If a trigger has to see the change, update the rows yourself.
+- **A domain, an enum, a view or a sequence with the name of the engine's own type or catalogue relation is written `public.name`**, as in PostgreSQL. The bare name is the engine's.
+
+**Statements that 1.2.9 accepted and this release refuses**
+
+| Code | What is refused | What to write |
+|---|---|---|
+| 0A000 | An `EXCLUDE` constraint. It was accepted and not kept | Leave it out, and check in a trigger |
+| 42601 | `PREPARE` of something other than a query or a write | The statement itself |
+| 42601, 42883 | A table's name that is not written as one (`a..t`), and a table called like a function (`FROM t()`) | `FROM t` |
+| 1235 (MySQL), an error of the statement (SQL Server) | A write that names a table of another database of the server. It was run on this database's table of that name | `USE` that database first |
+| 25001 | `DISCARD ALL` in a `SECURITY DEFINER` function | Run it outside |
+| 54001 | A statement nested too deep, see below | A flatter statement |
+
+**Numbers over SQL Server**
+
+- **A fraction is cut toward zero where a whole number is made of it**, as in SQL Server: `CAST(1.6 AS int)` and `CAST(1.6 AS tinyint)` are 1, and so is what an `INSERT`, `UPDATE` or `DECLARE @i int` stores. It was rounded to 2, or kept in the variable. Write `ROUND(x, 0)` around the value to have it rounded.
+- **A `decimal` or `float` parameter or variable that holds a whole value divides as one**: `@d / 2` over 5 is 2.5. It was 2. [docs/mysql-and-sql-server.md](docs/mysql-and-sql-server.md) says which values are seen to have a fraction.
+- **`EXEC sp_rdb_record_names` records names of tables the login owns** (error 229), or of any as a superuser. Run it as the owner of the tables the script makes.
+
+**The protocol**
+
+- **After an error in a batch, the rest of the batch up to the `Sync` is not run**, as in PostgreSQL, also after an error of a transaction or session statement.
+- **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
+- **An empty statement in the extended protocol** is answered with EmptyQueryResponse. It was an error (26000).
+- **A query ends when its client disconnects**, also when the client closes at once or closes its sending side while it waits. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, within its `statement_timeout`.
+
+**Limits**
+
+- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). A statement may nest 6,000 levels and 700 subqueries; with a tenancy policy 1,000 levels and 100 subqueries. A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected in practice. PL/pgSQL statements may stand 256 deep in one another.
+- **Triggers that fire each other end with 54001** after some 350 levels, one inside the other. A chain that needs more has to be written as a loop.
+- **A result that is too large is an error.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets, collecting aggregates (`array_agg`, `string_agg`) and long statements ask for their memory before they take it, and fail with 53200 when there is none: run them again, or in smaller parts.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel.
+- **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
+- **A rename that cannot record where the table is stored is an error.** It was only logged.
+
+### Servers and gateways with several customers
+
+**Servers with a tenancy policy**
+
+- **Who is a superuser is decided from the operator's database.** In a customer's database no statement makes a superuser, grants a membership in a superuser's role or gives a role the operator's name (42501), whoever runs it. `REVOKE` works.
+- **A superuser in a customer's database sees that database's sessions, locks, statements and size alone**, and one in the operator's database all of them.
+- **A function, procedure or trigger that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501): give it one with `ALTER FUNCTION … OWNER TO`.
+- **The operator's deny list and the features turned off for a database** hold for statements in `DO` blocks and function bodies too.
+- **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. The members of a replicated or Raft group each have their own: a snapshot of one is refused on another. See [docs/s3-backup.md](docs/s3-backup.md).
+- **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one: name a time or a snapshot. `SHOW TENANTS` has a new column, `created_at`.
+- **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**: connect to the other database.
+- **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
+- **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it. A write whose client has left, of a tenant without a limit, goes on for 60 seconds at most.
+- **A tenant's limits hold on every port.** Connections over the native protocol, MySQL, SQL Server, Redis and the broker ports count towards its `connections` (53300 past it). Whatever that limit is, a tenant may hold at most three quarters of what a port takes. The last fifth of a port's places is for databases with fewer than 5 connections there, and the last two are for the operator. Redis and the broker ports, which had no number of their own, take what the server's open-file limit allows, up to 10,000 each.
+- **Connections that have not logged in** do not use up the server's connections. One address may have 256 of them at a time, and each has 10 seconds to log in.
+- **Past its storage limit a tenant's writes are refused** with 53100, `COPY` and `IMPORT CRDB` included. Reads, `DELETE`, `DROP TABLE`, `TRUNCATE` and `VACUUM` still run. What it holds is measured every 5 to 60 seconds: its files, less what a `VACUUM` freed in them for new rows. So `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller.
+- **One tenant's long computation no longer holds up the others.** `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
+- **When memory runs out, the tenant that holds the most loses its statements first.** Large commands are counted while they are received; a MySQL or SQL Server statement waits up to 30 seconds for memory before it is refused.
+- **What a session keeps is bounded**: 1 MB for the value of a setting (54000) and 4 MB for all settings (53400); 16 MB for the `@variables` of a MySQL session; 64 MB for its prepared statements (53400; 1461 for MySQL, 701 for SQL Server), a statement counting as about 1 KB and four times its text. One tenant's sessions share a total. Closing a statement, `DEALLOCATE` and `DISCARD ALL` give the room back.
+- **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
+- **Names of new tables with control characters are refused.**
+
+**Gateways**
+
+- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `max_logins_kept` (2500), `message_stall_secs` (60), `session_memory` (64 MiB), `listener_queue_memory` (8 MiB), `database_large_message_memory`, `database_reply_memory`, `database_session_memory`, `login_salt_secret_file` and `operator_logins`. `large_message_memory` is a quarter of what the process may use when that is under 4 GiB and it is not set. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
 - **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
 - **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
 - **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
-- **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
-- **A query ends when its client disconnects**, behind the gateway too. A write is finished, as at the server's own port, and the session's place is given back when it is over.
-- **Answers of the native protocol count in `database_reply_memory`** until the client has read them. One that finds no memory is answered with 53200, after its statement ran.
-- **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
-- **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
 - **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
+- **Answers of the native protocol count in `database_reply_memory`** until the client has read them. One that finds no memory is answered with 53200 after its statement ran: a write in it took effect.
+- **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
+- **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
+- **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
+- **A handover waits two minutes** for the old process to close its store. It gave up after 20 seconds.
 
-### Tenants
+### Known faults
 
-- **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
-- **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
-- **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it.
-- **A tenant's limits hold on every port.** Connections over the native protocol, MySQL, SQL Server, Redis and the broker ports count towards its `connections` (53300 past it). Whatever that limit is, a tenant may hold at most three quarters of what a port takes. The last fifth of a port's places is for databases with fewer than 5 connections there, and the last two are for the operator. Redis and the broker ports, which had no number of their own, take what the server's open-file limit allows, up to 10,000 each.
-- **Past its storage limit a tenant's writes are refused** with 53100, `COPY` and `IMPORT CRDB` included. Reads, `DELETE`, `DROP TABLE`, `TRUNCATE` and `VACUUM` still run. What it holds is measured every 5 to 60 seconds: its files, less what a `VACUUM` freed in them for new rows. So `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller.
-- **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
-- **When memory runs out, the tenant that holds the most loses its statements first.**
-- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls (54001). A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected.
-- **A query ends when its client leaves**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, as in PostgreSQL, within its `statement_timeout`; a tenant's that has none goes on for 60 seconds at most.
-- **A session's settings are bounded**: 1 MB for a value (54000) and 4 MB for all of them (53400). A MySQL session's `@variables` may take 16 MB together.
-- **A session's prepared statements are bounded**: 64 MB together (53400; 1461 for MySQL, 701 for SQL Server), a statement counting as about 1 KB and four times its text, and one tenant's sessions share a total. Closing a statement, `DEALLOCATE` and `DISCARD ALL` give it back; `DEALLOCATE` now also ends statements prepared through the protocol, as in PostgreSQL.
-- **Connections that have not logged in are counted by address**: 256 at a time, with 10 seconds to log in. They no longer use up the server's connections.
-- **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
-- **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
-- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
-- **The engine's internal search functions (`__rdb_search_…`) are refused in a tenant's SQL** (42501).
-- **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
-- **Table names with control characters are refused.**
-- **Who is a superuser is decided from the operator's database.** In a customer's database no statement makes a superuser, grants a membership in a superuser's role or gives a role the operator's name (42501), whoever runs it. `REVOKE` works.
-- **A superuser in a customer's database sees that database's sessions, locks, statements and size alone**, and one in the operator's database all of them.
-- **A function, procedure or trigger that the operator runs in a customer's database runs as its owner**, also without `SECURITY DEFINER`. One with no recorded owner is refused (42501).
-- **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
-- **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. See [docs/s3-backup.md](docs/s3-backup.md).
-
-### Every server
-
-- **A rename that cannot record where the table is stored is an error.** It was only logged.
-- **A word that PostgreSQL keeps for its grammar does not call a function by its bare name**: `in (1)`, `cast(…)`, `values (…)` and a type's length, `varchar(5)`, are what they are in PostgreSQL also where a database has a function called so. Call it with its name in quotes, `"in"(1)`, or as `public.in(1)`. Where the word can only be a call (`both(1)`, `coalesce(a, b)`), the bare name goes on calling the function for its owner, and for everyone when a superuser owns it.
-- **A continuous materialized view is brought up to date with the rights of its owner**, asked at each refresh, for the functions its query calls too. Where the owner may no longer read what the query does, the refresh fails (42501, in `pg_rdb_analytics_jobs`), the view keeps the rows it has, and the retention of the table waits: no partition is dropped that such a view has not taken. The `DEFAULT`s and `CHECK`s of a partition that an analytics table makes for a new row are held to the table's owner in the same way. In a superuser's view or table each function is held to its own owner.
-- **`DISCARD ALL` is refused in a `SECURITY DEFINER` body** (25001).
-- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
-- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
-- **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.
-- **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
-- **Password checks run off the network threads**, a few at a time.
-- **A long statement asks for the memory that reading it takes**, by what is in it, and fails with 53200 when there is none. A long value in quotes takes a few times its size, a long list of items hundreds of times.
-- **A long chain of operators takes time by its length** and no longer by its square: 5,000 parts took tens of seconds.
-- **An empty statement in the extended protocol** is answered with EmptyQueryResponse, as in PostgreSQL. It was an error (26000).
-- **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
-- **A function a view calls needs EXECUTE from the role that reads the view**, as in PostgreSQL (42501). Every role has it unless it was revoked from PUBLIC: where it was, grant it to the readers of the view. What a `SECURITY DEFINER` function reads is asked of its owner in a view too. A role that reads a view over another view needs nothing new, but the owner of each view under it does need its rights, whoever owns the one above.
-- **Each overload of a function has its own owner, `EXECUTE` grants and `SECURITY DEFINER`**, as in PostgreSQL. They were kept for the name, so a `CREATE`, `DROP` or `GRANT` of one overload changed the others. `GRANT` and `REVOKE` that name argument types are for that overload, and fail with 42883 where there is none that takes as many; without a list of types they are for all of the name. What 1.2.9 recorded holds for every overload until one is changed.
-- **`nextval`, `currval` and `setval` ask for the sequence's privilege wherever they are written**, as in PostgreSQL (42501). Only a call that named its sequence as a literal in the statement itself was asked about; one in a function's body or a view's query, or with a computed name (`nextval(n)`), was not. Grant USAGE on the sequence to the roles that call such a function or read such a view, or make the function `SECURITY DEFINER`, whose calls are its owner's. A superuser's grant on a `SERIAL` or identity column's sequence counts now too; it was accepted and did nothing. A column's default still needs only the right to write the row, but the role that declares it needs the right to the sequences it takes values from, in a function it calls and in a partitioned table too. A default that computes the name for each row asks the role that writes the row: grant it USAGE. Look over the defaults that roles declared on 1.2.9 with `SELECT table_name, column_name, column_default FROM information_schema.columns WHERE column_default LIKE '%val%'`, which are not asked about again.
-- **MySQL and SQL Server procedures have an owner**, the login that creates them. Only it and a superuser may `ALTER`, `CREATE OR ALTER` or `DROP` one (error 1142 or 229), and creating one needs CREATE on the schema. A procedure made before 1.2.10 has no owner on record: a superuser or the database's owner replaces or drops it. Who may call a procedure has not changed.
-- **A fraction is cut toward zero over the SQL Server protocol** where a whole number is made of it, as in SQL Server: `CAST(1.6 AS int)` is 1, and so is what an `INSERT`, `UPDATE` or `DECLARE @i int` stores. It was rounded to 2, or kept in the variable. A `decimal` or `float` parameter or variable that holds a whole value divides as one: `@d / 2` over 5 is 2.5. It was 2. See `docs/mysql-and-sql-server.md` for which values are seen to have a fraction.
-- **`EXEC sp_rdb_record_names` records names only for tables the login owns** (error 229), or for any as a superuser. Run it as the owner of the tables the script makes.
-- **`pg_sequences.last_value` is NULL for a role that may not read the sequence**, as in PostgreSQL: it takes USAGE or SELECT on it, or SELECT on the table for a `SERIAL` or identity column's. `pg_dump` needs the same.
-- **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
-- **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
-- **A sequence that 1.2.9 renamed has no owner under its new name**, so whoever made it can no longer alter or drop it. The same holds for the sequence of an `ADD COLUMN … SERIAL` whose column was dropped, or whose table was dropped or renamed, before the update. Run `ALTER SEQUENCE … OWNER TO …` as a superuser. The log names the owners whose relation is not there at the start.
-- **`VACUUM` of a table that is another role's warns and passes over it**, as in PostgreSQL.
-- **A role's rights are also asked as each table is opened**, besides when the statement is read. A statement that needs a right its role does not have is refused as before (42501). The server logs a line `relation guard: …` when this second question is the one that refuses: if a statement that ran on 1.2.9 is refused with it, please report it. `RDB_RELATION_GUARD=log` in the server's environment then lets such statements run, and logs them.
-
-- **A domain is one type with one default.** `CREATE DOMAIN d AS int DEFAULT 1, …` and `ALTER DOMAIN d SET DEFAULT 1, …` are syntax errors (42601), as in PostgreSQL: 1.2.9 kept what followed and ran it in the `ALTER TABLE` of a table that uses the domain. A domain that a 1.2.9 server took this way is refused where it is used: drop it and create it again.
-- **A role cannot read a column of a `SECURITY DEFINER` function's tables by naming it in an argument.** `greet(secret)` answered with the function's `secret` where the calling query has no such column; now it is an error (42703, or 42P01 for a name with a dot), as in PostgreSQL. This is asked only of a role that is neither a superuser nor the function's owner, and only of names that the function's body could answer for. Where it cannot be told which table such a name is of, the call is refused (0A000): write the column with its table (`t.col`). For the same reason such a role cannot use such a function on a column in a `CHECK` or an index if the function's tables have a column of that name (0A000). Calls of other functions are as in 1.2.9.
-- **The body of a function names no column of the statement that calls it**, as in PostgreSQL, where the function is `SECURITY DEFINER` or is called in a view, a policy or a materialized view over a view. `AS 'SELECT price * 2'` with no `FROM` took `price` from the calling query; now it is an error (42703): give the function the column as an argument. A function that is not `SECURITY DEFINER` still does so where a statement calls it directly.
-- **A domain or an enum with the name of the engine's own type is written `public.name`**, as in PostgreSQL. A `text` or `int4` made with `CREATE DOMAIN` or `CREATE TYPE` took the place of the engine's in every role's casts and tables.
-- **A view or a sequence with the name of a catalogue's relation is written `public.name`**, as in PostgreSQL: `pg_tables` and `information_schema.tables` are the catalogue's, whatever a role has made by those names.
-- **A function with the name of the engine's own is called by its owner alone**, unless a superuser owns it. `lower(x)` is the engine's `lower` in what every other role writes, in its functions, views, policies and triggers. PostgreSQL finds its own first for the owner too. A function the engine does not have, which many write as a substitute, is called by every role as before. Written with its schema, `public.lower(x)`, it is the role's function for everyone, as in PostgreSQL. If roles share a replacement of one the engine has, write it so, or let a superuser own it: `ALTER FUNCTION … OWNER TO`. The names of the engine's additions count too: `first`, `last`, `arg_max`, `count_if`, `get_lock`. What 1.2.9 has written into a column's default, a `CHECK` or a generated column stays as it is: look over `column_default` in `information_schema.columns`.
+Two of the faults listed under 1.2.9 are corrected: `UPDATE … FROM (SELECT …)` that writes no row, and the `CHAR(n)` comparison of `MERGE`. The others, and those of [analytics tables](docs/columnar-tables.md), are still there; the ways around them are described there.
 
 ### Going back to 1.2.9
 
-A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings first.
+1.2.9 opens the data directory of 1.2.10. The faults above are then back, and rights are checked in fewer places again. Before you go back:
 
-1.2.9 keeps the rights of a function by its name, and what it changes there is for every overload when you update again. Two changes it makes to a function with overloads that have different rights are not seen by 1.2.10, on a 1.2.9 node of a mixed group too. Repeat them on 1.2.10:
+- **Finish prepared transactions on 1.2.10**, as before the update. 1.2.9 does not read what 1.2.10 keeps of them and would commit them in part after a restart.
+- **Update in the reverse order: the gateways first, then the shards.** A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings (`/v1/settings`) first.
+- **Put the pool file back** in a database whose storage locations were never confirmed, on a server with a tenancy policy: stop the server and copy `db_storage.cfg.as_read` over `db_storage.cfg`, with the lines of tables placed since added to it. See [docs/storage-pools.md](docs/storage-pools.md#locations-the-operator-has-confirmed).
+
+**The rights of overloaded functions.** 1.2.9 keeps the rights of a function by its name. While it runs, an `OWNER` or a `SECURITY DEFINER` that the overloads do not share is not seen, and what it changes is for every overload when you update again. Two changes it makes to a function with overloads that have different rights are not seen by 1.2.10, on a 1.2.9 node of a mixed group too. Repeat them on 1.2.10:
 
 - **A `GRANT` or `REVOKE` that one of the overloads had already**: `REVOKE EXECUTE ON FUNCTION f(int, int) FROM PUBLIC` when only `f(int)` was revoked. Until it is repeated, `f(int, int)` is open to PUBLIC.
 - **A `CREATE OR REPLACE` without `SECURITY DEFINER`** of the one overload that had it. Until it is repeated, the new body runs with the rights of the function's owner.
