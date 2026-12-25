@@ -49,6 +49,25 @@ async fn first_cell(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<St
     }
 }
 
+/// The notices and warnings `sql`, which must succeed, sends.
+async fn notices(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+    let mut said = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'N' => said.push(String::from_utf8_lossy(&body).to_string()),
+            b'C' => return said,
+            b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&body)),
+            _ => {}
+        }
+    }
+}
+
 pub(super) async fn roles(db: &Arc<Database>, s: &mut Session, names: &[&str]) {
     for n in names {
         ok(db, s, &format!("CREATE ROLE {n} LOGIN PASSWORD 'pw'")).await;
@@ -897,8 +916,6 @@ async fn an_object_is_changed_by_its_owner_alone() {
         "ALTER SEQUENCE sec_seq RESTART WITH 1",
         "DROP SEQUENCE sec_seq CASCADE",
         "LOCK TABLE sec IN ACCESS EXCLUSIVE MODE",
-        "VACUUM FULL sec",
-        "VACUUM FULL",
         "COMMENT ON TABLE sec IS 'x'",
         "COMMENT ON COLUMN sec.v IS 'x'",
         "SELECT * FROM __notes",
@@ -1093,9 +1110,107 @@ async fn a_lock_and_a_vacuum_ask_for_a_right_that_fits() {
             "keeps_r" => {
                 ok(&db, &mut s, "VACUUM sec").await;
             }
-            _ => assert!(refused(&db, &mut s, "VACUUM sec").await.contains("42501"), "{role}"),
+            _ => {
+                let said = notices(&db, &mut s, "VACUUM sec").await;
+                assert!(said.iter().any(|n| n.contains("permission denied to vacuum \"sec\", skipping it")), "{role}: {said:?}");
+            }
         }
     }
+}
+
+/// A VACUUM that rewrites tables takes those the role may maintain, and warns
+/// of each of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vacuum_passes_over_the_tables_of_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    ok(&db, &mut s, "CREATE TABLE adm (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO adm VALUES (1)").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE \"Mine\" (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO \"Mine\" VALUES (1), (2)").await;
+    ok(&db, &mut s, "DELETE FROM \"Mine\" WHERE id = 1").await;
+    for sql in ["VACUUM adm", "VACUUM FULL adm", "VACUUM FULL", "VACUUM (FULL, ANALYZE)"] {
+        let said = notices(&db, &mut s, sql).await;
+        assert_eq!(said.len(), 1, "{sql}: {said:?}");
+        assert!(said[0].contains("WARNING") && said[0].contains("permission denied to vacuum \"adm\", skipping it"), "{sql}: {said:?}");
+    }
+    for sql in ["VACUUM", "VACUUM \"Mine\"", "VACUUM FULL \"Mine\""] {
+        let said = notices(&db, &mut s, sql).await;
+        assert!(!said.iter().any(|n| n.contains("permission denied")), "{sql}: {said:?}");
+    }
+    refused(&db, &mut s, "VACUUM nosuch").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM \"Mine\"").await, 1);
+    act_as(&mut s, None);
+    let said = notices(&db, &mut s, "VACUUM FULL").await;
+    assert!(!said.iter().any(|n| n.contains("permission denied")), "{said:?}");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM adm").await, 1);
+}
+
+/// What an UPDATE sets beside the client's columns, once a table's `xmin` was
+/// read, asks for no right; what the client writes does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_on_columns_updates_a_table_whose_xmin_was_read() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["part_r"]).await;
+    for sql in [
+        "CREATE TABLE cx (id INT PRIMARY KEY, v INT, w INT)",
+        "INSERT INTO cx VALUES (1, 0, 0)",
+        "GRANT INSERT, SELECT, UPDATE (v) ON cx TO part_r",
+        "SELECT xmin, id FROM cx",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("part_r"));
+    ok(&db, &mut s, "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v").await;
+    ok(&db, &mut s, "UPDATE cx SET v = v + 1 WHERE id = 1").await;
+    for sql in [
+        "UPDATE cx SET w = 5 WHERE id = 1",
+        "UPDATE cx SET __row_version = 5, v = 3 WHERE id = 1",
+        "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET __row_version = 5, v = 3",
+        "INSERT INTO cx VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET w = excluded.w",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") || e.contains("42601") || e.contains("42703"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT v || ':' || w FROM cx").await.as_deref(), Some("2:0"));
+}
+
+/// Two sessions of one role each have a temporary table with an index of one
+/// name: a DROP INDEX is of the session's own, and leaves the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_of_a_temporary_table_is_its_sessions_to_drop() {
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE INDEX zz_p ON perm (a)").await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for s in [&mut a, &mut b] {
+        act_as(s, Some("alice"));
+        ok(&db, s, "CREATE TEMP TABLE zz (a INT)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_u ON zz (a)").await;
+        ok(&db, s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+        ok(&db, s, "INSERT INTO zz VALUES (1)").await;
+    }
+    for (index, s) in [("zz_u", &mut b), ("zz_p", &mut a)] {
+        ok(&db, s, &format!("DROP INDEX {index}")).await;
+    }
+    ok(&db, &mut a, "BEGIN").await;
+    ok(&db, &mut a, "DROP INDEX zz_u").await;
+    ok(&db, &mut a, "COMMIT").await;
+    ok(&db, &mut a, "INSERT INTO zz VALUES (1)").await;
+    refused(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    ok(&db, &mut b, "DROP INDEX zz_p").await;
+    ok(&db, &mut b, "INSERT INTO zz VALUES (1)").await;
+    // With none of its own left, the name is the other table's.
+    let e = refused(&db, &mut a, "DROP INDEX zz_p").await;
+    assert!(e.contains("42501") && e.contains("must be owner of index zz_p"), "{e}");
+    let held = db.schema_view("perm").unwrap();
+    assert!(held.schema().secondary_indexes.iter().any(|i| !i.is_deleted && i.name == "zz_p"));
 }
 
 /// An INSERT that sets every column of the row in its way (MySQL's REPLACE)

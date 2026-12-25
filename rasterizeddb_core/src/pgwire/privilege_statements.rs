@@ -1580,6 +1580,54 @@ async fn maintenance_refusal(
     None
 }
 
+/// What a role's `VACUUM` does when it may not do all it says.
+pub(super) struct VacuumShare {
+    /// One statement for each table it may vacuum.
+    pub(super) run: Vec<String>,
+    /// The tables it may not, which are passed over with a warning.
+    pub(super) skipped: Vec<String>,
+}
+
+/// The share of `VACUUM t`, or of one that rewrites every table, the session's
+/// role may run: PostgreSQL warns of a table that is another's and goes on.
+/// `None` when the statement runs as written, or is refused ([`check`]).
+pub(super) async fn vacuum_share(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<VacuumShare> {
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "VACUUM") {
+        return None;
+    }
+    let Some(crate::core::rql::lexer_s1::QueryPurpose::Vacuum(vacuum)) = recognize_query_purpose(stmt) else {
+        return None;
+    };
+    let rows = privileges::load_shared(database, state.current_tx()).await.ok()?;
+    let me = state.principal.name.as_str();
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let rows = rows_with_own(&rows, me, &own);
+    let may = |table: &str| privileges::allows(&rows, me, table, "MAINTAIN") || privileges::owns(&rows, me, table);
+    let there = |table: &str| database.has_table(table) || database.is_partitioned(table);
+    if let Some(name) = vacuum.table_name {
+        let kept = database.resolve_key(&name).unwrap_or(name);
+        return (there(&kept) && !may(&kept)).then(|| VacuumShare { run: Vec::new(), skipped: vec![kept] });
+    }
+    if !(vacuum.full || vacuum.recompress) || privileges::owns(&rows, me, privileges::DATABASE_KEY) {
+        return None;
+    }
+    let options = [(vacuum.full, "FULL"), (vacuum.recompress, "RECOMPRESS")];
+    let options: Vec<&str> = options.into_iter().filter(|(on, _)| *on).map(|(_, option)| option).collect();
+    let mut names = database.table_names();
+    names.extend(database.partitioned_tables_all().iter().map(|t| t.name().to_string()));
+    names.sort();
+    names.dedup();
+    let (mine, others): (Vec<String>, Vec<String>) = names.into_iter().partition(|name| may(name));
+    Some(VacuumShare {
+        run: mine
+            .iter()
+            .map(|name| format!("VACUUM ({}) {}", options.join(", "), crate::core::value_codec::double_quoted(name)))
+            .collect(),
+        // (Not the engine's own, which no client named.)
+        skipped: others.into_iter().filter(|name| !name.starts_with("__")).collect(),
+    })
+}
+
 /// What a write does with its target besides what its verb says.
 #[derive(Debug, Default, PartialEq)]
 struct TargetUse {

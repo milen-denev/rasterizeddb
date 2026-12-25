@@ -13291,6 +13291,20 @@ where
             return Ok(());
         }
     };
+    if sequence_role.is_some()
+        && let Some(share) = Box::pin(privilege_statements::vacuum_share(database, state, stmt)).await
+    {
+        for sql in &share.run {
+            if let Err(message) = Box::pin(view_statements::run_internal(database, state, sql)).await? {
+                return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+            }
+        }
+        // (After those, each of which sends off the notices before it.)
+        for table in &share.skipped {
+            crate::core::notice::push("WARNING", "01000", format!("permission denied to vacuum \"{table}\", skipping it"));
+        }
+        return send_command_complete(stream, "VACUUM").await;
+    }
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
