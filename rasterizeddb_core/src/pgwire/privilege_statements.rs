@@ -4116,6 +4116,54 @@ async fn forget_earlier_sequences(database: &Arc<Database>, name: &str, rows: &[
     Ok(())
 }
 
+/// The sequences read before `stmt`, an `ALTER TABLE` that may give its table
+/// one of another name: by a new name of the table, or an identity
+/// ([`settle_sequences`]).
+pub(super) fn sequences_before(database: &Database, stmt: &str) -> Option<std::collections::HashSet<String>> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    let may = database.has_table(privileges::ACL_TABLE)
+        && [&b"RENAME"[..], b"IDENTITY"].iter().any(|word| contains_ignore_ascii_case(stmt, word));
+    may.then(|| crate::core::rql::sequence_catalog::implicit_sequences(database).into_iter().map(|(s, _, _)| s).collect())
+}
+
+/// After an `ALTER TABLE` of `was`, called `name` now: what was granted on a
+/// sequence that is gone is not granted on one the table has now and none
+/// read before; one that followed its table to a new name keeps its own.
+pub(super) async fn settle_sequences(
+    database: &Arc<Database>,
+    before: &std::collections::HashSet<String>,
+    was: &str,
+    name: &str,
+    tx: Option<TxId>,
+) -> Result<(), String> {
+    use crate::core::rql::{sequence, sequence_catalog};
+    let mut made: Vec<(String, Option<String>)> = sequence_catalog::implicit_sequences(database)
+        .into_iter()
+        .filter(|(s, t, _)| t == name && !before.contains(s))
+        .map(|(s, _, _)| {
+            let column = sequence::serial_column_of(name, &s).filter(|_| was != name);
+            let from = column.map(|column| sequence::sequence_name(was, column));
+            (s, from)
+        })
+        .collect();
+    if made.is_empty() {
+        return Ok(());
+    }
+    made.sort();
+    made.dedup();
+    // (One in the catalogue is there by itself, and stays what it is.)
+    let names: Vec<String> = made.iter().flat_map(|(s, from)| std::iter::once(s).chain(from)).cloned().collect();
+    let kept = sequence_catalog::load(database, Some(&names), tx).await?;
+    let stays = |name: &String| kept.iter().any(|d| d.name == *name);
+    for (sequence, from) in made.iter().filter(|(s, _)| !stays(s)) {
+        privileges::forget_relation(database, sequence, tx).await?;
+        if let Some(from) = from.as_ref().filter(|from| !stays(from)) {
+            privileges::rename(database, from, sequence, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// After a `CREATE` made `name`: its creator owns it, and the creator's
 /// default privileges are granted on it.
 pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState, name: &str) {
