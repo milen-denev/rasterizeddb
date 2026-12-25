@@ -43,6 +43,7 @@
 - **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.
 - **Options that had no effect are refused over the SQL Server and MySQL protocols**: `SET` of a name that is no option (195), `CONCAT_NULL_YIELDS_NULL OFF`, another `DATEFIRST` or `LANGUAGE` (40000), `OPTION (…)` in a view (156), and `DEFERRABLE` on a key or an index (102, 1064). Look at connection strings and start scripts.
 - **The calls of a replication slot are read whole**: an option `pg_logical_slot_get_changes` does not know is an error, `upto_nchanges` of 0 is no limit, and `pg_create_logical_replication_slot` and `pg_drop_replication_slot` stand alone in their statement, with constant arguments.
+- **Logical replication sends some values differently**: `character(n)` with its trailing blanks and `timestamptz` in UTC. A consumer that stored such keys from an earlier version compares them as `character(n)` or cuts the blanks.
 
 **Settings and tools**
 
@@ -73,6 +74,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
 - **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
 - **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
+- **Joins take more**: `USING (id) AS u`, `RIGHT` and `FULL JOIN LATERAL`, a column list over a `*` of several tables. `pg_sleep` works in the select list of a query over rows and waits for each of them.
 - **Assign to elements**: `UPDATE t SET js['k'][0] = …, a[2] = …`. Arrays may start at any index and have slices in every dimension.
 - **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
 - **Dates take `infinity`, `'today'`, zone names and `AM`/`PM`.** `date_trunc` takes a time zone, and `AT LOCAL` works.
@@ -114,10 +116,12 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **`.crdb` files**: `COPY … (FORMAT crdb)` takes a column list and the options of `EXPORT CRDB` and `IMPORT CRDB`. An import is held to constraints, triggers and partition bounds.
 - **Large queries use temporary files** (`RDB_COLUMNAR_TEMP_BYTES`), and one that holds far more than its share of memory is refused with `53200`.
 
-### Partitioned tables
+### Partitioned tables and ids
 
 - **A foreign key may reference a partitioned table, and keys may be `numeric`, `double precision`, `time` or `bytea`.** A generated column (`42P17`) or a case-insensitive one (`0A000`) cannot be a key.
 - **`SERIAL` and identity columns are numbered from one sequence for all partitions.** Partitions of an earlier version join it with the next partition you create ([docs/declarative-partitioning.md](docs/declarative-partitioning.md#ids-across-partitions)).
+- **`RESTART` of a `SERIAL` or identity column is undone by `ROLLBACK`**, also on partitioned tables. The counter stayed where the restart had put it, and the next ids could be those of rows. Other sessions that need an id wait for the transaction (`lock_timeout`). `PREPARE TRANSACTION` refuses such a transaction (`0A000`).
+- **The ids a transaction takes of a sequence are on disk before it commits.** A crash right after an `INSERT` of many rows could give some of them again.
 
 ### Replication, shards and the gateway
 
@@ -129,6 +133,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - **Changes in what a gateway answers**: an address refused by a firewall rule gets the answer of a wrong password, not `28000`, and the operator's role needs `operator_logins = on` to log in to customers' databases with `user_routing = require`. After a restart of its shard, a session that had a temporary table, a session advisory lock or a `WITH HOLD` cursor is ended with `57P01`; `session_state_lost = keep` lets it go on without them, as before.
 - **Transactions of any size can be committed beside a durable replication slot.** Creating a slot waits for the transactions that have written, and a consumer that stops reading is disconnected after 60 seconds.
 - **`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` work in any `FROM`**, with `WHERE`, `LIMIT`, joins and `INSERT … SELECT`, and `upto_lsn` is honoured. The changes are consumed once the statement has succeeded ([docs/logical-replication.md](docs/logical-replication.md)).
+- **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
 - **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.2.10.
 
 ### Backups and updates
