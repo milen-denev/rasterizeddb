@@ -160,6 +160,16 @@ fn encode_assignment(
         .flatten()
         .map(|text| crate::core::value_codec::quote_sql(&text));
     let trimmed = address.as_deref().unwrap_or(trimmed);
+    // A string with something behind it (`'x' IS NOT NULL`) is an expression
+    // that was not recognised: read as a constant, its own text was stored.
+    if matches!(field.db_type, DbType::STRING | DbType::CHAR)
+        && trimmed.starts_with('\'')
+        && let behind = trimmed[crate::core::sql_scan::quoted_end(trimmed.as_bytes(), 0, b'\'')..].trim_start()
+        && !behind.is_empty()
+        && !behind.starts_with("::")
+    {
+        return Err(format!("the expression {trimmed} is not supported as the value of column \"{}\"", field.name));
+    }
     let in_fields = crate::core::rql::type_modifier::in_declared_fields(trimmed, field);
     let trimmed = in_fields.as_ref();
     // An unconstrained NUMERIC that keeps each value's own scale takes the
