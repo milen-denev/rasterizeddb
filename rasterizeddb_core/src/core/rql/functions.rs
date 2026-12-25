@@ -588,6 +588,11 @@ impl FunctionRegistry {
         loaded_at == 0 || now_ms().saturating_sub(loaded_at) >= RELOAD_AFTER_MS
     }
 
+    /// The names there are that begin with `prefix`.
+    pub(crate) fn beginning_with(&self, prefix: &str) -> Vec<String> {
+        self.names.iter().filter(|name| name.key().starts_with(prefix)).map(|name| name.key().clone()).collect()
+    }
+
     /// Whether a routine may be named `name` (lowercased as [`ident`]
     /// reads an unquoted name): a superset, as the registry is.
     pub(crate) fn may_hold(&self, name: &str) -> bool {

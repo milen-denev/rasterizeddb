@@ -664,6 +664,8 @@ pub(super) async fn procs(
     let routines = Box::pin(crate::core::rql::functions::load(database, None, tx)).await.unwrap_or_default();
     routines
         .into_iter()
+        // (A session's own in `pg_temp`: a dump has none.)
+        .filter(|r| crate::core::rql::temp_views::shown_name(&r.name).is_none())
         .map(|r| {
             let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
             // Every parameter, as declared: mode, name, type.

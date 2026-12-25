@@ -571,3 +571,36 @@ async fn a_function_of_one_value_gives_its_first_row() {
     ])
     .await;
 }
+
+/// `CREATE FUNCTION pg_temp.f()` makes one that is asked for as `pg_temp.f()` alone and goes with the session's temporary things.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_pg_temp_is_its_sessions_own() {
+    agree(&[
+        ("create function f() returns int language sql as 'select 1'", &[]),
+        ("create function pg_temp.f() returns int language sql as 'select 7'", &[]),
+        ("select pg_temp.f()", &["7"]),
+        ("select f()", &["1"]),
+        ("select pg_temp.f() + 1, public.f()", &["8,1"]),
+        ("create function pg_temp.g(a int) returns int language plpgsql as $$ declare b int; begin b := a + 1; return b; end $$", &[]),
+        ("select pg_temp.g(1)", &["2"]),
+        ("create temp table p2(a int)", &[]),
+        ("insert into p2 values (1), (5)", &[]),
+        ("select a, pg_temp.g(a) from p2 order by a", &["1,2", "5,6"]),
+        ("create or replace function pg_temp.g(a int) returns int language plpgsql as $$ begin return a + 100; end $$", &[]),
+        ("select pg_temp.g(1)", &["101"]),
+        ("create function pg_temp.s(n int) returns setof int language sql as 'select generate_series(1, n)'", &[]),
+        ("select * from pg_temp.s(2)", &["1", "2"]),
+        ("select count(*) from pg_proc where proname = 'f' and pronamespace = 'public'::regnamespace", &["1"]),
+        ("drop function pg_temp.g(int)", &[]),
+        ("select pg_temp.g(1)", &["!42883"]),
+        ("drop function pg_temp.g(int)", &["!42883"]),
+        ("drop function if exists pg_temp.g(int)", &[]),
+        ("insert into pg_temp.p2 (a) values (9)", &[]),
+        ("select max(a) from pg_temp.p2", &["9"]),
+        ("discard temp", &[]),
+        ("select pg_temp.f()", &["!42883"]),
+        ("select f()", &["1"]),
+        ("drop function f()", &[]),
+    ])
+    .await;
+}

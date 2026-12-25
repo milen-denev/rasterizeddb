@@ -24,9 +24,11 @@ const OF: &str = "__rdb_of_";
 /// The type of an argument that has none yet: a literal, `NULL`.
 pub(super) const UNKNOWN: &str = "unknown";
 
-/// The name of a function as its author wrote it, from one [`resolved`] gave.
+/// The name of a function as its author wrote it, from one [`resolved`] gave,
+/// or from the one that a function of `pg_temp` is kept under.
 pub(crate) fn shown(name: &str) -> &str {
-    name.rfind(OF).map_or(name, |at| &name[..at])
+    let name = name.rfind(OF).map_or(name, |at| &name[..at]);
+    super::temp_views::shown_name(name).unwrap_or(name)
 }
 
 // ---------------------------------------------------------------------------

@@ -280,6 +280,8 @@ pub(super) fn of_pg_temp(database: &Database, state: &SessionState, sql: &str) -
         let verb = sql[..table].len() - "TABLE".len();
         return Some(format!("{}TEMP {}{}{}", &sql[..verb], &sql[verb..table], &sql[table..schema.start], &sql[schema.end..]));
     }
+    let named = with_temporary_routines(database, state, sql);
+    let sql = named.as_deref().unwrap_or(sql);
     let (toks, spans) = lock_set::tokens_spanned(sql);
     let mut edits = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
@@ -301,7 +303,56 @@ pub(super) fn of_pg_temp(database: &Database, state: &SessionState, sql: &str) -
         let none = format!("{}{:016x}_{name}", crate::core::rql::cte::SESSION_TABLE_PREFIX, state.temp_session);
         edits.push((spans[i].start..spans[i + 2].end, crate::core::rql::views::quote_ident(&none)));
     }
-    written_with(sql, edits)
+    written_with(sql, edits).or(named)
+}
+
+/// `sql` with each routine of `pg_temp` by the name it is kept under, which no
+/// other session's is: `CREATE FUNCTION pg_temp.f()` made one that every
+/// session called and that stayed. A bare `f()` does not find it, as
+/// PostgreSQL looks for no function there.
+pub(super) fn with_temporary_routines(database: &Database, state: &SessionState, sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_temp") {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| lock_set::is_kw(t, w)));
+    const KINDS: &[&str] = &["FUNCTION", "PROCEDURE", "ROUTINE"];
+    const TABLES: &[&str] = &["INTO", "ON", "TABLE", "VIEW", "EXISTS", "REFERENCES", "COPY", "ANALYZE", "VACUUM"];
+    let mut edits = Vec::new();
+    for i in 0..toks.len() {
+        if !kw(i, &["pg_temp"]) || toks.get(i + 1) != Some(&Tok::Punct('.')) || !matches!(toks.get(i + 2), Some(Tok::Word { .. })) {
+            continue;
+        }
+        let name = ident(&sql[spans[i + 2].clone()]);
+        let real = crate::core::rql::temp_views::real_name(state.temp_session, &name);
+        let of_a_routine = i > 0 && kw(i - 1, KINDS) || i > 2 && kw(i - 1, &["EXISTS"]) && kw(i - 3, KINDS);
+        // (`INSERT INTO pg_temp.t (a)` calls nothing; and one that is not there
+        // is not the permanent one.)
+        let called = toks.get(i + 3) == Some(&Tok::Punct('('))
+            && !(i > 0 && kw(i - 1, TABLES))
+            && (database.functions.may_hold(&real) || database.functions.may_hold(&name));
+        if of_a_routine || called {
+            edits.push((spans[i].start..spans[i + 2].end, crate::core::rql::views::quote_ident(&real)));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
+}
+
+/// The routines `session` made in `pg_temp`, gone with it.
+pub(super) async fn drop_routines(database: &Arc<Database>, session: u64) {
+    use crate::core::rql::{functions, routine_rights};
+    for name in database.functions.beginning_with(&crate::core::rql::temp_views::real_name(session, "")) {
+        let found = functions::load(database, Some(&name), None).await.unwrap_or_default();
+        for (n, routine) in found.iter().enumerate() {
+            let gone = match functions::remove(database, routine, None).await {
+                Ok(()) => routine_rights::forget(database, routine, n + 1 == found.len(), None).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = gone {
+                log::warn!("a temporary function of a session that ended is still there: {e}");
+            }
+        }
+    }
 }
 
 /// Whether `stmt` is a `CREATE TEMP TABLE`, or one the schema makes temporary
@@ -1173,6 +1224,7 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
 /// `DISCARD TEMP` and `DISCARD ALL`.
 pub(super) async fn drop_all(database: &Arc<Database>, state: &mut SessionState) {
     super::temp_sequences::forget(database, state.temp_session);
+    Box::pin(drop_routines(database, state.temp_session)).await;
     if let Some(hold) = state.temp_views.take() {
         hold.clear();
         state.temp_views_seen = None;

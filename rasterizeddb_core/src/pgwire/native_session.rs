@@ -2388,6 +2388,12 @@ impl Drop for NativeSession {
             });
         }
         super::temp_sequences::forget(&self.database, self.temp_session);
+        if !self.database.functions.beginning_with(&crate::core::rql::temp_views::real_name(self.temp_session, "")).is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let (database, session) = (self.database.clone(), self.temp_session);
+            runtime.spawn(async move { super::temp_tables::drop_routines(&database, session).await });
+        }
         // Held by nothing but a termination, which ends the block itself.
         let Some(mut state) = self.state.try_lock().ok().and_then(|mut slot| slot.take()) else {
             return;

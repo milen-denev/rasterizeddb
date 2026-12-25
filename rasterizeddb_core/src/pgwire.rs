@@ -6850,6 +6850,8 @@ async fn describe_in_session(
         _ => None,
     };
     let query = bound.as_deref().unwrap_or(query);
+    let routines = temp_tables::with_temporary_routines(database, state, query);
+    let query = routines.as_deref().unwrap_or(query);
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
@@ -12045,6 +12047,10 @@ where
         }
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     };
+    // Nor is one asked for, or an owner noted, of a permanent function of the
+    // name.
+    let routines = if prepared.is_none() { temp_tables::with_temporary_routines(database, state, stmt) } else { None };
+    let stmt = routines.as_deref().unwrap_or(stmt);
     // What the session's temporary views, and `pg_temp`, make of it: a
     // `CREATE TEMP VIEW` is the `CREATE VIEW` of its real name from here on.
     let as_given = stmt;
