@@ -90,7 +90,16 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         let read = bracketed.as_deref().unwrap_or(piece);
         let masked = mask_operators(read);
         let touched = Cell::new(false);
-        let rendered = lex(masked.as_deref().unwrap_or(read)).and_then(|toks| condition(&toks, columns, &touched));
+        let toks = match lex(masked.as_deref().unwrap_or(read)) {
+            // `array[name] = array['BOB']`: the lexer has no word for it, and
+            // the evaluator compares the elements by their keys.
+            Err(_) if builds_an_array(whole) => {
+                out.push_str(&as_the_evaluators(whole.trim()));
+                continue;
+            }
+            read => read,
+        };
+        let rendered = toks.and_then(|toks| condition(&toks, columns, &touched));
         let rendered = match rendered {
             Ok(rendered) => rendered.join(" "),
             // One operand by its bytes decides for all of a comparison, which
@@ -159,6 +168,31 @@ const ONE_BOUND: &str = "BETWEEN with COLLATE \"C\" on one of its bounds";
 /// The condition `piece` as a `CASE`, which the evaluator reads whole.
 fn as_the_evaluators(piece: &str) -> String {
     format!("CASE WHEN ({piece}) THEN TRUE WHEN NOT ({piece}) THEN FALSE END = TRUE")
+}
+
+/// Whether `piece` has an `ARRAY[…]` in it and no subquery, which is none of
+/// the evaluator's forms.
+fn builds_an_array(piece: &str) -> bool {
+    let bytes = piece.as_bytes();
+    let (mut builds, mut i) = (false, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        let end = name_end(bytes, i);
+        if end == i {
+            i += 1;
+            continue;
+        }
+        let word = &piece[i..end];
+        if word.eq_ignore_ascii_case("SELECT") {
+            return false;
+        }
+        builds |= word.eq_ignore_ascii_case("ARRAY") && piece[end..].trim_start().starts_with('[');
+        i = end;
+    }
+    builds
 }
 
 /// Whether `piece` was written by [`as_the_evaluators`]: a clause may be
@@ -1690,6 +1724,19 @@ mod tests {
         );
         assert_eq!(r("name = 'A' || code AND id # 1 = 0"), "__ci_name = __rdb_ci_key( 'A' || code ) AND id # 1 = 0");
         assert_eq!(r("(id # 1) = 0 OR name = 'Bob'"), "( id # 1 ) = 0 OR __ci_name = 'bob'");
+    }
+
+    #[test]
+    fn an_array_made_of_the_column_is_the_evaluators() {
+        for term in ["array[name] = array['BOB']", "NOT (array[name] && array['b'])", "array[name] @> array['b'] OR name = 'x'"] {
+            let written = as_the_evaluators(term);
+            assert_eq!(r(term), written);
+            // Rewritten twice, it stays.
+            assert_eq!(r(&written), written);
+        }
+        assert_eq!(r("name = 'array[x]'"), "__ci_name = 'array[x]'");
+        // One that does not name such a column is left as written.
+        assert_eq!(r("array[id] = array[1] AND name = 'Bob'"), "array[id] = array[1] AND __ci_name = 'bob'");
     }
 
     /// A `uuid` in SQL Server's order is keyed only where it is ordered:

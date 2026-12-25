@@ -8,6 +8,7 @@
 //!
 //! The rows of a MySQL client's cursor wait here too until it fetches them,
 //! and those of a SQL Server result until the scale of its numbers is known.
+//! So do those of a portal that is read some at a time (`portal_rest`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -46,6 +47,9 @@ pub(crate) struct HeldWire {
     /// Bytes of the blocks there was no file for.
     in_memory: u64,
     room: crate::core::large_memory::Growth,
+    /// See [`Self::keep_all`], and the memory its blocks were given.
+    keeps_all: bool,
+    given: Vec<crate::core::large_memory::Room>,
 }
 
 /// Where a write puts the messages of its reply, which waits until all of it
@@ -81,7 +85,15 @@ impl HeldWire {
             width: None,
             in_memory: 0,
             room: Default::default(),
+            keeps_all: false,
+            given: Vec::new(),
         }
+    }
+
+    /// Refuses no message for the memory it takes where there is no file: for
+    /// the reply of a write, which is done by the time it is told.
+    pub(super) fn keep_all(&mut self) {
+        self.keeps_all = true;
     }
 
     /// The rows of `sql`, whose tables are named by their own names.
@@ -152,7 +164,13 @@ impl HeldWire {
             self.blocks.push_back(Block::File(self.rest.len() - 1));
             return Ok(());
         }
-        crate::core::cancel::charge(block.len() as u64).map_err(|e| e.as_str().to_string())?;
+        if self.keeps_all {
+            // Counted where the server has room, and kept where it has none.
+            // (Not on the statement's account, whose budget would end it.)
+            self.given.extend(crate::core::large_memory::take_now(block.len() as u64));
+            self.blocks.push_back(Block::Memory(block));
+            return Ok(());
+        }
         self.in_memory += block.len() as u64;
         self.room.reach(self.in_memory)?;
         self.blocks.push_back(Block::Memory(block));
@@ -170,26 +188,51 @@ impl HeldWire {
 
     /// The next message; `None` after the last there is now.
     pub(crate) fn next(&mut self) -> Result<Option<&[u8]>, String> {
-        while self.at >= self.block.len() {
-            self.block = match self.blocks.pop_front() {
-                Some(Block::Memory(block)) => block,
-                Some(Block::File(i)) => {
-                    self.rest.chunk(i).unwrap_or_else(|| Err("a part of a temporary file is missing".to_string()))?
-                }
-                None if self.filling.is_empty() => return Ok(None),
-                None => std::mem::take(&mut self.filling),
-            };
-            self.at = 0;
+        if !self.has_next()? {
+            return Ok(None);
         }
         let len = whole(&self.block[self.at..]).map(<[u8]>::len).ok_or("a message kept in a temporary file is damaged")?;
         self.at += len;
         self.left = self.left.saturating_sub(1);
         Ok(Some(&self.block[self.at - len..self.at]))
     }
+
+    /// The tag of the message [`Self::next`] gives.
+    pub(super) fn next_tag(&mut self) -> Result<Option<u8>, String> {
+        Ok(if self.has_next()? { self.block.get(self.at).copied() } else { None })
+    }
+
+    /// Lets go of every message.
+    pub(super) fn clear(&mut self) {
+        self.blocks.clear();
+        self.filling = Vec::new();
+        self.block = Vec::new();
+        self.at = 0;
+        self.left = 0;
+        self.in_memory = 0;
+        self.room = Default::default();
+        self.given = Vec::new();
+    }
+
+    /// Reads the block of the next message, if there is one.
+    fn has_next(&mut self) -> Result<bool, String> {
+        while self.at >= self.block.len() {
+            self.block = match self.blocks.pop_front() {
+                Some(Block::Memory(block)) => block,
+                Some(Block::File(i)) => {
+                    self.rest.chunk(i).unwrap_or_else(|| Err("a part of a temporary file is missing".to_string()))?
+                }
+                None if self.filling.is_empty() => return Ok(false),
+                None => std::mem::take(&mut self.filling),
+            };
+            self.at = 0;
+        }
+        Ok(true)
+    }
 }
 
 /// The message at the start of `bytes`, if all of it is there.
-fn whole(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn whole(bytes: &[u8]) -> Option<&[u8]> {
     let size = bytes.get(1..5)?;
     bytes.get(..1 + u32::from_be_bytes([size[0], size[1], size[2], size[3]]) as usize).filter(|m| m.len() >= 5)
 }

@@ -258,6 +258,11 @@ pub struct JoinPlan {
 }
 
 impl JoinPlan {
+    /// Whether each joined tuple is a row of the result, in no order.
+    pub(crate) fn gives_its_tuples(&self) -> bool {
+        self.aggregate.is_none() && self.limit.is_none() && self.offset.is_none() && !reorders(self)
+    }
+
     /// Output column names and types, in select order.
     pub fn output_columns(&self) -> Vec<(String, DbType)> {
         if let Some(agg) = &self.aggregate {
@@ -542,6 +547,8 @@ pub struct Joined<'a> {
     scanned: &'a [RowSet],
     width: usize,
     slots: Vec<u32>,
+    /// The memory `slots` take, asked for by [`combine`].
+    _room: crate::core::large_memory::Growth,
 }
 
 /// One joined tuple: the row each relation contributed, or none.
@@ -570,12 +577,8 @@ impl<'a> Joined<'a> {
             scanned,
             width: 1,
             slots: Vec::new(),
+            _room: crate::core::large_memory::Growth::in_engine(),
         }
-    }
-
-    /// The memory the tuples take, the scanned rows aside.
-    pub fn bytes(&self) -> u64 {
-        std::mem::size_of_val(&self.slots[..]) as u64
     }
 
     pub fn len(&self) -> usize {
@@ -602,19 +605,16 @@ impl<'a> Joined<'a> {
 
     /// Keeps the tuples `keep` answers true for, in order.
     fn retain(&mut self, mut keep: impl FnMut(usize, Tuple<'_>) -> bool) {
-        let mut kept: Vec<u32> = Vec::with_capacity(self.slots.len());
-        for (i, slots) in self.slots.chunks_exact(self.width).enumerate() {
-            if keep(
-                i,
-                Tuple {
-                    scanned: self.scanned,
-                    slots,
-                },
-            ) {
-                kept.extend_from_slice(slots);
+        // In place: a copy would be memory nobody asked for.
+        let mut kept = 0;
+        for i in 0..self.len() {
+            let at = i * self.width..(i + 1) * self.width;
+            if keep(i, Tuple { scanned: self.scanned, slots: &self.slots[at.clone()] }) {
+                self.slots.copy_within(at, kept);
+                kept += self.width;
             }
         }
-        self.slots = kept;
+        self.slots.truncate(kept);
     }
 }
 
@@ -1243,6 +1243,10 @@ const PROBE_AHEAD: usize = 12;
 /// (`cancel::turn`).
 const A_PAIR: usize = 16;
 
+/// About what a row of the build side takes: its place in the table and the
+/// row after it.
+const BUILD_ROW: usize = 24;
+
 fn hash_step<'r, K: Eq, H: Heads<K>>(
     kind: JoinKind,
     idx: usize,
@@ -1257,8 +1261,9 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     right_key: impl Fn(u32) -> Option<K>,
 ) -> Result<Vec<u32>, String> {
     let right = &scanned[idx];
+    // The build side and the tuples made; those so far are [`combine`]'s.
     let mut room = crate::core::large_memory::Growth::in_engine();
-    let held = |out: &Vec<u32>, hashed: usize| (4 * out.capacity() + 16 * hashed) as u64;
+    let held = |out: &Vec<u32>, hashed: usize| (4 * out.capacity() + BUILD_ROW * hashed) as u64;
 
     // An INNER join is symmetric, so the hash goes on whichever side is
     // smaller: a hundred tuples joined to a million rows built a
@@ -1283,6 +1288,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             left_key(left)
         };
         let key_of = |at: u32| tuple_key(at as usize);
+        room.reach((tuples * BUILD_ROW) as u64)?;
         let mut heads = H::with_capacity(tuples);
         let mut next: Vec<u32> = vec![NO_ROW; tuples];
         for t in (0..tuples).rev() {
@@ -1320,6 +1326,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
         return Ok(out);
     }
 
+    room.reach((right.len() * BUILD_ROW) as u64)?;
     let mut heads = H::with_capacity(right.len());
     let mut next: Vec<u32> = if anti { Vec::new() } else { vec![NO_ROW; right.len()] };
     for r in (0..right.len()).rev() {
@@ -1346,6 +1353,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     };
 
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
+    room.reach(held(&out, right.len()))?;
     let tuples = combined.len() / width;
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
         turn(A_ROW)?;
@@ -1388,6 +1396,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             None => {
                 if keep_left {
                     out.extend_from_slice(tuple);
+                    room.reach(held(&out, right.len()))?;
                 }
             }
         }
@@ -1402,6 +1411,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
                 let at = out.len();
                 out.resize(at + width, NO_ROW);
                 out[at + idx] = r as u32;
+                room.reach(held(&out, right.len()))?;
             }
         }
     }
@@ -1682,6 +1692,11 @@ fn packed_step<T: PackedKey>(
     right_keys: &[KeyColumn],
     widths: &[usize],
 ) -> Option<Result<Vec<u32>, String>> {
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut rows = scanned[idx].len();
+    if let Err(e) = room.reach((rows * std::mem::size_of::<T>()) as u64) {
+        return Some(Err(e));
+    }
     let right = pack_rows::<T>(&scanned[idx], right_keys, widths, true)?;
     // The earlier relation's keys are read ahead too, unless the tuples so
     // far are few beside it: a hundred tuples out of a million rows read a
@@ -1689,6 +1704,10 @@ fn packed_step<T: PackedKey>(
     let left_rows = &scanned[left_rel];
     let tuples = combined.len() / width.max(1);
     let left = if left_rows.len() / 4 <= tuples {
+        rows += left_rows.len();
+        if let Err(e) = room.reach((rows * std::mem::size_of::<T>()) as u64) {
+            return Some(Err(e));
+        }
         pack_rows::<T>(left_rows, left_keys, widths, false)
     } else {
         None
@@ -2002,7 +2021,12 @@ fn edge_keys(
 /// planner's own NULL-key terms (`__null_k = 0`) is no share of the `WHERE`.
 /// `None` when every relation is scanned.
 pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usize, Option<String>)> {
-    let pending = || (0..plan.relations.len()).filter(|i| scanned.get(*i).is_some_and(Option::is_none));
+    next_to_scan_but(plan, scanned, None)
+}
+
+/// [`next_to_scan`] of the relations other than `but`.
+pub(crate) fn next_to_scan_but(plan: &JoinPlan, scanned: &[Option<RowSet>], but: Option<usize>) -> Option<(usize, Option<String>)> {
+    let pending = || (0..plan.relations.len()).filter(|i| but != Some(*i) && scanned.get(*i).is_some_and(Option::is_none));
     if !key_pushdown() {
         return pending().next().map(|i| (i, None));
     }
@@ -2015,16 +2039,19 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
     if let Some(idx) = pending().find(|idx| key_list(plan, *idx, scanned).is_some()) {
         return Some((idx, None));
     }
-    let own_share = |predicate: &str| {
-        predicate.split(" AND ").any(|term| {
-            let term = term.trim();
-            !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
-        })
-    };
     pending()
-        .find(|i| own_share(&plan.relations[*i].predicate))
+        .find(|i| has_own_share(&plan.relations[*i].predicate))
         .or_else(|| pending().next())
         .map(|i| (i, None))
+}
+
+/// Whether a relation's predicate has a share of the `WHERE` in it
+/// ([`next_to_scan`]).
+pub(crate) fn has_own_share(predicate: &str) -> bool {
+    predicate.split(" AND ").any(|term| {
+        let term = term.trim();
+        !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
+    })
 }
 
 /// The order [`combine`] joins the relations in: their own order, except
@@ -2142,6 +2169,13 @@ fn execution_order(plan: &JoinPlan) -> Vec<usize> {
     order
 }
 
+/// The memory of the tuples a step left, whose own room ended with it.
+fn room_for_tuples(slots: &Vec<u32>) -> Result<crate::core::large_memory::Growth, String> {
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    room.reach(4 * slots.capacity() as u64)?;
+    Ok(room)
+}
+
 /// Executes the join over already-scanned per-relation rows.
 ///
 /// `scanned[i]` holds the rows of `plan.relations[i]`. Relations must be joined
@@ -2171,6 +2205,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     let width = plan.relations.len();
     let order = execution_order(plan);
     let seed = order[0];
+    // The tuples so far, which each step has beside those it makes.
+    let mut tuples_room = crate::core::large_memory::Growth::in_engine();
+    tuples_room.reach(4 * (scanned[seed].len() * width) as u64)?;
     let mut combined: Vec<u32> = Vec::with_capacity(scanned[seed].len() * width);
     for r in 0..scanned[seed].len() {
         let at = combined.len();
@@ -2204,7 +2241,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 return Err(join_too_large(width));
             };
             let mut room = crate::core::large_memory::Growth::in_engine();
-            room.reach(4 * (slots + combined.len()) as u64)?;
+            room.reach(4 * slots as u64)?;
             let mut next: Vec<u32> = Vec::new();
             next.try_reserve_exact(slots).map_err(|_| join_too_large(width))?;
             for tuple in combined.chunks_exact(width) {
@@ -2219,6 +2256,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 }
             }
             combined = next;
+            tuples_room = room;
             continue;
         }
 
@@ -2343,9 +2381,12 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 let so_far = Joined {
                     scanned,
                     width,
-                    slots: combined.clone(),
+                    slots: std::mem::take(&mut combined),
+                    _room: crate::core::large_memory::Growth::in_engine(),
                 };
-                Some(apply_post_join(plan, filter, &so_far)?)
+                let ok = apply_post_join(plan, filter, &so_far)?;
+                combined = so_far.slots;
+                Some(ok)
             }
             None => None,
         };
@@ -2401,7 +2442,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             };
             // The pairs, once more for the condition, and those it keeps.
             room.reach(12 * candidates.len() as u64)?;
-            let keep = apply_post_join(plan, pair, &Joined { scanned, width, slots: candidates.clone() })?;
+            let pairs = Joined { scanned, width, slots: candidates.clone(), _room: crate::core::large_memory::Growth::in_engine() };
+            let keep = apply_post_join(plan, pair, &pairs)?;
+            drop(pairs);
             let mut next: Vec<u32> = Vec::with_capacity(candidates.len());
             let mut matched_tuples: ahash::HashSet<&[u32]> = ahash::HashSet::default();
             let mut matched_rows: ahash::HashSet<u32> = ahash::HashSet::default();
@@ -2431,6 +2474,8 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 }
             }
             combined = next;
+            drop(room);
+            tuples_room = room_for_tuples(&combined)?;
             continue;
         }
 
@@ -2467,12 +2512,14 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 packed_keys(),
             )?
         };
+        tuples_room = room_for_tuples(&combined)?;
     }
 
     let mut joined = Joined {
         scanned,
         width,
         slots: combined,
+        _room: tuples_room,
     };
 
     // Cross-relation `WHERE` terms are answered here, for the same reason: the
@@ -2869,7 +2916,8 @@ pub fn project(plan: &JoinPlan, combined: Joined<'_>) -> Result<Vec<Row>, String
 /// before the one it was met at.
 pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<u8>) -> Result<(), String> {
     let mut pieces = Pieces::of(plan, combined)?;
-    while pieces.fill(combined, out, usize::MAX)? {}
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    while pieces.fill(combined, out, usize::MAX, &mut room)? {}
     Ok(())
 }
 
@@ -2879,10 +2927,10 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
 pub(crate) enum Pieces<'p> {
     /// Nothing reorders or merges rows: each tuple is projected as it is
     /// asked for, from `next` to `end`.
-    Projected { projector: Projector<'p>, next: usize, end: usize, room: crate::core::large_memory::Growth },
-    /// Every row, and those of the answer in its order. `room` is for the
-    /// rows and what is made of them.
-    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32>, room: crate::core::large_memory::Growth },
+    Projected { projector: Projector<'p>, next: usize, end: usize },
+    /// Every row, and those of the answer in its order. `_room` is for the
+    /// rows and what was made of them.
+    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32>, _room: crate::core::large_memory::Growth },
 }
 
 impl<'p> Pieces<'p> {
@@ -2896,20 +2944,20 @@ impl<'p> Pieces<'p> {
                 projector: Projector::new(plan),
                 next,
                 end: next.saturating_add(take).min(combined.len()),
-                room: crate::core::large_memory::Growth::in_engine(),
             });
         }
         let (rows, starts, mut order, room) = ordered_rows(plan, combined)?;
         order.truncate(skip.saturating_add(take));
         order.drain(..skip.min(order.len()));
-        Ok(Pieces::Ordered { rows, starts, order: order.into_iter(), room })
+        Ok(Pieces::Ordered { rows, starts, order: order.into_iter(), _room: room })
     }
 
     /// Adds rows to `out` until it holds `size` bytes; `false` once there are
-    /// no more. At a row that fails, those before it are in `out`.
-    pub(crate) fn fill(&mut self, combined: &Joined<'_>, out: &mut Vec<u8>, size: usize) -> Result<bool, String> {
+    /// no more. At a row that fails, those before it are in `out`. `room` is
+    /// asked for what `out` takes, and is its owner's: `out` may outlive this.
+    pub(crate) fn fill(&mut self, combined: &Joined<'_>, out: &mut Vec<u8>, size: usize, room: &mut crate::core::large_memory::Growth) -> Result<bool, String> {
         match self {
-            Pieces::Projected { projector, next, end, room } => {
+            Pieces::Projected { projector, next, end } => {
                 while *next < *end {
                     if out.len() >= size {
                         return Ok(true);
@@ -2922,8 +2970,7 @@ impl<'p> Pieces<'p> {
                     room.reach(out.capacity() as u64)?;
                 }
             }
-            Pieces::Ordered { rows, starts, order, room } => {
-                let held = (rows.capacity() + 12 * starts.len()) as u64;
+            Pieces::Ordered { rows, starts, order, .. } => {
                 while out.len() < size {
                     let Some(i) = order.next() else { return Ok(false) };
                     let i = i as usize;
@@ -2931,7 +2978,7 @@ impl<'p> Pieces<'p> {
                     let row = &rows[starts[i]..end];
                     turn(A_ROW + row.len())?;
                     out.extend_from_slice(row);
-                    room.reach(held + out.capacity() as u64)?;
+                    room.reach(out.capacity() as u64)?;
                 }
                 return Ok(order.len() > 0);
             }
@@ -9857,6 +9904,51 @@ mod tests {
         }
     }
 
+    /// A relation whose rows each make their own rows of the result may be
+    /// joined in parts; one an outer join fills with NULLs is asked whole.
+    #[test]
+    fn a_relation_is_read_in_parts_where_its_rows_stand_alone() {
+        use crate::core::rql::join_parts::may_be_read_in_parts;
+        for (kind, first, second) in [
+            (JoinKind::Inner, true, true),
+            (JoinKind::Cross, true, true),
+            (JoinKind::Left, true, false),
+            (JoinKind::Right, false, true),
+            (JoinKind::Full, false, false),
+        ] {
+            let plan = two_relation_plan(kind);
+            assert_eq!((may_be_read_in_parts(&plan, 0), may_be_read_in_parts(&plan, 1)), (first, second), "{kind:?}");
+        }
+        assert!(has_own_share("id > 1"));
+        assert!(has_own_share(&format!("{}id = 0 AND id > 1", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(&format!("{}id = 0", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(""));
+    }
+
+    /// What a join makes is on its statement's account once, while it is
+    /// held; and not at all once it is dropped, or refused.
+    #[test]
+    fn the_tuples_of_a_join_are_charged_once_and_given_back() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let many = |rows: Vec<Row>| rows.iter().cycle().take(600).cloned().collect::<Vec<Row>>();
+        let plan = two_relation_plan(JoinKind::Cross);
+        let scanned = sets(vec![many(users()), many(domains())]);
+        let signal = std::sync::Arc::new(StatementCancel::new(None));
+        STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+            let joined = combine(&plan, &scanned).expect("join");
+            assert_eq!(joined.len(), 360_000);
+            assert_eq!(signal.charged(), 2 * 4 * 360_000);
+            let mut out = Vec::new();
+            project_serialized(&plan, &joined, &mut out).expect("project");
+            assert_eq!(signal.charged(), 2 * 4 * 360_000, "the answer is its caller's");
+        });
+        assert_eq!(signal.charged(), 0);
+        let signal = std::sync::Arc::new(StatementCancel::new(None).with_memory_budget(1 << 20));
+        let refused = STATEMENT_CANCEL.sync_scope(signal.clone(), || combine(&plan, &scanned).err()).expect("3 MB in 1");
+        assert!(refused.contains("statement_memory"), "{refused}");
+        assert_eq!(signal.charged(), 0);
+    }
+
     /// users(id, name, domain_id) joined to domain(id, name).
     fn two_relation_plan(kind: JoinKind) -> JoinPlan {
         let u_id = field("id", DbType::STRING, 0);
@@ -11385,9 +11477,10 @@ mod outer_join_reference {
                             // And some at a time.
                             let mut pieces = Pieces::of(&p, &joined).expect("pieces");
                             let mut parts: Vec<u8> = Vec::new();
+                            let mut room = crate::core::large_memory::Growth::in_engine();
                             loop {
                                 let size = parts.len() + 100;
-                                if !pieces.fill(&joined, &mut parts, size).expect("fill") {
+                                if !pieces.fill(&joined, &mut parts, size, &mut room).expect("fill") {
                                     break;
                                 }
                             }
