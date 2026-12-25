@@ -23,7 +23,7 @@ use crate::core::rql::declared_partitions::{
     self as dp, Bound, Edge, KeyConstraint, Kind, Parent, ParentDdl, Partition, Scalar, Statement, Strategy, WrittenBound,
 };
 use crate::core::rql::exclusion;
-use crate::core::rql::executor::by_the_server;
+use crate::core::rql::executor::repeated::by_the_server;
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
