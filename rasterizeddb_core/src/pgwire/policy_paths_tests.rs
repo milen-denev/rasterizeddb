@@ -507,6 +507,13 @@ async fn the_analytics_jobs_run_no_body_as_a_superuser() {
     }
     assert_eq!(column(&db, &mut s, "SELECT n FROM seen").await, ["2"], "ra's two rows, not every one");
     assert_eq!(column(&db, &mut s, "SELECT id FROM carts").await, ["2"]);
+    // The settled side is another's still, but for the moves.
+    refused(&db, &mut s, "SELECT id FROM carts_settled").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (3, true)").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    ok(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (id > 1)").await;
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts_settled ORDER BY id").await, ["1", "3"]);
 }
 
 /// A `WITH` over a guarded table, outside a block: every one returned
