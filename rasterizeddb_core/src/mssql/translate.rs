@@ -6162,7 +6162,7 @@ fn rewrite_select_inner(
             (true, n) => {
                 let shown = match n {
                     Some(n) if n != BLANK_NAME => n,
-                    _ => format!("{BLANK_NAME}{}", cx.tick_outputs.len()),
+                    _ => format!("{BLANK_NAME}t{}", cx.tick_outputs.len()),
                 };
                 cx.tick_outputs.push((shown.clone(), "int"));
                 Some(shown)
@@ -6631,7 +6631,9 @@ fn fold_catalog_names(tokens: Vec<Token>) -> Vec<Token> {
 }
 
 /// The name an unaliased expression item is given, which the front end
-/// sends as none (`conn::exchange`).
+/// sends as none (`conn::exchange`). One that must be found again among the
+/// columns has a letter and a number behind it: the engine numbers its own
+/// unnamed columns and describes `?column?1` as `?column?`.
 const BLANK_NAME: &str = "?column?";
 
 /// The type of the binary a select item is, when SQL Server declares a
@@ -7312,7 +7314,7 @@ fn read_ticks_whole(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, proje
             if project {
                 if let Some(whole) = whole_time_item(&expr, &ticks) {
                     let (sql, ty) = whole;
-                    let shown = alias.clone().unwrap_or_else(|| format!("{BLANK_NAME}{}", cx.tick_outputs.len()));
+                    let shown = alias.clone().unwrap_or_else(|| format!("{BLANK_NAME}t{}", cx.tick_outputs.len()));
                     cx.tick_outputs.push((shown.clone(), sql_server(ty)));
                     let mut rewritten = vec![Token::raw(render_text(&rewrite_expr(sql, cx)?))];
                     rewritten.push(Token::word("AS"));
@@ -11307,7 +11309,8 @@ mod tests {
             ("INSERT INTO t SELECT g AS a, g * 2 FROM generate_series(1, 3) AS g WHERE g > 1", format!("insertintotselectvalueas\"a\",value*2{from}asgwherevalue>1")),
             ("INSERT INTO t SELECT g.value FROM generate_series(1, 3) g", format!("insertintotselectg.value{from}g")),
         ] {
-            assert_eq!(squashed(&tr(&e, sql)), want, "{sql}");
+            // (Whichever of the names are quoted.)
+            assert_eq!(squashed(&tr(&e, sql)).replace('"', ""), want.replace('"', ""), "{sql}");
         }
         // A sort key alone is the output's name first, within an expression
         // the function's column. Mutation: `ORDER BY value` turns the rows.

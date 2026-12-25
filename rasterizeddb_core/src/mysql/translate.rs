@@ -2027,7 +2027,7 @@ fn joins_text(tokens: &[Token], at: usize) -> bool {
     let ends = |t: Option<&Token>| t.is_none_or(|t| ["(", ")", ",", "||"].iter().any(|o| t.is_op(o)));
     let text = |t: Option<&Token>| {
         matches!(t.map(|t| &t.tok), Some(Tok::Str(s))
-            if crate::core::rql::pg_functions::leading_number_text(&String::from_utf8_lossy(s)).is_empty())
+            if !crate::core::rql::pg_functions::leading_number_text(&String::from_utf8_lossy(s)).contains(|c: char| c.is_ascii_digit()))
     };
     let before = at.checked_sub(1).and_then(|k| tokens.get(k));
     let two_before = at.checked_sub(2).and_then(|k| tokens.get(k));

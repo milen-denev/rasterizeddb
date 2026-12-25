@@ -7089,9 +7089,12 @@ impl Session {
                     column.map(|c| format!(", column '{c}'")).unwrap_or_default()
                 ))
             }
-            "42P07" if !n.message.contains('"') => self
+            // (Of another name it is a constraint's or a sequence's, which the
+            // engine's message tells.)
+            "42P07" => self
                 .creating
                 .as_deref()
+                .filter(|t| quoted.first().is_none_or(|q| q.eq_ignore_ascii_case(t)))
                 .map(|t| format!("There is already an object named '{}' in the database.", names.table_shown(t))),
             "23502" if e.number == 515 && n.message.starts_with("null value in column") && quoted.len() >= 2 => {
                 let (column, table) = (quoted[0], quoted[1]);
