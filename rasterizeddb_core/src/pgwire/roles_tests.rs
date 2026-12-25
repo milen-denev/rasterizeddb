@@ -1650,3 +1650,34 @@ async fn a_declaration_reads_with_the_rights_of_its_role() {
     act_as(&mut s, None);
     ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;
 }
+
+/// The queries any other DDL holds are read with the rights of its role too,
+/// and one that is refused changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_any_ddl_is_read_with_the_rights_of_its_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO closed_t (id, v) VALUES (1, 'kept')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO base (id) VALUES (1)").await;
+    for head in ["CREATE thing", "CREATE VAULT v1", "DROP TABLE base", "TRUNCATE base", "CREATE DOMAIN d AS"] {
+        let sql = format!("{head} (SELECT v::int FROM closed_t WHERE id = 1)");
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501") && !e.contains("kept"), "{sql}: {e}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM base").await, 1);
+    ok(&db, &mut s, "TRUNCATE base").await;
+    ok(&db, &mut s, "DROP TABLE base").await;
+    // A type is no query, whoever writes it.
+    act_as(&mut s, None);
+    let e = refused(&db, &mut s, "CREATE DOMAIN d AS (SELECT v::int FROM closed_t WHERE id = 1)").await;
+    assert!(e.contains("42601"), "{e}");
+}

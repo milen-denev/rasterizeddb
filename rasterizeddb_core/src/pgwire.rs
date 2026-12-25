@@ -13200,6 +13200,17 @@ where
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
+    // The queries of any other DDL that comes this far (what makes a view, a
+    // routine, a trigger or a policy was answered above): the check below
+    // reads none in it.
+    if state.role_rights()
+        && !state.principal.may_administer()
+        && crate::core::rql::lock_set::is_other_ddl(stmt)
+        && let Some((code, message)) =
+            Box::pin(privilege_statements::declared_reads_refusal(database, state, resolved, None, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // Table DDL checked against views, sequences and triggers
     // (`catalog_guards`), a routine body's as the client's own.
     if (!state.view_internal || policy_paths::body_table_ddl(state, stmt)) && catalog_guards(database, state, stream, stmt).await? {

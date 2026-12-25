@@ -377,7 +377,12 @@ fn parse_create(rest: &str) -> Result<DomainStatement, Refusal> {
     if starts_word(rest, "AS") {
         rest = after_word(rest, "AS");
     }
-    parse_definition(&name, rest).map(DomainStatement::Create)
+    let domain = parse_definition(&name, rest)?;
+    // (Read here, not where a stored one is: that one keeps its meaning.)
+    if domain.base.starts_with('(') || !crate::core::rql::lock_set::queries_in(&domain.base).is_empty() {
+        return Err(refusal("42601", "syntax error at or near \"(\""));
+    }
+    Ok(DomainStatement::Create(domain))
 }
 
 /// The clauses that end a domain's base type or default.

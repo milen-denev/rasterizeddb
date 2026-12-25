@@ -902,10 +902,10 @@ pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &Sessi
     }
 }
 
-/// The refusal of what the declaration `stmt` reads in its expressions
-/// (`lock_set::declared_queries`), by the rights of the session's role: those
-/// queries are run as the statement is, and their answers become a part of
-/// what it declares. A table whose policies hold the role is refused too:
+/// The refusal of what the declaration `stmt`, or any other DDL, reads in its
+/// expressions (`lock_set::declared_queries`), by the rights of the session's
+/// role: those queries are run as the statement is, and their answers become a
+/// part of what it declares. A table whose policies hold the role is refused too:
 /// such a query is not held to them.
 ///
 /// `before` is the statement before the bodies of the functions it calls
