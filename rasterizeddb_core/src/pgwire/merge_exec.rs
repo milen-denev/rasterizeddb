@@ -1215,7 +1215,9 @@ fn matched_by_key(merge: &Merge, schema: &crate::core::row::schema::TableSchema,
         let (alias, column) = text.trim().split_once('.')?;
         (plain(alias) && plain(column)).then(|| (alias.to_string(), column.to_string()))
     };
-    let (left, right) = merge.on.split_once('=')?;
+    let on = merge.on.trim();
+    let on = on.strip_prefix('(').and_then(|on| on.strip_suffix(')')).unwrap_or(on);
+    let (left, right) = on.split_once('=')?;
     let (left, right) = (side(left)?, side(right)?);
     let (target, given) = if left.0 == merge.target_alias { (left, right) } else { (right, left) };
     if target.0 != merge.target_alias || given.0 != merge.source_alias || given.0 == target.0 {
@@ -1245,8 +1247,10 @@ fn whole_key(field: &SchemaField, value: &Option<String>) -> Option<i64> {
     held.then_some(value)
 }
 
-/// How many rows `Run::insert_run` writes in one statement.
+/// How many rows `Run::insert_run` writes in one statement, and the text past
+/// which it takes no more of them.
 const INSERTS_AT_ONCE: usize = 256;
+const INSERT_BYTES_AT_ONCE: usize = 1 << 18;
 
 /// Whether the expression `text` has a query in it.
 fn has_a_query(text: &str) -> bool {
@@ -1454,10 +1458,10 @@ impl Run<'_> {
         while let Some(next) = chosen.get(at) {
             let run = if together { chosen[at..].iter().take(INSERTS_AT_ONCE).take_while(|c| std::ptr::eq(c.clause, next.clause)).count() } else { 1 };
             if run > 1 && matches!(next.clause.action, Action::Insert { values: Some(_), .. }) {
-                if let Err(e) = Box::pin(self.insert_run(state, &chosen[at..at + run])).await? {
-                    return Ok(Err(e));
+                match Box::pin(self.insert_run(state, &chosen[at..at + run])).await? {
+                    Ok(taken) => at += taken,
+                    Err(e) => return Ok(Err(e)),
                 }
-                at += run;
                 continue;
             }
             if let Err(e) = Box::pin(self.write(state, out, next, None)).await? {
@@ -1470,19 +1474,40 @@ impl Run<'_> {
 
     /// Whether the rows one clause inserts may go in one statement: into a
     /// table whose rows no trigger is run for, with no `RETURNING` to answer
-    /// row by row.
+    /// row by row, and nothing that calls a user's function: that sees the
+    /// rows inserted before its own.
     async fn inserts_together(&self) -> bool {
-        self.into == MergeInto::Table
-            && self.outputs.is_empty()
-            && !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
+        if self.into != MergeInto::Table
+            || !self.outputs.is_empty()
+            || crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await
+        {
+            return false;
+        }
+        let mut called = String::new();
+        for clause in &self.merge.clauses {
+            if let Action::Insert { values: Some(values), .. } = &clause.action {
+                values.iter().for_each(|value| called.extend([value.as_str(), " "]));
+            }
+        }
+        for default in self.schema.defaults.iter().filter(|d| !d.is_deleted) {
+            called.extend([default.written.as_deref().unwrap_or(&default.expression), " "]);
+        }
+        for check in self.schema.checks.iter().filter(|c| !c.is_deleted) {
+            called.extend([check.written.as_deref().unwrap_or(&check.expression), " "]);
+        }
+        !crate::core::rql::functions::may_call_a_routine(self.database, &called).await
     }
 
-    /// Writes `rows`, all inserted by one clause, in order and as one
-    /// `INSERT`: a statement for each took 0.2 ms a row.
-    async fn insert_run(&mut self, state: &mut SessionState, rows: &[Chosen<'_>]) -> io::Result<Result<(), Failure>> {
+    /// Writes the first of `rows`, all inserted by one clause, in order and as
+    /// one `INSERT`, and says how many: a statement for each took 0.2 ms a row.
+    async fn insert_run(&mut self, state: &mut SessionState, rows: &[Chosen<'_>]) -> io::Result<Result<usize, Failure>> {
         let mut columns = String::new();
         let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+        let mut bytes = 0;
         for chosen in rows {
+            if bytes >= INSERT_BYTES_AT_ONCE {
+                break;
+            }
             let items = if chosen.set.is_empty() { self.insert_items(chosen) } else { Ok(chosen.set.clone()) };
             let items = match items {
                 Ok(items) => items,
@@ -1491,14 +1516,16 @@ impl Run<'_> {
             if tuples.is_empty() {
                 columns = items.iter().map(|(column, _)| quote_ident(column)).collect::<Vec<_>>().join(", ");
             }
-            tuples.push(format!("({})", items.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(", ")));
+            let tuple = format!("({})", items.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(", "));
+            bytes += tuple.len();
+            tuples.push(tuple);
         }
         let text = self.with.before(format!("INSERT INTO {} ({columns}) VALUES {} RETURNING 1", self.target, tuples.join(", ")));
         match query_step(self.database, state, &text, self.asked).await? {
             Ok(stored) => self.count += stored.rows.len() as u64,
             Err(e) => return Ok(Err(failure(e))),
         }
-        Ok(Ok(()))
+        Ok(Ok(tuples.len()))
     }
 
     /// Writes what `chosen` says, and answers its `RETURNING`. Without a key,

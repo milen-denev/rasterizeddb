@@ -15594,14 +15594,15 @@ fn joined_operand(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, 
     })
 }
 
-/// `literal` of a cell of `db_type`, with a point when it is a `NUMERIC`'s
-/// whole number: `5` alone is an integer, and `5 / 2` is 2.
+/// `literal` of a cell of `db_type`, with its type when it is a `NUMERIC`'s
+/// whole number: `5` alone is an integer, and `5 / 2` is 2. (Not `5.`, which
+/// no `IN` is read after, nor `5.0`, whose text is another.)
 fn numeric_operand(literal: String, db_type: &crate::core::db_type::DbType) -> String {
     let digits = literal.strip_prefix('-').unwrap_or(&literal);
     let whole = *db_type == crate::core::db_type::DbType::DECIMAL
         && !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit());
-    if whole { literal + "." } else { literal }
+    if whole { format!("CAST({literal} AS numeric)") } else { literal }
 }
 
 /// A float cell as a typed literal — `'1e+20'::float8`, `'0.25'::real` — so

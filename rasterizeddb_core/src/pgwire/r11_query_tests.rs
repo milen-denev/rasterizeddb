@@ -76,7 +76,7 @@ async fn a_merge_on_a_key_is_as_one_row_by_row() {
     ok(&db, &mut s, "INSERT INTO ms SELECT g, g FROM generate_series(301, 1100) g").await;
     ok(&db, &mut s, "INSERT INTO ms VALUES (NULL, -1), (NULL, -2)").await;
     let mut left = Vec::new();
-    for on in ["mt.id = s.id", "s.id = mt.id", "mt.id + 0 = s.id"] {
+    for on in ["mt.id = s.id", "(s.id = mt.id)", "mt.id + 0 = s.id"] {
         ok(&db, &mut s, "DROP TABLE IF EXISTS mt").await;
         ok(&db, &mut s, "CREATE TABLE mt (id INT PRIMARY KEY, v INT CHECK (v <> -7), d INT DEFAULT 4, n SERIAL)").await;
         ok(&db, &mut s, "INSERT INTO mt (id, v) SELECT g, 0 FROM generate_series(1, 600) g").await;
@@ -99,6 +99,17 @@ async fn a_merge_on_a_key_is_as_one_row_by_row() {
     assert_eq!(left[0].len(), 1001);
     assert_eq!(left[0], left[2]);
     assert_eq!(left[1], left[2]);
+    // A function in the values, or in a default, sees the rows before its own.
+    ok(&db, &mut s, "CREATE TABLE mf (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "CREATE FUNCTION mf_rows() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM mf); END $$").await;
+    let merge = |new: &str| format!("MERGE INTO mf USING generate_series(1, 4) s(id) ON mf.id = s.id WHEN NOT MATCHED THEN INSERT {new}");
+    let numbered = ["1,0", "2,1", "3,2", "4,3"];
+    ok(&db, &mut s, &merge("VALUES (s.id, mf_rows())")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mf ORDER BY id").await, numbered);
+    ok(&db, &mut s, "DELETE FROM mf").await;
+    ok(&db, &mut s, "ALTER TABLE mf ALTER n SET DEFAULT mf_rows()").await;
+    ok(&db, &mut s, &merge("(id) VALUES (s.id)")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mf ORDER BY id").await, numbered);
 }
 
 /// A row of the upsert's that another transaction is changing is waited for,
@@ -136,6 +147,34 @@ async fn an_upsert_of_many_rows_waits_for_one_of_them() {
         let hidden = format!("INSERT INTO hw VALUES {rows} ON CONFLICT (id) DO UPDATE SET v = excluded.v");
         assert_eq!(refused(&db, &mut b, &hidden).await, "40001", "{rows}");
         ok(&db, &mut b, "ROLLBACK").await;
+    }
+}
+
+/// An autocommit `UPDATE … FROM` or `DELETE … USING` waits for a row that
+/// another transaction has, one past its first batch of rows too: that batch
+/// had logged the statement's outcome, and it could not be run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_write_waits_for_a_row_past_its_first_batch() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "CREATE TABLE ws (id INT PRIMARY KEY)").await;
+    ok(&db, &mut a, "INSERT INTO ws SELECT g FROM generate_series(1, 300) g").await;
+    for held in ["SELECT * FROM wt WHERE id = 250 FOR UPDATE", "UPDATE wt SET v = 1000 WHERE id = 250"] {
+        for (write, left) in [("UPDATE wt SET v = wt.v + ws.id FROM ws WHERE ws.id = wt.id", "300"), ("DELETE FROM wt USING ws WHERE ws.id = wt.id", "0")] {
+            ok(&db, &mut a, "DROP TABLE IF EXISTS wt").await;
+            ok(&db, &mut a, "CREATE TABLE wt (id INT PRIMARY KEY, v INT)").await;
+            ok(&db, &mut a, "INSERT INTO wt SELECT g, g FROM generate_series(1, 300) g").await;
+            ok(&db, &mut a, "BEGIN").await;
+            ok(&db, &mut a, held).await;
+            tokio::join!(ok(&db, &mut b, write), async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                ok(&db, &mut a, "COMMIT").await;
+            });
+            assert_eq!(cells(&db, &mut a, "SELECT count(*) FROM wt").await, [left], "{held}; {write}");
+            let sum = if held.starts_with("UPDATE") { 91050 } else { 90300 };
+            let of = format!("SELECT count(*) FROM wt HAVING count(*) = 0 OR sum(v) = {sum}");
+            assert_eq!(cells(&db, &mut a, &of).await, [left], "{held}; {write}");
+        }
     }
 }
 
