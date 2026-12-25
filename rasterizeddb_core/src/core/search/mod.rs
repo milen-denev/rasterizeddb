@@ -70,6 +70,13 @@ pub const SNIPPET_FUNCTION: &str = "__rdb_search_snippet";
 pub const TYPE_WORDS: [&str; 6] =
     ["rdb_search_e", "rdb_search_eb", "rdb_search_ei", "rdb_search_s", "rdb_search_sb", "rdb_search_si"];
 
+/// What a search is refused with over rows that come without a search
+/// column's companions: a statement never names one itself. Worded for
+/// `pgwire::sqlstate_for`, which reads row-level security as 0A000.
+pub const UNREADABLE: &str = "search() cannot read a search_text column through this query: under row-level security, or over a \
+     WITH query, a view or a derived table that joins, groups, combines or renames, its rows come without the column's search data. \
+     Put the search inside that query, or search the table itself";
+
 /// Whether the `search` feature is compiled in.
 pub const fn enabled() -> bool {
     cfg!(feature = "search")

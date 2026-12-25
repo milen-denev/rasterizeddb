@@ -482,6 +482,12 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             // copy of whole rows (`cte::whole_rows_with_hidden`).
             let copied = name == crate::core::rql::row_version::COLUMN
                 && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+                // And a search column's companions, by a derived table whose
+                // rows are searched (`search::sql::carrying`), whatever its
+                // alias: `tmp_d` makes a name that begins as a session's do.
+                || crate::core::search::is_companion(&name)
+                    && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+                    && crate::core::rql::temp_views::shown_name(&table_name).is_none()
                 // And a function's oid, by a statement's catalogue relation.
                 || name.starts_with(crate::core::rql::catalog_model::OID_BESIDE)
                     && table_name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX);

@@ -205,7 +205,7 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
             order.starts_with("__rdb_search_score(") && order.to_ascii_uppercase().contains(") DESC")
         })
         && clause(sql, "WHERE", &["GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FOR", "WINDOW"])
-            .is_some_and(|filter| !crate::core::search::sql::has_or_or_not(&filter));
+            .is_some_and(|filter| crate::core::search::sql::search_condition(&filter).is_some());
     #[cfg(not(feature = "search"))]
     let ranked = false;
     let mut depth = 0usize;

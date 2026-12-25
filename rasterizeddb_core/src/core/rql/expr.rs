@@ -3576,6 +3576,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             // A predicate as a value, unparenthesised: a CASE arm's
             // `THEN x != ''` (Directus's schema reader over a join). The CASE
             // it means, as for one in parentheses above.
+            None if crate::core::search::is_companion(bare.trim_matches('"')) => Err(crate::core::search::UNREADABLE.to_string()),
             None => Err(format!("'{}' is neither a column nor a value", text)),
         },
     }
