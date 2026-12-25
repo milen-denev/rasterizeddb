@@ -296,7 +296,7 @@ async fn a_right_is_that_of_the_function_meant() {
     use crate::core::cancel::{VIEWER, Viewer};
     // (`COMMENT ON` asks the role of a session a client opened.)
     let login = Viewer { user: "rasterized".to_string(), superuser: true };
-    let asked = agree(&[
+    let cases: &[(&str, &[&str])] = &[
         ("create role o1_ru", &[]),
         ("create function r2(int) returns int language sql immutable as 'select $1'", &[]),
         ("create function r2(text) returns int language sql immutable as 'select 2'", &[]),
@@ -324,8 +324,8 @@ async fn a_right_is_that_of_the_function_meant() {
         ("drop function r2(int)", &[]),
         ("drop function r2(text)", &[]),
         ("drop role o1_ru", &[]),
-    ]);
-    VIEWER.scope(login, Box::pin(asked)).await;
+    ];
+    VIEWER.scope(login, Box::pin(agree(cases))).await;
 }
 
 /// A temporary table takes a `NOT ENFORCED` constraint, a partition has its
