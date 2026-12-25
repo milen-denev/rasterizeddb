@@ -711,7 +711,8 @@ const SEQUENCE_CALLS: [&str; 3] = ["nextval", "currval", "setval"];
 /// `body`, that of a function whose sequence calls are another's than the
 /// caller's, with `mark` (`sequence_rights::Asked::lend`) on each: after its
 /// arguments, and after the name of each routine called (`names`), whose own
-/// body [`inline_calls`] marks in turn.
+/// body [`inline_calls`] marks in turn. A routine's rows and its column go by
+/// its own name all the same.
 pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -> String {
     use crate::core::rql::sequence_rights::LENT;
     let bytes = body.as_bytes();
@@ -724,7 +725,12 @@ pub(crate) fn lent_calls(body: &str, mark: &str, names: &dyn Fn(&str) -> bool) -
         };
         put.push((call.span.end - 1, format!("{called}, '{LENT}{mark}'")));
     }
+    let rows = crate::core::rql::lock_set::function_references(body);
+    let query = !["BEGIN", "DECLARE"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(body.trim_start(), word));
     for call in calls_in(body, &|n| !SEQUENCE_CALLS.contains(&n) && names(n)) {
+        if rows.iter().any(|r| r.span.start == call.span.start && !r.aliased) || (query && bare_select_item(body, &call.span)) {
+            put.push((call.span.end, format!(" AS {}", crate::core::rql::views::quote_ident(&call.name))));
+        }
         let word = |mut at: usize| {
             while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' || bytes[at] == b'$') {
                 at += 1;
@@ -1577,7 +1583,13 @@ async fn inline_marked(
                 cache.insert(call.name.clone(), found);
             }
             let routines = &cache[&call.name];
-            let Some(routine) = called_one(routines, call.args.len()) else { continue };
+            let Some(routine) = called_one(routines, call.args.len()) else {
+                // (No function's: its error is to name it as it was written.)
+                if let Some(mark) = mark {
+                    replaced.push((call.span.clone(), text[call.span.clone()].replacen(&format!("{LENT}{mark}"), "", 1)));
+                }
+                continue;
+            };
             if role.is_some() || invokers_only || asked.is_some() {
                 if acl.is_none() {
                     acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
@@ -1806,7 +1818,12 @@ mod tests {
         let query = marked("SELECT nextval('s')");
         let whole = 0..query.len();
         assert_eq!(unlent_calls(&query, &|_: &str| true, &[whole]), query);
-        assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1), \"g_lent_by_m0\"(2), t.g(3), h(4)");
+        assert_eq!(marked("SELECT public.g(1), \"g\"(2), t.g(3), h(4)"), "SELECT public.g_lent_by_m0(1) AS \"g\", \"g_lent_by_m0\"(2) AS \"g\", t.g(3), h(4)");
+        // Its rows go by its name.
+        assert_eq!(
+            marked("SELECT h(g.a) FROM g(1), g(2) x WHERE g(3) = 1"),
+            "SELECT h(g.a) FROM g_lent_by_m0(1) AS \"g\", g_lent_by_m0(2) x WHERE g_lent_by_m0(3) = 1"
+        );
     }
 
     #[test]
