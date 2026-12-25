@@ -113,6 +113,7 @@ pub mod window;
 pub mod views;
 pub mod vector_sql;
 pub mod analytics;
+pub(crate) mod applied_names;
 pub mod rollups;
 pub mod declared_partitions;
 pub mod publications;

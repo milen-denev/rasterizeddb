@@ -841,16 +841,20 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
         // Every committed view, added to the names (never taken from them:
         // the set only has to hold every view some snapshot may see). One
         // statement reads it; the others go on with the names as they are.
-        if let Ok(all) = load(database, None, None).await {
-            for view in all {
-                database.views.note(&view.name);
-            }
-            if first {
-                database.views.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            database.views.loaded_at.store(now, Ordering::Release);
         }
     }
     database.views.mentioned_in(sql)
+}
+
+/// Adds the views `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for view in load(database, None, tx).await? {
+        database.views.note(&view.name);
+    }
+    Ok(())
 }
 
 /// [`may_name_a_view`] for a caller that cannot read the catalogue or wait

@@ -584,6 +584,20 @@ pub fn calls_no_routine(database: &Database, sql: &str) -> bool {
         && !registry.names.iter().any(|e| crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
 }
 
+/// Adds the routines `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for routine in load(database, None, tx).await? {
+        // A call stored as it was rewritten (a view's text) runs
+        // after a restart while its function is still this one.
+        if routine.language == crate::core::js::LANGUAGE {
+            crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
+        }
+        database.functions.names.insert(routine.name, ());
+    }
+    Ok(())
+}
+
 /// Whether `sql` may call a routine of `database`, by name: the check that
 /// keeps [`inline_calls`] off every statement that calls none.
 pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
@@ -598,18 +612,8 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
         || now.saturating_sub(loaded_at) >= RELOAD_AFTER_MS
             && registry.loaded_at.compare_exchange(loaded_at, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
-        if let Ok(all) = load(database, None, None).await {
-            for routine in all {
-                // A call stored as it was rewritten (a view's text) runs
-                // after a restart while its function is still this one.
-                if routine.language == crate::core::js::LANGUAGE {
-                    crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
-                }
-                registry.names.insert(routine.name, ());
-            }
-            if first {
-                registry.loaded_at.store(now, Ordering::Release);
-            }
+        if add_names(database, None).await.is_ok() && first {
+            registry.loaded_at.store(now, Ordering::Release);
         }
     }
     registry

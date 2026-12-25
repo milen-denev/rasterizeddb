@@ -29,6 +29,7 @@ use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::TxId;
+use crate::core::rql::applied_names;
 
 const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
@@ -967,6 +968,23 @@ impl ShardMachine {
                     }
                 }
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
+                // The names it wrote to the catalogues, before its commit
+                // shows them to this member's statements.
+                let mut written: Vec<&'static str> = Vec::new();
+                for op in &c.ops {
+                    let table = match op {
+                        Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
+                        Op::Ddl { sql } => applied_names::written_by(sql),
+                        Op::Delete { .. } => None,
+                    };
+                    if let Some(table) = table.filter(|t| !written.contains(t)) {
+                        written.push(table);
+                    }
+                }
+                if let Err(e) = applied_names::add(&db, &written, tx).await {
+                    // (They are read again within two seconds.)
+                    log::warn!("The names entry {index} made in \"{}\" could not be read: {e}", db.name);
+                }
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the

@@ -1789,3 +1789,25 @@ async fn last_writer_wins_drops_an_earlier_write_to_another_row_of_the_table() {
     let (verdict, lines) = super::check::check(&one, &peer, &[]).await.unwrap();
     assert!(verdict.different.iter().any(|d| d.starts_with("repl_lww_table:")), "{lines:?}");
 }
+
+/// The names of partitioned tables that statements are checked for were read
+/// every two seconds, also those a peer had sent: a row given to a table that
+/// had just arrived was stored in the parent itself, and no query found it
+/// once the name was known.
+///
+/// Mutation: `server::apply_one` without its `applied_names::add`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_table_a_peer_made_is_known_at_once() {
+    use crate::core::rql::declared_partitions::{self, Strategy};
+    let (one, two) = pair().await;
+    let keys = ["ts".to_string()];
+    for round in 0..4 {
+        let name = format!("repl_parts_{round}");
+        run_ok(&one, &format!("CREATE TABLE {name} (ts BIGINT, n INTEGER)")).await;
+        declared_partitions::store_parent(&one, &name, Strategy::Range, &keys, &[], None, None).await.unwrap();
+        settled(&one, &two).await;
+        // (The first question of a node reads the names, whatever was sent.)
+        let sql = format!("INSERT INTO {name} (ts, n) VALUES (1, 1)");
+        assert!(declared_partitions::may_name_a_parent(&two, &sql).await, "round {round}");
+    }
+}
