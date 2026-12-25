@@ -228,8 +228,9 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
 
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
 /// CONFLICT … DO UPDATE` of one) also setting it to [`next_value`]; `None`
-/// when there is none.
-pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
+/// when there is none. With it, each text put in: no role is asked for a
+/// right to what the engine sets ([`without_added`]).
+pub fn rewrite_updates(database: &Database, sql: &str) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -299,13 +300,28 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
     let mut copied = 0;
+    let mut added = Vec::with_capacity(inserts.len());
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
-        out.push_str(&format!(" {COLUMN} = {},", next_value(database.id)));
+        let set = format!(" {COLUMN} = {},", next_value(database.id));
+        out.push_str(&set);
+        added.push(set);
         copied = at;
     }
     out.push_str(&sql[copied..]);
-    Some(out)
+    Some((out, added))
+}
+
+/// `sql` as it was before [`rewrite_updates`] put `added` in, each once: one
+/// the client wrote itself stays.
+pub fn without_added<'a>(sql: &'a str, added: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut plain = std::borrow::Cow::Borrowed(sql);
+    for set in added {
+        if plain.contains(set.as_str()) {
+            plain = std::borrow::Cow::Owned(plain.replacen(set.as_str(), "", 1));
+        }
+    }
+    plain
 }
 
 #[cfg(test)]
@@ -322,6 +338,14 @@ mod tests {
             ["scheduled_task", "scheduled_job"]
         );
         assert_eq!(relations_named("SELECT 1 FROM a x, b y WHERE x.id = y.id"), ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_added_is_taken_out_once() {
+        let added = [format!(" {COLUMN} = 7,"), format!(" {COLUMN} = 8,")];
+        let sql = format!("UPDATE t SET {COLUMN} = 7, v = 1; UPDATE u SET {COLUMN} = 8, {COLUMN} = 8, v = 1");
+        assert_eq!(without_added(&sql, &added), format!("UPDATE t SET v = 1; UPDATE u SET {COLUMN} = 8, v = 1"));
+        assert_eq!(without_added("UPDATE t SET v = 1", &added), "UPDATE t SET v = 1");
     }
 
     #[test]

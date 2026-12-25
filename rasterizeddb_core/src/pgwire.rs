@@ -12837,7 +12837,7 @@ where
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
-    let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     // A row lock inside an `EXISTS` read as an aggregate
     // (`sql_scan::subquery_lock_clauses`), when `xmin` guards the row.
     let unlocked = if versioned_reads.is_some() { crate::core::sql_scan::subquery_lock_clauses(stmt) } else { None };
@@ -13293,9 +13293,11 @@ where
     };
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
     if crate::core::rql::views::table_ddl(stmt).is_none()
         && !state.partition_internal
-        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+        && let Some((code, message)) =
+            privilege_statements::check(database, state, &crate::core::rql::row_version::without_added(stmt, versions_set)).await
     {
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
