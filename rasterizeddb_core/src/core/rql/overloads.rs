@@ -628,9 +628,17 @@ pub(super) async fn resolved(
 /// `sql`, before its enum types are written as they are kept, with the calls
 /// that an enum type tells apart in it: after that a label is a plain text,
 /// but for a column's. `None` where there is none; what cannot be told here is
-/// told, or refused, when the other calls are.
+/// told, or refused, when the other calls are. (A view's query is kept with
+/// them, and its calls are told where it is made.) What a statement gives a
+/// table to compute has its calls told by the table's columns.
 pub(crate) async fn told_by_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Option<String> {
-    if database.types.is_empty() || !functions::may_complete_calls(database, sql) || super::stored_calls::is_declaration(sql) {
+    if !functions::may_complete_calls(database, sql) {
+        return None;
+    }
+    if let Some((table, places)) = over_a_table(sql) {
+        return Box::pin(told_over(database, sql, &table, places, tx)).await;
+    }
+    if database.types.is_empty() || super::stored_calls::is_declaration(sql) || super::user_types::defines_view(sql) {
         return None;
     }
     let mut seen: Vec<String> = Vec::new();
@@ -647,6 +655,106 @@ pub(crate) async fn told_by_enums(database: &Arc<Database>, sql: &str, tx: Optio
         seen.push(call.name);
     }
     None
+}
+
+/// The table of a `CREATE POLICY` or an `ALTER POLICY`, of a `CREATE UNIQUE
+/// INDEX … WHERE`, or of an `ALTER TABLE … TYPE … USING`, as it is written, and
+/// where the expressions over its columns are that are no declaration's
+/// (`stored_calls`). `None` for any other statement.
+fn over_a_table(sql: &str) -> Option<(String, Vec<std::ops::Range<usize>>)> {
+    use crate::core::rql::lock_set::{self, Tok};
+    let text = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if !["CREATE", "ALTER"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(text, word)) {
+        return None;
+    }
+    let mut words = text.split_whitespace().skip(1);
+    if !words.next().is_some_and(|w| ["POLICY", "UNIQUE", "TABLE"].iter().any(|kind| w.eq_ignore_ascii_case(kind))) {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, word: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, word));
+    let mut end = toks.len();
+    while end > 0 && toks[end - 1] == Tok::Punct(';') {
+        end -= 1;
+    }
+    // The token its table is named by.
+    let at = if kw(1, "POLICY") && kw(3, "ON") {
+        4
+    } else if kw(0, "CREATE") && kw(1, "UNIQUE") && kw(2, "INDEX") {
+        lock_set::find_at_depth(&toks, 3..end, |i| kw(i, "ON"))? + 1
+    } else if kw(0, "ALTER") && kw(1, "TABLE") {
+        if kw(2, "IF") { 4 } else { 2 }
+    } else {
+        return None;
+    };
+    let (_, first, next) = lock_set::relation_span_at(&toks, at)?;
+    let table = sql.get(spans.get(first)?.start..spans.get(next.checked_sub(1)?)?.end)?.to_string();
+    // The first token of `range`, outside its brackets of either kind.
+    let outside = |range: std::ops::Range<usize>, wanted: &dyn Fn(usize) -> bool| {
+        let mut depth = 0usize;
+        range.into_iter().find(|&i| {
+            match toks[i] {
+                Tok::Punct('(' | '[') => depth += 1,
+                Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+                _ => return depth == 0 && wanted(i),
+            }
+            false
+        })
+    };
+    let mut places = Vec::new();
+    let mut place = |from: usize, to: usize| {
+        if from < to && to <= end {
+            places.push(spans[from].start..spans[to - 1].end);
+        }
+    };
+    if kw(1, "POLICY") {
+        let mut i = next;
+        while i < end {
+            if toks[i] != Tok::Punct('(') {
+                i += 1;
+                continue;
+            }
+            let past = lock_set::past_parens(&toks, i).max(i + 1);
+            place(i + 1, past - 1);
+            i = past;
+        }
+    } else if kw(1, "UNIQUE") {
+        let condition = outside(next..end, &|i| kw(i, "WHERE"))?;
+        place(condition + 1, end);
+    } else {
+        let mut action = next;
+        while action < end {
+            let past = outside(action..end, &|i| toks[i] == Tok::Punct(',')).unwrap_or(end);
+            let typed = outside(action..past, &|i| kw(i, "TYPE")).filter(|_| kw(action, "ALTER"));
+            if let Some(using) = typed.and_then(|typed| outside(typed..past, &|i| kw(i, "USING"))) {
+                place(using + 1, past);
+            }
+            action = past + 1;
+        }
+    }
+    (!places.is_empty()).then_some((table, places))
+}
+
+/// `sql` with the calls of the expressions at `places`, over the columns of
+/// `table`, that types tell apart as those of the functions they mean.
+async fn told_over(
+    database: &Arc<Database>,
+    sql: &str,
+    table: &str,
+    places: Vec<std::ops::Range<usize>>,
+    tx: Option<TxId>,
+) -> Option<String> {
+    let (head, tail) = ("SELECT (", format!(") FROM {table}"));
+    let mut edits = Vec::new();
+    for place in places {
+        let query = format!("{head}{}{tail}", &sql[place.clone()]);
+        // (What cannot be told is refused where the statement is run.)
+        let Ok(Some(told)) = functions::told_calls(database, &query, tx).await else { continue };
+        if let Some(told) = told.strip_prefix(head).and_then(|t| t.strip_suffix(tail.as_str())) {
+            edits.push((place, told.to_string()));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
 }
 
 /// `name` as a statement writes it.
@@ -953,6 +1061,8 @@ pub(super) fn by_itself(value: &str) -> Option<String> {
 async fn described(database: &Arc<Database>, value: &str, before: &str, after: &str) -> Option<String> {
     use crate::core::db_type::DbType;
     async fn of(database: &Arc<Database>, query: String) -> Option<DbType> {
+        // (A session's temporary tables are known by the names it writes.)
+        let query = crate::pgwire::by_real_names(super::user_types::temporaries(), &query).unwrap_or(query);
         let (columns, _) = crate::pgwire::describe_query(database, &query).await.ok()??;
         columns.into_iter().next().map(|(_, ty)| ty)
     }

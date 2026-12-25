@@ -272,6 +272,14 @@ pub(super) fn names(temps: &[TempTable]) -> Vec<(String, String)> {
     temps.iter().map(|t| (t.name.clone(), t.real.clone())).collect()
 }
 
+/// [`rewrite`] of `sql` for the temporary tables `own`, each by the name its
+/// session writes and its real one.
+pub(crate) fn by_real_names(own: Vec<(String, String)>, sql: &str) -> Option<String> {
+    let table = |(name, real): (String, String)| TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false, before: Vec::new() };
+    let temps: Vec<TempTable> = own.into_iter().map(table).collect();
+    rewrite(&temps, sql)
+}
+
 /// `sql` with what `pg_temp.` says written so that the rest of the engine, for
 /// which every schema is one, reads it: `CREATE TABLE pg_temp.t` as `CREATE
 /// TEMP TABLE t`, and a `pg_temp.t` the session does not have as a name no

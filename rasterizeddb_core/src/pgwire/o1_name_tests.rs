@@ -166,6 +166,62 @@ async fn what_is_kept_calls_the_function_it_was_made_with() {
     .await;
 }
 
+/// Wherever the call stands: in a condition, a sort, a view, an index of some
+/// rows, a policy, a new type's value, over a temporary table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_wherever_it_is_called() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table wt(a int, b text, m mood, v varchar(5))", &[]),
+        ("insert into wt values (1, 'x', 'ok', 'q'), (2, 'y', 'sad', 'r')", &[]),
+        ("create function wf(int) returns text language sql immutable as $$select 'int'$$", &[]),
+        ("create function wf(numeric) returns text language sql immutable as $$select 'numeric'$$", &[]),
+        ("create function wf(text) returns text language sql immutable as $$select 'text'$$", &[]),
+        ("create function wf(mood) returns text language sql immutable as $$select 'mood'$$", &[]),
+        ("create function wg(mood) returns mood language sql immutable as $$select $1$$", &[]),
+        ("select a from wt where wf(m) = 'mood' and wf(v) = 'text' order by wf(m), a", &["1", "2"]),
+        ("select x.a from wt x join wt y on wf(x.m) = 'mood' and x.a = y.a order by 1", &["1", "2"]),
+        ("select wf(m), count(*) from wt group by wf(m) having wf(max(m)) = 'mood'", &["mood,2"]),
+        ("select wf(mode() within group (order by m)), wf(enum_first(null::mood)), wf(coalesce(wg('ok'), 'sad')) from wt", &["mood,mood,mood"]),
+        ("with r as (select wg(m) from wt) select wf(wg) from r", &["mood", "mood"]),
+        ("update wt set b = wf(m) where wf(m) = 'mood' and a = 2", &[]),
+        ("select b from wt where a = 2", &["mood"]),
+        ("create view wv as with c as (select max(m) as z, a + 1.5 as n from wt group by a) select wf(z), wf(n) as n from c", &[]),
+        ("select * from wv", &["mood,numeric", "mood,numeric"]),
+        ("create view ww(p, q) as select wf(m), wf(a) from wt where wf(m) = 'mood'", &[]),
+        ("select * from ww", &["mood,int", "mood,int"]),
+        ("create materialized view wm as select wf(m) as x, wf(a) as y from wt", &[]),
+        ("select * from wm", &["mood,int", "mood,int"]),
+        ("create unique index wi on wt (v) where wf(m) = 'mood' and wf(a) = 'int'", &[]),
+        ("insert into wt values (3, 'x', 'ok', 'q')", &["!23505"]),
+        ("alter table wt alter column b type text using wf(m) || wf(a) || array_to_string(array[wf(b), wf(v)], '-')", &[]),
+        ("select b from wt order by a", &["moodinttext-text", "moodinttext-text"]),
+        ("create temp table wq(id int, m mood)", &[]),
+        ("insert into wq values (1, 'ok')", &[]),
+        ("select wf(x), wf(m) from (select id + 1.5 as x, m from wq) q", &["numeric,mood"]),
+        ("create temp view wtv as select wf(m), wf(id) as i from wq", &[]),
+        ("select * from wtv", &["mood,int"]),
+        ("drop view wtv", &[]),
+        ("drop table wq", &[]),
+        ("create role o1_wr", &[]),
+        ("grant select on wt to o1_wr", &[]),
+        ("alter table wt enable row level security", &[]),
+        ("create policy wp on wt using (wf(a) = 'int' and wf(m) = 'mood' and wf(coalesce(m, 'ok')) = 'mood')", &[]),
+        ("set role o1_wr", &[]),
+        ("select a from wt order by 1", &["1", "2"]),
+        ("reset role", &[]),
+        ("alter policy wp on wt using (wf(a) = 'text')", &[]),
+        ("set role o1_wr", &[]),
+        ("select a from wt order by 1", &[]),
+        ("reset role", &[]),
+        ("drop materialized view wm", &[]),
+        ("drop view ww, wv", &[]),
+        ("drop table wt", &[]),
+        ("drop role o1_wr", &[]),
+    ])
+    .await;
+}
+
 /// One made with the only function of its name, and another made afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_of_the_only_function_stays_with_it() {

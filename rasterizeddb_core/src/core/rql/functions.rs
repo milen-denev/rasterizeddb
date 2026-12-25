@@ -4235,7 +4235,7 @@ async fn inline_calls_of(
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     let mut cache: std::collections::HashMap<(String, usize), Vec<Routine>> = std::collections::HashMap::new();
     // (Boxed: few statements have one, and all would carry its state.)
-    let named = if may_complete_calls(database, sql) { Box::pin(full_calls(database, sql, tx, true)).await? } else { None };
+    let named = if may_complete_calls(database, sql) { Box::pin(full_calls(database, sql, tx, true, true)).await? } else { None };
     let mut changed = named.is_some();
     let mut text = named.unwrap_or_else(|| sql.to_string());
     // Two calls in a body of a function whose body has two calls …: a short
@@ -4475,7 +4475,7 @@ async fn inline_calls_of(
         changed = true;
         // The calls in the bodies put in.
         if may_complete_calls(database, &text)
-            && let Some(full) = Box::pin(full_calls(database, &text, tx, true)).await?
+            && let Some(full) = Box::pin(full_calls(database, &text, tx, true, true)).await?
         {
             text = full;
         }
@@ -4604,11 +4604,25 @@ fn is_a_relation(sql: &str, call: &Call) -> bool {
 /// What a table keeps has its arguments in order alone: its defaults are put
 /// in where it is evaluated (`stored_calls`), as they are then.
 pub async fn named_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql)).await
+    full_calls(database, sql, tx, !super::stored_calls::is_declaration(sql), true).await
 }
 
-/// [`named_calls`]; of the calls that name an argument alone, but for `every`.
-async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every: bool) -> Result<Option<String>, Refusal> {
+/// `sql`, a query that is kept, with the calls that the types they are given
+/// tell apart as those of the functions they mean now (`overloads`), and the
+/// others as they are written. `None` when it has none.
+pub(crate) async fn told_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    full_calls(database, sql, tx, true, false).await
+}
+
+/// [`named_calls`]; of the calls that name an argument alone, but for `every`,
+/// and of those told by types alone, but for `complete`.
+async fn full_calls(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: Option<TxId>,
+    every: bool,
+    complete: bool,
+) -> Result<Option<String>, Refusal> {
     let alters_a_table = || {
         let mut words = crate::core::sql_scan::after_leading_comments(sql).split_whitespace();
         words.next().is_some_and(|w| w.eq_ignore_ascii_case("ALTER")) && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
@@ -4648,7 +4662,8 @@ async fn full_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>, every
             };
             let next = match meant {
                 Some(next) => Some(next),
-                None => completed(now, &call, &found[&call.name])?,
+                None if complete => completed(now, &call, &found[&call.name])?,
+                None => None,
             };
             let Some(next) = next else { continue };
             crate::core::stack_limit::fits_text(crate::core::stack_limit::most_text(sql.len()), next.len())?;
