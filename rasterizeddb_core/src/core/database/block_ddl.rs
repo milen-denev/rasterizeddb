@@ -318,6 +318,24 @@ fn emptied_quotes(sql: &str, names: bool) -> String {
     out
 }
 
+/// The table a `CREATE TABLE`, `CREATE LEDGER TABLE` or `CREATE VAULT` makes.
+fn created_table(sql: &str) -> Option<String> {
+    let emptied = emptied_quotes(sql, false);
+    let words: Vec<&str> = emptied.split_whitespace().collect();
+    let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let mut i = match (is(0, "CREATE"), is(1, "LEDGER"), is(1, "TABLE") || is(1, "VAULT")) {
+        (true, true, _) if is(2, "TABLE") => 3,
+        (true, _, true) => 2,
+        _ => return None,
+    };
+    if is(i, "IF") && is(i + 1, "NOT") && is(i + 2, "EXISTS") {
+        i += 3;
+    }
+    let raw = words.get(i)?.trim_end_matches([';', '(']).split('(').next()?;
+    let name = crate::core::sql_scan::bare_name(raw);
+    (!name.is_empty()).then_some(name)
+}
+
 /// The tables a block DDL statement changes, as `(existing, created)`, or
 /// `None` for a statement phase 1 does not make transactional. Each existing
 /// table comes with the files the statement can change: all of them for an
@@ -342,30 +360,8 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
         // out, they stayed through the ROLLBACK of a script whose role and
         // grant statements went with it (`drop_table_for_rollback` passes
         // their drop-idle lock: the block made the table).
-        ("CREATE", "LEDGER") | ("CREATE", "VAULT") => {
-            let mut i = if upper(1) == "LEDGER" {
-                if upper(2) != "TABLE" {
-                    return None;
-                }
-                3
-            } else {
-                2
-            };
-            if upper(i) == "IF" && upper(i + 1) == "NOT" && upper(i + 2) == "EXISTS" {
-                i += 3;
-            }
-            let name = name_at(i)?;
-            if database.relation(&name).is_some() {
-                return Some((Vec::new(), Vec::new()));
-            }
-            Some((Vec::new(), vec![name]))
-        }
-        ("CREATE", "TABLE") => {
-            let mut i = 2;
-            if upper(2) == "IF" && upper(3) == "NOT" && upper(4) == "EXISTS" {
-                i = 5;
-            }
-            let name = name_at(i)?;
+        ("CREATE", "LEDGER") | ("CREATE", "VAULT") | ("CREATE", "TABLE") => {
+            let name = created_table(sql)?;
             if database.relation(&name).is_some() {
                 // IF NOT EXISTS over a table that is there changes nothing.
                 return Some((Vec::new(), Vec::new()));
@@ -596,6 +592,19 @@ impl Database {
         let sql = folded.as_ref();
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
+        }
+        // The name a `CREATE` takes, before it is asked whether a table has it:
+        // while the statement waited for it, another block's `CREATE` or
+        // `DROP` of it ended, and this one's undo then dropped the other's
+        // table, or left its own. (Over a table that is there, `CREATE TABLE
+        // AS` and those the wire makes of other statements wait for no one.)
+        if let Some(name) = created_table(sql)
+            && (self.relation(&name).is_none()
+                || crate::core::rql::ctas::parse(sql).is_none()
+                    && crate::core::rql::declared_partitions::parse_statement(sql).is_none())
+        {
+            let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
+            Box::pin(self.lock_names(&[(name, exclusive)], crate::core::mvcc::owner::current())).await?;
         }
         let Some((mut existing, created)) = targets(self, sql) else {
             return Ok(false);
