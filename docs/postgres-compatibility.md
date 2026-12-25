@@ -508,6 +508,9 @@ statement starts. A bare `user` is left as a column name: a table here may
 have a column created as `user`, and reading the session's user in its place
 would be a wrong answer. Statements that store an expression for later
 (`DEFAULT current_user`, a view's or a function's body) keep it unevaluated.
+`pg_blocking_pids(pid)` names the sessions that hold or are before `pid` in the
+queue for the table lock, the row or the advisory lock it waits for (a row's
+wait is told of once it has lasted `deadlock_timeout`).
 A native-protocol statement that names one runs through the same path, in its
 connection's session, so `SELECT current_database()` answers there too.
 

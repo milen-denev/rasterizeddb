@@ -914,6 +914,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "now",
             "pg_backend_pid",
             // rewrite_values
+            "pg_blocking_pids",
             "inet_client_",
             "pg_is_in_recovery",
             "_wal_",
@@ -930,7 +931,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
 /// What [`rewrite_values`] looks for before it reads a statement.
 const VALUE_WORDS: &[&str] = &[
     "current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role", "_wal_", "txid_current",
-    "inet_client_",
+    "inet_client_", "pg_blocking_pids",
 ];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
@@ -1632,7 +1633,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
             (
                 "current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting" | "pg_current_wal_lsn"
                 | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port",
+                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port" | "pg_blocking_pids",
                 true,
             ) => {
                 let open = j + gap;
@@ -1644,6 +1645,12 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                 let value = match word.as_str() {
                     "current_database" if args.is_empty() => Some(literal(session.database)),
                     "pg_backend_pid" if args.is_empty() => Some(session.backend_pid.to_string()),
+                    "pg_blocking_pids" if !args.is_empty() => {
+                        // (What it asks about may be `pg_backend_pid()`.)
+                        let asked = format!("SELECT 0 + ({args})");
+                        let asked = rewrite_values(&asked, session)?.unwrap_or(asked);
+                        Some(blocking_pids(asked.trim_start_matches("SELECT "), session))
+                    }
                     "inet_client_addr" if args.is_empty() => Some(match crate::core::cancel::client_of(session.backend_pid) {
                         // (Not `::inet`, which a text column's default drops.)
                         Some((ip, _)) => format!("CAST('{ip}' AS inet)"),
@@ -1781,6 +1788,48 @@ pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// `pg_blocking_pids(asked)` as things stand: whom each waiting session waits
+/// for, for a table, a row or an advisory lock. As in `pg_locks`, a superuser
+/// is told of every database's.
+fn blocking_pids(asked: &str, session: &Session) -> String {
+    let mut waits: std::collections::BTreeMap<i32, std::collections::BTreeSet<i32>> = Default::default();
+    let sessions = crate::core::cancel::lock_owners();
+    let databases = crate::core::database::catalog::served().map(|c| c.all()).unwrap_or_default();
+    let here = |name: &str| session.superuser || name == session.database;
+    for db in databases.iter().filter(|d| here(&d.name)) {
+        let pid = |tx: u64| sessions.iter().find(|(_, name, acts_for)| *name == db.name && acts_for.contains(&tx)).map(|s| s.0);
+        let locks = db.row_locks.table_locks();
+        let tables = locks.listed().into_iter().filter(|l| !l.granted).flat_map(|l| {
+            let blockers = locks.blockers(l.owner);
+            blockers.into_iter().map(move |by| (l.owner.id(), by.id()))
+        });
+        let rows = db.row_locks.listed_waits().into_iter().flat_map(|(waiter, by)| by.into_iter().map(move |by| (waiter, by)));
+        for (waiter, by) in tables.chain(rows) {
+            if let (Some(waiter), Some(by)) = (pid(waiter), pid(by))
+                && waiter != by
+            {
+                waits.entry(waiter).or_default().insert(by);
+            }
+        }
+    }
+    let advisory = crate::pgwire::advisory::listed();
+    for waiter in advisory.iter().filter(|l| !l.granted) {
+        let known = session.superuser || databases.iter().any(|d| d.id == waiter.database && here(&d.name));
+        let same = |l: &&crate::pgwire::advisory::Listed| l.granted && (l.database, l.pair, l.key) == (waiter.database, waiter.pair, waiter.key);
+        if known {
+            waits.entry(waiter.pid).or_default().extend(advisory.iter().filter(same).map(|l| l.pid).filter(|pid| *pid != waiter.pid));
+        }
+    }
+    if waits.is_empty() {
+        return "'{}'::integer[]".to_string();
+    }
+    let when = |(waiter, by): (&i32, &std::collections::BTreeSet<i32>)| {
+        let by: Vec<String> = by.iter().map(i32::to_string).collect();
+        format!(" WHEN {waiter} THEN '{{{}}}'::integer[]", by.join(","))
+    };
+    format!("(CASE {asked}{} ELSE '{{}}'::integer[] END)", waits.iter().map(when).collect::<String>())
 }
 
 /// Where the change stream stands, as `X/Y`: where customers share the
