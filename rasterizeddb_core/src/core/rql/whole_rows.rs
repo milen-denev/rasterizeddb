@@ -495,15 +495,22 @@ impl<'a> Reader<'a> {
 
     fn query_columns_now(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
         let main = if self.is(lo, "MERGE") { lo } else { self.main(lo, hi)?.1 };
+        // The branches of a set operation agree on a type that no one of them
+        // tells.
+        let of_one = self.find(main, hi, &["UNION", "INTERSECT", "EXCEPT"]).is_none();
         if self.paren(main) {
-            return self.query_columns(main + 1, self.t[main].mate);
+            let mut columns = self.query_columns(main + 1, self.t[main].mate)?;
+            if !of_one {
+                columns.iter_mut().for_each(|c| c.ty = None);
+            }
+            return Some(columns);
         }
         if self.is(main, "VALUES") {
             if !self.paren(main + 1) {
                 return None;
             }
             let width = self.split(main + 2, self.t[main + 1].mate).len();
-            let types = if self.fields { self.values_types(main + 1, width) } else { vec![None; width] };
+            let types = if self.fields && of_one { self.values_types(main + 1, width) } else { vec![None; width] };
             let column = |(n, ty): (usize, Option<String>)| Column { ty, ..Column::new(&format!("column{}", n + 1), false) };
             return Some(types.into_iter().enumerate().map(column).collect());
         }
@@ -520,9 +527,6 @@ impl<'a> Reader<'a> {
             true => self.merged(main)?,
             false => self.relations(lo, hi, from)?,
         };
-        // The branches of a set operation agree on a type that no one of them
-        // tells.
-        let of_one = self.find(main, hi, &["UNION", "INTERSECT", "EXCEPT"]).is_none();
         let mut out: Vec<Column> = Vec::new();
         let mut unnamed = 0;
         for (l, h) in self.split(from, to) {
