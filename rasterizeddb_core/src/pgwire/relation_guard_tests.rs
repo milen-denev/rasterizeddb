@@ -1538,3 +1538,57 @@ async fn a_select_into_inside_another_statement_is_a_create_table_as() {
     act_as(&mut s, None);
     refused(&db, &mut s, "SELECT * FROM no").await;
 }
+
+/// A materialized view is made and refreshed by a role that reads through a
+/// view or by some of the columns, and a view is made of one. What its views
+/// read is lent to that query, and to nothing the role runs next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_materialized_view_is_made_and_refreshed_of_what_the_role_may_read() {
+    let (db, mut s) = with_narrow_reads().await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE VIEW top AS SELECT id, (SELECT max(a) FROM base) AS m FROM base").await;
+    ok(&db, &mut s, "GRANT SELECT ON top TO worker").await;
+    act_as(&mut s, Some("worker"));
+    let queries = [
+        "SELECT * FROM bv",
+        "SELECT id, a FROM cg",
+        "SELECT id, a FROM pr",
+        "SELECT id AS x, a + 1 AS y FROM cg",
+        "SELECT v.id, c.a FROM bv v JOIN cg c ON c.id = v.id",
+        "WITH q AS (SELECT * FROM bv) SELECT * FROM q",
+        "SELECT * FROM top",
+    ];
+    for (n, query) in queries.iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW m{n} AS {query}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM m{n}")).await, 2, "{query}");
+        refused(&db, &mut s, "SELECT * FROM base").await;
+        // (An INSERT does not read a WITH of its derived table: anyone's
+        // REFRESH of such a view fails.)
+        if query.starts_with("WITH") {
+            continue;
+        }
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW m{n}")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM m{n}")).await, 2, "{query}");
+    }
+    ok(&db, &mut s, "CREATE VIEW over AS SELECT * FROM top").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM over").await, 2);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW mb (p, q) AS SELECT * FROM bv").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW mb").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(ok(&db, &mut s, "SELECT p, q FROM mb").await, 2);
+    for query in ["SELECT * FROM base", "SELECT v.id FROM bv v JOIN base b ON b.id = v.id", "SELECT secret FROM cg", "SELECT * FROM pr"] {
+        let e = refused(&db, &mut s, &format!("CREATE MATERIALIZED VIEW no AS {query}")).await;
+        assert!(e.contains("42501"), "{query}: {e}");
+    }
+    // The view's rows stay as they were once its owner may read them no more.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON bv FROM worker").await;
+    ok(&db, &mut s, "REVOKE SELECT (a) ON cg FROM worker").await;
+    act_as(&mut s, Some("worker"));
+    for name in ["m0", "m1"] {
+        let e = refused(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {name}")).await;
+        assert!(e.contains("42501"), "{name}: {e}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2);
+    }
+}

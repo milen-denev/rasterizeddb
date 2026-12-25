@@ -399,7 +399,14 @@ where
                 }
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
-            match run_for_view_described(database, state, &probe).await? {
+            // The query was asked for; `expanded` names what its views read.
+            // (That of a view as one that is not run.)
+            if kind != ViewKind::View || Box::pin(privilege_statements::check(database, state, &query)).await.is_none() {
+                state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+            }
+            let probed = run_for_view_described(database, state, &probe).await;
+            state.asked_rights = None;
+            match probed? {
                 Ok(columns) if !columns.is_empty() => columns,
                 Ok(_) => {
                     return fail_statement(
@@ -506,8 +513,13 @@ where
             if with_data { "" } else { " WITH NO DATA" }
         );
         // The client's query, held to its role: its rows are what the view
-        // keeps, for everyone who may read it.
-        match run_ddl_as_caller(database, state, &ctas).await? {
+        // keeps, for everyone who may read it. It was asked for above, before
+        // its views were written out.
+        state.asked_rights = state.rights.as_ref().map(|rights| rights.asked());
+        let ran = run_ddl_as_caller(database, state, &ctas).await;
+        // (One that did not come to run has not taken it.)
+        state.asked_rights = None;
+        match ran? {
             Ok(tag) => tag,
             Err(e) => return report_run_failure(state, stream, &e).await,
         }
@@ -712,15 +724,28 @@ where
         Ok(before) => (None, before),
         Err((_, message)) => (Some(message), None),
     };
-    if failure.is_none()
-        && with_data
-        && let Some((_, message)) = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await
-    {
-        failure = Some(message);
+    // Its query is asked for by itself, as when the view was made: under the
+    // `SELECT *` it is stored by, a right to some columns was none.
+    let around = state.begin_rights();
+    if failure.is_none() && with_data {
+        let mut refusal = Box::pin(privilege_statements::check(database, state, &view.definition)).await;
+        if refusal.is_none() {
+            refusal = Box::pin(privilege_statements::called_reads_refusal(database, state, &view.definition)).await;
+        }
+        failure = refusal.map(|(_, message)| message);
     }
+    let mut asked = state.rights.as_ref().map(|rights| {
+        rights.note(&name, crate::core::rights::INSERT);
+        rights.asked()
+    });
+    state.rights = around;
     let mut ran = Ok(Ok(String::new()));
-    for sql in statements.iter().filter(|_| failure.is_none()) {
+    for (n, sql) in statements.iter().enumerate().filter(|_| failure.is_none()) {
+        if n > 0 {
+            state.asked_rights = asked.take();
+        }
         ran = run_as_caller(database, state, sql).await;
+        state.asked_rights = None;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }

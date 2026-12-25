@@ -142,7 +142,7 @@ struct Lent {
     whole: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Noted {
     relations: SmallVec<[(Box<str>, u8); 4]>,
     policies: Policies,
@@ -159,6 +159,9 @@ pub(crate) struct Rights {
     role: String,
     /// What the session names its temporary tables by.
     temp_session: u64,
+    /// The checks were made of the statement's query before the views in it
+    /// were written out ([`Rights::asked`]).
+    asked: bool,
     noted: parking_lot::Mutex<Noted>,
 }
 
@@ -169,8 +172,26 @@ impl Rights {
         StdArc::new(Rights {
             role: role.to_string(),
             temp_session,
+            asked: false,
             noted: Default::default(),
         })
+    }
+
+    /// What is noted here, for a statement the engine makes of the query that
+    /// was asked for: its text may name what the role may not read by itself
+    /// (what a view reads), and is not asked for again.
+    pub(crate) fn asked(&self) -> StdArc<Rights> {
+        StdArc::new(Rights {
+            role: self.role.clone(),
+            temp_session: self.temp_session,
+            asked: true,
+            noted: parking_lot::Mutex::new(self.noted.lock().clone()),
+        })
+    }
+
+    /// Whether the statement's text was asked for already ([`Rights::asked`]).
+    pub(crate) fn is_asked(&self) -> bool {
+        self.asked
     }
 
     pub(crate) fn is_of(&self, role: &str) -> bool {

@@ -3878,6 +3878,10 @@ struct SessionState {
     /// with it, being asked before it is set up to run.
     rights: Option<StdArc<crate::core::rights::Rights>>,
     learned_rights: Option<StdArc<crate::core::rights::Rights>>,
+    /// What was allowed of the query the next statement is made of, by the
+    /// one that makes it (`Rights::asked`: a materialized view's rows). Taken
+    /// by that statement, and by no other.
+    asked_rights: Option<StdArc<crate::core::rights::Rights>>,
     /// Set while a prepared write is watched: what the statement path hands
     /// the executor (`learned_write::Capture`).
     write_capture: Option<learned_write::Capture>,
@@ -4386,6 +4390,7 @@ impl SessionState {
             learned_write: None,
             rights: None,
             learned_rights: None,
+            asked_rights: None,
             write_capture: None,
             startup_settings: (None, None, None, None),
             native_capture: false,
@@ -4407,11 +4412,13 @@ impl SessionState {
     fn begin_rights(&mut self) -> Option<StdArc<crate::core::rights::Rights>> {
         use crate::core::rights::{Rights, shadowing};
         let step = !self.role_rights() || self.partition_internal;
+        // (Taken whoever this one is of: it is the next statement's alone.)
+        let asked = self.asked_rights.take();
         let begun = if self.principal.may_administer() && !shadowing() {
             None
         } else {
-            match &self.rights {
-                Some(around) if step && around.is_of(&self.principal.name) => Some(around.clone()),
+            match asked.as_ref().or(self.rights.as_ref().filter(|_| step)) {
+                Some(around) if around.is_of(&self.principal.name) => Some(around.clone()),
                 _ => Some(Rights::of(&self.principal.name, self.temp_session)),
             }
         };
@@ -13634,7 +13641,11 @@ where
     // A non-superuser's privileges on what the statement names, views as
     // views (`rql::privileges`).
     let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
-    if crate::core::rql::views::table_ddl(stmt).is_none()
+    // (But for one made of a query that was asked for as the client wrote
+    // it: its views are written out.)
+    let asked = state.role_rights() && state.rights.as_ref().is_some_and(|rights| rights.is_asked());
+    if !asked
+        && crate::core::rql::views::table_ddl(stmt).is_none()
         && !state.partition_internal
         && let Some((code, message)) =
             privilege_statements::check(database, state, &crate::core::rql::row_version::without_added(stmt, versions_set)).await
@@ -13647,7 +13658,8 @@ where
     // was asked for with that statement, and what it opens is held to the
     // notes of this one. (Not the CREATE, which that statement asked for by
     // the name the client gave. A client's own is `catalog_guards`'.)
-    if state.view_internal
+    if !asked
+        && state.view_internal
         && sequence_role.is_some()
         && !state.partition_internal
         && let Some(made) = crate::core::rql::ctas::parse(stmt)
