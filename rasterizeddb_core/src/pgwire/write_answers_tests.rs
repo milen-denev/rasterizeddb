@@ -1233,15 +1233,170 @@ async fn a_volatile_function_sees_the_rows_written_before() {
     ok(&db, &mut s, "UPDATE k SET a = fv(id)").await;
     assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM k ORDER BY id").await, ["1,10", "2,20"]);
     // Two rows alike, which are to have values of their own.
+    ok(&db, &mut s, "INSERT INTO s VALUES (3, 30)").await;
     ok(&db, &mut s, "INSERT INTO k VALUES (3, 0), (3, 0)").await;
-    assert_eq!(refused(&db, &mut s, "UPDATE k SET a = fv(id)").await.0, "0A000");
+    ok(&db, &mut s, "UPDATE k SET a = fv(id)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM k ORDER BY id").await, ["1,10", "2,20", "3,30", "3,30"]);
+    assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT a) FROM k").await, ["4"]);
     // A key that may be NULL names the rows for as long as none is.
     ok(&db, &mut s, "CREATE TABLE ku (id INT UNIQUE, a FLOAT8)").await;
     ok(&db, &mut s, "INSERT INTO ku VALUES (1, 0), (2, 0)").await;
     ok(&db, &mut s, "UPDATE ku SET a = fv(id)").await;
     assert_eq!(cells(&db, &mut s, "SELECT id, floor(a) FROM ku ORDER BY id").await, ["1,10", "2,20"]);
     ok(&db, &mut s, "INSERT INTO ku VALUES (NULL, 0), (NULL, 0)").await;
-    assert_eq!(refused(&db, &mut s, "UPDATE ku SET a = fv(id)").await.0, "0A000");
+    ok(&db, &mut s, "UPDATE ku SET a = fv(coalesce(id, 3))").await;
+    assert_eq!(cells(&db, &mut s, "SELECT floor(a) FROM ku ORDER BY 1").await, ["10", "20", "30", "30"]);
+    assert_eq!(cells(&db, &mut s, "SELECT count(DISTINCT a) FROM ku").await, ["4"]);
+}
+
+/// Runs each of `cases`: a statement and its rows, or none for one whose rows
+/// are not looked at. The rows are PostgreSQL 18's.
+async fn all_answer(db: &Arc<Database>, s: &mut Session, cases: &[(&str, Option<&[&str]>)]) {
+    for (sql, rows) in cases {
+        match rows {
+            Some(rows) => assert_eq!(cells(db, s, sql).await, *rows, "{sql}"),
+            None => {
+                ok(db, s, sql).await;
+            }
+        }
+    }
+}
+
+/// So does one in the list of an `INSERT … SELECT` and in a `SET`, run or put
+/// into the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volatile_function_in_a_select_list_and_a_set_sees_the_rows_written_before() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE t (id INT PRIMARY KEY, n INT)", None),
+        ("CREATE FUNCTION fs() RETURNS bigint LANGUAGE sql AS 'SELECT coalesce(sum(n), 0) FROM t'", None),
+        ("CREATE FUNCTION fg() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT coalesce(sum(n), 0) FROM t'", None),
+        (
+            "CREATE FUNCTION fpl() RETURNS bigint LANGUAGE plpgsql AS 'DECLARE r bigint; BEGIN SELECT count(*) INTO r FROM t; RETURN r; END'",
+            None,
+        ),
+        ("CREATE FUNCTION fk(i int) RETURNS int LANGUAGE sql AS 'SELECT n FROM t WHERE id = i'", None),
+        ("CREATE TABLE src (id INT PRIMARY KEY, k INT)", None),
+        ("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", None),
+        ("INSERT INTO src VALUES (4, 3), (5, 4), (6, 5)", None),
+        ("INSERT INTO t SELECT id, fs() FROM src ORDER BY id RETURNING id, n", Some(&["4,60", "5,120", "6,240"])),
+        ("INSERT INTO t SELECT s.id + 10 AS id, fk(s.k) + 1 FROM src s WHERE s.id > 4 ORDER BY 1 RETURNING id, n", Some(&["15,61", "16,121"])),
+        ("INSERT INTO t SELECT g, fpl() FROM generate_series(20, 22) g RETURNING id, n", Some(&["20,8", "21,9", "22,10"])),
+        ("INSERT INTO t VALUES (23, fpl()), (24, fpl()) RETURNING n", Some(&["11", "12"])),
+        ("INSERT INTO t SELECT id + 30, fg() FROM src ORDER BY id RETURNING n", Some(&["712", "712", "712"])),
+        ("DELETE FROM t WHERE id > 4", None),
+        ("UPDATE t SET n = fs()", None),
+        ("SELECT id, n FROM t ORDER BY id", Some(&["1,120", "2,230", "3,440", "4,850"])),
+        ("UPDATE t SET n = fg()", None),
+        ("SELECT id, n FROM t ORDER BY id", Some(&["1,1640", "2,1640", "3,1640", "4,1640"])),
+        ("UPDATE t x SET n = fk(x.id - 1) + 1, id = x.id WHERE x.id > 1", None),
+        ("SELECT id, n FROM t ORDER BY id", Some(&["1,1640", "2,1641", "3,1642", "4,1643"])),
+        ("UPDATE t SET n = fpl() + id", None),
+        ("SELECT id, n FROM t ORDER BY id", Some(&["1,5", "2,6", "3,7", "4,8"])),
+    ])
+    .await;
+}
+
+/// And over the partitions of a table and in the parts of a `WITH`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volatile_function_sees_the_rows_of_other_partitions_and_parts() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE p (id INT, n INT) PARTITION BY RANGE (id)", None),
+        ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)", None),
+        ("CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)", None),
+        ("CREATE FUNCTION fp() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM p'", None),
+        ("CREATE FUNCTION fps() RETURNS bigint LANGUAGE sql AS 'SELECT sum(n) FROM p'", None),
+        ("INSERT INTO p VALUES (1, fp()), (11, fp()), (2, fp()), (12, fp()) RETURNING id, n", Some(&["1,0", "11,1", "2,2", "12,3"])),
+        ("INSERT INTO p SELECT g, fp() FROM unnest(ARRAY[3, 13, 4, 14]) g RETURNING id, n", Some(&["3,4", "13,5", "4,6", "14,7"])),
+        ("UPDATE p SET n = fps() + 1", None),
+        (
+            "SELECT id, n FROM p ORDER BY id",
+            Some(&["1,29", "2,58", "3,114", "4,224", "11,442", "12,883", "13,1763", "14,3521"]),
+        ),
+        ("DELETE FROM p WHERE id IN (3, 13, 14) RETURNING id, fp()", Some(&["3,7", "13,6", "14,5"])),
+        ("CREATE TABLE w (id INT PRIMARY KEY, n INT)", None),
+        ("CREATE FUNCTION fw() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM w'", None),
+        (
+            "WITH a AS (INSERT INTO w VALUES (1, fw()), (2, fw()) RETURNING n), b AS (INSERT INTO w VALUES (3, fw()) RETURNING n) \
+             SELECT (SELECT string_agg(n::text, ' ') FROM a), (SELECT n FROM b)",
+            Some(&["0 1,2"]),
+        ),
+        ("WITH a AS (INSERT INTO w VALUES (4, (SELECT count(*) FROM w)), (5, 7) RETURNING n) SELECT * FROM a", Some(&["3", "7"])),
+        ("WITH a AS (UPDATE w SET n = 1 RETURNING id, fw()) SELECT * FROM a ORDER BY id", Some(&["1,5", "2,5", "3,5", "4,5", "5,5"])),
+        ("WITH a AS (INSERT INTO w SELECT g, fw() FROM generate_series(6, 8) g RETURNING n) SELECT * FROM a", Some(&["5", "6", "7"])),
+        ("WITH a AS (DELETE FROM w WHERE id > 6 RETURNING id) INSERT INTO w SELECT id + 10, fw() FROM a RETURNING id, n", None),
+    ])
+    .await;
+}
+
+/// Rows of a table without a key that hold the same values are given different
+/// ones by a query, a function or a trigger, and may exchange theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equal_rows_are_written_one_by_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE nk (a INT, b INT)", None),
+        ("INSERT INTO nk VALUES (1, 0), (1, 0), (2, 0), (3, 0)", None),
+        ("CREATE TABLE u (k INT, c INT)", None),
+        ("INSERT INTO u VALUES (1, 5), (2, 6), (3, 7)", None),
+        ("CREATE FUNCTION cnt() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM nk WHERE b > 0'", None),
+        ("UPDATE nk SET b = (SELECT c + (random() * 0)::int FROM u WHERE k = a)", None),
+        ("SELECT * FROM nk ORDER BY 1, 2", Some(&["1,5", "1,5", "2,6", "3,7"])),
+        ("UPDATE nk SET b = b + 1 WHERE (SELECT c + (random() * 0)::int FROM u WHERE k = a) = 5", None),
+        ("SELECT * FROM nk ORDER BY 1, 2", Some(&["1,6", "1,6", "2,6", "3,7"])),
+        ("UPDATE nk SET b = 0", None),
+        ("UPDATE nk SET b = cnt() + 1", None),
+        ("SELECT b FROM nk ORDER BY 1", Some(&["1", "2", "3", "4"])),
+        ("DELETE FROM nk WHERE (SELECT c + (random() * 0)::int FROM u WHERE k = a) = 7 RETURNING a", Some(&["3"])),
+        ("UPDATE nk SET b = 0", None),
+        ("CREATE SEQUENCE sq", None),
+        ("CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN new.b := nextval(''sq''); RETURN new; END'", None),
+        ("CREATE TRIGGER tg BEFORE UPDATE ON nk FOR EACH ROW EXECUTE FUNCTION trg()", None),
+        ("UPDATE nk SET b = 9 RETURNING b", Some(&["1", "2", "3"])),
+        ("SELECT a, count(DISTINCT b) FROM nk GROUP BY a ORDER BY a", Some(&["1,2", "2,1"])),
+        ("CREATE TABLE ex (a INT, b INT)", None),
+        ("INSERT INTO ex VALUES (1, 2), (2, 1), (2, 1)", None),
+        ("CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'", None),
+        ("CREATE TRIGGER tg BEFORE UPDATE ON ex FOR EACH ROW EXECUTE FUNCTION same()", None),
+        ("UPDATE ex SET a = b, b = a", None),
+        ("SELECT * FROM ex ORDER BY 1, 2", Some(&["1,2", "1,2", "2,1"])),
+    ])
+    .await;
+}
+
+/// A function that writes is run for each row in a `SET` list and in a
+/// `RETURNING` list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_writes_is_run_for_each_row_of_a_write() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE lg (id SERIAL, x INT)", None),
+        ("CREATE FUNCTION wr(i int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO lg (x) VALUES (i); RETURN i * 2; END'", None),
+        ("CREATE FUNCTION ws(i int) RETURNS int LANGUAGE sql AS 'INSERT INTO lg (x) VALUES (i) RETURNING x * 3'", None),
+        ("CREATE TABLE z (id INT PRIMARY KEY, v INT)", None),
+        ("INSERT INTO z VALUES (1, 1), (2, 2), (3, 3)", None),
+        ("UPDATE z SET v = wr(id)", None),
+        ("SELECT * FROM z ORDER BY id", Some(&["1,2", "2,4", "3,6"])),
+        ("UPDATE z SET v = ws(id) + 1 WHERE id < 3 RETURNING id, v", Some(&["1,4", "2,7"])),
+        ("SELECT string_agg(x::text, ' ' ORDER BY id) FROM lg", Some(&["1 2 3 1 2"])),
+        ("UPDATE z SET v = v + 1 WHERE id = 3 RETURNING wr(id) + 1 AS x, v", Some(&["7,7"])),
+        ("INSERT INTO z VALUES (4, 4), (5, 5) RETURNING ws(id)", Some(&["12", "15"])),
+        ("INSERT INTO z SELECT 6, wr(6) RETURNING ws(id), v", Some(&["18,12"])),
+        ("DELETE FROM z WHERE id > 4 RETURNING wr(id), id", Some(&["10,5", "12,6"])),
+        ("INSERT INTO z VALUES (7, wr(7)), (8, wr(8)) RETURNING id, v", Some(&["7,14", "8,16"])),
+        ("UPDATE z SET v = wr(id) WHERE id > 90 RETURNING wr(id)", Some(&[])),
+        ("SELECT string_agg(x::text, ' ' ORDER BY id) FROM lg", Some(&["1 2 3 1 2 3 4 5 6 6 5 6 7 8"])),
+        ("CREATE TABLE znk (a INT, v INT)", None),
+        ("INSERT INTO znk VALUES (1, 1), (1, 1), (2, 2)", None),
+        ("UPDATE znk SET v = wr(a) RETURNING v, ws(a)", Some(&["2,3", "2,3", "4,6"])),
+        ("SELECT count(*) FROM lg", Some(&["20"])),
+    ])
+    .await;
 }
 
 /// `ON CONFLICT DO NOTHING` that meets a row its block's snapshot does not
