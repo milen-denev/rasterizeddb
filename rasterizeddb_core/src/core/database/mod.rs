@@ -3136,6 +3136,12 @@ impl Database {
         if crate::core::ledger_hooks::installed() || self.replication.is_active() {
             return false;
         }
+        // One that writes through statements of its own (`UPDATE … FROM`, a
+        // batch of rows to each): the first of them would log the outcome,
+        // and a crash before the last keep those written until then.
+        if !self.transactions.is_statement_scoped(tx) {
+            return false;
+        }
         // It may still be refused as it ends.
         if crate::core::rql::deferred_constraints::unsettled() {
             return false;

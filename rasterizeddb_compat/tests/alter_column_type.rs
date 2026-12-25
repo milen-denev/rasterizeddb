@@ -166,9 +166,9 @@ async fn keys_checks_indexes_and_a_restart() {
             server = TestServer::start_file_backed(&root_text).await.expect("restart");
         }
     }
-    // 5 went to the row its foreign key refused, and stays used after a
-    // restart, as a sequence's value does.
-    assert_eq!(rows(&c_of(&server).await, "INSERT INTO chi (pid) VALUES (70000) RETURNING id").await, ["6"]);
+    // 5 went to the row its foreign key refused and 6 to the one refused for
+    // its NULL: both stay used after a restart, as a sequence's values do.
+    assert_eq!(rows(&c_of(&server).await, "INSERT INTO chi (pid) VALUES (70000) RETURNING id").await, ["7"]);
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }

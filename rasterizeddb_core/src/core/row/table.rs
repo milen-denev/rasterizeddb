@@ -10113,6 +10113,23 @@ impl<S: StorageIO> Table<S> {
             }
         };
 
+        // A row another transaction is changing ends the statement before any
+        // is written: what was written until then stayed in the transaction,
+        // and an upsert's `UPDATE`, run again in it, passed those rows over
+        // (`executor::HeldUpserts`). No other writer gets in after the scan.
+        for pwo in matches.iter() {
+            if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
+                continue;
+            }
+            if let Err(e) = self.check_write_conflict(&pwo.pointer, written_by) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("{}{}", e, Self::CONFLICT_RETRYABLE),
+                )
+                .into());
+            }
+        }
+
         // A relocation allocates from the id counter even though it hands the
         // row back its own id, so the reservation on disk has to cover it.
         d.ids.ensure_reserved().await;

@@ -179,7 +179,7 @@ async fn an_uncompilable_check_is_refused_at_create_table() {
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
     let e = refused(&pool, "CREATE TABLE u (id INT PRIMARY KEY, x INT CHECK (no_such_fn(x) > 0))").await;
-    assert_eq!(e, "0A000");
+    assert_eq!(e, "42883");
     // Nothing was created.
     assert_eq!(refused(&pool, "SELECT * FROM u").await, "42P01");
 }

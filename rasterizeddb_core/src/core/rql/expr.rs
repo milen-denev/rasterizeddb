@@ -8221,6 +8221,23 @@ pub(crate) fn eval_aggregate_argument(expr: &Expr, row: &Row, schema: &[SchemaFi
     eval(expr, row, schema)
 }
 
+/// A product or a quotient of `NUMERIC`s as the float it is cast to: nearest
+/// to what PostgreSQL computes, where the engine's nine places made
+/// `(a / 3.0)::float8` 0.333333333. `None` for any other expression.
+pub(crate) fn computed_as_float(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Option<Value>, String> {
+    if static_type(expr) != DbType::DECIMAL || !numeric_product_or_quotient(expr) {
+        return Ok(None);
+    }
+    Ok(match pg_numeric(expr, row, schema)? {
+        Some(None) => Some(Value::Null),
+        Some(Some(v)) => {
+            let f = v.to_f64();
+            f.is_finite().then(|| Value::Data { bytes: f.to_le_bytes().to_vec(), db_type: DbType::F64 })
+        }
+        None => None,
+    })
+}
+
 pub(crate) fn eval_into(expr: &Expr, row: &Row, schema: &[SchemaField], target: &SchemaField) -> Result<Value, String> {
     // A `timestamp` (without time zone) value written into a text column: its
     // text with no offset (`from_engine_scale` renders a `timestamptz`'s).
@@ -8254,6 +8271,11 @@ pub(crate) fn eval_into(expr: &Expr, row: &Row, schema: &[SchemaField], target: 
     // is `jsonb ||`, and a single literal is read as a document.)
     if target.db_type == DbType::JSONB && matches!(expr, Expr::Concat(..)) && static_type(expr) == DbType::STRING {
         return Err(format!("column \"{}\" is of type jsonb but expression is of type text", target.name));
+    }
+    if matches!(target.db_type, DbType::F64 | DbType::F32)
+        && let Some(value) = computed_as_float(expr, row, schema)?
+    {
+        return from_engine_scale(value, target);
     }
     if target.db_type == DbType::DECIMAL {
         // PostgreSQL's value, as its operators compute it — a quotient rounded
@@ -11882,6 +11904,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         Some(v) => Value::Data { bytes: v.to_text().into_bytes(), db_type: DbType::STRING },
                     });
                 }
+            }
+            if matches!(target, DbType::F64 | DbType::F32)
+                && let Some(value) = computed_as_float(inner, row, schema)?
+            {
+                return cast(value, target);
             }
             let value = eval(inner, row, schema)?;
             let zone = crate::core::session_zone::current();
