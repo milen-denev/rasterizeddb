@@ -2632,7 +2632,7 @@ source) all run now and are no longer gaps. What is still missing:
   function's rows are made before the statement runs and are held in
   memory, at most 64 MB for a call (4 MB where customers share the server).
   Where its arguments read the items before it, it is run once for each
-  different set of them, at most 100000, and its body may not write and may
+  different set of them, however many there are, and its body may not write and may
   not call `random()`, `nextval()` or the like (0A000). In a view the
   arguments are read with the rights and the policies of the view's owner, and
   the body runs as the role that reads the view, as in PostgreSQL.
@@ -2644,19 +2644,20 @@ source) all run now and are no longer gaps. What is still missing:
   `OUT`, `INOUT` or `VARIADIC`; a `LANGUAGE javascript` function has no `OUT`
   or `VARIADIC` ones. Functions of one name are told apart by the number
   and the types of their arguments. A domain counts as its base type, and
-  versions before 1.2.10 do not open a database that has two functions of one
-  name with as many arguments.
+  versions before 1.2.10 do not run two functions of one name with as many
+  arguments, nor open a database in which a view, a policy, a default, a check
+  or a unique index calls one of them.
   A function that cannot be written into the query (a loop, a write, an
   exception handler, a call of itself) and whose argument reads a column is
   run beforehand. One that writes, or calls `random()` or the like, is run
   once for each row, in their order, where its call is a whole item of the
   select list of a `SELECT` or an `INSERT … SELECT` without `DISTINCT`,
-  `OFFSET` or a set operation, for at most 100000 rows of one statement
-  (54000); elsewhere it is refused (0A000). Another is
-  run once for each different set of arguments, at most 100000 (54000), also
+  `OFFSET` or a set operation, and in the `SET` and `RETURNING` of a write to one
+  table; elsewhere it is refused (0A000). Another is
+  run once for each different set of arguments, however many there are, also
   for rows that a `LIMIT` leaves out, so an error it raises for one of those
   is reported. Refused with 0A000: such a call in `MERGE`, `WITH RECURSIVE`,
-  `RETURNING`, `ON CONFLICT` and a `SET` of several columns, and one that does not write in an
+  `ON CONFLICT` and a `SET` of several columns, and one that does not write in an
   `UPDATE`, a `DELETE` or an `INSERT … SELECT` on a node that replicates by
   statements. Calls nest at most 400 deep (54001).
   Missing: `range_agg`, the XML functions,

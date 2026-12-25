@@ -75,10 +75,11 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **SQL cursors**: `DECLARE`, `FETCH` and `MOVE` in every direction, `WITH HOLD`, and `UPDATE` or `DELETE … WHERE CURRENT OF`. `pg_dump --inserts` works through them ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#cursors)).
 - **`RETURNING old.x, new.x`** gives a row as it was and as it is, also from `MERGE`. `MERGE` works on tables without a key, into views, in a `WITH` and with a join as its source.
 - **`RETURNING` takes subqueries**, in every kind of write. They read the tables as they were when the statement began, also where triggers, policies or `INSTEAD OF` triggers take part.
-- **`CHECK` and `FOREIGN KEY` constraints may be `NOT ENFORCED`**, as in PostgreSQL 18: they are listed and dumped, and no row is held to them.
+- **`CHECK` and `FOREIGN KEY` constraints may be `NOT ENFORCED`**, as in PostgreSQL 18: they are listed and dumped, and no row is held to them. `EXCLUDE` constraints may be `DEFERRABLE`.
 - **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
 - **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
 - **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
+- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT` and `UNION`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)`, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
 - **Joins take more**: `USING (id) AS u`, `RIGHT` and `FULL JOIN LATERAL`, a column list over a `*` of several tables. `pg_sleep` works in the select list of a query over rows and waits for each of them.
 - **Assign to elements**: `UPDATE t SET js['k'][0] = …, a[2] = …`. Arrays may start at any index and have slices in every dimension.
 - **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
@@ -94,12 +95,13 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 
 - **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body. An error in a body names the function, the line and the statement (`CONTEXT`).
 - **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. A 1.2.9 server reads such a function's row, but does not run it.
-- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature. A 1.2.9 server refuses to run such functions.
+- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature, and what a view, a policy or a table keeps goes on calling the function it was made with. A 1.2.9 server refuses to run such functions.
 - **Notices of a function reach the client from every run**, also where it is called for each row. A function that raises them is run for each different set of arguments, which is slower than before; take a `RAISE NOTICE` for debugging out of functions that are called for many rows.
 - **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
 - **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
-- **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, at most 100000. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
+- **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, however many there are. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
 - **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
+- **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
 - **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
 - **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
 - **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, as in PostgreSQL, which can be much slower.
@@ -111,6 +113,7 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **A large `COPY … FROM STDIN` into a table without triggers, foreign keys, policies or generated columns is loaded on every core.** `RDB_COPY_LANE=0` turns it off.
 - **A large `INSERT … SELECT` or `CREATE TABLE … AS` into such a table stores its rows many at a time** too (`RDB_INSERT_LANE=0` turns it off), and a large `UPDATE` or `DELETE` writes its rows many at a time (`RDB_WRITE_RUNS=0`).
 - **The rows of `INSERT … SELECT` and of an `INSERT` of many rows are also stored together** in partitioned tables, beside foreign keys and generated columns, and with `RETURNING` or `ON CONFLICT DO NOTHING`. `UPDATE … FROM` and `MERGE` write their rows in batches.
+- **Correlated subqueries that look rows up by a key ask for many at once**, also by text and by keys of several columns.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
 - **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
 - **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
@@ -172,11 +175,21 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 ### Upgrading and going back
 
+- **Make two kinds of unique index again after the update**, with `DROP INDEX` and `CREATE UNIQUE INDEX`. This query lists the unique indexes to look at:
+
+  ```sql
+  SELECT indexname, indexdef FROM pg_indexes
+  WHERE indexdef LIKE 'CREATE UNIQUE INDEX%' AND (indexdef LIKE '%WHERE%' OR indexdef LIKE '%/%');
+  ```
+
+  One is an index over a division whose result is cast to `double precision` or `real`, such as `((a / 7.0)::float8)`: the result is now the nearest value, as in PostgreSQL, and the index has the rounded ones of 1.2.9. The other is an index whose `WHERE` was written with `now()` or a subquery: 1.2.9 kept the value of that moment, which `indexdef` shows, and 1.2.10 refuses such a condition. Write the constant you mean.
+- **A table partitioned by a case-insensitive column goes on working**, but spellings such as `x` and `X` may lie in different partitions, so a unique key of the table does not compare them. Move such a table to another key.
+- **Numbers that an earlier version stored stay as they are**: a column added with a default such as `numeric(40,5) DEFAULT 1.5` shows `1.5` in the rows it had then, and `1.50000` in rows from now on. `UPDATE t SET v = v` stores them again.
 - **End prepared transactions before you update, and before you go back**: `SHOW PREPARED TRANSACTIONS`, then `COMMIT PREPARED` or `ROLLBACK PREPARED`, or `rdb-shard resolve`.
 - **Update gateways and shards one kind after the other**, in either order; with clients that use pipelines, the shards first. Go back in the opposite order, and take new settings out of the gateway's file and stored settings first: a 1.2.9 gateway does not start with them ([docs/gateway.md](docs/gateway.md#gateways-and-shards-of-different-versions)). Run no schema changes in `DO` blocks or functions through a gateway until both kinds are updated: a 1.2.10 shard refuses them from a 1.2.9 gateway, with a route key too (`RDB02`).
 - **Update `rdb-shard` together with the shards**: `backup` and `restore` of an older one do not read a 1.2.10 shard's list of backups.
 - **Update every member of a replicated group before you use what is new or run migrations.** Until then a Raft group refuses many new statements (`0A000`). Replication by statements refuses most schema changes that a 1.2.9 node does not know, but its stream can stop at an `UPDATE` of a column-only table, and such a node reads times without an offset as UTC ([docs/replication.md](docs/replication.md#97-nodes-of-different-releases)).
-- **1.2.9 does not open a data directory that has had** an `EXCLUDE` constraint, `UNIQUE NULLS NOT DISTINCT`, a key on a column-only table, a `time_unit`, a continuous view with `DISTINCT` aggregates, or a partition key of a new type. Nor does a member of a Raft group go back after the first `UPDATE` or `DELETE` of a column-only table.
+- **1.2.9 does not open a data directory that has had** a view, policy, default, check or index that calls one of several functions of a name, an `EXCLUDE` constraint, `UNIQUE NULLS NOT DISTINCT`, a key on a column-only table, a `time_unit`, a continuous view with `DISTINCT` aggregates, or a partition key of a new type. Nor does a member of a Raft group go back after the first `UPDATE` or `DELETE` of a column-only table.
 - **Before you go back to 1.2.9**, ask with `rasterizeddb --data-dir-oldest DIR` which version opens the directory ([docs/zero-downtime.md](docs/zero-downtime.md#going-back-to-an-older-version)). Drop defaults whose function reads a table, and take the settings off functions with `ALTER FUNCTION f(int) RESET ALL`. 1.2.9 fires a trigger that is switched off, and checks a `DEFERRABLE` key at once.
 - **Column-only tables, before you go back**: run `SET CONFIG analytics.delete_marks = off` in the `postgres` database, and then `VACUUM FULL` of each that has changed or deleted rows or was given a column with a `DEFAULT` ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
 
