@@ -7267,8 +7267,10 @@ fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, St
     }
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let parsed = parse_alter_table(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    // (Under the name it is kept by.)
+    let table = database.resolve_key(&parsed.table_name).unwrap_or(parsed.table_name);
     match parsed.action {
-        AlterAction::RenameColumn { from, to } => Some((parsed.table_name, from, to)),
+        AlterAction::RenameColumn { from, to } => Some((table, from, to)),
         _ => None,
     }
 }
@@ -15191,6 +15193,8 @@ where
     let Some(ddl) = crate::core::rql::views::table_ddl(stmt) else {
         return Ok(false);
     };
+    // Its rows in the catalogues below are under the names it is kept by.
+    let ddl = under_kept_names(database, ddl);
     // A table's DDL is its owner's (`rql::privileges`).
     if let Some((code, message)) = privilege_statements::check(database, state, stmt).await {
         fail_statement(state, stream, code, &message).await?;
@@ -15614,6 +15618,8 @@ where
         // A session of the engine's own, before any client's.
         Box::pin(Database::read_kept_names(database)).await;
     }
+    let plain = crate::core::sql_scan::plain_schema_change(stmt);
+    let stmt = plain.as_deref().unwrap_or(stmt);
     let stored = database.stored_names_in(stmt);
     let stmt = stored.as_deref().unwrap_or(stmt);
     let temporary = temp_tables::of_pg_temp(database, state, stmt);
@@ -15683,6 +15689,16 @@ where
     let ungranted = match privilege_statements::may_ungrant(database, stmt) {
         true => Box::pin(privilege_statements::ungranted_by(database, state, stmt)).await,
         false => Vec::new(),
+    };
+    // The table it changes, by the names it is kept under: read now, as it
+    // may be gone afterwards.
+    let ddl = {
+        let text = temp_named.as_deref().unwrap_or(stmt);
+        crate::core::rql::views::table_ddl(text).map(|ddl| {
+            // (A routine's body comes here as written.)
+            let stored = stored_ddl(text);
+            under_kept_names(database, stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl))
+        })
     };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
@@ -15759,11 +15775,8 @@ where
     }
     if ran.is_ok()
         && !state.statement_failed
-        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+        && let Some(ddl) = ddl
     {
-        // (A routine's body comes here as written.)
-        let stored = stored_ddl(temp_named.as_deref().unwrap_or(stmt));
-        let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         // (Before the grants on a renamed column take its new name.)
         if !ungranted.is_empty()
             && let Err(e) = Box::pin(crate::core::rql::privileges::forget_grants(database, &ungranted, state.current_tx())).await
@@ -15848,6 +15861,20 @@ async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: 
 fn stored_ddl(stmt: &str) -> Option<String> {
     crate::core::rql::views::table_ddl(stmt)?;
     crate::core::sql_scan::spaced_identifiers(stmt)
+}
+
+/// `ddl` with the names its tables are kept by: one is found in another case
+/// too.
+fn under_kept_names(database: &Database, ddl: crate::core::rql::views::TableDdl) -> crate::core::rql::views::TableDdl {
+    use crate::core::rql::views::TableDdl;
+    let kept = |name: String| database.resolve_key(&name).unwrap_or(name);
+    match ddl {
+        TableDdl::Drop { names, if_exists, cascade } => {
+            TableDdl::Drop { names: names.into_iter().map(kept).collect(), if_exists, cascade }
+        }
+        TableDdl::Alter { name, rename_to } => TableDdl::Alter { name: kept(name), rename_to },
+        made => made,
+    }
 }
 
 /// A statement's work, in the session as it is.

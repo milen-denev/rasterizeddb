@@ -413,6 +413,8 @@ pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionSta
     if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
         return None;
     }
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     // A temporary table is not the table whose name it hides.
     let renamed = temp_tables::rewrite(&state.temp_tables, sql);
     let sql = renamed.as_deref().unwrap_or(sql);
@@ -442,6 +444,8 @@ pub(super) async fn run_client_statement(
     // What it is is read from its first word, and a `SELECT … INTO t` makes
     // a table.
     let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     let into_table = crate::core::sql_scan::select_into(sql);
     let sql = crate::core::sql_scan::after_leading_comments(into_table.as_deref().unwrap_or(sql));
     let temporary = temp_tables::of_pg_temp(database, state, sql);

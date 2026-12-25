@@ -3679,6 +3679,8 @@ pub(super) async fn ungranted_by(database: &Arc<Database>, state: &SessionState,
     if state.temp_tables.iter().any(|t| t.name == table) {
         return Vec::new();
     }
+    // The name it is kept by: the engine finds a table in another case too.
+    let table = database.resolve_key(&table).unwrap_or(table);
     let dropped: Vec<String> = actions
         .into_iter()
         .filter_map(|a| match a.action {
