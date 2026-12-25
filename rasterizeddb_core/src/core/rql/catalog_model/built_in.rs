@@ -18,6 +18,8 @@ use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_q
 
 const FUNCTIONS: &str = include_str!("../../../pgwire/pg18_functions.txt");
 const OPERATORS: &str = include_str!("../../../pgwire/pg18_operators.txt");
+/// PostgreSQL 18's `pg_cast`, a row a line, in the order of its columns.
+const CASTS: &str = include_str!("../../../pgwire/pg18_casts.txt");
 
 /// What the column of a function's oid is called beside the one of its name:
 /// `__rdb_oid_typinput`. Built only for a statement that asks for the oid, and
@@ -266,6 +268,12 @@ pub(super) fn function_text(oid: i64, what: &str) -> Option<Option<String>> {
         "identity" => Some(function.arguments(false, false)),
         _ => Some(function.arguments(true, false)),
     })
+}
+
+/// The rows of `pg_cast`.
+pub(super) fn cast_rows() -> Vec<Vec<V>> {
+    let of = |field: &str| field.parse().map_or_else(|_| V::T(field.to_string()), V::I);
+    CASTS.lines().map(|line| line.split(' ').map(of).collect()).collect()
 }
 
 /// The rows of `pg_proc` that `model`'s statement needs of the built-in ones.

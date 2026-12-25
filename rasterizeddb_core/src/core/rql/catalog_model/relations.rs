@@ -56,13 +56,6 @@ const EMPTY: &[(&str, Columns)] = &[
         ],
     ),
     (
-        "pg_cast",
-        &[
-            ("oid", I64), ("castsource", I64), ("casttarget", I64), ("castfunc", I64), ("castcontext", STRING),
-            ("castmethod", STRING),
-        ],
-    ),
-    (
         "pg_conversion",
         &[
             ("oid", I64), ("conname", STRING), ("connamespace", I64), ("conowner", I64), ("conforencoding", I32),
@@ -232,6 +225,13 @@ const EMPTY: &[(&str, Columns)] = &[
 /// Relations of `pg_catalog` that list something.
 #[rustfmt::skip]
 const LISTED: &[(&str, Columns)] = &[
+    (
+        "pg_cast",
+        &[
+            ("oid", I64), ("castsource", I64), ("casttarget", I64), ("castfunc", I64), ("castcontext", STRING),
+            ("castmethod", STRING),
+        ],
+    ),
     ("pg_db_role_setting", &[("setdatabase", I64), ("setrole", I64), ("setconfig", ARRAY)]),
     (
         "pg_language",
@@ -553,6 +553,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
     match view {
         "pg_operator" => return Some(built_in::operator_rows(model)),
         "pg_ts_dict" => return Some(dictionary_rows()),
+        "pg_cast" => return Some(built_in::cast_rows()),
         _ => {}
     }
     if EMPTY.iter().any(|(name, _)| *name == view) {
@@ -572,15 +573,24 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             languages
                 .into_iter()
                 .map(|(oid, name, procedural, trusted)| {
+                    // The handlers of a procedural one are named by oids of
+                    // PostgreSQL's that `pg_proc` does not list.
+                    let handler = |its: i64| V::I(if procedural { its } else { 0 });
+                    let validator = match name {
+                        "internal" => 2246,
+                        "c" => 2247,
+                        "sql" => 2248,
+                        _ => 13_646,
+                    };
                     vec![
                         V::I(oid),
                         t(name),
                         V::I(BOOTSTRAP_ROLE),
                         V::B(procedural),
                         V::B(trusted),
-                        V::I(0),
-                        V::I(0),
-                        V::I(0),
+                        handler(13_644),
+                        handler(13_645),
+                        V::I(validator),
                         V::N,
                     ]
                 })

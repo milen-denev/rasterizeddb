@@ -16,11 +16,11 @@ use crate::core::rql::catalog_views::pg_ident;
 const MOST: usize = 4000;
 const MAX_DEPTH: usize = 40;
 
-/// The printed type of the column of a name, with the name as it is stored.
+/// The printed type of the column of a name, with the name as it is printed.
 type Columns<'a> = &'a dyn Fn(&str) -> Option<(String, String)>;
 
 /// `text`, the default of a column of the type `ty`.
-pub(crate) fn default(text: &str, ty: &str) -> Option<String> {
+fn default(text: &str, ty: &str) -> Option<String> {
     let node = read(text, &|_| None)?;
     match &node.kind {
         Kind::Null => None,
@@ -80,8 +80,20 @@ fn over(text: &str, columns: &[Column]) -> Option<String> {
 fn read_over(text: &str, columns: &[Column]) -> Option<Node> {
     read(text, &|name| {
         let column = columns.iter().find(|c| c.name == name)?;
-        Some((column.name.clone(), type_of(column.type_oid)?.to_string()))
+        Some((pg_ident(&column.name), type_of(column.type_oid)?.to_string()))
     })
+}
+
+/// `text`, a check of a domain over the type `base`, printed, and as
+/// [`plain`] prints it.
+pub(crate) fn domain_check(text: &str, base: i64) -> Option<(String, String)> {
+    let value = |name: &str| if name == "value" { Some(("VALUE".to_string(), type_of(base)?.to_string())) } else { None };
+    read(text, &value).map(|node| (node.text, node.plain))
+}
+
+/// [`default`] of a column of the type `oid`.
+pub(crate) fn default_of(text: &str, oid: i64) -> Option<String> {
+    default(text, type_of(oid)?)
 }
 
 /// Prints what the columns of one table default to, and are computed from.
@@ -992,7 +1004,7 @@ impl Parser<'_> {
 
     fn column(&self, name: &str) -> Option<Node> {
         let (name, ty) = (self.columns)(name)?;
-        Some(node(pg_ident(&name), &ty))
+        Some(node(name, &ty))
     }
 
     fn named(&mut self, word: &str) -> Option<Node> {

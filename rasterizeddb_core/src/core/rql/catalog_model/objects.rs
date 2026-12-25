@@ -167,7 +167,8 @@ impl UserTypes {
     /// A domain's default, as [`Self::constant_shown`] prints one.
     pub(crate) fn domain_default(&self, d: &Domain) -> Option<String> {
         let written = d.default.as_ref()?;
-        Some(self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone()))
+        let shown = self.constant_shown(written, user_types::oid_of(&d.name)).unwrap_or_else(|| written.clone());
+        Some(crate::core::rql::pg_spelling::default_of(&shown, self.base_of(d).0).unwrap_or(shown))
     }
 
     /// The default `written` of a column of the type `oid` as PostgreSQL's

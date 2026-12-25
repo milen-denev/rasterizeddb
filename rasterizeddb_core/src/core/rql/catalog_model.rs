@@ -1321,6 +1321,16 @@ impl Model {
         self.domain_checks().map(|(domain, oid, name, expression)| (domain, oid, name.to_string(), Some(expression))).chain(not_null)
     }
 
+    /// The check `expression` of a domain as `pg_get_expr` prints it, and as
+    /// it does for a person to read.
+    fn domain_check_printed(&self, domain: i64, expression: &str) -> (String, String) {
+        let base = self.types.domains.iter().find(|d| crate::core::rql::user_types::oid_of(&d.name) == domain).map_or(0, |d| self.types.base_of(d).0);
+        crate::core::rql::pg_spelling::domain_check(expression, base).unwrap_or_else(|| {
+            let peeled = crate::core::rql::column_default::peel_enclosing_parens(expression);
+            (in_own_parentheses(expression).to_string(), peeled.to_string())
+        })
+    }
+
     /// Whether a domain's check has been tested against the rows stored
     /// before it.
     pub(crate) fn domain_check_is_valid(&self, domain: &str, name: &str) -> bool {
@@ -3406,10 +3416,11 @@ pub fn constraint_definition(oid: i64, plain: bool) -> Option<String> {
     model
         .domain_constraints()
         .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
-        .map(|(domain, _, name, expression)| {
+        .map(|(domain, of, name, expression)| {
             let Some(expression) = expression else { return "NOT NULL".to_string() };
             let not_valid = if model.domain_check_is_valid(domain, &name) { "" } else { " NOT VALID" };
-            format!("CHECK ({}){not_valid}", in_own_parentheses(expression))
+            let (printed, shown) = model.domain_check_printed(of, expression);
+            format!("CHECK ({}){not_valid}", if plain { shown } else { printed })
         })
 }
 
@@ -4674,7 +4685,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(false),
                     V::N,
                     V::N,
-                    expression.map_or(V::N, |e| t(format!("({})", e.trim()))),
+                    expression.map_or(V::N, |e| t(model.domain_check_printed(oid, e).0)),
                     V::N,
                     V::N,
                     V::N,

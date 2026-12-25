@@ -432,3 +432,18 @@ async fn any_of_an_array_in_a_check_needs_no_blank() {
     ])
     .await;
 }
+
+/// What `\dC`, `\dL` and `\dD` of psql 18 read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_casts_languages_and_domains_psql_lists() {
+    agree(&[
+        ("select count(*), count(distinct castfunc) from pg_cast where oid < 16384", &["235,119"]),
+        ("select format_type(castsource, null), format_type(casttarget, null), castcontext, castmethod, p.proname from pg_cast c left join pg_proc p on c.castfunc = p.oid where castsource = 21 or casttarget = 21 order by castsource, casttarget", &["bytea,smallint,e,f,int2", "bigint,smallint,a,f,int2", "smallint,bytea,e,f,bytea", "smallint,bigint,i,f,int8", "smallint,integer,i,f,int4", "smallint,regproc,i,f,int4", "smallint,oid,i,f,int4", "smallint,real,i,f,float4", "smallint,double precision,i,f,float8", "smallint,numeric,i,f,numeric", "smallint,regprocedure,i,f,int4", "smallint,regoper,i,f,int4", "smallint,regoperator,i,f,int4", "smallint,regclass,i,f,int4", "smallint,regtype,i,f,int4", "smallint,regconfig,i,f,int4", "smallint,regdictionary,i,f,int4", "smallint,regnamespace,i,f,int4", "smallint,regrole,i,f,int4", "smallint,regcollation,i,f,int4", "integer,smallint,a,f,int2", "real,smallint,a,f,int2", "double precision,smallint,a,f,int2", "numeric,smallint,a,f,int2", "jsonb,smallint,e,f,int2"]),
+        ("select lanname, lanpltrusted, not lanispl from pg_language where lanplcallfoid <> 0", &["plpgsql,t,f"]),
+        ("create domain dd1 as int default 1+2 check (value > 0)", &[]),
+        ("create domain dd2 as varchar(5) not null check (value<>'x' and length(value)<5)", &[]),
+        ("select conname, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) from pg_constraint where contypid in ('dd1'::regtype, 'dd2'::regtype) and contype = 'c' order by conname", &["dd1_check,CHECK ((VALUE > 0)),CHECK (VALUE > 0)", "dd2_check,CHECK ((((VALUE)::text <> 'x'::text) AND (length((VALUE)::text) < 5))),CHECK (VALUE::text <> 'x'::text AND length(VALUE::text) < 5)"]),
+        ("select typname, typdefault from pg_type where typname in ('dd1', 'dd2') order by typname", &["dd1,(1 + 2)", "dd2,NULL"]),
+    ])
+    .await;
+}
