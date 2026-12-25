@@ -911,8 +911,10 @@ still in the table, so ids deleted from its top came back. How far it may have
 got is now recorded with the table, a block of values ahead: a clean stop
 leaves no gap, a crash one of up to 1024 values (8192 after statements that
 insert many rows). A program that embeds the engine and drops its
-`DatabaseCatalog` without a stop leaves none either, but for hash-partitioned
-tables and `CREATE SEQUENCE` sequences. Ids deleted before the upgrade are not
+`DatabaseCatalog` without a stop leaves none either, inside a tokio runtime or
+after it, but for hash-partitioned tables, `CREATE SEQUENCE` sequences, tables
+in a key/value store or mirrored, a table being written to at that moment, and
+what is not written within 5 seconds. Ids deleted before the upgrade are not
 known. Two differences from PostgreSQL are left: an id written explicitly above the
 counter is passed over after a restart, and a `setval` is on disk with the next
 write to the table or the clean stop, so a crash straight after one forgets it

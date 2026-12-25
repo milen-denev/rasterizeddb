@@ -82,7 +82,7 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
         columns,
         [
             "id|bigint|nextval('items_id_seq'::regclass)|t",
-            "name|character varying(40)|'x'|t",
+            "name|character varying(40)|'x'::character varying|t",
             "price|numeric(10,2)|NULL|f",
             "tags|text[]|NULL|f",
         ]

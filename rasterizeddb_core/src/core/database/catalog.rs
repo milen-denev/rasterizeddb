@@ -189,6 +189,8 @@ pub struct DatabaseCatalog {
     salt_secret: std::sync::OnceLock<[u8; 32]>,
     /// Dropped as a killed process leaves it ([`DatabaseCatalog::leave_as_killed`]).
     killed: AtomicBool,
+    /// The runtime it was opened in, for a drop outside any.
+    runtime: Option<tokio::runtime::Handle>,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
@@ -207,18 +209,27 @@ const AT_DROP: std::time::Duration = std::time::Duration::from_secs(5);
 /// which would give numbers twice.
 impl Drop for DatabaseCatalog {
     fn drop(&mut self) {
-        // A write may start a checkpoint, which needs the runtime.
-        if self._lock.is_none()
-            || *self.killed.get_mut()
-            || std::thread::panicking()
-            || tokio::runtime::Handle::try_current().is_err()
-        {
+        if self._lock.is_none() || *self.killed.get_mut() || std::thread::panicking() {
             return;
         }
         // (Its directory may have been removed before it.)
         if !self.root_path().is_some_and(|root| root.join(LOCK_FILE).exists()) {
             return;
         }
+        // A write may start a checkpoint, which needs a runtime. A program
+        // that calls the engine through `block_on` drops it outside of any:
+        // then the one it was opened in, which may have ended (it takes no
+        // checkpoint then, and the log is replayed at the next open).
+        let _entered = match tokio::runtime::Handle::try_current() {
+            Ok(_) => None,
+            Err(e) => match self.runtime.as_ref().filter(|_| e.is_missing_context()) {
+                Some(runtime) => Some(runtime.enter()),
+                None => {
+                    warn!("the SERIAL counters were not recorded exactly, for there is no runtime: the tables' next ids may leave a gap");
+                    return;
+                }
+            },
+        };
         let until = std::time::Instant::now() + AT_DROP;
         if !self.all().iter().all(|database| database.record_at_drop(until)) {
             warn!("not every SERIAL counter was recorded exactly: some tables' next ids leave a gap");
@@ -364,6 +375,7 @@ impl DatabaseCatalog {
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
             killed: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -424,6 +436,7 @@ impl DatabaseCatalog {
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
             killed: AtomicBool::new(false),
+            runtime: None,
             _lock: None,
         })
     }
@@ -447,6 +460,7 @@ impl DatabaseCatalog {
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
             killed: AtomicBool::new(false),
+            runtime: None,
             _lock: None,
         })
     }

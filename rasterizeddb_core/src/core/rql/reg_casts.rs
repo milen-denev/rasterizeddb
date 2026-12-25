@@ -286,10 +286,10 @@ pub(super) fn type_oid(text: &str) -> i64 {
     text.parse::<i64>().unwrap_or_else(|_| crate::core::rql::catalog_model::type_oid_by_name(bare))
 }
 
-/// Whether `text` is how PostgreSQL writes a type that is none, the oid 0.
+/// Whether `text` is how PostgreSQL writes a type that is none, the oid 0:
+/// `-` or digits alone. It refuses ` 0 ` and `+0`.
 fn no_type(text: &str) -> bool {
-    let text = text.trim();
-    text == "-" || text.parse::<i64>() == Ok(0)
+    text == "-" || (!text.is_empty() && text.bytes().all(|b| b == b'0'))
 }
 
 /// The value of `to_regtype(text)`: the type's name, or its oid.
@@ -2512,6 +2512,12 @@ mod tests {
         );
         // An oid no type has is shown as the number.
         assert_eq!(r("SELECT 99999::regtype").as_deref(), Some("SELECT '99999' AS regtype"));
+        // No type: `-`, but not by a spelling PostgreSQL does not read.
+        assert_eq!(r("SELECT '-'::regtype, '00'::regtype::oid").as_deref(), Some("SELECT '-' AS regtype, 0 AS oid"));
+        for text in ["+0", "-0", " 0 ", " - "] {
+            let sql = format!("SELECT '{text}'::regtype");
+            assert!(rewrite(&sql, &|_| false, &|_| false).is_err(), "{sql}");
+        }
         // An enum: its name shown, its own oid compared.
         assert_eq!(r("SELECT 'mood'::regtype").as_deref(), Some("SELECT 'mood' AS regtype"));
         let oid = crate::core::rql::user_types::oid_of("mood");
