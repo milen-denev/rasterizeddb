@@ -115,6 +115,18 @@ async fn the_reviewed_holes_stay_closed() {
     // --- ledger tables: no conversion, no drop inside retention or under a hold --------
     run(&admin, "CREATE LEDGER TABLE lt (id BIGINT NOT NULL) NO DELETE UNTIL 1 DAY AFTER INSERT").await;
     run(&admin, "INSERT INTO lt (id) VALUES (1)").await;
+    // Its history is its rows: for who may read them.
+    for sql in ["SHOW LEDGER HISTORY lt 1", "SHOW LEDGER RECEIPT lt 1", "SHOW LEDGER lt", "VERIFY LEDGER lt"] {
+        let e = refused(&clerk, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    let verify = lines(&clerk, "VERIFY LEDGER").await;
+    assert!(!verify.iter().any(|l| l.contains("lt: ")), "a table it may not read: {verify:?}");
+    run(&admin, "GRANT SELECT ON lt TO clerk").await;
+    for sql in ["VERIFY LEDGER lt", "VERIFY LEDGER"] {
+        let verify = lines(&clerk, sql).await;
+        assert!(verify.iter().any(|l| l.contains("lt: 1 row(s)")), "{sql}: {verify:?}");
+    }
     let e = refused(&admin, "ALTER TABLE lt PARTITION BY HASH (id) PARTITIONS 4").await;
     assert!(e.contains("0A000"), "converted: {e}");
     let e = refused(&admin, "DROP TABLE lt").await;

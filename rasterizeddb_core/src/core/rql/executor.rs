@@ -13014,7 +13014,9 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     let (role, superuser) = session.clone().unwrap_or_default();
     // The privilege each statement needs, checked before anything is read.
     let needs: Option<&str> = match (verb.as_str(), op.as_str()) {
-        ("VERIFY", _) | ("SHOW", _) => None,
+        // A row's history is its values, and a check counts its rows. The
+        // whole database's is of the tables the role may read, below.
+        ("VERIFY", _) | ("SHOW", _) => (named.is_some() && session.is_some()).then_some("SELECT"),
         ("VAULT", "GET" | "LIST" | "VERSIONS" | "ENCRYPT" | "DECRYPT" | "SIGN" | "VERIFY" | "PUBLIC") => Some("SELECT"),
         ("VAULT", "SET" | "DISABLE" | "ENABLE" | "DELETE" | "RECOVER") => Some("INSERT"),
         _ => Some("OWNER"),
@@ -13036,7 +13038,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     {
         return Err("42501: RELEASE LEGAL HOLD needs a superuser".to_string());
     }
-    let names: Vec<String> = match named {
+    let mut names: Vec<String> = match named {
         Some(n) => vec![database.resolve_key(n).ok_or_else(|| format!("42P01: relation \"{n}\" does not exist"))?],
         None => database
             .relation_names()
@@ -13059,6 +13061,10 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
                 ));
             }
         }
+    }
+    if named.is_none() && matches!(verb.as_str(), "VERIFY" | "SHOW") && session.is_some() && !superuser {
+        let acl = crate::core::rql::privileges::load(database, Some(tx)).await?;
+        names.retain(|name| crate::core::rql::privileges::allows(&acl, &role, name, "SELECT"));
     }
     // Held for the statement: a policy change (holds, retention) is not
     // raced by a write it would refuse, and the rows read are the table's.
