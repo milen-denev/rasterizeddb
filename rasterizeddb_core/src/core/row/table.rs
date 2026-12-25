@@ -10156,6 +10156,32 @@ impl<S: StorageIO> Table<S> {
                 .into());
             }
         }
+        // Each row is marked as being written before it is stamped
+        // (`RowLocks::mark_row_writes`); see the DELETE. Of several, all of
+        // them before the first is written, for the same reason: one that is
+        // locked is waited for and the statement run again. A lone row is
+        // marked with the read it is written by.
+        let marker = self
+            .versions
+            .load_full()
+            .and_then(|m| crate::core::rql::executor::RowMarker::for_table(&self.schema, &m));
+        let marked_ahead = matches.len() > 1;
+        if let Some(marker) = marker.as_ref().filter(|_| marked_ahead) {
+            let marker_fetch = marker.fetch(&self.schema.fields);
+            let mut key_row = Row::default();
+            for pwo in matches.iter().filter(|m| !m.pointer.deleted && among.is_none_or(|among| among(&m.pointer))) {
+                if !marker.needed() {
+                    break;
+                }
+                let marked = match pwo.pointer.fetch_row_reuse_async(&*d.io_rows, &marker_fetch, &mut key_row).await {
+                    Ok(()) => marker.mark(&key_row, written_by),
+                    Err(e) => Err((format!("could not read a row's key to mark it: {}", e), NO_TX)),
+                };
+                if let Err(refusal) = marked {
+                    return Err(Self::locked_row(refusal));
+                }
+            }
+        }
 
         // A relocation allocates from the id counter even though it hands the
         // row back its own id, so the reservation on disk has to cover it.
@@ -10184,12 +10210,6 @@ impl<S: StorageIO> Table<S> {
         let mut own_keys = OwnKeys::default();
         let checks_own_keys = changes_keys;
         let mut row = Row::default();
-        // Each row is marked as being written before it is stamped
-        // (`RowLocks::mark_row_writes`); see the DELETE.
-        let marker = self
-            .versions
-            .load_full()
-            .and_then(|m| crate::core::rql::executor::RowMarker::for_table(&self.schema, &m));
         // Applied only after each batch's commit — see `PendingFilterOp`.
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
         // Every check the assignments can change the answer of, judged
@@ -10269,7 +10289,7 @@ impl<S: StorageIO> Table<S> {
                 return Err(e.into());
             }
 
-            if let Some(marker) = &marker {
+            if let Some(marker) = marker.as_ref().filter(|_| !marked_ahead) {
                 if let Err(refusal) = marker.mark(&row, written_by) {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(Self::locked_row(refusal));
