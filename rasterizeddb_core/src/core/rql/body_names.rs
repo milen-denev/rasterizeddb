@@ -9,8 +9,11 @@ use crate::core::rql::join::{find_keyword, pg_column_name};
 use crate::core::rql::views::quote_ident;
 use crate::core::sql_scan::{is_identifier_byte, split_top_level, starts_with_keyword};
 
+/// What a column is called whose item gives it no name.
+pub(super) const UNNAMED: &str = "?column?";
+
 /// Whether `text` has the word `name`, in any case.
-fn has_word(text: &str, name: &str) -> bool {
+pub(super) fn has_word(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -23,13 +26,23 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
+/// What an item without an alias is called, `own` being what
+/// [`super::outer_columns::select_items`] calls it: that takes `f(a) + 1` for
+/// an `f`.
+pub(super) fn without_alias(own: &str, expression: &str) -> String {
+    let named = pg_column_name(expression);
+    if expression.contains('(') || named == UNNAMED { named } else { own.to_string() }
+}
+
 /// An item of a select list as its own name and its expression.
 fn item(text: &str) -> Option<(String, String)> {
     if text == "*" || text.ends_with(".*") {
         return None;
     }
     match super::outer_columns::select_items(text) {
-        Some(mut items) if items.len() == 1 => items.pop(),
+        Some(mut items) if items.len() == 1 => {
+            items.pop().map(|(own, expression)| if expression == text { (without_alias(&own, text), expression) } else { (own, expression) })
+        }
         Some(_) => None,
         // A cast with no alias.
         None => Some((pg_column_name(text), text.to_string())),
@@ -98,12 +111,29 @@ pub(super) fn one_value(body: &str, name: &str, own: Option<&[String]>) -> Optio
             }
             item(list.trim())?.0
         }
+        None if starts_with_keyword(body, "WITH") || body.starts_with('(') => return unnamed(body, name),
         None => return None,
     };
     if own == name {
         return None;
     }
+    if own == UNNAMED {
+        return unnamed(body, name);
+    }
     Some(format!("SELECT {} AS {} FROM ({body}) AS __rows", quote_ident(&own), quote_ident(name)))
+}
+
+/// `body`, a query of one column that has no name to ask for it by, with that
+/// called `name`. A `SELECT` may sort by another column of that name, so its
+/// own gets one of the engine's first.
+pub(super) fn unnamed(body: &str, name: &str) -> Option<String> {
+    let name = quote_ident(name);
+    if !starts_with_keyword(body, "SELECT") {
+        return Some(format!("SELECT * FROM ({body}) AS __rows({name})"));
+    }
+    let value = "__rdb_value".to_string();
+    let named = in_place(body, std::slice::from_ref(&value))?;
+    Some(format!("SELECT {} AS {name} FROM ({named}) AS __rows", quote_ident(&value)))
 }
 
 #[cfg(test)]
@@ -139,6 +169,12 @@ mod tests {
         let own = ["column1".to_string()];
         assert_eq!(one_value("VALUES (1), (2)", "f", Some(&own)).unwrap(), "SELECT \"column1\" AS \"f\" FROM (VALUES (1), (2)) AS __rows");
         assert_eq!(one_value("VALUES (1), (2)", "f", None), None);
+        // One without a name is not asked for by one.
+        assert_eq!(
+            one_value("SELECT f(a) + 1 FROM t ORDER BY f", "f", None).unwrap(),
+            "SELECT \"__rdb_value\" AS \"f\" FROM (SELECT f(a) + 1 AS \"__rdb_value\" FROM t ORDER BY f) AS __rows"
+        );
+        assert_eq!(one_value("(SELECT 1) UNION ALL (SELECT 2)", "f", None).unwrap(), "SELECT * FROM ((SELECT 1) UNION ALL (SELECT 2)) AS __rows(\"f\")");
         assert_eq!(one_value("SELECT a, b FROM t", "f", None), None);
     }
 }

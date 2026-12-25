@@ -1335,7 +1335,8 @@ pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> 
     if let Some(body) = body
         && let Ok(text) = crate::pgwire::rewrite_statement_text(database, &body)
     {
-        spelled.body = text.into_owned();
+        let first = if routine.temporaries_last() { crate::pgwire::permanent_first(database, &text) } else { None };
+        spelled.body = first.unwrap_or_else(|| text.into_owned());
         spelled.language = "sql".to_string();
     }
     spelled
@@ -2663,13 +2664,18 @@ fn value_named(body: &str, name: &str, own_columns: Option<&[String]>) -> Option
         return super::body_names::one_value(body, name, own_columns);
     };
     let [(own, expression)] = items.as_slice() else { return None };
+    let aliased = crate::core::rql::cte::without_set_quantifier(&body["SELECT".len()..end]).trim().len() != expression.len();
+    let own = &if aliased { own.clone() } else { super::body_names::without_alias(own, expression) };
     if own == name {
         return None;
     }
     // Renamed where it stands, but not where the query reads either name
     // further on: `ORDER BY id` would then sort by the value called `id`.
-    let read = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(&body[end..], name.as_bytes());
-    if pg_column_name(expression) != *own && read(own) || read(name) {
+    let read = |name: &str| super::body_names::has_word(&body[end..], name);
+    if aliased && pg_column_name(expression) != *own && read(own) || read(name) {
+        if own == super::body_names::UNNAMED {
+            return super::body_names::unnamed(body, name);
+        }
         let (own, name) = (crate::core::rql::views::quote_ident(own), crate::core::rql::views::quote_ident(name));
         return Some(format!("SELECT {own} AS {name} FROM ({body}) AS __rows"));
     }
