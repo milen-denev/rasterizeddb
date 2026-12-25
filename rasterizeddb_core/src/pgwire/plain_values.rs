@@ -699,6 +699,10 @@ impl<'a> Reader<'a> {
                 }
             }
             ("nullif", [of, other]) => {
+                // (Its type is the one they are compared at.)
+                if of.ty.is_whole() && other.ty == Ty::Numeric {
+                    return None;
+                }
                 let equal = compare("=", of, other)?;
                 let val = match equal.val {
                     Val::Fails => Val::Fails,
@@ -1000,7 +1004,7 @@ mod tests {
             "", "1 / z", "10 / 0", "ok AND 1 / z > 0", "CASE WHEN ok THEN 1 ELSE 1 / 0 END", "2147483647 + 1", "i +", "i i", "f", "f + 1",
             "s > 'a'", "i = '5'", "s = 5", "i = 5 = ok", "unknown", "now()", "i::float8", "n::numeric(5,1)", "1e3", "E'a'", "'a\\b'",
             "i -- one", "i /* one */", "i ^ 2", "i%-1", "r", "r.b", "found.a", "tg_op", "\"i\"", "i[1]", "a.i", "upper('\u{e9}')",
-            "(SELECT 1)", "ok || 'x'", "NOT i", "CASE WHEN ok THEN 1 ELSE 'x' END", "1.", "$2", "'5'::int4 + ' 5'::int", "i, i",
+            "(SELECT 1)", "ok || 'x'", "nullif(i, 2.5)", "NOT i", "CASE WHEN ok THEN 1 ELSE 'x' END", "1.", "$2", "'5'::int4 + ' 5'::int", "i, i",
         ] {
             assert_eq!(value(&database, text, &vars), None, "{text}");
         }
