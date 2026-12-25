@@ -2727,6 +2727,20 @@ impl Database {
         }
     }
 
+    /// Whether transaction `tx`, which this database's ledger chain names,
+    /// aborted. As recorded on disk: the chain keeps its entries for good,
+    /// and once vacuum had let the outcome be forgotten, which reads as
+    /// committed, VERIFY LEDGER reported the rows of a commit a crash had cut
+    /// off as missing.
+    pub fn chained_tx_aborted(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
+        let outcome = match self.location {
+            Some(_) => self.transactions.recorded_outcome(tx).map_err(|e| e.to_string())?,
+            // In memory nothing else has it, and no crash leaves such entries.
+            None => self.transactions.outcome(tx),
+        };
+        Ok(outcome == crate::core::mvcc::TxOutcome::Aborted)
+    }
+
     /// Whether every ledger table and vault here admits `write`: what a
     /// statement that destroys or replaces the whole database asks first
     /// (`DROP DATABASE` a drop, a branch reset or promotion a rewind). They

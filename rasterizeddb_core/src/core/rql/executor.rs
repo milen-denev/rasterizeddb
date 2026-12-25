@@ -13101,7 +13101,7 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
         role: &role,
         superuser,
         tx,
-        aborted: Some(&|t| database.transactions.outcome(t) == crate::core::mvcc::TxOutcome::Aborted),
+        aborted: Some(&|t| database.chained_tx_aborted(t)),
     };
     let reply = crate::core::ledger_hooks::statement(&database.ledger_store(), request)?;
     for insert in &reply.inserts {
