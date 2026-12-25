@@ -135,3 +135,55 @@ async fn a_table_made_of_a_query_keeps_the_types() {
     ])
     .await;
 }
+
+/// An interval on either side of a date or a timestamp, in the days of its calendar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_frame_of_intervals() {
+    agree(&[
+        ("create table f (id int primary key, ts timestamp, d date, tz timestamptz, g int, iv interval)", &[]),
+        ("insert into f values (1, '2024-01-31 00:00', '2024-01-31', '2024-01-31 00:00+00', 1, '1 day'), (2, '2024-02-05 12:00', '2024-02-05', '2024-02-05 12:00+00', 1, '2 days'), (3, '2024-02-29 00:00', '2024-02-29', '2024-02-29 00:00+00', 2, '3 days'), (4, '2024-02-29 00:00', '2024-03-01', '2024-03-01 00:00+00', 1, null), (5, null, null, null, 2, null)", &[]),
+        ("select id, sum(id) over (order by ts range between interval '7 days' preceding and current row) from f order by id", &["1|1", "2|3", "3|7", "4|7", "5|5"]),
+        ("select id, sum(id) over (order by ts range between '1 month' preceding and '1 day' following) from f order by id", &["1|1", "2|3", "3|10", "4|10", "5|5"]),
+        ("select id, sum(id) over (order by d desc range between '1 month'::interval preceding and current row) from f order by id", &["1|6", "2|9", "3|7", "4|4", "5|5"]),
+        ("select id, count(*) over (partition by g order by tz range interval '30' day preceding) from f order by id", &["1|1", "2|2", "3|1", "4|3", "5|1"]),
+        ("select id, sum(id) over (order by d range between cast('1 day' as interval) following and unbounded following exclude ties) + 1 from f order by id", &["1|15", "2|13", "3|10", "4|6", "5|6"]),
+        ("select id, sum(id) over (order by id range between '1' preceding and current row) from f order by id", &["1|1", "2|3", "3|5", "4|7", "5|9"]),
+        ("select d, sum(count(*)) over (order by d range between interval '5 days' preceding and current row) from f group by d order by d", &["2024-01-31|1", "2024-02-05|2", "2024-02-29|1", "2024-03-01|2", "NULL|1"]),
+        ("select sum(id) over (order by ts range interval '-1 day' preceding) from f", &["!22013"]),
+        ("select sum(id) over (order by ts range 1 preceding) from f", &["!0A000"]),
+        ("select sum(id) over (order by id range interval '1 day' preceding) from f", &["!0A000"]),
+        ("select sum(id) over (order by ts rows interval '1 day' preceding) from f", &["!42804"]),
+        ("select sum(id) over (order by ts range 'x' preceding) from f", &["!22007"]),
+    ])
+    .await;
+}
+
+/// It was written into a derived table of the groups, and so again, without an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aggregate_of_a_window_is_refused() {
+    agree(&[
+        ("create table w (g int, v int)", &[]),
+        ("insert into w values (1, 1), (1, 2), (2, 5)", &[]),
+        ("select sum(v - lag(v) over (order by v)) from w", &["!42803"]),
+        ("select g, max(rank() over (order by g)) from w group by g", &["!42803"]),
+        ("select sum(v) filter (where row_number() over () > 1) from w", &["!42P20"]),
+        ("select max(x) from (select sum(row_number() over ()) x from w) q", &["!42803"]),
+        ("select sum(d) from (select v - lag(v) over (order by v) d from w)", &["4"]),
+        ("select g, sum(sum(v)) over (order by g) from w group by g order by g", &["1|3", "2|8"]),
+    ])
+    .await;
+}
+
+/// PostgreSQL casts it to an interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_of_day_moves_a_timestamp() {
+    agree(&[
+        ("create table m (ts timestamp, tz timestamptz, t time)", &[]),
+        ("insert into m values ('2024-01-01 22:00', '2024-01-01 22:00+00', '03:30')", &[]),
+        ("select ts + t, t + ts, ts - t, tz + t from m", &["2024-01-02 01:30:00|2024-01-02 01:30:00|2024-01-01 18:30:00|2024-01-02 01:30:00+00"]),
+        ("select pg_typeof(ts + t), pg_typeof(t + tz) from m", &["timestamp without time zone|timestamp with time zone"]),
+        ("select t - ts from m", &["!42883"]),
+        ("select sum(t::interval), max(t) from m", &["03:30:00|03:30:00"]),
+    ])
+    .await;
+}
