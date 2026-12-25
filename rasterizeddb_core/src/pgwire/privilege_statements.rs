@@ -1674,7 +1674,7 @@ async fn check_reading(
         } else if privileges::allows(&rows, me, &r.name, privilege) {
             privilege != "SELECT" && reads_asked && {
                 let after = stmt.get(r.span.end..).unwrap_or("");
-                (privilege == "INSERT" && !may_update_on_conflict(&rows, me, &r.name, after))
+                (privilege == "INSERT" && !may_update_on_conflict(database, &rows, me, &r.name, after))
                     || (!privileges::allows(&rows, me, &r.name, "SELECT")
                         && !reads_suffice(database, &rows, tx, me, &r.name, stmt, privilege, own_id.as_deref()).await)
             }
@@ -2166,10 +2166,10 @@ async fn columns_suffice(
         "UPDATE" => set_targets(to_its_end(after)),
         _ => None,
     };
-    if !written.is_some_and(|w| w.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c))) {
+    if !written.is_some_and(|w| w.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c) || keeps_itself(after, c))) {
         return false;
     }
-    if privilege == "INSERT" && reads_asked && !may_update_on_conflict(rows, role, table, after) {
+    if privilege == "INSERT" && reads_asked && !may_update_on_conflict(database, rows, role, table, after) {
         return false;
     }
     if privileges::allows(rows, role, table, "SELECT") {
@@ -2272,11 +2272,98 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
 /// `stmt`, another front end's `INSERT … ON CONFLICT … DO UPDATE`, without the
 /// columns of the key it names and the values of the row it gives (`excluded.c`):
 /// MySQL, whose `ON DUPLICATE KEY UPDATE c = VALUES(c)` this is, takes neither
-/// for a read of the table. `None` for any other statement. One with a query
-/// after the key keeps its values: `excluded` may be a name in it.
+/// for a read of the table. Nor what the time it keeps in a column is set by
+/// ([`kept_times`]), in an UPDATE too. `None` for any other statement. One with
+/// a query after the key keeps its values: `excluded` may be a name in it.
 fn own_row_left_out(stmt: &str) -> Option<String> {
+    if !crate::core::statement_clock::front_end() {
+        return None;
+    }
+    let mut edits: Vec<_> = kept_times(stmt).into_iter().flat_map(|(_, read)| read).map(|span| (span, "NULL".to_string())).collect();
+    edits.extend(proposed_row(stmt).unwrap_or_default());
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(stmt, edits))
+}
+
+/// The columns that the `SET` list of `stmt` gives the value the MySQL front
+/// end gives an `ON UPDATE CURRENT_TIMESTAMP` column no statement assigns
+/// (`mysql::translate::on_update_assignments`), each with where that value
+/// names stored columns: `u = CASE WHEN a IS DISTINCT FROM (new a) [OR …] THEN
+/// CURRENT_TIMESTAMP ELSE u END`, each `a` a column the list assigns. MySQL
+/// sets the column so for an account that has UPDATE on the others alone. What
+/// stands in the parentheses is the statement's own, and is not among them.
+fn kept_times(stmt: &str) -> Vec<(String, Vec<std::ops::Range<usize>>)> {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"current_timestamp") {
+        return Vec::new();
+    }
+    let (toks, spans) = tokens_spanned(stmt);
+    let Some(set) = find_at_depth(&toks, 0..toks.len(), |i| is_kw(&toks[i], "SET")) else { return Vec::new() };
+    let Some(assigned) = spans.get(set).and_then(|s| stmt.get(s.end..)).and_then(listed_targets) else { return Vec::new() };
+    (set + 1..toks.len()).filter_map(|at| kept_time(&toks, &spans, at, &assigned)).collect()
+}
+
+/// [`kept_times`] of the assignment whose column is the word at `at`.
+fn kept_time(
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    at: usize,
+    assigned: &[String],
+) -> Option<(String, Vec<std::ops::Range<usize>>)> {
+    use crate::core::rql::lock_set::{Tok, column_key, find_at_depth, is_kw, word_text};
+    let words = |i: usize, words: &[&str]| words.iter().enumerate().all(|(n, w)| toks.get(i + n).is_some_and(|t| is_kw(t, w)));
+    if toks.get(at + 1) != Some(&Tok::Punct('=')) || !words(at + 2, &["CASE", "WHEN"]) {
+        return None;
+    }
+    let Some(Tok::Word { text, quoted }) = toks.get(at) else { return None };
+    let own = column_key(text, *quoted);
+    // A column, qualified or not: its name, where it stands, what follows.
+    let column = |i: usize| -> Option<(String, std::ops::Range<usize>, usize)> {
+        let name = if toks.get(i + 1) == Some(&Tok::Punct('.')) { i + 2 } else { i };
+        let Some(Tok::Word { text, quoted }) = toks.get(name) else { return None };
+        let written = word_text(text, *quoted);
+        let base = crate::core::rql::collation::companion_of(&written).map_or(written.clone(), |(base, _)| base.to_string());
+        Some((base, spans.get(i)?.start..spans.get(name)?.end, name + 1))
+    };
+    let mut read = Vec::new();
+    let mut i = at + 4;
+    loop {
+        let (compared, span, next) = column(i)?;
+        if compared.eq_ignore_ascii_case(&own) || !assigned.iter().any(|c| c.eq_ignore_ascii_case(&compared)) {
+            return None;
+        }
+        if !words(next, &["IS", "DISTINCT", "FROM"]) || toks.get(next + 3) != Some(&Tok::Punct('(')) {
+            return None;
+        }
+        read.push(span);
+        // The word after its parenthesis.
+        i = find_at_depth(toks, next + 3..toks.len(), |_| true)?;
+        if !words(i, &["OR"]) {
+            break;
+        }
+        i += 1;
+    }
+    if !words(i, &["THEN", "CURRENT_TIMESTAMP", "ELSE"]) {
+        return None;
+    }
+    let (kept, span, next) = column(i + 3)?;
+    if !kept.eq_ignore_ascii_case(&own) || !words(next, &["END"]) {
+        return None;
+    }
+    read.push(span);
+    Some((own, read))
+}
+
+/// Whether `column`, which the `SET` list of `stmt` assigns, is another front
+/// end's to set and not its client's ([`kept_times`]): no right on it is asked.
+fn keeps_itself(stmt: &str, column: &str) -> bool {
+    crate::core::statement_clock::front_end() && kept_times(stmt).iter().any(|(kept, _)| kept == column)
+}
+
+/// The edits that leave out the row an `INSERT … ON CONFLICT … DO UPDATE`
+/// proposes ([`own_row_left_out`]).
+fn proposed_row(stmt: &str) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     use crate::core::rql::lock_set::{Tok, is_kw, past_parens, tokens_spanned};
-    if !crate::core::statement_clock::front_end() || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"conflict") {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"conflict") {
         return None;
     }
     let (toks, spans) = tokens_spanned(stmt);
@@ -2303,7 +2390,7 @@ fn own_row_left_out(stmt: &str) -> Option<String> {
             }
         }
     }
-    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(stmt, edits))
+    Some(edits)
 }
 
 /// The columns the `ON CONFLICT … DO UPDATE` of an INSERT sets, `after` being
@@ -2323,15 +2410,25 @@ fn set_on_conflict(after: &str) -> Option<Option<Vec<String>>> {
 
 /// Whether `role` may do what an `ON CONFLICT … DO UPDATE` in the INSERT
 /// into `table`, followed by `after`, does to a row that is there: UPDATE on
-/// the table, or on each column it sets where those can be read.
-fn may_update_on_conflict(rows: &[AclRow], role: &str, table: &str, after: &str) -> bool {
+/// the table, or on each column it sets where those can be read. MySQL's
+/// REPLACE, which sets every column of that row, takes it away and puts another
+/// in its place: it asks for DELETE there.
+fn may_update_on_conflict(database: &Database, rows: &[AclRow], role: &str, table: &str, after: &str) -> bool {
     let Some(targets) = set_on_conflict(after) else {
         return true;
     };
     privileges::allows(rows, role, table, "UPDATE")
         || targets.is_some_and(|targets| {
             let granted = privileges::granted_columns(rows, role, table, "UPDATE");
-            targets.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c))
+            let replaces = || {
+                crate::core::statement_clock::front_end()
+                    && privileges::allows(rows, role, table, "DELETE")
+                    && database.schema_view(table).is_some_and(|view| {
+                        let fields = crate::core::rql::nullable::visible_fields(&view.schema().fields);
+                        fields.iter().all(|f| targets.contains(&f.name))
+                    })
+            };
+            targets.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c) || keeps_itself(after, c)) || replaces()
         })
 }
 
@@ -3414,6 +3511,49 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     for d in defaults {
         let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: d.grantable };
         let _ = privileges::put(database, &row, tx).await;
+    }
+}
+
+#[cfg(test)]
+mod kept_time_tests {
+    use super::kept_times;
+
+    /// What the MySQL front end writes for an ON UPDATE CURRENT_TIMESTAMP
+    /// column names no column of the client's; the client's own values do.
+    #[test]
+    fn the_time_a_front_end_keeps_is_no_read() {
+        let kept = "CASE WHEN v IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE u END";
+        let cases: &[(String, &[&str])] = &[
+            (format!("UPDATE sec SET v = 1, u = {kept}"), &["v", "u"]),
+            (format!("UPDATE sec SET v = 1, u = {kept} WHERE id = 3"), &["v", "u"]),
+            ("UPDATE sec SET v = id + 1, u = CASE WHEN v IS DISTINCT FROM (id + 1) THEN CURRENT_TIMESTAMP ELSE u END".into(), &["v", "u"]),
+            (
+                "UPDATE sec SET v = 1, id = 2, u = CASE WHEN \"v\" IS DISTINCT FROM ((1)) OR \"id\" IS DISTINCT FROM (2) \
+                 THEN CURRENT_TIMESTAMP ELSE \"u\" END"
+                    .into(),
+                &["\"v\"", "\"id\"", "\"u\""],
+            ),
+            (
+                "INSERT INTO sec (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 1, \
+                 u = CASE WHEN \"sec\".\"v\" IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE \"sec\".\"u\" END"
+                    .into(),
+                &["\"sec\".\"v\"", "\"sec\".\"u\""],
+            ),
+        ];
+        for (sql, read) in cases {
+            let found = kept_times(sql);
+            let [(column, spans)] = found.as_slice() else { panic!("{sql}: {found:?}") };
+            assert_eq!(column, "u", "{sql}");
+            assert_eq!(spans.iter().map(|s| &sql[s.clone()]).collect::<Vec<_>>(), *read, "{sql}");
+        }
+        // Not that value: a column that is not assigned, more in it.
+        for sql in [
+            "UPDATE sec SET v = 1, u = CASE WHEN id IS DISTINCT FROM (1) THEN CURRENT_TIMESTAMP ELSE u END",
+            "UPDATE sec SET v = 1, u = CASE WHEN v IS DISTINCT FROM (1) THEN id ELSE u END",
+            "UPDATE sec SET v = 1, u = CURRENT_TIMESTAMP",
+        ] {
+            assert!(kept_times(sql).is_empty(), "{sql}");
+        }
     }
 }
 
