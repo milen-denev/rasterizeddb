@@ -1734,12 +1734,17 @@ impl RowPointer {
     ///
     /// Off with `RDB_FILL_AHEAD=0`.
     pub(crate) async fn fill_extent<S: StorageIO>(io: &S, txn: u64, position: u64, stored: &[u8]) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0")) {
+        if Self::fills_ahead() {
             let _ = io.write_data_txn_ahead(txn, position, stored).await;
         } else {
             let _ = io.write_data_txn(txn, position, stored).await;
         }
+    }
+
+    /// Whether [`Self::fill_extent`] writes before its log record is durable.
+    pub(crate) fn fills_ahead() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0"))
     }
 
     /// [`Self::save_at_in_txn`] through `StorageIO::write_data_txn_ahead`.
@@ -3625,7 +3630,7 @@ pub(crate) mod write_park {
         park
     }
 
-    pub(super) async fn reached(free_space: &FreeSpace) {
+    pub(crate) async fn reached(free_space: &FreeSpace) {
         let park = {
             let mut armed = PARK.lock();
             match armed.as_ref() {

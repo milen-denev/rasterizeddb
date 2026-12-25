@@ -9160,6 +9160,8 @@ impl<S: StorageIO> Table<S> {
         // Applied only after each batch's commit — see `PendingFilterOp`.
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
+        // Many rows are stamped a run at a time (`table_rewrites`).
+        let mut stamps = rewrites::in_runs(matches.len(), deleted_by).then(rewrites::Stamps::default);
         // What the statement holds while it writes, on its account.
         let MatchedPointers { chunks, mut held } = matches;
         let versioned = deleted_by != NO_TX && deleted_by != FROZEN_TX;
@@ -9262,9 +9264,11 @@ impl<S: StorageIO> Table<S> {
                 _ => None,
             };
 
-            if let Err(e) = pointer
-                .delete(d.io_pointers.clone(), record_pos, Some(txn), deleted_by)
-                .await
+            let taken = stamps.as_mut().is_some_and(|run| run.take(&mut pointer, record_pos, deleted_by));
+            if !taken
+                && let Err(e) = pointer
+                    .delete(d.io_pointers.clone(), record_pos, Some(txn), deleted_by)
+                    .await
             {
                 error!("Failed to delete row pointer {:?}: {}", pointer, e);
                 d.io_pointers.abort_txn(txn).await;
@@ -9328,13 +9332,20 @@ impl<S: StorageIO> Table<S> {
             // millions of rows would grow the log without bound — the same
             // reason UPDATE breaks its own. Batching costs the statement its
             // all-or-nothing property, which is the price of a reclaimable log.
-            if crate::core::wal::should_break_transaction(&*d.io_pointers) {
+            if let Some(run) = stamps.as_mut().filter(|run| run.is_full()) {
+                run.write(&*d.io_pointers, txn).await;
+            }
+            // (Asked once a run, of all its rows.)
+            if stamps.as_ref().is_none_or(|run| run.is_empty()) && crate::core::wal::should_break_transaction(&*d.io_pointers) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
                 txn = d.io_pointers.begin_txn();
             }
         }
 
+        if let Some(run) = stamps.as_mut() {
+            run.write(&*d.io_pointers, txn).await;
+        }
         // End the statement transaction: this is the single flush the whole
         // DELETE pays, and the point at which its tombstones become durable.
         //
@@ -10026,10 +10037,8 @@ impl<S: StorageIO> Table<S> {
         // deleted; an insert's check now samples again when it meets a
         // version deleted that way (`Supersessions`). The write lock above,
         // held exclusively, still keeps every other writer of these rows out.
-        let changes_keys = self.has_unique && {
-            let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
-            self.assigns_unique(&assigned)
-        };
+        let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
+        let changes_keys = self.has_unique && self.assigns_unique(&assigned);
         // The check notices only a version that keeps its deleter in `xmax`
         // until it is retired. A write outside a transaction (no manager,
         // `NO_TX`) or a frozen one marks the old version deleted outright,
@@ -10109,7 +10118,18 @@ impl<S: StorageIO> Table<S> {
         let count = matches.len();
         let undone = versioned && (may_fail_after_write || (collect.is_some() && count > COLLECTED_AT_MOST));
         let many = versioned && (undone || count > OVERWRITTEN_AT_MOST);
+        // Whether any row may be written over where it stands.
+        let may_overwrite = !(versioned && (many || may_fail_after_write));
         let maintained = (count > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
+        // Not where a key is checked against the rows written before, nor for a
+        // table that chains its rows or names slot ranges.
+        let mut runs = (rewrites::in_runs(count, written_by)
+            && versioned
+            && point.is_none()
+            && !changes_keys
+            && !self.schema.special.is_special()
+            && !self.schema.special.is_columnar())
+        .then(rewrites::Rewrites::default);
         let MatchedPointers { chunks, mut held } = matches;
         let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
 
@@ -10177,7 +10197,7 @@ impl<S: StorageIO> Table<S> {
 
             // The version's index keys as it stands, before the assignments:
             // an in-place overwrite has to take the slot out from under them.
-            let old_keys = d.indexes.as_ref().map(|ix| ix.keys_of(&row_write));
+            let old_keys = d.indexes.as_ref().filter(|_| may_overwrite).map(|ix| ix.keys_of(&row_write));
 
             // A partition's point for the version as it stands, checked
             // against the merged row below.
@@ -10299,10 +10319,11 @@ impl<S: StorageIO> Table<S> {
             }
 
             // The row keeps the value it already holds, so it is excluded from
-            // its own check.
-            let assigned: std::collections::HashSet<u32> =
-                updates.iter().map(|u| u.write_order).collect();
-            if let Err(e) = self
+            // its own check. None to make where no key changes
+            // (`assigns_unique`, by the check's own rule): it was asked of
+            // every row, with a snapshot taken for each.
+            if changes_keys
+                && let Err(e) = self
                 .check_unique(
                     &row_write,
                     Some(row_id),
@@ -10454,76 +10475,111 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            // Outside a transaction a row that does not grow is overwritten
-            // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
-            // for `write_columns_in_place`.
-            if written_by == FROZEN_TX {
-                self.gate.forfeit_snapshot().await?;
+            // Many rows are written a run at a time (`table_rewrites`).
+            let taken = runs.is_some() && rewrites::Rewrites::takes(&row_write);
+            // One that is not comes after those before it, as it would alone.
+            if let Some(run) = runs.as_mut().filter(|run| !taken && !run.is_empty())
+                && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e);
             }
-            let update_result = pointer
-                .update_with_pointer_record_pos_compressed(
-                    d.io_pointers.clone(),
-                    d.io_rows.clone(),
-                    record_pos,
-                    &d.ids.last_row_id,
-                    &d.len,
-                    // Clustering is not implemented; every row goes to cluster 0.
-                    #[cfg(feature = "enable_long_row")]
-                    0u32,
-                    &row_write,
-                    // The columns that store their values compressed (`core::compression`).
-                    &self.schema.compression,
-                    Some(txn),
-                    // A columnar table's row groups name slot ranges: a slot
-                    // in one is never another row's.
-                    (!self.schema.special.is_columnar()).then_some(&d.free_space),
-                    written_by,
-                )
-                .await;
-            // A version that cannot be stored (a value over the limit) fails
-            // the statement: passed over, the client was told `UPDATE 0` and
-            // the old value stayed.
-            let relocated = match update_result {
-                Ok((_, relocated)) => relocated,
-                Err(e) => {
+            if let Some(run) = runs.as_mut().filter(|_| taken) {
+                let stored = match RowPointer::encode_row(&row_write, Some(&self.schema.compression)) {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
+                };
+                let cells = d.maintains_indexes().then(|| StagedCells::of(row_write, maintained.as_deref()));
+                staged += cells.as_ref().map_or(0, |cells| cells.bytes() as u64);
+                if !run.take(&mut pointer, record_pos, stored.into_slice(), cells, written_by)
+                    && let Err(e) = Box::pin(pointer.delete(d.io_pointers.clone(), record_pos, Some(txn), written_by)).await
+                {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(e.into());
                 }
-            };
+                if (run.is_full() || staged > staged_at_most())
+                    && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e);
+                }
+            } else {
+                // Outside a transaction a row that does not grow is overwritten
+                // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
+                // for `write_columns_in_place`.
+                if written_by == FROZEN_TX {
+                    self.gate.forfeit_snapshot().await?;
+                }
+                let update_result = pointer
+                    .update_with_pointer_record_pos_compressed(
+                        d.io_pointers.clone(),
+                        d.io_rows.clone(),
+                        record_pos,
+                        &d.ids.last_row_id,
+                        &d.len,
+                        // Clustering is not implemented; every row goes to cluster 0.
+                        #[cfg(feature = "enable_long_row")]
+                        0u32,
+                        &row_write,
+                        // The columns that store their values compressed (`core::compression`).
+                        &self.schema.compression,
+                        Some(txn),
+                        // A columnar table's row groups name slot ranges: a slot
+                        // in one is never another row's.
+                        (!self.schema.special.is_columnar()).then_some(&d.free_space),
+                        written_by,
+                    )
+                    .await;
+                // A version that cannot be stored (a value over the limit) fails
+                // the statement: passed over, the client was told `UPDATE 0` and
+                // the old value stayed.
+                let relocated = match update_result {
+                    Ok((_, relocated)) => relocated,
+                    Err(e) => {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
+                };
 
-            {
-                if d.maintains_indexes() {
-                    let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
-                    match relocated {
-                        // A fresh pointer was appended for the new version.
-                        // Index it — but only clear the old slot when the
-                        // version it holds is dead for everyone. Under
-                        // versioning it is not: a snapshot older than this
-                        // update is still entitled to read it, and clearing the
-                        // fingerprint makes the scan prune the slot before it
-                        // ever decodes the pointer, so the row vanishes for
-                        // exactly the readers that should still see it.
-                        // Reclamation clears it once no snapshot can reach it.
-                        // Staged until the new version is durable — see
-                        // `PendingFilterOp`.
-                        Some(new_pos) => {
-                            if written_by == FROZEN_TX {
-                                pending_filters.push(PendingFilterOp::Delete(old_slot));
+                {
+                    if d.maintains_indexes() {
+                        let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
+                        match relocated {
+                            // A fresh pointer was appended for the new version.
+                            // Index it — but only clear the old slot when the
+                            // version it holds is dead for everyone. Under
+                            // versioning it is not: a snapshot older than this
+                            // update is still entitled to read it, and clearing the
+                            // fingerprint makes the scan prune the slot before it
+                            // ever decodes the pointer, so the row vanishes for
+                            // exactly the readers that should still see it.
+                            // Reclamation clears it once no snapshot can reach it.
+                            // Staged until the new version is durable — see
+                            // `PendingFilterOp`.
+                            Some(new_pos) => {
+                                if written_by == FROZEN_TX {
+                                    pending_filters.push(PendingFilterOp::Delete(old_slot));
+                                }
+                                let cells = StagedCells::of(row_write, maintained.as_deref());
+                                staged += cells.bytes() as u64;
+                                pending_filters.push(PendingFilterOp::Insert(new_pos / ROW_POINTER_RECORD_LEN as u64, cells, None));
                             }
-                            let cells = StagedCells::of(row_write, maintained.as_deref());
-                            staged += cells.bytes() as u64;
-                            pending_filters.push(PendingFilterOp::Insert(new_pos / ROW_POINTER_RECORD_LEN as u64, cells, None));
-                        }
-                        // Overwritten in place: same slot, new fingerprints,
-                        // and the old index keys go.
-                        None => {
-                            let cells = StagedCells::of(row_write, maintained.as_deref());
-                            staged += cells.bytes() as u64;
-                            pending_filters.push(PendingFilterOp::Insert(old_slot, cells, old_keys));
+                            // Overwritten in place: same slot, new fingerprints,
+                            // and the old index keys go.
+                            None => {
+                                let cells = StagedCells::of(row_write, maintained.as_deref());
+                                staged += cells.bytes() as u64;
+                                pending_filters.push(PendingFilterOp::Insert(old_slot, cells, old_keys));
+                            }
                         }
                     }
                 }
             }
+            // The rows of an open run are asked about with its last.
+            let between_runs = runs.as_ref().is_none_or(|run| run.is_empty());
 
             updated_count = updated_count.saturating_add(1);
             #[cfg(feature = "columnar")]
@@ -10556,7 +10612,7 @@ impl<S: StorageIO> Table<S> {
                 && versioned
                 && !overwrote_in_place
                 && crate::core::wal::may_break_transaction(&*d.io_pointers);
-            if full || (!overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers)) {
+            if between_runs && (full || (!overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers))) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
                 #[cfg(test)]
@@ -10569,6 +10625,12 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        if let Some(run) = runs.as_mut()
+            && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+        {
+            d.io_pointers.abort_txn(txn).await;
+            return Err(e);
+        }
         // The row groups give these rows up before anything can commit.
         #[cfg(feature = "columnar")]
         if let Err(e) = crate::core::columnar::store::note_changes(self, &stamped).await {
@@ -11299,6 +11361,8 @@ pub mod counts;
 pub(crate) mod table_checksums;
 #[path = "table_serials.rs"]
 pub(crate) mod serials;
+#[path = "table_rewrites.rs"]
+mod rewrites;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

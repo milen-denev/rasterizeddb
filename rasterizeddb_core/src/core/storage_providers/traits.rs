@@ -249,6 +249,25 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         self.write_data_txn(txn, position, buffer)
     }
 
+    /// [`StorageIO::write_data_txn_ahead`] of several writes, each an offset
+    /// and a length, whose bytes follow one another in `bytes`. Storage that
+    /// can logs and applies them together.
+    fn write_run_txn_ahead(
+        &self,
+        txn: u64,
+        writes: &[(u64, u32)],
+        bytes: &[u8],
+    ) -> impl Future<Output = ()> + Send + Sync {
+        async move {
+            let mut from = 0usize;
+            for (position, len) in writes {
+                let to = from + *len as usize;
+                self.write_data_txn_ahead(txn, *position, &bytes[from..to]).await;
+                from = to;
+            }
+        }
+    }
+
     /// [`StorageIO::write_data_txn_ahead`] for a write that may also lie
     /// past the file's end, which it then extends: a sidecar's entry for a
     /// slot no committed row holds yet (`row_checksums`), which means nothing

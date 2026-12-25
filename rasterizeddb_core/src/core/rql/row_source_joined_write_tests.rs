@@ -208,6 +208,44 @@ async fn update_from_a_partitioned_source_writes_what_the_rows_would() {
     close(db, dir.path());
 }
 
+/// A join on the target's key alone, on its key and more, with the sides
+/// either way round, a key of another type, a key the statement assigns, and a
+/// source that names a row twice: the batch, whose recheck leaves the key out,
+/// writes what the rows one by one do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_on_the_key_writes_what_the_rows_would() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "joined_write_on_key").await;
+    exec_ok(&db, "CREATE TABLE ks (k INT PRIMARY KEY, f DOUBLE PRECISION, c INT NOT NULL, v INT)").await;
+    let values: Vec<String> = (1..=ROWS).map(|k| format!("({k}, {k}.0, {}, {})", k % 5, k * 3)).collect();
+    exec_ok(&db, &format!("INSERT INTO ks (k, f, c, v) VALUES {}", values.join(", "))).await;
+    for name in ["kb", "ko"] {
+        exec_ok(&db, &format!("CREATE TABLE {name} (id INT PRIMARY KEY, c INT NOT NULL, v INT, t TEXT)")).await;
+        let rows: Vec<String> = (1..=ROWS + 5).map(|k| format!("({k}, {}, {k}, 't')", k % 3)).collect();
+        exec_ok(&db, &format!("INSERT INTO {name} (id, c, v, t) VALUES {}", rows.join(", "))).await;
+    }
+    join_write_hooks::per_row_only("ko");
+    for (sql, changed) in [
+        ("UPDATE @ SET v = @.v + s.v FROM ks s WHERE @.id = s.k", ROWS),
+        ("UPDATE @ SET t = 'one' FROM ks s WHERE s.k = @.id AND s.c = 1", ROWS / 5),
+        ("UPDATE @ SET v = s.v FROM ks s WHERE (@.id = s.k) AND @.c = s.c", ROWS / 5),
+        ("UPDATE @ SET v = @.v - 1 FROM ks s WHERE @.id = s.f", ROWS),
+        ("UPDATE @ SET v = 0 FROM ks s WHERE @.id = s.c AND s.c > 0", 4),
+        ("UPDATE @ SET id = s.k + 1000 FROM ks s WHERE @.id = s.k AND s.c = 2", ROWS / 5),
+        ("DELETE FROM @ USING ks s WHERE @.id = s.k AND s.c = 3", ROWS / 5),
+        ("DELETE FROM @ USING ks s WHERE @.id = s.k AND @.v > s.v", -1),
+    ] {
+        let by_batch = affected(&exec(&db, &sql.replace('@', "kb")).await, sql);
+        let by_row = affected(&exec(&db, &sql.replace('@', "ko")).await, sql);
+        assert_eq!(by_batch, by_row, "{sql}");
+        if changed >= 0 {
+            assert_eq!(by_batch, changed as u64, "{sql}");
+        }
+        assert_eq!(cells(&db, "kb", "id").await, cells(&db, "ko", "id").await, "{sql}");
+    }
+    close(db, dir.path());
+}
+
 /// A batch that fails fails the statement with the error the rows one by one
 /// give, and nothing of it is applied.
 #[tokio::test(flavor = "multi_thread")]

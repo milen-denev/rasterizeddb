@@ -1586,21 +1586,24 @@ impl TransactionManager {
     /// Walks the child map, so the cost is the size of this family. The earlier
     /// version swept `parent` to a fixpoint, which made every commit — savepoints
     /// or not — proportional to every savepoint the process had ever opened.
+    ///
+    /// The set is built at once, of all of them: every statement of a block
+    /// takes this, a block of many statements has as many savepoints, and an
+    /// insert for each was most of the time under `inner`'s read lock.
     fn collect_family(inner: &Inner, tx: TxId) -> BTreeSet<TxId> {
-        let mut family = BTreeSet::new();
         if tx == NO_TX {
-            return family;
+            return BTreeSet::new();
         }
-        let mut stack = vec![tx];
-        while let Some(id) = stack.pop() {
-            if !family.insert(id) {
-                continue;
-            }
+        // A savepoint has one parent, older than it: each is met once.
+        let mut family = vec![tx];
+        let mut next = 0;
+        while let Some(id) = family.get(next).copied() {
             if let Some(kids) = inner.children.get(&id) {
-                stack.extend(kids.iter().copied());
+                family.extend_from_slice(kids);
             }
+            next += 1;
         }
-        family
+        family.into_iter().collect()
     }
 
     /// Starts a transaction and returns its id.
@@ -2299,12 +2302,7 @@ impl TransactionManager {
             return Snapshot::at_own(inner.next_id, running, own);
         }
         let family = Self::family_locked(inner, own);
-        let running: BTreeSet<TxId> = inner
-            .running
-            .iter()
-            .copied()
-            .filter(|id| !family.contains(id))
-            .collect();
+        let running: BTreeSet<TxId> = inner.running.difference(&family).copied().collect();
         Snapshot::at_with_family(inner.next_id, running, own, family)
     }
 
@@ -2377,7 +2375,7 @@ impl TransactionManager {
             Some(family) => (**family).clone(),
             None => BTreeSet::from([snapshot.own]),
         };
-        let running: BTreeSet<TxId> = inner.running.iter().copied().filter(|id| !family.contains(id)).collect();
+        let running: BTreeSet<TxId> = inner.running.difference(&family).copied().collect();
         let mut seen = Snapshot::at_with_family(inner.next_id, running, snapshot.own, family);
         seen.registration = Some(self.snapshots.register(&seen));
         seen
@@ -2402,7 +2400,7 @@ impl TransactionManager {
     pub fn repin_without(&self, tx: TxId, late: &BTreeSet<TxId>) {
         let mut inner = self.inner_write();
         let family = Self::family_locked(&inner, tx);
-        let mut running: BTreeSet<TxId> = inner.running.iter().copied().filter(|id| !family.contains(id)).collect();
+        let mut running: BTreeSet<TxId> = inner.running.difference(&family).copied().collect();
         running.extend(late.iter().copied());
         let mut snapshot = Snapshot::at_with_family(inner.next_id, running, tx, family);
         snapshot.registration = Some(self.snapshots.register(&snapshot));
@@ -2769,6 +2767,39 @@ pub(crate) mod commit_test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block of many savepoints, some nested, some rolled back: its family
+    /// is each of them and no other's, and its snapshot counts none of them
+    /// among the running and everyone else who runs.
+    #[test]
+    fn a_snapshot_tells_a_block_of_many_savepoints_from_the_others() {
+        let m = TransactionManager::in_memory();
+        let before = m.begin();
+        let block = m.begin();
+        let mut mine = BTreeSet::from([block]);
+        let mut others = BTreeSet::from([before]);
+        let mut parent = block;
+        for i in 0..200 {
+            let savepoint = m.begin_savepoint(parent);
+            mine.insert(savepoint);
+            if i % 3 == 0 {
+                parent = savepoint;
+            } else if i % 7 == 0 {
+                m.rollback_savepoint(savepoint);
+            }
+            if i % 10 == 0 {
+                others.insert(m.begin());
+            }
+        }
+        assert_eq!(m.family_of(block), mine);
+        for own in [block, parent] {
+            let snapshot = m.snapshot(own);
+            assert_eq!(*snapshot.running, others, "of {own}");
+            assert_eq!(snapshot.family.as_deref(), Some(&mine), "of {own}");
+        }
+        assert_eq!(m.family_of(NO_TX), BTreeSet::new());
+        assert_eq!(m.family_of(before), BTreeSet::from([before]));
+    }
 
     /// The committed/aborted lookup a snapshot needs, built from a manager.
     fn resolver(m: &TransactionManager) -> impl Fn(TxId) -> TxOutcome + '_ {
