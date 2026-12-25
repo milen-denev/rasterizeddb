@@ -1195,6 +1195,8 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
         database.views.temporary.drop_readers(&gone);
     }
     let mut left: Vec<TempTable> = dropped.into_iter().filter(|t| !t.view).collect();
+    // For the peers, which made them too and would keep them.
+    let mut ran = Vec::new();
     // Again for one that another's foreign key held, which is dropped now.
     let mut last = false;
     while !left.is_empty() {
@@ -1210,6 +1212,7 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
                     continue;
                 }
                 Err(e) => log::warn!("temporary table {} could not be dropped: {e}", t.name),
+                Ok(_) if t.real.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) => ran.push(sql),
                 Ok(_) => {}
             }
             crate::core::rql::own_temporaries::delete_rows(database, &t.real).await;
@@ -1218,6 +1221,7 @@ async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: i
         last = held.len() == before;
         left = held;
     }
+    database.tell_peers(&ran);
 }
 
 /// Every one of the session's temporary tables, dropped: at its end, and for
@@ -1291,14 +1295,18 @@ pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut Ses
     drop_where(database, state, |t| t.on_commit == OnCommit::Drop).await;
     let emptied: Vec<String> = state.temp_tables.iter().filter(|t| t.on_commit == OnCommit::DeleteRows).map(|t| t.real.clone()).collect();
     let mut left = emptied;
+    let mut ran = Vec::new();
     loop {
         let before = left.len();
         let mut held = Vec::new();
         for real in left {
             let sql = format!("DELETE FROM {}", crate::core::rql::views::quote_ident(&real));
             // (Its rows may be held by a table that is emptied after it.)
-            if crate::core::rql::executor::run_statement(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await.is_err() {
-                held.push(real);
+            match crate::core::rql::executor::run_statement_affected(&sql, database, crate::core::mvcc::transaction::FROZEN_TX).await {
+                Err(_) => held.push(real),
+                // (The peers have the rows too.)
+                Ok(rows) if rows > 0 => ran.push(sql),
+                Ok(_) => {}
             }
         }
         if held.is_empty() || held.len() == before {
@@ -1306,6 +1314,13 @@ pub(super) async fn end_of_transaction(database: &Arc<Database>, state: &mut Ses
         }
         left = held;
     }
+    database.tell_peers(&ran);
+}
+
+/// The tables a transaction's end empties.
+#[cfg(feature = "sharding_2pc")]
+pub(super) fn emptied_at_the_end(state: &SessionState) -> Vec<String> {
+    state.temp_tables.iter().filter(|t| t.on_commit == OnCommit::DeleteRows).map(|t| t.real.clone()).collect()
 }
 
 #[cfg(test)]

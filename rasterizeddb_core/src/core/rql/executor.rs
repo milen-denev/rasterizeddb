@@ -36986,7 +36986,11 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
             true => crate::core::rql::replicated_values::drawn::without_answer(sql),
             false => sql,
         };
-        database.replication.note_statement(tx, sent, table);
+        // (Outside every transaction nothing takes it from there to a peer:
+        // who runs one so sends it, `Database::tell_peers`.)
+        if tx != crate::core::mvcc::transaction::FROZEN_TX {
+            database.replication.note_statement(tx, sent, table);
+        }
         // A shard's Raft group carries schema changes as statements, in
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]

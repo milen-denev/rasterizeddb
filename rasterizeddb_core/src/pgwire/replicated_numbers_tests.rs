@@ -259,3 +259,47 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
     assert_eq!(here, "1,14");
     assert_eq!(there, here);
 }
+
+/// Breaks when what becomes of a temporary table outside its session's
+/// statements stays on the node the session is on: the peer kept the table
+/// until it was started again, and rows whose keys the next ones met.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_lets_go_of_a_sessions_temporary_tables() {
+    let nodes = pair().await;
+    let copies = |on: usize| {
+        let session = |name: &String| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX);
+        nodes[on].table_names().into_iter().filter(session).collect::<Vec<_>>()
+    };
+    let mut s = session(&nodes[0]);
+    for sql in [
+        "CREATE TABLE r (id INT)",
+        "CREATE TEMP TABLE kept (id INT PRIMARY KEY)",
+        "CREATE TEMP TABLE below (id INT REFERENCES kept)",
+        "CREATE TEMP TABLE emptied (id INT PRIMARY KEY) ON COMMIT DELETE ROWS",
+        "BEGIN",
+        "INSERT INTO emptied VALUES (1)",
+        "INSERT INTO r SELECT id FROM emptied",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO emptied VALUES (1)",
+        "INSERT INTO r SELECT id + 1 FROM emptied",
+        "COMMIT",
+        "BEGIN",
+        "CREATE TEMP TABLE short (id INT) ON COMMIT DROP",
+        "INSERT INTO short VALUES (3)",
+        "INSERT INTO r SELECT id FROM short",
+        "COMMIT",
+    ] {
+        ok(&nodes[0], &mut s, sql).await;
+    }
+    let read = "SELECT string_agg(id::text, ',' ORDER BY id) FROM r";
+    let [here, there] = after(&nodes, "m1", &[], read).await;
+    assert_eq!(here, "1,2,3");
+    assert_eq!(there, here);
+    assert_eq!(copies(0).len(), 3, "{:?}", copies(0));
+    assert_eq!(copies(1).len(), 3, "the one dropped at its COMMIT stayed: {:?}", copies(1));
+    // As the end of the session does.
+    ok(&nodes[0], &mut s, "DISCARD TEMP").await;
+    after(&nodes, "m2", &[], read).await;
+    assert!(copies(0).is_empty() && copies(1).is_empty(), "{:?}", copies(1));
+}

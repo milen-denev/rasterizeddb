@@ -763,7 +763,11 @@ the statement, or use `UUID` keys.
 **A session's temporary tables** are made on the peers too, in memory, since a
 later write may read them. A peer that is restarted has lost them: statements
 that write only such a table are passed over from then on. A write of a
-permanent table that reads one is sent with the values it read.
+permanent table that reads one is sent with the values it read. The peers drop
+the table when the session does, or ends, and empty it as `ON COMMIT DELETE
+ROWS` says; in a prepared transaction, with its outcome. Where a node stops
+without ending its sessions, its peers keep their temporary tables, in memory,
+until they are started again themselves.
 
 ### 9.2 What authentication does not cover
 
@@ -858,3 +862,7 @@ These are not checked. While a 1.2.9 node is among them:
 - Row security policies are kept by a 1.2.9 node and not enforced there.
 - Close the sessions that have temporary tables before you restart a 1.2.9 node:
   it stops at the next statement about one.
+- The temporary tables of sessions on a 1.2.9 node stay on its peers until those
+  are started again: it does not say that they are gone, nor that `ON COMMIT
+  DELETE ROWS` emptied one. A 1.2.9 peer drops those of sessions on a 1.2.10
+  node.

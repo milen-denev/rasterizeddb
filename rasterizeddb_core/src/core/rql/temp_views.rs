@@ -50,6 +50,29 @@ pub(crate) fn beside(real: &str, name: &str) -> Option<String> {
     parts(real).map(|(session, _)| real_name(session, name))
 }
 
+/// Adds each session's temporary relation that `sql` names to `named`, by its
+/// real name, once.
+#[cfg(feature = "sharding_2pc")]
+pub(crate) fn real_names(sql: &str, named: &mut Vec<String>) {
+    let mut from = 0;
+    while let Some(at) = sql[from..].find(SESSION_TABLE_PREFIX).map(|at| from + at) {
+        let bytes = sql.as_bytes();
+        let (name, end) = if at > 0 && bytes[at - 1] == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, at - 1, b'"');
+            let inner = sql[at..end].strip_suffix('"').unwrap_or(&sql[at..end]);
+            (inner.replace("\"\"", "\""), end)
+        } else {
+            let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii();
+            let end = at + bytes[at..].iter().take_while(|b| word(b)).count();
+            (sql[at..end].to_string(), end)
+        };
+        if parts(&name).is_some() && !named.contains(&name) {
+            named.push(name);
+        }
+        from = end.max(at + SESSION_TABLE_PREFIX.len());
+    }
+}
+
 /// `message` with each real name in it as its session writes it; `None` when
 /// it has none.
 pub(crate) fn as_shown(message: &str) -> Option<String> {
@@ -672,6 +695,16 @@ mod tests {
         assert_eq!(as_shown(&format!("view {real} depends on table \"{real}\"")).as_deref(), Some("view v_1 depends on table \"v_1\""));
         assert_eq!(as_shown("relation \"v\" does not exist"), None);
         assert_eq!(as_shown("a name __cte_tmp_ like it"), None);
+    }
+
+    #[cfg(feature = "sharding_2pc")]
+    #[test]
+    fn the_temporaries_a_statement_names_are_found() {
+        let (a, b) = (real_name(1, "t"), real_name(1, "it \"s é"));
+        let sql = format!("INSERT INTO {a}(id) SELECT id FROM \"{}\" AS x, \"{a}\", __cte_tmp_9, \"__cte_tmp_", b.replace('"', "\"\""));
+        let mut named = Vec::new();
+        real_names(&sql, &mut named);
+        assert_eq!(named, [a, b]);
     }
 
     #[test]

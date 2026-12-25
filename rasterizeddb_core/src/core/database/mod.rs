@@ -3187,6 +3187,22 @@ impl Database {
         self.commit_family(tx, family)
     }
 
+    /// Sends the peers `statements`, which this node ran outside every
+    /// transaction: what a session's temporary tables came to. As a record of
+    /// its own that nobody waits for, nor strict replication refuses: it is
+    /// done here, and the session may be gone.
+    pub(crate) fn tell_peers(&self, statements: &[String]) {
+        if statements.is_empty() || !self.replication.is_active() {
+            return;
+        }
+        let tx = self.transactions.begin();
+        for sql in statements {
+            self.replication.note_statement(tx, sql, None);
+        }
+        let _ = self.replication.commit_record(tx);
+        drop(self.commit_transaction(tx));
+    }
+
     /// Writes `tx`'s replication record, if it captured anything, and ties it
     /// to `family`. See `Replication::prepare_family` for why this comes
     /// before the commit.

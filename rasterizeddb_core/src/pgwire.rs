@@ -22928,6 +22928,7 @@ where
                 .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
         };
         t.owner.settle();
+        database.note_temporaries(t.id, &temp_tables::emptied_at_the_end(state));
         let clock = match database.prepare_transaction(t.id, &gid, keep) {
             Ok(clock) => clock,
             Err(e) => {
@@ -22937,8 +22938,13 @@ where
             }
         };
         // Only temporary tables' steps are left (`block_ddl_unprepared`),
-        // which no outcome changes: they end here, their drops included.
-        Box::pin(run_deferred_drops(database, t.id)).await;
+        // which no outcome changes: they end here, their drops included. (The
+        // peers have been told of those, `note_temporaries`.)
+        let drops = Box::pin(run_deferred_drops(database, t.id));
+        match database.replication.is_active() {
+            true => crate::replication::Replication::local_only(drops).await,
+            false => drops.await,
+        };
         database.block_ddl_commit(t.id).await;
         // Its locks stay to the outcome (`Database::finish_prepared`): with
         // them gone, a parent could be deleted under a prepared child, a row
