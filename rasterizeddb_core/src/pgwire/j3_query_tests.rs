@@ -488,3 +488,25 @@ async fn an_outer_joins_nullable_side_is_locked_where_its_rows_are_there() {
     let refused = refused.map(|sql| (sql, "0A000", "FOR UPDATE cannot be applied to the nullable side of an outer join"));
     all_refused(&db, &mut s, &refused).await;
 }
+
+/// A field of a row that a set operation or a recursive `WITH` gives has the
+/// type its first part writes.
+#[tokio::test]
+async fn a_field_of_a_row_of_a_set_operation() {
+    let (db, mut s) = with_tables().await;
+    all_answer(
+        &db,
+        &mut s,
+        &[
+            ("SELECT (q.r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')) q ORDER BY 1", &["1", "2"]),
+            ("SELECT (r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT NULL) q ORDER BY 1", &["1", "NULL"]),
+            ("SELECT (q.u).v FROM (SELECT la AS u FROM la UNION ALL SELECT la FROM la) q ORDER BY 1", &["10", "10", "20", "20"]),
+            (
+                "WITH RECURSIVE q(r, n) AS (SELECT ROW(1, 'a'::text), 1 UNION ALL SELECT ROW(n + 1, 'b'::text), n + 1 FROM q WHERE n < 3) \
+                 SELECT (r).f1 + 1, (q.r).f2 FROM q ORDER BY 1",
+                &["2,a", "3,b", "4,b"],
+            ),
+        ],
+    )
+    .await;
+}

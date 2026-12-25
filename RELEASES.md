@@ -171,6 +171,7 @@ This release keeps the databases of different customers on one server further ap
 - A PL/pgSQL function that returns `regclass`, `regtype` or one of their kin, or rows of them, can be called; it was refused with "cast to 'regclass' is not supported yet".
 - `FOR UPDATE` and its kin over an outer join are refused exactly where PostgreSQL refuses them. A condition a row of NULLs passes (`WHERE a.v = 7`, `b.id = 1 OR b.id IS NULL`, `coalesce(b.w, 1) = 5`) let the clause through, and one written another way (`NOT (a.v = 7 OR b.id IS NULL)`) was refused.
 - `SELECT … FROM a JOIN b USING (id) … FOR UPDATE` and one over a `NATURAL` join lock their rows; they were refused as a syntax error.
+- A field of a row that a set operation or a recursive `WITH` gives, `(q.r).f1` over `SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')`, is read; it was refused with "function '' is not supported yet".
 
 ### Functions a table calls
 

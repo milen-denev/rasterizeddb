@@ -502,6 +502,7 @@ impl<'a> Reader<'a> {
             let mut columns = self.query_columns(main + 1, self.t[main].mate)?;
             if !of_one {
                 columns.iter_mut().for_each(|c| c.ty = None);
+                self.agree(&mut columns, main, hi);
             }
             return Some(columns);
         }
@@ -577,7 +578,38 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        if !of_one {
+            self.agree(&mut out, main, hi);
+        }
         Some(out)
+    }
+
+    /// The rows written out in the first part of the set operation at `main`
+    /// say what the fields of `columns` are, as in PostgreSQL: one that another
+    /// part writes as of another type is of none that is known.
+    fn agree(&self, columns: &mut [Column], main: usize, hi: usize) {
+        let written = |c: &Column| c.row.as_ref().is_some_and(|row| row.table.is_none());
+        if !self.fields || !columns.iter().any(written) {
+            return;
+        }
+        const OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+        let mut next = self.find(main, hi, OPERATORS);
+        while let Some(at) = next {
+            let part = at + if self.is_any(at + 1, &["ALL", "DISTINCT"]) { 2 } else { 1 };
+            next = self.find(part, hi, OPERATORS);
+            let Some(others) = self.query_columns(part, next.unwrap_or(hi)) else { continue };
+            for (column, other) in columns.iter_mut().zip(others) {
+                let (Some(row), Some(other)) = (&mut column.row, other.row) else { continue };
+                if row.table.is_some() {
+                    continue;
+                }
+                for (field, other) in row.columns.iter_mut().zip(other.columns) {
+                    if other.ty.is_some() && other.ty != field.ty {
+                        field.ty = None;
+                    }
+                }
+            }
+        }
     }
 
     /// What the select item in `l..h` is a whole row of: a relation of its
@@ -629,11 +661,11 @@ impl<'a> Reader<'a> {
         if row.is_none() && end == l + 1 && !relations.is_empty() {
             row = self.row_of_merge(l, relations);
         }
-        if !of_one {
-            return (None, row);
-        }
         if row.is_none() {
             row = self.written_out(l, end, relations);
+        }
+        if !of_one {
+            return (None, row);
         }
         (if row.is_none() { self.value_type(l, end, relations) } else { None }, row)
     }
@@ -3127,6 +3159,11 @@ mod tests {
             ("SELECT (r).f1 FROM (SELECT ROW(CAST(id AS numeric(4, 1)), 2) AS r FROM a) q", field("r", 1, "numeric(4, 1)")),
             ("SELECT (r).f2 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 2, "bigint")),
             ("SELECT (r).f1 FROM (SELECT ROW(-1.5, 5000000000) AS r) q", field("r", 1, "numeric")),
+            ("SELECT (q.r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2, 'b')) q", field("q.r", 1, "integer")),
+            (
+                "WITH RECURSIVE q(r, n) AS (SELECT ROW(1, 'a'), 1 UNION ALL SELECT ROW(n + 1, 'b'), n + 1 FROM q WHERE n < 3) SELECT (r).f1 + 1 FROM q",
+                field("r", 1, "integer"),
+            ),
             ("SELECT (d).n FROM (SELECT x AS d FROM (SELECT id, 1 AS n FROM a) x) q", field("d", 2, "integer")),
             ("WITH w AS (UPDATE a SET id = 1 RETURNING ROW(id, true) AS r) SELECT (r).f2 FROM w", field("r", 2, "boolean")),
             (
@@ -3146,6 +3183,8 @@ mod tests {
             // Nothing says what these are.
             ("SELECT (r).f1 FROM (SELECT ROW(id + 1, name) AS r FROM a) q", "0A000"),
             ("SELECT (r).f1 FROM (SELECT ROW(id::int + 1, name) AS r FROM a) q", "0A000"),
+            // PostgreSQL stops at the row of another type.
+            ("SELECT (r).f1 FROM (SELECT ROW(1, 'a') AS r UNION ALL SELECT ROW(2.5, 'b')) q", "0A000"),
         ] {
             assert_eq!(fields(sql).1, Some(code), "{sql}");
         }
