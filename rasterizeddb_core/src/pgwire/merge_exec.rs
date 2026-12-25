@@ -43,7 +43,7 @@
 //! The definitions of a `WITH` before the `MERGE` are read as [`with_of`]
 //! says.
 
-use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failure, field, kept_name, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Rows, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failed, failure, field, kept_name, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Rows, Values};
 use super::trigger_exec::{close_mark, open_mark, with_alone, with_before, with_clause, with_constant, with_definition};
 // Each statement below carries expressions of the client's.
 use super::trigger_exec::{query_as_caller as query_in, query_text_as_caller as query};
@@ -1335,7 +1335,7 @@ impl Run<'_> {
                     row.resize(list.len(), None);
                     together.extend(row);
                 }
-                Err(e) => return Ok(Err(failure(e))),
+                Err(e) => return Ok(Err(failed(state, e))),
             }
         }
         for (column, expression) in set {
@@ -1357,7 +1357,7 @@ impl Run<'_> {
                 Some(value) => value,
                 None => match query(self.database, state, &self.with.before(text)).await? {
                     Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-                    Err(e) => return Ok(Err(failure(e))),
+                    Err(e) => return Ok(Err(failed(state, e))),
                 },
             };
             chosen.set.push((column.clone(), literal(&value, cast_of(f))));
@@ -1439,7 +1439,7 @@ impl Run<'_> {
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         // Not locked when they were read: written by another session since,
         // or joined by a row of the same values. A trigger's function that
@@ -1510,7 +1510,7 @@ impl Run<'_> {
         let read = Box::pin(query_in(self.database, state, &list, self.result_formats));
         let rows = match crate::core::rql::statement_snapshot::under(self.began.clone(), read).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         if !self.described && !self.omit_description {
             if let Some(description) = &rows.description {
@@ -1602,7 +1602,7 @@ impl Run<'_> {
         let left_before = super::trigger_exec::rows_left_out();
         let stored = match query_step(self.database, state, &text, self.asked).await? {
             Ok(rows) => rows.rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         let asked = rest.iter().map(|c| c.copies).sum::<usize>();
         if stored.len() != asked {
@@ -1824,7 +1824,7 @@ async fn merge_rows(
     };
     let mut source = match query(database, state, &with_before(&with.source, &format!("SELECT {read} FROM {}", merge.source))).await? {
         Ok(rows) => rows,
-        Err(e) => return Ok(Err(failure(e))),
+        Err(e) => return Ok(Err(failed(state, e))),
     };
     let written = reads(merge).join(" ");
     for name in &mut source.names {
@@ -1898,7 +1898,7 @@ async fn merge_rows(
     if merge.clauses.iter().any(|c| c.kind == WhenKind::NotMatchedBySource) {
         let all = match query_step(database, state, &format!("SELECT {columns_list} FROM {target}"), asked).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         every = entries(&run, all.rows);
         bytes += every.iter().map(|(values, _, _)| size(values)).sum::<u64>();
@@ -1915,7 +1915,7 @@ async fn merge_rows(
         let text = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}");
         let found = match query_target(database, state, &with.before(text), target_held, asked).await? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         };
         if found.rows.is_empty() {
             unmatched.push(at);
@@ -1952,7 +1952,7 @@ async fn merge_rows(
             let again = format!("SELECT {columns_list} FROM {target} WHERE {} FOR UPDATE", run.named(read));
             let found = match query_target(database, state, &again, target_held, asked).await? {
                 Ok(rows) => rows,
-                Err(e) => return Ok(Err(failure(e))),
+                Err(e) => return Ok(Err(failed(state, e))),
             };
             let Some(current) = found.rows.into_iter().next() else { continue };
             row = Some(fields.iter().map(|f| f.name.clone()).zip(current).collect());
@@ -1999,7 +1999,7 @@ async fn merge_rows(
                 *changed = super::trigger_exec::finds_the_same(database, state, &read).await;
                 return Ok(Err(changed_since()));
             }
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => return Ok(Err(failed(state, e))),
         }
     }
     // Computed once the rows are locked: what it calls is called once.

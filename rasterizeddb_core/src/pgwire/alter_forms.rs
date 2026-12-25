@@ -71,20 +71,21 @@ where
     if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
-    let mut ran: Result<(), Failure> = Ok(());
+    let mut ran = Ok(());
     for sql in &statements {
         if let Err(e) = view_statements::run_ddl_as_caller(database, state, sql).await? {
-            ran = Err((sqlstate_for(&e), e));
+            // (Its words alone do not tell every code.)
+            ran = Err(super::trigger_exec::failed(state, e));
             break;
         }
     }
     if own_block {
         let ended = end_own_block(database, state, ran.is_ok()).await;
-        ran = ran.and(ended);
+        ran = ran.and(ended.map_err(|(code, message)| (code.to_string(), message)));
     }
     match ran {
         Ok(()) => send_command_complete(stream, tag).await,
-        Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
 }
 
