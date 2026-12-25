@@ -741,8 +741,9 @@ async fn a_join_on_any_over_a_catalogue_array_is_described() {
     assert_eq!(st.columns().len(), 7, "described columns");
     let got = c.query(&st, &[&"xo", &"public"]).await.expect("query");
     let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
-    assert_eq!(names, ["id", "name"]);
-    assert!(got[0].get::<_, bool>(5), "id is the key");
+    // A row for each constraint: the key's NOT NULL is one, as in PostgreSQL 18.
+    assert_eq!(names, ["id", "id", "name"]);
+    assert_eq!(got.iter().filter(|r| r.get::<_, bool>(5)).count(), 1, "id is the key");
 }
 
 /// `x = ANY (b.arr)` in a join's ON, over user tables: the join_on pass read
@@ -1029,7 +1030,7 @@ async fn a_constraint_using_an_index() {
     rows(&c, "ALTER TABLE ui ADD CONSTRAINT ui_ab UNIQUE USING INDEX ui_ab").await;
     assert_eq!(
         rows(&c, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1").await,
-        ["PK_ui|p", "ui_ab|u"]
+        ["PK_ui|p", "ui_ab|u", "ui_id_not_null|n"]
     );
     assert!(c.simple_query("INSERT INTO ui VALUES (1, 9, 9)").await.is_err(), "the key refuses a duplicate id");
     assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
@@ -1873,10 +1874,10 @@ async fn serial_sequence_read_per_row_over_a_join() {
          FROM pg_constraint con \
          LEFT JOIN pg_class rel ON con.conrelid = rel.oid \
          LEFT JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1] \
-         WHERE con.connamespace IN ('public'::regnamespace) AND rel.relname IN ('ed_ser', 'ed_plain') ORDER BY 1",
+         WHERE con.connamespace IN ('public'::regnamespace) AND rel.relname IN ('ed_ser', 'ed_plain') ORDER BY 1, con.contype",
     )
     .await;
-    assert_eq!(got, ["ed_plain|code|NULL", "ed_ser|id|t"]);
+    assert_eq!(got, ["ed_plain|code|NULL", "ed_plain|code|NULL", "ed_ser|id|NULL", "ed_ser|id|t"]);
 }
 
 /// Row locks over a join, as n8n sends them at every start (TypeORM's

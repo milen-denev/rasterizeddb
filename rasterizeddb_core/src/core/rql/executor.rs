@@ -30266,6 +30266,40 @@ async fn alter_table_action(
                     })
                     .map(|column| (column, false))
             };
+            if !index_form
+                && key.is_none()
+                && fk.is_none()
+                && check.is_none()
+                && inline.is_none()
+                && let Some(column) = crate::core::rql::not_null_names::column_of(&schema, &table_name, &from)
+            {
+                if named(&from, &to) {
+                    return ddl_ok(0);
+                }
+                if constraint_name_taken(&schema, &table_name, &to)
+                    || crate::core::rql::not_null_names::column_of(&schema, &table_name, &to).is_some()
+                {
+                    return ddl_error(&format!("constraint \"{to}\" for relation \"{table_name}\" already exists"));
+                }
+                let records = match crate::core::rql::not_null_names::renamed(&schema, &table_name, &column, &to) {
+                    Ok(records) => records,
+                    Err(e) => return ddl_error(&e),
+                };
+                return match database
+                    .reload_atomic(&table_name, |old| async move {
+                        let io = old.io_schema.clone();
+                        let mut writes = crate::core::torn_tail::SidecarWrites::default();
+                        for record in &records {
+                            crate::core::rql::type_modifier::stage(&*io, &mut writes, record).map_err(|e| e.to_string())?;
+                        }
+                        writes.commit(&*io).await.map_err(|e| e.to_string())
+                    })
+                    .await
+                {
+                    Ok(()) => ddl_ok(0),
+                    Err(failure) => reload_failed(failure, ""),
+                };
+            }
             if key.is_none() && fk.is_none() && check.is_none() && index.is_none() && inline.is_none() {
                 // Already called what it is asked to be called: a key
                 // declared with its column is named after its table, so it
@@ -32861,6 +32895,7 @@ fn constraint_name_taken(schema: &crate::core::row::schema::TableSchema, table: 
         || schema.foreign_keys.iter().any(|fk| !fk.is_deleted && named(&fk.name))
         || primary_key_constraint(schema, table).is_some_and(|p| named(&p.name))
         || implicit_unique_column(name, table, &schema.fields).is_some()
+        || crate::core::rql::not_null_names::is_given(schema, name)
 }
 
 /// A reload's failure (§7 steps 2-4) as a DDL reports it: its own work's

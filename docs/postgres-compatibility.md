@@ -869,8 +869,19 @@ PostgreSQL.
   until it is added.
 
 `[CONSTRAINT n] NOT NULL column` as a constraint of the table, PostgreSQL 18's
-form, makes the column `NOT NULL`. Its name is not kept: `ALTER COLUMN … DROP NOT
-NULL` takes it away. With `NOT VALID` it is refused (`0A000`).
+form, makes the column `NOT NULL`, as `ALTER COLUMN … SET NOT NULL` does. With `NOT
+VALID` it is refused (`0A000`).
+
+Every `NOT NULL` is a constraint, as in PostgreSQL 18: `pg_constraint` lists it
+(`contype` `n`) and `information_schema.table_constraints` too, as a `CHECK`. It has
+the name given (`c int CONSTRAINT n NOT NULL`, `ADD CONSTRAINT n NOT NULL c`) or
+`<table>_<column>_not_null`, and `RENAME CONSTRAINT` and `DROP CONSTRAINT` take it. An
+unnamed one follows its table and its column when they are renamed, where
+PostgreSQL's keeps the old name. The server says it is version 16, so `pg_dump` of
+any version writes a plain `NOT NULL`, without the name. A domain's is
+`<domain>_not_null`, whatever name it was declared under. A query that joins
+`pg_constraint` by `conkey` with no look at `contype` finds a key's column twice, as
+it does on PostgreSQL 18.
 
 The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
@@ -1127,8 +1138,7 @@ parent row holding all of its key values at once.
   psql's `\d` and `pg_dump`) writes `FOREIGN KEY (a, b) REFERENCES p(x, y)
   [MATCH FULL] … [ON DELETE SET NULL (b)]`, every name quoted (PostgreSQL
   quotes only where it must); `information_schema.key_column_usage`,
-  `referential_constraints` and `table_constraints` list the keys
-  (`table_constraints` leaves out PostgreSQL's `NOT NULL` rows). A dump
+  `referential_constraints` and `table_constraints` list the keys. A dump
   restores the key, here and on PostgreSQL. The PostgreSQL import carries a
   composite key over whole, with `MATCH FULL` and an `ON DELETE SET` list
   (`confdelsetcols`), where it used to leave it out with a note.

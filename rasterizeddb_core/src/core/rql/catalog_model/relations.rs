@@ -649,7 +649,6 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_statio_all_indexes" | "pg_statio_user_indexes" => index_rows(model, view, &["idx_blks_read", "idx_blks_hit"]),
         "pg_statio_all_tables" | "pg_statio_user_tables" => relation_rows(model, view, &["r", "p", "m"]),
         "pg_statio_all_sequences" | "pg_statio_user_sequences" => relation_rows(model, view, &["S"]),
-        // A NOT NULL is a check here, as it was in PostgreSQL until 18.
         "check_constraints" => {
             let mut rows = Vec::new();
             let mut push = |name: String, clause: String| rows.push(vec![database(), public(), t(name), t(clause)]);
@@ -658,15 +657,17 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     if let Some(expression) = &c.expression {
                         push(c.name.clone(), format!("({expression})"));
                     }
-                }
-                for c in rel.columns.iter().filter(|c| c.not_null) {
-                    push(format!("{NS_PUBLIC}_{}_{}_not_null", rel.oid, c.attnum), format!("{} IS NOT NULL", c.name));
+                    // (With the column as it is called, unquoted.)
+                    let of = rel.columns.iter().find(|col| c.contype == "n" && c.keys.contains(&col.attnum));
+                    if let Some(column) = of {
+                        push(c.name.clone(), format!("{} IS NOT NULL", column.name));
+                    }
                 }
             }
             // Shown to the domain's owner, whom no catalogue here records: to
             // a superuser alone.
-            for (_, _, name, expression) in model.domain_checks().filter(|_| model.viewer.is_none()) {
-                push(name.to_string(), format!("(({}))", expression.trim()));
+            for (_, _, name, expression) in model.domain_constraints().filter(|_| model.viewer.is_none()) {
+                push(name, expression.map_or_else(|| "VALUE IS NOT NULL".to_string(), |e| format!("(({}))", e.trim())));
             }
             rows
         }
@@ -721,7 +722,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "domain_constraints" => model
-            .domain_checks()
+            .domain_constraints()
             .map(|(domain, _, name, _)| {
                 vec![database(), public(), t(name), database(), public(), t(domain), yes_no(false), yes_no(false)]
             })

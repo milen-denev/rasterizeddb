@@ -1205,6 +1205,17 @@ impl Model {
         })
     }
 
+    /// The checks and the `NOT NULL` of every domain: the domain, its oid, the
+    /// constraint's name, and what a check asks.
+    pub(crate) fn domain_constraints(&self) -> impl Iterator<Item = (&str, i64, String, Option<&str>)> {
+        let not_null = self.types.domains.iter().filter(|d| d.not_null).map(|d| {
+            let taken = |name: &str| d.checks.iter().any(|(check, _)| check.eq_ignore_ascii_case(name));
+            let name = crate::core::rql::unique_key::choose_name(&d.name, "_not_null", taken).unwrap_or_else(|_| format!("{}_not_null", d.name));
+            (d.name.as_str(), crate::core::rql::user_types::oid_of(&d.name), name, None)
+        });
+        self.domain_checks().map(|(domain, oid, name, expression)| (domain, oid, name.to_string(), Some(expression))).chain(not_null)
+    }
+
     /// Whether a domain's check has been tested against the rows stored
     /// before it.
     pub(crate) fn domain_check_is_valid(&self, domain: &str, name: &str) -> bool {
@@ -2128,6 +2139,28 @@ fn table_indexes(
             operators: Vec::new(),
         });
     }
+    let not_null: Vec<&Column> = columns.iter().filter(|c| c.not_null).collect();
+    let names = crate::core::rql::not_null_names::names(schema, name, &not_null.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
+    for (column, constraint) in not_null.into_iter().zip(names) {
+        constraints.push(Constraint {
+            oid: constraint_oid(name, &constraint),
+            name: constraint,
+            contype: "n",
+            index: 0,
+            keys: vec![column.attnum],
+            foreign_table: 0,
+            foreign_keys: Vec::new(),
+            on_update: "a",
+            on_delete: "a",
+            match_type: " ",
+            foreign_columns: Vec::new(),
+            definition: format!("NOT NULL {}", quote_ident(&column.name)),
+            expression: None,
+            delete_columns: Vec::new(),
+            deferral: Default::default(),
+            operators: Vec::new(),
+        });
+    }
     (indexes, constraints)
 }
 
@@ -2251,6 +2284,9 @@ pub(crate) async fn build_model(
         let ready = ready_of(&relation);
         let (mut indexes, mut constraints) = table_indexes(name, &schema, &columns, shared(&schema), ready);
         constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+        if materialized.contains(&name) {
+            constraints.retain(|c| c.contype != "n");
+        }
         // Those keyed by no column of the table, a text search's document or
         // a path of a JSON one: `pg_indexes` listed them and `pg_class` not.
         for (index_name, definition) in crate::core::rql::catalog_views::index_definitions(name, &relation).unwrap_or_default() {
@@ -3064,10 +3100,11 @@ pub fn constraint_definition(oid: i64) -> Option<String> {
         return Some(c.definition.clone());
     }
     model
-        .domain_checks()
+        .domain_constraints()
         .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
         .map(|(domain, _, name, expression)| {
-            let not_valid = if model.domain_check_is_valid(domain, name) { "" } else { " NOT VALID" };
+            let Some(expression) = expression else { return "NOT NULL".to_string() };
+            let not_valid = if model.domain_check_is_valid(domain, &name) { "" } else { " NOT VALID" };
             format!("CHECK (({})){not_valid}", expression.trim())
         })
 }
@@ -3547,6 +3584,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("conffeqop", OID_ARRAY),
             ("confdelsetcols", INT2_ARRAY),
             ("conexclop", OID_ARRAY),
+            ("conenforced", BOOL),
+            ("conperiod", BOOL),
         ],
         "pg_am" => &[
             ("oid", I64),
@@ -4111,7 +4150,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         "p" => "PRIMARY KEY",
                         "u" => "UNIQUE",
                         "f" => "FOREIGN KEY",
-                        "c" => "CHECK",
+                        // (A `NOT NULL` too, as the standard has it.)
+                        "c" | "n" => "CHECK",
                         _ => continue,
                     };
                     rows.push(vec![
@@ -4127,7 +4167,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t("YES"),
                         match c.contype {
                             "u" if rel.indexes.iter().any(|i| i.oid == c.index && i.nulls_equal) => t("NO"),
-                            "p" | "u" => t("YES"),
+                            "u" => t("YES"),
                             _ => V::N,
                         },
                     ]);
@@ -4245,7 +4285,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(if c.contype == "f" { c.match_type } else { " " }),
                         V::B(true),
                         V::I(0),
-                        V::B(false),
+                        // What no table that inherits would have: a key.
+                        V::B(matches!(c.contype, "p" | "u" | "f" | "x")),
                         if c.keys.is_empty() {
                             V::N
                         } else {
@@ -4262,19 +4303,21 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::N,
                         if c.delete_columns.is_empty() { V::N } else { V::A(c.delete_columns.clone()) },
                         if c.operators.is_empty() { V::N } else { V::A(c.operators.clone()) },
+                        V::B(true),
+                        V::B(false),
                     ]
                 })
             })
-            // A domain's checks: `contypid` names it, and no table.
-            .chain(model.domain_checks().map(|(domain, oid, name, expression)| {
+            // A domain's: `contypid` names it, and no table.
+            .chain(model.domain_constraints().map(|(domain, oid, name, expression)| {
                 vec![
-                    V::I(domain_constraint_oid(domain, name)),
-                    t(name),
+                    V::I(domain_constraint_oid(domain, &name)),
+                    t(&name),
                     V::I(NS_PUBLIC),
-                    t("c"),
+                    t(if expression.is_some() { "c" } else { "n" }),
                     V::B(false),
                     V::B(false),
-                    V::B(model.domain_check_is_valid(domain, name)),
+                    V::B(model.domain_check_is_valid(domain, &name)),
                     V::I(0),
                     V::I(oid),
                     V::I(0),
@@ -4288,12 +4331,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(false),
                     V::N,
                     V::N,
-                    t(format!("({})", expression.trim())),
+                    expression.map_or(V::N, |e| t(format!("({})", e.trim()))),
                     V::N,
                     V::N,
                     V::N,
                     V::N,
                     V::N,
+                    V::B(true),
+                    V::B(false),
                 ]
             }))
             .collect(),

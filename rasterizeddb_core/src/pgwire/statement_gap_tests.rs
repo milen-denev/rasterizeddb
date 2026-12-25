@@ -207,3 +207,52 @@ async fn a_collated_text_is_not_compared_with_a_number() {
     ])
     .await;
 }
+
+/// Breaks when a `NOT NULL` is not listed as a constraint, loses the name it
+/// was given, or is not renamed and dropped by it. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_not_null_is_a_constraint_with_a_name() {
+    in_order(&[
+        ("CREATE TABLE nn (a int PRIMARY KEY, b int NOT NULL, c int CONSTRAINT given NOT NULL, d int, CONSTRAINT dn NOT NULL d)", ""),
+        (
+            "SELECT conname, conenforced, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nn'::regclass AND contype = 'n' ORDER BY 1",
+            "dn|t|NOT NULL d / given|t|NOT NULL c / nn_a_not_null|t|NOT NULL a / nn_b_not_null|t|NOT NULL b",
+        ),
+        (
+            "SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'nn' ORDER BY 1",
+            "dn|CHECK / given|CHECK / nn_a_not_null|CHECK / nn_b_not_null|CHECK / nn_pkey|PRIMARY KEY",
+        ),
+        ("SELECT check_clause FROM information_schema.check_constraints WHERE constraint_name = 'given'", "c IS NOT NULL"),
+        ("CREATE TABLE nl (LIKE nn)", ""),
+        (
+            "SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'nl'::regclass",
+            "dn given nn_a_not_null nn_b_not_null",
+        ),
+        ("ALTER TABLE nn RENAME CONSTRAINT nn_b_not_null TO nb", ""),
+        ("ALTER TABLE nn RENAME CONSTRAINT nb TO given", "!42710 constraint \"given\" for relation \"nn\" already exists"),
+        ("ALTER TABLE nn RENAME COLUMN b TO bb", ""),
+        ("ALTER TABLE nn DROP CONSTRAINT nn_a_not_null", "!42P16 column \"a\" is in a primary key"),
+        ("ALTER TABLE nn DROP CONSTRAINT nn_pkey, DROP CONSTRAINT nn_a_not_null", ""),
+        ("ALTER TABLE nn DROP CONSTRAINT nb", ""),
+        ("INSERT INTO nn VALUES (NULL, NULL, 1, 1)", ""),
+        ("DELETE FROM nn", ""),
+        ("ALTER TABLE nn ADD CONSTRAINT q NOT NULL bb", ""),
+        ("ALTER TABLE nn ADD COLUMN g int DEFAULT 1 CONSTRAINT gn NOT NULL", ""),
+        ("ALTER TABLE nn ALTER c DROP NOT NULL", ""),
+        ("ALTER TABLE nn ALTER c SET NOT NULL", ""),
+        ("ALTER TABLE nn DROP COLUMN d", ""),
+        ("SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'nn'::regclass", "gn nn_c_not_null q"),
+        ("CREATE TABLE nt (a int CONSTRAINT x NOT NULL, b int CONSTRAINT x NOT NULL)", "!42710 constraint \"x\" for relation \"nt\" already exists"),
+        ("CREATE TABLE nu (a int NOT NULL, CONSTRAINT nu_a_not_null CHECK (a > 0))", ""),
+        (
+            "SELECT string_agg(conname || contype::text, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'nu'::regclass",
+            "nu_a_not_null1n nu_a_not_nullc",
+        ),
+        ("CREATE DOMAIN nd AS int NOT NULL", ""),
+        ("SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = 'nd'::regtype", "nd_not_null|n|NOT NULL"),
+        ("CREATE TEMP TABLE nm (a int NOT NULL)", ""),
+        ("ALTER TABLE nm DROP CONSTRAINT nm_a_not_null", ""),
+        ("INSERT INTO nm VALUES (NULL)", ""),
+    ])
+    .await;
+}

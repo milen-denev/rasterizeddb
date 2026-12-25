@@ -660,8 +660,19 @@ impl Declarations {
         for key in other_marker_keys(name) {
             self.modifiers.retire(&key);
         }
+        for key in self.not_null_keys(name) {
+            self.modifiers.retire(&key);
+        }
         self.json.retire(name);
         self.retire_constraints(table, name, fields);
+    }
+
+    /// The keys of the records that name `column`'s `NOT NULL`.
+    fn not_null_keys(&self, column: &str) -> Vec<String> {
+        let of = |m: &type_modifier::TypeModifier| {
+            crate::core::rql::not_null_names::of_key(&m.column).is_some_and(|(c, _)| named(c, column))
+        };
+        self.modifiers.live_all().into_iter().filter(of).map(|m| m.column).collect()
     }
 
     /// Retires the UNIQUE keys, this table's foreign keys, CHECKs, path
@@ -994,6 +1005,15 @@ pub(crate) async fn rename_column(
     decl.modifiers.move_key(&varchar_key(from), &varchar_key(to));
     for (old, new) in other_marker_keys(from).into_iter().zip(other_marker_keys(to)) {
         decl.modifiers.move_key(&old, &new);
+    }
+    // The name a client gave its `NOT NULL`. (A derived one follows the
+    // column, as an inline UNIQUE's does.)
+    for old in decl.not_null_keys(from) {
+        let name = crate::core::rql::not_null_names::of_key(&old).map(|(_, name)| name.to_string());
+        match name.and_then(|name| crate::core::rql::not_null_names::record(to, &name)) {
+            Some(record) => decl.modifiers.move_key(&old, &record.column),
+            None => decl.modifiers.retire(&old),
+        }
     }
     decl.json.move_key(from, to);
     // The companion's generation record and the unique keys over it.

@@ -285,6 +285,14 @@ async fn of_a_table(database: &Arc<Database>, state: &SessionState, text: &str) 
     let mut rewritten = false;
     for action in &actions {
         let shown = shown_spaces(&table);
+        match not_null_changed(state, &head, &table, schema, action, rekeyed, &mut statements) {
+            Ok(true) => {
+                rewritten = true;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => return Some(Err(e)),
+        }
         let refusal = match action.first().map(|w| w.to_ascii_uppercase()).as_deref() {
             Some("SET") if word(action, 1, "TABLESPACE") => tablespace(action.get(2)),
             Some("ENABLE" | "DISABLE") => {
@@ -328,6 +336,116 @@ async fn of_a_table(database: &Arc<Database>, state: &SessionState, text: &str) 
         statements.push(vec![format!("{head} {}", action.join(" "))]);
     }
     rewritten.then(|| Ok(Meant::Instead(statements.concat(), "ALTER TABLE")))
+}
+
+/// Writes an action on a `NOT NULL` constraint that has a name into
+/// `statements` as the actions that do it: the engine keeps the constraint
+/// with its column, and the name beside it.
+fn not_null_changed(
+    state: &SessionState,
+    head: &str,
+    table: &str,
+    schema: &TableSchema,
+    action: &[String],
+    rekeyed: bool,
+    statements: &mut Vec<Vec<String>>,
+) -> Result<bool, Failure> {
+    use crate::core::rql::not_null_names::{all, column_of, derived, is_given, written};
+    let word = |i: usize, k: &str| action.get(i).is_some_and(|w| w.eq_ignore_ascii_case(k));
+    // (A temporary table's own names are not the client's: only the column
+    // changes there.)
+    let temporary = state.temp_tables.iter().any(|t| t.real == table);
+    let renamed = |from: &str, to: &str| {
+        (!temporary && !from.eq_ignore_ascii_case(to))
+            .then(|| format!("{head} RENAME CONSTRAINT {} TO {}", quote_ident(from), quote_ident(to)))
+    };
+    let shown = shown_spaces(table);
+    let column = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).map(|f| f.name.clone());
+    let kept = |column: &str| all(schema, table).into_iter().find(|(c, _)| c.eq_ignore_ascii_case(column)).map(|(_, name)| name);
+    // `ADD CONSTRAINT name NOT NULL column`.
+    if word(0, "ADD") && word(1, "CONSTRAINT") && word(3, "NOT") && word(4, "NULL") && action.len() == 6 {
+        let Some(column) = column(&name_of(&action[5])) else { return Ok(false) };
+        let name = name_of(&action[2]);
+        match kept(&column) {
+            Some(own) if own.eq_ignore_ascii_case(&name) => statements.push(Vec::new()),
+            Some(own) => {
+                let message = format!(
+                    "cannot create not-null constraint \"{}\" on column \"{}\" of table \"{shown}\"",
+                    shown_spaces(&name),
+                    shown_spaces(&column)
+                );
+                return Err(("55000", format!("{message} (DETAIL: A not-null constraint named \"{}\" already exists for this column.)", shown_spaces(&own))));
+            }
+            None => {
+                let mut to_run = vec![format!("{head} ALTER COLUMN {} SET NOT NULL", quote_ident(&column))];
+                to_run.extend(renamed(&derived(schema, table, &column), &name));
+                statements.push(to_run);
+            }
+        }
+        return Ok(true);
+    }
+    // `ADD [COLUMN] c type … CONSTRAINT name NOT NULL`.
+    if word(0, "ADD")
+        && !["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "EXCLUDE", "NOT"].iter().any(|k| word(1, k))
+        && let Some((at, name)) = written(action)
+    {
+        let mut of = if word(1, "COLUMN") { 2 } else { 1 };
+        of += if word(of, "IF") { 3 } else { 0 };
+        let Some(added) = action.get(of).map(|w| name_of(w)) else { return Ok(false) };
+        if of >= at || column(&added).is_some() {
+            return Ok(false);
+        }
+        let without: Vec<&str> = action[..at].iter().chain(&action[at + 2..]).map(String::as_str).collect();
+        let mut to_run = vec![format!("{head} {}", without.join(" "))];
+        to_run.extend(renamed(&derived(schema, table, &added), &name));
+        statements.push(to_run);
+        return Ok(true);
+    }
+    let named = |at: usize| {
+        let name = name_of(action.get(at)?);
+        let shown = crate::core::rql::temp_views::shown_name(table);
+        // A key or a check of the name is the one meant.
+        let column = column_of(schema, table, &name).or_else(|| shown.and_then(|shown| column_of(schema, &shown, &name)))?;
+        let other = crate::core::rql::unique_key::primary_key_of_named(schema, table).is_some_and(|k| k.name.eq_ignore_ascii_case(&name));
+        (!other).then_some((column, name))
+    };
+    if word(0, "ALTER") && word(1, "CONSTRAINT") {
+        // There is no table to inherit from this one.
+        let inherits = word(3, "INHERIT") && action.len() == 4 || word(3, "NO") && word(4, "INHERIT") && action.len() == 5;
+        if !inherits || named(2).is_none() {
+            return Ok(false);
+        }
+        statements.push(Vec::new());
+        return Ok(true);
+    }
+    let (column, name) = if word(0, "DROP") && word(1, "CONSTRAINT") {
+        let at = if word(2, "IF") { 4 } else { 2 };
+        let Some(found) = named(at) else { return Ok(false) };
+        found
+    } else {
+        let at = if word(1, "COLUMN") { 2 } else { 1 };
+        let drops = word(0, "ALTER") && word(at + 1, "DROP") && word(at + 2, "NOT") && word(at + 3, "NULL") && action.len() == at + 4;
+        let of = action.get(at).filter(|_| drops).and_then(|w| column(&name_of(w)));
+        let Some((column, name)) = of.and_then(|c| kept(&c).map(|name| (c, name))) else { return Ok(false) };
+        // With no name of its own, it is dropped as written.
+        if temporary || !is_given(schema, &name) {
+            return Ok(false);
+        }
+        (column, name)
+    };
+    let drop = ["DROP", "NOT", "NULL"].map(String::from);
+    if let Some((code, message)) = of_a_column(table, schema, &column, &drop, rekeyed) {
+        // (Told of the constraint, the state is another.)
+        let code = if word(0, "DROP") && code == "42601" { "55000" } else { code };
+        return Err((code, message));
+    }
+    let mut to_run: Vec<String> = match column_of(schema, table, &name) {
+        Some(_) => renamed(&name, &derived(schema, table, &column)).into_iter().collect(),
+        None => Vec::new(),
+    };
+    to_run.push(format!("{head} ALTER COLUMN {} DROP NOT NULL", quote_ident(&column)));
+    statements.push(to_run);
+    Ok(true)
 }
 
 /// The sequence that numbers the identity column `column`.

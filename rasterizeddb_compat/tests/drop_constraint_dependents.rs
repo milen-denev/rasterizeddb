@@ -61,12 +61,12 @@ async fn refused(pool: &sqlx::PgPool, sql: &str) -> (String, String) {
     (db.code().map(|c| c.to_string()).unwrap_or_default(), message)
 }
 
-/// Every constraint of the test's tables, as `name|type`.
+/// Every constraint of the test's tables but their `NOT NULL`s, as `name|type`.
 async fn constraints(pool: &sqlx::PgPool) -> Vec<String> {
     rows(
         pool,
         "SELECT conname, contype FROM pg_constraint \
-         WHERE conrelid IN ('\"t1\"'::regclass, 'ref1'::regclass, 'ref2'::regclass, 'ref3'::regclass) ORDER BY conname",
+         WHERE conrelid IN ('\"t1\"'::regclass, 'ref1'::regclass, 'ref2'::regclass, 'ref3'::regclass) AND contype <> 'n' ORDER BY conname",
     )
     .await
 }
@@ -161,16 +161,16 @@ async fn a_table_level_key_and_a_self_reference_follow_the_same_rule() {
     let of = |tables: &str| format!("SELECT conname, contype FROM pg_constraint WHERE conrelid IN ({tables}) ORDER BY conname");
 
     run(&pool, "ALTER TABLE tl DROP CONSTRAINT tl_pkey CASCADE").await;
-    assert_eq!(rows(&pool, &of("'tl'::regclass, 'tlr'::regclass")).await, ["tlr_pkey|p"]);
+    assert_eq!(rows(&pool, &of("'tl'::regclass, 'tlr'::regclass")).await, ["tl_id_not_null|n", "tlr_id_not_null|n", "tlr_pkey|p"]);
     run(&pool, "INSERT INTO tlr VALUES (1, 42)").await;
 
     // The table's own reference to itself goes with its key.
     run(&pool, "ALTER TABLE s DROP CONSTRAINT s_pkey CASCADE").await;
-    assert_eq!(rows(&pool, &of("'s'::regclass")).await, Vec::<String>::new());
+    assert_eq!(rows(&pool, &of("'s'::regclass")).await, ["s_id_not_null|n"]);
     run(&pool, "INSERT INTO s VALUES (1, 99), (1, 98)").await;
 
     run(&pool, r#"ALTER TABLE "Mixed" DROP CONSTRAINT "Mixed_pkey" CASCADE"#).await;
-    assert_eq!(rows(&pool, &of("'\"Mixed\"'::regclass, 'mixr'::regclass")).await, ["mixr_pkey|p"]);
+    assert_eq!(rows(&pool, &of("'\"Mixed\"'::regclass, 'mixr'::regclass")).await, ["Mixed_Id_not_null|n", "mixr_id_not_null|n", "mixr_pkey|p"]);
 }
 
 /// What does not depend on a key leaves it free to go, as before.
