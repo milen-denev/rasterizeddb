@@ -333,6 +333,35 @@ impl Routine {
         Ok(block)
     }
 
+    /// [`Self::parse_to_run`], kept for the next call: a statement runs a body
+    /// for each of its rows.
+    pub(crate) fn body_to_run(&self) -> Result<std::sync::Arc<super::triggers::PlBlock>, Refusal> {
+        struct Read {
+            before: String,
+            body: String,
+            returns: String,
+            block: std::sync::Arc<super::triggers::PlBlock>,
+        }
+        /// How many are kept, and the longest of them.
+        const MOST: usize = 64;
+        const LONGEST: usize = 64 << 10;
+        static READ: std::sync::Mutex<Vec<Read>> = std::sync::Mutex::new(Vec::new());
+        let known = |read: &Read| read.body == self.body && read.returns == self.return_type && read.before == self.around.0;
+        if let Some(read) = READ.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|read| known(read)) {
+            return Ok(read.block.clone());
+        }
+        let block = std::sync::Arc::new(self.parse_to_run()?);
+        if self.body.len() + self.around.0.len() <= LONGEST {
+            let read = Read { before: self.around.0.clone(), body: self.body.clone(), returns: self.return_type.clone(), block: block.clone() };
+            let mut kept = READ.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= MOST {
+                kept.remove(0);
+            }
+            kept.push(read);
+        }
+        Ok(block)
+    }
+
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
     /// default, and what it is planned by ([`Planning::code`]), then after a

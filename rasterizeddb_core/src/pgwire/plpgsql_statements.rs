@@ -120,6 +120,9 @@ async fn computed(
     (new, old): (Option<&Values>, Option<&Values>),
     vars: &Vars,
 ) -> io::Result<Result<(Option<String>, String), Failure>> {
+    if let Some((value, ty)) = plain_values::value(ctx.database, expr, vars) {
+        return Ok(Ok((value, ty.to_string())));
+    }
     let text = match substitute(expr, ctx, new, old, vars) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
@@ -610,6 +613,9 @@ pub(super) async fn assert(
     rows: (Option<&Values>, Option<&Values>),
     vars: &Vars,
 ) -> io::Result<Result<(), Failure>> {
+    if plain_values::holds(ctx.database, condition, vars) == Some(true) {
+        return Ok(Ok(()));
+    }
     let text = match substitute(condition, ctx, rows.0, rows.1, vars) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),

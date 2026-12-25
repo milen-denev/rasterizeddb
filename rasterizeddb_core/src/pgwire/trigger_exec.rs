@@ -58,6 +58,8 @@ mod plpgsql_cursors;
 mod returned_rows;
 #[path = "reg_variables.rs"]
 mod reg_variables;
+#[path = "plain_values.rs"]
+mod plain_values;
 #[path = "set_calls.rs"]
 mod set_calls;
 #[path = "value_calls.rs"]
@@ -1530,6 +1532,14 @@ async fn run_each(
             PlStmt::If { branches, otherwise } => {
                 let mut taken: Option<&Vec<PlStmt>> = None;
                 for (cond, body) in branches {
+                    match plain_values::holds(ctx.database, cond, vars) {
+                        Some(true) => {
+                            taken = Some(body);
+                            break;
+                        }
+                        Some(false) => continue,
+                        None => {}
+                    }
                     let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
                         Ok(text) => text,
                         Err(e) => return Ok(Err(e)),
@@ -1563,13 +1573,18 @@ async fn run_each(
                 let Some(expr) = expr.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
                     return Ok(Ok(Some(Returned::Nothing)));
                 };
-                let text = match substitute(expr, ctx, None, None, vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
-                let (value, from) = match Box::pin(trigger_records::typed_value(database, state, &text)).await? {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e)),
+                let (value, from) = match plain_values::value(ctx.database, expr, vars) {
+                    Some((value, ty)) => (value, ty.to_string()),
+                    None => {
+                        let text = match substitute(expr, ctx, None, None, vars) {
+                            Ok(text) => text,
+                            Err(e) => return Ok(Err(e)),
+                        };
+                        match Box::pin(trigger_records::typed_value(database, state, &text)).await? {
+                            Ok(v) => v,
+                            Err(e) => return Ok(Err(e)),
+                        }
+                    }
                 };
                 // As the function's type holds it: 3.7 of an `integer` one is 4.
                 let returns = vars.iter().find(|(name, _, _)| name == plpgsql_statements::RETURNS).map(|(_, ty, _)| ty.clone());
@@ -1804,11 +1819,17 @@ async fn run_each(
                         *slot = 1;
                         continue;
                     };
-                    let text = match substitute(expr, ctx, new.as_ref(), old.as_ref(), vars) {
-                        Ok(text) => text,
-                        Err(e) => return Ok(Err(e)),
+                    let bound = match plain_values::value(ctx.database, expr, vars) {
+                        Some((value, _)) => Ok(value),
+                        None => {
+                            let text = match substitute(expr, ctx, new.as_ref(), old.as_ref(), vars) {
+                                Ok(text) => text,
+                                Err(e) => return Ok(Err(e)),
+                            };
+                            Box::pin(value_of(database, state, &text)).await?
+                        }
                     };
-                    *slot = match Box::pin(value_of(database, state, &text)).await? {
+                    *slot = match bound {
                         Ok(Some(v)) => match v.trim().parse::<i64>() {
                             Ok(n) => n,
                             Err(_) => return Ok(Err(("22P02".into(), format!("invalid input syntax for type integer: \"{v}\"")))),
@@ -1864,14 +1885,21 @@ async fn run_each(
                 #[cfg(feature = "logical_replication")]
                 slots.settle();
                 if let Some(cond) = cond {
-                    let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
-                        Ok(text) => text,
-                        Err(e) => return Ok(Err(e)),
+                    let holds = match plain_values::holds(ctx.database, cond, vars) {
+                        Some(holds) => holds,
+                        None => {
+                            let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
+                                Ok(text) => text,
+                                Err(e) => return Ok(Err(e)),
+                            };
+                            match Box::pin(is_true(database, state, &text)).await? {
+                                Ok(holds) => holds,
+                                Err(e) => return Ok(Err(e)),
+                            }
+                        }
                     };
-                    match Box::pin(is_true(database, state, &text)).await? {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => return Ok(Err(e)),
+                    if !holds {
+                        break;
                     }
                 }
                 match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
@@ -1883,16 +1911,19 @@ async fn run_each(
             PlStmt::Leave { exit, label, when } => {
                 let leaves = match when {
                     None => true,
-                    Some(cond) => {
-                        let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
-                            Ok(text) => text,
-                            Err(e) => return Ok(Err(e)),
-                        };
-                        match Box::pin(is_true(database, state, &text)).await? {
-                            Ok(leaves) => leaves,
-                            Err(e) => return Ok(Err(e)),
+                    Some(cond) => match plain_values::holds(ctx.database, cond, vars) {
+                        Some(leaves) => leaves,
+                        None => {
+                            let text = match substitute(cond, ctx, new.as_ref(), old.as_ref(), vars) {
+                                Ok(text) => text,
+                                Err(e) => return Ok(Err(e)),
+                            };
+                            match Box::pin(is_true(database, state, &text)).await? {
+                                Ok(leaves) => leaves,
+                                Err(e) => return Ok(Err(e)),
+                            }
                         }
-                    }
+                    },
                 };
                 if leaves {
                     return Ok(Ok(Some(Returned::Leave { exit: *exit, label: label.clone() })));
@@ -2626,7 +2657,7 @@ pub(super) async fn run_function(
     if too_deep(depth) {
         return Ok(Err(("54001".into(), "stack depth limit exceeded: PL/pgSQL functions call each other too deep".into())));
     }
-    let block = match routine.parse_to_run() {
+    let block = match routine.body_to_run() {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -2669,9 +2700,13 @@ pub(super) async fn run_function(
     for (n, arg) in args.iter().enumerate() {
         // (A bare `bit` of a declaration has no length, that of a cast one bit.)
         let ty = routine.arg_types.get(n).map(|ty| crate::core::rql::type_modifier::without_bit_length(ty).to_string()).unwrap_or_default();
-        let value = match Box::pin(value_of(database, state, &format!("CAST(({arg}) AS {})", if ty.is_empty() { "text" } else { &ty }))).await? {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(e)),
+        let cast = format!("CAST(({arg}) AS {})", if ty.is_empty() { "text" } else { &ty });
+        let value = match plain_values::value(database, &cast, &[]) {
+            Some((value, _)) => value,
+            None => match Box::pin(value_of(database, state, &cast)).await? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            },
         };
         if value.is_none() && routine.strict {
             // No rows of a set, and a row of NULLs of any other.
@@ -2760,7 +2795,9 @@ async fn run_function_body(
         .await?;
     let void = routine.return_type.eq_ignore_ascii_case("void");
     match ran {
-        // (A `void` has one value in PostgreSQL, which is no NULL.)
+        // (A `void` has one value in PostgreSQL, which is no NULL, but for an
+        // SQL body's.)
+        Ok(Some(Returned::Value(_) | Returned::Nothing) | None) if void && ctx.returned.is_none() && plpgsql_context::is_sql(ctx) => Ok(Ok(None)),
         Ok(Some(Returned::Value(_) | Returned::Nothing) | None) if void && ctx.returned.is_none() => Ok(Ok(Some(String::new()))),
         Ok(Some(Returned::Value(v))) => Ok(Ok(if void { None } else { v })),
         Ok(Some(Returned::Leave { exit, .. })) => Ok(Err(plpgsql_statements::outside_a_loop(exit))),

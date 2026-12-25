@@ -159,9 +159,45 @@ async fn what_a_function_raises_is_told_for_each_run() {
         let got: Vec<u32> = notices(&db, &mut s, sql).await.iter().map(|n| n.rsplit('s').next().unwrap().parse().unwrap()).collect();
         assert!(got.len() == 9 && got.is_sorted(), "{sql}: {got:?}");
     }
-    // For more rows than a function is run for, it is put in as before.
+    // For any number of rows.
     let rows = q(&db, &mut s, "select count(says(g)), sum(says(g)) from generate_series(1, 100002) g").await.unwrap();
     assert_eq!(rows, [[Some("100002".to_string()), Some("5000250003".to_string())]]);
+}
+
+/// A body of plain expressions gives what PostgreSQL gives, its errors and
+/// where they are among it, and is ended by `statement_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_of_plain_expressions_is_run_for_each_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "create function pv(i int, d numeric(10,2), s text) returns text language plpgsql as $$\ndeclare n int := 0; t text := '';\nbegin\n  \
+         for k in 1..i loop\n    continue when k % 2 = 0;\n    n := n + k;\n    \
+         if n > 8 and s is not null then t := t || s || k; elsif d >= 1.5 then t := t || '.'; end if;\n    exit when k >= 9;\n  end loop;\n  \
+         while n > 10 loop n := n - 7; end loop;\n  if i = 99 then return 1 / (n - n); end if;\n  raise notice '% %', t, d / 3;\n  \
+         return t || ':' || n || ':' || coalesce(s, 'none');\nend $$",
+        "create function sm(i int) returns smallint language plpgsql as $$ begin return i * 1000; end $$",
+        "create function long(i int) returns int language plpgsql as $$ begin for k in 1..2000000000 loop i := i + 0; end loop; return i; end $$",
+    ] {
+        q(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let of = |rows: &[&str]| -> Vec<Vec<Option<String>>> { rows.iter().map(|v| vec![Some(v.to_string())]).collect() };
+    let rows = q(&db, &mut s, "select pv(g, 1.50, 'x') from generate_series(1, 12, 4) g").await.unwrap();
+    assert_eq!(rows, of(&[".:1:x", "..x5:9:x", "..x5x7x9:4:x"]));
+    assert_eq!(q(&db, &mut s, "select pv(3, 0, null)").await.unwrap(), of(&[":4:none"]));
+    let told = notices(&db, &mut s, "select pv(1, 1.50, 'x')").await;
+    assert!(told.len() == 1 && told[0].ends_with(". 0.50000000000000000000"), "{told:?}");
+    assert_eq!(q(&db, &mut s, "select sm(3)").await.unwrap(), of(&["3000"]));
+    for (sql, code, place) in [
+        ("select pv(99, 0, null)", "22012", " line 11 at RETURN"),
+        ("select sm(33)", "22003", "while casting return value to function's return type"),
+    ] {
+        let error = q(&db, &mut s, sql).await.unwrap_err();
+        assert!(error.contains(code) && error.contains(place), "{sql}: {error}");
+    }
+    q(&db, &mut s, "set statement_timeout = 300").await.unwrap();
+    let error = q(&db, &mut s, "select sum(long(g)) from generate_series(1, 3) g").await.unwrap_err();
+    assert!(error.contains("57014"), "{error}");
 }
 
 /// An error tells the line of the body as it was written, the first after
