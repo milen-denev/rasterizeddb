@@ -248,7 +248,7 @@ const NEXT_CLAUSE: &[&str] = &[
 const AFTER_LABELS: &[&str] =
     &["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
 
-fn is_any(toks: &[Tok<'_>], i: usize, words: &[&str]) -> bool {
+pub(super) fn is_any(toks: &[Tok<'_>], i: usize, words: &[&str]) -> bool {
     toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)))
 }
 
@@ -273,7 +273,7 @@ fn follows_relation(toks: &[Tok<'_>], i: usize) -> bool {
 /// Whether the reserved word at `i` begins its clause there, going by what is
 /// after it. One that does not (`FROM a order, b`, `FROM a where JOIN b`) is
 /// read as a name, by the parsers after this scan too.
-fn begins_clause(toks: &[Tok<'_>], i: usize) -> bool {
+pub(super) fn begins_clause(toks: &[Tok<'_>], i: usize) -> bool {
     let next = |words: &[&str]| is_any(toks, i + 1, words);
     let Some(t @ Tok::Word { text, quoted: false }) = toks.get(i) else { return false };
     match text.to_ascii_uppercase().as_str() {
@@ -292,7 +292,7 @@ fn begins_clause(toks: &[Tok<'_>], i: usize) -> bool {
 }
 
 /// The word that is the alias of the relation written up to `next`.
-fn alias_at(toks: &[Tok<'_>], next: usize) -> Option<usize> {
+pub(super) fn alias_at(toks: &[Tok<'_>], next: usize) -> Option<usize> {
     let given = toks.get(next).is_some_and(|t| is_kw(t, "AS"));
     let at = if given { next + 1 } else { next };
     let t @ Tok::Word { quoted, .. } = toks.get(at)? else { return None };
@@ -409,7 +409,7 @@ pub(crate) fn skip_alias(toks: &[Tok<'_>], i: usize) -> usize {
 
 /// [`relation_span_at`] where nothing but a name may stand: a reserved word
 /// there is one (`FROM order`), folded, and the last of the answer says so.
-fn name_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize, bool)> {
+pub(super) fn name_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize, bool)> {
     let word = |i: usize| matches!(toks.get(i), Some(t @ Tok::Word { quoted, .. }) if *quoted || !reserved(t));
     while is_any(toks, i, &["ONLY", "LATERAL"]) && (word(i + 1) || is_any(toks, i + 1, &["ONLY", "LATERAL"])) {
         i += 1;
@@ -1001,7 +1001,7 @@ fn ends_list(toks: &[Tok<'_>], i: usize, writes: bool) -> bool {
 /// Words after which `(` is a subquery's, whatever precedes it:
 /// `ARRAY(SELECT …)` and `LIMIT (SELECT …)` read relations as much as
 /// `IN (SELECT …)` does.
-fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
+pub(super) fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
     t.is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH") || is_kw(t, "VALUES") || is_kw(t, "TABLE"))
 }
 
@@ -1011,11 +1011,59 @@ fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
 fn begins_an_argument_query(toks: &[Tok<'_>], i: usize) -> bool {
     // Reserved: no column's name, wherever it stands.
     if is_any(toks, i, &["SELECT"]) {
-        return true;
+        return !ends_item(toks, i + 1);
     }
     let due = matches!(i.checked_sub(1).map(|p| &toks[p]), Some(Tok::Punct(',' | '[' | ')')))
         || i > 0 && is_any(toks, i - 1, &["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT"]);
-    due && (opens_a_query(toks.get(i)) || (is_any(toks, i, &["DELETE"]) && is_any(toks, i + 1, &["FROM"])))
+    // (`FROM f(1) values, t`: the word is an alias there.)
+    due && ((is_any(toks, i, &["VALUES", "TABLE"]) && !follows_relation(toks, i + 1))
+        || begins_with_items(toks, i)
+        || (is_any(toks, i, &["DELETE"]) && is_any(toks, i + 1, &["FROM"])))
+}
+
+/// Whether a `WITH` stands at `i` whose items follow it (`WITH a AS (…)`),
+/// and is not a word of what is before it: `f(1) WITH ORDINALITY u`, `time(3)
+/// WITH TIME ZONE`, `FETCH FIRST 1 ROW WITH TIES`.
+fn begins_with_items(toks: &[Tok<'_>], i: usize) -> bool {
+    if !is_any(toks, i, &["WITH"]) || !matches!(toks.get(i + 1), Some(Tok::Word { .. })) {
+        return false;
+    }
+    if is_any(toks, i + 1, &["RECURSIVE"]) && matches!(toks.get(i + 2), Some(Tok::Word { .. })) && !is_any(toks, i + 2, &["AS"]) {
+        return true;
+    }
+    let mut at = i + 2;
+    if toks.get(at) == Some(&Tok::Punct('(')) {
+        at = past_parens(toks, at);
+    }
+    if !is_any(toks, at, &["AS"]) {
+        return false;
+    }
+    at += 1;
+    while is_any(toks, at, &["NOT", "MATERIALIZED"]) {
+        at += 1;
+    }
+    toks.get(at) == Some(&Tok::Punct('('))
+}
+
+/// Whether the parenthesis at `i`, written after a word, holds the query of an
+/// `INSERT` (`INSERT INTO t (SELECT …)`, `INSERT INTO s.t AS a (SELECT …)`,
+/// `… OVERRIDING USER VALUE (SELECT …)`), or its columns: the word is no call.
+fn holds_inserted(toks: &[Tok<'_>], i: usize) -> bool {
+    if i >= 3 && is_any(toks, i - 1, &["VALUE"]) && is_any(toks, i - 2, &["SYSTEM", "USER"]) && is_any(toks, i - 3, &["OVERRIDING"]) {
+        return true;
+    }
+    // Back over the target's name and its alias, no further.
+    for at in (i.saturating_sub(16)..i).rev() {
+        match &toks[at] {
+            Tok::Word { quoted: false, .. } if is_any(toks, at, &["INTO"]) && !after_dot(toks, at) => {
+                return at > 0 && at + 1 < i && is_any(toks, at - 1, &["INSERT"]);
+            }
+            Tok::Word { quoted: false, .. } if is_any(toks, at, &["SELECT", "VALUES", "FROM", "WITH", "RETURNING"]) => return false,
+            Tok::Word { .. } | Tok::Punct('.') => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// One level of parentheses or brackets in [`statement_lock_set`]'s scan (the
@@ -1496,9 +1544,20 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
 /// what that one read.
 pub(crate) fn stands_as_a_relation(sql: &str, wanted: &[String]) -> bool {
     const ENDS: &[&str] = &[
-        "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "SET", "SELECT", "VALUES", "RETURNING",
-        "UNION", "INTERSECT", "EXCEPT", "WITH",
+        "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "SET", "SELECT", "RETURNING", "UNION",
+        "INTERSECT", "EXCEPT",
     ];
+    // One that begins no clause there is a name or an alias, after which a
+    // list goes on (`FROM f(1) WITH ORDINALITY u, t`, `FROM a set, t`).
+    let ends_at = |toks: &[Tok<'_>], i: usize| {
+        (is_any(toks, i, ENDS) && begins_clause(toks, i))
+            || begins_with_items(toks, i)
+            || (is_any(toks, i, &["VALUES"])
+                && toks.get(i + 1) == Some(&Tok::Punct('('))
+                && (i == 0
+                    || matches!(toks[i - 1], Tok::Punct('(' | ','))
+                    || is_any(toks, i - 1, &["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT"])))
+    };
     let toks = tokens(sql);
     let items = cte_items(&toks);
     // Of each open parenthesis or bracket: whether it holds a call's
@@ -1536,7 +1595,7 @@ pub(crate) fn stands_as_a_relation(sql: &str, wanted: &[String]) -> bool {
             }
             Tok::Punct(',') => next = list,
             Tok::Word { text, quoted } => {
-                let ends = is_any(&toks, i, ENDS);
+                let ends = ends_at(&toks, i);
                 if next && !ends && !is_any(&toks, i, &["ONLY", "LATERAL"]) {
                     let (mut at, mut name) = (i, word_text(text, *quoted));
                     while let (Some(Tok::Punct('.')), Some(Tok::Word { text, quoted })) = (toks.get(at + 1), toks.get(at + 2)) {
@@ -1594,7 +1653,7 @@ fn scan(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<Fo
     for &(at, mode) in &notes.due {
         let start = name_begins(toks, at);
         let Written::Whole(name, next) = name_written(sql, toks, spans, start) else { continue };
-        if constant_argument(sql, toks, spans, start) {
+        if constant_argument(sql, toks, spans, start, true) {
             continue;
         }
         if let Some(known) = found.iter_mut().find(|f| f.start == start && !f.function) {
@@ -1614,8 +1673,10 @@ fn scan(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<Fo
 
 /// Whether a constant stands at `at` behind a comma among the arguments of a
 /// call or the elements of an array: the next of those, and no relation of
-/// the query before it (`f(1, SELECT v FROM t, 2)`).
-fn constant_argument(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize) -> bool {
+/// the query before it (`f(1, SELECT v FROM t, 2)`). `certain`: where the
+/// parentheses begin with that query it is not told from a relation of it
+/// (`ARRAY(SELECT v FROM t, 2024)`), and is taken for one.
+fn constant_argument(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize, certain: bool) -> bool {
     let value = if toks.get(at) == Some(&Tok::Punct('-')) { at + 1 } else { at };
     if toks.get(value) != Some(&Tok::Other) || at == 0 || toks[at - 1] != Tok::Punct(',') {
         return false;
@@ -1635,11 +1696,28 @@ fn constant_argument(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize
             Tok::Punct('(' | '[') if depth > 0 => depth -= 1,
             Tok::Punct('[') => return true,
             Tok::Punct('(') => {
-                return match i.checked_sub(1).map(|p| &toks[p]) {
+                let called = match i.checked_sub(1).map(|p| &toks[p]) {
                     Some(name @ Tok::Word { quoted, .. }) => *quoted || !NOT_A_CALL.iter().any(|kw| is_kw(name, kw)),
                     _ => false,
                 };
+                return called && !holds_inserted(toks, i) && (!certain || argument_before_a_query(toks, i, at));
             }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a comma ends an argument in the parentheses opened at `open`
+/// before any query begins among them, up to `end`.
+fn argument_before_a_query(toks: &[Tok<'_>], open: usize, end: usize) -> bool {
+    let mut depth = 0usize;
+    for i in open + 1..end {
+        match &toks[i] {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Tok::Punct(',') if depth == 0 => return true,
+            t if depth == 0 && opens_a_query(Some(t)) && !after_dot(toks, i) => return false,
             _ => {}
         }
     }
@@ -1770,7 +1848,7 @@ pub(crate) fn called_in_lists(sql: &str) -> Result<Vec<Called>, String> {
         .due
         .iter()
         .map(|&(at, _)| name_begins(&toks, at))
-        .find(|&start| matches!(name_written(sql, &toks, &spans, start), Written::Odd) && !constant_argument(sql, &toks, &spans, start));
+        .find(|&start| matches!(name_written(sql, &toks, &spans, start), Written::Odd) && !constant_argument(sql, &toks, &spans, start, false));
     if let Some(start) = odd {
         let near: String = sql[spans[start].start..].chars().take_while(|c| !c.is_whitespace()).take(40).collect();
         return Err(format!("syntax error at or near \"{near}\""));
@@ -1827,6 +1905,8 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
                     Some(prev @ Tok::Word { quoted, .. }) => *quoted || !NOT_A_CALL.iter().any(|kw| is_kw(prev, kw)),
                     _ => false,
                 };
+                let query = opens_a_query(toks.get(i + 1)) || toks.get(i + 1) == Some(&Tok::Punct('('));
+                let arguments = arguments && !(query && holds_inserted(toks, i));
                 let call = arguments
                     && !opens_a_query(toks.get(i + 1))
                     && !is_any(toks, i + 1, &["INSERT", "UPDATE", "DELETE", "MERGE"])
@@ -1898,7 +1978,13 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
         let in_argument = depth!().arguments && begins_an_argument_query(toks, i);
         if in_argument {
             let depth = depth!();
-            (depth.call, depth.list, depth.labels) = (false, None, false);
+            (depth.call, depth.labels) = (false, false);
+            // (Of the other words, each may be a name or an alias in a list,
+            // which then goes on: a name too many costs nothing, and one too
+            // few is held to nothing.)
+            if is_any(toks, i, &["SELECT", "WITH"]) {
+                depth.list = None;
+            }
         }
         let in_call = depth!().call;
         if depth!().list.is_some() && ends_list(toks, i, depth!().writes) {
@@ -2387,6 +2473,15 @@ mod tests {
             "SELECT f(1, TABLE t)",
             "SELECT f(ARRAY[SELECT 1 FROM t])",
             "SELECT 1 FROM a WINDOW w$ AS (ORDER BY b), t AS (ORDER BY b)",
+            "SELECT array(SELECT 1 FROM unnest(a) WITH ORDINALITY u(v, i), t)",
+            "SELECT array(SELECT 1 FROM unnest(a) WITH ORDINALITY AS u(v, i), t)",
+            "SELECT 1 FROM f(1) WITH ORDINALITY, t",
+            "SELECT 1 FROM f(1) values, t",
+            "SELECT 1 FROM f(1) values (a), t",
+            "SELECT 1 FROM a set, t",
+            "SELECT 1 FROM a order, t",
+            "SELECT 1 FROM values, t",
+            "SELECT 1 FROM a JOIN b ON a.c::timestamp(3) WITH TIME ZONE = b.c, t",
         ] {
             assert!(stands_as_a_relation(sql, &wanted), "{sql}");
         }
@@ -2459,9 +2554,40 @@ mod tests {
             "SELECT * FROM \"f\"(1, SELECT v FROM t) x",
             "SELECT * FROM f((SELECT v FROM t)) x",
             "SELECT f(ARRAY[1, TABLE t])",
+            "SELECT f(1, WITH RECURSIVE x AS (SELECT 1) SELECT v FROM t)",
+            "SELECT f(1, WITH x (a) AS MATERIALIZED (SELECT 1) SELECT v FROM t)",
+            "SELECT array(SELECT 1 FROM unnest(a) WITH ORDINALITY u(v, i), t)",
+            "SELECT array(SELECT 1 FROM unnest(a) WITH ORDINALITY AS u(v, i), t)",
+            "SELECT array(SELECT 1 FROM unnest(a) WITH ORDINALITY, t)",
+            "SELECT array(SELECT 1 FROM f(1) values, t)",
+            "SELECT array(SELECT 1 FROM f(1) values (a), t)",
+            "SELECT array(SELECT 1 FROM f(1) table, t)",
         ] {
             assert_eq!(set(sql), s(&[("t", AS)]), "{sql}");
         }
+        assert_eq!(
+            set("SELECT array(SELECT 1 FROM a JOIN b ON a.c::timestamp(3) WITH TIME ZONE = b.c, t)"),
+            s(&[("a", AS), ("b", AS), ("t", AS)])
+        );
+        assert_eq!(set("SELECT array(SELECT 1 FROM a, values, t)"), s(&[("a", AS), ("t", AS), ("values", AS)]));
+        // The parentheses after what an INSERT writes hold its query, whose
+        // list goes on to a table named by a number.
+        for sql in [
+            "INSERT INTO m (SELECT v FROM t, 2024)",
+            "INSERT INTO public.m (SELECT v FROM t, 2024)",
+            "INSERT INTO m AS a (SELECT v FROM t, 2024)",
+            "INSERT INTO m (v) (SELECT v FROM t, 2024)",
+            "INSERT INTO m (v) OVERRIDING USER VALUE (SELECT v FROM t, 2024)",
+            "INSERT INTO m OVERRIDING SYSTEM VALUE (SELECT v FROM t, 2024)",
+            "INSERT INTO m ((SELECT 1) UNION SELECT v FROM t, 2024)",
+            "INSERT INTO m (SELECT v FROM unnest(a) WITH ORDINALITY u(x, i), t, 2024)",
+        ] {
+            assert_eq!(set(sql), s(&[("2024", AS), ("m", RX), ("t", AS)]), "{sql}");
+        }
+        for sql in ["SELECT array(SELECT v FROM t, 2024)", "SELECT 1 LIMIT (SELECT v FROM t, 2024)", "COPY (SELECT v FROM t, 2024) TO STDOUT"] {
+            assert_eq!(set(sql), s(&[("2024", AS), ("t", AS)]), "{sql}");
+        }
+        assert_eq!(set("INSERT INTO m SELECT f(1, SELECT v FROM t, 2024)"), s(&[("m", RX), ("t", AS)]));
         // A name to the parsers, and what stands in the query's own list.
         assert_eq!(set("SELECT f(1, SELECT v FROM t, 1st)"), s(&[("1st", AS), ("t", AS)]));
         assert_eq!(set("SELECT f((SELECT v FROM t, 2))"), s(&[("2", AS), ("t", AS)]));

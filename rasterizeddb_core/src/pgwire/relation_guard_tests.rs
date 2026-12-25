@@ -1444,3 +1444,50 @@ async fn a_refusal_names_what_the_statement_wrote() {
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {P} WHERE n > 0")).await, 2);
 }
+
+/// A table after a function's `WITH ORDINALITY`, or one named by a number,
+/// among the relations of a query in parentheses: asked for as any other,
+/// though a view of the statement reads it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_list_goes_on_past_what_ends_none() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "CREATE TABLE hid (id INT PRIMARY KEY, x TEXT)",
+        "INSERT INTO hid VALUES (1, 's1'), (2, 's2')",
+        "CREATE VIEW hid_v AS SELECT id FROM hid",
+        "CREATE FUNCTION hid_n() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS 'SELECT count(*) FROM hid'",
+        "GRANT SELECT ON hid_v TO worker",
+        "CREATE TABLE \"2024\" (n INT PRIMARY KEY)",
+        "INSERT INTO \"2024\" VALUES (7)",
+        "CREATE VIEW year_v AS SELECT 1 AS one FROM \"2024\"",
+        "GRANT SELECT ON year_v TO worker",
+        "CREATE VIEW shown AS SELECT x FROM hid",
+        "GRANT SELECT ON shown TO worker",
+        "GRANT CREATE ON SCHEMA public TO worker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE mine (v TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE nums (n INT)").await;
+    ok(&db, &mut s, "INSERT INTO nums VALUES (1)").await;
+    for sql in [
+        "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), hid s) FROM hid_v",
+        "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY AS u(a, i), hid s) FROM hid_v",
+        "SELECT array(SELECT s.x FROM generate_series(1, 1) WITH ORDINALITY u(a, i), hid s) FROM (SELECT hid_n()) q",
+        "INSERT INTO mine (SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), hid s, hid_v)",
+        "INSERT INTO nums (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO public.nums (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO nums AS m (SELECT 1 FROM year_v, 2024)",
+        "INSERT INTO nums (n) OVERRIDING USER VALUE (SELECT 1 FROM year_v, 2024)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // A view there is written out, as in any list.
+    assert_eq!(ok(&db, &mut s, "SELECT array(SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), shown s)").await, 1);
+    ok(&db, &mut s, "INSERT INTO mine (SELECT s.x FROM unnest(array[1]) WITH ORDINALITY u(a, i), shown s)").await;
+    assert_eq!(ok(&db, &mut s, "SELECT v FROM mine WHERE v IN ('s1', 's2')").await, 2);
+}
