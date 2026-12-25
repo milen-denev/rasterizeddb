@@ -15229,7 +15229,14 @@ where
         }
     };
     temp_views::say(state);
-    let named = if resolved { None } else { temp_views::named(&state.temp_tables, stmt) };
+    let named = if resolved {
+        None
+    } else {
+        temp_views::named(&state.temp_tables, stmt).or_else(|| temp_views::before_permanent(database, &state.temp_tables, stmt))
+    };
+    if named.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
     let stmt = named.as_deref().unwrap_or(stmt);
     if state.definer_caller.is_some()
         && !resolved
@@ -15709,7 +15716,7 @@ where
         if state.role_rights() && Box::pin(privilege_statements::check(database, state, &rename)).await.is_some() {
             return fail_statement(state, stream, "42501", &format!("must be owner of index {from}")).await;
         }
-        return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
+        return match Box::pin(view_statements::run_resolved_ddl(database, state, &rename)).await? {
             Ok(_) => {
                 if let Err(e) = Box::pin(crate::core::rql::reg_columns::index_renamed(database, &rename, state.current_tx())).await {
                     let message = format!("the columns that hold the index did not follow it: {e}");

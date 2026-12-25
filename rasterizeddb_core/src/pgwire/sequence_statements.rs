@@ -279,7 +279,7 @@ async fn change(
                             crate::core::rql::views::quote_ident(table),
                             crate::core::rql::views::quote_ident(column)
                         );
-                        if let Err(e) = super::view_statements::run_internal_ddl(database, state, &sql).await? {
+                        if let Err(e) = super::view_statements::run_resolved_ddl(database, state, &sql).await? {
                             return failed(e);
                         }
                     }

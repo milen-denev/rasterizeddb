@@ -89,3 +89,67 @@ async fn a_renamed_temporary_table_stays_the_sessions() {
     assert!(send(&db, &mut b, "SELECT count(*) FROM y").await.is_err(), "another session sees it");
     ok(&db, &mut a, "DROP TABLE u, y").await;
 }
+
+/// Beside a permanent `t`, a joined temporary `t` gave its columns the
+/// permanent one's names, and `public.t` in the join was read as the
+/// temporary one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_tells_a_temporary_table_from_the_permanent_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "temp_joined").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut a, "INSERT INTO t VALUES (1, 100), (2, 200)").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE t (id INT, n INT, w TEXT)").await;
+    ok(&db, &mut a, "INSERT INTO pg_temp.t VALUES (1, 7, 'own')").await;
+    for (sql, row) in [
+        ("SELECT t.n, p.n FROM t JOIN public.t p USING (id)", vec!["7", "100"]),
+        ("SELECT p.n, x.w FROM public.t p JOIN t x USING (id)", vec!["100", "own"]),
+        ("SELECT * FROM t JOIN public.t p USING (id)", vec!["1", "7", "own", "100"]),
+        ("SELECT * FROM (SELECT id FROM t) q NATURAL JOIN t", vec!["1", "7", "own"]),
+    ] {
+        let rows = pg_rows(&db, &mut a, sql).await;
+        assert_eq!(rows, [row.into_iter().map(|c| Some(c.to_string())).collect::<Vec<_>>()], "{sql}");
+    }
+}
+
+/// What a type's change does to a table's columns, for a temporary table of a
+/// permanent one's name: it was done to the permanent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_types_change_finds_the_temporary_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "temp_enum").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    ok(&db, &mut a, "CREATE DOMAIN small AS INT CHECK (VALUE < 10)").await;
+    ok(&db, &mut a, "CREATE TABLE t (id INT, x TEXT)").await;
+    ok(&db, &mut a, "INSERT INTO t VALUES (1, 'kept')").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE t (id INT, m mood, s small)").await;
+    ok(&db, &mut a, "INSERT INTO t VALUES (1, 'sad', 1)").await;
+    ok(&db, &mut a, "ALTER TYPE mood ADD VALUE 'glad'").await;
+    ok(&db, &mut a, "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'").await;
+    ok(&db, &mut a, "INSERT INTO t VALUES (2, 'glad', 2)").await;
+    assert_eq!(pg_rows(&db, &mut a, "SELECT m FROM t WHERE id = 1").await[0][0].as_deref(), Some("blue"));
+    ok(&db, &mut a, "ALTER DOMAIN small ADD CONSTRAINT above CHECK (VALUE > 0)").await;
+    assert!(send(&db, &mut a, "INSERT INTO t VALUES (3, 'ok', 0)").await.is_err(), "the domain's new check is not asked");
+    ok(&db, &mut a, "DROP TYPE mood CASCADE").await;
+    assert!(send(&db, &mut a, "SELECT m FROM t").await.is_err(), "the column outlived its type");
+    assert_eq!(pg_rows(&db, &mut a, "SELECT x FROM public.t").await[0][0].as_deref(), Some("kept"));
+}
+
+/// `mood[]`, a column's type, was taken for a quoted name with punctuation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_table_as_a_query_keeps_an_array_of_an_enum() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "temp_as").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+    ok(&db, &mut a, "CREATE TABLE src (id INT, ms mood[])").await;
+    ok(&db, &mut a, "INSERT INTO src VALUES (1, '{sad,ok}')").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE own AS SELECT id, ms FROM src").await;
+    ok(&db, &mut a, "SELECT id, ms INTO TEMP own2 FROM src").await;
+    for table in ["own", "own2"] {
+        assert_eq!(pg_rows(&db, &mut a, &format!("SELECT ms FROM {table}")).await[0][0].as_deref(), Some("{sad,ok}"));
+        assert!(send(&db, &mut a, &format!("INSERT INTO {table} VALUES (2, '{{none}}')")).await.is_err(), "{table} is no array of the enum");
+    }
+}

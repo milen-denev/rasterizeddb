@@ -14,7 +14,8 @@ fn read_only(state: &SessionState) -> bool {
 }
 
 /// The constraint of `column` of `table` replaced by `def`'s, its rows
-/// first changed by `update` (an `UPDATE … SET` list) when given.
+/// first changed by `update` (an `UPDATE … SET` list) when given. `table` is
+/// the name it is kept under, which a temporary table may have to the session.
 async fn replace_constraint(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -38,9 +39,9 @@ async fn replace_constraint(
     for sql in statements {
         let ddl = !sql.starts_with("UPDATE");
         let ran = if ddl {
-            view_statements::run_internal_ddl(database, state, &sql).await?
+            view_statements::run_resolved_ddl(database, state, &sql).await?
         } else {
-            view_statements::run_internal(database, state, &sql).await?
+            view_statements::run_resolved(database, state, &sql).await?
         };
         if let Err(e) = ran {
             return Ok(Err(e));
@@ -378,7 +379,7 @@ async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: 
         if let Err(refusal) = view_statements::before_columns_change(database, state, &change).await? {
             return Ok(Err(refusal));
         }
-        if let Err(e) = view_statements::run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = view_statements::run_resolved_ddl(database, state, &sql).await? {
             return coded(sqlstate_for(&e), e);
         }
         if let Err(e) = privileges::forget_grants(database, &ungranted, tx).await {
@@ -985,7 +986,7 @@ async fn alter_domain(
         }
     }
     for sql in statements {
-        if let Err(e) = view_statements::run_internal_ddl(database, state, &sql).await? {
+        if let Err(e) = view_statements::run_resolved_ddl(database, state, &sql).await? {
             return Ok(Err((sqlstate_for(&e), e)));
         }
     }
