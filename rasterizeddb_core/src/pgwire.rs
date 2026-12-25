@@ -16255,7 +16255,7 @@ where
             let (columns, nulls) = match found {
                 Some((_, true, _)) => return fail_statement(state, stream, "42809", &format!("\"{shown}\" is a partial index {unfit}")).await,
                 Some((columns, false, nulls)) => (columns, if nulls && *kind == "UNIQUE" { " NULLS NOT DISTINCT" } else { "" }),
-                None if index_statements::is_there(database, state, index).await => {
+                None if made_apart(|| index_statements::is_there(database, state, index)).await => {
                     return fail_statement(state, stream, "42809", &format!("\"{shown}\" is not a unique index {unfit}")).await;
                 }
                 None => return fail_statement(state, stream, "42704", &format!("index \"{shown}\" does not exist")).await,
@@ -16826,7 +16826,7 @@ where
         && let Some((table, from, to)) = renamed_column(database, stmt)
         && privilege_statements::check(database, state, stmt).await.is_none()
         && let Err((code, message)) =
-            crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
+            made_apart(|| crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false)).await
     {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -17044,7 +17044,7 @@ where
             Ok(mut statement) => {
                 if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
                     && let Err((code, message)) =
-                        declared_partition_statements::copy_of_parent(database, state, &mut statement).await
+                        made_apart(|| declared_partition_statements::copy_of_parent(database, state, &mut statement)).await
                 {
                     return fail_statement(state, stream, &code, &message).await;
                 }
@@ -17257,7 +17257,7 @@ where
     };
     let stmt = over_temporaries.as_deref().unwrap_or(stmt);
     let put_in = match sequence_role {
-        Some(role) if makes_table => put_in_view_calls(database, state, stmt, Some(role), &view_marks).await,
+        Some(role) if makes_table => made_apart(|| put_in_view_calls(database, state, stmt, Some(role), &view_marks)).await,
         Some(role) => crate::core::rql::functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await,
         None => inline_as_owners(database, state, stmt, &view_marks).await,
     };
@@ -17343,11 +17343,11 @@ where
     let inlined_definers;
     let mut views_checked = false;
     let stmt = if sequence_role.is_some() {
-        if let Some((code, message)) = privilege_statements::definer_refusal(database, state, stmt).await {
+        if let Some((code, message)) = made_apart(|| privilege_statements::definer_refusal(database, state, stmt)).await {
             fail_statement(state, stream, code, &message).await?;
             return Ok(());
         }
-        match inline_as_owners(database, state, stmt, &view_marks).await {
+        match made_apart(|| inline_as_owners(database, state, stmt, &view_marks)).await {
             Ok(None) => stmt,
             Ok(Some(_)) if declares => stmt,
             Ok(Some(text)) => match with_values_of_bodies(database, state, text)
@@ -17359,7 +17359,7 @@ where
                     // The views the statement itself reads are asked for
                     // their functions here: those a SECURITY DEFINER body
                     // reads are read as its owner.
-                    if let Some((code, message)) = view_calls_refusal(database, state, stmt, reader.as_deref()).await {
+                    if let Some((code, message)) = made_apart(|| view_calls_refusal(database, state, stmt, reader.as_deref())).await {
                         fail_statement(state, stream, code, &message).await?;
                         return Ok(());
                     }
@@ -17573,7 +17573,7 @@ where
                 // when the statement's own were put in. EXECUTE is asked of
                 // the role that reads the view, as in PostgreSQL, which asks
                 // the view's owner for the tables only.
-                let text = match put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked), &view_marks).await {
+                let text = match made_apart(|| put_in_view_calls(database, state, &text, reader.as_deref().filter(|_| !views_checked), &view_marks)).await {
                     Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
                         let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
                         return fail_statement(state, stream, "42501", &named).await;
@@ -17914,7 +17914,7 @@ where
         state.partition_internal |= to_partition;
         state.as_it_goes = as_it_goes;
         let ran =
-            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
+            made_apart(|| trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source)).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
         put_temporaries_back(state, hidden);
@@ -18175,13 +18175,7 @@ where
     // a derived table (Npgsql's, as it connects), which ran before the
     // relation existed ("Table not found"). Nothing is built for a statement
     // that names none, which is every ordinary one.
-    let catalog = match crate::core::rql::catalog_views::materialize(
-        stmt,
-        database,
-        effective_tx,
-        Some(&state.catalog),
-    )
-    .await
+    let catalog = match made_apart(|| crate::core::rql::catalog_views::materialize(stmt, database, effective_tx, Some(&state.catalog))).await
     {
         Ok(c) => c,
         Err(e) => {
