@@ -16933,6 +16933,11 @@ tokio::task_local! {
     static FILLED_COLUMNS: std::cell::RefCell<Vec<(String, String)>>;
 }
 
+/// Runs `run`, whose `DROP COLUMN` is of a column kept from the client.
+pub(crate) async fn dropping_a_hidden_column<F: std::future::Future>(run: F) -> F::Output {
+    DROPPING_COMPANION.scope((), run).await
+}
+
 /// [`execute_alter_table`], and what a peer runs in the statement's place
 /// when the default of a column it added reads a table: the rows a peer has
 /// take the values these took.
@@ -30300,13 +30305,17 @@ async fn alter_table_action(
                     let io = old.io_schema.clone();
                     let failed = |e: std::io::Error| e.to_string();
                     if let Some(key) = key {
-                        crate::core::rql::unique_key::remove(io.clone(), &key.name).await.map_err(failed)?;
+                        let old = key.name.clone();
                         let renamed = crate::core::rql::unique_key::UniqueKey {
                             name: to.clone(),
                             primary: key.primary || (renames_the_primary_key && key.predicate.is_none()),
                             ..key
                         };
-                        crate::core::rql::unique_key::append(io.clone(), &renamed).await.map_err(failed)?;
+                        // In its place: the keys are checked in their order.
+                        if !crate::core::rql::unique_key::replace(io.clone(), &old, false, &renamed).await.map_err(failed)? {
+                            crate::core::rql::unique_key::remove(io.clone(), &old).await.map_err(failed)?;
+                            crate::core::rql::unique_key::append(io.clone(), &renamed).await.map_err(failed)?;
+                        }
                     }
                     if let Some((column, primary)) = inline {
                         let record = crate::core::rql::unique_key::UniqueKey {
@@ -31696,8 +31705,16 @@ async fn alter_table_action(
                     // §7 step 3: the declaration is the reload's work. The
                     // sidecar is the source of truth; reloading picks it up,
                     // which is also what arms the write lock for it.
+                    let place = crate::core::rql::unique_key::IN_PLACE_OF.try_with(Clone::clone).ok();
                     return match database
                         .reload_with(&plan.table_name, |old| async move {
+                            if let Some(index) = place
+                                && crate::core::rql::unique_key::replace(old.io_schema.clone(), &index, true, &key)
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                            {
+                                return Ok(());
+                            }
                             crate::core::rql::unique_key::append(old.io_schema.clone(), &key)
                                 .await
                                 .map_err(|e| e.to_string())

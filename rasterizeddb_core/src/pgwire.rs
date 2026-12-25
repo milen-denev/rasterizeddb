@@ -11989,6 +11989,7 @@ where
     let meant_text;
     let mut is_meant = false;
     let stmt = if prepared.is_some() || !state.role_rights() {
+        temp_tables::settle(database, state);
         stmt
     } else {
         temp_views::sync(database, state);
@@ -15983,7 +15984,8 @@ where
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
         // Every index named, read before anything runs: a missing one fails
         // the statement before any of its actions is applied.
-        let mut statements: Vec<String> = others.into_iter().collect();
+        // (Each with the index whose place a constraint takes.)
+        let mut statements: Vec<(String, Option<String>)> = others.into_iter().map(|sql| (sql, None)).collect();
         for (name, kind, index) in &constraints {
             let found = database.schema_view(&table).and_then(|view| {
                 view.schema()
@@ -16015,8 +16017,9 @@ where
                 let told = format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{shown}\" to \"{to}\"");
                 crate::core::notice::push("NOTICE", "00000", told);
             }
-            statements.push(format!("DROP INDEX {}", quote(index)));
-            statements.push(format!("ALTER TABLE {} ADD CONSTRAINT {} {kind}{nulls} ({cols})", quote(&table), quote(name)));
+            statements.push((format!("DROP INDEX {}", quote(index)), None));
+            let add = format!("ALTER TABLE {} ADD CONSTRAINT {} {kind}{nulls} ({cols})", quote(&table), quote(name));
+            statements.push((add, Some(index.clone())));
         }
         // The index is there again where its constraint cannot be made.
         let own_block = state.transaction.is_none();
@@ -16024,8 +16027,13 @@ where
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
         let mut ran = Ok(());
-        for sql in &statements {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
+        for (sql, place) in &statements {
+            let run = view_statements::run_internal_ddl(database, state, sql);
+            let done = match place {
+                Some(index) => crate::core::rql::unique_key::IN_PLACE_OF.scope(index.clone(), run).await?,
+                None => run.await?,
+            };
+            if let Err(message) = done {
                 ran = Err((sqlstate_for(&message), message));
                 break;
             }

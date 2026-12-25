@@ -905,6 +905,43 @@ pub async fn remove_matching<S: StorageIO>(
     Ok(false)
 }
 
+tokio::task_local! {
+    /// The index, dropped just before, whose place the constraint made now
+    /// takes (`ADD UNIQUE USING INDEX`): a row that breaks two keys is told of
+    /// the older one.
+    pub(crate) static IN_PLACE_OF: String;
+}
+
+/// Writes `key` in the place of the last record of `name`, one that is
+/// `dropped` or one that stands. `false`, and nothing is written, where there
+/// is none, or where either has a predicate, which is a record beside it.
+pub async fn replace<S: StorageIO>(schema_io: Arc<S>, name: &str, dropped: bool, key: &UniqueKey) -> io::Result<bool> {
+    if key.predicate.is_some() {
+        return Ok(false);
+    }
+    let io = schema_io.try_create_new(sidecar_name(&schema_io)).await?;
+    let count = io.get_len().await / UNIQUE_KEY_SIZE;
+    let mut buffer = vec![0u8; UNIQUE_KEY_SIZE as usize];
+    for i in (0..count).rev() {
+        let position = i * UNIQUE_KEY_SIZE;
+        let mut cursor = position;
+        if io.read_data_into_buffer(&mut cursor, &mut buffer).await.is_err() {
+            return Ok(false);
+        }
+        let Ok(old) = UniqueKey::from_vec(&buffer) else { continue };
+        if old.is_deleted != dropped || !old.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if old.predicate.is_some() {
+            return Ok(false);
+        }
+        // (Through the log, as in [`remove_matching`].)
+        io.write_data(position, &key.into_vec()).await;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// An `ADD CONSTRAINT` description with its `IF NOT EXISTS` taken out, and
 /// whether there was one: in front (`IF NOT EXISTS CONSTRAINT c …`, `IF NOT
 /// EXISTS UNIQUE (…)`) or after `CONSTRAINT` (`CONSTRAINT IF NOT EXISTS c …`,
