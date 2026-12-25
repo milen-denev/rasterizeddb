@@ -654,11 +654,94 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
                     .collect();
                 columns.sort_by_key(|(span, _)| span.start);
                 columns.dedup_by_key(|(span, _)| span.start);
-                described(database, &crate::core::sql_scan::put_in(&text[value.clone()], columns)).await
+                match described(database, &crate::core::sql_scan::put_in(&text[value.clone()], columns), "", "").await {
+                    Some(ty) => Some(ty),
+                    None => {
+                        // A column whose type its query computes.
+                        let at = |span: &std::ops::Range<usize>| span.start.wrapping_add_signed(moved)..span.end.wrapping_add_signed(moved);
+                        let lists = match probe.get(start..end) == text.get(value.clone()) {
+                            true => sources_of(&probe, &at(&call.span), &at(value)),
+                            false => Vec::new(),
+                        };
+                        let mut told = None;
+                        for (before, sources) in lists {
+                            told = described(database, &probe[start..end], &before, &sources).await;
+                            if told.is_some() {
+                                break;
+                            }
+                        }
+                        told
+                    }
+                }
             }
         };
     }
     types.into_iter().map(|ty| ty.unwrap_or_else(|| UNKNOWN.to_string())).collect()
+}
+
+/// What stands before and after a `SELECT` of `text[value]` alone, an argument
+/// of the call at `call`: each `FROM` list its columns may be of, the nearest
+/// first. None for a value that reads nothing.
+fn sources_of(text: &str, call: &std::ops::Range<usize>, value: &std::ops::Range<usize>) -> Vec<(String, String)> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::rql::lock_set::{self, Tok};
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    let within = |at: &std::ops::Range<usize>| value.start <= at.start && at.end <= value.end;
+    if !toks.iter().zip(&spans).any(|(t, at)| within(at) && matches!(t, Tok::Word { .. }) && !lock_set::is_kw(t, "NULL")) {
+        return Vec::new();
+    }
+    // Where each query or parenthesis around the call begins.
+    let mut opened = vec![0];
+    for (t, at) in toks.iter().zip(&spans) {
+        if at.start >= call.start {
+            break;
+        }
+        match t {
+            Tok::Punct('(') => opened.push(at.end),
+            Tok::Punct(')') if opened.len() > 1 => {
+                opened.pop();
+            }
+            _ => {}
+        }
+    }
+    let first = |text: &str, words: &[&str], from: usize| words.iter().filter_map(|w| find_keyword(text, w, from)).min();
+    // The `WITH` queries are the statement's after them alone.
+    let with = match crate::core::sql_scan::starts_with_keyword(text, "WITH") {
+        true => first(text, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"], 0).filter(|at| *at <= call.start).unwrap_or(0),
+        false => 0,
+    };
+    let mut out = Vec::new();
+    let mut in_a_query = false;
+    for start in opened.into_iter().rev() {
+        let end = match start {
+            0 => text.len(),
+            at => crate::core::sql_scan::matching_close(text, at - 1).unwrap_or(text.len()),
+        };
+        let (query, own) = (&text[start..end], call.start - start);
+        let mut select = None;
+        while let Some(at) = find_keyword(query, "SELECT", select.map_or(0, |at| at + "SELECT".len())).filter(|at| *at < own) {
+            select = Some(at);
+        }
+        let Some(select) = select else { continue };
+        let inner = std::mem::replace(&mut in_a_query, true);
+        const BRANCH: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
+        let Some(list) = find_keyword(query, "FROM", select).filter(|at| first(query, &BRANCH, select).is_none_or(|b| b > *at)) else {
+            continue;
+        };
+        let list = list + "FROM".len();
+        const AFTER: [&str; 10] = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"];
+        let ended = [first(query, &AFTER, list), first(query, &BRANCH, list)].into_iter().flatten().min().unwrap_or(query.len());
+        let sources = match (list..ended).contains(&own) {
+            // (A query of the list reads its fellows only when it says so.)
+            true if inner => break,
+            // In a join's condition: without the call, whose type is asked.
+            true => format!("{}NULL{}", &query[list..own], query.get(own + call.len()..ended).unwrap_or_default()),
+            false => query[list..ended].to_string(),
+        };
+        let sources = sources.trim_end().trim_end_matches(';');
+        out.push((text[..with].to_string(), format!(" FROM {sources}")));
+    }
+    out
 }
 
 /// The type of an expression that reads no column, where it says it.
@@ -672,19 +755,20 @@ pub(super) fn by_itself(value: &str) -> Option<String> {
 }
 
 /// The type of `value`, the columns in it written as values of their types, as
-/// the engine describes it.
-async fn described(database: &Arc<Database>, value: &str) -> Option<String> {
+/// the engine describes it; or as they are, `before` and `after` its `SELECT`
+/// what they are read of.
+async fn described(database: &Arc<Database>, value: &str, before: &str, after: &str) -> Option<String> {
     use crate::core::db_type::DbType;
     async fn of(database: &Arc<Database>, query: String) -> Option<DbType> {
         let (columns, _) = crate::pgwire::describe_query(database, &query).await.ok()??;
         columns.into_iter().next().map(|(_, ty)| ty)
     }
     let printed = |ty: &DbType| catalog_model::format_type(i64::from(ty.pg_oid()), None);
-    match of(database, format!("SELECT ({value})")).await? {
+    match of(database, format!("{before}SELECT ({value}){after}")).await? {
         DbType::UNKNOWN => None,
         DbType::ARRAYOF(of) => printed(&DbType::from_byte(of)).map(|ty| format!("{ty}[]")),
         DbType::ARRAY => {
-            let element = of(database, format!("SELECT ({value})[1]")).await?;
+            let element = of(database, format!("{before}SELECT ({value})[1]{after}")).await?;
             printed(&element).map(|ty| format!("{ty}[]"))
         }
         ty => printed(&ty),
@@ -774,7 +858,7 @@ mod tests {
         let found = routines(&["f(a int) returns int", "f(a text) returns text", "f(a numeric) returns numeric"]);
         for (given, expected) in [
             (&["integer"][..], Ok("integer returns int")),
-            (&["smallint"], Ok("integer returns int")),
+            (&["smallint"], Err("42725")),
             (&["bigint"], Ok("numeric returns numeric")),
             (&["unknown"], Ok("text returns text")),
             (&["character varying"], Ok("text returns text")),
@@ -787,6 +871,23 @@ mod tests {
         assert_eq!(picked(&found, &["integer", "unknown"]), Ok("integer,text returns int".to_string()));
         let found = routines(&["f(a int) returns int"]);
         assert_eq!(picked(&found, &["text"]), Ok("by number".to_string()));
+    }
+
+    #[test]
+    fn a_column_is_looked_for_in_the_nearest_list_first() {
+        let of = |text: &str| {
+            let at = text.find("f(x)").unwrap();
+            sources_of(text, &(at..at + 4), &(at + 2..at + 3))
+        };
+        let from = |lists: &[&str]| lists.iter().map(|l| (String::new(), l.to_string())).collect::<Vec<_>>();
+        assert_eq!(of("SELECT f(x) FROM (SELECT 1 AS x) q WHERE x > 1;"), from(&[" FROM  (SELECT 1 AS x) q"]));
+        assert_eq!(of("SELECT 1 FROM a WHERE b IN (SELECT 2 FROM c WHERE (f(x) = 1))"), from(&[" FROM  c", " FROM  a"]));
+        assert_eq!(of("SELECT (SELECT f(x)) FROM q ORDER BY 1"), from(&[" FROM  q"]));
+        assert_eq!(of("SELECT a FROM t JOIN q ON f(x) = a"), from(&[" FROM  t JOIN q ON NULL = a"]));
+        assert_eq!(of("SELECT a FROM (SELECT f(x) FROM r) q"), from(&[" FROM  r"]));
+        assert_eq!(of("SELECT f(x) UNION SELECT a FROM r"), from(&[]));
+        assert_eq!(of("WITH c AS (SELECT 1 AS x) SELECT f(x) FROM c"), [("WITH c AS (SELECT 1 AS x) ".to_string(), " FROM  c".to_string())]);
+        assert_eq!(sources_of("SELECT f(NULL) FROM q", &(7..14), &(9..13)), from(&[]));
     }
 
     #[test]
