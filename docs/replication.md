@@ -475,6 +475,8 @@ ends of a link reach the same verdict. Schema changes are never dropped this way
 — a `CREATE TABLE` discarded as superseded would leave everything after it with
 nowhere to go. A `TRUNCATE` is a row write here, and a transaction with a
 `setval` in it is dropped with its rows.
+The temporary relation that a `WITH` feeds a write
+from travels with it, and is neither a table it writes nor a schema change.
 
 When each table was last written is rebuilt at start from the replication log,
 as far back as the log goes. It used to be kept in memory only, so after a
