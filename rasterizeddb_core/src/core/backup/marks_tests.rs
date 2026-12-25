@@ -92,7 +92,9 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     #[cfg(not(feature = "sharding_2pc"))]
     assert_eq!(ids(&copy).await, [1, 2]);
     ok(&copy, "INSERT INTO t (id, note) VALUES (4, 'on')").await;
-    assert!(ids(&copy).await.ends_with(&[4]));
+    // (In the order of their ids, not of their writes.)
+    let committed: &[i32] = if cfg!(feature = "sharding_2pc") { &[1, 2, 4, 10] } else { &[1, 2, 4] };
+    assert_eq!(ids(&copy).await, committed);
 
     let none = restore_from(&cfg, &base.path().join("none"), RecoveryTarget::Mark("m2".to_string())).await.unwrap_err();
     assert!(none.to_string().contains("no backup mark named \"m2\"") && none.to_string().contains("m'1"), "{none}");

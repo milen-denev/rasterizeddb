@@ -7917,9 +7917,8 @@ fn column_decimal_type(arg: &[Token], cx: &Cx) -> Option<(u32, u32)> {
     }
 }
 
-/// Whether `arg` (an aggregate's argument) is one column of the current
-/// SELECT's relations (`Cx::relations`) of an integer type SQL Server sums
-/// and averages as an int: tinyint, smallint, int.
+/// Whether SQL Server sums and averages `arg` (an aggregate's argument) as a
+/// whole number ([`integer_column_type`]).
 fn integer_column(arg: &[Token], cx: &Cx) -> bool {
     integer_column_type(arg, cx).is_some()
 }
@@ -8055,12 +8054,27 @@ fn whole_parameter(name: &str, cx: &Cx) -> Option<&'static str> {
 }
 
 /// The SQL Server result type of SUM / AVG over `arg` when it is one
-/// integer column or parameter: `integer` for tinyint, smallint and int,
-/// `bigint` for a bigint.
+/// integer column, parameter or conversion (`CAST(x AS int)`): `integer` for
+/// tinyint, smallint and int, `bigint` for a bigint.
 fn integer_column_type(arg: &[Token], cx: &Cx) -> Option<&'static str> {
     use crate::core::db_type::DbType as D;
     if let [Token { tok: Tok::UserVar(name), .. }] = arg {
         return whole_parameter(name, cx).map(|t| if t == "BIGINT" { "bigint" } else { "integer" });
+    }
+    if let [name, open, inner @ .., _] = arg
+        && open.is_op("(")
+        && matching_paren(arg, 1) == Some(arg.len() - 1)
+    {
+        let ty = match name.upper()?.as_str() {
+            "CAST" | "TRY_CAST" => &inner[find_top(inner, 0, &["AS"])? + 1..],
+            "CONVERT" | "TRY_CONVERT" => inner,
+            _ => return None,
+        };
+        return match number_type(ty)?.0 {
+            "bigint" => Some("bigint"),
+            "integer" | "smallint" => Some("integer"),
+            _ => None,
+        };
     }
     let (qualifier, name) = match arg {
         [c] => (None, c.ident()),
@@ -12030,6 +12044,16 @@ mod tests {
         let spaces = |s: &str| s.replace(' ', "");
         assert_eq!(spaces(&tr(&e, "SELECT SUM(@p0)")), "SELECT((sum($1)))::integer");
         assert_eq!(spaces(&tr(&e, "SELECT AVG(@p0)")), "SELECT(trunc(avg($1)))::integer");
+        // So is one of a value converted to a whole number.
+        for (sql, want) in [
+            ("SELECT SUM(TRY_CAST(a AS int)) FROM t", "SELECT((sum("),
+            ("SELECT AVG(CONVERT(smallint, a)) FROM t", "SELECT(trunc(avg("),
+        ] {
+            let got = spaces(&tr(&e, sql));
+            assert!(got.starts_with(want) && got.contains("))::integer"), "{sql}: {got}");
+        }
+        assert!(spaces(&tr(&e, "SELECT SUM(CAST(a AS bigint)) FROM t")).contains("))::bigint"));
+        assert!(!tr(&e, "SELECT SUM(CAST(a AS float)) FROM t").contains("::"));
         assert_eq!(spaces(&tr(&e, "SELECT @p2")), "SELECTCAST($1ASutinyint)");
         // Beside anything else, and in a condition, as it is.
         assert_eq!(spaces(&tr(&e, "SELECT @p2 + 1")), "SELECT$1+1");
@@ -12157,7 +12181,8 @@ mod tests {
             ("SELECT CAST(CEILING(v) / 2 AS int) FROM d", cast(&through_text("ceiling(v)/2"))),
             // A NULL parameter has no type.
             ("UPDATE d SET v = @nul / 2", format!("setv={}", through_text("null::float8/2"))),
-            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},1from", asked("s.x"))),
+            // (A whole number alone in a list is an int.)
+            ("INSERT INTO heap (id, v) SELECT s.x, 1 FROM some_view s", format!("select{},{}from", asked("s.x"), cast("1"))),
         ] {
             let got = got(sql);
             // A subquery's text is its own matter: only that it is cut.

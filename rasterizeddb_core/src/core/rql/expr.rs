@@ -11598,6 +11598,25 @@ fn concat_values(
     Ok(Value::Data { bytes, db_type: DbType::STRING })
 }
 
+/// `round` or `trunc` (`expr`, over `args`) of a text read as a NUMERIC, from
+/// every place the text has: `trunc('2.9999999999999996'::numeric)` is 2, as
+/// in PostgreSQL. Read first at the engine's nine places, the text was refused
+/// for those past them. `None` for any other argument, and for an answer that
+/// is past 38 digits.
+#[inline(never)]
+fn rounded_text(expr: &Expr, args: &[Expr], row: &Row, schema: &[SchemaField]) -> Result<Option<Value>, String> {
+    use crate::core::rql::wide_numeric::AnyNum;
+    let Some(Expr::Cast(text, DbType::DECIMAL)) = args.first() else { return Ok(None) };
+    if static_type(text) != DbType::STRING {
+        return Ok(None);
+    }
+    Ok(match pg_numeric(expr, row, schema)? {
+        Some(None) => Some(Value::Null),
+        Some(Some(AnyNum::N(v))) => Some(pgnum_as_decimal_value(v)),
+        Some(Some(AnyNum::W(_))) | None => None,
+    })
+}
+
 /// What one step of an expression adds to the count of its statement's turns
 /// (`cancel::turn`): a row of a scan or a join may have thousands of them.
 const A_STEP: usize = 32;
@@ -11668,6 +11687,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
             if let Some(answer) = search_in_place(func, args, row, schema) {
                 return answer;
+            }
+            if matches!(func, TextFunc::Round | TextFunc::Trunc)
+                && let Some(answer) = rounded_text(expr, args, row, schema)?
+            {
+                return Ok(answer);
             }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
@@ -12942,6 +12966,8 @@ mod tests {
             ("(-5)::numeric / 2", Some(-2)),
             ("'7'::float8 / 2", Some(3)),
             ("'2.9999999999999996'::float8", Some(2)),
+            ("'7'::float8 / 3", Some(2)),
+            ("'-2'::float8 / 3", Some(0)),
             ("'1e15'::float8", Some(1_000_000_000_000_000)),
             ("9007199254740993", Some(9_007_199_254_740_993)),
             ("'7'", Some(7)),
