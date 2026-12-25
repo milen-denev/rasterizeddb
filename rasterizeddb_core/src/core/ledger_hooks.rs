@@ -340,8 +340,9 @@ tokio::task_local! {
     /// the wire front end around each statement. A vault read is audited as
     /// this role, and the ledger's administrative statements are checked
     /// against it. Unset (a path that never says), the role is unknown, and
-    /// those statements are refused.
-    static SESSION: (String, bool);
+    /// those statements are refused. Last, whether it speaks for the server's
+    /// operator ([`speaks_for_the_operator`]).
+    static SESSION: (String, bool, bool);
 }
 
 tokio::task_local! {
@@ -361,14 +362,23 @@ pub fn vault_write_active() -> bool {
     VAULT_WRITE.try_with(|_| ()).is_ok()
 }
 
-/// Runs `f` as `role`.
-pub async fn with_session<F: std::future::Future>(role: String, superuser: bool, f: F) -> F::Output {
-    SESSION.scope((role, superuser), f).await
+/// Runs `f` as `role`; `operator`: it speaks for the server's operator
+/// (`policy_hooks::speaks_for_the_operator`).
+pub async fn with_session<F: std::future::Future>(role: String, superuser: bool, operator: bool, f: F) -> F::Output {
+    SESSION.scope((role, superuser, operator), f).await
 }
 
 /// The role running this statement, if the front end said.
 pub fn session() -> Option<(String, bool)> {
-    SESSION.try_with(|s| s.clone()).ok()
+    SESSION.try_with(|(role, superuser, _)| (role.clone(), *superuser)).ok()
+}
+
+/// Whether the statement running speaks for the server's operator, if the
+/// front end said who runs it. Not the same as a superuser where a tenancy
+/// policy is installed: a superuser of a customer's database reads that
+/// database's data, and names nothing of the server's.
+pub fn speaks_for_the_operator() -> Option<bool> {
+    SESSION.try_with(|(_, _, operator)| *operator).ok()
 }
 
 /// [`LedgerHooks::on_insert`], for a special table.

@@ -13468,6 +13468,8 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     };
     let session = crate::core::ledger_hooks::session();
     let (role, superuser) = session.clone().unwrap_or_default();
+    // (Any superuser, where no tenancy policy says otherwise.)
+    let operator = crate::core::ledger_hooks::speaks_for_the_operator().unwrap_or_default();
     // The privilege each statement needs, checked before anything is read.
     let needs: Option<&str> = match (verb.as_str(), op.as_str()) {
         // A row's history is its values, and a check counts its rows. The
@@ -13480,14 +13482,14 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
     if needs.is_some() && session.is_none() {
         return Err("42501: this statement needs a session whose role is known".to_string());
     }
-    if verb == "ACKNOWLEDGE" && !superuser {
+    if verb == "ACKNOWLEDGE" && !operator {
         return Err("42501: ACKNOWLEDGE LEDGER ROLLBACK needs a superuser".to_string());
     }
     // A legal hold is set by the table's owner, and released only by a
     // superuser: the owner is whom a hold may be about, and releasing it
     // needed no more than owning the table.
     if verb == "ALTER"
-        && !superuser
+        && !operator
         && words.windows(3).any(|w| {
             w[0].eq_ignore_ascii_case("RELEASE") && w[1].eq_ignore_ascii_case("LEGAL") && w[2].eq_ignore_ascii_case("HOLD")
         })

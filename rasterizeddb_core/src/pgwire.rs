@@ -12735,15 +12735,16 @@ where
     };
     sequence_statements::read_rights(database, state.current_tx(), scope.asked.as_deref(), stmt).await;
     // Who runs it, for the ledger's statements and a vault's read audit
-    // (`ledger_hooks::session`).
-    // Where customers share the server, a superuser there is the operator's
-    // own login, no role that reached one.
+    // (`ledger_hooks::session`), and whether it is the operator who does:
+    // where customers share the server, its own login, no role that reached
+    // a superuser.
     let speaks = crate::core::policy_hooks::speaks_for_the_operator(&state.policy_context(&database.name), state.standing());
-    let who = (state.principal.name.clone(), speaks);
+    let who = (state.principal.name.clone(), state.principal.superuser);
     let around = state.begin_rights();
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
+        speaks,
         crate::core::rql::sequence::session::scoped(
             scope,
             describing(

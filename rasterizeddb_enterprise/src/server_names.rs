@@ -67,12 +67,11 @@ pub(crate) fn asker() -> Asker {
     if acts_for == Some(OwnerKind::Replication) {
         return Asker::Unknown;
     }
-    // The front end says superuser of the operator alone where there is a
-    // policy (`policy_hooks::speaks_for_the_operator`).
-    match ledger_hooks::session() {
+    // As the front end said it (`policy_hooks::speaks_for_the_operator`).
+    match ledger_hooks::speaks_for_the_operator() {
         None => without_session(acts_for),
-        Some((_, true)) => Asker::Operator,
-        Some((_, false)) => Asker::Customer,
+        Some(true) => Asker::Operator,
+        Some(false) => Asker::Customer,
     }
 }
 
