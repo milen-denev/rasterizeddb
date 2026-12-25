@@ -1674,10 +1674,10 @@ fn with_parts<'a>(
         let formats = if def.is_none() { result_formats } else { &[] };
         let undescribed = def.is_none() && omit_description;
         let mut reply = Vec::<u8>::new();
+        let name = def.map_or("", |def| def.name.as_str());
+        let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
         if let Some((event, table, all)) = by_row {
             let with = clause(&known, body);
-            let name = def.map_or("", |def| def.name.as_str());
-            let goes = parts.goes.iter().find(|(of, _)| of == name).map_or_else(AsItGoes::default, |(_, goes)| *goes);
             let mine = StatementTriggers { apart: meets, ..fired.clone() }.returning_under(fired.returns.clone(), goes);
             let ran = fresh(Box::pin(fire_in_block(
                 database, state, &mut reply, body, event, &table, &all, formats, undescribed, check, &with, &mine, source,
@@ -1695,6 +1695,9 @@ fn with_parts<'a>(
                 Some(def) if returns && !a_parent(part) => alone(&known, def),
                 _ => with_before(&clause(&known, body), body),
             };
+            // (Its functions are put in by now, which the statements of the
+            // partitions cannot tell.)
+            state.goes_next = (a_parent(part) && (goes.returning || goes.values || goes.set)).then_some(goes);
             let run = Box::pin(run_whole(database, state, &text, formats, undescribed));
             let ran = match &shape.target {
                 Some((table, _)) => {
@@ -1705,6 +1708,7 @@ fn with_parts<'a>(
                 }
                 None => Box::pin(fresh(under(source, run))).await?,
             };
+            state.goes_next = None;
             match ran {
                 Ok(all) => reply = all,
                 Err(e) => return Ok(Err(e)),

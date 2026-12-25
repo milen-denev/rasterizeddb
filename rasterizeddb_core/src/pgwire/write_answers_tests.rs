@@ -1503,6 +1503,10 @@ async fn a_volatile_function_sees_the_rows_of_other_partitions_and_parts() {
         ("WITH a AS (UPDATE w SET n = 1 RETURNING id, fw()) SELECT * FROM a ORDER BY id", Some(&["1,5", "2,5", "3,5", "4,5", "5,5"])),
         ("WITH a AS (INSERT INTO w SELECT g, fw() FROM generate_series(6, 8) g RETURNING n) SELECT * FROM a", Some(&["5", "6", "7"])),
         ("WITH a AS (DELETE FROM w WHERE id > 6 RETURNING id) INSERT INTO w SELECT id + 10, fw() FROM a RETURNING id, n", None),
+        // A part that writes a partitioned table.
+        ("DELETE FROM p", None),
+        ("WITH a AS (INSERT INTO p VALUES (1, fp()), (11, fp()), (12, fp()) RETURNING id, n) SELECT * FROM a", Some(&["1,0", "11,1", "12,2"])),
+        ("WITH a AS (DELETE FROM p WHERE id > 1 RETURNING id, fp()) SELECT * FROM a", Some(&["11,2", "12,1"])),
     ])
     .await;
 }
