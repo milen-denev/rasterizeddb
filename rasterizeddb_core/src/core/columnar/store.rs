@@ -681,6 +681,8 @@ async fn pointers<S: StorageIO>(table: &Table<S>, first: u64, n: usize) -> io::R
 
 /// The rows of `g` whose pointers were stamped, or never held a row.
 async fn changed_rows<S: StorageIO>(table: &Table<S>, g: &GroupMeta) -> io::Result<Changed> {
+    // No outcome is forgotten between the read of a stamp and the question.
+    let _reading = table.reading()?;
     let horizon = table.version_horizon();
     let mut out = Changed::default();
     for (i, p) in pointers(table, g.first_slot, g.slots as usize).await?.iter().enumerate() {
@@ -2972,6 +2974,11 @@ async fn drop_groups<S: StorageIO>(
 ///
 /// `false` for a table that is no longer this instance's: the status log must
 /// not forget on its word.
+///
+/// So an id of a group, a drop, a mark or a fill in [`State`] is of a
+/// transaction that committed when it is below the forgotten horizon, for as
+/// long as the state's lock is held. Who takes groups out from under it and
+/// asks later may find the outcome forgotten meanwhile.
 async fn sweep_only<S: StorageIO>(
     changes: &Changes,
     io_schema: &Arc<S>,

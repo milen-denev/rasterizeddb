@@ -63,11 +63,19 @@ impl Unopened {
         }
         let token = StdArc::new(());
         let handle = transactions.register_table();
-        warn!(
-            "table \"{name}\" is not open: forgetting the outcomes of old transactions waits for it (at id {}), and \
-             the transaction status log grows until it opens or is dropped (DROP TABLE ... FORCE)",
-            handle.horizon()
-        );
+        if super::block_ddl::is_kept_aside(name) {
+            warn!(
+                "the files \"{name}\" are to be put back at the next start: forgetting the outcomes of old transactions \
+                 waits for that (at id {}), and the transaction status log grows until then",
+                handle.horizon()
+            );
+        } else {
+            warn!(
+                "table \"{name}\" is not open: forgetting the outcomes of old transactions waits for it (at id {}), and \
+                 the transaction status log grows until it opens or is dropped (DROP TABLE ... FORCE)",
+                handle.horizon()
+            );
+        }
         scheduler.register_broken(name, StdArc::downgrade(&token));
         self.0.insert(name.to_string(), Hold { _handle: handle, _token: token });
     }
@@ -101,6 +109,10 @@ impl Database {
     /// The name the table `name` means is held under, when it is one that is
     /// not open.
     fn unopened_key(&self, name: &str) -> Option<String> {
+        // Dropped, the next start would put nothing back over the table.
+        if super::block_ddl::is_kept_aside(name) {
+            return None;
+        }
         {
             let unopened = self.unopened.lock();
             if unopened.0.is_empty() {

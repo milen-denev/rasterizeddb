@@ -293,6 +293,79 @@ async fn a_rolled_back_delete_is_not_forgotten_as_one_that_committed() {
     assert_eq!(line(&db, &mut s, count).await, "999|500499");
 }
 
+/// What a transaction that rolled back, or that a crash cut off, did to the
+/// row groups is not read as done once its outcome is forgotten: a group it
+/// added, a drop, and rows it noted as deleted. Nor after a restart.
+///
+/// Mutations: `store::sweep_only` without its test of `created_tx`, its
+/// `undone`, its `unmarked`.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_undone_stays_so_when_its_outcome_is_forgotten() {
+    let _on = SWITCH.read().await;
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let mut db = on_disk(dir.path(), "undone_forgotten").await;
+        let mut s = session(&db);
+        let mut undone = Vec::new();
+        for name in ["added", "dropped", "marked"] {
+            let table = grouped(&db, &mut s, name, 1000).await;
+            let tx = db.transactions.begin();
+            let seen = table.visibility_for(tx);
+            match name {
+                "added" => {
+                    let (g, _) = store::seen(&*table, &seen).await.unwrap().remove(0);
+                    let none = std::sync::Arc::new(vec![0u64; (g.rows as usize).div_ceil(64)]);
+                    let again = rewrite::without(&*table, &g, &none).await.unwrap();
+                    assert_eq!(store::append(&*table, vec![again], tx).await.unwrap(), 1000);
+                }
+                "dropped" => assert_eq!(store::drop_all(&*table, &seen, tx).await.unwrap(), 1000),
+                _ => assert_eq!(Box::pin(store::delete_where(&table, "id <= 100", None, None, &seen, tx)).await.unwrap(), 100),
+            }
+            drop(seen);
+            if !crash {
+                db.abort_transaction(tx);
+            }
+            undone.push(tx);
+        }
+        if crash {
+            db.sync_durable().unwrap();
+            drop(s);
+            drop(db);
+            crate::core::wal::remove_for(&root);
+            db = on_disk(dir.path(), "undone_forgotten").await;
+            s = session(&db);
+        }
+        for round in ["undone", "forgotten", "opened again"] {
+            for name in ["added", "dropped", "marked"] {
+                let sql = format!("SELECT count(*), sum(v) FROM {name}");
+                assert_eq!(line(&db, &mut s, &sql).await, "1000|500500", "{name}, {round}, crash: {crash}");
+            }
+            if round == "undone" {
+                for _ in 0..9_000 {
+                    db.transactions.commit(db.transactions.begin());
+                }
+                db.transactions.settle_now();
+                for name in db.table_names() {
+                    if let Some(t) = db.table_for_tests(&name)
+                        && !t.is_shell()
+                    {
+                        t.neutralize_aborted_now().await.unwrap();
+                    }
+                }
+                let forgotten = db.transactions.try_forget();
+                assert!(undone.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {undone:?}");
+            } else if round == "forgotten" {
+                drop(s);
+                drop(db);
+                crate::core::wal::remove_for(&root);
+                db = on_disk(dir.path(), "undone_forgotten").await;
+                s = session(&db);
+            }
+        }
+    }
+}
+
 /// Many small loads end up in few groups, and a group that lost many of its
 /// rows is written again without them.
 #[tokio::test(flavor = "multi_thread")]

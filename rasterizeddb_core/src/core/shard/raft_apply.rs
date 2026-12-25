@@ -622,7 +622,9 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
-    if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+    // (As recorded: aborted during the wait above, it may be forgotten by now.)
+    let aborted = || matches!(database.transactions.recorded_outcome(root), Ok(crate::core::mvcc::TxOutcome::Aborted) | Err(_));
+    if doomed() || aborted() {
         unregister_origin(*node, &database.name, tx);
         return Err(super::certified::doom_error());
     }

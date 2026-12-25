@@ -306,9 +306,12 @@ fn undecided_layout(db: &Database, tx: TxId, table: &str) -> Option<TxId> {
     if !locks.holds(by, table).contains(TableMode::AccessExclusive) {
         return None;
     }
-    // Aborted, it still holds the table until the change is undone.
+    // Aborted, it still holds the table until the change is undone: long
+    // enough, perhaps, for its outcome to be forgotten. Not known, it is
+    // waited for: nobody holds the table for ever.
+    use crate::core::mvcc::TxOutcome;
     let root = by.id();
-    let aborted = db.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted;
+    let aborted = !matches!(db.transactions.recorded_outcome(root), Ok(TxOutcome::InProgress | TxOutcome::Committed));
     if !aborted && db.block_ddl_len(root) == 0 && !certified::changes_schema(db, root) {
         return None;
     }

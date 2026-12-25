@@ -81,7 +81,15 @@ use log::{error, info, warn};
 use super::rewrite::FileSet;
 use super::{Database, RENAMED_SUFFIXES, copy_files_between, discard_files_in};
 use crate::core::mvcc::TxId;
+use crate::core::mvcc::transaction::ForgetPause;
 use crate::core::storage_providers::traits::StorageIO;
+
+/// Whether `name`, held among the tables that are not open, is no table but
+/// the files a later start puts back over one: a block's copy, a rewrite's
+/// backup, the files a partitioned table had. Nobody may drop them.
+pub(crate) fn is_kept_aside(name: &str) -> bool {
+    [COPY_PREFIX, super::rewrite::BACKUP_PREFIX, super::PARTITION_FILE_PREFIX].iter().any(|prefix| name.starts_with(prefix))
+}
 
 const INTENT_PREFIX: &str = "__txddl_";
 const INTENT_EXTENSION: &str = "intent";
@@ -176,6 +184,11 @@ pub(crate) struct Step {
     /// A [`Undo::Swapped`] step's hold, while its block runs (none after a
     /// crash, when the old table opens from the catalogue).
     hold: Option<std::sync::Arc<SwapHold>>,
+    /// While a copy of the table's rows is held aside ([`Undo::Restore`]),
+    /// nothing is forgotten: no sweep looks at the copy, and an aborted
+    /// transaction's stamps in it would read as a committed one's once a
+    /// ROLLBACK puts it back.
+    _pause: Option<std::sync::Arc<ForgetPause>>,
     /// Registered by a statement that is this node's alone
     /// (`Replication::local_only`): a deferred drop then runs as one too,
     /// its table being on no peer.
@@ -674,7 +687,7 @@ impl Database {
     /// Registers `undo` as block `root`'s next step, its intent written
     /// first when what it undoes outlives a crash (`lasting`).
     fn register(&self, root: TxId, undo: Undo, lasting: bool) -> Result<(), String> {
-        self.register_holding(root, undo, lasting, None).map(drop)
+        self.register_holding(root, undo, lasting, None, None).map(drop)
     }
 
     /// [`Self::register`], with what the step holds in memory; returns its
@@ -685,6 +698,7 @@ impl Database {
         undo: Undo,
         lasting: bool,
         hold: Option<std::sync::Arc<SwapHold>>,
+        pause: Option<ForgetPause>,
     ) -> Result<u32, String> {
         let seq = self.next_seq(root);
         let intent = match self.location.as_deref().filter(|_| lasting) {
@@ -701,6 +715,7 @@ impl Database {
             intent,
             seq,
             hold,
+            _pause: pause.map(std::sync::Arc::new),
             local: crate::replication::Replication::is_local_only(),
             #[cfg(feature = "columnar")]
             relaid: None,
@@ -799,6 +814,7 @@ impl Database {
             Undo::Swapped { table: table.to_string(), old_uid, new_uid },
             lasting,
             Some(std::sync::Arc::new(hold)),
+            None,
         )
     }
 
@@ -829,6 +845,8 @@ impl Database {
             (FileSet::All, Some(super::relation::Relation::Plain(t))) => Some(crate::core::columnar::store::leave::still(&*t).await),
             _ => None,
         };
+        // Before the first byte is copied (see [`Step`]'s `_pause`).
+        let pause = (set != FileSet::Schema).then(|| self.transactions.forget_pause());
         let seq = self.next_seq(root);
         let copy = format!("{COPY_PREFIX}{root}_{seq}_{stem}");
         // The copy's placement first, as the rewrite's backup (`rewrite.rs`):
@@ -856,7 +874,8 @@ impl Database {
         // No intent for a table a crash does not leave behind: there is
         // nothing to put back after one.
         let lasting = self.survives_a_crash(table);
-        self.register(root, Undo::Restore { table: table.to_string(), copy, set, stem }, lasting)
+        let undo = Undo::Restore { table: table.to_string(), copy, set, stem };
+        self.register_holding(root, undo, lasting, None, pause).map(drop)
     }
 
     /// A block's `DROP TABLE`, deferred to its commit: each table locked
@@ -1100,7 +1119,14 @@ impl Database {
         // caller's, the session loop's and each statement's among them,
         // which copy theirs whole whenever a layer wraps it. A block with no
         // DDL, nearly every block, never reaches it.
-        let _ = Box::pin(self.undo_steps(root, steps)).await;
+        // What the next open is to put back is swept by nobody until then.
+        for step in &Box::pin(self.undo_steps(root, steps)).await {
+            match &step.undo {
+                Undo::Restore { copy, set, .. } if *set != FileSet::Schema => self.left_unopened(copy),
+                Undo::Swapped { old_uid, .. } => self.left_unopened(&format!("__pt_{old_uid:016x}")),
+                _ => {}
+            }
+        }
     }
 
     /// How many DDL steps block `root` has registered: what a savepoint set
@@ -1639,6 +1665,7 @@ pub(super) async fn recover_files(
                 intent: Some(path),
                 seq: 0,
                 hold: None,
+                _pause: None,
                 local: false,
                 #[cfg(feature = "columnar")]
                 relaid: None,
@@ -1685,6 +1712,23 @@ pub(super) async fn recover_files(
         later[at] = Recovered::Undo(tx, group);
     }
     later
+}
+
+/// The copies of tables' rows that intents still in `root` are to put back
+/// at a later start: those whose restore failed, or of whose transaction it
+/// is not known (`outcome`) that it committed.
+pub(super) fn copies_waiting(root: &str, outcome: impl Fn(TxId) -> std::io::Result<bool>) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let paths = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(INTENT_PREFIX))
+            && p.extension().is_some_and(|x| x == INTENT_EXTENSION)
+    });
+    paths
+        .filter_map(|p| match std::fs::read_to_string(&p).ok().and_then(|text| decode(&text))? {
+            (tx, Undo::Restore { copy, set, .. }) if set != FileSet::Schema && !matches!(outcome(tx), Ok(true)) => Some(copy),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Database {
@@ -1786,6 +1830,24 @@ pub(crate) mod swap_back_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breaks when a copy a later start may put back is not told of, or one
+    /// it will not is.
+    #[test]
+    fn the_copies_a_later_start_puts_back_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        // (Transaction 9 cannot be read; 7 committed.)
+        for (tx, set) in [(5, FileSet::Whole), (6, FileSet::Schema), (7, FileSet::Whole), (8, FileSet::All), (9, FileSet::Whole)] {
+            let undo = Undo::Restore { table: "t".into(), copy: format!("{COPY_PREFIX}{tx}_0_t"), set, stem: "t".into() };
+            super::super::rewrite::write_intent(&intent_path(&root, tx, 0), &encode(tx, &undo)).unwrap();
+        }
+        super::super::rewrite::write_intent(&intent_path(&root, 5, 1), &encode(5, &Undo::Drop { table: "u".into() })).unwrap();
+        let outcome = |tx: TxId| if tx == 9 { Err(std::io::Error::other("unreadable")) } else { Ok(tx == 7) };
+        let mut copies = copies_waiting(&root, outcome);
+        copies.sort();
+        assert_eq!(copies, ["__txb_5_0_t", "__txb_8_0_t", "__txb_9_0_t"]);
+    }
 
     /// Breaks when a text or a quoted name that reads as words of the
     /// statement leaves it without an undo.

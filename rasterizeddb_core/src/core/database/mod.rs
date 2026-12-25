@@ -2552,10 +2552,17 @@ impl Database {
             },
         };
         database.open_partitioned_rows(partitioned_rows, &unfinished).await;
-        drop(startup_forget_pause);
         // The plain tables went into the map before the database existed.
         database.rebuild_fk_reverse();
         database.finish_block_ddl_recovery(block_ddl_drops).await;
+        // A copy that a later start is to put back holds a table's rows with
+        // their stamps, and no sweep looks at it.
+        if !in_memory {
+            let committed = |tx| transactions.recorded_outcome(tx).map(|o| o == crate::core::mvcc::TxOutcome::Committed);
+            let waiting = block_ddl::copies_waiting(location, committed).into_iter().chain(rewrite::backups_waiting(location));
+            waiting.for_each(|copy| database.left_unopened(&copy));
+        }
+        drop(startup_forget_pause);
         // Nobody else has asked for a lock yet.
         #[cfg(feature = "sharding_2pc")]
         database.retake_prepared_locks();
@@ -3015,8 +3022,11 @@ impl Database {
     /// session, whatever aborted it: a COMMIT of one must fail, never report
     /// success for writes the abort discarded.
     pub fn certified_doomed(&self, tx: crate::core::mvcc::TxId) -> bool {
+        use crate::core::mvcc::TxOutcome;
         let root = self.transactions.top_level(tx);
-        if self.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+        // As recorded: the COMMIT may come long after the abort, when its
+        // outcome is forgotten. One nobody can tell of is not running.
+        if !matches!(self.transactions.recorded_outcome(root), Ok(TxOutcome::InProgress | TxOutcome::Committed)) {
             #[cfg(feature = "sharding_raft")]
             crate::core::shard::certified::take_doom(self.id, root);
             return true;
