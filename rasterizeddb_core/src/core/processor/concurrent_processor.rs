@@ -4005,20 +4005,20 @@ pub(crate) fn compare_bytes_as_type(
         | DbType::SPARSEVEC
         | DbType::POLYGON
         | DbType::CIRCLE => a.cmp(b),
-        // A range orders by its lower bound then its upper, which is what
-        // PostgreSQL does. An undecodable or empty range sorts first.
+        // A range as PostgreSQL's `range_cmp` (`pg_types::range_sort_key`):
+        // the empty one first, and `[1,2)` before `(1,2)`. Bytes that are no
+        // range sort before all, by their bytes, and equal none.
         DbType::INT4RANGE
         | DbType::INT8RANGE
         | DbType::NUMRANGE
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => {
-            let key = |x: &[u8]| {
-                crate::core::pg_types::range_bounds_key(&db_type, x)
-                    .map(|(lo, hi, _, _)| (lo, hi))
-                    .unwrap_or((i128::MIN, i128::MIN))
-            };
-            key(a).cmp(&key(b))
+            let key = |x: &[u8]| crate::core::pg_types::range_sort_key(&db_type, x);
+            match (key(a), key(b)) {
+                (None, None) => a.cmp(b),
+                (ka, kb) => ka.cmp(&kb),
+            }
         }
     }
 }
