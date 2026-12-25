@@ -397,7 +397,10 @@ fn star_list(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Opt
 fn star_named(body: &str, names: &[&str], width: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let from = find_keyword(body, "FROM", 0)?;
-    let source = &body[from + "FROM".len()..super::lateral::clause_end_of_from(body)];
+    // Looked for after the FROM: `0 AS offset` may stand before it.
+    let source_at = from + "FROM".len();
+    let ends = super::outer_columns::AFTER_FROM.iter().filter_map(|w| find_keyword(body, w, source_at));
+    let source = &body[source_at..ends.min().unwrap_or(body.len())];
     if ["USING", "NATURAL"].iter().any(|w| find_keyword(source, w, 0).is_some())
         || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(body, w, 0).is_some())
     {
@@ -597,6 +600,11 @@ mod tests {
             (
                 "SELECT x.a FROM (SELECT *, 1 AS id FROM ga) AS x(a)",
                 r#"SELECT x.a FROM (SELECT ga."id" AS a, ga."name" AS "name", ga."v" AS "v", 1 AS "id" FROM ga) AS x"#,
+            ),
+            // A clause's word as a name, before the FROM.
+            (
+                "SELECT x.i FROM (SELECT *, 0 AS offset FROM ga g, ga h) x(a, b, c, d, e, f, i)",
+                r#"SELECT x.i FROM (SELECT g."id" AS a, g."name" AS b, g."v" AS c, h."id" AS d, h."name" AS e, h."v" AS f, 0 AS i FROM ga g, ga h) AS x"#,
             ),
             (
                 "SELECT x.v FROM (SELECT g.*, h.id, h.name FROM ga g, ga h) x(v, b, c, d, e)",

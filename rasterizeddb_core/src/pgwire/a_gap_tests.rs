@@ -158,6 +158,7 @@ async fn a_column_list_names_what_a_star_shows() {
     answers(tables, &[
         ("SELECT a, b, c, d FROM (SELECT * FROM ua, ub) x(a, b, c, d) ORDER BY a, c", "1|2|1|10 / 1|2|4|40 / 3|4|1|10 / 3|4|4|40"),
         ("SELECT x.c, x.a FROM (SELECT * FROM ua JOIN ub ON ua.id = ub.id) x(a, b, c)", "1|1"),
+        ("SELECT x.e FROM (SELECT *, 0 AS offset FROM ua, ub) x(a, b, c, d, e) LIMIT 1", "0"),
         (nested, "1 / 2"),
     ])
     .await;
@@ -178,5 +179,16 @@ async fn a_sleep_beside_a_from_waits_for_each_row() {
     assert!(began.elapsed() >= Duration::from_millis(150), "{:?}", began.elapsed());
     assert_eq!(said(q(&db, &mut s, "SELECT pg_sleep(NULL), id FROM t WHERE id = 1").await), "NULL|1");
     let got = said(q(&db, &mut s, "SELECT id FROM t WHERE pg_sleep(0.05) IS NULL").await);
-    assert!(got.starts_with("!0A000") && got.ends_with("in the select list of a query"), "{got}");
+    assert!(got.starts_with("!0A000") && got.contains("only in the select list of a query"), "{got}");
+    // One wait for the statement, or none, is not one for each group.
+    for sql in [
+        "SELECT id, pg_sleep(0.05) FROM t GROUP BY id",
+        "SELECT count(*), pg_sleep(0.05) FROM t",
+        "SELECT a.id, pg_sleep(0.05) FROM t a JOIN t b ON a.id = b.id GROUP BY a.id",
+        "SELECT a.id, pg_sleep(a.id * 0.05) FROM t a JOIN t b ON a.id = b.id GROUP BY a.id",
+        "SELECT count(*), pg_sleep(0.05) FROM t a JOIN t b ON a.id = b.id WHERE a.id > 5",
+    ] {
+        let got = said(q(&db, &mut s, sql).await);
+        assert!(got.starts_with("!0A000") && got.contains("does not group"), "{sql}: {got}");
+    }
 }

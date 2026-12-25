@@ -8383,7 +8383,14 @@ fn build_aggregate_stage(
         if calls.is_empty() && resolve(expr).is_err() && column_references(expr).is_empty() {
             if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
                 let row = crate::core::row::row::Row::default();
-                if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
+                let value = crate::core::rql::expr::eval(&parsed, &row, &[]);
+                // Not a key instead: over no rows, there would be no group.
+                if let Err(e) = &value
+                    && e.contains("() is supported only in the select list of a query")
+                {
+                    return Err(e.clone());
+                }
+                if let Ok(value) = value {
                     let (bytes, db_type) = match crate::core::rql::zoned::kept(value, &parsed) {
                         crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                         crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),

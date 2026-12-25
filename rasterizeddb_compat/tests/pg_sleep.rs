@@ -150,5 +150,9 @@ async fn a_sleep_over_rows_waits_for_each_or_is_refused() {
     assert_eq!(code(&c, "SELECT pg_sleep(30), id FROM sl").await, "57014");
     c.batch_execute("SET statement_timeout = 0").await.expect("no timeout");
     assert_eq!(code(&c, "SELECT id FROM sl WHERE pg_sleep(0.1) IS NULL").await, "0A000");
+    assert_eq!(code(&c, "SELECT id, pg_sleep(0.1) FROM sl GROUP BY id").await, "0A000");
+    assert_eq!(code(&c, "SELECT a.id, pg_sleep(0.1) FROM sl a JOIN sl b ON a.id = b.id GROUP BY a.id").await, "0A000");
+    let grouped = c.query("SELECT a.id, pg_sleep(0.1) FROM sl a JOIN sl b ON a.id = b.id GROUP BY a.id", &[]).await;
+    assert_eq!(grouped.expect_err("a grouped sleep").code().map(|code| code.code()), Some("0A000"));
     assert_eq!(code(&c, "INSERT INTO sl SELECT id + 5 FROM sl WHERE pg_sleep(0.1) IS NOT NULL").await, "0A000");
 }

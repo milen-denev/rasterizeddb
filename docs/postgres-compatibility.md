@@ -2464,8 +2464,9 @@ sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
 alias (`FROM t AS x(a, b)`), a `WITH` query's, a function's or a `*`'s over several
 tables, `pg_sleep` in the select list of a query over rows (the rows are read
-first and sent once all their waits are over; elsewhere, as in a `WHERE` or a
-write, it is refused, `0A000`), `^@`, `OVERLAPS`, a literal's `::regclass` /
+first and sent once all their waits are over; elsewhere it is refused, `0A000`:
+in a `WHERE`, a write, a query with `GROUP BY`, an aggregate or `DISTINCT`, or
+a join with `LIMIT`), `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
 and `to_regtype` (an oid is given back as the name it has, `-` as itself), `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised

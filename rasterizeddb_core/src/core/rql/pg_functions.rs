@@ -2218,7 +2218,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             };
             let span = sleep_span(func, &args[0]).expect("a sleep call")?;
             if !crate::core::cancel::owe_sleep(span, func == PgSleepUntil) {
-                return Err(format!("0A000: {name}() is supported only in the select list of a query"));
+                return Err(format!(
+                    "0A000: {name}() is supported only in the select list of a query that does not group, aggregate or deduplicate its rows"
+                ));
             }
             if args[0].is_null() {
                 return Ok(Value::Null);
