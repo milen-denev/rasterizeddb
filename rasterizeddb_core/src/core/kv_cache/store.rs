@@ -762,10 +762,14 @@ impl Shard {
         }
         self.version += 1;
         slot.version = self.version;
-        self.used = self.used + slot.cost() - before;
+        let after = slot.cost();
+        self.used = self.used + after - before;
+        self.held.add(after);
+        self.held.sub(before);
         if empty {
             let (slot, _) = entry.remove();
             self.used -= slot.cost();
+            self.held.sub(slot.cost());
             if slot.expires_at != 0 {
                 self.ttl_keys -= 1;
             }

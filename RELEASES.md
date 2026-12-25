@@ -63,9 +63,12 @@ These steps are for servers with a tenancy policy (`tenant_mode strict`, enterpr
 - **Before: name the key providers of your vaults.** Put a line `vault_key <name> <provider URI>` into the enterprise configuration for each; until a provider is named there or approved by the operator, statements on its vault are refused (`42501`).
 - **Before: look at the limits of your tenants** with `SHOW TENANTS`. `storage` limits hold (`53100` for writes past them), `connections` counts every protocol and idle clients of the gateway, and `statement_timeout` is an upper bound, for a `pg_dump` too.
 - **Before: check the roles' passwords.** On every server a role needs a password to log in over the MySQL and SQL Server ports, and with a tenancy policy one brought from elsewhere may have at most 100,000 SCRAM iterations.
+- **After: set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`).
 - **After: confirm the storage locations of customers' databases** with `STORAGE ADD LOCATION '<path>' FOR DATABASE name`. Tables already there go on working; new ones are placed there once it is confirmed ([docs/storage-pools.md](docs/storage-pools.md#locations-the-operator-has-confirmed)).
 - **After: take a snapshot of every server, and approve ledger anchors.** A customer's `CREATE BRANCH … AS OF` takes backups made since the update; `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` by the operator approves an anchor.
 - **`ALTER TENANT … SET LIMITS` changes only the limits it names.** To take one away write `storage = default`, or `null` in the gateway's `PATCH`; update the shards before you use it through a gateway.
+- **One tenant's long computation does not hold up the others' logins and cancel requests**, also while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
 
 ### New SQL
 

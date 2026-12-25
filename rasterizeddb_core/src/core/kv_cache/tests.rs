@@ -527,6 +527,30 @@ fn stores_of_every_database_have_a_ceiling_together() {
     assert_eq!(super::store::everyone(), before);
 }
 
+/// Hash fields the background sweep removes are no longer counted for their
+/// database, nor for all of them together.
+#[test]
+fn swept_hash_fields_give_their_memory_back() {
+    let _settings = OwnedSettings::take();
+    let before = super::store::everyone();
+    let handle = KvCacheHandle::build(None, true);
+    let big = "x".repeat(1 << 20);
+    for key in ["kept", "gone"] {
+        run(handle.db(0), &["HSET", key, "f", &big]);
+        run(handle.db(0), &["HPEXPIRE", key, "1", "FIELDS", "1", "f"]);
+    }
+    run(handle.db(0), &["HSET", "kept", "g", "1"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // The commands above may have removed a field already; the sweep has the
+    // rest.
+    for _ in 0..64 {
+        handle.db(0).sweep(usize::MAX);
+    }
+    assert!(super::store::everyone() - before < 1 << 16, "{}", super::store::everyone() - before);
+    drop(handle);
+    assert_eq!(super::store::everyone(), before);
+}
+
 /// The store's settings (`maxmemory`, the eviction policy) are process-wide,
 /// and every test here runs a store under them. A test that changes them
 /// takes this for writing, through [`OwnedSettings`]; every other test takes
