@@ -1517,6 +1517,8 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
     act_as(&mut s, Some("worker"));
     ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)").await;
     ok(&db, &mut s, "INSERT INTO mine VALUES (1, 'm1'), (2, 'm2')").await;
+    ok(&db, &mut s, "CREATE TABLE cfg (key TEXT, value TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO cfg VALUES ('a', 'b')").await;
     for sql in [
         "SELECT greet(secret)",
         "SELECT greet(\"secret\")",
@@ -1549,6 +1551,9 @@ async fn an_argument_reads_nothing_of_the_body_it_is_put_into() {
         ("SELECT m.v, e.name FROM mine m, emp(id) e", 2),
         ("SELECT m.v, e.name FROM mine m JOIN LATERAL emp(m.id) e ON true", 2),
         ("SELECT * FROM emp((SELECT max(id) FROM mine))", 1),
+        ("SELECT greet(key) FROM cfg c, generate_series(1, 2) g", 2),
+        ("SELECT greet(value) FROM cfg c JOIN generate_series(1, 2) g ON true", 2),
+        ("SELECT greet(value) FROM cfg c, unnest(ARRAY[1]) u", 1),
         ("WITH q AS (SELECT id AS a FROM mine) SELECT a FROM q WHERE name_of(q.a) = 'ann'", 1),
         ("SELECT id FROM named WHERE (id = 1 AND n = 'ann') OR (id = 2 AND n = 'bob') OR (id = 3 AND n = 'cy')", 3),
     ] {

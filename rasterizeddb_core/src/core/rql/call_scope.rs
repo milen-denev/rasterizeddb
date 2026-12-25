@@ -575,10 +575,18 @@ impl Reader<'_, '_> {
             }
             let alias = alias_at(&text.toks, after).filter(|&at| at < hi);
             let known = ONE_COLUMN.contains(&name_lower.as_str()) || NAMED_COLUMNS.contains(&name_lower.as_str());
-            let mut names: Vec<String> = ["key", "value", "ordinality"].iter().map(|n| n.to_string()).collect();
-            names.push(name_lower.clone());
-            names.extend(alias.and_then(|at| text.word(at)));
-            return self.add(name_lower.clone(), Outputs { names, more: !known }, !known, start..after, alias, Some(name_lower), hi, own);
+            // The one column goes by the item's name.
+            let called = alias.and_then(|at| text.word(at)).unwrap_or_else(|| name_lower.clone());
+            let mut outputs = match name_lower.as_str() {
+                f if ONE_COLUMN.contains(&f) => Outputs::of(vec![called]),
+                "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" => Outputs::of(vec!["key".to_string(), "value".to_string()]),
+                f if NAMED_COLUMNS.contains(&f) => Outputs::of(vec!["value".to_string()]),
+                _ => Outputs { maybe: vec![called], ..Outputs::unknown() },
+            };
+            if after > close + 1 {
+                outputs.names.push("ordinality".to_string());
+            }
+            return self.add(name_lower.clone(), outputs, !known, start..after, alias, Some(name_lower), hi, own);
         }
         let alias = alias_at(&text.toks, next).filter(|&at| at < hi);
         let (outputs, opaque) = self.relation(&name, start, next);
@@ -647,7 +655,7 @@ impl Reader<'_, '_> {
         &mut self,
         label: String,
         mut outputs: Outputs,
-        mut opaque: bool,
+        opaque: bool,
         span: Range<usize>,
         alias: Option<usize>,
         function: Option<String>,
@@ -668,7 +676,8 @@ impl Reader<'_, '_> {
                 let end = text.past(past);
                 outputs.listed(text.listed(past));
                 if function.is_some() {
-                    (outputs.more, opaque) = (false, false);
+                    // (`opaque` stays: a function may have more than it lists.)
+                    outputs.more = false;
                 }
                 past = end;
             }
@@ -1084,6 +1093,7 @@ mod tests {
             "mine" => columns(&["id", "v"]),
             "other" => columns(&["id", "w"]),
             "seen" => columns(&["id", "shown"]),
+            "cfg" => columns(&["key", "value", "n"]),
             _ => None,
         }
     }
@@ -1129,6 +1139,7 @@ mod tests {
             ("INSERT INTO mine VALUES (1, f(secret))", "42703"),
             ("INSERT INTO mine AS m (SELECT 1, f(secret))", "42703"),
             ("SELECT f(id) FROM mine JOIN other ON true", "0A000"),
+            ("SELECT f(value) FROM cfg, jsonb_each('{}') e", "0A000"),
             // An item whose columns go by other names than they had, and what
             // is no name of one.
             ("SELECT f((SELECT max(secret) FROM (SELECT 1 AS secret, 2) sal(a, b)))", "42703"),
@@ -1153,6 +1164,13 @@ mod tests {
             ("WITH q AS (SELECT id AS a FROM mine) SELECT f(a) FROM q", "\"q\".a", &["q"]),
             ("SELECT f(shown) FROM seen", "\"seen\".shown", &["seen"]),
             ("SELECT f(g) FROM generate_series(1, 2) g", "\"g\".g", &["g"]),
+            ("SELECT f(key) FROM cfg c, generate_series(1, 2) g", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM cfg c JOIN generate_series(1, 2) g ON true", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unnest(ARRAY[1]) u", "\"c\".value", &["c"]),
+            ("SELECT f(value) FROM cfg c, unknown_one(1) u", "\"c\".value", &["c"]),
+            ("SELECT f(key) FROM cfg c, jsonb_array_elements('[1]') e", "\"c\".key", &["c"]),
+            ("SELECT f(value) FROM jsonb_each('{}') e(k)", "\"e\".value", &["e"]),
+            ("SELECT f(ordinality) FROM generate_series(1, 2) WITH ORDINALITY g", "\"g\".ordinality", &["g"]),
             ("SELECT (SELECT f(v) FROM generate_series(1, 2) g) FROM mine", "\"mine\".v", &["mine"]),
             ("SELECT f((SELECT max(id) FROM mine m WHERE m.id = o.id)) FROM other o", "(SELECT max(id) FROM mine m WHERE m.id = o.id)", &["o"]),
             ("SELECT f((SELECT id AS x FROM mine ORDER BY x LIMIT 1))", "(SELECT id AS x FROM mine ORDER BY x LIMIT 1)", &[]),
