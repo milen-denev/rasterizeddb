@@ -274,7 +274,9 @@ where
             let around = policy_paths::enter_body(state);
             let mut ran = Ok(Ok(String::new()));
             for sql in statements {
-                ran = Box::pin(policy_paths::run_client_statement(database, state, &sql)).await;
+                let scope = super::sequence_statements::body_scope(database, state);
+                let run = Box::pin(policy_paths::run_client_statement(database, state, &sql));
+                ran = crate::core::rql::sequence::session::scoped(scope, run).await;
                 if !matches!(ran, Ok(Ok(_))) {
                     break;
                 }

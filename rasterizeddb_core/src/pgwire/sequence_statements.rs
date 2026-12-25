@@ -193,19 +193,30 @@ pub(super) async fn prepare_statement(
 /// Whose rights the sequence calls of a statement of this session are held to
 /// where they run (`sequence_rights`): the role's, as `prepare_calls` asks
 /// about those the statement names, and for a step of another statement who
-/// that one's are.
+/// that one's are. A statement of a body is none of the one around it
+/// ([`body_scope`]).
 pub(super) fn asked_of(database: &Arc<Database>, state: &SessionState) -> Option<std::sync::Arc<Asked>> {
     if state.principal.may_administer() {
         return None;
     }
     let role = state.principal.name.as_str();
     match sequence::session::asked().filter(|around| around.role() == role) {
-        Some(around) => Some(around),
-        None if state.role_rights() => {
+        Some(around) if !around.is_around_a_body() => Some(around),
+        around if around.is_some() || state.role_rights() => {
             let own = state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone()));
             Some(Asked::of(database, role, own.collect()))
         }
-        None => None,
+        _ => None,
+    }
+}
+
+/// The scope a body's statements run in, once the session is who the body
+/// runs as: each is asked about by itself (`Asked::around_a_body`).
+pub(super) fn body_scope(database: &Arc<Database>, state: &SessionState) -> sequence::session::Scope {
+    sequence::session::Scope {
+        database: database.id,
+        values: state.sequence_values.clone(),
+        asked: asked_of(database, state).map(|asked| asked.around_a_body()),
     }
 }
 

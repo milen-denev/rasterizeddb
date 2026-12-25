@@ -78,6 +78,9 @@ pub struct Asked {
     role: String,
     /// The session's temporary tables, whose sequences are its own.
     own: Vec<String>,
+    /// Whether this is what is around the statements of a body, each of which
+    /// has one of its own ([`Asked::around_a_body`]).
+    of_a_body: bool,
     held: Mutex<Held>,
 }
 
@@ -103,7 +106,20 @@ impl std::fmt::Debug for Asked {
 
 impl Asked {
     pub(crate) fn of(database: &Arc<Database>, role: &str, own: Vec<String>) -> StdArc<Self> {
-        StdArc::new(Self { database: database.clone(), role: role.to_string(), own, held: Mutex::default() })
+        StdArc::new(Self { database: database.clone(), role: role.to_string(), own, of_a_body: false, held: Mutex::default() })
+    }
+
+    /// What is around the statements of a body (a `DO` block's, a routine's,
+    /// a trigger's): each asks the same role with marks of its own. A body
+    /// may catch the error of one and run the next, which a mark read there
+    /// would be good for.
+    pub(crate) fn around_a_body(&self) -> StdArc<Self> {
+        let (database, role, own) = (self.database.clone(), self.role.clone(), self.own.clone());
+        StdArc::new(Self { database, role, own, of_a_body: true, held: Mutex::default() })
+    }
+
+    pub(crate) fn is_around_a_body(&self) -> bool {
+        self.of_a_body
     }
 
     pub(crate) fn role(&self) -> &str {
@@ -226,6 +242,32 @@ impl Asked {
     }
 }
 
+/// `message`, an error's text, without the marks in what it quotes ([`LENT`]):
+/// nobody is shown one.
+pub(crate) fn unmarked(message: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(message, LENT.as_bytes()) {
+        return message.into();
+    }
+    let small = message.to_ascii_lowercase();
+    let mut out = String::with_capacity(message.len());
+    let mut from = 0;
+    while let Some(at) = small[from..].find(LENT).map(|n| from + n) {
+        let secret = at + LENT.len();
+        let end = secret + small[secret..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        // (A name of the client's own that has the word stays.)
+        let (start, end) = match end - secret {
+            0..=32 => (end, end),
+            _ if message[from..at].ends_with(", '") && message[end..].starts_with('\'') => (at - 3, end + 1),
+            _ => (at, end),
+        };
+        out.push_str(&message[from..start]);
+        from = end;
+    }
+    out.push_str(&message[from..]);
+    out.into()
+}
+
 fn lender_at(held: &Held, mark: &str) -> Option<usize> {
     let at = usize::from_str_radix(mark.strip_prefix(held.secret.as_deref()?)?, 16).ok()?;
     (at < held.lenders.len()).then_some(at)
@@ -320,6 +362,18 @@ pub(crate) fn ask(func: &'static str, name: &str, mark: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_shows_no_mark() {
+        let mark = format!("{LENT}{}", "0123456789abcdef".repeat(2));
+        assert_eq!(
+            unmarked(&format!("after 'CAST((nextval('s', '{mark}0')) AS bigint)' and g{mark}1f(2), é{}0", mark.to_uppercase())),
+            "after 'CAST((nextval('s')) AS bigint)' and g(2), é"
+        );
+        for kept in ["no mark", "column \"x_lent_by_ada\" does not exist", "_lent_by_"] {
+            assert_eq!(unmarked(kept), kept);
+        }
+    }
 
     #[test]
     fn a_sequence_is_asked_about_by_its_own_grants_or_its_tables() {

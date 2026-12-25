@@ -1157,7 +1157,8 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 /// wrote them, whatever runs the block.
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
     let around = policy_paths::enter_body(state);
-    let ran = run_do_body(database, state, body).await;
+    let scope = super::sequence_statements::body_scope(database, state);
+    let ran = crate::core::rql::sequence::session::scoped(scope, Box::pin(run_do_body(database, state, body))).await;
     policy_paths::leave_body(state, around);
     ran
 }
@@ -1285,7 +1286,9 @@ pub(super) async fn run_function(
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let around = policy_paths::enter_body(state);
-    let ran = run_function_body(database, state, routine, &ctx, &block, vars, depth).await;
+    let scope = super::sequence_statements::body_scope(database, state);
+    let body = Box::pin(run_function_body(database, state, routine, &ctx, &block, vars, depth));
+    let ran = crate::core::rql::sequence::session::scoped(scope, body).await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     ran
@@ -1450,8 +1453,10 @@ async fn fire_one(
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let around = policy_paths::enter_body(state);
+    let scope = super::sequence_statements::body_scope(database, state);
+    let body = Box::pin(fire_body(database, state, trigger, block, event, fields, new, old));
     let ran = FUNCTION_DEPTH
-        .scope((depth.0, depth.1 + 1), Box::pin(fire_body(database, state, trigger, block, event, fields, new, old)))
+        .scope((depth.0, depth.1 + 1), crate::core::rql::sequence::session::scoped(scope, body))
         .await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);

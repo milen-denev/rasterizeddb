@@ -3957,6 +3957,63 @@ async fn a_definers_sequence_calls_are_its_owners() {
     }
 }
 
+/// Each statement of a body is asked about by itself: what one of them was
+/// told by, which its error may quote, says nothing in the next. No error
+/// shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_of_a_body_is_asked_about_by_itself() {
+    use crate::core::rql::sequence::session;
+    let db = db().await;
+    let mut s = super::owner_tests::session(&db);
+    roles(&db, &mut s, &["ma"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ma").await;
+    ok(&db, &mut s, "CREATE SEQUENCE sec_seq").await;
+    act_as(&mut s, Some("ma"));
+    for sql in [
+        "CREATE SEQUENCE own_seq",
+        "CREATE FUNCTION own_next() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS $$ SELECT nextval('own_seq') $$",
+        "CREATE TABLE od (id INT PRIMARY KEY, c BIGINT DEFAULT nextval('own_seq'), a INT)",
+        "INSERT INTO od (id, a) VALUES (1, 1)",
+        "CREATE FUNCTION shown() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v text; m text; BEGIN \
+         BEGIN EXECUTE 'SELECT own_next() zz 5' INTO v; EXCEPTION WHEN OTHERS THEN m := SQLERRM; END; RETURN m; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let shown = first_cell(&db, &mut s, "SELECT shown()").await.unwrap_or_default();
+    assert!(shown.contains("nextval('own_seq')") && !shown.contains("_lent_by_"), "{shown}");
+    let e = refused(&db, &mut s, "SELECT own_next() zz 5").await;
+    assert!(!e.contains("_lent_by_"), "{e}");
+
+    let around = session::scoped(sequence_statements::body_scope(&db, &s.state), async {
+        let of = || sequence_statements::asked_of(&db, &s.state).unwrap();
+        let (one, next) = (of(), of());
+        let mark = one.lend(None);
+        assert!(one.lent(&mark) && !next.lent(&mark));
+        assert!(!session::asked().unwrap().lent(&mark));
+        one
+    })
+    .await;
+    // A step of a statement is asked about as the statement is.
+    let scope = session::Scope { asked: Some(around.clone()), ..sequence_statements::body_scope(&db, &s.state) };
+    let step = session::scoped(scope, async { sequence_statements::asked_of(&db, &s.state).unwrap() }).await;
+    assert!(std::sync::Arc::ptr_eq(&around, &step));
+
+    // The body's own calls, those of a function's owner and of a default.
+    ok(
+        &db,
+        &mut s,
+        "DO $$ DECLARE v text; BEGIN UPDATE od SET c = DEFAULT WHERE id = 1; v := own_next(); PERFORM own_next(); \
+         EXECUTE 'SELECT nextval(lower(''OWN_SEQ''))' INTO v; INSERT INTO od (id, a) VALUES (2, v); END $$",
+    )
+    .await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT a FROM od WHERE id = 2").await.as_deref(), Some("5"));
+    for call in ["nextval(lower(''SEC_SEQ''))", "setval(lower(''SEC_SEQ''), 500, true)"] {
+        let sql = format!("DO $$ DECLARE v text; BEGIN EXECUTE 'SELECT {call}' INTO v; END $$");
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("permission denied for sequence sec_seq"), "{sql}: {e}");
+    }
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

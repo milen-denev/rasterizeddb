@@ -9109,6 +9109,8 @@ async fn fail_statement<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let message = crate::core::rql::sequence_rights::unmarked(message);
+    let message = &*message;
     // A value no label of its enum type, which the column's constraint
     // caught: PostgreSQL's 22P02, as a cast of it reports (`user_types`).
     let enum_message;
