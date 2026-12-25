@@ -10026,10 +10026,8 @@ impl<S: StorageIO> Table<S> {
         // deleted; an insert's check now samples again when it meets a
         // version deleted that way (`Supersessions`). The write lock above,
         // held exclusively, still keeps every other writer of these rows out.
-        let changes_keys = self.has_unique && {
-            let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
-            self.assigns_unique(&assigned)
-        };
+        let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
+        let changes_keys = self.has_unique && self.assigns_unique(&assigned);
         // The check notices only a version that keeps its deleter in `xmax`
         // until it is retired. A write outside a transaction (no manager,
         // `NO_TX`) or a frozen one marks the old version deleted outright,
@@ -10109,6 +10107,8 @@ impl<S: StorageIO> Table<S> {
         let count = matches.len();
         let undone = versioned && (may_fail_after_write || (collect.is_some() && count > COLLECTED_AT_MOST));
         let many = versioned && (undone || count > OVERWRITTEN_AT_MOST);
+        // Whether any row may be written over where it stands.
+        let may_overwrite = !(versioned && (many || may_fail_after_write));
         let maintained = (count > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
         let MatchedPointers { chunks, mut held } = matches;
         let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
@@ -10177,7 +10177,7 @@ impl<S: StorageIO> Table<S> {
 
             // The version's index keys as it stands, before the assignments:
             // an in-place overwrite has to take the slot out from under them.
-            let old_keys = d.indexes.as_ref().map(|ix| ix.keys_of(&row_write));
+            let old_keys = d.indexes.as_ref().filter(|_| may_overwrite).map(|ix| ix.keys_of(&row_write));
 
             // A partition's point for the version as it stands, checked
             // against the merged row below.
@@ -10299,10 +10299,11 @@ impl<S: StorageIO> Table<S> {
             }
 
             // The row keeps the value it already holds, so it is excluded from
-            // its own check.
-            let assigned: std::collections::HashSet<u32> =
-                updates.iter().map(|u| u.write_order).collect();
-            if let Err(e) = self
+            // its own check. None to make where no key changes
+            // (`assigns_unique`, by the check's own rule): it was asked of
+            // every row, with a snapshot taken for each.
+            if changes_keys
+                && let Err(e) = self
                 .check_unique(
                     &row_write,
                     Some(row_id),
