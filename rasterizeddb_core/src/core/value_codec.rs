@@ -3689,16 +3689,14 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
 /// [`encode_literal`] for a value as the statement writes it, quotes and all.
 ///
 /// An unquoted integer written for a timestamp is a count of microseconds,
-/// whatever its digits spell; `'20240131'` is a day. The text of an untyped
-/// parameter, inlined without quotes because it looks like a number, is read
-/// as the string it was sent as.
+/// whatever its digits spell; `'20240131'` is a day. Decided by the text
+/// alone, so that a peer replaying the statement reads it alike.
 pub fn encode_written_literal(db_type: &crate::core::db_type::DbType, written: &str) -> Option<Vec<u8>> {
     use crate::core::db_type::DbType;
     let bare = written.trim();
     if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
         && bare.len() == 8
         && bare.bytes().all(|b| b.is_ascii_digit())
-        && written_constant_text(bare).is_some()
     {
         return bare.parse::<i64>().ok().map(|us| us.to_le_bytes().to_vec());
     }
@@ -4070,10 +4068,9 @@ mod tests {
         }
     }
 
-    /// Written without quotes the digits are a count of microseconds, unless
-    /// they are an untyped parameter's text.
-    #[tokio::test]
-    async fn an_unquoted_integer_is_a_count_of_microseconds() {
+    /// Written without quotes the digits are a count of microseconds.
+    #[test]
+    fn an_unquoted_integer_is_a_count_of_microseconds() {
         use crate::core::db_type::DbType;
         let bytes = |us: i64| Some(us.to_le_bytes().to_vec());
         let day = parse_timestamp_us("2024-01-31").unwrap();
@@ -4082,8 +4079,6 @@ mod tests {
             assert_eq!(encode_written_literal(&ty, "'20240131'"), bytes(day));
             assert_eq!(encode_written_literal(&ty, "'2024-01-31'"), bytes(day));
             assert_eq!(encode_written_literal(&ty, "1767225600000000"), bytes(1_767_225_600_000_000));
-            let bound = with_untyped_params(vec!["20240131".to_string()], async { encode_written_literal(&ty, "20240131") }).await;
-            assert_eq!(bound, bytes(day));
         }
     }
 
