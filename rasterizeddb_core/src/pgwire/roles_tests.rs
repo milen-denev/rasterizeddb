@@ -1477,3 +1477,45 @@ async fn the_sequence_of_an_added_serial_column_is_its_tables() {
     privileges::put(&db, &given, None).await.unwrap();
     refused(&db, &mut s, "ALTER SEQUENCE t_s_seq RESTART WITH 1").await;
 }
+
+/// A relation is asked for wherever it stands in a statement, beside a label
+/// or a name that is a word of the language.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["reader"]).await;
+    for sql in [
+        "CREATE TABLE mine (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO mine (id, v) VALUES (1, 'a')",
+        "CREATE TABLE theirs (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO theirs (id, v) VALUES (1, 'b')",
+        "GRANT SELECT ON mine TO reader",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("reader"));
+    for sql in [
+        "SELECT 1 AS from, v FROM {}",
+        "SELECT 1 AS using, v FROM {}",
+        "SELECT 1 AS \"from\", v FROM {}",
+        "SELECT extract(year FROM now()) AS y, v FROM {}",
+        "SELECT substring(v FROM 1 FOR 1) AS from, v FROM {}",
+        "SELECT v IS DISTINCT FROM 'x' AS using, v FROM {}",
+        "SELECT v FROM mine UNION ALL SELECT v FROM {}",
+    ] {
+        assert!(ok(&db, &mut s, &sql.replace("{}", "mine")).await > 0, "{sql}");
+        let e = refused(&db, &mut s, &sql.replace("{}", "theirs")).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    for word in ["where", "set", "for", "values", "order", "union", "limit"] {
+        refused(&db, &mut s, &format!("SELECT * FROM mine AS {word}, theirs")).await;
+    }
+    // A policy holds the same statements.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE mine ENABLE ROW LEVEL SECURITY").await;
+    act_as(&mut s, Some("reader"));
+    for sql in ["SELECT 1 AS from, v FROM mine", "SELECT 1 AS using, v FROM mine"] {
+        assert_eq!(ok(&db, &mut s, sql).await, 0, "{sql}");
+    }
+}

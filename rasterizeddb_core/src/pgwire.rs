@@ -7411,6 +7411,8 @@ pub(crate) async fn describe_query(
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    // A label `from`, the same way.
+    let flat = crate::core::rql::lock_set::quoted_from_labels(&flat).unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -11961,6 +11963,12 @@ pub(crate) fn rewrite_statement_text<'a>(
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT 1 AS from, a FROM t`: a `FROM` that is a label in quotes, so
+    // that what looks for the word below finds the clause
+    // (`rql::lock_set::quoted_from_labels`).
+    if let Some(text) = crate::core::rql::lock_set::quoted_from_labels(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `search_text` (`core::search`): the type in a table's DDL, and

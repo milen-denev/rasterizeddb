@@ -117,10 +117,20 @@ pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<us
             b'$' => {
                 // `$1` is a parameter; `$tag$ … $tag$` a dollar-quoted string.
                 let mut j = i + 1;
+                // A parameter ends with its digits: what is written on to it
+                // (`$1from t`) is a word of its own.
+                if b.get(j).is_some_and(u8::is_ascii_digit) {
+                    while b.get(j).is_some_and(u8::is_ascii_digit) {
+                        j += 1;
+                    }
+                    i = j;
+                    out.push(Tok::Other);
+                    continue;
+                }
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
                     j += 1;
                 }
-                if j < b.len() && b[j] == b'$' && !b[i + 1..j].first().is_some_and(|d| d.is_ascii_digit()) {
+                if j < b.len() && b[j] == b'$' {
                     let tag = &sql[i..=j];
                     match sql[j + 1..].find(tag) {
                         Some(at) => i = j + 1 + at + tag.len(),
@@ -211,7 +221,7 @@ pub(crate) fn is_kw(t: &Tok<'_>, kw: &str) -> bool {
 const NOT_A_CALL: &[&str] = &[
     "IN", "EXISTS", "ANY", "ALL", "SOME", "AS", "FROM", "JOIN", "LATERAL", "SELECT", "WHERE", "AND", "OR", "NOT",
     "ON", "USING", "SET", "THEN", "ELSE", "WHEN", "RETURNING", "WITH", "UNION", "INTERSECT", "EXCEPT", "HAVING",
-    "BY", "VALUES", "INTO", "MATERIALIZED", "CASE", "IS", "LIKE", "ILIKE", "BETWEEN", "OVER", "DISTINCT",
+    "BY", "VALUES", "INTO", "MATERIALIZED", "ONLY", "CASE", "IS", "LIKE", "ILIKE", "BETWEEN", "OVER", "DISTINCT",
 ];
 
 /// Words that end a relation list or cannot be a relation's alias.
@@ -219,8 +229,119 @@ const RESERVED: &[&str] = &[
     "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "ON", "USING", "JOIN", "INNER", "LEFT",
     "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "SET", "FOR",
     "FETCH", "VALUES", "SELECT", "AS", "LATERAL", "ONLY", "WITH", "AND", "OR", "NOT", "TABLESAMPLE", "DEFAULT",
-    "DO", "CONFLICT",
+    "DO", "CONFLICT", "FROM",
 ];
+
+/// Words of [`RESERVED`] PostgreSQL takes as a relation's alias without an
+/// `AS` (`FROM t set, u`).
+const PLAIN_ALIAS: &[&str] = &["SET", "VALUES", "CONFLICT"];
+
+/// Words that begin what comes after a relation and its alias, and so begin
+/// no expression and name nothing where one is due.
+const NEXT_CLAUSE: &[&str] = &[
+    "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+    "RETURNING", "ON", "USING", "JOIN", "INNER", "CROSS", "NATURAL", "FROM", "AS",
+];
+
+/// The clauses a select list without a `FROM` goes on with.
+const AFTER_LABELS: &[&str] =
+    &["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+
+fn is_any(toks: &[Tok<'_>], i: usize, words: &[&str]) -> bool {
+    toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)))
+}
+
+/// Whether the token before `i` is a `.`: the word at `i` is then a part of a
+/// name (`t.from`), whatever word it is.
+fn after_dot(toks: &[Tok<'_>], i: usize) -> bool {
+    i > 0 && toks[i - 1] == Tok::Punct('.')
+}
+
+/// Whether nothing goes on at `i`: the end, or what closes or separates.
+fn ends_item(toks: &[Tok<'_>], i: usize) -> bool {
+    matches!(toks.get(i), None | Some(Tok::Punct(',' | ')' | ';')))
+}
+
+/// Whether what a relation and its alias are followed by stands at `i`.
+fn follows_relation(toks: &[Tok<'_>], i: usize) -> bool {
+    ends_item(toks, i)
+        || is_any(toks, i, NEXT_CLAUSE)
+        || (is_any(toks, i, &["LEFT", "RIGHT", "FULL"]) && is_any(toks, i + 1, &["JOIN", "OUTER"]))
+}
+
+/// Whether the reserved word at `i` begins its clause there, going by what is
+/// after it. One that does not (`FROM a order, b`, `FROM a where JOIN b`) is
+/// read as a name, by the parsers after this scan too.
+fn begins_clause(toks: &[Tok<'_>], i: usize) -> bool {
+    let next = |words: &[&str]| is_any(toks, i + 1, words);
+    let Some(t @ Tok::Word { text, quoted: false }) = toks.get(i) else { return false };
+    match text.to_ascii_uppercase().as_str() {
+        "GROUP" | "ORDER" => next(&["BY"]),
+        "WINDOW" => is_any(toks, i + 2, &["AS"]),
+        "UNION" | "INTERSECT" | "EXCEPT" => {
+            next(&["ALL", "DISTINCT", "SELECT", "VALUES", "TABLE", "WITH"]) || toks.get(i + 1) == Some(&Tok::Punct('('))
+        }
+        "FOR" => next(&["UPDATE", "SHARE", "NO", "KEY"]),
+        "DO" => next(&["UPDATE", "NOTHING"]),
+        "LEFT" | "RIGHT" | "FULL" => next(&["JOIN", "OUTER"]),
+        "INNER" | "CROSS" => next(&["JOIN"]),
+        "SET" => !follows_relation(toks, i + 1) || toks.get(i + 2) == Some(&Tok::Punct('=')),
+        _ => reserved(t) && !follows_relation(toks, i + 1),
+    }
+}
+
+/// The word that is the alias of the relation written up to `next`.
+fn alias_at(toks: &[Tok<'_>], next: usize) -> Option<usize> {
+    let given = toks.get(next).is_some_and(|t| is_kw(t, "AS"));
+    let at = if given { next + 1 } else { next };
+    let t @ Tok::Word { quoted, .. } = toks.get(at)? else { return None };
+    if is_kw(t, "FROM") && from_opens(toks, at) {
+        return None;
+    }
+    let alias = *quoted
+        || !reserved(t)
+        // After `AS` any word is one; a query is what `CREATE TABLE t AS`
+        // goes on with.
+        || (given && !is_any(toks, at, &["SELECT", "WITH", "VALUES", "TABLE"]))
+        // (`UPDATE t SET offset = 1`: the word is the clause.)
+        || ((given || is_any(toks, at, PLAIN_ALIAS)) && follows_relation(toks, at + 1) && toks.get(at + 2) != Some(&Tok::Punct('=')));
+    alias.then_some(at)
+}
+
+/// Whether the `FROM` at `i` opens a relation list, and is not a label
+/// (`SELECT 1 AS from, a`), a name (`FROM from`) or a part of `IS [NOT]
+/// DISTINCT FROM`.
+fn from_opens(toks: &[Tok<'_>], i: usize) -> bool {
+    if after_dot(toks, i) {
+        return false;
+    }
+    let kw = |back: usize, w: &str| i >= back && is_kw(&toks[i - back], w);
+    if kw(1, "DISTINCT") {
+        let is = if kw(2, "NOT") { 3 } else { 2 };
+        // (`1 AS is`, `t.is`: a name.)
+        if kw(is, "IS") && !kw(is + 1, "AS") && !after_dot(toks, i - is) {
+            return false;
+        }
+    }
+    // Of several in a row each is the name or the label the one after it
+    // makes of it: the last says which.
+    let mut last = i;
+    while last - i < 16 && is_any(toks, last + 1, &["FROM"]) {
+        last += 1;
+    }
+    let opens = match toks.get(last + 1) {
+        Some(Tok::Punct('(')) => true,
+        Some(t @ Tok::Word { quoted, .. }) => {
+            *quoted
+                || !reserved(t)
+                || !(last > 0 && is_kw(&toks[last - 1], "AS"))
+                || !is_any(toks, last + 1, AFTER_LABELS)
+                || !begins_clause(toks, last + 1)
+        }
+        _ => false,
+    };
+    opens == ((last - i) % 2 == 0)
+}
 
 fn reserved(t: &Tok<'_>) -> bool {
     RESERVED.iter().any(|kw| is_kw(t, kw))
@@ -260,19 +381,35 @@ pub(crate) fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String
 }
 
 /// Past an optional alias (`AS a`, `a`, `a (c1, c2)`) after a relation.
-pub(crate) fn skip_alias(toks: &[Tok<'_>], mut i: usize) -> usize {
-    if toks.get(i).is_some_and(|t| is_kw(t, "AS")) {
+pub(crate) fn skip_alias(toks: &[Tok<'_>], i: usize) -> usize {
+    match alias_at(toks, i) {
+        Some(at) if toks.get(at + 1) == Some(&Tok::Punct('(')) => past_parens(toks, at + 1),
+        Some(at) => at + 1,
+        None if toks.get(i).is_some_and(|t| is_kw(t, "AS")) => i + 1,
+        None => i,
+    }
+}
+
+/// [`relation_span_at`] where nothing but a name may stand: a reserved word
+/// there is one (`FROM order`), folded, and the last of the answer says so.
+fn name_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String, usize, usize, bool)> {
+    let word = |i: usize| matches!(toks.get(i), Some(t @ Tok::Word { quoted, .. }) if *quoted || !reserved(t));
+    while is_any(toks, i, &["ONLY", "LATERAL"]) && (word(i + 1) || is_any(toks, i + 1, &["ONLY", "LATERAL"])) {
         i += 1;
     }
-    if let Some(t @ Tok::Word { quoted, .. }) = toks.get(i) {
-        if *quoted || !reserved(t) {
-            i += 1;
-            if toks.get(i) == Some(&Tok::Punct('(')) {
-                i = past_parens(toks, i);
-            }
-        }
+    if is_any(toks, i, &["ONLY", "LATERAL"]) && toks.get(i + 1) == Some(&Tok::Punct('(')) {
+        return None;
     }
-    i
+    let Tok::Word { text, quoted } = toks.get(i)? else { return None };
+    if *quoted || !reserved(&toks[i]) {
+        return relation_span_at(toks, i).map(|(name, start, next)| (name, start, next, false));
+    }
+    // `order`, or the last part of `order.t`.
+    let (mut name, mut next) = (text.to_ascii_lowercase(), i + 1);
+    while let (Some(Tok::Punct('.')), Some(Tok::Word { text, quoted })) = (toks.get(next), toks.get(next + 1)) {
+        (name, next) = (word_text(text, *quoted), next + 2);
+    }
+    Some((name, i, next, true))
 }
 
 pub(crate) fn past_parens(toks: &[Tok<'_>], open: usize) -> usize {
@@ -416,7 +553,7 @@ pub fn ssi_shape(sql: &str) -> Option<SsiShape> {
             && let Some((name, next)) = relation_at(&toks, from + 1)
         {
             let after = skip_alias(&toks, next);
-            if toks.get(after).is_none_or(|t| reserved(t) && !is_kw(t, "JOIN")) && toks.get(after) != Some(&Tok::Punct(','))
+            if toks.get(after).is_none_or(|t| reserved(t) && !is_kw(t, "JOIN") && begins_clause(&toks, after))
             {
                 shape.point = point_conjunct(sql, &toks, &spans, after);
                 shape.target = Some(name);
@@ -751,7 +888,7 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
         // relation: counted, it made a time-bucketed read of a partitioned
         // table no single-relation statement, read through every partition.
         let mut lists = (0..toks.len()).filter(|i| {
-            is_kw(&toks[*i], "FROM") && depth_at(&toks, *i) == 0 && !(*i > 0 && is_kw(&toks[*i - 1], "DISTINCT"))
+            is_kw(&toks[*i], "FROM") && depth_at(&toks, *i) == 0 && from_opens(&toks, *i)
         });
         let from = lists.next()?;
         if lists.next().is_some() {
@@ -760,6 +897,10 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
         let (name, next) = relation_at(&toks, from + 1)?;
         let after = skip_alias(&toks, next);
         if toks.get(after) == Some(&Tok::Punct(',')) || toks.get(after) == Some(&Tok::Punct('(')) {
+            return None;
+        }
+        // A reserved word that begins no clause: more relations may follow.
+        if toks.get(after).is_some_and(reserved) && !begins_clause(&toks, after) {
             return None;
         }
         return Some(SingleRelation {
@@ -822,19 +963,26 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
     None
 }
 
-/// Words that end a `FROM`/`USING` list at its own depth: after one, a comma
-/// at that depth is no longer a list separator (`ORDER BY a, b`, `SET a = 1,
-/// b = 2`, `RETURNING a, b`).
-const ENDS_LIST: &[&str] = &[
-    "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "RETURNING",
-    "SET", "FOR", "FETCH", "VALUES", "SELECT", "DO",
-];
+/// Whether the word at `i` ends the `FROM`/`USING` list open at its depth:
+/// after it a comma there is no longer a list separator (`ORDER BY a, b`,
+/// `UPDATE SET a = 1, b = 2`, `RETURNING a, b`). `writes`: the statement at
+/// this depth is a write, which alone has the last of these. Nothing else
+/// ends one: a comma after `WHERE` is no SQL, and what is read there as a
+/// name costs nothing.
+fn ends_list(toks: &[Tok<'_>], i: usize, writes: bool) -> bool {
+    if is_any(toks, i, &["GROUP", "ORDER", "UNION", "INTERSECT", "EXCEPT", "FOR"]) {
+        return begins_clause(toks, i);
+    }
+    writes
+        && ((is_any(toks, i, &["DO", "RETURNING"]) && begins_clause(toks, i))
+            || (is_any(toks, i, &["SET"]) && i > 0 && is_kw(&toks[i - 1], "UPDATE")))
+}
 
 /// Words after which `(` is a subquery's, whatever precedes it:
 /// `ARRAY(SELECT …)` and `LIMIT (SELECT …)` read relations as much as
 /// `IN (SELECT …)` does.
 fn opens_a_query(t: Option<&Tok<'_>>) -> bool {
-    t.is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH") || is_kw(t, "VALUES"))
+    t.is_some_and(|t| is_kw(t, "SELECT") || is_kw(t, "WITH") || is_kw(t, "VALUES") || is_kw(t, "TABLE"))
 }
 
 /// One level of parentheses in [`statement_lock_set`]'s scan (the
@@ -843,10 +991,21 @@ struct Depth {
     /// A function call's arguments: `FROM` here is `EXTRACT(year FROM ts)`'s.
     call: bool,
     /// The `FROM`/`USING` list open at this depth and its mode: a comma here
-    /// names the next relation in it, until a word of [`ENDS_LIST`] or the
+    /// names the next relation in it, until a word that [`ends_list`] or the
     /// depth's `)`. Kept across a parenthesised item, a join and its `ON`,
     /// so `FROM (SELECT …) s, t` and `FROM a JOIN b ON …, c` find `t` and `c`.
     list: Option<TableMode>,
+    /// In a select list or a `RETURNING` list, whose items have labels: a
+    /// word after `AS` is one, and `JOIN` and `USING` name nothing.
+    labels: bool,
+    /// An `INSERT`, `UPDATE`, `DELETE` or `MERGE` is written at this depth.
+    writes: bool,
+}
+
+impl Depth {
+    fn opened(call: bool) -> Depth {
+        Depth { call, list: None, labels: false, writes: false }
+    }
 }
 
 /// The relations `sql` names and the mode each needs, as written (a name
@@ -1026,9 +1185,8 @@ pub(crate) fn locks_relation(toks: &[Tok<'_>], query: &std::ops::Range<usize>, l
 /// The name a relation's columns go by: its alias, or `name` itself.
 /// `next` is the token just past its name.
 pub(crate) fn label_of(toks: &[Tok<'_>], next: usize, name: &str) -> String {
-    let at = if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
-    match toks.get(at) {
-        Some(t @ Tok::Word { text, quoted }) if *quoted || !reserved(t) => column_key(text, *quoted),
+    match alias_at(toks, next).and_then(|at| toks.get(at)) {
+        Some(Tok::Word { text, quoted }) => column_key(text, *quoted),
         _ => name.to_string(),
     }
 }
@@ -1294,10 +1452,16 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
 /// The relations the tokens of a statement that is not DDL name; see
 /// [`statement_lock_set`].
 fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
+    scan_with_labels(toks, &mut Vec::new())
+}
+
+/// [`scan`], which puts in `labels` where a `FROM` stands that is a label, an
+/// alias or a name.
+fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
     // The top level, and a level per open paren above it (allocated only
     // once a statement has one, as most single-table statements do not).
-    let mut top = Depth { call: false, list: None };
+    let mut top = Depth::opened(false);
     let mut depths: Vec<Depth> = Vec::new();
     macro_rules! depth {
         () => {
@@ -1308,6 +1472,8 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
     // a function, a parenthesised join), not an expression's paren.
     let mut item_paren: Option<usize> = None;
     let mut locking = false;
+    // A `MERGE INTO` was read: its `USING` may open with a parenthesis.
+    let mut merges = false;
     let mut i = 0;
     while i < toks.len() {
         let t = &toks[i];
@@ -1315,24 +1481,24 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         match t {
             Tok::Punct('(') => {
                 let call = !opens_a_query(toks.get(i + 1))
+                    && !is_any(toks, i + 1, &["INSERT", "UPDATE", "DELETE", "MERGE"])
                     && matches!(
                         prev,
                         Some(prev @ Tok::Word { quoted: false, .. }) if !NOT_A_CALL.iter().any(|kw| is_kw(prev, kw))
                     );
                 let outer = depth!().list;
-                depths.push(Depth { call, list: None });
+                depths.push(Depth::opened(call));
                 i += 1;
                 if item_paren.take() == Some(i - 1) && !call {
-                    if let Some(mode) = outer {
-                        // `FROM (a JOIN b ON …)`: a parenthesised join is a
-                        // relation list of its own; `((…))` nests one.
-                        if toks.get(i) == Some(&Tok::Punct('(')) {
-                            depth!().list = Some(mode);
-                            item_paren = Some(i);
-                        } else if !opens_a_query(toks.get(i)) {
-                            depth!().list = Some(mode);
-                            i = list_from(toks, i, mode, &mut out, &mut item_paren);
-                        }
+                    let mode = outer.unwrap_or(TableMode::AccessShare);
+                    // `FROM (a JOIN b ON …)`: a parenthesised join is a
+                    // relation list of its own; `((…))` nests one.
+                    if toks.get(i) == Some(&Tok::Punct('(')) {
+                        depth!().list = Some(mode);
+                        item_paren = Some(i);
+                    } else if !opens_a_query(toks.get(i)) {
+                        depth!().list = Some(mode);
+                        i = list_from(toks, i, mode, &mut out, &mut item_paren);
                     }
                 }
                 continue;
@@ -1351,47 +1517,76 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
                 i += 1;
                 continue;
             }
-            _ => {}
+            Tok::Word { quoted: false, .. } if !after_dot(toks, i) => {}
+            _ => {
+                i += 1;
+                continue;
+            }
         }
         let in_call = depth!().call;
-        if depth!().list.is_some() && ENDS_LIST.iter().any(|kw| is_kw(t, kw)) {
+        if depth!().list.is_some() && ends_list(toks, i, depth!().writes) {
             depth!().list = None;
         }
-        if is_kw(t, "FROM") && !in_call && !prev.is_some_and(|p| is_kw(p, "DISTINCT")) {
-            let mode = if prev.is_some_and(|p| is_kw(p, "DELETE")) {
-                TableMode::RowExclusive
-            } else {
-                TableMode::AccessShare
-            };
-            depth!().list = Some(mode);
-            i = list_from(toks, i + 1, mode, &mut out, &mut item_paren);
-            continue;
+        // The word after `AS` in a select list is a label, and in a relation
+        // list an alias, whatever word it is. (A `FROM` says itself which it
+        // is.)
+        if is_kw(t, "AS") && !in_call && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && !is_any(toks, i + 1, &["FROM"]) {
+            let depth = depth!();
+            if depth.labels || depth.list.is_some() {
+                i += 2;
+                continue;
+            }
+        }
+        if is_any(toks, i, &["UNION", "INTERSECT", "EXCEPT"]) && begins_clause(toks, i) {
+            depth!().labels = false;
+        }
+        if is_kw(t, "SELECT") && !in_call && depth!().list.is_none() {
+            depth!().labels = true;
+        }
+        if is_kw(t, "RETURNING") && depth!().writes && depth!().list.is_none() {
+            depth!().labels = true;
+        }
+        if is_any(toks, i, &["INSERT", "UPDATE", "DELETE", "MERGE"]) && !depth!().labels && depth!().list.is_none() {
+            depth!().writes = true;
+            merges |= is_kw(t, "MERGE");
+        }
+        if is_kw(t, "FROM") && !in_call {
+            if from_opens(toks, i) {
+                // (`SELECT v delete FROM t`: a label, and a read.)
+                let mode = if prev.is_some_and(|p| is_kw(p, "DELETE")) && !depth!().labels && depth!().list.is_none() {
+                    TableMode::RowExclusive
+                } else {
+                    TableMode::AccessShare
+                };
+                depth!().labels = false;
+                depth!().list = Some(mode);
+                i = list_from(toks, i + 1, mode, &mut out, &mut item_paren);
+                continue;
+            }
+            if (depth!().labels || depth!().list.is_some()) && !prev.is_some_and(|p| is_kw(p, "DISTINCT")) {
+                labels.push(i);
+            }
         }
         // `DELETE FROM t USING …`: the one USING that follows the write
         // target's own list (still open, ROW EXCLUSIVE), so its first item
         // may be a subquery; a join's `USING (id)` names columns.
-        let deletes_using = depth!().list == Some(TableMode::RowExclusive);
-        if is_kw(t, "USING") && !in_call && (deletes_using || toks.get(i + 1) != Some(&Tok::Punct('('))) {
+        let takes_any = merges || depth!().list == Some(TableMode::RowExclusive);
+        let using = match toks.get(i + 1) {
+            Some(Tok::Punct('(')) => takes_any,
+            // A name; a reserved word only where a list is due for certain.
+            Some(t @ Tok::Word { quoted, .. }) => *quoted || !reserved(t) || takes_any || is_kw(t, "ONLY"),
+            _ => false,
+        };
+        if is_kw(t, "USING") && !in_call && using && !depth!().labels && !names_a_method(toks, i) {
+            merges = false;
             depth!().list = Some(TableMode::AccessShare);
             i = list_from(toks, i + 1, TableMode::AccessShare, &mut out, &mut item_paren);
             continue;
         }
-        if is_kw(t, "JOIN") && !in_call {
-            if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
-                if toks.get(next) == Some(&Tok::Punct('(')) {
-                    // `JOIN f(x)`: a function, not a relation.
-                    out.push(Found { name, mode: TableMode::AccessShare, start, next: past_parens(toks, next), function: true, locking: false });
-                    item_paren = Some(next);
-                    i = next;
-                    continue;
-                }
-                out.push(Found { name, mode: TableMode::AccessShare, start, next, function: false, locking: false });
-                i = next;
-                continue;
-            }
+        if is_kw(t, "JOIN") && !in_call && !depth!().labels {
             // `JOIN (…)`, `JOIN LATERAL (…)`: an item, as in a list.
             let mut at = i + 1;
-            while toks.get(at).is_some_and(|t| is_kw(t, "LATERAL")) {
+            while is_any(toks, at, &["LATERAL", "ONLY"]) && toks.get(at + 1) == Some(&Tok::Punct('(')) {
                 at += 1;
             }
             if toks.get(at) == Some(&Tok::Punct('(')) {
@@ -1399,28 +1594,53 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
                 i = at;
                 continue;
             }
+            if let Some((name, start, next, reserved)) = name_at(toks, i + 1) {
+                if toks.get(next) == Some(&Tok::Punct('(')) && !reserved {
+                    // `JOIN f(x)`: a function, not a relation.
+                    out.push(Found { name, mode: TableMode::AccessShare, start, next: past_parens(toks, next), function: true, locking: false });
+                    item_paren = Some(next);
+                    i = next;
+                    continue;
+                }
+                found(toks, i + 1, (name, start, next), TableMode::AccessShare, &mut out);
+                // A reserved word may yet be the clause it is the name of.
+                i = if reserved { start } else { skip_alias(toks, next) };
+                continue;
+            }
         }
         if is_kw(t, "INTO") && prev.is_some_and(|p| is_kw(p, "INSERT")) {
-            if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
-                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false, locking: false });
-                i = next;
+            if let Some((name, start, next, reserved)) = name_at(toks, i + 1) {
+                found(toks, i + 1, (name, start, next), TableMode::RowExclusive, &mut out);
+                i = if reserved { start } else { next };
                 continue;
             }
         }
         if is_kw(t, "UPDATE")
             && !prev.is_some_and(|p| is_kw(p, "FOR") || is_kw(p, "KEY") || is_kw(p, "DO") || is_kw(p, "ON"))
         {
-            if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
-                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false, locking: false });
-                i = next;
+            // `UPDATE order SET …`, where the statement begins: elsewhere
+            // (`THEN UPDATE SET`) a reserved word is no name.
+            let begins = !depth!().labels && prev.is_none_or(|p| {
+                matches!(p, Tok::Punct('(' | ')')) || ["EXPLAIN", "ANALYZE", "VERBOSE", "AS"].iter().any(|kw| is_kw(p, kw))
+            });
+            let named = name_at(toks, i + 1).filter(|(_, start, next, reserved)| {
+                !reserved || (begins && (!is_kw(&toks[*start], "SET") || is_any(toks, *next, &["SET", "AS"])))
+            });
+            if let Some((name, start, next, reserved)) = named {
+                found(toks, i + 1, (name, start, next), TableMode::RowExclusive, &mut out);
+                i = if reserved { start } else { next };
                 continue;
             }
         }
-        if is_kw(t, "FOR")
-            && toks.get(i + 1).is_some_and(|n| {
-                is_kw(n, "UPDATE") || is_kw(n, "SHARE") || is_kw(n, "NO") || is_kw(n, "KEY")
-            })
-        {
+        // `TABLE t`, the query that reads all of `t`.
+        if is_kw(t, "TABLE") && !in_call && !depth!().labels && table_is_a_query(toks, i) {
+            if let Some((name, start, next, reserved)) = name_at(toks, i + 1) {
+                found(toks, i + 1, (name, start, next), TableMode::AccessShare, &mut out);
+                i = if reserved { start } else { next };
+                continue;
+            }
+        }
+        if is_kw(t, "FOR") && is_any(toks, i + 1, &["UPDATE", "SHARE", "NO", "KEY"]) {
             locking = true;
         }
         i += 1;
@@ -1434,6 +1654,86 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         }
     }
     out
+}
+
+/// Whether the `USING` at `at` is that of `CREATE TABLE t USING heap AS …`.
+fn names_a_method(toks: &[Tok<'_>], at: usize) -> bool {
+    let Some(table) = toks[..at].iter().rposition(|t| is_kw(t, "TABLE")).filter(|&table| table > 0) else { return false };
+    is_any(toks, table - 1, &["CREATE", "TEMP", "TEMPORARY", "UNLOGGED"]) && !toks[table..at].iter().any(|t| is_kw(t, "AS"))
+}
+
+/// Whether the `TABLE` at `i` begins a query (`TABLE t`), and is not the word
+/// for what a statement acts on (`CREATE TABLE`, `LOCK TABLE`).
+fn table_is_a_query(toks: &[Tok<'_>], i: usize) -> bool {
+    const BEFORE: &[&str] = &[
+        "AS", "UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "EXPLAIN", "VERBOSE", "FOR", "QUERY",
+    ];
+    match i.checked_sub(1).map(|p| &toks[p]) {
+        None | Some(Tok::Punct('(' | ')')) => true,
+        // `EXPLAIN ANALYZE TABLE t`; `ANALYZE TABLE t` is MySQL's ANALYZE.
+        Some(p) if is_kw(p, "ANALYZE") => i > 1,
+        Some(p) if BEFORE.iter().any(|kw| is_kw(p, kw)) => true,
+        // `INSERT INTO t TABLE u`.
+        Some(_) => is_any(toks, 0, &["INSERT", "WITH", "EXPLAIN"]) && !is_any(toks, i - 1, &["INTO"]),
+    }
+}
+
+/// Adds the relation written at `at`, whose name [`name_at`] read.
+fn found(toks: &[Tok<'_>], at: usize, (name, start, next): (String, usize, usize), mode: TableMode, out: &mut Vec<Found>) {
+    out.push(Found { name, mode, start, next, function: false, locking: false });
+    // `FROM ONLY t` where a table is named `only`: it is what the parsers
+    // read.
+    if at < start && is_any(toks, at, &["ONLY"]) {
+        out.push(Found { name: "only".to_string(), mode, start: at, next: at + 1, function: false, locking: false });
+    }
+}
+
+/// `sql` with each `FROM` that is a label, an alias or a name in quotes
+/// (`SELECT 1 AS "from", a FROM t`), for the parsers that look for the word;
+/// `None` when it has none.
+pub(crate) fn quoted_from_labels(sql: &str) -> Option<String> {
+    // Told by the text around each: all but a few statements stop here.
+    let b = sql.as_bytes();
+    let part_of_name = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let odd = memchr::memchr2_iter(b'f', b'F', b).any(|at| {
+        let from = |at: usize| {
+            b.get(at..at + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"from"))
+                && (at == 0 || !part_of_name(b[at - 1]))
+                && b.get(at + 4).is_none_or(|c| !part_of_name(*c))
+        };
+        if !from(at) {
+            return false;
+        }
+        let after = at + 4 + b[at + 4..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let before = b[..at].trim_ascii_end();
+        from(after)
+            || matches!(b.get(after), Some(b',' | b'/' | b'-'))
+            || before.len() >= 2 && before[before.len() - 2..].eq_ignore_ascii_case(b"as")
+    });
+    if !odd {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    if ddl_targets(&toks).is_some() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    scan_with_labels(&toks, &mut labels);
+    // One that ends its list without an `AS` or a `FROM` before it is a
+    // statement cut short, not a label.
+    labels.retain(|&at| match toks.get(at + 1) {
+        None | Some(Tok::Punct(')' | ';')) => at > 0 && is_any(&toks, at - 1, &["AS", "FROM"]),
+        Some(Tok::Punct(',')) => true,
+        _ => is_any(&toks, at + 1, &["FROM"]) || is_any(&toks, at + 1, AFTER_LABELS),
+    });
+    if labels.is_empty() {
+        return None;
+    }
+    let mut out = sql.to_string();
+    for &at in labels.iter().rev() {
+        out.replace_range(spans[at].clone(), "\"from\"");
+    }
+    Some(out)
 }
 
 /// [`relation_list`] from `i`, noting the `(` it stopped at as an item of
@@ -1459,21 +1759,27 @@ fn list_from(
 /// Returns where the list stops.
 fn relation_list(toks: &[Tok<'_>], mut i: usize, mode: TableMode, out: &mut Vec<Found>) -> usize {
     loop {
-        while toks.get(i).is_some_and(|t| is_kw(t, "LATERAL")) {
+        while is_any(toks, i, &["LATERAL", "ONLY"]) && toks.get(i + 1) == Some(&Tok::Punct('(')) {
             i += 1;
         }
         if toks.get(i) == Some(&Tok::Punct('(')) {
             return i;
         }
-        let Some((name, start, next)) = relation_span_at(toks, i) else {
+        let Some((name, start, next, reserved)) = name_at(toks, i) else {
             return i;
         };
+        if reserved {
+            // The main scan goes on at the word, which may yet be the clause
+            // it is the name of.
+            found(toks, i, (name, start, next), mode, out);
+            return start;
+        }
         // `FROM f(x)`: a set-returning function, not a relation.
         if toks.get(next) == Some(&Tok::Punct('(')) {
             out.push(Found { name, mode, start, next: past_parens(toks, next), function: true, locking: false });
             return next;
         }
-        out.push(Found { name, mode, start, next, function: false, locking: false });
+        found(toks, i, (name, start, next), mode, out);
         i = skip_alias(toks, next);
         if toks.get(i) == Some(&Tok::Punct(',')) {
             i += 1;
@@ -1496,12 +1802,12 @@ fn ddl_targets(toks: &[Tok<'_>]) -> Option<Vec<(String, TableMode)>> {
     };
     if is_kw(first, "ALTER") && toks.get(1).is_some_and(|t| is_kw(t, "TABLE")) {
         let i = skip_if_exists(2);
-        return Some(relation_at(toks, i).map(|(n, _)| vec![(n, ae)]).unwrap_or_default());
+        return Some(name_at(toks, i).map(|(n, ..)| vec![(n, ae)]).unwrap_or_default());
     }
     if is_kw(first, "DROP") && toks.get(1).is_some_and(|t| is_kw(t, "TABLE")) {
         let mut i = skip_if_exists(2);
         let mut names = Vec::new();
-        while let Some((name, next)) = relation_at(toks, i) {
+        while let Some((name, _, next, _)) = name_at(toks, i) {
             names.push((name, ae));
             if toks.get(next) == Some(&Tok::Punct(',')) {
                 i = next + 1;
@@ -1519,7 +1825,7 @@ fn ddl_targets(toks: &[Tok<'_>]) -> Option<Vec<(String, TableMode)>> {
         if toks.get(i).is_some_and(|t| is_kw(t, "INDEX")) {
             // `… ON [ONLY] t`: the first top-level ON.
             let on = toks.iter().position(|t| is_kw(t, "ON"))?;
-            return Some(relation_at(toks, on + 1).map(|(n, _)| vec![(n, ae)]).unwrap_or_default());
+            return Some(name_at(toks, on + 1).map(|(n, ..)| vec![(n, ae)]).unwrap_or_default());
         }
         // `CREATE TABLE n AS SELECT … FROM t` reads t: the main scan finds
         // it (ACCESS SHARE). B4's CREATE arm locks n itself.
@@ -1662,6 +1968,119 @@ mod tests {
         assert_eq!(set("SELECT * FROM \"Mixed Case\" m"), s(&[("Mixed Case", AS)]));
         assert_eq!(set("SELECT * FROM generate_series(1, 3) g"), s(&[]));
         assert_eq!(set("SELECT 1"), s(&[]));
+    }
+
+    /// Labels, aliases and names that are key words elsewhere, and key words
+    /// where they are none.
+    #[test]
+    fn words_of_the_language_as_names_and_labels() {
+        for sql in [
+            "SELECT 1 AS from, v FROM t",
+            "SELECT 1 from, v FROM t",
+            "SELECT 1::int4 from, v FROM t",
+            "SELECT v AS from FROM t",
+            "SELECT v FROM FROM t",
+            "SELECT from, v FROM t",
+            "SELECT 1 AS using, v FROM t",
+            "SELECT 1 using, v FROM t",
+            "SELECT 1 AS join, v FROM t",
+            "SELECT 1 AS into, v FROM t",
+            "SELECT 1 AS where, 2 AS for, 3 AS select, 4 AS union, v FROM t",
+            "SELECT 1 AS distinct FROM t",
+            "SELECT 1 AS is distinct FROM t",
+            "SELECT v distinct FROM t",
+            "SELECT 1 AS update, v FROM t",
+            "SELECT (1) update FROM t",
+            "SELECT 1 AS table, v FROM t",
+            "SELECT v delete FROM t",
+            "SELECT v AS FROM t",
+            "SELECT v AS FROM ONLY t",
+            "SELECT t.from, t.using, t.join, v FROM t",
+            "SELECT 1 IS DISTINCT FROM 2, 1 IS NOT DISTINCT FROM v FROM t",
+            "SELECT /* a /* b */ FROM u */ v FROM t -- FROM w",
+            "SELECT 'x'FROM t",
+            "SELECT $1FROM t",
+            "SELECT(v)FROM\"t\"",
+            "SELECT overlay(v PLACING 'x' FROM 1 FOR 2), trim(both FROM v), position('a' IN v) FROM t",
+            "TABLE t",
+            "(TABLE t)",
+            "SELECT * FROM (TABLE t) q",
+            "SELECT 1 UNION ALL TABLE t",
+            "SELECT ARRAY(TABLE t)",
+            "EXPLAIN ANALYZE TABLE t",
+            "CREATE TABLE n AS TABLE t",
+            "CREATE TABLE n USING heap AS SELECT a, b FROM t",
+            "SELECT * FROM ONLY (t)",
+            "SELECT * FROM (t)",
+            "SELECT a FROM t ORDER BY a USING <, b",
+            "WITH t AS (SELECT 1 AS from) SELECT 1 AS from, v FROM t",
+        ] {
+            let names: Vec<(String, TableMode)> = set(sql).into_iter().filter(|(n, _)| n != "only").collect();
+            assert_eq!(names, s(&[("t", AS)]), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t from, u",
+            "SELECT * FROM t AS from, u",
+            "SELECT * FROM t AS where, u",
+            "SELECT * FROM t where, u",
+            "SELECT * FROM t order, u",
+            "SELECT * FROM t set, u",
+            "SELECT * FROM t set x, u",
+            "SELECT * FROM t values, u",
+            "SELECT * FROM t do nothing, u",
+            "SELECT * FROM t returning x, u",
+            "SELECT * FROM t select x, u",
+            "SELECT * FROM t into x, u",
+            "SELECT * FROM t window w AS (ORDER BY 1), u",
+            "SELECT * FROM t AS join JOIN u ON true",
+            "SELECT * FROM t limit JOIN u ON true",
+            "SELECT * FROM (SELECT * FROM t) AS where, u",
+            "SELECT * FROM (SELECT * FROM t) union, u",
+            "SELECT * FROM t CROSS JOIN generate_series(1, 2) AS group, u",
+            "SELECT v AS from FROM t UNION ALL SELECT v FROM u",
+            "SELECT 1 AS from, v FROM t WHERE v IN (SELECT v AS using FROM u)",
+            "SELECT * FROM t JOIN (u) ON true",
+        ] {
+            assert_eq!(set(sql), s(&[("t", AS), ("u", AS)]), "{sql}");
+        }
+        for word in ["order", "default", "set", "do", "values", "only", "where", "from", "conflict", "limit"] {
+            assert_eq!(set(&format!("SELECT * FROM {word}")), s(&[(word, AS)]), "{word}");
+            assert_eq!(set(&format!("SELECT * FROM t, {}", word.to_uppercase())), s(&[("t", AS), (word, AS)]), "{word}");
+        }
+        assert_eq!(set("SELECT * FROM from, t"), s(&[("from", AS), ("t", AS)]));
+        assert_eq!(set("SELECT * FROM order ORDER BY a, b"), s(&[("order", AS)]));
+        assert_eq!(set("UPDATE order SET a = 1, b = 2"), s(&[("order", RX)]));
+        assert_eq!(set("DELETE FROM order"), s(&[("order", RX)]));
+        assert_eq!(set("INSERT INTO order VALUES (1)"), s(&[("order", RX)]));
+        assert_eq!(set("DROP TABLE order"), s(&[("order", AE)]));
+        assert_eq!(set("UPDATE t SET offset = 1, b = 2"), s(&[("t", RX)]));
+        assert_eq!(set("DELETE FROM t RETURNING 1 AS using, v"), s(&[("t", RX)]));
+        assert_eq!(set("MERGE INTO t USING (u) s ON true WHEN MATCHED THEN UPDATE SET a = 1, b = 2"), s(&[("u", AS)]));
+        assert!(single_relation("SELECT * FROM t where, u").is_none());
+        assert!(single_relation("SELECT * FROM t WHERE a = 1").is_some());
+        let refs = relation_references("SELECT * FROM t set, u AS where WHERE true");
+        assert!(refs.iter().all(|r| r.aliased), "{refs:?}");
+    }
+
+    #[test]
+    fn a_from_that_is_a_label_is_written_in_quotes() {
+        for (sql, quoted) in [
+            ("SELECT 1 AS from, v FROM t", Some("SELECT 1 AS \"from\", v FROM t")),
+            ("SELECT v AS FROM FROM t", Some("SELECT v AS \"from\" FROM t")),
+            ("SELECT v from, 1 FROM t", Some("SELECT v \"from\", 1 FROM t")),
+            ("SELECT * FROM (SELECT v AS from) q", Some("SELECT * FROM (SELECT v AS \"from\") q")),
+            ("SELECT * FROM from", Some("SELECT * FROM \"from\"")),
+            ("SELECT q.from, v FROM t", None),
+            ("SELECT v AS from t", None),
+            ("SELECT extract(year FROM d), v IS DISTINCT FROM 1 FROM t", None),
+            ("COPY t FROM '/a,b'", None),
+            ("COPY t FROM STDIN", None),
+            ("SELECT v FROM", None),
+            ("SELECT ' AS from, ' FROM t", None),
+            ("REVOKE ALL ON t FROM a, b", None),
+        ] {
+            assert_eq!(quoted_from_labels(sql).as_deref(), quoted, "{sql}");
+        }
     }
 
     #[test]
