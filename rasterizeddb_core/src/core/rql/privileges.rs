@@ -1625,7 +1625,26 @@ pub async fn assign_owners(database: &Arc<Database>, owner: &str) -> Result<usiz
     let rows = load(database, None).await?;
     let legacy = !rows.iter().any(|r| r.relation == UPGRADE_MARKER);
     let mut assigned = 0usize;
-    for name in owned_relation_names(database).await {
+    let names = owned_relation_names(database).await;
+    // An earlier release left a renamed sequence's owner under its old name.
+    // Which sequence was called that is not kept, so none is matched to it.
+    let read = crate::core::rql::sequence_catalog::implicit_sequences(database);
+    let gone: Vec<&AclRow> = rows
+        .iter()
+        .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with(['@', '_']) && !names.contains(&r.relation))
+        .filter(|r| !read.iter().any(|(sequence, _, _)| *sequence == r.relation))
+        .collect();
+    if let Some(row) = gone.first() {
+        log::warn!(
+            "Database \"{}\": \"{}\", owned by \"{}\", is not there{}. A sequence that an earlier release renamed has no \
+             owner under its new name: ALTER SEQUENCE <name> OWNER TO <role>, as a superuser, gives it back",
+            database.name,
+            row.relation,
+            row.grantee,
+            if gone.len() > 1 { format!(", nor are {} more", gone.len() - 1) } else { String::new() }
+        );
+    }
+    for name in names {
         if owner_of(&rows, &name).is_some() {
             continue;
         }
