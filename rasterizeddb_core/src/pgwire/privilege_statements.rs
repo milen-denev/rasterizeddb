@@ -1076,6 +1076,42 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     refused.or_else(not_open)
 }
 
+/// The refusal of what the DDL `stmt` reads in the queries it holds
+/// (`lock_set::ddl_queries`), the bodies of the functions it calls among
+/// them, by the rights of the session's role: those queries are run as the
+/// statement is, and their answers become a part of what it makes. A table
+/// whose policies hold the role is refused too: such a query is not held to
+/// them. (A `CREATE TABLE … AS` is asked as a query is.)
+pub(super) async fn ddl_reads_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    resolved: bool,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    if state.principal.may_administer() {
+        return None;
+    }
+    let (queries, source) = crate::core::rql::lock_set::ddl_queries(stmt);
+    if queries.is_empty() || source {
+        return None;
+    }
+    let own = own_relations(state);
+    let none = std::collections::HashSet::new();
+    for query in queries {
+        let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &query) };
+        let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(&query)).into_owned();
+        let asks = Asks { asked: &none, own: &own, engines: false, reader: None, merged: None };
+        if let Some(refusal) = Box::pin(check_reading(database, state.principal.name.as_str(), state.current_tx(), &query, &asks)).await {
+            return Some(refusal);
+        }
+        let message = "an expression that reads a table with row-level security is not supported in a declaration";
+        if let Some(refusal) = Box::pin(super::policy_paths::held_refusal(database, state, &[query], message)).await {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
 /// The tables `stmt` reads `xmin` of that would be given its column
 /// (`rql::row_version`) and that the session's role may not read: the
 /// statement is refused, and changes none of them.

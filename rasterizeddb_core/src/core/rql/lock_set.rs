@@ -2007,20 +2007,70 @@ fn ddl_targets(toks: &[Tok<'_>]) -> Option<Vec<(String, TableMode)>> {
 /// generated column's `AS (…)` is inside the column list) followed by a
 /// query.
 fn is_create_table_as(toks: &[Tok<'_>]) -> bool {
+    create_table_as(toks).is_some()
+}
+
+/// Where the query of a `CREATE … TABLE … AS <query>` begins.
+fn create_table_as(toks: &[Tok<'_>]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, t) in toks.iter().enumerate() {
         match t {
             Tok::Punct('(') => depth += 1,
             Tok::Punct(')') => depth = depth.saturating_sub(1),
             _ if depth == 0 && is_kw(t, "AS") => {
-                return toks.get(i + 1).is_some_and(|n| {
-                    ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|kw| is_kw(n, kw)) || *n == Tok::Punct('(')
-                });
+                let query = is_any(toks, i + 1, &["SELECT", "WITH", "VALUES", "TABLE"]) || toks.get(i + 1) == Some(&Tok::Punct('('));
+                return query.then_some(i + 1);
             }
             _ => {}
         }
     }
-    false
+    None
+}
+
+/// The queries the DDL `sql`, or a `TRUNCATE`, holds in parentheses, each as
+/// it stands between them, or the one query of a `CREATE TABLE … AS`, for
+/// which the second of the answer is true. None for a statement that is no
+/// DDL.
+pub(crate) fn ddl_queries(sql: &str) -> (Vec<String>, bool) {
+    let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if !["CREATE", "ALTER", "DROP", "TRUNCATE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(sql, verb)) {
+        return (Vec::new(), false);
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    // (Of a table alone: what follows a domain's `AS` is its type.)
+    let of_a_table = is_any(&toks, 0, &["CREATE"])
+        && (1..toks.len().min(8))
+            .find(|&i| is_any(&toks, i, &["TABLE", "INDEX", "DOMAIN", "VIEW", "FUNCTION", "PROCEDURE", "TRIGGER", "POLICY", "TYPE", "SEQUENCE"]))
+            .is_some_and(|i| is_any(&toks, i, &["TABLE"]));
+    if of_a_table && let Some(at) = create_table_as(&toks) {
+        return (vec![sql[spans[at].start..].to_string()], true);
+    }
+    (queries_between(sql, &toks, &spans), false)
+}
+
+/// The outermost queries `text` holds in parentheses, each as it stands
+/// between them.
+pub(crate) fn queries_in(text: &str) -> Vec<String> {
+    let (toks, spans) = tokens_spanned(text);
+    queries_between(text, &toks, &spans)
+}
+
+fn queries_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        // (`values` is a column's name as well, until a row follows it.)
+        let a_column = is_any(toks, i + 1, &["VALUES"]) && toks.get(i + 2) != Some(&Tok::Punct('('));
+        if toks[i] != Tok::Punct('(') || !opens_a_query(toks.get(i + 1)) || a_column {
+            i += 1;
+            continue;
+        }
+        let past = past_parens(toks, i);
+        let end = if toks[past - 1] == Tok::Punct(')') { spans[past - 1].start } else { sql.len() };
+        out.push(sql[spans[i + 1].start..end].to_string());
+        i = past;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2415,6 +2465,35 @@ mod tests {
         assert_eq!(set("CREATE UNIQUE INDEX IF NOT EXISTS ix ON ONLY t ((doc->>'k'))"), s(&[("t", AE)]));
         assert_eq!(set("CREATE TABLE n (id INT REFERENCES p (id))"), s(&[]));
         assert_eq!(set("CREATE TABLE n (id INT, g INT GENERATED ALWAYS AS (id * 2) STORED)"), s(&[]));
+    }
+
+    #[test]
+    fn the_queries_a_schema_change_holds() {
+        let queries = |sql: &str| ddl_queries(sql);
+        let of = |list: &[&str], source: bool| (list.iter().map(|q| q.to_string()).collect::<Vec<_>>(), source);
+        for sql in [
+            "CREATE TABLE n (id int, a text DEFAULT (SELECT max(v) FROM t WHERE (id) = 1), b int CHECK (b IN (TABLE u)))",
+            "/* a */ CREATE TEMP TABLE IF NOT EXISTS n (a text DEFAULT (SELECT max(v) FROM t WHERE (id) = 1), CHECK (b IN (TABLE u)))",
+            "ALTER TABLE n ADD COLUMN a text DEFAULT (SELECT max(v) FROM t WHERE (id) = 1) CHECK (a <> (TABLE u))",
+            "CREATE DOMAIN d AS text DEFAULT (SELECT max(v) FROM t WHERE (id) = 1) CHECK (VALUE IN (TABLE u))",
+            "ALTER DOMAIN d ADD CHECK (VALUE IN (SELECT max(v) FROM t WHERE (id) = 1) OR VALUE IN (TABLE u))",
+            "CREATE UNIQUE INDEX i ON n ((a || (SELECT max(v) FROM t WHERE (id) = 1))) WHERE a <> (TABLE u)",
+            "CREATE DOMAIN d AS (SELECT max(v) FROM t WHERE (id) = 1) CHECK (VALUE IN (TABLE u))",
+            "CREATE VAULT s (SELECT max(v) FROM t WHERE (id) = 1) (TABLE u)",
+            "DROP TABLE n (SELECT max(v) FROM t WHERE (id) = 1), (TABLE u)",
+            "TRUNCATE n (SELECT max(v) FROM t WHERE (id) = 1), (TABLE u)",
+        ] {
+            assert_eq!(queries(sql), of(&["SELECT max(v) FROM t WHERE (id) = 1", "TABLE u"], false), "{sql}");
+        }
+        assert_eq!(queries("CREATE TABLE n AS SELECT f(a) FROM t"), of(&["SELECT f(a) FROM t"], true));
+        for sql in [
+            "CREATE TABLE n (id int DEFAULT (1), a text DEFAULT ' (SELECT 1)')",
+            "CREATE FUNCTION f() RETURNS TABLE (a int) LANGUAGE sql AS 'SELECT 1'",
+            "SELECT (SELECT 1)",
+            "DROP TABLE n",
+        ] {
+            assert_eq!(queries(sql), of(&[], false), "{sql}");
+        }
     }
 
     /// `CREATE TABLE … AS SELECT` reads its source: ACCESS SHARE on it

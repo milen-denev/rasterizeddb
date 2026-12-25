@@ -880,11 +880,23 @@ async fn alter_domain(
                 return Ok(Err(beside(to)));
             }
             for (table, column) in &columns {
+                // A query in it, which releases before 1.3.0 let stand, was
+                // answered when the column was made: the column's constraint
+                // stays as it is kept.
+                let text = if policy_paths::holds_a_query(&expr) {
+                    let kept = database.schema_view(table).and_then(|v| {
+                        let name = check_name(table, column, from);
+                        v.schema().checks.iter().find(|c| !c.is_deleted && c.name == name).map(|c| c.expression.clone())
+                    });
+                    let Some(kept) = kept else { continue };
+                    kept
+                } else {
+                    domains::value_as(&expr, &quote_ident(column))
+                };
                 statements.push(format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){}",
+                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({text}){}",
                     quote_ident(table),
                     quote_ident(&check_name(table, column, to)),
-                    domains::value_as(&expr, &quote_ident(column)),
                     if domain.not_valid.contains(from) { " NOT VALID" } else { "" }
                 ));
                 if has_constraint(table, &check_name(table, column, from)) {

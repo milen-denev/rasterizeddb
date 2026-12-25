@@ -423,6 +423,10 @@ fn parse_create(rest: &str) -> Result<DomainStatement, Refusal> {
         rest = after_word(rest, "AS");
     }
     let domain = parse_definition(&name, rest)?;
+    // (Read here, not where a stored one is: that one keeps its meaning.)
+    if domain.base.starts_with('(') || !crate::core::rql::lock_set::queries_in(&domain.base).is_empty() {
+        return Err(refusal("42601", "syntax error at or near \"(\""));
+    }
     if !domain.not_valid.is_empty() {
         return Err(refusal("0A000", "CHECK constraints cannot be marked NOT VALID"));
     }
@@ -1204,6 +1208,14 @@ mod tests {
             DomainStatement::Drop { names: vec!["a".into(), "b".into()], if_exists: true, cascade: true }
         );
         assert!(parse_domain_statement("CREATE TABLE domain (x int)").is_none());
+    }
+
+    #[test]
+    fn a_domains_base_type_is_a_type() {
+        for sql in ["CREATE DOMAIN d AS (int)", "CREATE DOMAIN d AS (SELECT v FROM t)", "CREATE DOMAIN d varchar((SELECT 1))"] {
+            assert_eq!(parse_domain_statement(sql).unwrap().unwrap_err().0, "42601", "{sql}");
+        }
+        assert!(parse_domain_statement("CREATE DOMAIN d AS numeric(10, 2)").unwrap().is_ok());
     }
 
     #[test]

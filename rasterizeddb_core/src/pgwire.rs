@@ -17421,6 +17421,12 @@ where
             return Ok(());
         }
     };
+    // The queries a schema change holds, which the check below reads none of.
+    if sequence_role.is_some()
+        && let Some((code, message)) = Box::pin(privilege_statements::ddl_reads_refusal(database, state, resolved, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if sequence_role.is_some()
         && let Some(share) = Box::pin(privilege_statements::vacuum_share(database, state, stmt)).await
     {

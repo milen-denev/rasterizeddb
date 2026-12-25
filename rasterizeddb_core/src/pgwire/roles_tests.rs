@@ -2855,3 +2855,99 @@ async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() 
         assert_eq!(ok(&db, &mut s, sql).await, 0, "{sql}");
     }
 }
+
+/// What the functions of a declaration read is read with the rights of the
+/// role whose statement runs them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_reads_with_the_rights_of_its_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "owner_role"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker, owner_role",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO closed_t (id, v) VALUES (1, 'c')",
+        "GRANT SELECT ON open_t TO maker",
+        "GRANT SELECT ON closed_t TO owner_role",
+        "CREATE FUNCTION open_f() RETURNS text LANGUAGE sql AS 'SELECT v FROM open_t WHERE id = 1'",
+        "CREATE FUNCTION closed_f() RETURNS text LANGUAGE sql AS 'SELECT v FROM closed_t WHERE id = 1'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("owner_role"));
+    ok(&db, &mut s, "CREATE FUNCTION lent_f() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT v FROM closed_t WHERE id = 1'").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY, a TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO base (id, a) VALUES (1, 'x')").await;
+    for (n, sql) in [
+        "CREATE TABLE n{} AS SELECT {f}() AS a",
+        "CREATE TEMP TABLE n{} AS SELECT {f}() AS a",
+        "CREATE MATERIALIZED VIEW n{} AS SELECT {f}() AS a",
+        "ALTER TABLE base ADD COLUMN n{} TEXT DEFAULT {f}()",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sql = sql.replace("{}", &n.to_string());
+        let e = refused(&db, &mut s, &sql.replace("{f}", "closed_f")).await;
+        assert!(e.contains("permission denied"), "{sql}: {e}");
+        ok(&db, &mut s, &sql.replace("{f}", "open_f")).await;
+    }
+    let e = refused(&db, &mut s, "ALTER TABLE base ALTER COLUMN a TYPE TEXT USING closed_f()").await;
+    assert!(e.contains("permission denied"), "{e}");
+    // A default is worked out as a row is written, by who writes it.
+    for (table, function, held) in [("d0", "open_f", Some("o")), ("d1", "closed_f", None), ("d2", "lent_f", Some("c"))] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT PRIMARY KEY, a TEXT DEFAULT {function}())")).await;
+        let insert = format!("INSERT INTO {table} (id) VALUES (1)");
+        match held {
+            Some(held) => {
+                ok(&db, &mut s, &insert).await;
+                assert_eq!(first_cell(&db, &mut s, &format!("SELECT a FROM {table}")).await.as_deref(), Some(held));
+            }
+            None => {
+                let e = refused(&db, &mut s, &insert).await;
+                assert!(e.contains("permission denied"), "{e}");
+            }
+        }
+    }
+    // A superuser's own declarations are as they were.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;
+    ok(&db, &mut s, "INSERT INTO sup (id) VALUES (1)").await;
+}
+
+/// The queries any other DDL holds are not run beyond the rights of its role,
+/// and one that is refused changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_in_any_ddl_is_read_with_the_rights_of_its_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO closed_t (id, v) VALUES (1, 'kept')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO base (id) VALUES (1)").await;
+    for head in ["CREATE thing", "CREATE VAULT v1", "DROP TABLE base", "TRUNCATE base", "CREATE DOMAIN d AS"] {
+        let sql = format!("{head} (SELECT v::int FROM closed_t WHERE id = 1)");
+        // (Some are no statement at all, and are refused as that.)
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(["42501", "42601", "0A000"].iter().any(|code| e.contains(code)) && !e.contains("kept"), "{sql}: {e}");
+        let refusal = Box::pin(privilege_statements::ddl_reads_refusal(&db, &s.state, false, &sql)).await;
+        assert_eq!(refusal.map(|(code, _)| code), Some("42501"), "{sql}");
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM base").await, 1);
+    ok(&db, &mut s, "TRUNCATE base").await;
+    ok(&db, &mut s, "DROP TABLE base").await;
+    // A type is no query, whoever writes it.
+    act_as(&mut s, None);
+    let e = refused(&db, &mut s, "CREATE DOMAIN d AS (SELECT v::int FROM closed_t WHERE id = 1)").await;
+    assert!(e.contains("42601"), "{e}");
+}
