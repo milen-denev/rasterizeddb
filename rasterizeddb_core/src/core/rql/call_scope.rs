@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use super::functions::Refusal;
-use super::lock_set::{alias_at, begins_clause, column_key, cte_at, cte_items, is_any, is_kw, name_at, opens_a_query, tokens_spanned, CteItem, Tok};
+use super::lock_set::{alias_at, begins_clause, column_key, cte_at, cte_items, is_any, name_at, opens_a_query, tokens_spanned, CteItem, Tok};
 use super::views::quote_ident;
 
 /// The names of a relation's columns, lowercased, and whether it may have
