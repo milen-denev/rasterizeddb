@@ -2708,3 +2708,108 @@ async fn a_new_object_is_its_makers_and_an_index_name_of_two_tables_both_owners(
         assert!(e.contains("42501") && e.contains("must be owner of index same"), "{role}: {e}");
     }
 }
+
+/// A statement that has been run often is asked for as the first time was,
+/// for a table with a space in its name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_statement_on_a_spaced_name_follows_grants_and_policies() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "CREATE TABLE \"w s\" (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO \"w s\" (id, v) VALUES (1, 1)").await;
+    ok(&db, &mut s, "GRANT SELECT, UPDATE ON \"w s\" TO app").await;
+    let (read, write) = ("SELECT v FROM \"w s\" WHERE id = 1", "UPDATE \"w s\" SET v = 2 WHERE id = 1");
+    act_as(&mut s, Some("app"));
+    for _ in 0..8 {
+        assert_eq!(watched(&db, &mut s, read).await, Ok(1));
+        assert_eq!(watched(&db, &mut s, write).await, Ok(0));
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE \"w s\" ENABLE ROW LEVEL SECURITY").await;
+    act_as(&mut s, Some("app"));
+    assert_eq!(watched(&db, &mut s, read).await, Ok(0));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE \"w s\" DISABLE ROW LEVEL SECURITY").await;
+    ok(&db, &mut s, "REVOKE SELECT, UPDATE ON \"w s\" FROM app").await;
+    act_as(&mut s, Some("app"));
+    for sql in [read, write] {
+        let e = watched(&db, &mut s, sql).await.unwrap_err();
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+}
+
+/// Runs `sql` as a prepared statement without parameters runs.
+async fn watched(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
+    use tokio::io::AsyncReadExt;
+    s.state.statement_failed = false;
+    // (Its names as they are kept since it arrived.)
+    let stored = db.stored_names_in(sql);
+    let sql = stored.as_deref().unwrap_or(sql);
+    let key = Watched::Text(sql.into());
+    Box::pin(execute_watched(db, &mut s.state, &mut s.server, key, sql, Some(Vec::new()), &[], false)).await.unwrap();
+    let mut rows = 0;
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'D' => rows += 1,
+            b'C' => return Ok(rows),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// A statement that is refused changes nothing of the table it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_read_of_xmin_leaves_the_table_as_it_is() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app", "other"]).await;
+    ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO t (id) VALUES (1)").await;
+    ok(&db, &mut s, "GRANT SELECT ON t TO app").await;
+    let sql = "SELECT xmin FROM t";
+    let unversioned = || crate::core::rql::row_version::unversioned(&db, sql);
+    act_as(&mut s, Some("other"));
+    let e = refused(&db, &mut s, sql).await;
+    assert!(e.contains("42501"), "{e}");
+    let unread = privilege_statements::unread_versions(&db, &s.state, sql).await;
+    assert_eq!(unread, ["t"]);
+    assert!(describe_versioned(&db, sql, &unread, None).await.unwrap().is_none());
+    assert_eq!(unversioned(), ["t"]);
+    act_as(&mut s, Some("app"));
+    assert!(privilege_statements::unread_versions(&db, &s.state, sql).await.is_empty());
+    assert_eq!(ok(&db, &mut s, sql).await, 1);
+    assert!(unversioned().is_empty());
+}
+
+/// A read of one table's `xmin` is described as it runs, beside a table the
+/// role reads by its columns alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_of_xmin_beside_column_grants_is_described() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    for sql in [
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, note TEXT)",
+        "INSERT INTO customers (id, name, note) VALUES (1, 'a', 'b')",
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT)",
+        "INSERT INTO orders (id, customer_id) VALUES (1, 1)",
+        "GRANT SELECT ON orders TO app",
+        "GRANT SELECT (id, name) ON customers TO app",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("app"));
+    let sql = "SELECT o.xmin, c.name FROM orders o JOIN customers c ON c.id = o.customer_id";
+    let unread = privilege_statements::unread_versions(&db, &s.state, sql).await;
+    assert_eq!(unread, ["customers"]);
+    let (fields, rows) = describe_versioned(&db, sql, &unread, None).await.unwrap().expect("described");
+    assert!(rows && fields.len() == 2, "{fields:?}");
+    assert_eq!(crate::core::rql::row_version::unversioned(&db, sql), ["customers"]);
+    assert_eq!(ok(&db, &mut s, sql).await, 1);
+}

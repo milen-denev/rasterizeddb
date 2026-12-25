@@ -6884,7 +6884,46 @@ async fn describe_in_session(
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
     let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
-    describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
+    let query = sequences_named.as_deref().unwrap_or(query);
+    let unread = privilege_statements::unread_versions(database, state, query).await;
+    describe_versioned(database, query, &unread, state.transaction.as_ref().map(|t| t.id)).await
+}
+
+/// [`describe_for_wire`], once the tables `query` reads `xmin` of have the
+/// column it is read from. `unread` are those the role may not read
+/// (`privilege_statements::unread_versions`): those are left as they are, and
+/// where no table has an `xmin` then nothing is described. `block` is the
+/// block the connection is in, whose locks are its own to pass.
+async fn describe_versioned(
+    database: &Arc<Database>,
+    query: &str,
+    unread: &[String],
+    block: Option<TxId>,
+) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    use crate::core::rql::row_version;
+    // (One that fails is the statement's to report.)
+    let missing = row_version::unversioned(database, query);
+    if missing.iter().any(|table| !unread.contains(table)) {
+        match block {
+            Some(root) => {
+                let ddl = crate::core::rql::executor::BlockDdl::begin(database, root, "ALTER TABLE");
+                let transactions = database.transactions.clone();
+                let kind = crate::core::mvcc::owner::OwnerKind::Block;
+                let added = row_version::ensure(database, query, unread);
+                let _ = Box::pin(crate::core::mvcc::owner::under(&transactions, root, kind, added)).await;
+                if let Some(ddl) = ddl {
+                    ddl.end(database);
+                }
+            }
+            None => {
+                let _ = Box::pin(row_version::ensure(database, query, unread)).await;
+            }
+        }
+    }
+    if !unread.is_empty() && !row_version::readable(database, query) {
+        return Ok(None);
+    }
+    describe_for_wire(database, query).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -7715,13 +7754,10 @@ async fn describe_for_wire(
     if let Some(joined) = crate::core::rql::subquery::comma_derived_tables(query) {
         return Box::pin(describe_for_wire(database, &joined)).await;
     }
-    // `xmin` (`rql::row_version`), as the statement will run.
-    if crate::core::rql::row_version::mentions_xmin(query) {
-        if crate::core::rql::row_version::ensure(database, query).await.is_ok()
-            && let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query)
-        {
-            return Box::pin(describe_for_wire(database, &read)).await;
-        }
+    // `xmin` (`rql::row_version`), as the statement will run: whoever asks
+    // gave the tables their column (`describe_versioned`).
+    if let Some(read) = crate::core::rql::row_version::rewrite_reads(database, query) {
+        return Box::pin(describe_for_wire(database, &read)).await;
     }
     // `ctid IN (SELECT ctid …)` (`rql::row_address`), as the statement will run.
     if let Some(keyed) = crate::core::rql::row_address::rewrite(database, query) {
@@ -13256,6 +13292,16 @@ fn watch_step(
     }
 }
 
+/// `query` as the text path has it when it looks at its names: without its
+/// comments.
+fn without_comments(query: &str) -> std::borrow::Cow<'_, str> {
+    if query.contains("--") || query.contains("/*") {
+        std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query))
+    } else {
+        std::borrow::Cow::Borrowed(query)
+    }
+}
+
 async fn execute_watched<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -13283,17 +13329,23 @@ where
         .as_ref()
         .and_then(|l| l.iter().map(|x| pr::literal_class(x)).collect());
 
+    // What is asked below of the statement's names is asked of the text the
+    // text path reads: its comments out (the names in it are as they are kept
+    // since it arrived, `Database::stored_names_in`).
+    let asked = without_comments(query);
+    let asked = asked.as_ref();
+
     // A temporary table hides the table of its name for this session
     // (`temp_tables`), and only the text path's rewrite knows it: a parse
     // learned before the temporary table was made names the real one. Such a
     // statement runs as text, and nothing is learned or forgotten for it.
-    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, query).is_some();
+    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, asked).is_some();
     // Nor a statement naming a catalogue: the text path guards and masks
     // it, and a learned parse would do neither.
-    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(query);
+    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(asked);
     // Nor one naming a table with an encrypted column: only the text path
     // is guarded against computing on its ciphertext.
-    let names_encrypted = crate::core::column_crypto::touches(database, query);
+    let names_encrypted = crate::core::column_crypto::touches(database, asked);
     let step = match watched_slot(state, database, &key, true) {
         _ if names_a_temporary || names_a_catalogue || names_encrypted => WatchStep::Text,
         None => WatchStep::Text,
@@ -13305,7 +13357,7 @@ where
     // parse learned before it lost the privilege. A refusal runs the text,
     // which answers it.
     let step = match step {
-        WatchStep::Run(_) if privilege_statements::check(database, state, query).await.is_some() => WatchStep::Text,
+        WatchStep::Run(_) if privilege_statements::check(database, state, asked).await.is_some() => WatchStep::Text,
         // Row-level security (R3) puts its predicates in on the text path
         // too: a parse learned without them would read every row.
         WatchStep::Run(_)
@@ -13313,7 +13365,7 @@ where
                 && !matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
@@ -13395,19 +13447,19 @@ where
             && !crate::core::write_floor::is_low()
             && !crate::core::tenant_quota::is_over(database)
             && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
-            && privilege_statements::check(database, state, query).await.is_none()
+            && privilege_statements::check(database, state, asked).await.is_none()
             && (state.principal.may_administer()
                 || matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
                     .await,
                     Ok(None)
                 ))
-            && trigger_exec::triggered_write(database, state, query).await.is_none();
+            && trigger_exec::triggered_write(database, state, asked).await.is_none();
         match write {
             Write::Run(kind, text) if plain => {
                 state.learned_write = Some((query.to_string(), kind, text));
@@ -16407,13 +16459,16 @@ where
     let stmt = keyed.as_deref().unwrap_or(stmt);
     // `xmin` (`rql::row_version`): the tables read get their hidden version
     // column, `xmin` reads it, and each UPDATE of such a table moves it.
-    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {
+    // Only tables this role may read: a statement that is refused leaves them
+    // as they are.
+    let unread = Box::pin(privilege_statements::unread_versions(database, state, stmt)).await;
+    if let Err(e) = crate::core::rql::row_version::ensure(database, stmt, &unread).await {
         return fail_statement(state, stream, "XX000", &e).await;
     }
     let versioned_reads = crate::core::rql::row_version::rewrite_reads(database, stmt);
     let stmt = versioned_reads.as_deref().unwrap_or(stmt);
     let versioned_writes = crate::core::rql::row_version::rewrite_updates(database, stmt);
-    let stmt = versioned_writes.as_deref().unwrap_or(stmt);
+    let stmt = versioned_writes.as_ref().map_or(stmt, |(text, _)| text.as_str());
     if let Some((code, message)) = view_locks::named(database, stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
@@ -17377,10 +17432,13 @@ where
     let asks_rights = crate::core::rql::views::table_ddl(stmt).is_none() && !state.partition_internal;
     // What was asked, and as of when: asked again below if the locks taken
     // since were waited for and a grant went meanwhile.
-    let asked = (asks_rights && sequence_role.is_some()).then_some(stmt);
+    // (Not for the versions its writes set: the engine's, `rql::row_version`.)
+    let versions_set = versioned_writes.as_ref().map_or(&[][..], |(_, added)| added.as_slice());
+    let plain_text = crate::core::rql::row_version::without_added(stmt, versions_set);
+    let asked = (asks_rights && sequence_role.is_some()).then_some(plain_text.as_ref());
     let mut rights_at = asked.map_or(0, |_| crate::core::rql::privileges::settled_generation(database));
     if asks_rights
-        && let Some((code, message)) = match privilege_statements::check(database, state, stmt).await {
+        && let Some((code, message)) = match privilege_statements::check(database, state, &plain_text).await {
             None => privilege_statements::view_owners_refusal(database, state, stmt).await,
             refusal => refusal,
         }

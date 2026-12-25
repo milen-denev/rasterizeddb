@@ -168,25 +168,47 @@ fn versioned(database: &Database, name: &str) -> Option<bool> {
     Some(view.schema().fields.iter().any(|f| !f.is_deleted && f.name == COLUMN))
 }
 
-/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
-/// (every row it has reads 0). A table with a column of its own named `xmin`
-/// is left alone: `xmin` names that there.
-pub async fn ensure(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+/// The tables `sql` names, when it reads `xmin`, that have no [`COLUMN`] yet.
+/// A table with a column of its own named `xmin` is none: `xmin` names that
+/// there.
+pub(crate) fn unversioned(database: &Database, sql: &str) -> Vec<String> {
     if !mentions_xmin(sql) {
-        return Ok(());
+        return Vec::new();
     }
+    let mut out: Vec<String> = Vec::new();
     for name in relations_named(sql) {
         let Some(view) = database.schema_view(&name) else { continue };
-        let fields = &view.schema().fields;
-        if fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
+        let schema = view.schema();
+        if schema.fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin"))) {
             continue;
         }
-        let table = view.schema().name.clone();
+        if !out.contains(&schema.name) {
+            out.push(schema.name.clone());
+        }
+    }
+    out
+}
+
+/// Whether a table `sql` names has an `xmin` to read: [`COLUMN`], or a column
+/// of its own of that name.
+pub(crate) fn readable(database: &Database, sql: &str) -> bool {
+    relations_named(sql).iter().filter_map(|name| database.schema_view(name)).any(|view| {
+        view.schema().fields.iter().any(|f| !f.is_deleted && (f.name == COLUMN || f.name.eq_ignore_ascii_case("xmin")))
+    })
+}
+
+/// Gives each table `sql` names, when `sql` reads `xmin`, its [`COLUMN`]
+/// (every row it has reads 0), but those in `except`, which the role that
+/// runs `sql` may not read.
+pub async fn ensure(database: &Arc<Database>, sql: &str, except: &[String]) -> Result<(), String> {
+    for table in unversioned(database, sql) {
+        if except.contains(&table) {
+            continue;
+        }
         // Its rows are deleted, never updated: there is no version to keep.
-        if view.schema().special.is_column_only() {
+        if database.schema_view(&table).is_some_and(|view| view.schema().special.is_column_only()) {
             return Err(format!("0A000: xmin is not supported on column-only table \"{table}\""));
         }
-        drop(view);
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
             crate::core::rql::ctas::quote_ident(&table)
@@ -272,8 +294,9 @@ fn read_as(sql: &str, spans: &[(usize, usize)]) -> String {
 
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
 /// CONFLICT … DO UPDATE` of one) also setting it to [`next_value`]; `None`
-/// when there is none.
-pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
+/// when there is none. With it, each text put in: no role is asked for a
+/// right to what the engine sets ([`without_added`]).
+pub fn rewrite_updates(database: &Database, sql: &str) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -343,13 +366,28 @@ pub fn rewrite_updates(database: &Database, sql: &str) -> Option<String> {
     }
     let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
     let mut copied = 0;
+    let mut added = Vec::with_capacity(inserts.len());
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
-        out.push_str(&format!(" {COLUMN} = {},", next_value(database.id)));
+        let set = format!(" {COLUMN} = {},", next_value(database.id));
+        out.push_str(&set);
+        added.push(set);
         copied = at;
     }
     out.push_str(&sql[copied..]);
-    Some(out)
+    Some((out, added))
+}
+
+/// `sql` as it was before [`rewrite_updates`] put `added` in, each once: one
+/// the client wrote itself stays.
+pub fn without_added<'a>(sql: &'a str, added: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut plain = std::borrow::Cow::Borrowed(sql);
+    for set in added {
+        if plain.contains(set.as_str()) {
+            plain = std::borrow::Cow::Owned(plain.replacen(set.as_str(), "", 1));
+        }
+    }
+    plain
 }
 
 #[cfg(test)]
@@ -366,6 +404,14 @@ mod tests {
             ["scheduled_task", "scheduled_job"]
         );
         assert_eq!(relations_named("SELECT 1 FROM a x, b y WHERE x.id = y.id"), ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_added_is_taken_out_once() {
+        let added = [format!(" {COLUMN} = 7,"), format!(" {COLUMN} = 8,")];
+        let sql = format!("UPDATE t SET {COLUMN} = 7, v = 1; UPDATE u SET {COLUMN} = 8, {COLUMN} = 8, v = 1");
+        assert_eq!(without_added(&sql, &added), format!("UPDATE t SET v = 1; UPDATE u SET {COLUMN} = 8, v = 1"));
+        assert_eq!(without_added("UPDATE t SET v = 1", &added), "UPDATE t SET v = 1");
     }
 
     #[test]

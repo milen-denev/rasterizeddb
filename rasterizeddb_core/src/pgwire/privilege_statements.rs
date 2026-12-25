@@ -1076,6 +1076,32 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     refused.or_else(not_open)
 }
 
+/// The tables `stmt` reads `xmin` of that would be given its column
+/// (`rql::row_version`) and that the session's role may not read: the
+/// statement is refused, and changes none of them.
+pub(super) async fn unread_versions(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Vec<String> {
+    if state.principal.may_administer() || state.system_statement || state.partition_internal || !state.role_rights() {
+        return Vec::new();
+    }
+    let unversioned = crate::core::rql::row_version::unversioned(database, stmt);
+    if unversioned.is_empty() {
+        return unversioned;
+    }
+    let own = own_relations(state);
+    let none = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for table in unversioned {
+        // The right to all of it: `xmin` is none of the columns a grant on
+        // some of them names.
+        let read = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&table));
+        let asks = Asks { asked: &none, own: &own, engines: false, reader: None, merged: None };
+        if Box::pin(check_reading(database, state.principal.name.as_str(), state.current_tx(), &read, &asks)).await.is_some() {
+            out.push(table);
+        }
+    }
+    out
+}
+
 /// The tables the session of `state` made for itself, by the names they are
 /// kept under.
 fn own_relations(state: &SessionState) -> Vec<&str> {
