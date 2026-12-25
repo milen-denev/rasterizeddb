@@ -582,6 +582,9 @@ today:
 - What `COMMIT` would refuse (a deferred foreign key, a serialization failure)
   is refused at `PREPARE`. So is what statement replication would refuse, and
   `COMMIT PREPARED` waits for the replication peers (docs/replication.md §3.3).
+  Where a shard's strict replication answers `08007`, its part is committed: the
+  gateway logs that and still answers `COMMIT`, and `rdb-shard resolve` counts
+  the part as done.
 - What a serializable transaction read and wrote is kept in `rdb_prepared.<id>`
   as well. After a restart it conflicts with every serializable transaction that
   reads what it wrote or writes what it read, until it ends (docs/mvcc.md).

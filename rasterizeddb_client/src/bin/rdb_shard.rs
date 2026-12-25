@@ -2817,6 +2817,12 @@ async fn end_prepared<E: std::fmt::Display>(
             }
             Err(e) => e.to_string(),
         };
+        // Under strict replication: done here, and its identifier is gone
+        // (`Database::publish_ended`).
+        if *commit && said.contains("committed on this node, but only") {
+            println!("shard {shard}: {gid} committed; its replication peers have not all acknowledged it yet: {said}");
+            continue;
+        }
         // What the shard says of one it can never commit
         // (`Database::finish_prepared`).
         left.push(if *commit && said.contains("ROLLBACK PREPARED ends it") {
@@ -2904,7 +2910,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_that_cannot_be_ended_does_not_keep_the_others_waiting() {
-        let decided = [("rdb2pc:g:1:1", true), ("rdb2pc:g:1:2", true), ("rdb2pc:g:1:3", false), ("rdb2pc:g:1:4", true)]
+        let decided = [("rdb2pc:g:1:1", true), ("rdb2pc:g:1:2", true), ("rdb2pc:g:1:3", false), ("rdb2pc:g:1:4", true), ("rdb2pc:g:1:5", true)]
             .map(|(gid, commit)| (gid.to_string(), commit));
         let mut sent = Vec::new();
         let left = end_prepared(7, &decided, async |sql: String| {
@@ -2912,12 +2918,13 @@ mod tests {
             match sql.as_str() {
                 "COMMIT PREPARED 'rdb2pc:g:1:1'" => Err("server: it was rolled back and cannot be committed; ROLLBACK PREPARED ends it"),
                 "COMMIT PREPARED 'rdb2pc:g:1:2'" => Err("server: whether the Raft group has committed it is not known"),
+                "COMMIT PREPARED 'rdb2pc:g:1:4'" => Err("server: transaction 1:5 committed on this node, but only 0 of the 1 peer acknowledgement(s)"),
                 _ => Ok(()),
             }
         })
         .await;
-        assert_eq!(sent[2..], ["ROLLBACK PREPARED 'rdb2pc:g:1:3'", "COMMIT PREPARED 'rdb2pc:g:1:4'"]);
-        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(sent[2..], ["ROLLBACK PREPARED 'rdb2pc:g:1:3'", "COMMIT PREPARED 'rdb2pc:g:1:4'", "COMMIT PREPARED 'rdb2pc:g:1:5'"]);
+        assert_eq!(left.len(), 2, "what is committed is not left, its peers behind or not: {left:?}");
         assert!(left[0].contains("is lost") && left[0].ends_with("ROLLBACK PREPARED 'rdb2pc:g:1:1'"), "{}", left[0]);
         assert!(left[1].contains("still prepared") && !left[1].contains("lost"), "{}", left[1]);
     }

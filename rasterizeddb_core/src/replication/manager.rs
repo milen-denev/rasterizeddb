@@ -1648,6 +1648,8 @@ impl Replication {
             if tokio::time::timeout_at(deadline, moved).await.is_err() {
                 self.stats.ack_timeouts.fetch_add(1, Ordering::Relaxed);
                 if strict {
+                    // `rdb-shard resolve` and the gateway know it by "committed
+                    // on this node, but only".
                     return Err(format!(
                         "08007: transaction {}:{} committed on this node, but only {} of the {} \
                          peer acknowledgement(s) replication mode {} requires arrived within {:?}; \

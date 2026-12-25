@@ -3703,9 +3703,17 @@ impl Session {
         let work: Vec<(u32, String)> = prepared.iter().map(|s| (*s, format!("COMMIT PREPARED '{gid}'{at}"))).collect();
         let mut finished = true;
         for (s, r) in self.quiet_each(&work).await {
-            if !matches!(r, Ok(None)) {
-                finished = false;
-                log::warn!("transaction {gid} is decided commit but shard {s} did not finish it ({r:?}); rdb-shard resolve completes it");
+            match r {
+                Ok(None) => {}
+                // Committed there, and nothing is left to resolve: under strict
+                // replication its peers were too slow.
+                Ok(Some((code, said))) if code == "08007" && said.contains("committed on this node, but only") => {
+                    log::warn!("transaction {gid} is committed on shard {s}, whose replication peers have not all acknowledged it yet: {said}");
+                }
+                r => {
+                    finished = false;
+                    log::warn!("transaction {gid} is decided commit but shard {s} did not finish it ({r:?}); rdb-shard resolve completes it");
+                }
             }
         }
         crate::fanout::committing::end(&gid);

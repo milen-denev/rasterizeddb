@@ -236,7 +236,9 @@ transaction is then committed here and its identifier is gone.
   transaction's statements were not kept: it was prepared while replication was
   off or by a server older than 1.2.10, or restored at a backup mark. It stays
   prepared. `ROLLBACK PREPARED` undoes it; after `REPLICATION DISABLE` it can be
-  committed on this node alone, and the peers then lack its rows (§7.1).
+  committed on this node alone, and the peers then lack its rows (§7.1). One
+  that only locked rows is not refused, unless a server older than 1.2.10
+  prepared it.
 
 ## 4. The wire
 

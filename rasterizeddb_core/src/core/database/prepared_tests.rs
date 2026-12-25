@@ -306,6 +306,32 @@ async fn one_the_peers_would_miss_is_not_committed_while_this_node_replicates() 
     }
 }
 
+/// Breaks when a transaction that only locked rows cannot be committed after
+/// a restart, though the peers miss nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_only_locked_rows_is_committed_while_this_node_replicates() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).await;
+        let root = db.transactions.begin();
+        let savepoint = db.transactions.begin_savepoint(root);
+        db.transactions.release_savepoint(savepoint);
+        let taken = db.row_locks.acquire("t", b"1", root, LockStrength::Update, &|_: TxId| true);
+        assert_eq!(taken, Acquired::Yes);
+        db.prepare_transaction(root, "g", || Ok(())).unwrap();
+        if restart {
+            db = reopened(db, dir.path()).await;
+        }
+        replicating(&db);
+        let before = db.replication.local_seq();
+        assert!(db.row_locks.txn_holds_rows(root) && !db.transactions.wrote_family(root), "restart {restart}");
+        db.finish_prepared("g", true, None, || {}).unwrap();
+        assert_eq!([root, savepoint].map(|id| db.transactions.outcome(id)), [Committed; 2]);
+        assert!(!db.row_locks.txn_holds_rows(root));
+        assert_eq!(db.replication.local_seq(), before);
+    }
+}
+
 /// Breaks when nothing is said of a statement that the peers run over rows
 /// which came after the PREPARE.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

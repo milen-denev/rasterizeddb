@@ -1902,6 +1902,16 @@ impl TransactionManager {
         Ok(stands)
     }
 
+    /// Prepared transaction `tx`, of an earlier run, only locked rows. An open
+    /// takes every prepared id for a writer's until it is told otherwise.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn adopted_wrote_nothing(&self, tx: TxId) {
+        let mut inner = self.inner_write();
+        for id in Self::collect_family(&inner, tx) {
+            inner.wrote.remove(&id);
+        }
+    }
+
     /// Ends `tx` successfully.
     ///
     /// The durable record is written **before** the transaction leaves the

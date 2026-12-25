@@ -22975,15 +22975,18 @@ where
                     notify::publish(database.id, pid, channel, payload);
                 }
             }
+            // Its locks let go: the peers may take their time. One they
+            // missed (08007) is committed here, and its identifier is gone,
+            // as after a COMMIT.
+            let told = Box::pin(database.publish_ended(ended)).await;
             // Its messages: no session holds their rows (`broker_outbox`).
+            // Not before: the statement that deletes those waits for the
+            // peers, which get nothing past a record that is not let go.
             #[cfg(feature = "broker")]
             if kind == 1 {
                 broker_outbox::drain(database).await;
             }
-            // Last, its locks and all else let go: the peers may take their
-            // time. One they missed (08007) is committed here, and its
-            // identifier is gone, as after a COMMIT.
-            if let Err(e) = Box::pin(database.publish_ended(ended)).await {
+            if let Err(e) = told {
                 let (code, msg) = fail(e);
                 fail_statement(state, stream, &code, &msg).await?;
                 return Ok(Some(true));

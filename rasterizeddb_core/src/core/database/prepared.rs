@@ -395,6 +395,7 @@ impl Database {
             changes: self.changes_of(tx),
             statements,
             at,
+            wrote: self.transactions.wrote_family(tx),
             touched: self.transactions.ssi.touched(tx),
         };
         let named = held::write(&dir, tx, &kept)
@@ -461,6 +462,9 @@ impl Database {
                 Ok(Some(kept)) => {
                     if let Err(refused) = self.row_locks.retake(t.tx, &kept.locks) {
                         log::error!("prepared transaction \"{gid}\": these of its locks could not be taken again: {refused}");
+                    }
+                    if !kept.wrote {
+                        self.transactions.adopted_wrote_nothing(t.tx);
                     }
                     if let Some(touched) = kept.touched {
                         self.transactions.ssi.restore_prepared(t.tx, touched);

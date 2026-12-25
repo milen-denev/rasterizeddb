@@ -8,10 +8,10 @@
 //! `rdb_prepared`, which `PREPARE TRANSACTION` waits for. A server older than
 //! 1.2.10 does not look at it.
 //!
-//! The first builds of 1.2.10 wrote it without a word on isolation
-//! ([`OLD_MAGIC`]). Such a transaction is taken for a serializable one that
-//! read every table it locked and wrote those it did not only read: at worst
-//! others are told to try again.
+//! The first builds of 1.2.10 wrote it without a word on isolation, or on
+//! whether it wrote ([`OLD_MAGIC`]). Such a transaction is taken for a
+//! serializable one that read every table it locked and wrote those it did not
+//! only read: at worst others are told to try again.
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -40,6 +40,9 @@ pub(super) struct Kept {
     pub statements: Option<(Vec<String>, Vec<String>)>,
     /// The replication clock at its PREPARE; 0 where that is not known.
     pub at: u64,
+    /// Whether it wrote a row (`TransactionManager::wrote_family`): the peers
+    /// miss nothing of one that only locked some.
+    pub wrote: bool,
     /// What it read and wrote, of a serializable one (`Ssi::touched`).
     pub touched: Option<Vec<Touched>>,
 }
@@ -170,6 +173,7 @@ fn encode(kept: &Kept) -> Vec<u8> {
         out.extend_from_slice(changes);
     }
     out.extend_from_slice(&kept.at.to_le_bytes());
+    out.push(u8::from(kept.wrote));
     out.push(u8::from(kept.statements.is_some()));
     if let Some((statements, tables)) = &kept.statements {
         for list in [statements, tables] {
@@ -269,10 +273,12 @@ fn decode(bytes: &[u8]) -> Option<Kept> {
         if !at.0.is_empty() {
             kept.statements = Some((at.texts()?, at.texts()?));
         }
+        kept.wrote = true;
         kept.touched = Some(touched_by(&kept.locks));
         return at.0.is_empty().then_some(kept);
     }
     kept.at = at.long()?;
+    kept.wrote = at.byte()? != 0;
     if at.byte()? != 0 {
         kept.statements = Some((at.texts()?, at.texts()?));
     }
@@ -353,6 +359,7 @@ mod tests {
             changes: Some((u64::MAX, vec![9; 300])),
             statements: Some((vec!["INSERT INTO par VALUES (1)".into(), "é".into()], vec!["par".into()])),
             at: 77 << 16,
+            wrote: true,
             touched: Some(vec![
                 Touched {
                     table: "ch".into(),
@@ -371,9 +378,9 @@ mod tests {
     fn encode_old(kept: &Kept) -> Vec<u8> {
         let bare = Kept { statements: None, at: 0, touched: None, ..kept.clone() };
         let new = encode(&bare);
-        // Without the magic, the clock, two flags and the sum.
+        // Without the magic, the clock, three flags and the sum.
         let mut out = OLD_MAGIC.to_vec();
-        out.extend_from_slice(&new[MAGIC.len()..new.len() - 14]);
+        out.extend_from_slice(&new[MAGIC.len()..new.len() - 15]);
         if let Some((statements, tables)) = &kept.statements {
             for list in [statements, tables] {
                 out.extend_from_slice(&(list.len() as u32).to_le_bytes());
