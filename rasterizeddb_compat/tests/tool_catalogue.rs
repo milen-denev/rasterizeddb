@@ -132,10 +132,10 @@ async fn a_sample_schema_reads_as_postgresql_lists_it() {
             vec!["mail|text|text|email", "state|USER-DEFINED|mood|NULL"],
         ),
         // Constraints.
-        ("SELECT conname FROM pg_constraint WHERE conrelid = 'customers'::regclass ORDER BY 1".to_string(), vec!["customers_pkey"]),
+        ("SELECT conname FROM pg_constraint WHERE conrelid = 'customers'::regclass ORDER BY 1".to_string(), vec!["customers_active_not_null", "customers_id_not_null", "customers_name_not_null", "customers_pkey"]),
         (
             "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'orders'::regclass ORDER BY 1".to_string(),
-            vec!["orders_customer_id_fkey|f", "orders_pkey|p", "orders_total_check|c"],
+            vec!["orders_customer_id_fkey|f", "orders_customer_id_not_null|n", "orders_id_not_null|n", "orders_pkey|p", "orders_total_check|c"],
         ),
         (
             "SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conname = 'orders_total_check'".to_string(),

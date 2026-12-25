@@ -469,7 +469,6 @@ async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET EXPRESSION AS (id + 1)")).await, "55000", "{t}");
         assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
         for what in [
-            "REPLICA IDENTITY FULL",
             "ADD UNIQUE USING INDEX no_such",
             "DROP COLUMN w, ADD UNIQUE USING INDEX no_such",
         ] {
@@ -509,9 +508,9 @@ async fn a_generated_column_is_made_a_plain_one() {
         assert_eq!(read(&db, &mut s, &all).await, "1|1|9;2|5|;3|3|30;4|4|", "{t}");
         assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION")).await, "55000", "{t}");
         ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN g DROP EXPRESSION IF EXISTS")).await;
-        // What every table has, and what none can be given.
         ok(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY DEFAULT")).await;
-        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY NOTHING")).await, "0A000", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} REPLICA IDENTITY NOTHING")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT relreplident FROM pg_class WHERE relname = '{t}'")).await, "n", "{t}");
     }
 }
 

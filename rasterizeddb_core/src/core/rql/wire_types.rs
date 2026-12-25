@@ -567,7 +567,7 @@ pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Optio
             _ => "could not identify a comparison function for type json".to_string(),
         });
     }
-    if differ(a, op, b) {
+    if differ(a, op, b) || (COLLATED.get() && text_beside_a_number(a, op, b)) {
         return not_of_type(a, op, b);
     }
     let boolean = is(a, BOOL) != is(b, BOOL) && a != UNKNOWN && b != UNKNOWN;
@@ -575,6 +575,19 @@ pub(crate) fn no_operator(a: Option<usize>, op: &str, b: Option<usize>) -> Optio
         return None;
     }
     Some(format!("operator does not exist: {} {op} {}", shown(a)?, shown(b)?))
+}
+
+/// Whether `a op b` compares a text with a number.
+fn text_beside_a_number(a: usize, op: &str, b: usize) -> bool {
+    let kind = |ty: usize| (ty != UNKNOWN && ty & ARRAY == 0).then(|| category(oid(ty))).flatten();
+    matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=" | "~~" | "!~~" | "~~*" | "!~~*")
+        && matches!((kind(a), kind(b)), (Some('S'), Some('N')) | (Some('N'), Some('S')))
+}
+
+/// Whether the statement that is read compares a text by a collation's key
+/// ([`COLLATED`]).
+pub(crate) fn is_collated() -> bool {
+    COLLATED.get()
 }
 
 /// [`no_operator`] of a value beside the elements of an array, where one is
@@ -712,6 +725,10 @@ thread_local! {
     /// The enums of the statement that is read, for their names: what the
     /// catalogues know is of the last statement that read them.
     static ENUMS: std::cell::RefCell<Vec<(i32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether the statement that is read names a column that a collation
+    /// compares by a key of its own: written with that key's function, a
+    /// comparison with a number is refused for the function's name.
+    static COLLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How many are kept.
@@ -774,7 +791,17 @@ pub(crate) fn refusal(database: &Database, sql: &str, real: &dyn Fn(&str) -> Opt
     }
     let spaced = crate::core::sql_scan::spaced_identifiers(sql);
     ENUMS.with_borrow_mut(Vec::clear);
-    enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| as_declared(database, real(name).as_deref().unwrap_or(name)))
+    COLLATED.set(super::lock_set::relation_references(sql).iter().any(|r| {
+        let relation = database.relation(real(&r.name).as_deref().unwrap_or(&r.name));
+        relation.is_some_and(|relation| names_a_collated_column(&relation.schema().fields, sql))
+    }));
+    let refused = enum_order::refusal_of(spaced.as_deref().unwrap_or(sql), &|name| as_declared(database, real(name).as_deref().unwrap_or(name)));
+    COLLATED.set(false);
+    refused
+}
+
+fn names_a_collated_column(fields: &[crate::core::row::schema::SchemaField], sql: &str) -> bool {
+    fields.iter().any(|f| !f.is_deleted && contains_ignore_ascii_case(sql, f.name.as_bytes()) && super::collation::companion(&f.name, fields).is_some())
 }
 
 /// [`relation`], where an array of `varchar(5)` or `character(3)`, which is
@@ -820,7 +847,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
     }
     if !sql.contains(['=', '<', '>', '|', '&'])
         && !extreme
-        && !["distinct", "case", "between", "nullif", "order", "group", "union", " in", "coalesce", "greatest", "least", "except", "intersect", "values", "array"]
+        && !["distinct", "case", "between", "like", "nullif", "order", "group", "union", " in", "coalesce", "greatest", "least", "except", "intersect", "values", "array"]
             .into_iter()
             .any(has)
     {
@@ -857,6 +884,7 @@ fn may_be_refused(database: &Database, sql: &str, real: &dyn Fn(&str) -> Option<
                 let oid = f.db_type.pg_oid() as i32;
                 !f.is_deleted && (f.json_text || oid == 199 || NO_EXTREME.contains(&oid) || f.db_type == DbType::ARRAY) && (has(&f.name) || (sql.contains('*') && has("union")))
             }) || schema.checks.iter().any(labelled)
+                || (!insert && super::collation::any(&schema.fields) && names_a_collated_column(&schema.fields, sql))
         })
     })
 }

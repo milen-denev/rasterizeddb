@@ -297,6 +297,8 @@ mod r13_types_tests;
 #[cfg(test)]
 mod r14_undo_tests;
 #[cfg(test)]
+mod statement_gap_tests;
+#[cfg(test)]
 mod error_detail_tests;
 #[cfg(test)]
 mod wire_type_tests;
@@ -4603,6 +4605,9 @@ struct SessionState {
     /// Where in its data the error of a COPY is (`copy::place`), until the
     /// client is told.
     copy_place: Option<String>,
+    /// Where in the bodies that ran the error under way was raised, the
+    /// innermost first (`plpgsql_context`), until the client is told.
+    raised_in: Vec<String>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -5234,6 +5239,7 @@ impl SessionState {
             error_text: String::new(),
             failing_row: None,
             copy_place: None,
+            raised_in: Vec::new(),
             key_settled: None,
             body_text: None,
             error_base: Some(0),
@@ -6831,7 +6837,7 @@ async fn describe_in_session(
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
-    let sequences_named = temp_sequences::rewrite(database, &state.temp_tables, query);
+    let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
     describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
 }
 
@@ -10773,6 +10779,7 @@ where
         // (A constraint's own words, which name its key, table and column.)
         _ if sqlstate.starts_with("23") => (sqlstate, of_a_subquery),
         // (Of two types in one column of its own set operation.)
+        _ if error_position::of_a_document(of_a_subquery).1.is_some() => ("22P02", of_a_subquery),
         _ if of_a_subquery.len() < message.len() && of_a_subquery.contains(" could not convert type ") => ("42846", of_a_subquery),
         _ if of_a_subquery.len() < message.len() && of_a_subquery.ends_with(" cannot be matched") => ("42804", of_a_subquery),
         _ => (sqlstate, message),
@@ -10886,6 +10893,15 @@ where
         let database = state.catalog.get(&state.database_name)?;
         undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
     });
+    // An aggregate or a window function where none may stand.
+    let diagnosed = diagnosed.or_else(|| {
+        let own_words = !raised && matches!(sqlstate, "0A000" | "42601" | "42703" | "42803" | "42883" | "42P20" | "XX000");
+        let database = own_words.then(|| state.catalog.get(&state.database_name)).flatten()?;
+        let columns = |table: &str| -> Option<Vec<String>> {
+            Some(columns_by_name(&database, table)?.into_iter().map(|(name, _)| name).collect())
+        };
+        crate::core::rql::outer_aggregates::misplaced(&state.error_text, &columns).map(|(_, refusal)| refusal)
+    });
     let (sqlstate, message) = match &diagnosed {
         Some((code, worded)) => (*code, worded.as_str()),
         None => (sqlstate, message),
@@ -10970,8 +10986,16 @@ where
         _ => None,
     };
     // (Not with an error of a statement run for the COPY.)
-    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() { state.copy_place.take() } else { None };
-    send_error_response_at(stream, sqlstate, message, position, called, table.as_deref(), place.as_deref()).await
+    let place = if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        let places: Vec<String> = state.copy_place.take().into_iter().chain(state.raised_in.drain(..)).collect();
+        (!places.is_empty()).then(|| places.join("\n"))
+    } else {
+        None
+    };
+    let temporary = shown.is_some() || table.as_ref().is_some_and(|(_, temporary)| *temporary);
+    let schema = if temporary { crate::core::rql::own_temporaries::SCHEMA } else { "public" };
+    let table = table.as_ref().map(|(table, _)| table.as_str());
+    send_error_response_at(stream, sqlstate, message, position, called, (schema, table), place.as_deref()).await
 }
 
 /// [`fail_statement`] for the block a batch shares, which did not commit at
@@ -11890,6 +11914,10 @@ where
     state.error_text.clear();
     state.failing_row = None;
     state.key_settled = None;
+    // (What undoes a body that failed is a statement too.)
+    if INTERNAL_RUN.try_with(|_| ()).is_err() {
+        state.raised_in.clear();
+    }
     // A schema change is known by its words from here on. An error's place is
     // still told in what the client wrote.
     let commented = stmt;
@@ -12842,6 +12870,7 @@ fn express_ahead(database: &Arc<Database>, state: &mut SessionState, query: &str
     state.statement_sqlstate = None;
     state.error_text.clear();
     state.failing_row = None;
+    state.raised_in.clear();
     state.error_text.push_str(query);
     crate::idle_trim::express_statement();
     PGWIRE_EXPRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13839,7 +13868,7 @@ where
     // What it may see of others' work goes by the role it runs as, and what
     // it is shown of temporary tables by the session.
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-    let temporaries = temp_tables::listed_to(state, stmt);
+    let temporaries = temp_tables::listed_to(database, state, stmt);
     if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
         let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
@@ -14024,7 +14053,7 @@ where
         return Box::pin(view_locks::run_inside(database, state, stream, text, queries, result_formats, omit_description)).await;
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
-    let temporaries = temp_tables::listed_to(state, stmt);
+    let temporaries = temp_tables::listed_to(database, state, stmt);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
     let run = crate::core::cancel::reading_as(reader, run);
@@ -14419,6 +14448,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `AS "root.pg.id"`: an alias's dots and quotes, the same way
     // (`rql::alias_marks`).
     if let Some(text) = crate::core::rql::alias_marks::rewrite_in(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `WITH RECURSIVE t AS (…) SEARCH … CYCLE …`, as the columns they stand for
+    // (`rql::search_cycle`), before any reader of a `WITH`.
+    if let Some(text) = crate::core::rql::search_cycle::rewrite_in(database, &stmt)? {
         stmt = Cow::Owned(text);
     }
     // `LIMIT 1 + 1` as `LIMIT 2`, before any reader of a page
@@ -15498,12 +15532,11 @@ where
         {
             log::error!("the grants on the columns that `{stmt}` dropped were not removed: {e}");
         }
-        // The policies that name a renamed column follow it. A temporary
-        // table has none, and hides the table of its name. Before
+        // The policies that name a renamed column follow it. (A temporary
+        // table, which hides the table of its name, by its real one.) Before
         // the hooks below, which drop an index over a column that is gone.
-        let renamed = renamed_column(database, stmt);
+        let renamed = renamed_column(database, temp_named.as_deref().unwrap_or(stmt));
         if let Some((table, from, to)) = &renamed
-            && !state.temp_tables.iter().any(|t| t.name == *table)
             && let Err((_, e)) = crate::core::rql::policies::rename_column(database, table, from, to, state.current_tx(), true).await
         {
             log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
@@ -16487,9 +16520,12 @@ where
         }
         None => stmt,
     };
+    if !resolved && let Err(e) = Box::pin(temp_tables::owned_from_here(database, state, stmt)).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     // And the sequences of their columns.
     let temp_sequences_named;
-    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, &state.temp_tables, stmt) } {
+    let stmt = match if resolved { None } else { temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
             temp_sequences_named = text;
@@ -20141,6 +20177,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         Some(at) if (m[..at].contains("violates") && m[..at].contains(" constraint ")) || m[..at].contains("could not create unique index") || m[..at].contains("could not create exclusion constraint") => &m[..at],
         _ => m.as_str(),
     };
+    // What is wrong in a document quotes it.
+    let m = match m.find("invalid input syntax for type json (detail: ") {
+        Some(at) => &m[..at + "invalid input syntax for type json".len()],
+        None => m,
+    };
     // And so is a row told with it (`rql::failing_row`).
     let m = m.split("failing row contains ").next().unwrap_or(m);
     let has = |needle: &str| m.contains(needle);
@@ -21829,6 +21870,7 @@ fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
                 | AlterAction::RenameConstraint { .. }
                 | AlterAction::RenameIndex { .. }
                 | AlterAction::SetAccessMethod { .. }
+                | AlterAction::ReplicaIdentity { .. }
                 | AlterAction::NoOp { .. }
         )
     };
@@ -27902,19 +27944,20 @@ async fn send_error_response<S>(stream: &mut S, sqlstate: &str, message: &str) -
 where
     S: AsyncWrite + Unpin,
 {
-    send_error_response_at(stream, sqlstate, message, None, true, None, None).await
+    send_error_response_at(stream, sqlstate, message, None, true, ("public", None), None).await
 }
 
 /// [`send_error_response`] with the statement position the error points at
 /// (the `P` field: 1-based, in characters), as PostgreSQL sends it. `called`
-/// is `error_position::told`'s, `table` that of a duplicate key.
+/// is `error_position::told`'s, `(schema, table)` that of the table it is
+/// about, which is named here for a duplicate key alone.
 async fn send_error_response_at<S>(
     stream: &mut S,
     sqlstate: &str,
     message: &str,
     position: Option<usize>,
     called: bool,
-    table: Option<&str>,
+    (schema, table): (&str, Option<&str>),
     context: Option<&str>,
 ) -> io::Result<()>
 where
@@ -27956,6 +27999,16 @@ where
     // another statement reads: it passes the message on whole.)
     // What a `RAISE` said beside its message.
     let raised = crate::core::notice::raised(message);
+    let document = match raised.is_some() || INTERNAL_RUN.try_with(|_| ()).is_ok() {
+        true => None,
+        false => error_position::of_a_document(message).1.map(|(_, context)| context),
+    };
+    // (What was read comes before where it stands.)
+    let context = match (document, context) {
+        (Some(document), Some(place)) => Some(format!("{document}\n{place}")),
+        (of_either, or) => of_either.or(or).map(str::to_string),
+    };
+    let context = context.as_deref();
     let told = match raised.is_some() || INTERNAL_RUN.try_with(|_| ()).is_ok() {
         true => error_position::Told { message, detail: None, hint: None },
         false => error_position::told(sqlstate, message, called),
@@ -28026,7 +28079,7 @@ where
             payload.push(0);
         }
         payload.push(b's');
-        payload.extend_from_slice(b"public");
+        payload.extend_from_slice(schema.as_bytes());
         payload.push(0);
         payload.push(b't');
         let table = foreign_key_fields(stored).map_or_else(|| f.table.clone(), |f| shown(&f.table));
@@ -28050,13 +28103,13 @@ where
     if matches!(sqlstate, "23502" | "23514") && raised.is_none() {
         for (field, name) in violated(message) {
             payload.push(field);
-            payload.extend_from_slice(name.as_bytes());
+            payload.extend_from_slice(if field == b's' { schema.as_bytes() } else { name.as_bytes() });
             payload.push(0);
         }
     }
 
     if let Some(table) = table {
-        for (field, name) in [(b's', "public"), (b't', table)] {
+        for (field, name) in [(b's', schema), (b't', table)] {
             payload.push(field);
             payload.extend_from_slice(name.as_bytes());
             payload.push(0);

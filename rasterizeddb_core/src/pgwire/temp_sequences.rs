@@ -3,11 +3,16 @@
 //! `nextval('t_id_seq')` found none, or took a value of the permanent table's
 //! `t`. A statement that names one is written with the name it has here, as
 //! one that names the table is.
+//!
+//! And those of `CREATE TEMP SEQUENCE`: counters under real names of the same
+//! form, which only their session writes, with no row in the catalogue
+//! (`sequence_catalog::temporaries`).
 
 use super::temp_tables::{self, OnCommit, TempTable};
 use crate::core::database::Database;
 use crate::core::rql::sequence_catalog::{self, SequenceOptions, SequenceStatement};
-use crate::core::rql::sequence;
+use crate::core::rql::lock_set::{self, Tok};
+use crate::core::rql::{own_temporaries, sequence, temp_views, views};
 use crate::core::sql_scan;
 
 /// One of them: how the session writes it, its name here, and its column.
@@ -35,6 +40,74 @@ fn of(database: &Database, temps: &[TempTable]) -> Vec<Own> {
     out
 }
 
+/// The sequences session `session` has made with `CREATE TEMP SEQUENCE`.
+pub(super) fn made(database: &Database, session: u64) -> Vec<TempTable> {
+    let named = |def: sequence_catalog::SequenceDef| {
+        let name = temp_views::shown_name(&def.name)?.to_string();
+        Some(TempTable { name, real: def.name, on_commit: OnCommit::PreserveRows, view: false })
+    };
+    sequence_catalog::temporaries(database, &temp_views::real_name(session, "")).into_iter().filter_map(named).collect()
+}
+
+/// Drops them: the session ends, or discards what is temporary.
+pub(super) fn forget(database: &Database, session: u64) {
+    sequence_catalog::forget_temporaries(database.id, &temp_views::real_name(session, ""));
+}
+
+/// Whether `sql` names one of [`made`]: such a statement needs its session.
+pub(super) fn names_one(database: &Database, session: u64, sql: &str) -> bool {
+    made(database, session).iter().any(|s| sql_scan::contains_ignore_ascii_case(sql, s.name.as_bytes()))
+}
+
+/// `CREATE TEMP SEQUENCE s` and `CREATE SEQUENCE pg_temp.s` with the real name
+/// of `s`, and an `ALTER` or a `DROP SEQUENCE` with those of the ones of
+/// `made` it names. `None` for any other statement, and for a `TEMP` one in
+/// another schema, which is refused as it is read.
+fn declared(session: u64, made: &[TempTable], sql: &str) -> Option<String> {
+    let start = sql.trim_start();
+    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| sql_scan::starts_with_keyword(start, verb)) || !sql_scan::contains_ignore_ascii_case(sql, b"sequence") {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let real = |name: &str| views::quote_ident(&temp_views::real_name(session, name));
+    if kw(0, "CREATE") {
+        let mut at = 1;
+        at += usize::from(kw(at, "GLOBAL") || kw(at, "LOCAL"));
+        let temporary = kw(at, "TEMP") || kw(at, "TEMPORARY");
+        at += usize::from(temporary || kw(at, "UNLOGGED"));
+        if !kw(at, "SEQUENCE") {
+            return None;
+        }
+        let verb = at;
+        at += if kw(at + 1, "IF") { 4 } else { 1 };
+        let (name, first, next) = lock_set::relation_span_at(&toks, at)?;
+        let own_schema = next - first > 1 && temp_tables::is_own_schema(toks.get(first)?);
+        if !own_schema && (!temporary || next - first > 1) {
+            return None;
+        }
+        let (head, rest) = (&sql[spans[verb].start..spans[first].start], &sql[spans[next - 1].end..]);
+        return Some(format!("CREATE TEMP {head}{}{rest}", real(&name)));
+    }
+    if !(kw(1, "SEQUENCE") && (kw(0, "ALTER") || kw(0, "DROP"))) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut at = if kw(2, "IF") { 4 } else { 2 };
+    while let Some((name, first, next)) = lock_set::relation_span_at(&toks, at) {
+        let own_schema = next - first > 1 && temp_tables::is_own_schema(toks.get(first)?);
+        // (`pg_temp.s` is never the permanent one, there or not.)
+        if own_schema || (next - first == 1 && made.iter().any(|s| s.name == name)) {
+            edits.push((spans[first].start..spans[next - 1].end, real(&name)));
+        }
+        if kw(0, "ALTER") || toks.get(next) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at = next + 1;
+    }
+    (!edits.is_empty()).then(|| sql_scan::put_in(sql, edits))
+}
+
 /// Whether `sql` may name one: a look at its text.
 pub(super) fn may_name(temps: &[TempTable], sql: &str) -> bool {
     !temps.is_empty()
@@ -43,18 +116,23 @@ pub(super) fn may_name(temps: &[TempTable], sql: &str) -> bool {
 
 /// `sql` with each of them that it names by its name here; `None` where it
 /// names none.
-pub(super) fn rewrite(database: &Database, temps: &[TempTable], sql: &str) -> Option<String> {
-    if !may_name(temps, sql) {
+pub(super) fn rewrite(database: &Database, session: u64, temps: &[TempTable], sql: &str) -> Option<String> {
+    let made = made(database, session);
+    if let Some(text) = declared(session, &made, sql) {
+        return Some(text);
+    }
+    if !may_name(temps, sql) && !made.iter().any(|s| sql_scan::contains_ignore_ascii_case(sql, s.name.as_bytes())) {
         return None;
     }
     let own = of(database, temps);
     // Answered first: `setval(pg_get_serial_sequence('t', 'id'), …)`.
     let answered = serial_sequences(temps, &own, sql);
     let sql = answered.as_deref().unwrap_or(sql);
-    if own.is_empty() {
+    let mut named = made;
+    named.extend(own.into_iter().map(|own| own.named));
+    if named.is_empty() {
         return answered;
     }
-    let named: Vec<TempTable> = own.into_iter().map(|own| own.named).collect();
     let mut edits = Vec::new();
     for (_, argument) in sequence_catalog::call_arguments(sql) {
         let text = &sql[argument.clone()];
@@ -137,7 +215,10 @@ pub(super) fn change(
         SequenceStatement::Drop { names, .. } => names.as_slice(),
     };
     let own = of(database, temps);
-    let Some(own) = own.iter().find(|own| names.contains(&own.named.name)) else { return Ok(false) };
+    let Some(own) = own.iter().find(|own| names.contains(&own.named.name) && !sequence_catalog::is_temporary(database.id, &own.named.real))
+    else {
+        return Ok(false);
+    };
     let name = &own.named.name;
     match statement {
         SequenceStatement::Alter { options: SequenceOptions { restart: Some(to), .. }, rename_to: None, .. }

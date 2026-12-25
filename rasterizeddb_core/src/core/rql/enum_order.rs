@@ -2654,6 +2654,17 @@ impl<'a> Pass<'a> {
                     upper = Some((if negated { ">" } else { "<=" }, to));
                     (k.wrapping_sub(1 + usize::from(negated)), if negated { "<" } else { ">=" }, vec![from])
                 }
+                Item::Word(w) if matches!(w.as_str(), "like" | "ilike") && wire_types::is_collated() => {
+                    let negated = word(k - 1, "not");
+                    let Some(pattern) = prim(k + 1) else { continue };
+                    let op = match (negated, w == "like") {
+                        (false, true) => "~~",
+                        (false, false) => "~~*",
+                        (true, true) => "!~~",
+                        (true, false) => "!~~*",
+                    };
+                    (k.wrapping_sub(1 + usize::from(negated)), op, vec![pattern])
+                }
                 Item::Word(w) if w == "from" && k > 2 && word(k - 1, "distinct") => {
                     let is = if word(k - 2, "not") { k - 3 } else { k - 2 };
                     let (Some(right), true) = (prim(k + 1), word(is, "is")) else { continue };

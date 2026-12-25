@@ -142,13 +142,13 @@ async fn a_primary_key_takes_any_name() {
     }
     assert_eq!(refused(&pool, "ALTER TABLE p2 ADD PRIMARY KEY (a)").await.0, "42P16");
     assert_eq!(
-        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p1'::regclass, 'p2'::regclass, 'c1'::regclass) ORDER BY 1, 2").await,
+        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p1'::regclass, 'p2'::regclass, 'c1'::regclass) AND contype <> 'n' ORDER BY 1, 2").await,
         ["c1|c1_pkey|p", "c1|c1_q_fkey|f", "p1|p1_again|p", "p1|p1_email_unique|u", "p2|p2_named|p"]
     );
     // A key that has a name of its own keeps it when its table is renamed.
     run(&pool, "ALTER TABLE p3 RENAME TO p3r; ALTER TABLE p4 RENAME TO p4r").await;
     assert_eq!(
-        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p3r'::regclass, 'p4r'::regclass) ORDER BY 1, 2").await,
+        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p3r'::regclass, 'p4r'::regclass) AND contype <> 'n' ORDER BY 1, 2").await,
         ["p3r|p3_pk|p", "p4r|p4_pk|p"]
     );
     duplicate_of(&pool, "INSERT INTO p3r VALUES (1, 9)", "p3_pk").await;
@@ -192,7 +192,7 @@ async fn a_renamed_primary_key_survives_a_restart_and_a_conversion() {
     )
     .await;
     let keys = "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint \
-                WHERE conrelid IN ('p1'::regclass, 'p2'::regclass, 'pc'::regclass, 'c1'::regclass) ORDER BY 1, 2";
+                WHERE conrelid IN ('p1'::regclass, 'p2'::regclass, 'pc'::regclass, 'c1'::regclass) AND contype <> 'n' ORDER BY 1, 2";
     for pass in ["before", "after a restart"] {
         assert_eq!(
             rows(&pool, keys).await,
@@ -256,7 +256,7 @@ async fn a_renamed_primary_key_survives_a_restart_and_a_conversion() {
     let server = TestServer::start_file_backed(&root_text).await.expect("second restart");
     let pool = server.connect_sqlx().await.expect("connect");
     assert_eq!(
-        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p2'::regclass, 'pc'::regclass) ORDER BY 1, 2").await,
+        rows(&pool, "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid IN ('p2'::regclass, 'pc'::regclass) AND contype <> 'n' ORDER BY 1, 2").await,
         ["p2|p2_pk|p", "pc|pc_key2|p"]
     );
     assert_eq!(rows(&pool, "SELECT count(*) FROM pc").await, ["40"]);

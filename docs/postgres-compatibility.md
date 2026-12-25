@@ -807,7 +807,7 @@ matters, because early migrations add such columns before any data exists.
 there (`BIGSERIAL` and `SMALLSERIAL` too), on row, partitioned, columnar and
 column-only tables, also beside other actions of one `ALTER TABLE`. The column's
 sequence goes on after the largest number and goes with the column. A `START` or
-`INCREMENT` other than 1 is refused, as in `CREATE TABLE`. While a table has rows
+`INCREMENT` other than 1 is refused here. While a table has rows
 and is replicated, by statements or in a shard's Raft group, the statement is
 refused (`0A000`), because every node would number the rows in its own order: add
 an integer column, fill it with an `UPDATE`, then `SET NOT NULL` and
@@ -869,8 +869,19 @@ PostgreSQL.
   until it is added.
 
 `[CONSTRAINT n] NOT NULL column` as a constraint of the table, PostgreSQL 18's
-form, makes the column `NOT NULL`. Its name is not kept: `ALTER COLUMN … DROP NOT
-NULL` takes it away. With `NOT VALID` it is refused (`0A000`).
+form, makes the column `NOT NULL`, as `ALTER COLUMN … SET NOT NULL` does. With `NOT
+VALID` it is refused (`0A000`).
+
+Every `NOT NULL` is a constraint, as in PostgreSQL 18: `pg_constraint` lists it
+(`contype` `n`) and `information_schema.table_constraints` too, as a `CHECK`. It has
+the name given (`c int CONSTRAINT n NOT NULL`, `ADD CONSTRAINT n NOT NULL c`) or
+`<table>_<column>_not_null`, and `RENAME CONSTRAINT` and `DROP CONSTRAINT` take it. An
+unnamed one follows its table and its column when they are renamed, where
+PostgreSQL's keeps the old name. The server says it is version 16, so `pg_dump` of
+any version writes a plain `NOT NULL`, without the name. A domain's is
+`<domain>_not_null`, whatever name it was declared under. A query that joins
+`pg_constraint` by `conkey` with no look at `contype` finds a key's column twice, as
+it does on PostgreSQL 18.
 
 The arbiter may name the expressions of a unique index: `ON CONFLICT
 (lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
@@ -909,17 +920,21 @@ silently: extensions, schemas,
 `SET STATISTICS`, `SET STORAGE` and its options, on an index and a materialized
 view too. What such a statement names is looked at all the same: an index, a
 tablespace, a column or an option that is not there is PostgreSQL's error.
-`CHECK` is enforced; see [CHECK constraints](#check-constraints). `NOT
-ENFORCED` constraints are refused (0A000).
+`CHECK` is enforced; see [CHECK constraints](#check-constraints). A `CHECK` or a
+`FOREIGN KEY` that is `NOT ENFORCED` is refused (0A000); PostgreSQL has no other
+constraint of the kind, and its refusals are given for those.
 
 The sequence of a serial or identity column is a counter that starts at 1 and
 steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
 move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
 leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
-taken, and any other is refused (0A000): create a sequence with them, and give
-it to the column as its default.
-Its name follows the table's and the column's when they are renamed, where
-PostgreSQL keeps the old one.
+taken. Any other (`INCREMENT BY 5`, `START WITH 100`, `MAXVALUE`, `CYCLE`), in
+`ALTER SEQUENCE`, `ALTER COLUMN … SET INCREMENT 5`, `ADD GENERATED … AS IDENTITY
+( … )` or the column's `CREATE TABLE`, makes it a sequence of its own that the
+column owns and that goes on from where the counter stood; it is refused (0A000)
+for a temporary table and for a table spread over shards. The counter's name
+follows the table's and the column's when they are renamed, where PostgreSQL
+keeps the old one, as a sequence of its own does here.
 
 `COMMENT ON` is stored and read back (`obj_description`, `col_description`,
 `psql`'s `\d+`); a comment on an object that does not exist is an error. A
@@ -1029,6 +1044,9 @@ security holds it. For a row with a document kept in a table of its own, or in a
 table with encrypted columns, there is no DETAIL. A `NOT NULL` violation names its row
 the same way.
 
+A text that is no JSON document is refused with PostgreSQL's DETAIL (`Token "a" is
+invalid.`) and CONTEXT (`JSON data, line 1: {a...`).
+
 Single-column constraints declared inline live on `SchemaField.is_unique`;
 everything table-level lives in a per-table sidecar, because a schema flag
 carries no constraint name and `DROP CONSTRAINT` could never have found one.
@@ -1127,8 +1145,7 @@ parent row holding all of its key values at once.
   psql's `\d` and `pg_dump`) writes `FOREIGN KEY (a, b) REFERENCES p(x, y)
   [MATCH FULL] … [ON DELETE SET NULL (b)]`, every name quoted (PostgreSQL
   quotes only where it must); `information_schema.key_column_usage`,
-  `referential_constraints` and `table_constraints` list the keys
-  (`table_constraints` leaves out PostgreSQL's `NOT NULL` rows). A dump
+  `referential_constraints` and `table_constraints` list the keys. A dump
   restores the key, here and on PostgreSQL. The PostgreSQL import carries a
   composite key over whole, with `MATCH FULL` and an `ON DELETE SET` list
   (`confdelsetcols`), where it used to leave it out with a note.
@@ -2443,7 +2460,7 @@ sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 alias (`FROM t AS x(a, b)`), a `WITH` query's or a function's, `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
 enum's or a domain's name; 42704 for a name no type has), `to_regclass`
-and `to_regtype`, `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
+and `to_regtype` (an oid is given back as the name it has, `-` as itself), `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
 query, `pg_get_viewdef`, and a set operation whose branches are in
 parentheses (with correlated subqueries or `EXISTS` in them, as a group
 `(a UNION b) INTERSECT c`, as a CTE's body, a derived table or an `INSERT`'s
@@ -2498,10 +2515,13 @@ source) all run now and are no longer gaps. What is still missing:
   - `nextval`, `currval`, `setval`, `pg_get_serial_sequence` and `SELECT … FROM
     t_id_seq` find the sequence of a temporary table's `SERIAL` or identity
     column, before a permanent one of the name. The catalogues do not list it.
-    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change,
-    and `CREATE TEMPORARY SEQUENCE`, is refused (0A000).
-  - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
-    and `COMMENT` on one or on a constraint of it are refused (`0A000`).
+    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change
+    is refused (0A000).
+  - `CREATE TEMPORARY SEQUENCE` makes a sequence that goes with its session
+    and is listed in `pg_class`. `OWNED BY` a column is refused (0A000) for it.
+  - `GRANT`, `REVOKE`, triggers and policies work on temporary tables.
+    `COMMENT` on one, on a constraint, a trigger or a policy of it is refused
+    (`0A000`).
 - **Queries**: values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over
@@ -2514,7 +2534,9 @@ source) all run now and are no longer gaps. What is still missing:
   have it, `TABLESAMPLE … REPEATABLE` (0A000: the sample is drawn anew on
   every run; `TABLESAMPLE BERNOULLI|SYSTEM (p)` itself works, `SYSTEM`
   sampling rows rather than pages),
-  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause no
+  a `SEARCH`/`CYCLE` clause of a recursive CTE whose columns have no names in
+  the text (`SELECT 1 … UNION ALL`, or a `*` over several relations: name them
+  after the CTE's), and a `WINDOW` clause no
   window function uses.
 - **`MERGE`** may stand after a `WITH` or be an item of one, and its target
   needs no key. Rows without a key are named by all their values and, but in a
@@ -2544,9 +2566,11 @@ source) all run now and are no longer gaps. What is still missing:
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
   text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
-  DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
+  DIAGNOSTICS` with every item but `PG_CONTEXT`
   (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
-  sends neither with the error),
+  sends neither with the error; `PG_EXCEPTION_CONTEXT` ends at the function
+  that asks), an error's CONTEXT with its function, line and statement (not of a
+  function run as one expression, nor the expression's own text),
   `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
   types the function returns.
   PL/pgSQL's cursors work as in PostgreSQL: `DECLARE c [NO SCROLL] CURSOR

@@ -111,6 +111,7 @@ fn takes_alter(clause: &str) -> bool {
                 | "DROP EXPRESSION"
                 | "SET EXPRESSION"
                 | "SET ACCESS METHOD"
+                | "REPLICA IDENTITY"
         )
 }
 

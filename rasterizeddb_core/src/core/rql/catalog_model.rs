@@ -570,6 +570,14 @@ pub(crate) struct Column {
     pub compression: String,
 }
 
+/// [`Rel::replica`] of a table, whose columns these are.
+fn replica_of(schema: &TableSchema, columns: &[Column]) -> (&'static str, Vec<i64>) {
+    use crate::core::rql::replica_identity;
+    let of = replica_identity::index_columns(&schema.type_modifiers);
+    let keys = columns.iter().filter(|c| of.iter().any(|name| c.name.eq_ignore_ascii_case(name))).map(|c| c.attnum).collect();
+    (replica_identity::letter(&schema.type_modifiers), keys)
+}
+
 /// An index, as `pg_index` and `pg_class` list it.
 #[derive(Debug, Clone)]
 pub(crate) struct Index {
@@ -691,6 +699,8 @@ pub(crate) struct Rel {
     pub acl: Vec<String>,
     /// Row-level security on, and forced on its owner (R3).
     pub rls: (bool, bool),
+    /// `relreplident`, and the columns of the index that is it, by number.
+    pub replica: (&'static str, Vec<i64>),
     /// Its `search_text` columns, as `pg_rdb_search_columns` lists them:
     /// (column, configuration, embedding, declaration, pending). The
     /// embedding is `none`, `background` or `immediate`; pending is how many
@@ -701,6 +711,15 @@ pub(crate) struct Rel {
     pub columnar: bool,
     /// Of those, a column-only one (`USING column_only`).
     pub column_only: bool,
+}
+
+impl Rel {
+    /// The index that is the table's replica identity, by oid.
+    pub(crate) fn replica_index(&self) -> Option<i64> {
+        let of = &self.replica.1;
+        let is = |i: &&Index| i.unique && i.predicate.is_none() && i.keys.len() == of.len() && i.keys.iter().all(|k| of.contains(k));
+        (!of.is_empty()).then(|| self.indexes.iter().find(is).map(|i| i.oid)).flatten()
+    }
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
@@ -988,6 +1007,30 @@ pub(crate) struct Model {
     pub operators_needed: Needed,
 }
 
+/// The relation of a temporary sequence.
+fn temporary_sequence(oid: i64, name: &str, owner: i64) -> Rel {
+    Rel {
+        oid,
+        name: name.to_string(),
+        kind: "S",
+        owner,
+        columns: Vec::new(),
+        indexes: Vec::new(),
+        constraints: Vec::new(),
+        bytes: 0,
+        index_bytes: 0,
+        tuples: 1,
+        partition_key: Vec::new(),
+        options: Vec::new(),
+        acl: Vec::new(),
+        rls: (false, false),
+        replica: ("n", Vec::new()),
+        search: Vec::new(),
+        columnar: false,
+        column_only: false,
+    }
+}
+
 impl Model {
     /// Every relation the session is shown, its temporary tables first: a
     /// name is theirs before it is a permanent table's.
@@ -1006,6 +1049,20 @@ impl Model {
     /// The name `rel` is kept under in what is read by a relation's name.
     fn name_kept<'m>(&'m self, rel: &'m Rel) -> &'m str {
         self.real_names.iter().find(|(oid, _)| *oid == rel.oid).map_or(rel.name.as_str(), |(_, real)| real)
+    }
+
+    /// The relation that is kept under `kept`, which is what a trigger or a
+    /// policy of it names; `None` where the session is not shown it.
+    fn listed_by(&self, kept: &str) -> Option<&Rel> {
+        match self.real_names.iter().find(|(_, real)| real == kept) {
+            Some((oid, _)) => self.temporaries.iter().find(|r| r.oid == *oid),
+            None => self.rels.iter().find(|r| r.name == kept),
+        }
+    }
+
+    /// Whether `kept` is a temporary table of another session's.
+    fn is_anothers(&self, kept: &str) -> bool {
+        kept.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) && self.listed_by(kept).is_none()
     }
 
     /// The schema and the name that `name`, a relation as it is kept, is
@@ -1038,7 +1095,26 @@ impl Model {
         let user = crate::core::cancel::reader().map(|r| r.user);
         let owner = user.and_then(|u| self.roles.iter().find(|r| r.name == u)).map_or(BOOTSTRAP_ROLE, |r| r.oid);
         for (name, real) in own {
-            let Some(relation) = database.relation(real) else { continue };
+            let Some(relation) = database.relation(real) else {
+                if let Some(def) = crate::core::rql::sequence_catalog::temporary_def(database, real) {
+                    let oid = oid_of(real);
+                    self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
+                        name: def.name,
+                        data_type: def.data_type,
+                        start: def.start,
+                        min: def.min,
+                        max: def.max,
+                        increment: def.increment,
+                        cycle: def.cycle,
+                        cache: def.cache,
+                        last: def.is_called.then_some(def.last_value),
+                        table: None,
+                    });
+                    self.temporaries.push(temporary_sequence(oid, name, owner));
+                    self.real_names.push((oid, real.clone()));
+                }
+                continue;
+            };
             let schema = relation.schema();
             let mut columns = typed_columns(&schema, &self.types);
             let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
@@ -1083,25 +1159,7 @@ impl Model {
                     last: None,
                     table: Some(real.clone()),
                 });
-                self.temporaries.push(Rel {
-                    oid,
-                    name: shown.to_string(),
-                    kind: "S",
-                    owner,
-                    columns: Vec::new(),
-                    indexes: Vec::new(),
-                    constraints: Vec::new(),
-                    bytes: 0,
-                    index_bytes: 0,
-                    tuples: 1,
-                    partition_key: Vec::new(),
-                    options: Vec::new(),
-                    acl: Vec::new(),
-                    rls: (false, false),
-                    search: Vec::new(),
-                    columnar: false,
-                    column_only: false,
-                });
+                self.temporaries.push(temporary_sequence(oid, shown, owner));
                 self.real_names.push((oid, counter));
             }
             self.real_names.push((oid_of(real), real.clone()));
@@ -1118,8 +1176,9 @@ impl Model {
                 tuples,
                 partition_key: Vec::new(),
                 options: Vec::new(),
-                acl: Vec::new(),
-                rls: (false, false),
+                acl: aclitems(&self.acl, real, "arwdDxtm"),
+                rls: crate::core::rql::policies::rls_state(&self.acl, real),
+                replica: replica_of(&schema, &columns),
                 search: Vec::new(),
                 columnar: false,
                 column_only: false,
@@ -1144,6 +1203,17 @@ impl Model {
             let oid = crate::core::rql::user_types::oid_of(&d.name);
             d.checks.iter().map(move |(name, expression)| (d.name.as_str(), oid, name.as_str(), expression.as_str()))
         })
+    }
+
+    /// The checks and the `NOT NULL` of every domain: the domain, its oid, the
+    /// constraint's name, and what a check asks.
+    pub(crate) fn domain_constraints(&self) -> impl Iterator<Item = (&str, i64, String, Option<&str>)> {
+        let not_null = self.types.domains.iter().filter(|d| d.not_null).map(|d| {
+            let taken = |name: &str| d.checks.iter().any(|(check, _)| check.eq_ignore_ascii_case(name));
+            let name = crate::core::rql::unique_key::choose_name(&d.name, "_not_null", taken).unwrap_or_else(|_| format!("{}_not_null", d.name));
+            (d.name.as_str(), crate::core::rql::user_types::oid_of(&d.name), name, None)
+        });
+        self.domain_checks().map(|(domain, oid, name, expression)| (domain, oid, name.to_string(), Some(expression))).chain(not_null)
     }
 
     /// Whether a domain's check has been tested against the rows stored
@@ -2069,6 +2139,28 @@ fn table_indexes(
             operators: Vec::new(),
         });
     }
+    let not_null: Vec<&Column> = columns.iter().filter(|c| c.not_null).collect();
+    let names = crate::core::rql::not_null_names::names(schema, name, &not_null.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
+    for (column, constraint) in not_null.into_iter().zip(names) {
+        constraints.push(Constraint {
+            oid: constraint_oid(name, &constraint),
+            name: constraint,
+            contype: "n",
+            index: 0,
+            keys: vec![column.attnum],
+            foreign_table: 0,
+            foreign_keys: Vec::new(),
+            on_update: "a",
+            on_delete: "a",
+            match_type: " ",
+            foreign_columns: Vec::new(),
+            definition: format!("NOT NULL {}", quote_ident(&column.name)),
+            expression: None,
+            delete_columns: Vec::new(),
+            deferral: Default::default(),
+            operators: Vec::new(),
+        });
+    }
     (indexes, constraints)
 }
 
@@ -2192,6 +2284,9 @@ pub(crate) async fn build_model(
         let ready = ready_of(&relation);
         let (mut indexes, mut constraints) = table_indexes(name, &schema, &columns, shared(&schema), ready);
         constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+        if materialized.contains(&name) {
+            constraints.retain(|c| c.contype != "n");
+        }
         // Those keyed by no column of the table, a text search's document or
         // a path of a JSON one: `pg_indexes` listed them and `pg_class` not.
         for (index_name, definition) in crate::core::rql::catalog_views::index_definitions(name, &relation).unwrap_or_default() {
@@ -2229,6 +2324,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            replica: replica_of(&schema, &columns),
             search: search_columns(database.id, name, &schema),
             columnar: schema.special.is_columnar(),
             column_only: schema.special.is_column_only(),
@@ -2329,6 +2425,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("n", Vec::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,
@@ -2370,6 +2467,7 @@ pub(crate) async fn build_model(
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("n", Vec::new()),
             owner: owner(name),
             columns: Vec::new(),
             indexes: Vec::new(),
@@ -3004,10 +3102,11 @@ pub fn constraint_definition(oid: i64) -> Option<String> {
         return Some(c.definition.clone());
     }
     model
-        .domain_checks()
+        .domain_constraints()
         .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
         .map(|(domain, _, name, expression)| {
-            let not_valid = if model.domain_check_is_valid(domain, name) { "" } else { " NOT VALID" };
+            let Some(expression) = expression else { return "NOT NULL".to_string() };
+            let not_valid = if model.domain_check_is_valid(domain, &name) { "" } else { " NOT VALID" };
             format!("CHECK (({})){not_valid}", expression.trim())
         })
 }
@@ -3487,6 +3586,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("conffeqop", OID_ARRAY),
             ("confdelsetcols", INT2_ARRAY),
             ("conexclop", OID_ARRAY),
+            ("conenforced", BOOL),
+            ("conperiod", BOOL),
         ],
         "pg_am" => &[
             ("oid", I64),
@@ -4051,7 +4152,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         "p" => "PRIMARY KEY",
                         "u" => "UNIQUE",
                         "f" => "FOREIGN KEY",
-                        "c" => "CHECK",
+                        // (A `NOT NULL` too, as the standard has it.)
+                        "c" | "n" => "CHECK",
                         _ => continue,
                     };
                     rows.push(vec![
@@ -4067,7 +4169,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t("YES"),
                         match c.contype {
                             "u" if rel.indexes.iter().any(|i| i.oid == c.index && i.nulls_equal) => t("NO"),
-                            "p" | "u" => t("YES"),
+                            "u" => t("YES"),
                             _ => V::N,
                         },
                     ]);
@@ -4185,7 +4287,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(if c.contype == "f" { c.match_type } else { " " }),
                         V::B(true),
                         V::I(0),
-                        V::B(false),
+                        // What no table that inherits would have: a key.
+                        V::B(matches!(c.contype, "p" | "u" | "f" | "x")),
                         if c.keys.is_empty() {
                             V::N
                         } else {
@@ -4202,19 +4305,21 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::N,
                         if c.delete_columns.is_empty() { V::N } else { V::A(c.delete_columns.clone()) },
                         if c.operators.is_empty() { V::N } else { V::A(c.operators.clone()) },
+                        V::B(true),
+                        V::B(false),
                     ]
                 })
             })
-            // A domain's checks: `contypid` names it, and no table.
-            .chain(model.domain_checks().map(|(domain, oid, name, expression)| {
+            // A domain's: `contypid` names it, and no table.
+            .chain(model.domain_constraints().map(|(domain, oid, name, expression)| {
                 vec![
-                    V::I(domain_constraint_oid(domain, name)),
-                    t(name),
+                    V::I(domain_constraint_oid(domain, &name)),
+                    t(&name),
                     V::I(NS_PUBLIC),
-                    t("c"),
+                    t(if expression.is_some() { "c" } else { "n" }),
                     V::B(false),
                     V::B(false),
-                    V::B(model.domain_check_is_valid(domain, name)),
+                    V::B(model.domain_check_is_valid(domain, &name)),
                     V::I(0),
                     V::I(oid),
                     V::I(0),
@@ -4228,12 +4333,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(false),
                     V::N,
                     V::N,
-                    t(format!("({})", expression.trim())),
+                    expression.map_or(V::N, |e| t(format!("({})", e.trim()))),
                     V::N,
                     V::N,
                     V::N,
                     V::N,
                     V::N,
+                    V::B(true),
+                    V::B(false),
                 ]
             }))
             .collect(),
@@ -4460,7 +4567,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::B(rel.rls.0),
                     V::B(rel.rls.1),
                     V::B(true),
-                    t(if matches!(rel.kind, "r" | "p") { "d" } else { "n" }),
+                    t(rel.replica.0),
                     V::B(false),
                     if rel.acl.is_empty() { V::N } else { V::TA(rel.acl.clone()) },
                     if rel.options.is_empty() { V::N } else { V::TA(rel.options.clone()) },
@@ -4538,7 +4645,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(!rel.constraints.iter().any(|c| c.index == i.oid && c.contype != "f" && c.deferral.deferrable())),
                         V::B(false),
                         V::B(false),
-                        V::B(false),
+                        V::B(rel.replica_index() == Some(i.oid)),
                         V::A(i.keys.clone()),
                         V::A(vec![0; i.keys.len()]),
                         V::A(i.options()),
@@ -4580,8 +4687,9 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_policy" => model
             .policies
             .iter()
+            .filter(|p| !model.is_anothers(&p.table))
             .map(|p| {
-                let relid = model.rels.iter().find(|r| r.name == p.table).map_or(0, |r| r.oid);
+                let relid = model.listed_by(&p.table).map_or(0, |r| r.oid);
                 let cmd = match p.command.as_str() {
                     "SELECT" => "r",
                     "INSERT" => "a",
@@ -4656,7 +4764,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .triggers
             .iter()
             .filter_map(|trigger| {
-                let rel = model.rels.iter().find(|r| r.name == trigger.table)?;
+                let rel = model.listed_by(&trigger.table)?;
                 let columns = trigger
                     .update_columns
                     .iter()
@@ -4846,6 +4954,7 @@ mod tests {
             options: Vec::new(),
             acl: Vec::new(),
             rls: (false, false),
+            replica: ("d", Vec::new()),
             search: Vec::new(),
             columnar: false,
             column_only: false,

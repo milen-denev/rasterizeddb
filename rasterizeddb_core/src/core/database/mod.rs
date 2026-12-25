@@ -1827,6 +1827,9 @@ pub struct Database {
     /// (`block_ddl`): copies of the tables it changed and the tables it
     /// created, undone if it aborts.
     block_ddl: DashMap<crate::core::mvcc::TxId, Vec<block_ddl::Step>, ahash::RandomState>,
+    /// The tables that open blocks found there for a `CREATE … IF NOT EXISTS`,
+    /// by the block's root transaction (`undo_a_late_create`).
+    found_there: parking_lot::Mutex<Vec<(crate::core::mvcc::TxId, String)>>,
 
     /// Held by a rename, plain or partitioned (`rename_partitioned`), from
     /// its check of `held_names` to its last word on the intent: there is one `__rename.intent` (and one
@@ -2530,6 +2533,7 @@ impl Database {
             seeds,
             held_names: parking_lot::Mutex::new(held.into_iter().collect()),
             block_ddl: DashMap::with_hasher(ahash::RandomState::new()),
+            found_there: parking_lot::Mutex::new(Vec::new()),
             rename_serial: tokio::sync::Mutex::new(()),
             catalogue_services,
             #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
@@ -5439,7 +5443,7 @@ impl Database {
         if self.has_table(table_name) || self.is_partitioned(table_name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Table already exists",
+                format!("relation \"{table_name}\" already exists"),
             ));
         }
         // Its foreign keys, and the ones naming it, as PostgreSQL checks

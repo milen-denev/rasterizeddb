@@ -182,8 +182,8 @@ pub enum ViewStatement {
         /// The other options, `WITH CHECK OPTION` among them.
         settings: ViewSettings,
     },
-    /// `ALTER VIEW v RENAME [COLUMN] a TO b`.
-    RenameColumn { view: String, from: String, to: String, if_exists: bool },
+    /// `ALTER [MATERIALIZED] VIEW v RENAME [COLUMN] a TO b`.
+    RenameColumn { view: String, from: String, to: String, if_exists: bool, materialized: bool },
     /// `ALTER VIEW v SET (security_invoker = …)`, or `RESET`.
     Options { name: String, if_exists: bool, options: ViewOptions },
     /// `ALTER VIEW v ALTER [COLUMN] c SET DEFAULT …`, or `DROP DEFAULT`.
@@ -404,8 +404,9 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
             };
             return Some(Ok(ViewStatement::Rename { from, to, kind, if_exists }));
         }
-        if kind == ViewKind::View && c.eat("RENAME") {
-            return Some(renamed_view_column(&mut c, "ALTER VIEW", from, if_exists));
+        if c.eat("RENAME") {
+            let verb = if materialized { "ALTER MATERIALIZED VIEW" } else { "ALTER VIEW" };
+            return Some(renamed_view_column(&mut c, verb, from, if_exists));
         }
         let sets = kind == ViewKind::View && c.eat("SET");
         if sets || kind == ViewKind::View && c.eat("RESET") {
@@ -422,7 +423,7 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
             format!(
                 "ALTER {} supports only RENAME TO{} here",
                 kind.noun().to_ascii_uppercase(),
-                if materialized { "" } else { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" }
+                if materialized { " and RENAME COLUMN" } else { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" }
             ),
         )));
     }
@@ -462,7 +463,7 @@ fn renamed_view_column(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: 
     let names = c.name().and_then(|from| if c.eat("TO") { Some((from, c.name()?)) } else { None });
     c.skip_ws();
     match names {
-        Some((from, to)) if c.rest().is_empty() => Ok(ViewStatement::RenameColumn { view, from, to, if_exists }),
+        Some((from, to)) if c.rest().is_empty() => Ok(ViewStatement::RenameColumn { view, from, to, if_exists, materialized: verb == "ALTER MATERIALIZED VIEW" }),
         Some(_) => Err(refusal("42601", format!("syntax error at or near \"{}\"", c.rest()))),
         None => Err(refusal("42601", format!("syntax error in {verb}: expected RENAME COLUMN name TO name"))),
     }

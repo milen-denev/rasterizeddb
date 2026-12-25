@@ -4249,7 +4249,7 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
             Err(e) if e.starts_with(crate::core::jsonb::NUMERIC_OVERFLOW) => {
                 crate::core::jsonb::NUMERIC_OVERFLOW.to_string()
             }
-            Err(e) => format!("invalid input syntax for type json: {}", e),
+            Err(e) => crate::core::json_text::refusal(text, &e),
             Ok(_) => syntax(),
         },
         DbType::ARRAY => format!("malformed array literal: {}", double_quoted(text)),
@@ -6229,7 +6229,7 @@ mod byteain_tests {
 pub fn check_json_text(text: &str) -> Result<(), String> {
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .map(|_| ())
-        .map_err(|e| format!("invalid input syntax for type json: {e}"))
+        .map_err(|e| crate::core::json_text::refusal(text, &e.to_string()))
 }
 
 #[cfg(test)]

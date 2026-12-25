@@ -22,12 +22,9 @@ use crate::core::session_zone::{SessionZone, is_infinite};
 pub(crate) fn is_wall(expr: &Expr) -> bool {
     match expr {
         Expr::Scalar(ScalarFunc::CurrentDate) => true,
-        // An element of a `timestamp[]`, a bound of a `tsrange`.
+        // An element of a `timestamp[]`.
         Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args) => {
             matches!(args.get(1), Some(Expr::Literal { bytes, .. }) if bytes.len() == 1 && DbType::from_byte(bytes[0]) == DbType::TIMESTAMP)
-        }
-        Expr::Call(TextFunc::Pg(PgFunc::RangeLower | PgFunc::RangeUpper), args) => {
-            args.first().is_some_and(|range| crate::core::rql::expr::static_type(range) == DbType::TSRANGE)
         }
         _ => yields_timestamp(expr),
     }

@@ -5203,6 +5203,10 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
             TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::Kept | crate::core::rql::pg_functions::PgFunc::KeptAgain),
             args,
         ) => args.get(1).is_some_and(yields_timestamp),
+        Expr::Call(
+            TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::RangeLower | crate::core::rql::pg_functions::PgFunc::RangeUpper),
+            args,
+        ) => args.first().is_some_and(|range| static_type(range) == DbType::TSRANGE),
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
         Expr::NullIf(lhs, _) => yields_timestamp(lhs),
@@ -6885,8 +6889,8 @@ fn answer_call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, Strin
             let document = if *db_type == DbType::JSONB {
                 crate::core::jsonb::decode(bytes)?
             } else {
-                serde_json::from_str(&as_text(&args[0]))
-                    .map_err(|e| format!("invalid input syntax for type json: {}", e))?
+                let text = as_text(&args[0]);
+                serde_json::from_str(&text).map_err(|e| crate::core::json_text::refusal(&text, &e.to_string()))?
             };
             string(
                 match document {

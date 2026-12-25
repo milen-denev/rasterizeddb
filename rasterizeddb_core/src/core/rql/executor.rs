@@ -10919,7 +10919,7 @@ async fn retype_using(
                             .map_err(|_| format!("the USING value for column \"{column}\" could not be read"))?
                     };
                     let encoded = crate::core::jsonb::encode_text(&text)
-                        .map_err(|e| format!("invalid input syntax for type json: {e}"))?;
+                        .map_err(|e| crate::core::json_text::refusal(&text, &e))?;
                     Some(if *t == DbType::JSONB { encoded } else { text.into_bytes() })
                 }
                 (Value::Data { bytes, db_type }, RetypeTarget::Raw(t)) => {
@@ -11826,6 +11826,21 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
     Ok(out)
 }
 
+/// How many columns each branch with a `*` gives, as a client is told them: a
+/// branch without rows was never counted, and its rows were combined with
+/// others of another width. `None` for one that would have to be run to tell.
+async fn star_counts(parts: &crate::core::rql::join::UnionParts, database: &Arc<Database>) -> Vec<Option<usize>> {
+    let mut counts = vec![None; parts.branches.len()];
+    for (branch, count) in parts.branches.iter().zip(&mut counts) {
+        if crate::core::rql::set_ops::column_count(branch).is_some() || holds_a_subquery(branch) {
+            continue;
+        }
+        let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+        *count = Some(described_columns(whole, database).await.len()).filter(|n| *n > 0);
+    }
+    counts
+}
+
 async fn execute_union_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -11837,7 +11852,7 @@ async fn execute_union_inner(
         Some(Err(e)) => return ddl_error(&e),
         None => return ddl_error("not a UNION"),
     };
-    if let Err(e) = crate::core::rql::set_ops::refuse_unlike_counts(&parts) {
+    if let Err(e) = crate::core::rql::set_ops::refuse_unlike_counts(&parts, &star_counts(&parts, database).await) {
         return ddl_error(&e);
     }
     // A string constant beside a typed column, as that type
@@ -23586,6 +23601,13 @@ async fn execute_create_table_as(
         }
         return ddl_error(&format!("relation \"{}\" already exists", table_name));
     }
+    // (Made by a plain CREATE of its own below, which takes the name's lock
+    // and refuses it when it was made meanwhile.)
+    if statement.if_not_exists
+        && let Err(e) = database.undo_a_late_create(&table_name)
+    {
+        return ddl_error(&e);
+    }
     match Box::pin(crate::core::rql::cte::create_table_as(&statement, database, tx)).await {
         Ok(Some(rows)) => ddl_ok(rows),
         Ok(None) => vec![0u8],
@@ -30528,6 +30550,26 @@ async fn alter_table_action(
                 Err(failure) => reload_failed(failure, ""),
             };
         }
+        AlterAction::ReplicaIdentity { to } => {
+            let records = match Box::pin(crate::core::rql::replica_identity::records(database, &plan.table_name, &schema, &to, tx)).await {
+                Ok(records) => records,
+                Err(e) => return ddl_error(&e),
+            };
+            return match database
+                .reload_atomic(&plan.table_name, |old| async move {
+                    let io = old.io_schema.clone();
+                    let mut writes = crate::core::torn_tail::SidecarWrites::default();
+                    for record in &records {
+                        crate::core::rql::type_modifier::stage(&*io, &mut writes, record).map_err(|e| e.to_string())?;
+                    }
+                    writes.commit(&*io).await.map_err(|e| e.to_string())
+                })
+                .await
+            {
+                Ok(()) => ddl_ok(0),
+                Err(failure) => reload_failed(failure, ""),
+            };
+        }
         AlterAction::SetAccessMethod { kind } => {
             return Box::pin(set_access_method(database, &plan.table_name, schema, kind, tx)).await;
         }
@@ -30635,6 +30677,40 @@ async fn alter_table_action(
                     })
                     .map(|column| (column, false))
             };
+            if !index_form
+                && key.is_none()
+                && fk.is_none()
+                && check.is_none()
+                && inline.is_none()
+                && let Some(column) = crate::core::rql::not_null_names::column_of(&schema, &table_name, &from)
+            {
+                if named(&from, &to) {
+                    return ddl_ok(0);
+                }
+                if constraint_name_taken(&schema, &table_name, &to)
+                    || crate::core::rql::not_null_names::column_of(&schema, &table_name, &to).is_some()
+                {
+                    return ddl_error(&format!("constraint \"{to}\" for relation \"{table_name}\" already exists"));
+                }
+                let records = match crate::core::rql::not_null_names::renamed(&schema, &table_name, &column, &to) {
+                    Ok(records) => records,
+                    Err(e) => return ddl_error(&e),
+                };
+                return match database
+                    .reload_atomic(&table_name, |old| async move {
+                        let io = old.io_schema.clone();
+                        let mut writes = crate::core::torn_tail::SidecarWrites::default();
+                        for record in &records {
+                            crate::core::rql::type_modifier::stage(&*io, &mut writes, record).map_err(|e| e.to_string())?;
+                        }
+                        writes.commit(&*io).await.map_err(|e| e.to_string())
+                    })
+                    .await
+                {
+                    Ok(()) => ddl_ok(0),
+                    Err(failure) => reload_failed(failure, ""),
+                };
+            }
             if key.is_none() && fk.is_none() && check.is_none() && index.is_none() && inline.is_none() {
                 // Already called what it is asked to be called: a key
                 // declared with its column is named after its table, so it
@@ -33245,6 +33321,7 @@ fn constraint_name_taken(schema: &crate::core::row::schema::TableSchema, table: 
         || schema.foreign_keys.iter().any(|fk| !fk.is_deleted && named(&fk.name))
         || primary_key_constraint(schema, table).is_some_and(|p| named(&p.name))
         || implicit_unique_column(name, table, &schema.fields).is_some()
+        || crate::core::rql::not_null_names::is_given(schema, name)
 }
 
 /// A reload's failure (§7 steps 2-4) as a DDL reports it: its own work's
@@ -35288,6 +35365,9 @@ async fn lock_create_target(
     let there = create_table_already_satisfied(create_table, database);
     if there && !held {
         database.release_exclusive(name);
+    }
+    if !there && create_table.if_not_exists {
+        database.undo_a_late_create(name)?;
     }
     Ok(there)
 }

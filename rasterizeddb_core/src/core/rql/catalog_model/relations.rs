@@ -602,10 +602,12 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_policies" => model
             .policies
             .iter()
+            .filter(|p| !model.is_anothers(&p.table))
             .map(|p| {
+                let (schema, table) = model.name_listed(&p.table);
                 vec![
-                    public(),
-                    t(&p.table),
+                    t(schema),
+                    t(table),
                     t(&p.name),
                     t(if p.permissive { "PERMISSIVE" } else { "RESTRICTIVE" }),
                     V::TA(p.roles.clone()),
@@ -647,7 +649,6 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "pg_statio_all_indexes" | "pg_statio_user_indexes" => index_rows(model, view, &["idx_blks_read", "idx_blks_hit"]),
         "pg_statio_all_tables" | "pg_statio_user_tables" => relation_rows(model, view, &["r", "p", "m"]),
         "pg_statio_all_sequences" | "pg_statio_user_sequences" => relation_rows(model, view, &["S"]),
-        // A NOT NULL is a check here, as it was in PostgreSQL until 18.
         "check_constraints" => {
             let mut rows = Vec::new();
             let mut push = |name: String, clause: String| rows.push(vec![database(), public(), t(name), t(clause)]);
@@ -656,15 +657,17 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     if let Some(expression) = &c.expression {
                         push(c.name.clone(), format!("({expression})"));
                     }
-                }
-                for c in rel.columns.iter().filter(|c| c.not_null) {
-                    push(format!("{NS_PUBLIC}_{}_{}_not_null", rel.oid, c.attnum), format!("{} IS NOT NULL", c.name));
+                    // (With the column as it is called, unquoted.)
+                    let of = rel.columns.iter().find(|col| c.contype == "n" && c.keys.contains(&col.attnum));
+                    if let Some(column) = of {
+                        push(c.name.clone(), format!("{} IS NOT NULL", column.name));
+                    }
                 }
             }
             // Shown to the domain's owner, whom no catalogue here records: to
             // a superuser alone.
-            for (_, _, name, expression) in model.domain_checks().filter(|_| model.viewer.is_none()) {
-                push(name.to_string(), format!("(({}))", expression.trim()));
+            for (_, _, name, expression) in model.domain_constraints().filter(|_| model.viewer.is_none()) {
+                push(name, expression.map_or_else(|| "VALUE IS NOT NULL".to_string(), |e| format!("(({}))", e.trim())));
             }
             rows
         }
@@ -719,7 +722,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "domain_constraints" => model
-            .domain_checks()
+            .domain_constraints()
             .map(|(domain, _, name, _)| {
                 vec![database(), public(), t(name), database(), public(), t(domain), yes_no(false), yes_no(false)]
             })
@@ -799,7 +802,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "triggers" => {
             use crate::core::rql::triggers::Event;
             let mut rows = Vec::new();
-            for trigger in model.triggers.iter().filter(|t| model.writable_by_viewer(&t.table)) {
+            for trigger in model.triggers.iter().filter(|t| !model.is_anothers(&t.table) && model.writable_by_viewer(&t.table)) {
+                let (schema, table) = model.name_listed(&trigger.table);
                 for event in trigger.events.iter().filter(|e| **e != Event::Truncate) {
                     // Its place among the table's triggers for the same
                     // event, level and timing, which fire by name.
@@ -814,12 +818,12 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         view,
                         vec![
                             ("trigger_catalog", database()),
-                            ("trigger_schema", public()),
+                            ("trigger_schema", t(schema)),
                             ("trigger_name", t(&trigger.name)),
                             ("event_manipulation", t(event.word())),
                             ("event_object_catalog", database()),
-                            ("event_object_schema", public()),
-                            ("event_object_table", t(&trigger.table)),
+                            ("event_object_schema", t(schema)),
+                            ("event_object_table", t(table)),
                             ("action_order", V::I(before.count() as i64 + 1)),
                             ("action_condition", if trigger.when.is_empty() { V::N } else { t(format!("({})", trigger.when)) }),
                             ("action_statement", t(objects::trigger_action(trigger, false))),
@@ -836,16 +840,17 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "triggered_update_columns" => model
             .triggers
             .iter()
-            .filter(|trigger| model.writable_by_viewer(&trigger.table))
+            .filter(|trigger| !model.is_anothers(&trigger.table) && model.writable_by_viewer(&trigger.table))
             .flat_map(|trigger| {
+                let (schema, table) = model.name_listed(&trigger.table);
                 trigger.update_columns.iter().map(move |column| {
                     vec![
                         t(&model.database),
-                        t("public"),
+                        t(schema),
                         t(&trigger.name),
                         t(&model.database),
-                        t("public"),
-                        t(&trigger.table),
+                        t(schema),
+                        t(table),
                         t(column),
                     ]
                 })

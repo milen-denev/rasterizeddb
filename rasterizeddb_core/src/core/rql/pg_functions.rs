@@ -892,7 +892,12 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         StructOp => DbType::BOOL,
         QuantifiedCmp => DbType::BOOL,
         ArraySubscript => subscript_type(args),
-        RangeLower | RangeUpper => range_bound_type(&first()),
+        // A `timestamp` is worked with as a `DATETIME` (`expr::yields_timestamp`
+        // tells the two apart): as itself it had no operators.
+        RangeLower | RangeUpper => match range_bound_type(&first()) {
+            DbType::TIMESTAMP => DbType::DATETIME,
+            other => other,
+        },
         RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => DbType::BOOL,
         RangeMerge | DomainValue => first(),
         Kept | KeptAgain => args.get(1).map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL),
@@ -987,7 +992,10 @@ fn json_path_of(v: &Value) -> Result<Vec<String>, String> {
 fn jsonb_of(v: &Value) -> Result<Vec<u8>, String> {
     match v {
         Value::Data { bytes, db_type: DbType::JSONB } => Ok(bytes.clone()),
-        other => crate::core::jsonb::encode_text(&text_of(other)).map_err(|e| format!("invalid input syntax for type json: {e}")),
+        other => {
+            let text = text_of(other);
+            crate::core::jsonb::encode_text(&text).map_err(|e| crate::core::json_text::refusal(&text, &e))
+        }
     }
 }
 
@@ -1293,7 +1301,7 @@ fn range_call(func: PgFunc, args: &[Value]) -> Option<Result<Value, String>> {
                     _ => {}
                 }
                 let bytes = crate::core::value_codec::encode_literal(&bound, &text).ok_or("malformed range bound")?;
-                data(bytes, bound)
+                data(bytes, if bound == DbType::TIMESTAMP { DbType::DATETIME } else { bound })
             }
             RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => {
                 let (t, bytes) = range_of(&args[0])?;
@@ -1431,7 +1439,7 @@ fn structural(args: &[Value]) -> Result<Value, String> {
                     (&encoded, left_type.clone())
                 }
                 None if *left_type == DbType::JSONB => {
-                    return Err(format!("invalid input syntax for type json: {}", crate::core::value_codec::quote_sql(&text)));
+                    return Err(crate::core::json_text::refusal(&text, &crate::core::value_codec::quote_sql(&text)));
                 }
                 None => (right, right_type),
             }
@@ -3051,7 +3059,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         JsonbArrayLength => {
             let document: serde_json::Value = match &args[0] {
                 Value::Data { bytes, db_type: DbType::JSONB } => crate::core::jsonb::decode(bytes)?,
-                other => serde_json::from_str(&text_of(other)).map_err(|e| format!("invalid input syntax for type json: {e}"))?,
+                other => {
+                    let text = text_of(other);
+                    serde_json::from_str(&text).map_err(|e| crate::core::json_text::refusal(&text, &e.to_string()))?
+                }
             };
             match document {
                 serde_json::Value::Array(items) => int_value(items.len() as i64),

@@ -3294,7 +3294,7 @@ async fn query_labels(def: &CteDef, body: &str, database: &Arc<Database>) -> Res
 }
 
 /// Whether `body` reads the relation `name` (a recursive reference).
-fn names_itself(body: &str, name: &str) -> bool {
+pub(crate) fn names_itself(body: &str, name: &str) -> bool {
     replace_relation_references(body, name, "__cte_self_probe") != body
 }
 
@@ -3306,7 +3306,7 @@ pub(crate) fn recursive_split<'a>(def: &CteDef, body: &'a str) -> Option<Result<
     (def.recursive && names_itself(body, &def.name)).then(|| recursive_parts(&def.name, body))
 }
 
-fn recursive_parts<'a>(name: &str, body: &'a str) -> Result<(&'a str, bool, &'a str), String> {
+pub(crate) fn recursive_parts<'a>(name: &str, body: &'a str) -> Result<(&'a str, bool, &'a str), String> {
     let shape = || format!("recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term");
     let mut split = None;
     let mut from = 0;
@@ -4238,6 +4238,14 @@ pub(crate) fn output_names(query: &str) -> Vec<Option<String>> {
         return Vec::new();
     }
     items.iter().map(|item| item_label(item)).collect()
+}
+
+/// [`output_names`], each as the item's column is stored; `None` where one has
+/// no name of its own, or is a `*`.
+pub(crate) fn stored_names(query: &str) -> Option<Vec<String>> {
+    let items = crate::core::rql::lexer_ct::split_definitions(without_set_quantifier(select_list_of(query)?));
+    let star = |item: &str| item == "*" || item.ends_with(".*");
+    items.iter().map(|item| item.trim()).map(|item| if star(item) { None } else { stored_label(item) }).collect()
 }
 
 pub async fn materialize_query(

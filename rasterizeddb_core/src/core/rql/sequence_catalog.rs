@@ -202,13 +202,14 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
         if !w.eat("SEQUENCE") {
             return None;
         }
-        if temporary {
-            return Some(Err(("0A000", "CREATE TEMPORARY SEQUENCE is not supported yet".to_string())));
-        }
         let if_not_exists = w.eat_all(&["IF", "NOT", "EXISTS"]);
         let Some(name) = w.name() else {
             return Some(Err(("42601", "syntax error in CREATE SEQUENCE: expected a name".to_string())));
         };
+        // (Its session has written it by its real name: `pgwire::temp_sequences`.)
+        if temporary && name_of_temporary(&name).is_none() {
+            return Some(Err(("42P16", "cannot create temporary relation in non-temporary schema".to_string())));
+        }
         return Some(options(&mut w, false).map(|options| SequenceStatement::Create { name, if_not_exists, options }));
     }
     if w.eat("ALTER") {
@@ -254,6 +255,14 @@ pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, R
     None
 }
 
+/// `value` for the option `slot`, which is given once.
+fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), Refusal> {
+    match slot.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(("42601", "conflicting or redundant options".to_string())),
+    }
+}
+
 fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
     let mut o = SequenceOptions::default();
     while !w.done() {
@@ -267,30 +276,30 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
             );
         } else if w.eat("INCREMENT") {
             w.eat("BY");
-            o.increment = Some(w.number("INCREMENT")?);
+            once(&mut o.increment, w.number("INCREMENT")?)?;
         } else if w.eat_all(&["NO", "MINVALUE"]) {
-            o.min = Some(None);
+            once(&mut o.min, None)?;
         } else if w.eat_all(&["NO", "MAXVALUE"]) {
-            o.max = Some(None);
+            once(&mut o.max, None)?;
         } else if w.eat_all(&["NO", "CYCLE"]) {
-            o.cycle = Some(false);
+            once(&mut o.cycle, false)?;
         } else if w.eat("MINVALUE") {
-            o.min = Some(Some(w.number("MINVALUE")?));
+            once(&mut o.min, Some(w.number("MINVALUE")?))?;
         } else if w.eat("MAXVALUE") {
-            o.max = Some(Some(w.number("MAXVALUE")?));
+            once(&mut o.max, Some(w.number("MAXVALUE")?))?;
         } else if w.eat("START") {
             w.eat("WITH");
-            o.start = Some(w.number("START")?);
+            once(&mut o.start, w.number("START")?)?;
         } else if alter && w.eat("RESTART") {
             if w.eat("WITH") || w.peek().is_some_and(|p| p.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit())) {
-                o.restart = Some(Some(w.number("RESTART")?));
+                once(&mut o.restart, Some(w.number("RESTART")?))?;
             } else {
-                o.restart = Some(None);
+                once(&mut o.restart, None)?;
             }
         } else if w.eat("CACHE") {
-            o.cache = Some(w.number("CACHE")?);
+            once(&mut o.cache, w.number("CACHE")?)?;
         } else if w.eat("CYCLE") {
-            o.cycle = Some(true);
+            once(&mut o.cycle, true)?;
         } else if w.eat_all(&["OWNED", "BY"]) {
             if w.eat("NONE") {
                 o.owned_by = Some(String::new());
@@ -467,10 +476,86 @@ fn spellings(name: &str) -> String {
     format!("{}, {}", crate::auth::quote(&now), crate::auth::quote(&once))
 }
 
-/// The sequences `tx` sees, by name (all of them for `None`).
+/// The temporary sequences sessions have made, by database and real name.
+/// One is its counter alone, with no row: it is gone when its session is, so
+/// nothing of it is written ahead, sent to another node or found again by the
+/// next start. An entry stays when a rollback or a `DROP` takes the counter.
+static TEMPORARY: std::sync::LazyLock<dashmap::DashSet<(u64, String)>> = std::sync::LazyLock::new(dashmap::DashSet::new);
+
+/// How many entries [`TEMPORARY`] has, for the statements of a server with
+/// none.
+static TEMPORARIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes that the sequence `name` of `database` is a temporary one, before it
+/// is made.
+pub(crate) fn note_temporary(database: u64, name: &str) {
+    if TEMPORARY.insert((database, name.to_string())) {
+        TEMPORARIES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether `name` is a temporary sequence's, there or not.
+pub(crate) fn is_temporary(database: u64, name: &str) -> bool {
+    TEMPORARIES.load(Ordering::SeqCst) != 0 && TEMPORARY.contains(&(database, name.to_string()))
+}
+
+/// The temporary sequences whose real names begin with `session`, in order.
+pub(crate) fn temporaries(database: &Database, session: &str) -> Vec<SequenceDef> {
+    if TEMPORARIES.load(Ordering::SeqCst) == 0 {
+        return Vec::new();
+    }
+    let names: Vec<String> = TEMPORARY.iter().filter(|e| e.0 == database.id && e.1.starts_with(session)).map(|e| e.1.clone()).collect();
+    let mut out: Vec<SequenceDef> = names.iter().filter_map(|name| temporary_def(database, name)).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Drops the temporary sequences whose real names begin with `session`: it
+/// has ended, or discards them.
+pub(crate) fn forget_temporaries(database: u64, session: &str) {
+    if TEMPORARIES.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    TEMPORARY.retain(|(of, name)| {
+        let kept = *of != database || !name.starts_with(session);
+        if !kept {
+            TEMPORARIES.fetch_sub(1, Ordering::SeqCst);
+            sequence::forget_explicit(database, name);
+        }
+        kept
+    });
+}
+
+/// The temporary sequence `name` as its counter stands; `None` when there is
+/// none.
+pub(crate) fn temporary_def(database: &Database, name: &str) -> Option<SequenceDef> {
+    if !is_temporary(database.id, name) {
+        return None;
+    }
+    // One whose block has rolled back is not there.
+    crate::core::rql::executor::settle_restarts(database);
+    let s = sequence::explicit(database.id, name)?;
+    Some(SequenceDef {
+        name: name.to_string(),
+        data_type: s.data_type.clone(),
+        increment: s.increment,
+        min: s.min,
+        max: s.max,
+        start: s.start,
+        cache: s.cache,
+        cycle: s.cycle,
+        last_value: s.last.load(Ordering::SeqCst),
+        is_called: s.called.load(Ordering::SeqCst),
+        owned_by: String::new(),
+    })
+}
+
+/// The sequences `tx` sees, by name (all of them for `None`, but the
+/// temporary ones: [`temporaries`]).
 pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<SequenceDef>, String> {
-    if !database.has_table(SEQUENCE_TABLE) {
-        return Ok(Vec::new());
+    let mut out: Vec<SequenceDef> = names.unwrap_or_default().iter().filter_map(|name| temporary_def(database, name)).collect();
+    if !database.has_table(SEQUENCE_TABLE) || names.is_some_and(|names| !names.is_empty() && names.len() == out.len()) {
+        return Ok(out);
     }
     let filter = match names {
         Some([]) => return Ok(Vec::new()),
@@ -486,10 +571,10 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
     );
     let response = run(database, &sql, tx).await?;
     if response.first() != Some(&2) {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(rows.len());
+    out.reserve(rows.len());
     for row in rows {
         let bytes = |i: usize| row.columns.get(i).map(|c| c.data.into_slice().to_vec()).unwrap_or_default();
         let text = |i: usize| String::from_utf8_lossy(&bytes(i)).into_owned();
@@ -518,6 +603,9 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
 /// Writes `def` (a new row, or the one under `previous`'s name replaced).
 pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option<&str>, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    if is_temporary(database.id, &def.name) {
+        return Ok(());
+    }
     if !database.has_table(SEQUENCE_TABLE) {
         crate::core::rql::user_types::there_now(database, SEQUENCE_TABLE, run(database, SEQUENCE_TABLE_DDL, None).await)?;
     }
@@ -796,7 +884,12 @@ pub async fn replace(database: &Arc<Database>, was: Option<&str>, def: &Sequence
     if let Some(was) = renamed {
         sequence::change_explicit(database.id, was, tx, block, None);
     }
-    sequence::change_explicit(database.id, &def.name, tx, block, Some(counter_of(def)));
+    let counter = counter_of(def);
+    if is_temporary(database.id, &def.name) {
+        // No row to write ahead: all of it is covered.
+        counter.reserved.store(if def.increment > 0 { i64::MAX } else { i64::MIN }, Ordering::SeqCst);
+    }
+    sequence::change_explicit(database.id, &def.name, tx, block, Some(counter));
     Ok(())
 }
 
@@ -821,6 +914,9 @@ pub async fn set_owned_by(database: &Arc<Database>, name: &str, owned_by: &str, 
 
 /// Deletes the sequence `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    if is_temporary(database.id, name) {
+        return Ok(());
+    }
     let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name IN ({})", spellings(name));
     run(database, &sql, tx).await.map(|_| ())
 }
@@ -1075,7 +1171,7 @@ async fn read_rows(database: &Arc<Database>) -> Result<(), String> {
             .collect();
         let rows = load(database, None, None).await?;
         let mut whole = true;
-        for (name, s, reserved, _) in kept.iter().filter(|(_, _, _, open)| at != 0 && !open) {
+        for (name, s, reserved, _) in kept.iter().filter(|(name, _, _, open)| at != 0 && !open && !is_temporary(database.id, name)) {
             whole &= match rows.iter().find(|row| row.name == *name) {
                 None => sequence::put_explicit(database.id, name, Some(s), None),
                 Some(row) => match told(s, *reserved, row, behind_by(), written_elsewhere(database.id, name)) {
@@ -1687,7 +1783,7 @@ pub fn allowed(
 ) -> bool {
     use crate::core::rql::privileges;
     // Its session's own, which no other has a name for.
-    if of_a_temporary(database, name).is_some() {
+    if is_temporary(database.id, name) || of_a_temporary(database, name).is_some() {
         return true;
     }
     let (needs, of_table): (&[&str], &[&str]) = match what {
@@ -1745,7 +1841,8 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
     // Every statement passes here: a statement naming no sequence pays one
     // scan for `_` and one load (`explicit_mentioned_in`).
     let implicit = contains_ignore_ascii_case(sql, b"_seq");
-    let explicit = sequence::explicit_mentioned_in(database.id, sql) && database.has_table(SEQUENCE_TABLE);
+    let explicit = sequence::explicit_mentioned_in(database.id, sql)
+        && (database.has_table(SEQUENCE_TABLE) || TEMPORARIES.load(Ordering::SeqCst) != 0);
     if !explicit && !implicit {
         return Ok(None);
     }

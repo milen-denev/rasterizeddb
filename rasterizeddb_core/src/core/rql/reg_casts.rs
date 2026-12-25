@@ -289,6 +289,9 @@ pub(super) fn type_oid(text: &str) -> i64 {
 /// The value of `to_regtype(text)`: the type's name, or its oid.
 fn to_regtype(text: &str, as_oid: bool, user_type: &dyn Fn(&str) -> bool, runs: bool) -> String {
     use crate::core::rql::catalog_model;
+    if text.trim() == "-" {
+        return if as_oid { "0".to_string() } else { "'-'".to_string() };
+    }
     let oid = type_oid(text);
     if oid != 0 {
         if as_oid {
@@ -1457,10 +1460,29 @@ fn schema_named(name: &str) -> Option<(&'static str, i64)> {
         .find(|(known, oid)| *known == name || number == Some(*oid))
 }
 
+/// The value of a `to_reg…` of an oid, or of `-`, which names nothing: the oid
+/// itself, whether or not anything has it. `shows` is the call that names it.
+fn to_reg_of_an_oid(text: &str, as_oid: bool, shows: &str, runs: bool) -> Option<String> {
+    let oid = match text.trim() {
+        "-" if as_oid => return Some("0".to_string()),
+        "-" => return Some("'-'".to_string()),
+        text if text.bytes().all(|b| b.is_ascii_digit()) => text.parse::<u32>().ok()?,
+        _ => return None,
+    };
+    Some(match (as_oid, runs) {
+        (true, _) => oid.to_string(),
+        (false, true) => format!("{shows}('{oid}')"),
+        (false, false) => format!("'{oid}'"),
+    })
+}
+
 /// The value of `to_regproc(text)`: NULL for a name of no function, or of
 /// several.
 fn to_regproc(text: &str, as_oid: bool, user_function: &dyn Fn(&str) -> bool, runs: bool) -> String {
     let none = || "NULL".to_string();
+    if let Some(value) = to_reg_of_an_oid(text, as_oid, ROUTINE_NAME, runs) {
+        return value;
+    }
     if text.contains('(') {
         return none();
     }
@@ -1487,6 +1509,9 @@ fn to_regprocedure(
     runs: bool,
 ) -> Result<String, (&'static str, String)> {
     use crate::core::rql::routine_names;
+    if let Some(value) = to_reg_of_an_oid(text, as_oid, ROUTINE_SIGNATURE, runs) {
+        return Ok(value);
+    }
     let read = match routine_names::signature(text, user_type) {
         Ok(read) => read,
         Err(_) => return Ok("NULL".to_string()),
@@ -1733,6 +1758,7 @@ fn rewrite_literals(
                     let end = cast.map_or(close + 1, |t| sql.len() - t.len() + 3);
                     let as_oid = cast.is_some() || compared_with_an_oid(sql, i, close + 1);
                     let value = match relation_name(&text) {
+                        _ if let Some(value) = to_reg_of_an_oid(&text, as_oid, TEXT_OF, runs) => value,
                         Some(name) if relation_exists(&name) && as_oid => {
                             crate::core::rql::catalog_model::regclass_oid(&name).to_string()
                         }
@@ -2232,8 +2258,11 @@ async fn relation_oid(
 /// the catalogues list it to the session: its real name's, which is what a
 /// result's columns name their table by.
 fn temporary_oid(database: &Database, own: &[(String, String)], name: &str) -> Option<i64> {
-    use crate::core::rql::{catalog_model, own_temporaries};
-    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && (database.has_table(real) || database.views.temporary.holds(real))) {
+    use crate::core::rql::{catalog_model, own_temporaries, sequence_catalog};
+    let there = |real: &str| {
+        database.has_table(real) || database.views.temporary.holds(real) || sequence_catalog::temporary_def(database, real).is_some()
+    };
+    if let Some((_, real)) = own.iter().find(|(n, real)| n == name && there(real)) {
         return Some(catalog_model::oid_of(real));
     }
     own.iter().find_map(|(n, real)| {

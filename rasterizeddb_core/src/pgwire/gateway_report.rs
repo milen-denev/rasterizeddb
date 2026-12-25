@@ -183,11 +183,14 @@ impl SessionState {
         let Some(mut told) = self.gateway_told.take() else { return };
         // One whose table is gone (a rolled back create, a dropped one) is
         // forgotten later.
-        let temporary = !self.temp_tables.is_empty()
-            && self
-                .catalog
-                .get(&self.database_name)
-                .is_none_or(|database| self.temp_tables.iter().any(|t| database.has_table(&t.real)));
+        let database = self.catalog.get(&self.database_name);
+        let temporary = match &database {
+            Some(database) => {
+                self.temp_tables.iter().any(|t| database.has_table(&t.real))
+                    || !super::temp_sequences::made(database, self.temp_session).is_empty()
+            }
+            None => !self.temp_tables.is_empty(),
+        };
         let reports = told.changed(Some(&*self), temporary);
         self.gateway_told = Some(told);
         if !reports.is_empty()

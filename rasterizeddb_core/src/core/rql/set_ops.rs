@@ -1010,12 +1010,13 @@ pub(crate) fn unlike_counts(op: &str) -> String {
     format!("42601: each {op} query must have the same number of columns")
 }
 
-/// Refuses branches of unlike numbers of columns (42601). Those a `*` gives
-/// are counted in the rows ([`Combined::same_families`]).
-pub fn refuse_unlike_counts(parts: &UnionParts) -> Result<(), String> {
+/// Refuses branches of unlike numbers of columns (42601). `counted` has those
+/// whose text does not tell it (`executor::star_counts`); one that is not there
+/// either is counted in its rows ([`Combined::same_families`]).
+pub fn refuse_unlike_counts(parts: &UnionParts, counted: &[Option<usize>]) -> Result<(), String> {
     let mut first = None;
     for (branch, text) in parts.branches.iter().enumerate() {
-        let Some(count) = column_count(text) else { continue };
+        let Some(count) = column_count(text).or(counted.get(branch).copied().flatten()) else { continue };
         if *first.get_or_insert(count) != count {
             let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
             return Err(unlike_counts(operator_name(&ops, branch)));

@@ -114,6 +114,9 @@ pub(crate) fn expand(
                 definition.push_str(&format!(" DEFAULT {expression}"));
             }
             if column.not_null {
+                if let Some(own) = constraints.iter().find(|c| c.contype == "n" && c.keys.contains(&column.attnum)) {
+                    definition.push_str(&format!(" CONSTRAINT {}", quote_ident(&own.name)));
+                }
                 definition.push_str(" NOT NULL");
             }
             out.push(definition);

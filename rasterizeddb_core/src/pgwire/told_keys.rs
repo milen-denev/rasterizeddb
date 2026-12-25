@@ -175,9 +175,16 @@ async fn told(database: &Arc<Database>, reader: &Reader<'_>, keys: Vec<(String, 
     policies::held_among(database, &rows, tables, &[&who], reader.tx).await.is_ok_and(|held| held.is_empty())
 }
 
-/// The table of the key a 23505 or a 23P01 names, as the client knows it.
-pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<String> {
-    let about = state.failing_row.as_deref().filter(|row| !row.table.is_empty() && head(&row.message) == head(message));
+/// The table of the key a 23505 or a 23P01 names, as the client knows it, and
+/// whether it is a temporary one.
+pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: &str) -> Option<(String, bool)> {
+    // (The message may tell a temporary table's key by its shown name by now.)
+    let is_about = |row: &&FailingRow| {
+        !row.table.is_empty()
+            && (head(&row.message) == head(message)
+                || crate::core::rql::temp_views::as_shown(&row.message).is_some_and(|shown| head(&shown) == head(message)))
+    };
+    let about = state.failing_row.as_deref().filter(is_about);
     let table = match about {
         Some(row) => row.table.clone(),
         None => {
@@ -192,7 +199,8 @@ pub(super) fn table_of(database: &Arc<Database>, state: &SessionState, message: 
         }
     };
     let temporary = state.temp_tables.iter().find(|t| t.real == table).map(|t| t.name.clone());
-    Some(crate::core::sql_scan::shown_spaces(&temporary.unwrap_or(table)).into_owned())
+    let is_temporary = temporary.is_some();
+    Some((crate::core::sql_scan::shown_spaces(&temporary.unwrap_or(table)).into_owned(), is_temporary))
 }
 
 /// `message`, a broken check's or a refused NULL's, with the row it is about as its DETAIL, as

@@ -403,7 +403,7 @@ async fn constraints_and_indexes_are_renamed() {
     }
     assert_eq!(
         rows(&pool, "SELECT conname, contype FROM pg_constraint WHERE conrelid IN ('a1'::regclass, 'a2'::regclass) ORDER BY 1").await,
-        ["a1_pkey|p", "a1_v_uq|u", "a1_w_positive|c", "a2_parent|f", "a2_pkey|p"]
+        ["a1_id_not_null|n", "a1_pkey|p", "a1_v_uq|u", "a1_w_positive|c", "a2_id_not_null|n", "a2_parent|f", "a2_pkey|p"]
     );
     assert_eq!(
         rows(&pool, "SELECT indexname FROM pg_indexes WHERE tablename = 'a1' ORDER BY 1").await,

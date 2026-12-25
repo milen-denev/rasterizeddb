@@ -43,7 +43,7 @@ impl Place {
 
 /// The functions that answer over a window alone. (An aggregate does where
 /// `OVER` follows it.)
-const WINDOW: &[&str] = &[
+pub(crate) const WINDOW: &[&str] = &[
     "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value",
 ];
 
