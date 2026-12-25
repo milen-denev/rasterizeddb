@@ -1504,6 +1504,9 @@ async fn check_reading(
             {
                 return Some(refusal);
             }
+            if let Some(refusal) = expression_refusal(database, rows, me, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")) {
+                return Some(refusal);
+            }
         }
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
@@ -1530,16 +1533,73 @@ pub(super) async fn defaults_refusal(database: &Arc<Database>, me: &str, tx: Opt
         {
             return Some(refusal);
         }
+        if !functions_of_expressions(database, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")).is_empty() {
+            let rows = match privileges::load_shared(database, tx).await {
+                Ok(rows) => rows,
+                Err(e) => return Some(privileges::unreadable("privilege", &e)),
+            };
+            if let Some(refusal) = expression_refusal(database, &rows, me, &r.name, privilege, stmt.get(r.span.end..).unwrap_or("")) {
+                return Some(refusal);
+            }
+        }
     }
     None
+}
+
+/// Whether `me` may not call a function that a `CHECK`, a generated column or
+/// an index of `table` calls for the rows a write gives it: asked of the role
+/// that writes, as for a `DEFAULT`, and before a row is there.
+fn expression_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str, table: &str, privilege: &str, rest: &str) -> Option<(&'static str, String)> {
+    functions_of_expressions(database, table, privilege, rest)
+        .into_iter()
+        .find(|name| !privileges::may_execute(rows, me, &format!("@function:{name}")))
+        .map(|name| ("42501", format!("permission denied for function {name}")))
+}
+
+/// The `CREATE FUNCTION` functions of [`expression_refusal`]. An `UPDATE`
+/// computes a generated column or an index's key when it assigns a column of
+/// it; each `CHECK` is tested by any write.
+fn functions_of_expressions(database: &Arc<Database>, table: &str, privilege: &str, rest: &str) -> Vec<String> {
+    use crate::core::rql::functions;
+    if !functions::has_functions(database) {
+        return Vec::new();
+    }
+    let Some(view) = database.schema_view(table) else { return Vec::new() };
+    let schema = view.schema();
+    let checks = schema.checks.iter().filter(|c| !c.is_deleted).filter_map(|c| c.written.as_deref());
+    let computed: Vec<&str> = schema.generated.iter().filter(|g| !g.is_deleted).filter_map(|g| g.written.as_deref()).collect();
+    let mut out: Vec<String> = checks.flat_map(|text| functions::called_routines(database, text)).collect();
+    if !computed.is_empty() {
+        let assigned = (privilege == "UPDATE").then(|| assigned_columns(to_its_end(rest)));
+        let changes = |text: &str| {
+            assigned.as_ref().is_none_or(|assigned| {
+                crate::core::rql::lock_set::named_words(text).iter().any(|w| assigned.iter().any(|a| a.eq_ignore_ascii_case(&w.name)))
+            })
+        };
+        out.extend(computed.into_iter().filter(|text| changes(text)).flat_map(|text| functions::called_routines(database, text)));
+    }
+    out
+}
+
+/// The columns the `SET` list in `rest` assigns.
+fn assigned_columns(rest: &str) -> Vec<String> {
+    use crate::core::sql_scan::{after_leading_comments, split_top_level};
+    let Some(at) = crate::core::rql::join::find_keyword(rest, "SET", 0) else { return Vec::new() };
+    let mut out = Vec::new();
+    for assignment in split_top_level(&rest[at + "SET".len()..], b',') {
+        let Some((target, _)) = assignment.split_once('=') else { continue };
+        let target = after_leading_comments(target).trim().trim_start_matches('(').trim_end_matches(')');
+        out.extend(target.split(',').map(|t| object_name(t.trim())));
+    }
+    out
 }
 
 /// Whether `me` may not call a function of `taken`, the `DEFAULT`s a write
 /// leaves columns to: PostgreSQL asks EXECUTE of the role that writes, not of
 /// the one that declared the default.
 ///
-/// It asks the same for the functions of a `CHECK`, a generated column and an
-/// expression index. Here those are asked for when they are declared only.
+/// The functions of a `CHECK`, a generated column and an expression index are
+/// [`expression_refusal`]'s.
 async fn default_refusal(
     database: &Arc<Database>,
     me: &str,

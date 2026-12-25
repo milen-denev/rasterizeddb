@@ -87,3 +87,48 @@ async fn names_are_those_of_the_query_that_has_them() {
     ])
     .await;
 }
+
+/// Who writes a row calls the functions its CHECKs, generated columns and index
+/// keys call, whoever declared them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_a_check_is_called_by_who_writes_the_row() {
+    agree(&[
+        ("create function pos(a int) returns boolean language sql immutable as 'select a > 0'", &[]),
+        ("create function ten() returns int language sql stable as 'select 10'", &[]),
+        ("create function twice(a int) returns int language sql immutable as 'select a * 2'", &[]),
+        ("create function plpos(a int) returns boolean language plpgsql immutable as 'begin return a > 0; end'", &[]),
+        ("revoke execute on function pos(int), ten(), twice(int), plpos(int) from public", &[]),
+        ("create table c1(id int check (pos(id)))", &[]),
+        ("create table c2(id int, b int default ten())", &[]),
+        ("create table c3(id int, b int generated always as (twice(id)) stored)", &[]),
+        ("create table c4(id int check (plpos(id)))", &[]),
+        ("create table c5(id int)", &[]),
+        ("create index on c5((twice(id)))", &[]),
+        ("create role ro3", &[]),
+        ("grant all on c1, c2, c3, c4, c5 to ro3", &[]),
+        ("insert into c1 values (1)", &[]),
+        ("set role ro3", &[]),
+        ("insert into c1 values (1)", &["!42501"]),
+        ("update c1 set id = 2", &["!42501"]),
+        ("insert into c2 values (1)", &["!42501"]),
+        ("insert into c2 values (1, 2)", &[]),
+        ("insert into c3(id) values (1)", &["!42501"]),
+        ("insert into c4 values (1)", &["!42501"]),
+        ("insert into c5 values (1)", &["!42501"]),
+        ("select id from c1", &["1"]),
+        ("delete from c1", &[]),
+        ("insert into c1 select 5", &["!42501"]),
+        ("reset role", &[]),
+        ("grant execute on function pos(int) to ro3", &[]),
+        ("set role ro3", &[]),
+        ("insert into c1 values (1)", &[]),
+        ("insert into c1 values (-1)", &["!23514"]),
+        ("reset role", &[]),
+        ("update c3 set b = default", &[]),
+        ("update c5 set id = id", &[]),
+        ("set role ro3", &[]),
+        ("update c3 set id = 3", &[]),
+        ("reset role", &[]),
+    ])
+    .await;
+}
