@@ -306,7 +306,8 @@ pub(crate) fn constant_tests(sql: &str) -> Option<String> {
 }
 
 /// `sql` with each cast PostgreSQL has as a function, `int4(x)`, as the cast
-/// it is, `(x)::int4`. `None` where there is none.
+/// it is, `(x)::int4`. One that is an item of its own has the function's name,
+/// where a cast has its column's. `None` where there is none.
 pub(crate) fn cast_calls(sql: &str) -> Option<String> {
     use super::distinct_on::word_positions;
     use super::whole_rows::{Kind, NONE, Text, with_edits};
@@ -329,6 +330,26 @@ pub(crate) fn cast_calls(sql: &str) -> Option<String> {
     if t.is(0, "CREATE") && (t.is_any(1, &["INDEX"]) || t.is(2, "INDEX")) {
         return None;
     }
+    // The clause a comma before `i` parts something of.
+    let clause = |i: usize| {
+        let mut clause = None;
+        let mut k = if t.t[i].up == NONE { 0 } else { t.t[i].up + 1 };
+        while k < i {
+            if t.is_any(k, CLAUSES) {
+                clause = Some(k);
+            }
+            k = t.next(k);
+        }
+        clause
+    };
+    // Whether an item of a select list begins at `i`.
+    let item = |i: usize| match t.kind(i - 1) {
+        Some(Kind::Comma) => clause(i).is_some_and(|k| t.is_any(k, &["SELECT", "RETURNING"])),
+        _ => {
+            t.is_any(i - 1, &["SELECT", "RETURNING"])
+                || i > 1 && t.is_any(i - 1, &["DISTINCT", "ALL"]) && t.is(i - 2, "SELECT")
+        }
+    };
     let mut edits = Vec::new();
     for i in 1..t.t.len() {
         if !t.is_any(i, CASTS) || !t.paren(i + 1) {
@@ -339,24 +360,21 @@ pub(crate) fn cast_calls(sql: &str) -> Option<String> {
         let stands = match t.kind(i - 1) {
             Some(Kind::Word) => t.is_any(i - 1, BEFORE),
             Some(Kind::Open) => true,
-            Some(Kind::Comma) => {
-                let mut clause = None;
-                let mut k = if t.t[i].up == NONE { 0 } else { t.t[i].up + 1 };
-                while k < i {
-                    if t.is_any(k, CLAUSES) {
-                        clause = Some(k);
-                    }
-                    k = t.next(k);
-                }
-                !clause.is_some_and(|k| t.is_any(k, NO_VALUES))
-            }
+            Some(Kind::Comma) => !clause(i).is_some_and(|k| t.is_any(k, NO_VALUES)),
             Some(Kind::Star) => true,
             Some(Kind::Other) => matches!(t.text(i - 1), "=" | "<" | ">" | "+" | "-" | "/" | "%" | "|"),
             _ => false,
         };
         if one && stands {
             edits.push((t.t[i].start, t.t[i].end, String::new()));
-            edits.push((t.t[close].end, t.t[close].end, format!("::{}", t.text(i).to_ascii_lowercase())));
+            let name = t.text(i).to_ascii_lowercase();
+            let ends = match t.kind(close + 1) {
+                None | Some(Kind::Comma | Kind::Close) => true,
+                Some(Kind::Word) => t.is_any(close + 1, super::whole_rows::CLAUSES),
+                _ => t.text(close + 1) == ";",
+            };
+            let label = if ends && item(i) { format!(" AS {name}") } else { String::new() };
+            edits.push((t.t[close].end, t.t[close].end, format!("::{name}{label}")));
         }
     }
     (!edits.is_empty()).then(|| with_edits(sql, edits))
@@ -367,7 +385,9 @@ mod tests {
     #[test]
     fn a_cast_written_as_a_call_is_one() {
         for (sql, want) in [
-            ("SELECT int4(3.7), a + float8(text(a)) FROM t", Some("SELECT (3.7)::int4, a + ((a)::text)::float8 FROM t")),
+            ("SELECT int4(3.7), a + float8(text(a)) FROM t", Some("SELECT (3.7)::int4 AS int4, a + ((a)::text)::float8 FROM t")),
+            ("SELECT a, TEXT(a), int4(b) x, int8(a) + 1 FROM t ORDER BY a, int4(b)", Some("SELECT a, (a)::text AS text, (b)::int4 x, (a)::int8 + 1 FROM t ORDER BY a, (b)::int4")),
+            ("SELECT id FROM t WHERE id IN (int4(a), int4(b))", Some("SELECT id FROM t WHERE id IN ((a)::int4, (b)::int4)")),
             ("SELECT id FROM t WHERE INT4(a) = 1", Some("SELECT id FROM t WHERE (a)::int4 = 1")),
             ("INSERT INTO text (a) VALUES (1)", None),
             ("CREATE TABLE t (text text, b int4)", None),
