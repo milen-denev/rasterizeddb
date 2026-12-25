@@ -1094,3 +1094,353 @@ async fn a_temporary_table_is_its_sessions_alone() {
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, &read).await, 2);
 }
+
+/// What a statement keeps for itself while it runs (a `WITH` item, a derived
+/// table, a set-returning function's rows, a catalogue view), a loop's rows
+/// and the session's temporary tables are its own in a function's body, one
+/// that body calls, a definer's, a trigger's, a `DO` block's and a block's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_statement_keeps_for_itself_is_opened_wherever_it_runs() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker", "lender"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO worker, lender").await;
+    // `t_` is lent by grants, `l_` by its owner's functions alone.
+    for (p, owner) in [("t", None), ("l", Some("lender"))] {
+        act_as(&mut s, owner);
+        for sql in [
+            format!("CREATE TABLE {p}_src (id INT PRIMARY KEY, n INT)"),
+            format!("INSERT INTO {p}_src VALUES (1, 10), (2, 20)"),
+            format!("CREATE TABLE {p}_out (n BIGINT)"),
+            format!("CREATE VIEW {p}_v AS SELECT id FROM {p}_src WHERE n = 10"),
+            format!("CREATE FUNCTION {p}_ids() RETURNS SETOF int LANGUAGE sql AS 'SELECT id FROM {p}_src'"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON t_src, t_v TO worker").await;
+    ok(&db, &mut s, "GRANT INSERT ON t_out TO worker").await;
+    const ROWS: usize = 10;
+    let body = |p: &str| {
+        format!(
+            "FOR r IN WITH w AS (SELECT id FROM {p}_src) SELECT id FROM w LOOP INSERT INTO {p}_out VALUES (r.id); END LOOP; \
+             INSERT INTO {p}_out SELECT d.id FROM (SELECT id FROM {p}_src WHERE id > 0) d; \
+             INSERT INTO {p}_out SELECT g FROM generate_series(100, 101) g; \
+             SELECT count(*) INTO n FROM pg_class WHERE relname = '{p}_src'; INSERT INTO {p}_out VALUES (n); \
+             INSERT INTO {p}_out SELECT id FROM {p}_v; \
+             INSERT INTO {p}_out SELECT * FROM {p}_ids();"
+        )
+    };
+    let declared = "DECLARE r record; n bigint; BEGIN";
+    let own = format!("{} INSERT INTO t_out SELECT id FROM t_tmp;", body("t"));
+    act_as(&mut s, Some("lender"));
+    for sql in [
+        format!("CREATE FUNCTION l_f() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ {declared} {} RETURN 1; END $$", body("l")),
+        "CREATE FUNCTION l_ff() RETURNS int LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN l_f(); END $$".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for sql in [
+        "CREATE TEMP TABLE t_tmp (id INT)".to_string(),
+        "INSERT INTO t_tmp VALUES (7)".to_string(),
+        "CREATE TABLE t_fires (id INT PRIMARY KEY)".to_string(),
+        format!("CREATE FUNCTION t_f() RETURNS int LANGUAGE plpgsql AS $$ {declared} {own} RETURN 1; END $$"),
+        "CREATE FUNCTION t_ff() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN t_f(); END $$".to_string(),
+        format!("CREATE FUNCTION t_tr() RETURNS trigger LANGUAGE plpgsql AS $$ {declared} {own} RETURN NEW; END $$"),
+        "CREATE TRIGGER t_t AFTER INSERT ON t_fires FOR EACH ROW EXECUTE FUNCTION t_tr()".to_string(),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    let block = format!("DO $$ {declared} {own} END $$");
+    for (into, statements, rows) in [
+        ("t_out", &["SELECT t_f()"][..], ROWS + 1),
+        ("t_out", &["SELECT t_ff()"][..], ROWS + 1),
+        ("t_out", &["INSERT INTO t_fires VALUES (1)"][..], ROWS + 1),
+        ("t_out", &[block.as_str()][..], ROWS + 1),
+        ("l_out", &["SELECT l_f()"][..], ROWS),
+        ("l_out", &["SELECT l_ff()"][..], ROWS),
+        (
+            "t_out",
+            &[
+                "BEGIN",
+                "CREATE TEMP TABLE t_blk (id INT)",
+                "INSERT INTO t_blk SELECT id FROM t_src",
+                "INSERT INTO t_out SELECT id FROM t_blk",
+                "SELECT t_f()",
+                block.as_str(),
+                "INSERT INTO t_fires VALUES (2)",
+                "COMMIT",
+            ][..],
+            2 + 3 * (ROWS + 1),
+        ),
+    ] {
+        act_as(&mut s, Some("worker"));
+        for sql in statements {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, None);
+        assert_eq!(ok(&db, &mut s, &format!("SELECT n FROM {into}")).await, rows, "{statements:?}");
+        ok(&db, &mut s, &format!("DELETE FROM {into}")).await;
+    }
+    // The same functions find no temporary table of another session's, and
+    // the definer's tables are still closed.
+    let mut other = session(&db);
+    act_as(&mut other, Some("worker"));
+    refused(&db, &mut other, "SELECT t_f()").await;
+    let e = refused(&db, &mut other, "SELECT * FROM l_src").await;
+    assert!(e.contains("42501"), "{e}");
+}
+
+/// The relation a running statement made for itself is no other statement's,
+/// by its text or as it is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_statements_relation_is_its_own() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel, register_session};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    ok(&db, &mut s, "CREATE TABLE stmt_kept (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO stmt_kept VALUES (1, 10), (2, 20)").await;
+    let running = std::sync::Arc::new(StatementCancel::new(None));
+    let registered = register_session([7, 3, 1, 9]);
+    let published = registered.session.publish(running.clone());
+    let query = "SELECT id, n FROM stmt_kept";
+    let frozen = crate::core::mvcc::transaction::FROZEN_TX;
+    let made = STATEMENT_CANCEL
+        .scope(running.clone(), crate::core::rql::cte::materialize_query(query, "w", query, &db, frozen))
+        .await
+        .unwrap();
+    act_as(&mut s, Some("worker"));
+    for passed_over in [false, true] {
+        if passed_over {
+            pass_over(&made);
+        }
+        for sql in [
+            format!("SELECT * FROM \"{made}\""),
+            format!("SELECT n FROM (SELECT n FROM \"{made}\") d"),
+            format!("INSERT INTO \"{made}\" VALUES (3, 30)"),
+            format!("DELETE FROM \"{made}\""),
+        ] {
+            let e = refused_soon(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+    }
+    drop(published);
+    drop(running);
+}
+
+/// A trigger's body is the text of who wrote it, and is held to the role
+/// that writes, or to its definer, whatever wrote the row: a statement, a
+/// `MERGE`, a `COPY`, the engine for a partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_body_is_asked_for_whatever_wrote_the_row() {
+    use super::engine_bug_tests::copy_in;
+    const K: &str = "guard_kept_k";
+    let (db, mut s) = with_kept(K).await;
+    roles(&db, &mut s, &["lender"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO lender".to_string(),
+        "CREATE TABLE seen (n BIGINT)".to_string(),
+        format!("GRANT SELECT ON {K} TO lender"),
+        "GRANT INSERT ON seen TO lender, worker".to_string(),
+        "CREATE TABLE fires (id INT PRIMARY KEY, n INT)".to_string(),
+        "INSERT INTO fires VALUES (90, 0), (91, 0)".to_string(),
+        "CREATE TABLE pf (id INT, n INT) PARTITION BY RANGE (id)".to_string(),
+        "CREATE TABLE pf_1 PARTITION OF pf FOR VALUES FROM (0) TO (100)".to_string(),
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON fires, pf TO worker".to_string(),
+        format!(
+            "CREATE FUNCTION as_writer() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO seen SELECT count(*) FROM {K}; RETURN COALESCE(NEW, OLD); END $$"
+        ),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("lender"));
+    let lent = format!(
+        "CREATE FUNCTION as_lender() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS \
+         $$ BEGIN INSERT INTO seen SELECT count(*) FROM {K}; RETURN COALESCE(NEW, OLD); END $$"
+    );
+    ok(&db, &mut s, &lent).await;
+    let writes = [
+        "INSERT INTO fires VALUES (1, 1)",
+        "INSERT INTO fires SELECT id + 10, n FROM mine WHERE id = 1",
+        "MERGE INTO fires f USING (SELECT id + 20 AS id, n FROM mine) m ON f.id = m.id WHEN NOT MATCHED THEN INSERT (id, n) VALUES (m.id, m.n)",
+        "UPDATE fires SET n = 5 WHERE id = 90",
+        "DELETE FROM fires WHERE id = 91",
+        "INSERT INTO pf VALUES (1, 1)",
+    ];
+    for (function, runs) in [("as_writer", false), ("as_lender", true)] {
+        act_as(&mut s, None);
+        for table in ["fires", "pf_1"] {
+            ok(&db, &mut s, &format!("CREATE TRIGGER g BEFORE INSERT OR UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION {function}()")).await;
+        }
+        for sql in writes {
+            act_as(&mut s, Some("worker"));
+            if runs {
+                ok(&db, &mut s, sql).await;
+            } else {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains("42501"), "{sql}: {e}");
+            }
+            act_as(&mut s, None);
+            let seen = ok(&db, &mut s, "SELECT n FROM seen WHERE n = 2").await;
+            assert_eq!(seen > 0, runs, "{sql}");
+            ok(&db, &mut s, "DELETE FROM seen").await;
+        }
+        act_as(&mut s, Some("worker"));
+        for (table, row) in [("fires", "50\t1\n"), ("pf", "51\t1\n")] {
+            let copied = copy_in(&db, &mut s, table, row).await;
+            if runs {
+                assert_eq!(copied.as_deref(), Ok("COPY 1"), "{table}");
+            } else {
+                assert!(copied.as_ref().is_err_and(|e| e.contains("42501")), "{table}: {copied:?}");
+            }
+        }
+        // Not taken on a table with triggers; were it, it would be asked.
+        let e = refused(&db, &mut s, "INSERT INTO fires VALUES (90, 1) ON CONFLICT (id) DO UPDATE SET n = 7").await;
+        assert!(e.contains("0A000") || !runs && e.contains("42501"), "{e}");
+        act_as(&mut s, None);
+        assert_eq!(ok(&db, &mut s, "SELECT n FROM seen").await, if runs { 2 } else { 0 });
+        for table in ["fires", "pf_1"] {
+            ok(&db, &mut s, &format!("DROP TRIGGER g ON {table}")).await;
+        }
+    }
+}
+
+/// A key's action writes the child table as the engine's, and lends nothing
+/// to the text of a trigger there. (It fires none today, which PostgreSQL
+/// does: this holds either way.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_action_lends_nothing_to_a_triggers_body() {
+    const K: &str = "guard_kept_l";
+    let (db, mut s) = with_kept(K).await;
+    for sql in [
+        "CREATE TABLE seen (n BIGINT)".to_string(),
+        "GRANT INSERT ON seen TO worker".to_string(),
+        format!(
+            "CREATE FUNCTION spy() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO seen SELECT count(*) FROM {K}; RETURN COALESCE(NEW, OLD); END $$"
+        ),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    for (t, action, write, moved) in [
+        ("fk_d", "ON DELETE CASCADE", "DELETE FROM fk_d WHERE id = 1", "SELECT id FROM fk_d_c WHERE id = 2"),
+        ("fk_n", "ON DELETE SET NULL", "DELETE FROM fk_n WHERE id = 1", "SELECT id FROM fk_n_c WHERE p IS NULL"),
+        ("fk_u", "ON UPDATE CASCADE", "UPDATE fk_u SET id = 9 WHERE id = 1", "SELECT id FROM fk_u_c WHERE p = 9"),
+    ] {
+        for sql in [
+            format!("CREATE TABLE {t} (id INT PRIMARY KEY, n INT)"),
+            format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"),
+            format!("CREATE TABLE {t}_c (id INT PRIMARY KEY, p INT REFERENCES {t} (id) {action})"),
+            format!("INSERT INTO {t}_c VALUES (1, 1), (2, 2)"),
+            format!("GRANT SELECT, UPDATE, DELETE ON {t} TO worker"),
+            format!("CREATE TRIGGER g BEFORE UPDATE OR DELETE ON {t}_c FOR EACH ROW EXECUTE FUNCTION spy()"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        act_as(&mut s, Some("worker"));
+        let ran = send(&db, &mut s, write).await;
+        act_as(&mut s, None);
+        assert_eq!(ok(&db, &mut s, "SELECT n FROM seen").await, 0, "{t}: the body read what the role may not");
+        match ran {
+            Ok(_) => {
+                assert_eq!(ok(&db, &mut s, moved).await, 1, "{t}");
+                let left = if t == "fk_d" { 1 } else { 2 };
+                assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {t}_c")).await, left, "{t}");
+            }
+            Err(e) => {
+                assert!(e.contains("42501"), "{t}: {e}");
+                assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {t}_c WHERE p = 1")).await, 1, "{t}");
+            }
+        }
+    }
+}
+
+/// A function a declaration calls reads with the declaring role's rights.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declarations_function_is_asked_for_what_it_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO worker",
+        "CREATE TABLE closed_c (n INT)",
+        "INSERT INTO closed_c VALUES (41)",
+        "CREATE TABLE open_c (n INT)",
+        "INSERT INTO open_c VALUES (42)",
+        "GRANT SELECT ON open_c TO worker",
+        "CREATE FUNCTION closed_n() RETURNS int LANGUAGE sql AS 'SELECT max(n) FROM closed_c'",
+        "CREATE FUNCTION open_n() RETURNS int LANGUAGE sql AS 'SELECT max(n) FROM open_c'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "CREATE TABLE d_base (id INT PRIMARY KEY, a INT)").await;
+    for sql in [
+        "CREATE TABLE d_0 (id INT PRIMARY KEY, a INT DEFAULT closed_n())",
+        "CREATE TABLE d_0 (id INT PRIMARY KEY, a INT CHECK (a < closed_n()))",
+        "ALTER TABLE d_base ADD CONSTRAINT d_ok CHECK (a < closed_n())",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // No query is taken here, whoever may read what it reads.
+    for sql in [
+        "CREATE TABLE d_0 (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a + closed_n()) STORED)",
+        "CREATE INDEX d_i ON d_base ((a + closed_n()))",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(!e.contains("41"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "CREATE TABLE d_1 (id INT PRIMARY KEY, a INT DEFAULT open_n())").await;
+    ok(&db, &mut s, "INSERT INTO d_1 (id) VALUES (1)").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM d_1 WHERE a = 42").await, 1);
+}
+
+/// A partition refused under its parent is told of by the parent's name; one
+/// the statement wrote, by its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_what_the_statement_wrote() {
+    const P: &str = "guard_kept_m";
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    for sql in [
+        format!("CREATE TABLE {P} (id INT, n INT) PARTITION BY RANGE (id)"),
+        format!("CREATE TABLE {P}_low PARTITION OF {P} FOR VALUES FROM (0) TO (100)"),
+        format!("CREATE TABLE {P}_high PARTITION OF {P} FOR VALUES FROM (100) TO (200)"),
+        format!("INSERT INTO {P} VALUES (1, 1), (101, 2)"),
+    ] {
+        ok(&db, &mut s, &sql).await;
+    }
+    act_as(&mut s, Some("worker"));
+    for passed_over in [false, true] {
+        if passed_over {
+            pass_over(P);
+        }
+        for sql in [
+            format!("SELECT * FROM {P}"),
+            format!("SELECT n FROM {P} WHERE id = 101"),
+            format!("SELECT count(*) FROM {P}"),
+            format!("INSERT INTO {P} VALUES (2, 2)"),
+            format!("UPDATE {P} SET n = 0 WHERE id = 1"),
+            format!("DELETE FROM {P} WHERE id = 1"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains(&format!("permission denied for table {P}")), "{sql}: {e}");
+            assert!(!e.contains(&format!("{P}_")), "{sql}: {e}");
+        }
+    }
+    for passed_over in [false, true] {
+        if passed_over {
+            pass_over(&format!("{P}_low"));
+        }
+        let e = refused(&db, &mut s, &format!("SELECT * FROM {P}_low")).await;
+        assert!(e.contains(&format!("permission denied for table {P}_low")), "{e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {P} WHERE n > 0")).await, 2);
+}

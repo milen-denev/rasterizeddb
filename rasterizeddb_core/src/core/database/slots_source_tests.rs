@@ -762,7 +762,9 @@ const FINDS: &[(&str, &str, usize)] = &[
 ];
 
 /// Where the pgwire front end hands the executor something to run, by the
-/// entry's name. All but the last two are inside `rights::held`.
+/// entry's name, COPY's lane (`copy/bulk.rs`) with it. Each is inside
+/// `rights::held` but those at the end, which say why: with no scope an open
+/// is not asked about, and nothing says so as it runs (`rights::OPENS`).
 const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("execute_in_txn", "pgwire.rs", "execute_prepared", 1),
     ("execute_in_txn", "pgwire.rs", "run_learned_write", 1),
@@ -776,12 +778,90 @@ const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("materialize_derived", "pgwire.rs", "execute_single_statement_unscoped", 1),
     ("substitute_in_subqueries", "pgwire.rs", "execute_single_statement_inner", 1),
     ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    // The locks of a statement that runs in parts, taken ahead of them.
+    ("lock_statement_set", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    // The rows of a COPY, or of an INSERT … SELECT into a columnar table
+    // (`load` holds it).
+    ("relation_for", "pgwire/copy/bulk.rs", "write", 1),
+    // The rows moved as a columnar table is read, and the files behind a
+    // column file's COPY and partition commands: after the statement's own
+    // check, outside any scope.
+    ("relation_for", "pgwire/declared_partition_statements/analytics.rs", "move_waiting", 1),
+    ("relation_for", "pgwire/declared_partition_statements/crdb.rs", "plain", 1),
+    // A statement's `WITH` items (held), and the catalogue views it names,
+    // which the engine builds.
+    ("materialize", "pgwire.rs", "execute_single_statement_unscoped", 2),
+    ("materialize", "pgwire.rs", "describe_resolved", 2),
+    // A session's temporary tables, emptied and dropped as it or its block
+    // ends. (`pgwire.rs` has a function of its own called so.)
+    ("run_statement", "pgwire/native_session.rs", "drop", 1),
+    ("run_statement", "pgwire/temp_tables.rs", "drop_where", 1),
+    ("run_statement", "pgwire/temp_tables.rs", "end_of_transaction", 1),
+    ("run_statement", "pgwire.rs", "execute_recorded_inner", 3),
+    ("run_statement", "pgwire.rs", "run_statement", 1),
     // Describes a statement (`describe_versioned` holds it), and sends none
     // of its rows.
     ("substitute_in_subqueries", "pgwire.rs", "describe_query", 1),
     // A block's drops, asked about when they were issued (`block_drop_defer`).
     ("execute_in_txn", "pgwire.rs", "run_deferred_drops", 1),
 ];
+
+/// What pgwire calls by none of its files: an open of its own is one of
+/// [`HAND_OVERS`]' `relation_for`.
+const NOT_IN_PGWIRE: &[&str] = &["table_for", "tables_for", "lock_names", "try_run", "matching_rows"];
+
+/// The same for the native front end, all of it in `core/database/mod.rs`:
+/// `run_native_query_in` holds the two ways a statement is run, and what is
+/// below runs inside that. (`run_native_query_for_tests` is the tests'.)
+const NATIVE_HAND_OVERS: &[(&str, &str, &str, usize)] = &[
+    ("run_native_query_in", MOD, "process_native_request_plain", 3),
+    ("run_native_query_in", MOD, "run_native_query_in", 1),
+    ("run_native_query_learning", MOD, "run_native_query_in", 1),
+    ("run_native_query_learning", MOD, "run_native_query_learning", 1),
+    ("run_native_query", MOD, "run_native_query_in", 1),
+    ("run_native_query", MOD, "run_native_query_learning", 3),
+    ("run_native_query", MOD, "run_native_query", 1),
+    ("run_native_query", MOD, "run_native_query_for_tests", 1),
+    ("run_native_with_catalog", MOD, "run_native_query_body", 3),
+    ("run_native_with_catalog", MOD, "run_native_materialized", 1),
+    ("run_native_with_catalog", MOD, "run_native_with_catalog", 1),
+    ("run_native_statement", MOD, "run_native_with_catalog", 2),
+    ("run_native_statement", MOD, "run_native_statement", 1),
+    ("execute_as", MOD, "run_native_learned", 1),
+    ("execute_as", MOD, "run_native_statement", 1),
+    // Its import.
+    ("execute_as", MOD, "<items>", 1),
+];
+
+/// Every caller, in any file, of the columnar engine's ways in: pgwire's is
+/// held, and the executor's runs inside what was handed to it.
+const COLUMNAR_HAND_OVERS: &[(&str, &str, &str, usize)] = &[
+    ("try_run_described", "core/columnar/exec/mod.rs", "try_run_described", 1),
+    ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("try_run", "core/columnar/exec/mod.rs", "try_run", 1),
+    ("try_run", EXEC, "execute_with_need_inner", 1),
+];
+
+/// How many times `module::name(` is called in `tokens`, any depth.
+fn path_calls(tokens: TokenStream, module: &str, name: &str) -> usize {
+    let flat: Vec<TokenTree> = tokens.into_iter().collect();
+    let here = flat
+        .windows(5)
+        .filter(|w| {
+            matches!((&w[0], &w[1], &w[2], &w[3], &w[4]),
+                (TokenTree::Ident(m), TokenTree::Punct(a), TokenTree::Punct(b), TokenTree::Ident(n), TokenTree::Group(g))
+                    if m == module && a.as_char() == ':' && b.as_char() == ':' && n == name
+                        && g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        })
+        .count();
+    here + flat
+        .iter()
+        .map(|t| match t {
+            TokenTree::Group(g) => path_calls(g.stream(), module, name),
+            _ => 0,
+        })
+        .sum::<usize>()
+}
 
 /// `name`'s callers outside test files, `(file, fn, count)`, sorted.
 fn callers(name: &str, within: &str) -> Vec<(String, String, usize)> {
@@ -810,9 +890,28 @@ fn every_way_past_the_rights_of_an_open_is_listed() {
     assert_eq!(callers("engine_step", ""), owned(ENGINE_STEPS), "a step of the engine's own is asked for no right: say here why it needs none");
     assert_eq!(callers("relation_for_check", ""), owned(UNASKED_LOOKUPS), "relation_for_check asks for no right: use relation_for");
     assert_eq!(callers("finding_rows_of", ""), owned(FINDS), "a query that reads by the right to write: only one that finds the write's own rows");
-    let entries: std::collections::BTreeSet<&str> = HAND_OVERS.iter().map(|(entry, ..)| *entry).collect();
-    for entry in entries {
-        let listed: Vec<(&str, &str, usize)> = HAND_OVERS.iter().filter(|(e, ..)| *e == entry).map(|(_, r, f, n)| (*r, *f, *n)).collect();
-        assert_eq!(callers(entry, "pgwire"), owned(&listed), "{entry}: hand it over inside `rights::held`, and list it here");
+    for (list, within) in [(HAND_OVERS, "pgwire"), (NATIVE_HAND_OVERS, MOD), (COLUMNAR_HAND_OVERS, "")] {
+        let entries: std::collections::BTreeSet<&str> = list.iter().map(|(entry, ..)| *entry).collect();
+        for entry in entries {
+            let listed: Vec<(&str, &str, usize)> = list.iter().filter(|(e, ..)| *e == entry).map(|(_, r, f, n)| (*r, *f, *n)).collect();
+            assert_eq!(callers(entry, within), owned(&listed), "{entry}: hand it over inside `rights::held`, and list it here");
+        }
     }
+    for entry in NOT_IN_PGWIRE {
+        let found = callers(entry, "pgwire");
+        assert!(found.is_empty(), "{entry}, {found:?}: hand it over inside `rights::held`, and list it with the others");
+    }
+    // `executor::execute` has too common a name to be told by it alone.
+    let mut executes = Vec::new();
+    for (rel, text) in sources() {
+        if is_test_file(&rel) || !(rel.starts_with("pgwire") || rel == MOD) || !text.contains("execute(") {
+            continue;
+        }
+        let n = path_calls(engine_tokens(&parse(&rel, &text)), "executor", "execute");
+        if n > 0 {
+            executes.push((rel, n));
+        }
+    }
+    // An autocommit statement of the text path, held.
+    assert_eq!(executes, [("pgwire.rs".to_string(), 1)], "executor::execute: hand it over inside `rights::held`");
 }
