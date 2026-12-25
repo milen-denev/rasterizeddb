@@ -787,13 +787,16 @@ impl Ctx<'_, '_> {
                 let mut levels = outers.to_vec();
                 levels.push(before);
                 self.query(inner_at, inner_at + inner.len(), &levels, true);
-                self.name_outer_items(inner, inner_at, &levels);
+                self.name_outer_items(inner, inner_at, &levels, &[]);
             } else {
                 self.query(inner_at, inner_at + inner.len(), outers, false);
-                // (`UNION ALL (SELECT id UNION SELECT 3)`, a derived table by now.)
-                self.name_outer_items(inner, inner_at, outers);
             }
             let names = self.output_of(inner_at, inner_at + inner.len(), outers);
+            // (`UNION ALL (SELECT id UNION SELECT 3)`, a derived table by now.)
+            if !lateral && let Some(names) = &names {
+                let twice: Vec<String> = (1..names.len()).filter(|&i| names[..i].contains(&names[i])).map(|i| names[i].clone()).collect();
+                self.name_outer_items(inner, inner_at, outers, &twice);
+            }
             (names, &text[close + 1..])
         } else {
             // A name, `schema.name`, quoted or not; a call is a function.
@@ -877,8 +880,10 @@ impl Ctx<'_, '_> {
     /// Names each item of a derived table's select list that is an outer
     /// column and nothing else (`(SELECT bs.v)`, and `(SELECT v)` as it was
     /// just qualified) by an alias: the column's value is put in its place
-    /// before the body runs, and `l.v` was then no column of `l`.
-    fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope]) {
+    /// before the body runs, and `l.v` was then no column of `l`. Not by a
+    /// name in `twice`: a relation cannot have two columns of one name, and
+    /// `(SELECT cu.id, o.id, o.total …) q` may be read for `q.total` alone.
+    fn name_outer_items(&mut self, inner: &str, inner_at: usize, levels: &[&Scope], twice: &[String]) {
         crate::core::stack_limit::must();
         if levels.is_empty() {
             return;
@@ -889,7 +894,7 @@ impl Ctx<'_, '_> {
                 && starts_word(&inner[a..b], "SELECT")
                 && inner[a..b].starts_with(['S', 's'])
             {
-                self.name_outer_items(&inner[a..b], inner_at + a, levels);
+                self.name_outer_items(&inner[a..b], inner_at + a, levels, twice);
             }
             return;
         }
@@ -935,7 +940,9 @@ impl Ctx<'_, '_> {
             // (A write's list is read twice.)
             if outer && !self.edits.iter().any(|(s, e, _)| (*s, *e) == (end, end)) {
                 let name = item.split_once('.').map_or(item, |(_, column)| column);
-                self.edits.push((end, end, format!(" AS {name}")));
+                if !twice.contains(&folded(name)) {
+                    self.edits.push((end, end, format!(" AS {name}")));
+                }
             }
         }
     }
@@ -1402,6 +1409,9 @@ mod tests {
             "SELECT 1 FROM cu, LATERAL (SELECT total AS id FROM ord ORDER BY id LIMIT 1) l",
             "SELECT 1 FROM cu, LATERAL (SELECT total::int id FROM ord) l",
             "SELECT 1 FROM cu, LATERAL (SELECT CASE WHEN total > 1 THEN 2 END id FROM ord) l",
+            // Another item of a derived table has the name.
+            "SELECT (SELECT sum(q.total) FROM (SELECT cu.id, o.oid AS id, o.total FROM ord o) q) FROM cu",
+            "SELECT (SELECT sum(q.total) FROM (SELECT cu.name, o.* FROM ord o) q) FROM cu",
         ] {
             assert_eq!(run(kept), None, "{kept}");
         }
