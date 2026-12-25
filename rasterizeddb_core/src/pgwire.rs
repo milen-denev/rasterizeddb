@@ -3400,7 +3400,11 @@ where
                 };
                 let query = read_cstring(&payload);
                 state.system_statement = std::mem::take(&mut state.system_next);
-                let handled = handle_simple_query(database, state, stream, query).await;
+                let asked = state.system_statement.then(|| crate::core::rql::routine_rights::read_front_end(query)).flatten();
+                let handled = match asked {
+                    Some((asked, key)) => Box::pin(routine_statements::answer_front_end(database, state, stream, asked, &key)).await,
+                    None => handle_simple_query(database, state, stream, query).await,
+                };
                 state.system_statement = false;
                 handled?;
                 state.copy_in_ran = false;

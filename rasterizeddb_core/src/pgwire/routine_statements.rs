@@ -4,6 +4,75 @@
 use super::*;
 use crate::core::rql::functions::{self, RoutineKind, RoutineStatement};
 
+/// What a front end asks of a procedure of its own (`routine_rights::
+/// front_end`), answered as the statement it is sent as.
+pub(super) async fn answer_front_end<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    asked: crate::core::rql::routine_rights::FrontEnd,
+    key: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match front_end_answer(database, state, asked, key).await {
+        Ok(()) => send_command_complete(stream, "RDB ROUTINE").await?,
+        Err((code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
+            state.error_in_batch = false;
+        }
+    }
+    let status = state.ready_status();
+    send_ready_for_query(stream, status).await
+}
+
+async fn front_end_answer(
+    database: &Arc<Database>,
+    state: &SessionState,
+    asked: crate::core::rql::routine_rights::FrontEnd,
+    key: &str,
+) -> Result<(), (&'static str, String)> {
+    use crate::core::rql::privileges::{self, AclRow};
+    use crate::core::rql::routine_rights::{FrontEnd, may_change_front_ends};
+    let tx = state.current_tx();
+    let me = state.principal.name.as_str();
+    let rows_of_it = format!("relation = {}", crate::auth::quote(key));
+    match asked {
+        FrontEnd::Make | FrontEnd::Change => {
+            if state.principal.may_administer() {
+                return Ok(());
+            }
+            let rows = privileges::load_shared(database, tx)
+                .await
+                .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+            if asked == FrontEnd::Make {
+                return match privileges::may_create(&rows, me) {
+                    true => Ok(()),
+                    false => Err(("42501", "permission denied for schema public".to_string())),
+                };
+            }
+            match may_change_front_ends(&rows, me, key) {
+                true => Ok(()),
+                false => Err(("42501", format!("must be owner of procedure {}", key.splitn(3, ':').last().unwrap_or(key)))),
+            }
+        }
+        FrontEnd::Own => {
+            // (An earlier release drops one and leaves its owner.)
+            privileges::delete_where(database, &rows_of_it, tx).await.map_err(|e| ("XX000", e))?;
+            let owner = AclRow {
+                relation: key.to_string(),
+                grantee: me.to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: me.to_string(),
+                grantable: false,
+            };
+            privileges::put(database, &owner, tx).await.map_err(|e| ("XX000", e))
+        }
+        FrontEnd::Forget => privileges::delete_where(database, &rows_of_it, tx).await.map_err(|e| ("XX000", e)),
+    }
+}
+
 pub(super) async fn handle_routine_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,

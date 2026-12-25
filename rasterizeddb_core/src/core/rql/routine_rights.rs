@@ -310,3 +310,78 @@ pub fn by_name(rows: &[AclRow]) -> std::borrow::Cow<'_, [AclRow]> {
     }
     std::borrow::Cow::Owned(out)
 }
+
+/// What a front end that keeps its own procedures (`__rdb_routines`, which
+/// has no owner) asks its session, before and after it writes one. The session
+/// knows the role and reads and writes the rights in its transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrontEnd {
+    /// May the role make one?
+    Make,
+    /// May it replace or drop this one?
+    Change,
+    /// It made this one.
+    Own,
+    /// This one is gone.
+    Forget,
+}
+
+const FRONT_END: &str = "RDB ROUTINE ";
+
+/// The key of a front end's procedure, by the `dialect` it is kept under.
+pub(crate) fn front_end_key(dialect: &str, name: &str) -> String {
+    format!("@routine:{dialect}:{name}")
+}
+
+/// `asked` of procedure `name`, as the front end sends it: a statement of its
+/// own (`PgBridge::system_query`), which none of a client's is.
+pub(crate) fn front_end(asked: FrontEnd, dialect: &str, name: &str) -> String {
+    let name: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{FRONT_END}{asked:?} {dialect} {name}")
+}
+
+/// What [`front_end`] wrote: what is asked, and the procedure's key.
+pub(crate) fn read_front_end(statement: &str) -> Option<(FrontEnd, String)> {
+    let mut words = statement.strip_prefix(FRONT_END)?.split(' ');
+    let (asked, dialect, name) = (words.next()?, words.next()?, words.next()?);
+    let asked = [FrontEnd::Make, FrontEnd::Change, FrontEnd::Own, FrontEnd::Forget]
+        .into_iter()
+        .find(|a| format!("{a:?}") == asked)?;
+    let bytes: Option<Vec<u8>> =
+        (0..name.len()).step_by(2).map(|i| u8::from_str_radix(name.get(i..i + 2)?, 16).ok()).collect();
+    Some((asked, front_end_key(dialect, &String::from_utf8(bytes?).ok()?)))
+}
+
+/// Whether `role` may replace or drop the front end's procedure of `key`: its
+/// owner, and for one that has none (made before 1.2.10) the database's.
+pub(crate) fn may_change_front_ends(rows: &[AclRow], role: &str, key: &str) -> bool {
+    match privileges::owner_of(rows, key) {
+        Some(_) => privileges::owns(rows, role, key),
+        None => privileges::owns(rows, role, privileges::DATABASE_KEY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_front_ends_procedure_is_its_owners_or_the_databases() {
+        assert_eq!(
+            read_front_end(&front_end(FrontEnd::Change, "mysql", "o'd d;")),
+            Some((FrontEnd::Change, "@routine:mysql:o'd d;".to_string()))
+        );
+        assert_eq!(read_front_end("SELECT 1"), None);
+        let owner = |relation: &str, grantee: &str| AclRow {
+            relation: relation.into(),
+            grantee: grantee.into(),
+            privilege: "OWNER".into(),
+            grantor: grantee.into(),
+            grantable: false,
+        };
+        let rows = [owner(privileges::DATABASE_KEY, "dba"), owner("@routine:mysql:p", "ann")];
+        assert!(may_change_front_ends(&rows, "ann", "@routine:mysql:p"));
+        assert!(!may_change_front_ends(&rows, "dba", "@routine:mysql:p") && !may_change_front_ends(&rows, "eve", "@routine:mysql:p"));
+        assert!(may_change_front_ends(&rows, "dba", "@routine:tsql:p") && !may_change_front_ends(&rows, "ann", "@routine:tsql:p"));
+    }
+}
