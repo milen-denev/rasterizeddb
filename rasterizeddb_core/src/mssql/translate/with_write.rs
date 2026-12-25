@@ -209,10 +209,21 @@ pub(super) fn old_hint(tokens: &[Token], at: usize) -> bool {
     false
 }
 
-/// Where `tokens` read a relation by a name standing alone: in a FROM list,
-/// after JOIN and APPLY, and as the USING of a `merge`, at any depth. A
-/// name with a schema is a table's, never a CTE's.
+/// Where `tokens` read a relation by a name standing alone. A name with a
+/// schema is a table's, never a CTE's.
 fn relation_places(tokens: &[Token], merge: bool) -> Vec<usize> {
+    let mut places = relation_starts(tokens, merge);
+    places.retain(|&k| {
+        !tokens.get(k + 1).is_some_and(|n| n.is_op("."))
+            && (!tokens.get(k + 1).is_some_and(|n| n.is_op("(")) || old_hint(tokens, k + 1))
+    });
+    places
+}
+
+/// Where the name of a relation or a function `tokens` read starts: in a
+/// FROM list, after JOIN and APPLY, and as the USING of a `merge`, at any
+/// depth.
+pub(super) fn relation_starts(tokens: &[Token], merge: bool) -> Vec<usize> {
     struct Level {
         /// A query's own level, where FROM begins its relations: not a
         /// call's (`TRIM('x' FROM y)`).
@@ -254,9 +265,7 @@ fn relation_places(tokens: &[Token], merge: bool) -> Vec<usize> {
             if t.is_word("VALUES") {
                 level.list = false;
             }
-            let alone = !tokens.get(k + 1).is_some_and(|n| n.is_op("."))
-                && (!tokens.get(k + 1).is_some_and(|n| n.is_op("(")) || old_hint(tokens, k + 1));
-            if t.ident().is_some() && alone && !is_clause_word(t) {
+            if t.ident().is_some() && !is_clause_word(t) {
                 out.push(k);
             }
             continue;

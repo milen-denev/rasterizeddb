@@ -306,7 +306,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 
 | T-SQL | Sent as |
 |---|---|
-| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.` |
+| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database or server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
 | `CROSS APPLY (…) t`, `OUTER APPLY (…) t` | `CROSS JOIN LATERAL`, `LEFT JOIN LATERAL … ON true` |
 | `TOP (n)`, `OFFSET … FETCH` | `LIMIT … OFFSET …`; `UPDATE/DELETE TOP` by primary key |
 | `a + b` with a string side | `\|\|` |

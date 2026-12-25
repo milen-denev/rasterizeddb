@@ -6073,6 +6073,97 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     Some((name.to_lowercase(), j + 1))
 }
 
+/// Refuses a write that names a table of another database (`db.dbo.t`,
+/// `db..t`) or server, as what it writes or what it reads: names are cut to
+/// their last part ([`table_name_at`]), and this database's table of that
+/// name was written. `DROP TABLE` and `ALTER TABLE` too.
+pub(crate) fn refuse_other_database(tokens: &[Token], env: &dyn Env) -> Result<(), TsqlError> {
+    let dot = |k: usize| tokens.get(k).is_some_and(|t| t.is_op("."));
+    // No name of three parts.
+    if !(1..tokens.len()).any(|k| dot(k) && (dot(k + 1) || dot(k + 2))) {
+        return Ok(());
+    }
+    let at = with_write::spans(tokens).map_or(0, |s| s.main);
+    let head = tokens.get(at).and_then(|t| t.upper()).unwrap_or_default();
+    let mut targets = Vec::new();
+    let mut sources = Vec::new();
+    match head.as_str() {
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" => {
+            let mut k = at + 1;
+            if kw(tokens, k, "TOP") {
+                let count = tokens.get(k + 1).is_some_and(|t| t.is_op("("));
+                k = count.then(|| matching_paren(tokens, k + 1)).flatten().map_or(k + 2, |close| close + 1);
+                k += usize::from(kw(tokens, k, "PERCENT"));
+            }
+            while ["INTO", "FROM", "TABLE", "BULK"].iter().any(|w| kw(tokens, k, w)) {
+                k += 1;
+            }
+            targets.push(k);
+            sources = with_write::relation_starts(tokens, head == "MERGE");
+        }
+        "SELECT" => {
+            let Some(into) = find_top(tokens, at + 1, &["INTO"]) else { return Ok(()) };
+            targets.push(into + 1);
+            sources = with_write::relation_starts(tokens, false);
+        }
+        "DROP" | "ALTER" if kw(tokens, 1, "TABLE") || head == "DROP" && kw(tokens, 1, "VIEW") => {
+            targets.push(if kw(tokens, 2, "IF") { 4 } else { 2 });
+            if head == "DROP" {
+                targets.extend((2..tokens.len()).filter(|&k| tokens[k].is_op(",")).map(|k| k + 1));
+            }
+        }
+        _ => return Ok(()),
+    }
+    let fold = |name: &str| super::lex::decode_dots(name).to_lowercase();
+    // As USE reads a name: the system databases are the default one.
+    let resolved = |name: &str| {
+        let name = fold(name);
+        match SYSTEM_DATABASES.iter().any(|(system, _)| *system == name) {
+            true => fold(&env.default_database().unwrap_or_else(|| env.database_name().to_string())),
+            false => name,
+        }
+    };
+    let own = resolved(env.database_name());
+    for (k, written) in targets.into_iter().map(|k| (k, true)).chain(sources.into_iter().map(|k| (k, false))) {
+        let Some(first) = tokens.get(k).and_then(|t| t.ident()) else { continue };
+        let mut parts = vec![first];
+        let mut end = k + 1;
+        while dot(end) {
+            // Empty in `db..t`.
+            let part = tokens.get(end + 1).and_then(|t| t.ident());
+            end += 1 + usize::from(part.is_some());
+            parts.push(part.unwrap_or_default());
+        }
+        let [.., database, schema, name] = parts[..] else { continue };
+        // `t.c.nodes(…)`: a function's rows, no table's.
+        let called = tokens.get(end).is_some_and(|t| t.is_op("(")) && !with_write::old_hint(tokens, end);
+        // The catalogue's views are read of this database whatever is named,
+        // and a #table is of no database.
+        let catalogue = schema.eq_ignore_ascii_case("sys")
+            || schema.eq_ignore_ascii_case("information_schema")
+            || ["sysobjects", "sysindexes", "sysprocesses"].iter().any(|v| name.eq_ignore_ascii_case(v));
+        if !written && (called || catalogue) || name.starts_with('#') || name.starts_with(crate::sqlcompat::TEMP_PREFIX) {
+            continue;
+        }
+        if parts.len() > 3 {
+            let server = super::lex::decode_dots(parts[parts.len() - 4]);
+            return Err(TsqlError::new(7202, format!("Could not find server '{server}' in sys.servers.")));
+        }
+        if resolved(database) == own {
+            continue;
+        }
+        if env.databases().iter().any(|d| fold(d) == fold(database)) {
+            return Err(TsqlError::unsupported(format!(
+                "a write that names a table of another database ('{0}'): USE {0} first",
+                super::lex::decode_dots(database)
+            )));
+        }
+        let shown: Vec<_> = parts.iter().map(|p| super::lex::decode_dots(p)).collect();
+        return Err(TsqlError::new(208, format!("Invalid object name '{}'.", shown.join("."))));
+    }
+    Ok(())
+}
+
 pub(crate) fn identity_column(database: &Database, table: &str) -> Option<String> {
     let view = database.schema_view(table)?;
     view.schema()
@@ -11392,6 +11483,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             system: Vec::new(),
         });
     }
+    refuse_other_database(&tokens, cx.env)?;
     let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
     // An OPENJSON is read into the statement before anything looks at its
     // FROM list (`openjson`). Not in a definition, whose body is translated
@@ -12540,6 +12632,52 @@ mod tests {
             assert_eq!(refusal(&e, &format!("WITH n AS (SELECT 1 AS i) {sql}")), number, "{sql}");
         }
         assert_eq!(refusal(&e, "WITH n AS (SELECT 1 AS i), N AS (SELECT 2 AS i) DELETE FROM d"), 239);
+    }
+
+    /// Mutation: without `refuse_other_database` this database's table of the
+    /// name is written, dropped or read for the other's.
+    #[test]
+    fn a_write_names_tables_of_its_own_database() {
+        let e = env_with_tables();
+        for (sql, expected) in [
+            ("UPDATE app.dbo.d SET v = 9", "updatedsetv=9"),
+            ("DELETE FROM [App]..d WHERE id = 1", "deletefromdwhere(id=1)"),
+            ("TRUNCATE TABLE master.dbo.d", "truncatetabled"),
+            ("DROP TABLE IF EXISTS app.dbo.d", "droptableifexistsd"),
+        ] {
+            assert_eq!(squashed(&tr(&e, sql)), expected, "{sql}");
+        }
+        for sql in [
+            "INSERT INTO app.dbo.d (id) SELECT i FROM app..n",
+            "DELETE FROM tempdb..#gone WHERE id = 1",
+            "INSERT INTO d (id) SELECT object_id FROM other.sys.objects",
+            "INSERT INTO d (id) SELECT x.c.value('.', 'int') FROM n CROSS APPLY n.j.nodes('/a') x(c)",
+        ] {
+            assert!(refuse_other_database(&lex(sql).unwrap(), &e).is_ok(), "{sql}");
+        }
+        for (sql, number) in [
+            ("UPDATE other.dbo.d SET v = 9", 208),
+            ("UPDATE TOP (1) other..d SET v = 9", 208),
+            ("UPDATE d SET v = 9 FROM d JOIN other.dbo.n ON d.id = n.i", 208),
+            ("UPDATE d SET v = (SELECT MAX(i) FROM other.dbo.n)", 208),
+            ("DELETE FROM other.dbo.d", 208),
+            ("DELETE other..d WHERE id = 1", 208),
+            ("DELETE FROM srv.app.dbo.d", 7202),
+            ("INSERT INTO other.dbo.d (id) VALUES (1)", 208),
+            ("INSERT d (id) SELECT i FROM n, other.dbo.n", 208),
+            ("WITH c AS (SELECT i FROM other.dbo.n) DELETE FROM d WHERE id IN (SELECT i FROM c)", 208),
+            ("WITH c AS (SELECT i FROM n) DELETE FROM other.dbo.d WHERE id IN (SELECT i FROM c)", 208),
+            ("MERGE other.dbo.d USING (VALUES (1, 2, 0)) AS i (id, v, p) ON 1=0 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (i.id, i.v) OUTPUT INSERTED.id, i.p", 208),
+            ("SELECT * INTO other.dbo.copy FROM d", 208),
+            ("TRUNCATE TABLE other.dbo.d", 208),
+            ("DROP TABLE d, other.dbo.d", 208),
+            ("ALTER TABLE other.dbo.d ADD w int", 208),
+        ] {
+            assert_eq!(refusal(&e, sql), number, "{sql}");
+        }
+        // The full MERGE is not translated here, but asks the same.
+        let merge = lex("MERGE INTO d USING other.dbo.n AS s ON d.id = s.i WHEN MATCHED THEN DELETE").unwrap();
+        assert_eq!(refuse_other_database(&merge, &e).unwrap_err().number, 208);
     }
 
     /// Mutation: without `only_a_target` and `Related::more`, what follows a
