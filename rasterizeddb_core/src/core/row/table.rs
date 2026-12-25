@@ -3580,12 +3580,13 @@ impl<S: StorageIO> Table<S> {
     }
 
     /// A row another transaction holds `FOR UPDATE`, met as the write loop
-    /// marked it (`RowMarker::mark`). Before anything is applied the
-    /// statement is retryable, as a write conflict is: the retry waits for
-    /// the holder to end and replays, which under `READ COMMITTED` is
-    /// PostgreSQL's wait for the lock. Past that it fails (55P03).
-    fn locked_row((message, holder): (String, TxId), nothing_applied: bool) -> std::io::Error {
-        if nothing_applied && holder != NO_TX {
+    /// marked it (`RowMarker::mark`). The statement is retryable, as a write
+    /// conflict is, whatever it wrote before this row (the storage
+    /// transaction is given up): the retry waits for the holder to end and
+    /// replays, which under `READ COMMITTED` is PostgreSQL's wait for the
+    /// lock.
+    fn locked_row((message, holder): (String, TxId)) -> std::io::Error {
+        if holder != NO_TX {
             crate::core::rql::conflict_wait::note_blocker(holder);
             return std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{}{}", message, Self::CONFLICT_RETRYABLE));
         }
@@ -9259,7 +9260,7 @@ impl<S: StorageIO> Table<S> {
                 };
                 if let Err(refusal) = marked {
                     d.io_pointers.abort_txn(txn).await;
-                    return Err(Self::locked_row(refusal, deleted_count == 0));
+                    return Err(Self::locked_row(refusal));
                 }
             }
 
@@ -10271,7 +10272,7 @@ impl<S: StorageIO> Table<S> {
             if let Some(marker) = &marker {
                 if let Err(refusal) = marker.mark(&row, written_by) {
                     d.io_pointers.abort_txn(txn).await;
-                    return Err(Self::locked_row(refusal, updated_count == 0));
+                    return Err(Self::locked_row(refusal));
                 }
             }
 
