@@ -797,6 +797,9 @@ impl Env for Session {
             .expect("a session after authentication has a bridge")
             .database
     }
+    fn databases(&self) -> Vec<String> {
+        crate::core::policy_hooks::visible_databases(&self.context(), self.shared.catalog.names())
+    }
     fn database_name(&self) -> &str {
         self.bridge
             .as_ref()
@@ -2069,6 +2072,10 @@ impl Session {
         }
         let tokens = temp.tokens;
         if crate::sqlcompat::kw(&tokens, 0, "LOAD") && crate::sqlcompat::kw(&tokens, 1, "DATA") {
+            if let Err(e) = translate::refuse_other_database(&tokens, self) {
+                self.err(&e);
+                return Ok(false);
+            }
             return self.load_data(&tokens, more).await;
         }
         if let Some(r) = self.routine_statement(sql, &tokens, more, rows_mode).await {

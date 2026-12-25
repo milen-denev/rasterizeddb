@@ -255,6 +255,16 @@ pub(super) fn cast_of(field: &crate::core::row::schema::SchemaField) -> Option<&
     })
 }
 
+/// [`cast_of`] for a value an expression reads. A `character(n)` one keeps
+/// its type, whose padding counts for nothing: written as text, `OLD.k =
+/// NEW.vc` compared `ab  ` with `ab`, and `length(OLD.k)` was 4.
+pub(super) fn read_cast_of(field: &crate::core::row::schema::SchemaField) -> Option<&'static str> {
+    match field.text_typmod() {
+        Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_)) => Some("bpchar"),
+        _ => cast_of(field),
+    }
+}
+
 /// The cast a value of type `oid` is written with, from a `RowDescription`.
 pub(super) fn cast_of_oid(oid: u32) -> Option<&'static str> {
     Some(match oid {
@@ -265,7 +275,8 @@ pub(super) fn cast_of_oid(oid: u32) -> Option<&'static str> {
         700 => "real",
         701 => "double precision",
         1700 => "numeric",
-        25 | 1043 | 1042 | 19 => "text",
+        25 | 1043 | 19 => "text",
+        1042 => "bpchar",
         1082 => "date",
         1114 => "timestamp",
         1184 => "timestamptz",
@@ -338,13 +349,13 @@ fn substitute(
         // records (PostgreSQL 11 on): a field of one reads NULL.
         let Some(row) = row else {
             let f = ctx.fields.iter().find(|f| !f.is_deleted && same_column(&f.name, column));
-            return Ok(literal(&None, f.and_then(cast_of)));
+            return Ok(literal(&None, f.and_then(read_cast_of)));
         };
         let (name, value) = row
             .iter()
             .find(|(name, _)| same_column(name, column))
             .ok_or_else(|| ("42703".to_string(), format!("record \"{which}\" has no field \"{column}\"")))?;
-        Ok(literal(value, field(ctx.fields, name).and_then(cast_of)))
+        Ok(literal(value, field(ctx.fields, name).and_then(read_cast_of)))
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -524,7 +535,9 @@ fn assign_row(
         let mut row = row.unwrap_or_else(|| vec![None; names.len()]);
         row.resize(names.len(), None);
         for ((name, oid), value) in names.iter().zip(types.iter().chain(std::iter::repeat(&0))).zip(row) {
-            let cast = cast_of_oid(*oid).unwrap_or("").to_string();
+            // A `character(n)` field is text, as it was: written with a cast
+            // it is refused where a statement reads a bare string.
+            let cast = cast_of_oid(*oid).map_or("", |c| if c == "bpchar" { "text" } else { c }).to_string();
             vars.push((format!("{prefix}{}", name.to_ascii_lowercase()), cast, value));
         }
         return Ok(());
@@ -2154,7 +2167,7 @@ async fn fire_write(
             if let Some(check) = rls_check {
                 // A SELECT's columns, not those of a `VALUES`, which gives a
                 // boolean NULL no type (`x = 1 OR b` was refused).
-                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(cast_of)), quote_ident(c));
+                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(read_cast_of)), quote_ident(c));
                 let values = after.iter().map(one).collect::<Vec<_>>().join(", ");
                 let probe = format!("SELECT ({check}) IS TRUE FROM (SELECT {values}) AS {quoted}");
                 let passed = match fresh(Box::pin(query_resolved(database, state, &probe))).await? {
@@ -2631,18 +2644,35 @@ struct ReturningRow<'a> {
     new: Option<&'a Values>,
 }
 
+/// Whether `rest`, what follows a column in a list of outputs, leaves it an
+/// item of its own: nothing, the next item, or its label.
+pub(super) fn ends_item(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let label = match rest.get(..2) {
+        Some(w) if w.eq_ignore_ascii_case("AS") && rest[2..].starts_with(char::is_whitespace) => rest[2..].trim_start(),
+        _ => rest,
+    };
+    let after = match label.as_bytes().first() {
+        Some(b'"') => &label[crate::core::sql_scan::quoted_end(label.as_bytes(), 0, b'"')..],
+        _ => label.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_'),
+    };
+    matches!(after.trim_start().as_bytes().first(), None | Some(b','))
+}
+
 /// A `RETURNING` list over the stored row: `*` as every column, and each
 /// column name (bare, or qualified by the target's name) as its value;
 /// `old.` and `new.` give the row as it was and as it is, NULL where there
 /// is none, as in PostgreSQL 18.
 fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schema::SchemaField]) -> Result<String, Failure> {
-    let lit = |values: Option<&Values>, c: &str| {
+    // `shown`: the item itself, which a `character(n)` leaves with its
+    // padding; an expression reads it as the type it is.
+    let lit = |values: Option<&Values>, c: &str, shown: bool| {
         let value = values.and_then(|v| v.iter().find(|(n, _)| n.eq_ignore_ascii_case(c))).and_then(|(_, v)| v.clone());
-        literal(&value, field(fields, c).and_then(cast_of))
+        literal(&value, field(fields, c).and_then(if shown { cast_of } else { read_cast_of }))
     };
     let stored = if row.event == Event::Delete { row.old } else { row.new };
     let every = |values: Option<&Values>| {
-        fields.iter().map(|f| format!("{} AS {}", lit(values, &f.name), quote_ident(&f.name))).collect::<Vec<_>>().join(", ")
+        fields.iter().map(|f| format!("{} AS {}", lit(values, &f.name, true), quote_ident(&f.name))).collect::<Vec<_>>().join(", ")
     };
     let starts = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'"' || b >= 0x80;
     let project_item = |item: &str| -> Result<String, Failure> {
@@ -2739,7 +2769,7 @@ fn project(list: &str, row: &ReturningRow<'_>, fields: &[crate::core::row::schem
                 out.push_str(written);
                 continue;
             }
-            let value = lit(values, &column);
+            let value = lit(values, &column, out.trim().is_empty() && ends_item(&item[i..]));
             if named.is_none() && out.trim().is_empty() {
                 named = Some((column, value.clone()));
             }

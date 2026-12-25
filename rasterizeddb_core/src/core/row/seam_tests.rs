@@ -49,6 +49,7 @@ const SCHEMA_ONLY: &[&str] = &[
     "cache_generation",
     // Whether its scans use the query cache: read off the schema's name.
     "caches_queries",
+    "is_statement_relation",
     "write_generation",
     "visibility_now_for",
     "version_horizon",

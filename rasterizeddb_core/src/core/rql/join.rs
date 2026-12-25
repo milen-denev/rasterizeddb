@@ -5729,12 +5729,23 @@ pub fn plan(
                 .collect()
         };
         let mut labels: Vec<String> = Vec::new();
+        // The names the items so far have in the answer.
+        let mut named: Vec<String> = Vec::new();
         for raw in split_top_level_commas(select_list) {
             match star_relations(raw.trim()) {
-                Some(rels) => labels.extend(star_labels(rels?)),
+                Some(rels) => {
+                    let stars = star_labels(rels?);
+                    named.extend(stars.iter().map(|l| l.rsplit('.').next().unwrap_or(l).to_string()));
+                    labels.extend(stars);
+                }
                 None => {
                     let (expr, alias) = select_entry(raw.trim());
-                    labels.push(alias.unwrap_or(expr));
+                    let name = alias.clone().unwrap_or_else(|| pg_column_name(&expr));
+                    // An earlier item of the same name (`a.id AS x, b.id AS x`)
+                    // would be found by it: this one is meant by what it is.
+                    let repeated = named.iter().any(|n| n.eq_ignore_ascii_case(&name));
+                    labels.push(alias.filter(|_| !repeated).unwrap_or(expr));
+                    named.push(name);
                 }
             }
         }
@@ -6089,6 +6100,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
+                                field.without_time_zone = without_zone;
                             }
                         }
                         // A call inside an expression reads its computed
@@ -6108,6 +6120,7 @@ pub fn plan(
                     if key.write_order as usize == *position {
                         key.db_type = db_type.clone();
                         key.size = db_type.get_size();
+                        key.without_time_zone = without_zone;
                     }
                 }
             }

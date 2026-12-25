@@ -5,7 +5,7 @@ import { sql, join, raw, RasterizedDbError, IntervalValue } from '../dist/index.
 import { scanSql } from '../dist/core/sqlscan.js';
 import { literalString } from '../dist/core/literals.js';
 import { renderStatement, writeStatement, readRows, rowBuilder } from '../dist/core/protocol.js';
-import { parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
+import { cidrText, parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
 import { parseUrl, resolveConfig } from '../dist/core/config.js';
 import { Writer } from '../dist/core/bytes.js';
 import { nodeTransport } from '../dist/index.js';
@@ -80,6 +80,113 @@ test('the EXEC form: text, literals, spans', () => {
   assert.equal(new TextDecoder().decode(t.take()), "SELECT 7, 'it''s'");
 });
 
+// `$1 * 100000` with 5000000n was "integer out of range". `@` is where a
+// bigint is cast, `#` where only a NaN is; the Rust client's cases.
+test('a bigint keeps its type where no column says it', () => {
+  for (const marked of [
+    'SELECT $1@ / 2',
+    'SELECT 2 * -$1@',
+    'SELECT ($1@) / 2, a FROM t',
+    'SELECT DISTINCT a, $1@ AS c FROM t',
+    'SELECT 1 UNION ALL SELECT $1@',
+    'SELECT coalesce($1@, 0), to_hex($1@), sum(coalesce(a, $1#)) FROM t',
+    'SELECT coalesce($1@, 0) /* c */ * 9 FROM t',
+    'SELECT 9 * (abs($1@)), 9 * abs($1@) FROM t',
+    'SELECT CASE WHEN a = $1 THEN $1@ ELSE $1@ END, $1@ FROM t',
+    'SELECT CASE WHEN a THEN $1@ END / 2 FROM t',
+    'SELECT ARRAY[$1#, 2]',
+    'SELECT x.p / 2 FROM (VALUES (1, $1@), (2, $1@)) x(id, p)',
+    'SELECT a IS DISTINCT FROM $1, $1@ FROM t',
+    "SELECT 'é''s (' || a, $1@ -- don't (\n FROM t",
+    'SELECT a FROM t WHERE b = $1@ * 100000 AND c = $1',
+    'SELECT a FROM t GROUP BY coalesce(a, $1@) HAVING sum(a) / $1@ > $1 AND coalesce(a, $1@) * 2 > 5',
+    'SELECT coalesce(a, $1@) * 2, sum(a * $1#) * $1@ FROM t GROUP BY coalesce(a, $1@) ORDER BY coalesce(a, $1@)',
+    'SELECT a FROM t WHERE b = coalesce($1#, 0) AND c = coalesce($1@, 0) * 2',
+    'SELECT round($1@, 2), round(a, $1), trunc(a / $1@, $1 + 1) * 2 FROM t',
+    'SELECT n AS offset, a AS limit, $1@ / 2 FROM t',
+    'CREATE TABLE u AS SELECT $1@ AS n',
+    "SELECT a FROM t WHERE d < '2026-01-01'::date + $1 AND e > now() - interval '1 day' * $1 AND f < $1 * INTERVAL '1 day'",
+    "SELECT date '2026-01-01' + $1@ * 2, 1 / $1@ * interval '1 day', '5'::int * $1@, b.date + $1@ FROM b",
+    'UPDATE t SET p = $1@ / 2, q = $1 WHERE id = $1',
+    'UPDATE t SET p = q + $1@ WHERE id = $1',
+    'UPDATE t SET p = p + $1@ / 2',
+    'INSERT INTO t (a, b) VALUES ($1, $1@ / 2), ($1, coalesce($1#, 0)) RETURNING a + $1@',
+    'SELECT * FROM t WHERE id = $1 AND $1 < b AND c IN ($1, $1) AND d BETWEEN $1 AND $1',
+    'SELECT * FROM t WHERE (a, b) > ($1, $1) AND c = ($1) AND d = ANY ($1) AND e = -$1',
+    'SELECT * FROM t ORDER BY a, $1 LIMIT $1 OFFSET ($1 - 1) * $1',
+    'SELECT * FROM generate_series(1, $1) g',
+    'SELECT lag(a, $1) OVER (ORDER BY b ROWS $1 PRECEDING), j -> $1, r[$1] FROM t',
+    'SELECT now() - make_interval(days => $1), $1::int / 2',
+    'UPDATE t SET a = 1, "n" = n + $1 WHERE id = $1',
+    'INSERT INTO t VALUES ($1, -$1), ($1, $1) ON CONFLICT (a) DO UPDATE SET n = $1',
+    'EXECUTE p($1, 2)',
+  ]) {
+    const text = marked.replace(/[@#]/g, '');
+    const want = (value, bigint, alone) => marked.replaceAll('$1', value).replaceAll('@', bigint).replaceAll('#', alone);
+    for (const [value, expected] of [
+      [5n, want('5', '::bigint', '')],
+      [-5n, want('(-5)', '::bigint', '')],
+      [2n ** 64n, want('18446744073709551616', '', '')],
+      [NaN, want("'NaN'", '::float8', '::float8')],
+      [5, want('5', '', '')],
+      [null, want('NULL', '', '')],
+    ]) {
+      const st = { sql: text, params: [value] };
+      assert.equal(renderStatement(st), expected);
+      const plain = new Writer(16);
+      writeStatement(plain, st, false);
+      assert.equal(new TextDecoder().decode(plain.take()), expected);
+      assert.equal(renderExec(st), expected);
+    }
+  }
+});
+
+// `1 << 40` is 256 in 32 bits. A decimal is no operand of these.
+test('a bigint is 64 bits wide beside a bit operator', () => {
+  for (const marked of [
+    'SELECT $1@ << 40, ($1@) >> 2, a << $1, sum($1@ << a), sum(a & $1) FROM t',
+    'SELECT a & $1@, $1@ | a, a # $1@, ~$1@, a & -$1@, a & ($1@ | 1)',
+    'UPDATE t SET mask = $1@ << a WHERE b = $1@ << 4 AND (c & $1@) <> 0 AND d = ~$1@',
+    // Beside a column there `<<` is a network's operator to the server.
+    'SELECT a FROM t WHERE b = $1 << a AND c = ($1@ << a)',
+    "SELECT a FROM t WHERE b && $1 AND c ~ $1 AND d #- $1 AND e || $1 = 'x' AND f #> $1 = g",
+  ]) {
+    const text = marked.replaceAll('@', '');
+    assert.equal(renderStatement({ sql: text, params: [1n] }), marked.replaceAll('$1', '1').replaceAll('@', '::bigint'));
+    assert.equal(renderStatement({ sql: text, params: [NaN] }), text.replaceAll('$1', "'NaN'"));
+  }
+});
+
+/** The text a server makes of a statement's EXEC form. */
+function renderExec(st) {
+  const w = new Writer(16);
+  writeStatement(w, st, true);
+  const b = w.take();
+  const dv = new DataView(b.buffer);
+  const text = (from, to) => new TextDecoder().decode(b.subarray(from, to));
+  const start = 10;
+  const length = dv.getUint32(6, true);
+  let at = start + length;
+  const literals = [];
+  const count = dv.getUint16(at, true);
+  at += 2;
+  for (let i = 0; i < count; i++) {
+    const n = dv.getUint32(at, true);
+    literals.push(text(at + 4, at + 4 + n));
+    at += 4 + n;
+  }
+  const spans = dv.getUint16(at, true);
+  at += 2;
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < spans; i++, at += 10) {
+    out += text(start + from, start + dv.getUint32(at, true)) + literals[dv.getUint16(at + 8, true)];
+    from = dv.getUint32(at + 4, true);
+  }
+  assert.equal(at, b.length);
+  return out + text(start + from, start + length);
+}
+
 test('more placeholders than values is refused', () => {
   assert.throws(() => writeStatement(new Writer(), { sql: 'SELECT $2', params: [1] }, true), /uses \$2/);
 });
@@ -144,6 +251,28 @@ test('native cells', () => {
   assert.equal(t.b, '9007199254740993');
   assert.equal(t.d, '2024-01-02 03:04:05.006+00');
   assert.equal(t.e, '2024-01-02');
+});
+
+// The server's layout (`value_codec::parse_inet`): a family byte, sixteen
+// address bytes with an IPv4 address in the first four, the prefix length.
+// Reading the last four instead made every IPv4 address 0.0.0.0.
+test('inet cells: IPv4, IPv6, and a prefix length', () => {
+  const inet = (family, address, bits) => {
+    const out = new Uint8Array(18);
+    out[0] = family;
+    out.set(address, 1);
+    out[17] = bits;
+    return cell(Tag.Inet, out);
+  };
+  const v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+  const mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4];
+  const buf = row(inet(4, [10, 0, 0, 1], 32), inet(4, [192, 168, 0, 0], 16), inet(6, v6, 128), inet(6, v6, 64), inet(6, mapped, 128), inet(4, [10, 1, 2, 3], 32));
+  const post = [undefined, undefined, undefined, undefined, undefined, cidrText];
+  const [r] = readRows(buf, 0, rowBuilder(['a', 'b', 'c', 'd', 'e', 'f'], post), DEFAULT_DECODE);
+  assert.deepEqual(r, { a: '10.0.0.1', b: '192.168.0.0/16', c: '2001:db8::1', d: '2001:db8::1/64', e: '::ffff:1.2.3.4', f: '10.1.2.3/32' });
+  assert.equal(cidrText('10.0.0.0/8'), '10.0.0.0/8');
+  assert.equal(cidrText('::1'), '::1/128');
+  assert.equal(cidrText(null), null);
 });
 
 test('a row with more cells than names is refused', () => {

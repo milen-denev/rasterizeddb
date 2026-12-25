@@ -178,6 +178,30 @@ public class LiveTests(ServerFixture servers)
     }
 
     [Fact]
+    public async Task A_whole_decimal_and_a_long_keep_their_type_in_arithmetic()
+    {
+        await using var connection = await Open();
+        if (connection is null)
+        {
+            return;
+        }
+
+        foreach (var format in (RasterizedDbResultFormat[])[RasterizedDbResultFormat.Binary, RasterizedDbResultFormat.Text])
+        {
+            await using var command = new RasterizedDbCommand("SELECT @d / 2, coalesce(@d, 0) / 2, @n * 100000, @n << 40, round(2.345, @d)", connection) { ResultFormat = format };
+            command.Parameters.Add("d", 5m);
+            command.Parameters.Add("n", 5_000_000L);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(reader.Read());
+            Assert.Equal(2.5m, reader.GetDecimal(0));
+            Assert.Equal(2.5m, reader.GetDecimal(1));
+            Assert.Equal(500_000_000_000L, reader.GetInt64(2));
+            Assert.Equal(5_000_000L << 40, reader.GetInt64(3));
+            Assert.Equal(2.345m, reader.GetDecimal(4));
+        }
+    }
+
+    [Fact]
     public async Task A_binary_command_takes_one_statement()
     {
         await using var connection = await Open();

@@ -2148,3 +2148,108 @@ async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
         );
     }
 }
+
+/// `ORDER BY 2` over a join is the second item, also when an earlier item has
+/// the same name in the answer.
+#[tokio::test]
+async fn a_place_in_order_by_over_a_join_is_the_item_there() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE pl_a (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "CREATE TABLE pl_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO pl_a VALUES (1), (2), (3)").await;
+    ok(&db, &mut s, "INSERT INTO pl_b VALUES (30, 1), (20, 2), (10, 3)").await;
+    let by_place = vec![
+        r(&[Some("3"), Some("10")]),
+        r(&[Some("2"), Some("20")]),
+        r(&[Some("1"), Some("30")]),
+    ];
+    for sql in [
+        "SELECT a.id AS x, b.id AS x FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+        "SELECT a.id, b.id AS id FROM pl_a a JOIN pl_b b ON b.aid = a.id ORDER BY 2",
+    ] {
+        assert_eq!(one(&db, &mut s, sql).await, by_place, "{sql}");
+    }
+}
+
+/// A `timestamp` a join groups by is a timestamp without a zone in a set
+/// operation too.
+#[tokio::test]
+async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE gz_a (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "CREATE TABLE gz_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO gz_a VALUES (1, '2026-03-04 05:06:07')").await;
+    ok(&db, &mut s, "INSERT INTO gz_b VALUES (1, 1), (2, 1)").await;
+    let sql = "SELECT date_trunc('hour', a.ts), count(*) FROM gz_a a JOIN gz_b b ON b.aid = a.id \
+               GROUP BY date_trunc('hour', a.ts) \
+               UNION ALL SELECT ts, 9 FROM gz_a ORDER BY 2";
+    assert_eq!(
+        one(&db, &mut s, sql).await,
+        vec![r(&[Some("2026-03-04 05:00:00"), Some("2")]), r(&[Some("2026-03-04 05:06:07"), Some("9")])],
+        "{sql}"
+    );
+}
+
+/// A quoted literal is read as the other side's type, whichever side of the
+/// comparison it stands on.
+#[tokio::test]
+async fn a_quoted_literal_on_the_left_takes_the_others_type() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE ql_t (id INT PRIMARY KEY, d DATE, n INT, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ql_t VALUES (1, '2026-02-01', 10, 'a')").await;
+    let sql = "SELECT CASE WHEN '2026-02-01' = d THEN 'y' ELSE 'n' END, \
+               CASE WHEN d = '2026-02-01' THEN 'y' ELSE 'n' END, \
+               CASE WHEN '9' < n THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'a' = s THEN 'y' ELSE 'n' END, \
+               CASE WHEN 'b' = s THEN 'y' ELSE 'n' END FROM ql_t";
+    assert_eq!(one(&db, &mut s, sql).await, vec![r(&[Some("y"), Some("y"), Some("y"), Some("y"), Some("n")])], "{sql}");
+}
+
+/// Arithmetic with an `interval` column in a WHERE clause is an interval's.
+#[tokio::test]
+async fn an_interval_column_is_added_in_a_where() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE iv_t (id INT PRIMARY KEY, ts TIMESTAMP, iv INTERVAL)").await;
+    ok(&db, &mut s, "INSERT INTO iv_t VALUES (1, '2026-01-01 00:00:00', '1 day'), (2, '2026-01-01 00:00:00', '3 days')").await;
+    for (sql, want) in [
+        ("SELECT id FROM iv_t WHERE ts + iv > TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["2"]),
+        ("SELECT id FROM iv_t WHERE ts + iv < TIMESTAMP '2026-01-03 00:00:00' ORDER BY id", vec!["1"]),
+        ("SELECT id FROM iv_t WHERE now() - iv < now() ORDER BY id", vec!["1", "2"]),
+        ("SELECT id FROM iv_t WHERE iv > interval '2 days' ORDER BY id", vec!["2"]),
+    ] {
+        let want: Rows = want.into_iter().map(|v| r(&[Some(v)])).collect();
+        assert_eq!(one(&db, &mut s, sql).await, want, "{sql}");
+    }
+}
+
+/// A date of the joined source in an assigned expression is a date.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_date() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE ud_t (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "CREATE TABLE ud_s (id INT PRIMARY KEY, d DATE)").await;
+    ok(&db, &mut s, "INSERT INTO ud_t VALUES (1, NULL), (2, NULL)").await;
+    ok(&db, &mut s, "INSERT INTO ud_s VALUES (1, '2026-01-31'), (2, '2026-02-10')").await;
+    ok(&db, &mut s, "UPDATE ud_t t SET d = s.d + 1 FROM ud_s s WHERE s.id = t.id").await;
+    assert_eq!(
+        one(&db, &mut s, "SELECT id, d FROM ud_t ORDER BY id").await,
+        vec![r(&[Some("1"), Some("2026-02-01")]), r(&[Some("2"), Some("2026-02-11")])]
+    );
+}
+
+/// `'20240131'` for a timestamp is that day, stored and compared.
+#[tokio::test]
+async fn a_compact_date_is_a_timestamps_day() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE cd_t (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "INSERT INTO cd_t VALUES (1, '20240131'), (2, '2024-02-01 10:00:00')").await;
+    assert_eq!(one(&db, &mut s, "SELECT ts FROM cd_t WHERE id = 1").await, vec![r(&[Some("2024-01-31 00:00:00")])]);
+    assert_eq!(one(&db, &mut s, "SELECT id FROM cd_t WHERE ts >= '20240201'").await, vec![r(&[Some("2")])]);
+}

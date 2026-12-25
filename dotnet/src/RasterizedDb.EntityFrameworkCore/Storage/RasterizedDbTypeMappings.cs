@@ -324,7 +324,13 @@ public class RasterizedDbDecimalTypeMapping : DecimalTypeMapping
     {
         // A constant EF Core made of another numeric type (the 0 of COALESCE(SUM(x), 0)) arrives as that type.
         var number = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+        // With a point, as EF Core's own mapping writes it: `5 / 2` is the integer 2.
         var text = number.ToString(CultureInfo.InvariantCulture);
+        if (number.Scale == 0)
+        {
+            text += ".0";
+        }
+
         return number < 0 ? $"({text})" : text;
     }
 }

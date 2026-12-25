@@ -57,13 +57,14 @@ impl GeneratedColumn {
     pub fn into_vec(&self) -> Vec<u8> {
         let mut out = vec![0u8; GENERATED_SIZE as usize];
 
-        let filtered: String = self
-            .column
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let name = filtered.as_bytes();
-        let name_len = name.len().min(128);
+        // UTF-8, cut at a character boundary within 128 bytes, as a CHECK's
+        // name is: filtered to ASCII letters, `va]l` or `prénom` was kept as
+        // a column the table has not. The layout is unchanged.
+        let name = self.column.as_bytes();
+        let mut name_len = name.len().min(128);
+        while !self.column.is_char_boundary(name_len) {
+            name_len -= 1;
+        }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
         let expression = self.expression.as_bytes();
@@ -222,9 +223,8 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
     // and its text has no offset.
     if field.db_type == DbType::DATETIME && !text.eq_ignore_ascii_case("NULL") {
         let bare = crate::core::rql::column_default::strip_redundant_cast(text);
-        let unquoted = bare.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(bare);
         let ty = field.literal_type();
-        if let Some(us) = crate::core::value_codec::encode_literal(&ty, unquoted)
+        if let Some(us) = crate::core::value_codec::encode_written_literal(&ty, bare)
             .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
             .map(i64::from_le_bytes)
         {
@@ -836,6 +836,13 @@ mod tests {
             is_deleted: false,
         };
         assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
+        // Mutation: the name kept without what is no ASCII letter or digit.
+        for column in ["__ci_va]l", "prénom", "sale date"] {
+            let entry = GeneratedColumn { column: column.to_string(), ..entry.clone() };
+            assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
+        }
+        let long = GeneratedColumn { column: "é".repeat(65) + "a", ..entry };
+        assert_eq!(GeneratedColumn::from_vec(&long.into_vec()).unwrap().column, "é".repeat(64));
     }
 
     #[test]

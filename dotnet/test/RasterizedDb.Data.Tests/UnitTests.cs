@@ -70,6 +70,126 @@ public class SqlParserTests
     }
 }
 
+/// <summary><c>5m</c> in <c>@p / 2</c> was the integer 2, and a <c>long</c> times 100000 "integer out of range".</summary>
+public class PlaceTests
+{
+    // `#` is where a decimal is cast, `~` where a long is too: the Rust client's cases (params.rs).
+    [Theory]
+    [InlineData("SELECT @p~ / 2")]
+    [InlineData("SELECT a*@p~, 2 * -@p~ FROM t")]
+    [InlineData("SELECT (@p~) / 2, a FROM t")]
+    [InlineData("SELECT DISTINCT a, @p~ AS c FROM t")]
+    [InlineData("SELECT 1 UNION ALL SELECT @p~")]
+    [InlineData("SELECT coalesce(@p~, 0), to_hex(@p~), sum(coalesce(a, @p#)) FROM t")]
+    [InlineData("SELECT coalesce(@p~, 0) /* c */ * 9 FROM t")]
+    [InlineData("SELECT 9 * (abs(@p~)), 9 * abs(@p~) FROM t")]
+    [InlineData("SELECT CASE WHEN a = @p THEN @p~ ELSE @p~ END, @p~ FROM t")]
+    [InlineData("SELECT CASE WHEN a THEN @p~ END / 2 FROM t")]
+    [InlineData("SELECT ARRAY[@p#, 2]")]
+    [InlineData("SELECT x.p / 2 FROM (VALUES (1, @p~), (2, @p~)) x(id, p)")]
+    [InlineData("SELECT a IS DISTINCT FROM @p, @p~ FROM t")]
+    [InlineData("SELECT 'é''s (' || a, @p~ -- don't (\n FROM t")]
+    [InlineData("SELECT $$ it's ( $$, @p~ FROM t")]
+    [InlineData("SELECT a FROM t WHERE b=@p~*100000 AND c=@p")]
+    [InlineData("SELECT a FROM t GROUP BY coalesce(a, @p~) HAVING sum(a) / @p~ > @p AND coalesce(a, @p~) * 2 > 5")]
+    [InlineData("SELECT coalesce(a, @p~) * 2, sum(a * @p#) * @p~ FROM t GROUP BY coalesce(a, @p~) ORDER BY coalesce(a, @p~)")]
+    [InlineData("SELECT a FROM t WHERE b = coalesce(@p#, 0) AND c = coalesce(@p~, 0) * 2")]
+    [InlineData("SELECT round(@p~, 2), round(a, @p), trunc(a / @p~, @p + 1) * 2 FROM t")]
+    [InlineData("SELECT n AS offset, a AS limit, @p~ / 2 FROM t")]
+    [InlineData("CREATE TABLE u AS SELECT @p~ AS n")]
+    [InlineData("SELECT a FROM t WHERE d < '2026-01-01'::date + @p AND e > now() - interval '1 day' * @p AND f < @p * INTERVAL '1 day'")]
+    [InlineData("SELECT date '2026-01-01' + @p~ * 2, 1 / @p~ * interval '1 day', '5'::int * @p~, b.date + @p~ FROM b")]
+    [InlineData("UPDATE t SET p = @p~ / 2, q = @p WHERE id = @p")]
+    [InlineData("UPDATE t SET p = q + @p~ WHERE id = @p")]
+    [InlineData("UPDATE t SET p = p + @p~ / 2")]
+    [InlineData("INSERT INTO t (a, b) VALUES (@p, @p~ / 2), (@p, coalesce(@p#, 0)) RETURNING a + @p~")]
+    [InlineData("SELECT * FROM t WHERE id = @p AND @p < b AND c IN (@p, @p) AND d BETWEEN @p AND @p")]
+    [InlineData("SELECT * FROM t WHERE (a, b) > (@p, @p) AND c = (@p) AND d = ANY (@p) AND e = -@p")]
+    [InlineData("SELECT * FROM t ORDER BY a, @p LIMIT @p OFFSET (@p - 1) * @p")]
+    [InlineData("SELECT * FROM generate_series(1, @p) g")]
+    [InlineData("SELECT lag(a, @p) OVER (ORDER BY b ROWS @p PRECEDING), j -> @p, r[@p] FROM t")]
+    [InlineData("SELECT now() - make_interval(days => @p), @p::int / 2")]
+    [InlineData("UPDATE t SET a = 1, \"n\" = n + @p WHERE id = @p")]
+    [InlineData("INSERT INTO t VALUES (@p, -@p), (@p, @p) ON CONFLICT (a) DO UPDATE SET n = @p")]
+    [InlineData("EXECUTE p(@p, 2)")]
+    public void A_number_keeps_its_type_where_no_column_says_it(string marked)
+    {
+        Check(marked, new RasterizedDbParameter("p", 5m), "5", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter<decimal>("p", -5m), "(-5)", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter("p", 5) { DbType = System.Data.DbType.Decimal }, "5", "::numeric", "::numeric");
+        Check(marked, new RasterizedDbParameter("p", double.NaN), "'NaN'", "::float8", "::float8");
+        Check(marked, new RasterizedDbParameter("p", 5L), "5", "", "::bigint");
+        Check(marked, new RasterizedDbParameter<long>("p", -5L), "(-5)", "", "::bigint");
+        // Their digits say what they are.
+        Check(marked, new RasterizedDbParameter("p", 5.0m), "5.0", "", "");
+        Check(marked, new RasterizedDbParameter("p", 5.0), "5.0", "", "");
+        Check(marked, new RasterizedDbParameter("p", 5), "5", "", "");
+        Check(marked, new RasterizedDbParameter("p", null), "NULL", "", "");
+    }
+
+    /// <summary><c>1 &lt;&lt; 40</c> is 256 in 32 bits. A decimal is no operand of these.</summary>
+    [Theory]
+    [InlineData("SELECT @p! << 40, (@p!) >> 2, a << @p, sum(@p! << a), sum(a & @p) FROM t")]
+    [InlineData("SELECT a & @p!, @p! | a, a # @p!, ~@p!, a & -@p!, a & (@p! | 1)")]
+    [InlineData("UPDATE t SET mask = @p! << a WHERE b = @p! << 4 AND (c & @p!) <> 0 AND d = ~@p!")]
+    // Beside a column there `<<` is a network's operator to the server.
+    [InlineData("SELECT a FROM t WHERE b = @p << a AND c = (@p! << a)")]
+    [InlineData("SELECT a FROM t WHERE b && @p AND c ~ @p AND d #- @p AND e || @p = 'x' AND f #> @p = g")]
+    public void A_long_is_64_bits_wide_beside_a_bit_operator(string marked)
+    {
+        foreach (var (value, cast) in new (object, string)[] { (1L, "::bigint"), (1m, "") })
+        {
+            using var command = new RasterizedDbCommand(marked.Replace("!", ""));
+            command.Parameters.Add(new RasterizedDbParameter("p", value));
+            using var text = new ByteWriter();
+            RasterizedDbCommand.WriteRendered(text, ParsedSql.Parse(command.CommandText), command.Parameters.Items);
+            Assert.Equal(marked.Replace("@p", "1").Replace("!", cast), Encoding.UTF8.GetString(text.WrittenSpan));
+        }
+    }
+
+    private static void Check(string marked, RasterizedDbParameter parameter, string value, string inCall, string typed)
+    {
+        var want = marked.Replace("@p", value).Replace("#", inCall).Replace("~", typed);
+        using var command = new RasterizedDbCommand(marked.Replace("#", "").Replace("~", ""));
+        command.Parameters.Add(parameter);
+        var parsed = ParsedSql.Parse(command.CommandText);
+
+        using var text = new ByteWriter();
+        RasterizedDbCommand.WriteRendered(text, parsed, command.Parameters.Items);
+        Assert.Equal(want, Encoding.UTF8.GetString(text.WrittenSpan));
+
+        using var exec = new ByteWriter();
+        Assert.True(command.TryWriteExec(exec, parsed));
+        Assert.Equal(want, Rendered(exec.WrittenSpan.ToArray()));
+    }
+
+    /// <summary>The text a server makes of an EXEC request.</summary>
+    private static string Rendered(byte[] request)
+    {
+        using var reader = new BinaryReader(new MemoryStream(request, 6, request.Length - 6));
+        var sql = reader.ReadBytes(reader.ReadInt32());
+        var literals = new byte[reader.ReadUInt16()][];
+        for (var i = 0; i < literals.Length; i++)
+        {
+            literals[i] = reader.ReadBytes(reader.ReadInt32());
+        }
+
+        using var text = new ByteWriter();
+        var copied = 0;
+        for (var left = reader.ReadUInt16(); left > 0; left--)
+        {
+            var start = reader.ReadInt32();
+            text.Write(sql.AsSpan(copied, start - copied));
+            copied = reader.ReadInt32();
+            text.Write(literals[reader.ReadUInt16()]);
+        }
+
+        text.Write(sql.AsSpan(copied));
+        Assert.Equal(reader.BaseStream.Length, reader.BaseStream.Position);
+        return Encoding.UTF8.GetString(text.WrittenSpan);
+    }
+}
+
 public class LiteralTests
 {
     private static string Literal(object? value)
@@ -189,6 +309,20 @@ public class ValueReaderTests
         Assert.Equal(-1250, ValueReader.Read<int>(Tag.Decimal, cell));
         var error = Assert.Throws<InvalidCastException>(() => ValueReader.Read<decimal>(Tag.Decimal, new byte[16]));
         Assert.Contains("::text", error.Message);
+    }
+
+    [Fact]
+    public void Addresses_decode_and_a_network_keeps_its_prefix()
+    {
+        // As a server sends them: an IPv4 address in the first four of the sixteen bytes.
+        byte[] v4 = [4, 10, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32];
+        Assert.Equal("10.1.2.3", ValueReader.Read<string>(Tag.Inet, v4));
+        Assert.Equal("10.1.2.3/32", ValueReader.Read<string>(Tag.Cidr, v4));
+        v4[17] = 8;
+        Assert.Equal("10.1.2.3/8", ValueReader.Read<string>(Tag.Inet, v4));
+        byte[] v6 = [6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 128];
+        Assert.Equal("2001:db8::1", ValueReader.Read<string>(Tag.Inet, v6));
+        Assert.Equal("2001:db8::1/128", ValueReader.Read<string>(Tag.Cidr, v6));
     }
 
     [Fact]

@@ -760,10 +760,10 @@ fn non_ascii_and_quoted_constraint_names_over_the_wire() {
         "ALTER TABLE {t} ADD CONSTRAINT IF NOT EXISTS \"名2\" UNIQUE (tenant_id, id, n)",
         "CREATE UNIQUE INDEX IF NOT EXISTS {t}_索引 ON {t} (tenant_id, id, f)",
         "ALTER TABLE {t} ADD CONSTRAINT \"my key\" UNIQUE (tenant_id, id, n, s)",
-        "ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (id WITH =)",
     ] {
         pair.ok(ddl);
     }
+    pair.fails_alike("ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (id WITH =)");
     pair.fails_alike("INSERT INTO {t} (tenant_id, id) VALUES (1, -5)");
     pair.compare("non-ASCII names");
     pair.refused("ALTER TABLE {t} ADD CONSTRAINT 価格_u UNIQUE (id)", "partition key column");

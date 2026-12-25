@@ -14,7 +14,7 @@ export const Tag = {
   F32: 11, F64: 12, Char: 13, String: 14,
   TimestampTz: 15, Bool: 16, Uuid: 17, Inet: 18, Numeric: 19, Bytea: 20,
   Array: 21, JsonbDocument: 22, Jsonb: 23, Interval: 24,
-  Date: 29, Time: 30, Timestamp: 46, Json: 47, Vector: 48,
+  Date: 29, Time: 30, Timestamp: 46, Json: 47, Vector: 48, Cidr: 52,
   Null: 253,
 } as const;
 
@@ -152,19 +152,28 @@ export function uuidText(buf: Uint8Array, at: number): string {
   return s;
 }
 
+/** An inet cell: a family byte, sixteen address bytes (an IPv4 address in the first four), the prefix length. */
 function inetText(buf: Uint8Array, at: number, size: number): string {
   if (size !== 18) return hex(buf, at, at + size);
-  const v4 = buf[at] === 4 || buf[at] === 2;
+  const v4 = buf[at] === 4;
   const prefix = buf[at + 17]!;
   let address: string;
   if (v4) {
-    address = `${buf[at + 13]}.${buf[at + 14]}.${buf[at + 15]}.${buf[at + 16]}`;
+    address = `${buf[at + 1]}.${buf[at + 2]}.${buf[at + 3]}.${buf[at + 4]}`;
   } else {
     const groups: string[] = [];
     for (let i = 0; i < 16; i += 2) groups.push(((buf[at + 1 + i]! << 8) | buf[at + 2 + i]!).toString(16));
-    address = compressV6(groups);
+    // An IPv4-mapped address prints its IPv4 part as one.
+    address = groups.slice(0, 5).every((g) => g === '0') && groups[5] === 'ffff'
+      ? `::ffff:${buf[at + 13]}.${buf[at + 14]}.${buf[at + 15]}.${buf[at + 16]}`
+      : compressV6(groups);
   }
   return prefix === (v4 ? 32 : 128) ? address : `${address}/${prefix}`;
+}
+
+/** A `cidr` as it prints: with its prefix length, which `inetText` leaves out for a whole address. */
+export function cidrText(value: unknown): unknown {
+  return typeof value === 'string' && !value.includes('/') ? `${value}/${value.includes(':') ? 128 : 32}` : value;
 }
 
 function compressV6(groups: string[]): string {
@@ -235,6 +244,7 @@ export function decodeCell(tag: number, buf: Uint8Array, dv: DataView, at: numbe
     case Tag.I128: return wide(i128(dv, at), o.bigint);
     case Tag.U128: return wide(u128(dv, at), o.bigint);
     case Tag.Inet: return inetText(buf, at, size);
+    case Tag.Cidr: return cidrText(inetText(buf, at, size));
     case Tag.JsonbDocument:
       throw new RasterizedDbError('usage', 'this is a stored JSONB document, not JSON text: select the column as col::text');
     default:
@@ -352,7 +362,7 @@ export function parseArrayText(text: string, element: ElementParser | undefined)
 /** PostgreSQL type OIDs this client reads specially. */
 export const Oid = {
   bool: 16, bytea: 17, char: 18, int8: 20, int2: 21, int4: 23, text: 25, oid: 26,
-  json: 114, float4: 700, float8: 701, varchar: 1043, date: 1082, time: 1083,
+  json: 114, cidr: 650, float4: 700, float8: 701, varchar: 1043, date: 1082, time: 1083,
   timestamp: 1114, timestamptz: 1184, interval: 1186, numeric: 1700, uuid: 2950, jsonb: 3802,
   boolArray: 1000, int2Array: 1005, int4Array: 1007, int8Array: 1016, textArray: 1009,
   float4Array: 1021, float8Array: 1022, numericArray: 1231, varcharArray: 1015, uuidArray: 2951,

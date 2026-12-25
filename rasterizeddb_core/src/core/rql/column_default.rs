@@ -75,13 +75,14 @@ impl ColumnDefault {
     pub fn into_vec(&self) -> Vec<u8> {
         let mut out = vec![0u8; COLUMN_DEFAULT_SIZE as usize];
 
-        let filtered: String = self
-            .column
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let name = filtered.as_bytes();
-        let name_len = name.len().min(128);
+        // UTF-8, cut at a character boundary within 128 bytes, as a CHECK's
+        // name is: filtered to ASCII letters, `va]l` or `prénom` was kept as
+        // a column the table has not. The layout is unchanged.
+        let name = self.column.as_bytes();
+        let mut name_len = name.len().min(128);
+        while !self.column.is_char_boundary(name_len) {
+            name_len -= 1;
+        }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
         let expression = self.expression.as_bytes();
@@ -893,6 +894,12 @@ mod tests {
             identity: None,
         };
         assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        // Mutation: the name kept without what is no ASCII letter or digit,
+        // and the column's DEFAULT lost.
+        for column in ["va]l", "prénom", "sale date"] {
+            let entry = ColumnDefault { column: column.to_string(), ..entry.clone() };
+            assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        }
     }
 
     /// A column whose name merely contains the keyword is not a DEFAULT clause.

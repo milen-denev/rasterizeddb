@@ -4645,13 +4645,13 @@ struct StatementInfo {
     /// client declared none (`param_infer`). Bind decodes values as these: a
     /// client encodes each one as the type it was told.
     inferred_oids: Option<Vec<i32>>,
-    /// For each parameter, whether it stands, whole, where a text column
-    /// takes it (`param_infer`), with the schema generation that was read
-    /// under. Bind asks this of every untyped number-looking value, and the
+    /// For each parameter, `text` or the timestamp type when it stands,
+    /// whole, where a column of one takes it (`param_infer`), with the schema
+    /// generation that was read under. Bind asks this of every untyped number-looking value, and the
     /// answer is the text's and the schema's alone, so it is worked out once
     /// rather than by tokenizing the statement twice per Bind. Keyed like a
     /// [`DescribeCacheEntry`]: the generation is read before the inference.
-    text_slots: Option<(u64, Box<[bool]>)>,
+    text_slots: Option<(u64, Box<[Option<i32>]>)>,
     /// Its place among what the session keeps, where that is counted.
     kept: Option<crate::core::kept::Kept>,
 }
@@ -5145,16 +5145,26 @@ where
                 };
                 let slots = (0..params.len())
                     .map(|idx| {
-                        whole.get(idx).copied().unwrap_or(false)
-                            && matches!(placed.get(idx).copied().flatten(), Some(25 | 1042 | 1043 | 19))
+                        if !whole.get(idx).copied().unwrap_or(false) {
+                            return None;
+                        }
+                        match placed.get(idx).copied().flatten() {
+                            Some(25 | 1042 | 1043 | 19) => Some(25),
+                            // `20240131` sent as text is a day, and unquoted
+                            // a count of microseconds.
+                            Some(stamp @ (1114 | 1184)) => Some(stamp),
+                            _ => None,
+                        }
                     })
                     .collect();
                 info.text_slots = Some((generation, slots));
             }
             if let Some((_, slots)) = &info.text_slots {
-                for (p, text) in params.iter_mut().zip(slots.iter()) {
-                    if p.oid == 0 && *text {
-                        p.oid = 25;
+                for (p, slot) in params.iter_mut().zip(slots.iter()) {
+                    match slot {
+                        Some(25) if p.oid == 0 => p.oid = 25,
+                        Some(oid) if untyped_number(&*p) => p.oid = *oid,
+                        _ => {}
                     }
                 }
             }
@@ -9942,6 +9952,13 @@ where
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
         return fail_statement(state, stream, code, &message).await;
+    }
+    // Not what a partitioned table keeps of its own CREATE, run for a new
+    // partition.
+    if !state.partition_internal
+        && let Some(message) = crate::core::rql::unique_key::exclusion_refusal(stmt, |name| database.has_table(name))
+    {
+        return fail_statement(state, stream, "0A000", &message).await;
     }
     // Encrypted columns (`column_crypto`): the client's text, before any
     // pass rewrites it, may not compute on one.

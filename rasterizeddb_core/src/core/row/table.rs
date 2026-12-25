@@ -2895,6 +2895,12 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Whether this is a relation a statement made for itself
+    /// ([`crate::core::rql::cte::is_statement_relation`]).
+    pub(crate) fn is_statement_relation(&self) -> bool {
+        crate::core::rql::cte::is_statement_relation(&self.schema.name)
+    }
+
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
     /// the snapshot every read of that statement shares
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
@@ -2905,6 +2911,16 @@ impl<S: StorageIO> Table<S> {
             return Visibility::All;
         };
         let noting = if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+            // A relation the reading transaction made for its statement is
+            // read as that transaction sees it. The statement's snapshot may
+            // be another's: the wire materialises `UPDATE … FROM (SELECT …)
+            // x` and takes it there, and the update then runs under an id of
+            // its own. What it materialised in turn (an EXISTS counted for
+            // each joined row) came back empty, and the update changed
+            // nothing, saying so.
+            if tx != FROZEN_TX && self.max_writer.load(AtomicOrdering::SeqCst) == tx && self.is_statement_relation() {
+                return self.visibility_for(tx);
+            }
             crate::core::rql::statement_snapshot::Noting::Derived
         } else {
             crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer)
@@ -6389,7 +6405,7 @@ impl<S: StorageIO> Table<S> {
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
         let generation = self.cache_generation();
-        let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
+        let cache_generation = (cache && self.caches_queries() && !crate::core::vector::proposed_in_scope()).then(|| cache_generation_for(&visibility, generation)).flatten();
 
         // Read from an index in the statement's order when one holds it
         // (`ordered_window_rows`). Boxed: taken by few statements, and held
@@ -6845,7 +6861,7 @@ impl<S: StorageIO> Table<S> {
         // retired by a mutation that lands while it runs.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
         let generation = self.cache_generation();
-        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
+        let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries() && !crate::core::vector::proposed_in_scope());
 
         // As the row-mode read: `ORDER BY … LIMIT` from an index in order.
         // An ordered read is row mode's either way (`process_into_bytes`),

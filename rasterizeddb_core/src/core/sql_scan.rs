@@ -5305,11 +5305,31 @@ fn quantified_at(text: &str, word: usize, after_word: usize, operators: &[&str])
         return None;
     }
     let operand_text = before[..operand_end].trim_end();
-    let start = operand_text
-        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
-        .map_or(0, |p| p + operand_text[p..].chars().next().map_or(1, char::len_utf8));
+    let name_start = |text: &str| {
+        text.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"')))
+            .map_or(0, |p| p + text[p..].chars().next().map_or(1, char::len_utf8))
+    };
+    let mut start = name_start(operand_text);
+    // `a::int`: the column with its casts. Of `'sad'::mood` the type alone
+    // was taken for a column.
+    while let Some(head) = operand_text[..start].trim_end().strip_suffix("::") {
+        let head = head.trim_end();
+        start = name_start(head);
+        if start == head.len() {
+            return None;
+        }
+    }
     let operand = &operand_text[start..];
     if operand.is_empty() || operand.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    // The end of a longer operand (`a + b`, `s COLLATE "C"`) is not compared
+    // alone.
+    let leads = operand_text[..start].trim_end();
+    let word = &leads[name_start(leads)..];
+    if leads.ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '!', '@', '?', '<', '>', ':', ')', ']', '\''])
+        || ["COLLATE", "ZONE", "TIME", "DOUBLE", "CHARACTER", "BIT"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    {
         return None;
     }
     let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
@@ -7255,6 +7275,14 @@ mod spaced_identifier_tests {
             Some("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"),
         );
         assert_eq!(quantified_array_operators("SELECT 1 FROM t WHERE ip = ANY('{10.0.0.9}'::inet[])"), None);
+        // The whole operand, or none of it.
+        assert_eq!(
+            quantified_array_operators("SELECT 1 FROM t WHERE NOT t.n::text::int < ANY('{7,8}'::int[])").as_deref(),
+            Some("SELECT 1 FROM t WHERE NOT (t.n::text::int < '7'::int OR t.n::text::int < '8'::int)"),
+        );
+        for left in ["'sad'::mood", "a + b", "s || t.s", "f(a)::int", "s COLLATE c", "a::timestamp with time zone", "a::double precision", "5::int"] {
+            assert_eq!(quantified_array_operators(&format!("SELECT {left} < ANY('{{8}}'::int[])")), None, "{left}");
+        }
         assert_eq!(
             quantified_array_operators("SELECT 1 FROM t WHERE id = ANY(ARRAY(SELECT id FROM u WHERE (a) = 1 LIMIT 3)) AND b").as_deref(),
             Some("SELECT 1 FROM t WHERE id = ANY(SELECT id FROM u WHERE (a) = 1 LIMIT 3) AND b"),

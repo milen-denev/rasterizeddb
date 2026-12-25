@@ -1544,6 +1544,11 @@ fn jsonb_delete(a: &[Value]) -> Result<Value, String> {
         Value::Data { db_type: DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64, .. } => {
             jsonpath::without_element(&doc, int_of(&a[1], "the index")?)?
         }
+        // A whole decimal is an index too, as `j - 1` is: a client writes one
+        // with its type (`1::numeric`), and as a key it removed nothing.
+        Value::Data { db_type: DbType::DECIMAL, .. } if text_of(&a[1]).parse::<i64>().is_ok() => {
+            jsonpath::without_element(&doc, int_of(&a[1], "the index")?)?
+        }
         key => jsonpath::without_keys(&doc, &[text_of(key)])?,
     };
     Ok(data(left, DbType::JSONB))

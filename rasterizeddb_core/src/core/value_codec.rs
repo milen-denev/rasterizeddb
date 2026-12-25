@@ -418,9 +418,9 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
 /// `YYYY-MM-DD HH:MM[:SS[.ffffff]]`, the same with `T` instead of a space, and
-/// an optional trailing `Z` or `±HH[:MM]` offset. A bare integer is taken as
-/// microseconds already, so existing callers that stored epoch values keep
-/// working.
+/// an optional trailing `Z` or `±HH[:MM]` offset. `YYYYMMDD` is that day; any
+/// other bare integer is taken as microseconds already, so existing callers
+/// that stored epoch values keep working.
 /// Days in `month` of the proleptic Gregorian `year`.
 pub fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
@@ -456,7 +456,17 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
         .enumerate()
         .all(|(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
     {
-        return s.parse::<i64>().ok();
+        let number = s.parse::<i64>().ok()?;
+        // Eight digits that are a day of the calendar are that day
+        // (`20240101`), as PostgreSQL and a `date` column read them. As
+        // microseconds they were some seconds after 1970.
+        if s.len() == 8 && number >= 10_000_101 {
+            let (year, month, day) = (number / 10_000, (number / 100 % 100) as u32, (number % 100) as u32);
+            if (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day) {
+                return Some(days_from_civil(year, month, day) * 86_400 * 1_000_000);
+            }
+        }
+        return Some(number);
     }
 
     let bytes = s.as_bytes();
@@ -3676,6 +3686,23 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
     }
 }
 
+/// [`encode_literal`] for a value as the statement writes it, quotes and all.
+///
+/// An unquoted integer written for a timestamp is a count of microseconds,
+/// whatever its digits spell; `'20240131'` is a day. Decided by the text
+/// alone, so that a peer replaying the statement reads it alike.
+pub fn encode_written_literal(db_type: &crate::core::db_type::DbType, written: &str) -> Option<Vec<u8>> {
+    use crate::core::db_type::DbType;
+    let bare = written.trim();
+    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
+        && bare.len() == 8
+        && bare.bytes().all(|b| b.is_ascii_digit())
+    {
+        return bare.parse::<i64>().ok().map(|us| us.to_le_bytes().to_vec());
+    }
+    encode_literal(db_type, written)
+}
+
 pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<Vec<u8>> {
     use crate::core::db_type::DbType;
 
@@ -4028,6 +4055,31 @@ mod tests {
         let us = parse_timestamp_us("1900-06-15 12:00:00").unwrap();
         assert!(us < 0);
         assert_eq!(format_timestamp_us(us), "1900-06-15 12:00:00");
+    }
+
+    #[test]
+    fn eight_digits_are_a_day_where_the_calendar_has_it() {
+        let day = parse_timestamp_us("2024-01-31");
+        assert_eq!(parse_timestamp_us("20240131"), day);
+        assert_eq!(parse_timestamp_local_us(" 20240131 "), day);
+        // No such day, or not eight digits: a count of microseconds.
+        for count in [20240230i64, 20241301, 2024013, 202401310, 1_767_225_600_000_000, -2024013] {
+            assert_eq!(parse_timestamp_us(&count.to_string()), Some(count), "{count}");
+        }
+    }
+
+    /// Written without quotes the digits are a count of microseconds.
+    #[test]
+    fn an_unquoted_integer_is_a_count_of_microseconds() {
+        use crate::core::db_type::DbType;
+        let bytes = |us: i64| Some(us.to_le_bytes().to_vec());
+        let day = parse_timestamp_us("2024-01-31").unwrap();
+        for ty in [DbType::DATETIME, DbType::TIMESTAMP] {
+            assert_eq!(encode_written_literal(&ty, " 20240131 "), bytes(20_240_131));
+            assert_eq!(encode_written_literal(&ty, "'20240131'"), bytes(day));
+            assert_eq!(encode_written_literal(&ty, "'2024-01-31'"), bytes(day));
+            assert_eq!(encode_written_literal(&ty, "1767225600000000"), bytes(1_767_225_600_000_000));
+        }
     }
 
     #[test]

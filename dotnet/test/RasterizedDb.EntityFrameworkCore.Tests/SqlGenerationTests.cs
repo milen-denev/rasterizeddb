@@ -76,6 +76,19 @@ public class SqlGenerationTests(ITestOutputHelper output)
         Assert.Contains("date_part('year', b.\"CreatedAt\")", Sql(context.Blogs.Where(b => b.CreatedAt.Year == 2024)));
     }
 
+    /// <summary><c>5 / 2</c> is the integer 2.</summary>
+    [Fact]
+    public void A_whole_decimal_constant_is_no_integer()
+    {
+        using var context = Context();
+        var sql = Sql(context.Blogs.Select(b => (b.IsPublic ? 5m : 3m) / 2m));
+        Assert.Contains("THEN 5.0", sql);
+        Assert.Contains("ELSE 3.0", sql);
+        Assert.Contains("/ 2.0", sql);
+        Assert.Contains("> (-5.0)", Sql(context.Blogs.Where(b => b.Rating > -5m)));
+        Assert.Contains("> 1.25", Sql(context.Blogs.Where(b => b.Rating > 1.25m)));
+    }
+
     [Fact]
     public void Joins_groups_and_subqueries_generate()
     {

@@ -245,9 +245,7 @@ pub mod __private {
     /// statement would render too long for it. For an embedder that hands
     /// requests to the engine itself (`rasterizeddb_embedded`).
     pub fn request_with(sql: &str, params: &[&dyn crate::ToSql]) -> crate::Result<Vec<u8>> {
-        let exec = crate::params::exec_request_with(sql, params.len(), |i, out| {
-            push_param(out, &params[i].to_param())
-        })?;
+        let exec = crate::params::exec_request_with(sql, params.len(), |i| params[i].to_param())?;
         match exec {
             Some(request) => Ok(request),
             None => Ok(crate::params::render_dyn(sql, params)?.into_bytes()),
@@ -256,7 +254,7 @@ pub mod __private {
 
     /// [`request_with`] for values given as [`Param`](crate::Param)s.
     pub fn request(sql: &str, params: &[crate::Param<'_>]) -> crate::Result<Vec<u8>> {
-        let exec = crate::params::exec_request_with(sql, params.len(), |i, out| push_param(out, &params[i]))?;
+        let exec = crate::params::exec_request_with(sql, params.len(), |i| params[i])?;
         match exec {
             Some(request) => Ok(request),
             None => Ok(crate::params::render(sql, params)?.into_bytes()),

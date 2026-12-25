@@ -80,7 +80,10 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
+| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right; `ON DUPLICATE KEY UPDATE` too. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `/*!80036 … */` | its text; a comment when its version is above the server's |
 | multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING` |
+| `other.t` in a write, where `other` is another database of the server | refused (1235): `USE` that database first |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
@@ -198,7 +201,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 
 | T-SQL | Sent as |
 |---|---|
-| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.` |
+| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database of the server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
 | `CROSS APPLY (…) t`, `OUTER APPLY (…) t` | `CROSS JOIN LATERAL`, `LEFT JOIN LATERAL … ON true` |
 | `TOP (n)`, `OFFSET … FETCH` | `LIMIT … OFFSET …`; `UPDATE/DELETE TOP` by primary key |
 | `a + b` with a string side | `\|\|` |
@@ -280,7 +283,17 @@ cannot be NULL is sent as written, and keeps the scan's own sort.
 
 **TRY_CAST / TRY_CONVERT** are NULL where the value's text does not read as
 the type (`pg_input_is_valid`). A value of another type is judged by its
-text: `TRY_CAST(1.5 AS int)` is NULL, where SQL Server answers 1.
+text, a number seen to have a fraction after it is cut.
+
+**Numbers with a fraction.** A `decimal`, `money`, `float` or `real` parameter
+or variable that holds a whole value divides as its type (`@d / 2` over 5 is
+2.5). Where a whole number is made of a value the statement shows to have a
+fraction (a literal, such a parameter or variable, a table's column, and
+arithmetic of them), it is cut toward zero as in SQL Server: in `CAST`,
+`CONVERT` and `TRY_CAST`, in a value stored in a whole-number column, and in a
+variable (`DECLARE @i int = 2.7` is 2; a `decimal` variable is rounded to its
+places). Of anything else (a derived table's column, a function's result) the
+fraction is rounded, as PostgreSQL rounds it.
 
 **Text is case-insensitive by default**, as under SQL Server's default
 collation: a text column a `CREATE TABLE` or `ADD COLUMN` makes without a
