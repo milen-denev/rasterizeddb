@@ -1570,7 +1570,8 @@ lookups belong in a tenant-led index.
   decisions are dropped (none was open), and the shard refuses to start with a
   map that gives it other ranges. `rdb-shard resolve` then rolls back what was
   prepared. `rdb-shard marks` lists marks, `drop-mark` removes one. Retention
-  keeps the snapshot and the logs a mark needs until the mark is dropped.
+  does not keep a snapshot because of a mark: the mark goes with the last one
+  it can be restored from.
   Single-shard transactions are not held, so two of them on two shards are not
   ordered by the mark.
 

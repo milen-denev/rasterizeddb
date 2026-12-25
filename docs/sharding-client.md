@@ -215,7 +215,9 @@ mark was taken under and prints the steps: stop everything, restore each shard
 into a new directory with `--restore-at-mark NAME`, start each with that map
 and a new `--s3-prefix`, run `resolve`, start the gateways.
 
-A mark keeps the snapshot and logs it needs in the archive until `drop-mark`.
+A mark does not keep snapshots: it goes with the last one it can be restored
+from, which `--s3-retain-snapshots` removes in time. `drop-mark` takes it out
+earlier ([s3-backup.md](s3-backup.md) §8.1).
 The design is in [sharding.md](sharding.md) §12.
 
 ## Splitting a shard

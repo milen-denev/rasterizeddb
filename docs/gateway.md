@@ -324,12 +324,15 @@ seen. A gateway restarted with an older map refuses to start.
 #### Gateways and shards of different versions
 
 Update one at a time, and one kind after the other. Either order is safe:
-in none of the mixed pairs that were tried did a statement fail that works
-with 1.2.9 on both sides. What differs is when a fault of 1.2.9 goes away:
-an `Execute` sent with `Flush` and not yet `Sync` outside a transaction (a
-pipeline) is refused with `0A000` until the *shard* is 1.2.10. So with
-clients that use pipelines update the shards first. To go back, take the
-opposite order.
+in the mixed pairs that were tried, one kind of statement failed that works
+with 1.2.9 on both sides: a 1.2.10 shard refuses a schema change in a `DO`
+block or a function from a 1.2.9 gateway, with a route key too (`RDB02`), if
+the map has more than one shard. Run none until both are updated.
+
+What differs is when a fault of 1.2.9 goes away: an `Execute` sent with
+`Flush` and not yet `Sync` outside a transaction (a pipeline) is refused with
+`0A000` until the *shard* is 1.2.10. So with clients that use pipelines update
+the shards first. To go back, take the opposite order.
 
 A gateway from 1.2.10 on tells the shard which credentials a login was checked
 against, and the shard checks that they are still the role's:
