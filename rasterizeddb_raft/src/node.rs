@@ -787,6 +787,9 @@ impl RaftNode {
     }
 
     fn send_append(&mut self, to: NodeId) {
+        /// The bytes of commands past which an append takes no further
+        /// entry: a transport has a most that one message may be.
+        const MOST_APPENDED: usize = 16 << 20;
         let Some(p) = self.progress.get(&to).cloned() else {
             return;
         };
@@ -807,7 +810,7 @@ impl RaftNode {
         // Flow control: no more than max_inflight ahead of what it matched.
         let window_end = p.matched.saturating_add(self.timing.max_inflight).max(p.next);
         let hi = self.log.last_index().min(window_end);
-        let entries = self.log.slice(p.next, hi, self.timing.max_append);
+        let entries = self.log.slice_to_send(p.next, hi, self.timing.max_append, MOST_APPENDED);
         if let Some(last) = entries.last()
             && let Some(p) = self.progress.get_mut(&to)
         {
