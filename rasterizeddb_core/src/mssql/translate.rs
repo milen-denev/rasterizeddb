@@ -8920,6 +8920,9 @@ fn table_constraint(
                 matching_paren(part, open).ok_or_else(|| TsqlError::syntax("unbalanced index"))?;
             no_deferral(&part[close + 1..])?;
             let unique = part[p..open].iter().any(|t| t.is_word("UNIQUE"));
+            if unique {
+                only_a_filter_of_nulls(part, open, close)?;
+            }
             let cols = index_columns(&part[open + 1..close])?;
             Ok((
                 None,
@@ -9687,6 +9690,28 @@ fn not_null_filter(tokens: &[Token]) -> Option<Vec<String>> {
     }
 }
 
+/// A filter only narrows which rows an index holds. Not unique, the index
+/// over every row answers the same queries. Unique, a filter of
+/// `k IS NOT NULL [AND …]` over key columns leaves out only rows whose key
+/// holds a NULL, which a unique key here never compares equal anyway (EF Core
+/// puts one on every unique index over a nullable column). Any other filter
+/// would constrain different rows and is refused. `open` and `close` are the
+/// parentheses of the index's columns in `tokens`.
+fn only_a_filter_of_nulls(tokens: &[Token], open: usize, close: usize) -> Result<(), TsqlError> {
+    // From past the column list: started on its `)`, the search ran at
+    // depth -1 and never found the WHERE.
+    let Some(w) = find_top(tokens, close + 1, &["WHERE"]) else { return Ok(()) };
+    let keys: Vec<String> = split_commas(&tokens[open + 1..close])
+        .iter()
+        .filter_map(|p| p.first().and_then(|t| t.ident()).map(str::to_lowercase))
+        .collect();
+    let end = find_top(tokens, w + 1, &["WITH", "ON"]).unwrap_or(tokens.len());
+    match not_null_filter(&tokens[w + 1..end]) {
+        Some(filtered) if filtered.iter().all(|c| keys.contains(c)) => Ok(()),
+        _ => Err(TsqlError::unsupported("a filtered unique index other than `key IS NOT NULL [AND …]`")),
+    }
+}
+
 fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
     let _ = cx;
     let unique = tokens.iter().take(4).any(|t| t.is_word("UNIQUE"));
@@ -9709,31 +9734,8 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         matching_paren(&tokens, open).ok_or_else(|| TsqlError::syntax("unbalanced column list"))?;
     no_deferral(&tokens[close + 1..])?;
     let cols = index_columns(&tokens[open + 1..close])?;
-    // From past the column list: started on its `)`, the search ran at
-    // depth -1 and never found the WHERE, so every filtered index was built
-    // whole, a unique one refusing rows its filter left out.
-    if let Some(w) = find_top(&tokens, close + 1, &["WHERE"]) {
-        // A filter only narrows which rows the index holds. Not unique, the
-        // index over every row answers the same queries. Unique, a filter of
-        // `k IS NOT NULL [AND …]` over key columns leaves out only rows whose
-        // key holds a NULL, which a unique key here never compares equal
-        // anyway (EF Core puts one on every unique index over a nullable
-        // column). Any other filter would constrain different rows.
-        if unique {
-            let keys: Vec<String> = split_commas(&tokens[open + 1..close])
-                .iter()
-                .filter_map(|p| p.first().and_then(|t| t.ident()).map(str::to_lowercase))
-                .collect();
-            let end = find_top(&tokens, w + 1, &["WITH", "ON"]).unwrap_or(tokens.len());
-            match not_null_filter(&tokens[w + 1..end]) {
-                Some(filtered) if filtered.iter().all(|c| keys.contains(c)) => {}
-                _ => {
-                    return Err(TsqlError::unsupported(
-                        "a filtered unique index other than `key IS NOT NULL [AND …]`",
-                    ))
-                }
-            }
-        }
+    if unique {
+        only_a_filter_of_nulls(&tokens, open, close)?;
     }
     let statements = vec![format!(
         "CREATE {}INDEX {} ON {} ({})",
@@ -11074,9 +11076,13 @@ mod tests {
             "CREATE UNIQUE INDEX [IX_D] ON [P] ([Sku]) WHERE [Deleted] = 0",
             "CREATE UNIQUE INDEX [IX_D] ON [P] ([Sku]) WHERE [Other] IS NOT NULL",
             "CREATE UNIQUE INDEX [IX_D] ON [P] ([Sku]) WHERE [Sku] IS NOT NULL OR [Name] IS NOT NULL",
+            // Written inside CREATE TABLE, the filter was dropped.
+            "CREATE TABLE p2 (sku int, deleted bit, INDEX ix UNIQUE (sku) WHERE deleted = 0)",
         ] {
             assert!(translate(sql, lex(sql).unwrap(), &e).is_err(), "{sql}");
         }
+        let inline = "CREATE TABLE p2 (sku int, deleted bit, INDEX ix UNIQUE (sku) WHERE sku IS NOT NULL, INDEX iy (sku) WHERE deleted = 0)";
+        assert!(translate(inline, lex(inline).unwrap(), &e).is_ok());
     }
 
     #[test]
