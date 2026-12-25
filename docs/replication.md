@@ -795,10 +795,19 @@ would need a per-row commit stamp, which the storage format does not carry.
 
 ### 9.7 Nodes of different releases
 
-A node runs each statement again, so it has to know it. A node does not ask
-what release its peers run. Bring every node to 1.2.10 before you use what is
-new in it: a `DEFAULT` that names the session, is a condition (`(1 = 1)`) or is
-a number outside the range of its column; a `CHECK`, a `DEFAULT` or a generated
-column that calls a function which reads a table; `SET EXPRESSION`; an `UPDATE`
-of a column-only table. A 1.2.9 node refuses such a statement, and with the
-`abort` policy the stream stops there until the node is upgraded.
+A node runs each statement again, so it has to know it. Bring every node to
+1.2.10 before you use what is new in it: a `DEFAULT` that names the session, is
+a condition (`(1 = 1)`) or is a number outside the range of its column; a
+`CHECK`, a `DEFAULT` or a generated column that calls a function which reads a
+table; `SET EXPRESSION`; an `UPDATE` of a column-only table. A 1.2.9 node
+refuses such a statement, and with the `abort` policy the stream stops there
+until the node is upgraded.
+
+Some schema changes are refused (`0A000`) while a peer has not said that it
+runs 1.2.10: declarations that name the session or call a function, `DROP
+IDENTITY`, `SET GENERATED`, `DROP EXPRESSION`, `SET EXPRESSION` and the options
+of an identity column's sequence. A peer that this node has not reached since it
+started counts as one that has not said so. Start that peer, or remove it from
+this node's peers. A new partition of a table with an identity column is refused
+only while a peer has said that it is older. An `UPDATE` of a column-only table
+is not checked.

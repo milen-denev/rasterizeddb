@@ -192,8 +192,23 @@ pub(super) fn sets_a_sequence(words: &[&str]) -> bool {
 }
 
 /// Refuses on the leader an `ALTER TABLE` that 1.2.9 refuses or passes over,
-/// while a member does not say that it is newer: `what` says which.
+/// while a member does not say that it is newer: `what` says which. So on a
+/// node that sends its statements to peers.
 pub(super) fn members_know(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
+    group_knows(database, table, what, tx)?;
+    peers_know(database, table, what, tx)
+}
+
+/// [`members_know`] of the change that has a partition number its rows from
+/// its parent's sequence. Making a partition does that by itself, which a peer
+/// that is only away does not stop: one that has said it is older does.
+pub(super) fn members_share_a_sequence(database: &Database, table: &str, tx: TxId) -> Result<(), String> {
+    const WHAT: &str = "an identity column numbered by another table's sequence";
+    group_knows(database, table, WHAT, tx)?;
+    unless(database, table, WHAT, tx, crate::replication::Replication::no_peer_is_older)
+}
+
+fn group_knows(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
     #[cfg(feature = "sharding_raft")]
     if is_logged(database, table, tx)
         && let Err(why) = crate::core::shard::members::all_know()
@@ -201,6 +216,26 @@ pub(super) fn members_know(database: &Database, table: &str, what: &str, tx: TxI
         return Err(format!("0A000: {what} on \"{table}\" is not supported yet: {why}"));
     }
     let _ = (database, table, what, tx);
+    Ok(())
+}
+
+/// [`members_know`] of the peers alone that run this node's statements again.
+/// One of 1.2.9 stops at a change it refuses, and one that it passes over
+/// ([`is_passed_over_by_older`]) leaves its rows other than they are here.
+pub(super) fn peers_know(database: &Database, table: &str, what: &str, tx: TxId) -> Result<(), String> {
+    unless(database, table, what, tx, crate::replication::Replication::peers_know_1_2_10)
+}
+
+fn unless(
+    database: &Database,
+    table: &str,
+    what: &str,
+    tx: TxId,
+    holds: impl Fn(&crate::replication::Replication) -> Result<(), String>,
+) -> Result<(), String> {
+    if !is_logged(database, table, tx) && repeats(database, table, tx) {
+        holds(&database.replication).map_err(|why| format!("0A000: {what} on \"{table}\" is not supported yet: {why}"))?;
+    }
     Ok(())
 }
 

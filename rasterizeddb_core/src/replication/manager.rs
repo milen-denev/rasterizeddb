@@ -917,6 +917,16 @@ impl Replication {
         }
     }
 
+    /// Whether no peer has answered this node since it started without saying
+    /// that it runs 1.2.10; else which one has.
+    pub fn no_peer_is_older(&self) -> Result<(), String> {
+        let older = |peer: &Arc<PeerHandle>| peer.remote_node() != 0 && !peer.knows_1_2_10();
+        match self.peers().into_iter().filter(older).map(|peer| peer.name.clone()).min() {
+            Some(name) => Err(format!("replication peer \"{name}\" runs a release before 1.2.10")),
+            None => Ok(()),
+        }
+    }
+
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }

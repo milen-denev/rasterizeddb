@@ -1202,6 +1202,44 @@ async fn a_peer_that_goes_away_is_reported_down_with_nothing_to_send_it() {
     assert_eq!(one.replication.local_seq(), 0, "the test wrote something; it must not");
 }
 
+/// What a peer of 1.2.9 would stop at is refused where it is asked for, and
+/// is taken once no such peer is sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_a_peer_of_1_2_9_does_not_know_is_refused() {
+    let peer = stand_in_peer(Duration::from_secs(30)).await;
+    let (socket, port) = listener();
+    let one = super::test_support::in_memory_database().await;
+    run_ok(&one, "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY, v INT, g INT GENERATED ALWAYS AS (v * 2) STORED)").await;
+    let mut config = ReplicationConfig {
+        node_id: 1,
+        listen_port: port,
+        peers: vec![PeerConfig::new("two", format!("127.0.0.1:{}", peer.port))],
+        ..Default::default()
+    };
+    brisk(&mut config);
+    one.replication.set_config(config).expect("a valid configuration");
+    one.replication.serve_on(socket);
+    Database::start_replication(one.clone()).expect("replication should start");
+
+    let two = one.replication.peer("two").expect("the peer is configured");
+    eventually("the link to come up", || async { two.is_connected() }).await;
+    assert!(one.replication.no_peer_is_older().expect_err("it has answered").contains("\"two\""));
+
+    const CHANGE: &str = "ALTER TABLE t ALTER COLUMN id DROP IDENTITY";
+    // The last two 1.2.9 passes over, and answers that it did them.
+    for change in [CHANGE, "ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (v * 3)", "ALTER TABLE t ALTER COLUMN id SET INCREMENT BY 2"] {
+        let answer = String::from_utf8_lossy(&run(&one, change).await).into_owned();
+        assert!(answer.contains("0A000") && answer.contains("\"two\""), "{change}: {answer}");
+    }
+    // One that 1.2.9 knows goes on.
+    run_ok(&one, "ALTER TABLE t ADD COLUMN w INT").await;
+
+    one.replication.remove_peer("two").expect("the peer").stop();
+    run_ok(&one, CHANGE).await;
+    peer.server.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(10), peer.task).await;
+}
+
 #[test]
 fn the_keepalive_is_never_less_often_than_a_third_of_the_request_timeout() {
     let mut config = ReplicationConfig::default();

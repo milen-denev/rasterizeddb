@@ -31861,8 +31861,16 @@ async fn alter_table_action(
             else {
                 return ddl_error(&format!("column '{}' does not exist", name));
             };
-            if repeated::is_passed_over_by_older(&detail) && repeated::of_an_older_leader(database, tx) {
-                return ddl_ok(0);
+            if repeated::is_passed_over_by_older(&detail) {
+                if repeated::of_an_older_leader(database, tx) {
+                    return ddl_ok(0);
+                }
+                // `DROP EXPRESSION` asks below, once there is one to drop.
+                if first == "SET"
+                    && let Err(e) = repeated::peers_know(database, &plan.table_name, &format!("ALTER COLUMN … {upper}"), tx)
+                {
+                    return ddl_error(&e);
+                }
             }
 
             // `SET COMPRESSION zstd(9)` / `lz4` / `pglz` / `default`: the
@@ -32304,7 +32312,11 @@ async fn alter_table_action(
             // `PARTITION BY` table is given (`share_counters`), the column is
             // an identity one numbered from `n`, whatever it was.
             if upper.starts_with("SET GENERATED") {
-                if let Err(e) = repeated::members_know(database, &plan.table_name, "ALTER COLUMN … SET GENERATED", tx) {
+                let known = match upper.contains(" SEQUENCE NAME ") {
+                    true => repeated::members_share_a_sequence(database, &plan.table_name, tx),
+                    false => repeated::members_know(database, &plan.table_name, "ALTER COLUMN … SET GENERATED", tx),
+                };
+                if let Err(e) = known {
                     return ddl_error(&e);
                 }
                 return match set_generated(&plan.table_name, &schema, &field, detail["SET GENERATED".len()..].trim()) {

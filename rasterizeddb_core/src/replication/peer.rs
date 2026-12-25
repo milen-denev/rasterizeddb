@@ -205,7 +205,7 @@ impl PeerHandle {
     /// The node id the peer gave in its handshake, or 0 before it has.
     #[inline]
     pub fn remote_node(&self) -> NodeId {
-        self.remote_node.load(Ordering::Relaxed)
+        self.remote_node.load(Ordering::Acquire)
     }
 
     /// The position a peer reported that this node's own log does not reach,
@@ -485,10 +485,11 @@ async fn connect(replication: &Arc<Replication>, peer: &Arc<PeerHandle>) -> Resu
     }
 
     replication.clock().observe(ack.clock);
-    peer.remote_node.store(ack.node_id, Ordering::Relaxed);
     peer.codec
         .store(ack.codec.as_wire() as u64, Ordering::Relaxed);
     peer.knows.store(u64::from(ack.knows), Ordering::Relaxed);
+    // After what it knows: who reads that it has answered reads that too.
+    peer.remote_node.store(ack.node_id, Ordering::Release);
 
     let mut link = Link {
         client,
