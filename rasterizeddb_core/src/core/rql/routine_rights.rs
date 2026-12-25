@@ -13,7 +13,9 @@
 //!
 //! What an earlier release writes, it writes to the name. The overloads' own
 //! rows count only while the name's are the sum of them, so such a write is
-//! for every overload, as it was meant.
+//! for every overload, as it was meant. One that leaves the sum as it is (a
+//! REVOKE that another overload had) is not told from none: RELEASES.md says
+//! to repeat it.
 
 use std::collections::{BTreeMap, BTreeSet};
 

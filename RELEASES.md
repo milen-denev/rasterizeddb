@@ -88,6 +88,11 @@ This release keeps the databases of different customers on one server further ap
 
 A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings first.
 
+1.2.9 keeps the rights of a function by its name, and what it changes there is for every overload when you update again. Two changes it makes to a function with overloads that have different rights are not seen by 1.2.10, on a 1.2.9 node of a mixed group too. Repeat them on 1.2.10:
+
+- **A `GRANT` or `REVOKE` that one of the overloads had already**: `REVOKE EXECUTE ON FUNCTION f(int, int) FROM PUBLIC` when only `f(int)` was revoked. Until it is repeated, `f(int, int)` is open to PUBLIC.
+- **A `CREATE OR REPLACE` without `SECURITY DEFINER`** of the one overload that had it. Until it is repeated, the new body runs with the rights of the function's owner.
+
 ## 1.2.9 (2026-12-22)
 
 ### Row security: read this if you use policies
