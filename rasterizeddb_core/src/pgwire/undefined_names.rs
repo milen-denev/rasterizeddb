@@ -792,7 +792,8 @@ impl Reader<'_> {
                     }
                     // `(x)` names what `x` does, and `GROUP BY (x, y)` is both.
                     let (mut a, mut b) = (a, b);
-                    while toks[a].text == "("
+                    while toks[a].kind == Kind::Open
+                        && toks[a].text == "("
                         && self.close_of(a).is_some_and(|close| close + 1 == b && close > a + 1)
                         && !["select", "with", "values"].iter().any(|w| toks[a + 1].is_word(w))
                     {
