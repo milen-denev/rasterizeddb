@@ -452,6 +452,16 @@ pub(crate) fn from_f64(v: f64) -> Option<PgNum> {
     parse_text(&format!("{mantissa}e{exponent}"))
 }
 
+/// The `NUMERIC` a column stores of `value`, where that is a float with one.
+pub(crate) fn of_float(value: &super::expr::Value) -> Option<PgNum> {
+    use crate::core::db_type::DbType;
+    match value {
+        super::expr::Value::Data { bytes, db_type: DbType::F64 } => from_f64(f64::from_le_bytes(bytes.as_slice().try_into().ok()?)),
+        super::expr::Value::Data { bytes, db_type: DbType::F32 } => from_f32(f32::from_le_bytes(bytes.as_slice().try_into().ok()?)),
+        _ => None,
+    }
+}
+
 /// `float4_numeric`: the same with six significant digits (`FLT_DIG`).
 pub(crate) fn from_f32(v: f32) -> Option<PgNum> {
     if !v.is_finite() {

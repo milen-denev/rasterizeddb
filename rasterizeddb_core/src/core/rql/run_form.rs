@@ -246,14 +246,29 @@ pub(super) fn of_a_with(database: &Database, routine: &Routine, inside: bool) ->
 }
 
 /// The PL/pgSQL body that runs `routine` for the rows of a statement that
-/// calls it; `None` where its call is put in.
-pub(super) async fn for_rows(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
+/// calls it; `None` where its call is put in. With it, whether that is only
+/// for what it tells the client: it could be put in too.
+pub(super) async fn for_rows(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<(Routine, bool)>, Refusal> {
     if let Some(run) = of(database, routine, tx).await? {
-        return Ok(Some(run));
+        return Ok(Some((run, false)));
     }
-    let runs = routine.language == "plpgsql"
-        && (functions::body_of(routine).is_err() || calls_one_that_is_run(database, routine, tx).await?);
-    Ok(runs.then(|| routine.clone()))
+    if routine.language != "plpgsql" {
+        return Ok(None);
+    }
+    let mut told = tells(&routine.body);
+    let runs = functions::body_of(routine).is_err() || calls_one_that_is_run(database, routine, tx, &mut told).await?;
+    Ok((runs || told).then(|| (routine.clone(), !runs)))
+}
+
+/// Whether a PL/pgSQL body has a `RAISE` that a client is told of and that
+/// ends nothing.
+fn tells(body: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
+    if !contains_ignore_ascii_case(body, b"raise") {
+        return false;
+    }
+    let (toks, _) = tokens_spanned(body);
+    toks.windows(2).any(|pair| is_kw(&pair[0], "RAISE") && ["NOTICE", "WARNING", "INFO"].iter().any(|level| is_kw(&pair[1], level)))
 }
 
 /// Whether `routine`, whose `search_path` has the permanent relations first,
@@ -267,8 +282,9 @@ fn calls_past_temporaries(database: &Database, routine: &Routine) -> bool {
 }
 
 /// Whether what `routine` calls, however deep, has one that cannot be put in,
-/// or is itself.
-async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<bool, Refusal> {
+/// or is itself. `told` is set where one tells the client something
+/// ([`tells`]).
+async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>, told: &mut bool) -> Result<bool, Refusal> {
     if functions::calls_itself(routine) {
         return Ok(true);
     }
@@ -291,6 +307,7 @@ async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: 
                 if around || functions::calls_itself(&called) || functions::body_of(&called).is_err() || called.runs_under_settings() {
                     return Ok(true);
                 }
+                *told |= called.language == "plpgsql" && tells(&called.body);
                 bodies.push(called.body);
             }
             read.push(name);
@@ -302,6 +319,16 @@ async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_that_tells_the_client_is_found() {
+        for body in ["BEGIN RAISE NOTICE 'x'; RETURN 1; END", "begin if a then raise  warning 'x'; end if; return 1; end", "BEGIN RAISE INFO 'x'; RETURN 1; END"] {
+            assert!(tells(body), "{body}");
+        }
+        for body in ["BEGIN RAISE LOG 'x'; RETURN 1; END", "BEGIN RAISE DEBUG 'x'; RETURN 1; END", "BEGIN RETURN 'raise notice'; END", "BEGIN RETURN raise; END"] {
+            assert!(!tells(body), "{body}");
+        }
+    }
 
     #[test]
     fn one_query_is_told_from_what_is_run() {
