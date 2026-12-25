@@ -3136,3 +3136,68 @@ async fn mysql_a_recursion_stops_at_its_depth() {
     assert_eq!(n, 0, "a statement that was stopped wrote nothing");
     assert_eq!(pg.query(&to(1200), &[]).await.unwrap().len(), 1200);
 }
+
+/// UPDATE and DELETE over joined tables write the joined rows of the table
+/// named, however the join is written; what cannot be is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_write_over_a_join_writes_the_joined_rows() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE jw_a (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    c.execute("CREATE TABLE jw_b (id BIGINT PRIMARY KEY, y BIGINT, x BIGINT)").await.unwrap();
+    c.execute("INSERT INTO jw_a VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)").await.unwrap();
+    c.execute("INSERT INTO jw_b VALUES (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)").await.unwrap();
+    for sql in [
+        "UPDATE jw_a JOIN jw_b ON jw_a.id = jw_b.id SET jw_a.x = 9, jw_b.x = 9",
+        "UPDATE jw_a STRAIGHT_JOIN jw_b ON jw_a.id = jw_b.id SET jw_a.x = 9",
+        "UPDATE jw_a NATURAL JOIN jw_b SET jw_a.x = 9",
+        "UPDATE jw_a, jw_b SET jw_a.x = 9 WHERE jw_a.id = jw_b.id",
+    ] {
+        let e = c.execute(sql).await.unwrap_err();
+        assert_eq!(code(&e).0, Some(1235), "{sql}: {e}");
+    }
+    // The joined table's column, never the first one's of that name.
+    c.execute("UPDATE jw_a JOIN jw_b ON jw_a.id = jw_b.id SET jw_b.x = 9 WHERE jw_a.x < 4").await.unwrap();
+    let written: Vec<i64> = sqlx::query_scalar("SELECT x FROM jw_b ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(written, [9, 9, 0, 0]);
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT x FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+    assert_eq!(kept, [1, 2, 3, 4, 5, 6]);
+    for (sql, left) in [
+        ("DELETE jw_a FROM jw_a LEFT JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.id IS NULL AND jw_a.id > 1", vec![1i64, 2, 3, 4, 5]),
+        ("DELETE jw_a FROM jw_a CROSS JOIN jw_b WHERE jw_a.id = jw_b.id AND jw_b.y = 5", vec![1, 2, 3, 4]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id) WHERE jw_b.y = 4", vec![1, 2, 3]),
+        ("DELETE FROM jw_a USING jw_a JOIN jw_b ON jw_a.id = jw_b.id WHERE jw_b.y = 3", vec![1, 2]),
+        ("DELETE jw_a FROM jw_a JOIN jw_b USING (id)", vec![1]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), 1, "{sql}");
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_a ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(ids, left, "{sql}");
+    }
+    // Prepared, with a parameter: by a key of two columns, and over a CROSS
+    // JOIN.
+    c.execute("CREATE TABLE jw_l (o BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY (o, n))").await.unwrap();
+    c.execute("INSERT INTO jw_l VALUES (2, 1), (2, 2), (3, 1), (4, 1), (9, 1)").await.unwrap();
+    for (sql, y, left) in [
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.y = ? AND l.n = 1", 2i64, vec![22i64, 31, 41, 91]),
+        ("DELETE l FROM jw_l l CROSS JOIN jw_b b WHERE l.o = b.id AND b.y = ?", 3, vec![22, 41, 91]),
+        ("DELETE l FROM jw_l l LEFT JOIN jw_b b ON l.o = b.id WHERE b.id IS NULL AND l.n = ?", 1, vec![22, 41]),
+    ] {
+        assert_eq!(sqlx::query(sql).bind(y).execute(&mut c).await.unwrap().rows_affected(), 1, "{sql}");
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT o * 10 + n FROM jw_l ORDER BY o, n").fetch_all(&mut c).await.unwrap();
+        assert_eq!(rows, left, "{sql}");
+    }
+    // Of two rows alike, the one the target's label names.
+    c.execute("CREATE TABLE jw_c (id BIGINT PRIMARY KEY, x BIGINT)").await.unwrap();
+    for (sql, left) in [
+        ("DELETE jw_c FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id < jw_c.id", 1i64),
+        ("DELETE z FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id > jw_c.id", 1),
+        ("DELETE z FROM jw_c z JOIN jw_c ON z.x = jw_c.x AND z.id < jw_c.id", 2),
+    ] {
+        c.execute("DELETE FROM jw_c").await.unwrap();
+        c.execute("INSERT INTO jw_c VALUES (1, 7), (2, 7)").await.unwrap();
+        c.execute(sql).await.unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM jw_c").fetch_all(&mut c).await.unwrap();
+        assert_eq!(ids, [left], "{sql}");
+    }
+}
