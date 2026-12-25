@@ -189,18 +189,23 @@ fn is_stage(table: &str) -> bool {
 /// itself or of a session's temporary table: the name it changes, which is
 /// what stands before its first `(` or `AS`, has the reserved prefix. Such
 /// a table is on the node that made it and nowhere else; sent on, every
-/// follower refused the reserved name and its group halted.
+/// follower refused the reserved name and its group halted. A `DROP INDEX`
+/// names it before the index (`Database::index_drop`).
 fn names_temporary(sql: &str) -> bool {
     let prefix = crate::core::rql::cte::TEMP_TABLE_PREFIX;
     let head = sql.split('(').next().unwrap_or(sql);
     let mut words = head.split_whitespace();
+    let mut is = |word: &str| words.next().is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let parts = if is("DROP") && is("INDEX") { 2 } else { 1 };
     let mut named = false;
-    for word in &mut words {
+    for word in head.split_whitespace() {
         if word.eq_ignore_ascii_case("AS") {
             break;
         }
-        let name = word.rsplit('.').next().unwrap_or(word).trim_matches(|c| c == '"' || c == ';' || c == ',');
-        named |= name.starts_with(prefix) || is_stage(name);
+        for name in word.rsplit('.').take(parts) {
+            let name = name.trim_matches(|c| c == '"' || c == ';' || c == ',');
+            named |= name.starts_with(prefix) || is_stage(name);
+        }
     }
     named
 }
@@ -430,6 +435,8 @@ mod temporary_tests {
             "CREATE INDEX i ON __cte_tmp_00000000000000a1_t (id)",
             "ALTER TABLE public.__cte_tmp_00000000000000a1_t ADD COLUMN c INT",
             "TRUNCATE __cte_tmp_00000000000000a1_t;",
+            "DROP INDEX \"__cte_tmp_00000000000000a1_t\".\"i\"",
+            "DROP INDEX IF EXISTS \"__cte_tmp_00000000000000a1_my t\".\"i\" CASCADE",
         ] {
             assert!(super::names_temporary(sql), "{sql}");
             assert!(super::is_temp(&super::Op::Ddl { sql: sql.to_string() }), "{sql}");
@@ -440,6 +447,8 @@ mod temporary_tests {
             "ALTER TABLE t ADD COLUMN c INT",
             "CREATE INDEX i ON t (id)",
             "DROP TABLE t",
+            "DROP INDEX public.i",
+            "CREATE TABLE \"__cte_x\".t (id INT)",
         ] {
             assert!(!super::names_temporary(sql), "{sql}");
         }

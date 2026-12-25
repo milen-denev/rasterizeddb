@@ -161,6 +161,18 @@ pub(crate) fn among_own_temporaries() -> bool {
     OWN_TEMPORARIES.try_with(|_| ()).is_ok()
 }
 
+/// Which table's index a `DROP INDEX` drops ([`Database::index_drop`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IndexDrop {
+    /// No temporary table's. With the text the other members run, when that
+    /// is not the statement as written.
+    Written(Option<String>),
+    /// Temporary table `table`'s; `sent` names the table before the index.
+    OfTemporary { table: String, sent: String },
+    /// A member's statement of a temporary table that has no such index here.
+    NotHere,
+}
+
 /// Whether `table` is a session's temporary table, or a statement's.
 pub(crate) fn is_temporary(table: &str) -> bool {
     table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
@@ -477,21 +489,66 @@ impl Database {
     /// The table whose index `name` a statement means, of those `has` finds
     /// it on. For a session's `DROP INDEX` ([`with_own_temporaries`]): its own
     /// temporary table's when one has an index of the name, whatever its
-    /// kind, and never another session's temporary table's.
+    /// kind, and never another session's temporary table's. For any other
+    /// statement, a member's of a group among them: a temporary table's only
+    /// when no other table has one.
     pub(crate) fn index_table(&self, name: &str, has: impl Fn(&TableSchema) -> bool) -> Option<String> {
         let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
         let mine = own.as_ref().and_then(|own| self.own_index_table(name, |table| own.iter().any(|o| o == table)));
+        let temporaries = own.is_none() && {
+            let mut held = false;
+            self.each_schema(|table, schema| held |= !is_temporary(table) && declares_index(schema, name));
+            !held
+        };
         let mut found: Option<String> = None;
         self.each_schema(|table, schema| {
             let asked = match &mine {
                 Some(mine) => table == mine,
-                None => own.is_none() || !is_temporary(table),
+                None => temporaries || !is_temporary(table),
             };
             if found.is_none() && asked && has(schema) {
                 found = Some(table.to_string());
             }
         });
         found
+    }
+
+    /// What `sql`, a `DROP INDEX`, drops, and what the other members of a
+    /// group are told of it. An index's name alone does not say that it is a
+    /// temporary table's: a member without that table took it for its own
+    /// table's index of the name. So the table is written before the name,
+    /// where every release reads a schema and passes over it. A Raft group is
+    /// not sent such a statement at all (`shard::capture`).
+    pub(crate) fn index_drop(&self, sql: &str) -> IndexDrop {
+        use crate::core::rql::path_index;
+        let Some((name, if_exists)) = path_index::parse_drop(sql) else {
+            return IndexDrop::Written(None);
+        };
+        let named = path_index::drop_qualifier(sql).filter(|table| is_temporary(table));
+        let text = |table: Option<&str>| {
+            use crate::core::value_codec::double_quoted;
+            format!(
+                "DROP INDEX {}{}{}{}",
+                if if_exists { "IF EXISTS " } else { "" },
+                table.map_or_else(String::new, |table| format!("{}.", double_quoted(table))),
+                double_quoted(&name),
+                if path_index::drop_cascades(sql) { " CASCADE" } else { "" }
+            )
+        };
+        let own = OWN_TEMPORARIES.try_with(Clone::clone).ok();
+        let table = match (&own, &named) {
+            (Some(own), _) => self.own_index_table(&name, |table| own.iter().any(|o| o == table)),
+            (None, Some(named)) => match self.own_index_table(&name, |table| table == named) {
+                None => return IndexDrop::NotHere,
+                found => found,
+            },
+            (None, None) => self.index_owner(&name).filter(|table| is_temporary(table)),
+        };
+        match table {
+            Some(table) => IndexDrop::OfTemporary { sent: text(Some(&table)), table },
+            // (A client's: what it wrote before the name means nothing here.)
+            None => IndexDrop::Written(named.map(|_| text(None))),
+        }
     }
 
     /// The temporary table with an index `name` that is `own`.

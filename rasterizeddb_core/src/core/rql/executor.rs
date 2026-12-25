@@ -28313,15 +28313,24 @@ async fn execute_with_need_inner(
                     };
                 }
             }
-            let response = match Box::pin(execute_drop_index(sql, &database)).await {
-                Some(response) => response,
-                None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+            use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+            let run = async {
+                match Box::pin(execute_drop_index(sql, &database)).await {
                     Some(response) => response,
-                    None => Box::pin(execute_drop_path_index(sql, &database)).await,
-                },
+                    None => match Box::pin(execute_drop_unique_index(sql, &database, tx)).await {
+                        Some(response) => response,
+                        None => Box::pin(execute_drop_path_index(sql, &database)).await,
+                    },
+                }
+            };
+            // The other members are told whose index it was.
+            let (response, sent) = match database.index_drop(sql) {
+                IndexDrop::Written(sent) => (run.await, sent),
+                IndexDrop::OfTemporary { table, sent } => (with_own_temporaries(vec![table], run).await, Some(sent)),
+                IndexDrop::NotHere => (ddl_ok(0), None),
             };
             if response.first() != Some(&3) {
-                note_write(&database, tx, depth, sql, None);
+                note_write(&database, tx, depth, sent.as_deref().unwrap_or(sql), None);
             }
             return response;
         }

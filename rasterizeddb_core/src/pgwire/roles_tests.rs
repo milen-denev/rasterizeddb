@@ -1213,6 +1213,54 @@ async fn an_index_of_a_temporary_table_is_its_sessions_to_drop() {
     assert!(held.schema().secondary_indexes.iter().any(|i| !i.is_deleted && i.name == "zz_p"));
 }
 
+/// The other members of a group are told which temporary table a dropped
+/// index was of: they drop that one or none, never another table's of the
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drop_of_a_temporary_tables_index_names_the_table() {
+    use crate::core::database::block_ddl::{IndexDrop, with_own_temporaries};
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    /// `sql` as a member runs it.
+    async fn apply(db: &Arc<Database>, sql: &str) {
+        let purpose = recognize_query_purpose(sql).unwrap();
+        let response = Box::pin(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, db.clone())).await;
+        assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+    let db = db().await;
+    let mut admin = session(&db);
+    roles(&db, &mut admin, &["alice"]).await;
+    ok(&db, &mut admin, "CREATE TABLE perm (a INT)").await;
+    ok(&db, &mut admin, "CREATE UNIQUE INDEX zz_p ON perm (a)").await;
+    let mut s = session(&db);
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TEMP TABLE zz (a INT)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+    let real = s.state.temp_tables[0].real.clone();
+    let held = |table: &str| {
+        let view = db.schema_view(table).unwrap();
+        view.schema().unique_keys.iter().any(|k| !k.is_deleted && k.name == "zz_p")
+    };
+    let sent = format!("DROP INDEX IF EXISTS \"{real}\".\"zz_p\" CASCADE");
+    let told = with_own_temporaries(vec![real.clone()], async { db.index_drop("DROP INDEX IF EXISTS zz_p CASCADE") }).await;
+    assert_eq!(told, IndexDrop::OfTemporary { table: real.clone(), sent: sent.clone() });
+    // Of a session that has no such table, whatever it wrote before the name.
+    let written = format!("DROP INDEX \"{real}\".zz_p");
+    let told = with_own_temporaries(Vec::new(), async { db.index_drop(&written) }).await;
+    assert_eq!(told, IndexDrop::Written(Some("DROP INDEX \"zz_p\"".to_string())));
+
+    assert!(held("perm") && held(&real));
+    apply(&db, &sent).await;
+    assert!(held("perm") && !held(&real));
+    // A member without it.
+    assert_eq!(db.index_drop(&sent), IndexDrop::NotHere);
+    apply(&db, &sent).await;
+    assert!(held("perm"));
+    // One that names no table is the permanent one's, whoever has another.
+    ok(&db, &mut s, "CREATE UNIQUE INDEX zz_p ON zz (a)").await;
+    apply(&db, "DROP INDEX zz_p").await;
+    assert!(!held("perm") && held(&real));
+}
+
 /// An INSERT that sets every column of the row in its way (MySQL's REPLACE)
 /// runs with INSERT and DELETE; one that keeps a column of it needs UPDATE.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
