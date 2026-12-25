@@ -66,7 +66,9 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
                     return Err(("42P01", format!("relation \"{table}\" does not exist")));
                 }
             }
-            Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
+            // (Under the name a table is kept by: one is found in another case.)
+            let kept = |n: String| (database.resolve_key(&n).unwrap_or_else(|| n.clone()), n);
+            Resolved { keys: names.into_iter().map(kept).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
         }
         Target::Sequences(names) => {
             for name in &names {
@@ -565,6 +567,33 @@ where
                                     privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
                                 }
                                 (None, _) => {}
+                            }
+                            if label == "table" {
+                                // Its grants on the table's columns too, as
+                                // in PostgreSQL, and those of the roles that
+                                // lost the privilege with it, just above.
+                                let lost = |role: &str| role == grantee || (existing.is_some() && dependents.iter().any(|d| d == role));
+                                let on_columns = |r: &&AclRow| {
+                                    r.relation == *table
+                                        && r.privilege.split_once(':').is_some_and(|(base, _)| base == p)
+                                        && lost(&r.grantee)
+                                };
+                                for row in rows.iter().filter(on_columns) {
+                                    if grant_option_only && row.grantee == *grantee {
+                                        if row.grantable {
+                                            let row = AclRow { grantable: false, ..row.clone() };
+                                            privileges::put(database, &row, tx).await.map_err(|e| fail("XX000", e))?;
+                                        }
+                                        continue;
+                                    }
+                                    let filter = format!(
+                                        "relation = {} AND grantee = {} AND privilege = {}",
+                                        crate::auth::quote(table),
+                                        crate::auth::quote(&row.grantee),
+                                        crate::auth::quote(&row.privilege)
+                                    );
+                                    privileges::delete_where(database, &filter, tx).await.map_err(|e| fail("XX000", e))?;
+                                }
                             }
                         }
                     }
