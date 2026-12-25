@@ -6100,6 +6100,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
+                                field.without_time_zone = without_zone;
                             }
                         }
                         // A call inside an expression reads its computed
@@ -6119,6 +6120,7 @@ pub fn plan(
                     if key.write_order as usize == *position {
                         key.db_type = db_type.clone();
                         key.size = db_type.get_size();
+                        key.without_time_zone = without_zone;
                     }
                 }
             }

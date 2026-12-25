@@ -2172,3 +2172,23 @@ async fn a_place_in_order_by_over_a_join_is_the_item_there() {
         assert_eq!(one(&db, &mut s, sql).await, by_place, "{sql}");
     }
 }
+
+/// A `timestamp` a join groups by is a timestamp without a zone in a set
+/// operation too.
+#[tokio::test]
+async fn a_grouped_timestamp_of_a_join_has_no_zone_in_a_union() {
+    let db = db().await;
+    let mut s = session(&db, "postgres", true);
+    ok(&db, &mut s, "CREATE TABLE gz_a (id INT PRIMARY KEY, ts TIMESTAMP)").await;
+    ok(&db, &mut s, "CREATE TABLE gz_b (id INT PRIMARY KEY, aid INT)").await;
+    ok(&db, &mut s, "INSERT INTO gz_a VALUES (1, '2026-03-04 05:06:07')").await;
+    ok(&db, &mut s, "INSERT INTO gz_b VALUES (1, 1), (2, 1)").await;
+    let sql = "SELECT date_trunc('hour', a.ts), count(*) FROM gz_a a JOIN gz_b b ON b.aid = a.id \
+               GROUP BY date_trunc('hour', a.ts) \
+               UNION ALL SELECT ts, 9 FROM gz_a ORDER BY 2";
+    assert_eq!(
+        one(&db, &mut s, sql).await,
+        vec![r(&[Some("2026-03-04 05:00:00"), Some("2")]), r(&[Some("2026-03-04 05:06:07"), Some("9")])],
+        "{sql}"
+    );
+}
