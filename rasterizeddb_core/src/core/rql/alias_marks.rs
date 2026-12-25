@@ -53,7 +53,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     let columns_of = |name: &str| -> Option<Vec<String>> {
         // What a view or a temporary table calls its columns is not known
         // here: any name may be one.
-        if is_temporary(name) || database.views.contains(name) {
+        if is_temporary(name) || database.names_a_view(name) {
             return Some(Vec::new());
         }
         let view = database.schema_view(name)?;

@@ -43,7 +43,7 @@ fn columns_in(database: &Database, name: &str, real: &dyn Fn(&str) -> Option<Str
     if real.is_none() && is_temporary(name) {
         return None;
     }
-    if real.is_none() && database.views.contains(name) {
+    if real.is_none() && database.names_a_view(name) {
         return views(name);
     }
     let view = database.schema_view(real.as_deref().unwrap_or(name))?;

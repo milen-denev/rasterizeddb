@@ -67,7 +67,7 @@ async fn columns_of(database: &Arc<Database>, state: &mut SessionState, name: &s
     if let Some(columns) = plpgsql_types::table_columns(database, real.as_deref().unwrap_or(name)) {
         return Ok(Some(columns));
     }
-    if !database.views.contains(name) {
+    if !database.names_a_view(name) {
         return Ok(None);
     }
     let described = Box::pin(query(database, state, &format!("SELECT * FROM {} LIMIT 0", quote_ident(name)))).await?;

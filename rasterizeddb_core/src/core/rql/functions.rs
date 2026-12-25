@@ -3611,7 +3611,7 @@ pub(crate) type ViewColumns = std::collections::HashMap<String, Option<Vec<Strin
 pub(crate) async fn read_view_columns(database: &Arc<Database>, names: Vec<String>, tx: Option<TxId>, views: &mut ViewColumns) {
     let mut names: Vec<String> = names
         .into_iter()
-        .filter(|n| !views.contains_key(n) && database.views.contains(n) && database.schema_view(n).is_none())
+        .filter(|n| !views.contains_key(n) && database.names_a_view(n) && database.schema_view(n).is_none())
         .collect();
     names.sort();
     names.dedup();

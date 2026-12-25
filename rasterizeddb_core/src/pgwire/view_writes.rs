@@ -202,7 +202,7 @@ pub(super) async fn target(
 
 /// The view that `text` writes; `None` when it writes none.
 fn written_view(database: &Database, text: &str) -> Option<String> {
-    relation_references(text).into_iter().find(|r| r.is_written() && database.views.contains(&r.name)).map(|r| r.name)
+    relation_references(text).into_iter().find(|r| r.is_written() && database.names_a_view(&r.name)).map(|r| r.name)
 }
 
 /// What [`target_text`] and what it calls are asked for one view of a write.

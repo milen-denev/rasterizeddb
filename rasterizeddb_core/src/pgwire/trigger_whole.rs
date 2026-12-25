@@ -1192,7 +1192,7 @@ pub(in crate::pgwire) async fn as_it_goes(database: &Arc<Database>, state: &Sess
     }
     let written = crate::core::rql::lock_set::relation_references(stmt).into_iter().find(|r| r.is_written()).map(|r| r.name);
     // (Through a view the rows are those of a table with another name.)
-    let written = written.filter(|name| !database.views.contains(name));
+    let written = written.filter(|name| !database.names_a_view(name));
     let asks = |text: &str| crate::core::sql_scan::contains_ignore_ascii_case(text, b"select");
     let (head, list) = crate::core::rql::lexer_ir::returning_split(stmt).unwrap_or((stmt, ""));
     if !asks(list) {

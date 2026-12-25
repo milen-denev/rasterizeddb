@@ -41,7 +41,7 @@ fn is_found(database: &Database, ty: &str, name: &str) -> bool {
         own_temporaries::holds(&n)
             || database.schema_view(&n).is_some()
             || database.is_partitioned(&n)
-            || database.views.contains(&n)
+            || database.names_a_view(&n)
             || n.starts_with("pg_")
     })
 }

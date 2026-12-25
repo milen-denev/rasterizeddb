@@ -47,7 +47,7 @@ pub(super) fn may_read(database: &Arc<Database>, routine: &Routine, written: Opt
     use crate::core::rql::{call_scope, functions};
     written.is_none_or(|table| contains_ignore_ascii_case(&routine.body, table.as_bytes()))
         || !functions::called_routines(database, &routine.body).is_empty()
-        || call_scope::Text::new(&routine.body).relations().iter().any(|n| database.views.contains(n))
+        || call_scope::Text::new(&routine.body).relations().iter().any(|n| database.names_a_view(n))
 }
 
 /// Whether `text` calls a function that has to be run for each row of a write
@@ -164,7 +164,7 @@ impl LaterCalls {
         let Some(table) = lock_set::relation_references(text).into_iter().find(|r| r.is_written()).map(|r| r.name) else {
             return Ok(None);
         };
-        if database.views.contains(&table) || database.declared_partitions.contains(&table) || database.schema_view(&table).is_none() {
+        if database.names_a_view(&table) || database.declared_partitions.contains(&table) || database.schema_view(&table).is_none() {
             return Ok(None);
         }
         let (head, list) = lexer_ir::returning_split(text).unwrap_or((text, ""));

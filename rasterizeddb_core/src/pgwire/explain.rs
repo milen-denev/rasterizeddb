@@ -462,7 +462,7 @@ fn with_views<'a>(
     use crate::core::rql::views::{self, ViewKind};
     Box::pin(async move {
         let named = |line: &str, start: &str| line.trim_start().strip_prefix(start).map(|r| r.split(' ').next().unwrap_or(r).to_string());
-        if depth >= VIEWS_SHOWN || !lines.iter().any(|l| named(l, "Scan on ").is_some_and(|name| database.views.contains(&name))) {
+        if depth >= VIEWS_SHOWN || !lines.iter().any(|l| named(l, "Scan on ").is_some_and(|name| database.names_a_view(&name))) {
             return lines;
         }
         let items = views::cte_names(statement);
@@ -472,7 +472,7 @@ fn with_views<'a>(
             let line = &lines[at];
             at += 1;
             let view = match named(line, "Scan on ").filter(|name| !items.contains(name) && !hidden.contains(name)) {
-                Some(name) if database.views.contains(&name) => views::lookup(database, &name, tx).await.ok().flatten(),
+                Some(name) if database.names_a_view(&name) => views::lookup(database, &name, tx).await.ok().flatten(),
                 _ => None,
             };
             let Some(view) = view.filter(|v| v.kind == ViewKind::View) else {
@@ -500,7 +500,7 @@ async fn table_written(database: &Arc<Database>, name: &str, event: crate::core:
     use super::view_writes;
     let mut name = name.to_string();
     for _ in 0..VIEWS_SHOWN {
-        let view = match database.views.contains(&name) {
+        let view = match database.names_a_view(&name) {
             true => crate::core::rql::views::lookup(database, &name, tx).await.ok()?,
             false => None,
         };
@@ -920,7 +920,7 @@ where
         let tx = state.current_tx();
         for (start, event) in [("Insert on ", Event::Insert), ("Update on ", Event::Update), ("Delete on ", Event::Delete)] {
             if let Some(name) = lines.first().and_then(|l| l.strip_prefix(start)).filter(|name| !hidden.iter().any(|h| h == name))
-                && database.views.contains(name)
+                && database.names_a_view(name)
                 && let Some(table) = table_written(database, name, event, tx).await
             {
                 lines[0] = format!("{start}{table}");

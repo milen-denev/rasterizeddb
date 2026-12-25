@@ -9033,7 +9033,7 @@ async fn describe_query_text(
     // `'t'::regclass` and the like, as `rewrite_statement_text` reads them.
     if let Ok(Some(text)) = crate::core::rql::reg_casts::rewrite(
         &catalog,
-        &|name: &str| database.schema_view(name).is_some() || database.views.contains(name),
+        &|name: &str| database.schema_view(name).is_some() || database.names_a_view(name),
         &|name: &str| crate::core::rql::reg_casts::names_a_type(database, name),
     ) {
         catalog = text;
@@ -9323,7 +9323,7 @@ async fn describe_query_text(
         // columns' names, or nothing while rows came).
         let mut outer = outer;
         for (k, (name, _)) in relations.iter_mut().enumerate() {
-            if database.schema_view(name).is_some() || database.views.contains(name) {
+            if database.schema_view(name).is_some() || database.names_a_view(name) {
                 let scratch = format!("__described_cte_{k}");
                 outer = relation_named_as(&outer, name, &scratch);
                 *name = scratch;
@@ -15045,7 +15045,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `pg_partition_tree('t'::regclass)` as the one leaf every table is
     // here (`rql::reg_casts::partition_tree`), before its argument is an oid.
     let relation_exists = |name: &str| {
-        database.schema_view(name).is_some() || database.is_partitioned(name) || database.views.contains(name)
+        database.schema_view(name).is_some() || database.is_partitioned(name) || database.names_a_view(name)
     };
     let tree = crate::core::rql::reg_casts::partition_tree(&stmt, &relation_exists)?;
     take(&mut stmt, tree);
@@ -15068,7 +15068,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     let temporary = crate::core::rql::own_temporaries::holds;
     let reg = crate::core::rql::reg_casts::rewrite_with_functions(
         &stmt,
-        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
+        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.names_a_view(name)),
         &|name: &str| crate::core::rql::reg_casts::names_a_type(database, name),
         &|name: &str| database.functions.may_hold(name),
     )?;
@@ -15531,7 +15531,7 @@ async fn another_kind(
             }
             None
         }
-        TableDdl::Alter { name, rename_to: None } if !database.has_table(name) && !database.views.contains(name) => {
+        TableDdl::Alter { name, rename_to: None } if !database.has_table(name) && !database.names_a_view(name) => {
             let kind = match crate::core::rql::sequence_catalog::exists(database, name, tx).await {
                 true => "sequence",
                 false if database.index_owner(name).is_some() => "index",
@@ -15559,7 +15559,7 @@ fn drop_table_refusal(
     if names.len() > 1
         && !if_exists
         && let Some(missing) = names.iter().find(|n| {
-            !there(n) && !database.views.contains(n) && crate::core::rql::sequence::explicit(database.id, n).is_none()
+            !there(n) && !database.names_a_view(n) && crate::core::rql::sequence::explicit(database.id, n).is_none()
         })
     {
         return Some(("42P01", format!("table \"{missing}\" does not exist")));
@@ -24382,7 +24382,7 @@ fn relation_named(database: &Database, state: &SessionState, acl: &[crate::core:
         return Named::Table(fields.into_iter().map(|f| f.name).collect());
     }
     let there = database.has_table(real)
-        || database.views.contains(real)
+        || database.names_a_view(real)
         // Every relation made here has an owner.
         || acl.iter().any(|r| r.relation == name)
         || alter_objects::table_of_index(database, name).is_some()
@@ -26754,7 +26754,7 @@ fn relation_shown(name: &str) -> Option<u32> {
     let relation = catalog_model::catalogue_relation_oid(&name).is_some()
         || database.schema_view(&name).is_some()
         || database.is_partitioned(&name)
-        || database.views.contains(&name)
+        || database.names_a_view(&name)
         || crate::core::rql::sequence::explicit(database.id, &name).is_some()
         || crate::core::rql::sequence_catalog::owned_sequences(&database).iter().any(|(sequence, _, _)| *sequence == name);
     let oid = if relation {

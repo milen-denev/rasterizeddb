@@ -219,7 +219,7 @@ pub(super) fn items_apart(database: &Database, state: &SessionState, stmt: &str)
     if !runs {
         return None;
     }
-    policies::items_apart(stmt, &|name| database.has_table(name) || database.views.contains(name))
+    policies::items_apart(stmt, &|name| database.has_table(name) || database.names_a_view(name))
 }
 
 /// The policies of `table` for `command` (their `USING`) as a condition on

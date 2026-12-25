@@ -59,10 +59,21 @@ const INVOKER: &str = "vi";
 /// than looping.
 const MAX_DEPTH: usize = 32;
 
+/// What a name in the registry is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    View,
+    /// A materialized view, which has a table under its own name.
+    WithRows,
+    /// A view once, whose name a table has taken since.
+    Table,
+}
+
 /// The view names a database's statements are checked for.
 #[derive(Default)]
 pub struct ViewRegistry {
-    names: dashmap::DashMap<String, ()>,
+    /// A dropped view's name stays, for the snapshots that still see it.
+    names: dashmap::DashMap<String, Known>,
     /// When the names were last read from the catalogue table, in
     /// milliseconds since the Unix epoch; 0 before the first read.
     loaded_at: AtomicU64,
@@ -84,14 +95,33 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+impl Database {
+    /// Whether `name` is a view's: one known to this process whose name no
+    /// table has taken since. (A table made in a block that is undone gives
+    /// the name back.)
+    pub(crate) fn names_a_view(&self, name: &str) -> bool {
+        let taken = self.views.names.get(name).is_some_and(|known| *known == Known::Table);
+        self.views.contains(name) && !(taken && (self.has_table(name) || self.is_partitioned(name)))
+    }
+}
+
 impl ViewRegistry {
     /// Whether a view of that name is known to this process.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.names.contains_key(name) || self.temporary.holds(name)
     }
 
-    fn note(&self, name: &str) {
-        self.names.insert(name.to_string(), ());
+    fn note(&self, name: &str, known: Known) {
+        self.names.insert(name.to_string(), known);
+    }
+
+    /// Notes that a table takes the name `name` (`Database::claim_name`).
+    pub(crate) fn taken_by_a_table(&self, name: &str) {
+        if let Some(mut known) = self.names.get_mut(name)
+            && *known == Known::View
+        {
+            *known = Known::Table;
+        }
     }
 
     /// Whether `sql` may name a view: one of the names appears in it.
@@ -126,6 +156,13 @@ impl ViewKind {
             Some(b'm') => ViewKind::Materialized,
             Some(b'c') => ViewKind::Rollup,
             _ => ViewKind::View,
+        }
+    }
+
+    fn known(self) -> Known {
+        match self {
+            ViewKind::View => Known::View,
+            ViewKind::Materialized | ViewKind::Rollup => Known::WithRows,
         }
     }
 
@@ -1216,7 +1253,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         )
     };
     run(database, &sql, tx).await?;
-    database.views.note(&view.name);
+    database.views.note(&view.name, view.kind.known());
     Ok(())
 }
 
@@ -1227,6 +1264,10 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
     }
     let sql = format!("DELETE FROM {VIEW_TABLE} WHERE name = {}", crate::auth::quote(name));
     run(database, &sql, tx).await?;
+    // The next table of this name is no longer its own.
+    if let Some(mut known) = database.views.names.get_mut(name) {
+        *known = Known::View;
+    }
     // Its triggers go with it.
     if super::triggers::may_have_triggers(database, name).await {
         super::triggers::remove_table(database, name, tx).await?;
@@ -1244,7 +1285,8 @@ pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<T
     }
     let sql = format!("UPDATE {VIEW_TABLE} SET name = {} WHERE name = {}", quote(to), quote(from));
     run(database, &sql, tx).await?;
-    database.views.note(to);
+    let known = database.views.names.get(from).map_or(Known::View, |known| *known);
+    database.views.note(to, known);
     super::triggers::rename_table(database, from, to, tx).await?;
     retarget_dependents(database, from, to, tx).await
 }
@@ -1674,7 +1716,9 @@ pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
 /// (`rql::applied_names`).
 pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
     for view in load(database, None, tx).await? {
-        database.views.note(&view.name);
+        // (A name a table has taken in a block still open stays taken.)
+        let known = view.kind.known();
+        database.views.names.entry(view.name).or_insert(known);
     }
     Ok(())
 }
@@ -1700,7 +1744,7 @@ pub fn names_a_known_view(database: &Database, sql: &str) -> bool {
         && database.views.mentioned_in(sql)
         && crate::core::rql::lock_set::relation_references(sql)
             .iter()
-            .any(|r| database.views.contains(&r.name))
+            .any(|r| database.names_a_view(&r.name))
 }
 
 /// What expansion was allowed to leave as a write: `REFRESH` filling its

@@ -1088,7 +1088,7 @@ pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option
         // The views named, then the views and tables those read.
         let mut from = 0;
         loop {
-            let views: Vec<String> = names[from..].iter().filter(|n| database.views.contains(n.as_str())).cloned().collect();
+            let views: Vec<String> = names[from..].iter().filter(|n| database.names_a_view(n.as_str())).cloned().collect();
             from = names.len();
             if views.is_empty() {
                 break;

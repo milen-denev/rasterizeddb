@@ -586,7 +586,7 @@ fn shown(name: &str) -> String {
 /// `name` as the database holds it: as written, or folded when only that is
 /// there, as PostgreSQL folds a name with no quotes.
 fn stored_name(database: &Database, name: &str) -> String {
-    let there = |name: &str| database.relation(name).is_some() || database.views.contains(name);
+    let there = |name: &str| database.relation(name).is_some() || database.names_a_view(name);
     let folded = name.to_ascii_lowercase();
     if !there(name) && there(&folded) { folded } else { name.to_string() }
 }
@@ -1800,7 +1800,7 @@ async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, S
 async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -> Result<Vec<Row>, String> {
     let name = &stored_name(database, name);
     let relation = database.relation(name).ok_or_else(|| {
-        if database.views.contains(name) {
+        if database.names_a_view(name) {
             format!("`{}` is a view: it stores no rows of its own", shown(name))
         } else {
             format!("relation `{}` does not exist", shown(name))

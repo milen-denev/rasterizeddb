@@ -216,7 +216,7 @@ pub(super) fn hides_a_permanent(database: &Database, temp: &TempTable) -> bool {
 }
 
 fn is_permanent(database: &Database, name: &str) -> bool {
-    database.schema_view(name).is_some() || database.views.contains(name)
+    database.schema_view(name).is_some() || database.names_a_view(name)
 }
 
 /// `text`, a query of a function whose `search_path` names `pg_temp` after

@@ -75,7 +75,7 @@ async fn targets(
             all.push(Target::Instead(view, event));
             continue;
         }
-        if database.views.contains(table)
+        if database.names_a_view(table)
             && let Some(view) = crate::core::rql::views::lookup(database, table, tx).await.map_err(failure)?
         {
             *table = view_writes::table_under(database, &view, &[], tx).await.map_err(refusal)?.0;
@@ -155,7 +155,7 @@ async fn meets_written(
     let plain = |name: &str| crate::core::sql_scan::last_name_segment(name).trim_matches('"').to_string();
     let mut reads: Vec<String> = shape.reads.clone();
     // The views it reads and writes through, and those under them.
-    let mut views: Vec<String> = lock_set::relation_references(text).iter().map(|r| plain(&r.name)).filter(|n| database.views.contains(n)).collect();
+    let mut views: Vec<String> = lock_set::relation_references(text).iter().map(|r| plain(&r.name)).filter(|n| database.names_a_view(n)).collect();
     let mut at = 0;
     while let Some(name) = views.get(at).cloned() {
         at += 1;
@@ -165,7 +165,7 @@ async fn meets_written(
         }
         for r in lock_set::relation_references(&crate::core::sql_scan::fold_unquoted_identifiers(&view.definition)) {
             let name = plain(&r.name);
-            if !database.views.contains(&name) {
+            if !database.names_a_view(&name) {
                 reads.push(name);
             } else if !views.contains(&name) {
                 views.push(name);

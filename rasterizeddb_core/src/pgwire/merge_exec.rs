@@ -820,7 +820,7 @@ where
     let (merge, defs) = if defs.iter().any(|d| d.name == merge.target) { apart(merge, defs) } else { (merge, defs) };
     let merge = compared_on_keys(database, merge, &defs);
     let mut into = MergeInto::Table;
-    let mut schema = if database.views.contains(&merge.target)
+    let mut schema = if database.names_a_view(&merge.target)
         && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
     {
         // Said as an UPDATE of one is.

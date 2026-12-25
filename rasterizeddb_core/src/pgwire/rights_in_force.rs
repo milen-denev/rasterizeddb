@@ -21,7 +21,7 @@ fn is_held(database: &Database, state: &SessionState, stmt: &str) -> bool {
     policy_paths::held_role(state) && privileges::has_any(database)
         || view_writes::may_be(database, stmt)
         || crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt).trim_start(), "MERGE")
-            && !lock_set::merge_targets(stmt).iter().all(|name| !database.views.contains(name))
+            && !lock_set::merge_targets(stmt).iter().all(|name| !database.names_a_view(name))
 }
 
 /// Locks the tables and views `stmt` names, and the tables under those views,
@@ -43,12 +43,12 @@ async fn hold(database: &Arc<Database>, state: &SessionState, stmt: &str, resolv
     }
     let mut seen: Vec<String> = Vec::new();
     while !wanted.is_empty() {
-        wanted.retain(|(name, _)| database.views.contains(name) || database.has_table(name));
+        wanted.retain(|(name, _)| database.names_a_view(name) || database.has_table(name));
         // The name of a view is locked before its query is read, and a view
         // read for the first time may have been replaced meanwhile.
         lock_all(database, &wanted).await?;
         let under: Vec<(String, TableMode)> =
-            wanted.drain(..).filter(|(name, _)| database.views.contains(name) && !seen.contains(name)).collect();
+            wanted.drain(..).filter(|(name, _)| database.names_a_view(name) && !seen.contains(name)).collect();
         if under.is_empty() {
             break;
         }
@@ -112,7 +112,7 @@ pub(super) async fn change(database: &Arc<Database>, state: &mut SessionState, n
 /// [`change`] for the view `name`, where there is one. One that keeps its rows
 /// is a table, whose own DDL locks it.
 pub(super) async fn lock_view(database: &Arc<Database>, state: &mut SessionState, name: &str) -> Result<(), String> {
-    if !database.views.contains(name) || database.has_table(name) {
+    if !database.names_a_view(name) || database.has_table(name) {
         return Ok(());
     }
     change(database, state, std::slice::from_ref(&name.to_string())).await
@@ -148,7 +148,7 @@ pub(super) async fn change_table(database: &Arc<Database>, state: &mut SessionSt
 pub(super) async fn hold_query(database: &Arc<Database>, state: &mut SessionState, query: &str) -> Result<(), String> {
     let wanted: Vec<(String, TableMode)> = lock_set::relation_references(query)
         .into_iter()
-        .filter(|r| database.views.contains(&r.name) || database.has_table(&r.name))
+        .filter(|r| database.names_a_view(&r.name) || database.has_table(&r.name))
         .map(|r| (r.name, TableMode::AccessShare))
         .collect();
     lock_all(database, &wanted).await?;

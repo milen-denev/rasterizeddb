@@ -618,7 +618,7 @@ async fn switch_triggers(
 ) -> Result<(), Failure> {
     let tx = state.current_tx();
     if !database.has_table(table) {
-        if database.views.contains(table) {
+        if database.names_a_view(table) {
             let action = if on { "ENABLE" } else { "DISABLE" };
             return Err(("42809", format!("ALTER action {action} TRIGGER cannot be performed on relation \"{table}\"")));
         }

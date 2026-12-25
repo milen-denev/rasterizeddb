@@ -2081,3 +2081,46 @@ async fn a_part_of_a_with_is_done_by_a_views_triggers() {
     )
     .await;
 }
+
+/// The name of a view that was dropped is the next table's own: its rows are
+/// locked and written as any table's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_the_name_of_a_dropped_view() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE zb (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO zb VALUES (1, 10)",
+        "CREATE FUNCTION zf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (kind, block) in [("VIEW", false), ("MATERIALIZED VIEW", false), ("VIEW", true)] {
+        ok(&db, &mut s, &format!("CREATE {kind} zt AS SELECT id, v FROM zb")).await;
+        assert_eq!(said(&db, &mut s, "SELECT v FROM zt").await, said(&db, &mut s, "SELECT v FROM zb").await, "{kind}");
+        if block {
+            ok(&db, &mut s, "BEGIN").await;
+        }
+        ok(&db, &mut s, &format!("DROP {kind} zt")).await;
+        ok(&db, &mut s, "CREATE TABLE zt (id INT PRIMARY KEY, v INT)").await;
+        if block {
+            ok(&db, &mut s, "COMMIT").await;
+        }
+        ok(&db, &mut s, "INSERT INTO zt VALUES (1, 1), (2, 2)").await;
+        let read = said(&db, &mut s, "SELECT v FROM zt WHERE id = 1 FOR UPDATE").await;
+        assert!(read.starts_with('1') && !read.contains("54001"), "{kind} {block}: {read}");
+        ok(&db, &mut s, "CREATE TRIGGER zg BEFORE UPDATE ON zt FOR EACH ROW EXECUTE FUNCTION zf()").await;
+        ok(&db, &mut s, "UPDATE zt SET v = v + 5 WHERE id = 1").await;
+        ok(&db, &mut s, "DELETE FROM zt WHERE id = 2").await;
+        let read = said(&db, &mut s, "SELECT id, v FROM zt").await;
+        assert!(read.starts_with("1|6"), "{kind} {block}: {read}");
+        ok(&db, &mut s, "DROP TABLE zt").await;
+    }
+    // A block that is undone gives the view its name back.
+    ok(&db, &mut s, "CREATE VIEW zt AS SELECT id, v FROM zb").await;
+    for sql in ["BEGIN", "DROP VIEW zt", "CREATE TABLE zt (id INT PRIMARY KEY, v INT)", "ROLLBACK"] {
+        ok(&db, &mut s, sql).await;
+    }
+    let read = said(&db, &mut s, "SELECT v FROM zt FOR UPDATE").await;
+    assert!(read.starts_with("10"), "{read}");
+}

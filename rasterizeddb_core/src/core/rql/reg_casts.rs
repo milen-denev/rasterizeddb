@@ -262,7 +262,7 @@ fn given_by_initdb(oid: i64) -> bool {
 /// Whether `name` is a type's of the database: an enum's, a domain's, or that
 /// of the rows of a table or a view.
 pub(crate) fn names_a_type(database: &Database, name: &str) -> bool {
-    database.types.contains(name) || database.domains.contains(name) || database.schema_view(name).is_some() || database.views.contains(name)
+    database.types.contains(name) || database.domains.contains(name) || database.schema_view(name).is_some() || database.names_a_view(name)
 }
 
 /// An enum's or a domain's name as `regtype` reads it, `mood`, `public.mood`
@@ -2146,7 +2146,7 @@ pub(crate) async fn resolve(
             match user_type_name(&text) {
                 Some((name, array))
                     if database.schema_view(&name).is_some()
-                        || database.views.contains(&name)
+                        || database.names_a_view(&name)
                         || type_exists(database, &name, tx).await.map_err(|e| ("XX000", e))? =>
                 {
                     if call == TYPE_OID_OR_NULL {

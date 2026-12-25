@@ -134,7 +134,7 @@ fn of_table_as(database: &Database, sql: &str) -> Result<Option<String>, Refusal
     let temporary = super::own_temporaries::holds;
     let read = super::reg_casts::rewrite_with_functions(
         query,
-        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
+        &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.names_a_view(name)),
         &|name: &str| super::reg_casts::names_a_type(database, name),
         &|name: &str| database.functions.may_hold(name),
     )?;
@@ -238,7 +238,7 @@ pub(super) fn named_constant<'a>(
                 let temporary = super::own_temporaries::holds;
                 super::reg_casts::rewrite_with_functions(
                     &asked,
-                    &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.views.contains(name)),
+                    &|name: &str| !temporary(name) && (database.schema_view(name).is_some() || database.names_a_view(name)),
                     &|name: &str| super::reg_casts::names_a_type(database, name),
                     &|name: &str| database.functions.may_hold(name),
                 )

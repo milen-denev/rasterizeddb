@@ -41,7 +41,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
         return Ok(None);
     }
     let target_of = |table: &str, column: &str| {
-        if is_temporary(table) || database.views.contains(table) {
+        if is_temporary(table) || database.names_a_view(table) {
             return None;
         }
         let view = database.schema_view(table)?;
@@ -107,7 +107,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Result<Option<String
 
 /// What a `*` over the stored table `table` stands for.
 fn columns_of_table(database: &Database, table: &str) -> Option<Vec<Column>> {
-    if is_temporary(table) || database.views.contains(table) {
+    if is_temporary(table) || database.names_a_view(table) {
         return None;
     }
     let view = database.schema_view(table)?;

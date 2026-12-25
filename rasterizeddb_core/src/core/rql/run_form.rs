@@ -289,7 +289,7 @@ fn tells(body: &str) -> bool {
 fn calls_past_temporaries(database: &Database, routine: &Routine) -> bool {
     routine.temporaries_last()
         && crate::core::rql::own_temporaries::all()
-            .is_some_and(|own| own.iter().any(|(name, _)| database.schema_view(name).is_some() || database.views.contains(name)))
+            .is_some_and(|own| own.iter().any(|(name, _)| database.schema_view(name).is_some() || database.names_a_view(name)))
         && !functions::called_routines(database, &routine.body).is_empty()
 }
 

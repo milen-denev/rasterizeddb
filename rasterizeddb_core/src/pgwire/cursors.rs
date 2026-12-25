@@ -1374,7 +1374,7 @@ async fn current_condition(
     state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
     let table = real_name(database, state, &place.table);
     // PostgreSQL has it so too, whatever the cursor reads.
-    if database.views.contains(&table) {
+    if database.names_a_view(&table) {
         return Ok(Err(("0A000", "WHERE CURRENT OF on a view is not implemented".to_string())));
     }
     let above = crate::core::rql::declared_partitions::parent_of(database, &table, state.current_tx()).await.ok().flatten();

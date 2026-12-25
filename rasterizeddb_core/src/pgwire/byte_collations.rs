@@ -57,7 +57,7 @@ pub(super) fn written_out(database: &Database, sql: &str) -> Option<String> {
     }
     // A view's query is not read here: it may have such a column.
     let reads_one = crate::core::rql::row_version::relations_named(sql).iter().any(|name| {
-        database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)) || database.views.contains(name)
+        database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)) || database.names_a_view(name)
     });
     if !reads_one {
         return None;

@@ -631,6 +631,7 @@ impl Database {
             )),
             Entry::Vacant(slot) => {
                 slot.insert(());
+                self.views.taken_by_a_table(name);
                 Ok(NameClaim {
                     claims: &self.name_claims,
                     name: name.to_string(),
