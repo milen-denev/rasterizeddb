@@ -3148,11 +3148,12 @@ static MODELS: Mutex<Option<HashMap<u64, StdArc<Model>>>> = Mutex::new(None);
 
 pub(crate) fn publish(database: u64, model: StdArc<Model>) {
     // A session's temporary tables are listed to that session only.
-    let model = match model.temporaries.is_empty() {
+    let model = match model.temporaries.is_empty() && !model.procs.iter().any(|p| p.temporary) {
         true => model,
         false => {
             crate::core::rql::own_temporaries::keep_model(model.clone());
             let mut shared = Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) };
+            shared.procs.retain(|p| !p.temporary);
             shared.sequences.retain(|s| !s.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
             StdArc::new(shared)
         }
@@ -3372,7 +3373,7 @@ pub fn plain_expression(text: &str, relation: i64) -> String {
 /// `text` where it cannot be told.
 fn expression_type(text: &str, fields: &[SchemaField], procs: &[ProcRow]) -> i64 {
     let called = text.split('(').next().unwrap_or_default().trim();
-    let of_it = |p: &&ProcRow| p.kind == "f" && p.name.eq_ignore_ascii_case(called);
+    let of_it = |p: &&ProcRow| p.kind == "f" && !p.temporary && p.name.eq_ignore_ascii_case(called);
     if crate::core::rql::expression_key::is_call(text)
         && let Some(p) = procs.iter().find(of_it)
     {
@@ -4323,7 +4324,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 rows.push(vec![
                     V::I(p.oid),
                     t(&p.name),
-                    V::I(NS_PUBLIC),
+                    V::I(p.schema().0),
                     V::I(p.owner),
                     V::I(p.language_oid()),
                     t(p.kind),
@@ -4862,8 +4863,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             ],
         ]
         .into_iter()
-        // The session's temporary tables', while it has any.
-        .chain((!model.temporaries.is_empty()).then(|| {
+        // That of the session's temporary tables and functions, while it has any.
+        .chain((!model.temporaries.is_empty() || model.procs.iter().any(|p| p.temporary)).then(|| {
             use crate::core::rql::own_temporaries::{SCHEMA, SCHEMA_OID};
             vec![V::I(SCHEMA_OID), t(SCHEMA), V::I(BOOTSTRAP_ROLE), V::N]
         }))
@@ -5373,6 +5374,7 @@ mod tests {
             procs: vec![ProcRow {
                 oid: routine_oid("add_vat", &["numeric".to_string()]),
                 name: "add_vat".to_string(),
+                temporary: false,
                 key: "@function:add_vat".to_string(),
                 owner: BOOTSTRAP_ROLE,
                 acl: Vec::new(),

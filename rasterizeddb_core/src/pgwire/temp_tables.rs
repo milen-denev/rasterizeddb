@@ -254,7 +254,12 @@ fn prune(database: &Database, state: &mut SessionState) {
 pub(super) fn listed_to(database: &Database, state: &SessionState, stmt: &str) -> Option<crate::core::rql::own_temporaries::Own> {
     let sequences = super::temp_sequences::made(database, state.temp_session);
     // (Hidden from the body that runs, they are told to be none.)
-    if state.temp_tables.is_empty() && sequences.is_empty() && state.temp_hidden.is_empty() && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass") {
+    if state.temp_tables.is_empty()
+        && sequences.is_empty()
+        && state.temp_hidden.is_empty()
+        && with_routines(database, state).is_none()
+        && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"regclass")
+    {
         return None;
     }
     let own = state.temp_tables.iter().filter(|t| t.on_commit != OnCommit::Transition).chain(&sequences);
@@ -311,26 +316,46 @@ pub(super) fn of_pg_temp(database: &Database, state: &SessionState, sql: &str) -
 /// session called and that stayed. A bare `f()` does not find it, as
 /// PostgreSQL looks for no function there.
 pub(super) fn with_temporary_routines(database: &Database, state: &SessionState, sql: &str) -> Option<String> {
+    routines_named(database, state.temp_session, sql, false)
+}
+
+/// The session's number, when it has functions in `pg_temp`.
+pub(super) fn with_routines(database: &Database, state: &SessionState) -> Option<u64> {
+    database.functions.any_of_session(state.temp_session).then_some(state.temp_session)
+}
+
+/// [`with_temporary_routines`] of the body of the routine `of`: the functions
+/// are its own session's when it is in `pg_temp` itself, else those of the
+/// session that calls it. Without any, a name no function has.
+pub(crate) fn with_own_routines(database: &Database, of: &str, body: &str) -> Option<String> {
+    use crate::core::rql::{own_temporaries, temp_views};
+    let session = temp_views::session_of(of).or_else(own_temporaries::session).unwrap_or_default();
+    routines_named(database, session, body, true)
+}
+
+/// `every`: one that is not there too.
+fn routines_named(database: &Database, session: u64, sql: &str, every: bool) -> Option<String> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_temp") {
         return None;
     }
     let (toks, spans) = lock_set::tokens_spanned(sql);
     let kw = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| lock_set::is_kw(t, w)));
     const KINDS: &[&str] = &["FUNCTION", "PROCEDURE", "ROUTINE"];
-    const TABLES: &[&str] = &["INTO", "ON", "TABLE", "VIEW", "EXISTS", "REFERENCES", "COPY", "ANALYZE", "VACUUM"];
+    const TABLES: &[&str] = &["INTO", "TABLE", "VIEW", "EXISTS", "REFERENCES", "COPY", "ANALYZE", "VACUUM"];
     let mut edits = Vec::new();
     for i in 0..toks.len() {
         if !kw(i, &["pg_temp"]) || toks.get(i + 1) != Some(&Tok::Punct('.')) || !matches!(toks.get(i + 2), Some(Tok::Word { .. })) {
             continue;
         }
         let name = ident(&sql[spans[i + 2].clone()]);
-        let real = crate::core::rql::temp_views::real_name(state.temp_session, &name);
+        let real = crate::core::rql::temp_views::real_name(session, &name);
         let of_a_routine = i > 0 && kw(i - 1, KINDS) || i > 2 && kw(i - 1, &["EXISTS"]) && kw(i - 3, KINDS);
         // (`INSERT INTO pg_temp.t (a)` calls nothing; and one that is not there
         // is not the permanent one.)
+        let of_an_index = i > 0 && kw(i - 1, &["ON"]) && (0..i).any(|k| kw(k, &["INDEX"]));
         let called = toks.get(i + 3) == Some(&Tok::Punct('('))
-            && !(i > 0 && kw(i - 1, TABLES))
-            && (database.functions.may_hold(&real) || database.functions.may_hold(&name));
+            && !(i > 0 && kw(i - 1, TABLES) || of_an_index)
+            && (every || database.functions.may_hold(&real) || database.functions.may_hold(&name));
         if of_a_routine || called {
             edits.push((spans[i].start..spans[i + 2].end, crate::core::rql::views::quote_ident(&real)));
         }
@@ -340,8 +365,31 @@ pub(super) fn with_temporary_routines(database: &Database, state: &SessionState,
 
 /// The routines `session` made in `pg_temp`, gone with it.
 pub(super) async fn drop_routines(database: &Arc<Database>, session: u64) {
+    drop_named(database, database.functions.beginning_with(&crate::core::rql::temp_views::real_name(session, ""))).await;
+}
+
+/// Those of the sessions a server that was killed had: this one has none yet.
+/// Left where other nodes have this one's writes, whose sessions they may be
+/// of.
+pub(crate) async fn drop_left_routines(database: &Arc<Database>) {
+    use crate::core::rql::{functions, temp_views};
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return;
+    }
+    if !database.has_table(functions::FUNCTION_TABLE) || database.replication.is_active() {
+        return;
+    }
+    let mut left: Vec<String> = functions::load(database, None, None).await.unwrap_or_default().into_iter().map(|r| r.name).collect();
+    left.retain(|name| temp_views::session_of(name).is_some());
+    left.sort();
+    left.dedup();
+    drop_named(database, left).await;
+}
+
+async fn drop_named(database: &Arc<Database>, names: Vec<String>) {
     use crate::core::rql::{functions, routine_rights};
-    for name in database.functions.beginning_with(&crate::core::rql::temp_views::real_name(session, "")) {
+    for name in names {
         let found = functions::load(database, Some(&name), None).await.unwrap_or_default();
         for (n, routine) in found.iter().enumerate() {
             let gone = match functions::remove(database, routine, None).await {

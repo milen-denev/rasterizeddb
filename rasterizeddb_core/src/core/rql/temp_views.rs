@@ -40,6 +40,11 @@ fn parts(real: &str) -> Option<(u64, &str)> {
     (hex && !name.is_empty()).then(|| u64::from_str_radix(digits, 16).ok().map(|session| (session, name)))?
 }
 
+/// The session whose own `real` is.
+pub(crate) fn session_of(real: &str) -> Option<u64> {
+    parts(real).map(|(session, _)| session)
+}
+
 /// The name its session writes for `real`.
 pub(crate) fn shown_name(real: &str) -> Option<&str> {
     parts(real).map(|(_, name)| name)

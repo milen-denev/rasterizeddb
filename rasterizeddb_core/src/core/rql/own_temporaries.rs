@@ -54,6 +54,24 @@ tokio::task_local! {
     static OWN: Own;
     /// The catalogue's model of the running statement, when it lists them.
     static MODEL: Mutex<Option<Arc<Model>>>;
+    /// The session that runs the statement, when it has functions in
+    /// `pg_temp`.
+    static SESSION: u64;
+}
+
+/// Runs `run` with `session` for [`session`]; `None` leaves what there is.
+pub(crate) async fn of_session<F: std::future::Future>(session: Option<u64>, run: F) -> F::Output {
+    match session {
+        Some(session) => SESSION.scope(session, run).await,
+        None => run.await,
+    }
+}
+
+/// The number of the running statement's session, when it has functions in
+/// `pg_temp`: a body calls one by a name that is another function's in
+/// another session.
+pub(crate) fn session() -> Option<u64> {
+    SESSION.try_with(|session| *session).ok()
 }
 
 /// Runs `run` with `own` for [`all`]; `None` leaves what there is.

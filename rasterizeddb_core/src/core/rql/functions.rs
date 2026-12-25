@@ -529,6 +529,8 @@ pub struct FunctionRegistry {
     parameters: dashmap::DashMap<String, Vec<CallParameters>>,
     /// Whether one that returns `void` was among them.
     void: std::sync::atomic::AtomicBool,
+    /// Whether one of a session's own (`pg_temp`) was among them.
+    temporary: std::sync::atomic::AtomicBool,
     loaded_at: AtomicU64,
     /// Counts the writes of the catalogue, so a load that raced one is not
     /// kept for what the write made of it.
@@ -578,6 +580,9 @@ impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
         if routine.language == "plpgsql" && crate::core::sql_scan::contains_ignore_ascii_case(&routine.body, b"PG_CONTEXT") {
             super::plpgsql_statements::ASKS_CONTEXT.store(true, Ordering::Relaxed);
+        }
+        if super::temp_views::session_of(&routine.name).is_some() {
+            self.temporary.store(true, Ordering::Relaxed);
         }
         let rows = routine.may_give_rows();
         self.names.entry(routine.name.clone()).and_modify(|r| *r |= rows).or_insert(rows);
@@ -735,6 +740,15 @@ impl FunctionRegistry {
     /// The names there are that begin with `prefix`.
     pub(crate) fn beginning_with(&self, prefix: &str) -> Vec<String> {
         self.names.iter().filter(|name| name.key().starts_with(prefix)).map(|name| name.key().clone()).collect()
+    }
+
+    /// Whether `session` has functions of its own, in `pg_temp`; one it has
+    /// dropped may count.
+    pub(crate) fn any_of_session(&self, session: u64) -> bool {
+        self.temporary.load(Ordering::Relaxed) && {
+            let prefix = super::temp_views::real_name(session, "");
+            self.names.iter().any(|name| name.key().starts_with(&prefix))
+        }
     }
 
     /// Whether a routine may be named `name` (lowercased as [`ident`]
@@ -1669,6 +1683,11 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
 /// after the call for its own; and its quoted names as they are stored.
 pub async fn load_to_call(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
     let mut found = load(database, Some(name), tx).await?;
+    for routine in found.iter_mut().filter(|r| r.language != crate::core::js::LANGUAGE) {
+        if let Some(body) = crate::pgwire::with_own_routines(database, &routine.name, &routine.body) {
+            routine.body = body;
+        }
+    }
     found.iter_mut().for_each(|routine| with_stored_names(database, routine));
     found.iter_mut().for_each(|routine| with_spelled_defaults(database, routine));
     for routine in found.iter_mut().filter(|r| r.language == "sql" && (r.body.contains("--") || r.body.contains("/*"))) {

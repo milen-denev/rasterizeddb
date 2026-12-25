@@ -69,7 +69,7 @@ mod table_oids;
 mod temp_sequences;
 mod temp_tables;
 mod temp_views;
-pub(crate) use temp_tables::permanent_first;
+pub(crate) use temp_tables::{drop_left_routines, permanent_first, with_own_routines};
 pub(crate) use temp_views::{in_a_body, in_a_default, of_a_caller};
 mod known_settings;
 #[cfg(feature = "sharding")]
@@ -6883,7 +6883,8 @@ async fn describe_in_session(
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
     let sequences_named = temp_sequences::rewrite(database, state.temp_session, &state.temp_tables, query);
-    describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)).await
+    let described = Box::pin(describe_for_wire(database, sequences_named.as_deref().unwrap_or(query)));
+    crate::core::rql::own_temporaries::of_session(temp_tables::with_routines(database, state), described).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -14024,9 +14025,11 @@ where
     // it is shown of temporary tables by the session.
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let temporaries = temp_tables::listed_to(database, state, stmt);
+    let of_its_own = temp_tables::with_routines(database, state);
     if reader.is_some() || temporaries.is_some() {
         let run = Box::pin(run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared));
         let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+        let run = crate::core::rql::own_temporaries::of_session(of_its_own, run);
         return crate::core::cancel::reading_as(reader, run).await;
     }
     run_statement_hinted(database, state, stream, stmt, result_formats, omit_description, prepared).await
@@ -14217,8 +14220,10 @@ where
     }
     let reader = crate::core::cancel::other_reader(&state.principal.name, state.principal.superuser);
     let temporaries = temp_tables::listed_to(database, state, stmt);
+    let of_its_own = temp_tables::with_routines(database, state);
     let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
     let run = Box::pin(crate::core::rql::own_temporaries::listing(temporaries, run));
+    let run = crate::core::rql::own_temporaries::of_session(of_its_own, run);
     let run = crate::core::cancel::reading_as(reader, run);
     if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && !statement_snapshot::in_scope()

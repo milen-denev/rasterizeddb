@@ -447,3 +447,46 @@ async fn the_casts_languages_and_domains_psql_lists() {
     ])
     .await;
 }
+
+/// A function in `pg_temp` is called from the body of another one, and `pg_proc` lists it to its session in that schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_pg_temp_is_called_from_a_body_and_listed() {
+    agree(&[
+        ("create function pg_temp.pf(a int) returns int language sql as 'select $1 + 1'", &[]),
+        ("create function s1(a int) returns int language sql as 'select pg_temp.pf($1)'", &[]),
+        ("create function s2() returns setof int language sql as 'select pg_temp.pf(x) from generate_series(1,2) x order by 1'", &[]),
+        ("create function l1(a int) returns int language plpgsql as 'begin return pg_temp.pf(a); end'", &[]),
+        ("create function l2(a int) returns int language plpgsql as 'declare b int; begin select pg_temp.pf(a) into b; return b; end'", &[]),
+        ("create function pg_temp.pg(a int) returns int language sql as 'select pg_temp.pf($1) * 10'", &[]),
+        ("create function pg_temp.pl(a int) returns int language plpgsql as 'begin return pg_temp.pf(a) * 100; end'", &[]),
+        ("select s1(1), l1(1), l2(1), pg_temp.pg(1), pg_temp.pl(1)", &["2,2,2,20,200"]),
+        ("select * from s2()", &["2", "3"]),
+        ("select x.a, y.b from (values (1), (2)) x(a) join (values (2), (3)) y(b) on pg_temp.pf(x.a) = y.b order by 1", &["1,2", "2,3"]),
+        ("select p.proname, n.nspname like 'pg_temp_%', pg_get_function_arguments(p.oid) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.proname in ('pf', 'pg', 'pl') order by 1", &["pf,t,a integer", "pg,t,a integer", "pl,t,a integer"]),
+        ("select prosrc from pg_proc where proname = 'pg'", &["select pg_temp.pf($1) * 10"]),
+        ("select routine_name, routine_schema like 'pg_temp_%' from information_schema.routines where routine_name = 'pf'", &["pf,t"]),
+        ("create role o1_t1", &["!42710"]),
+        ("revoke create on schema public from public", &[]),
+        ("set role o1_t1", &[]),
+        ("create function public.no() returns int language sql as 'select 1'", &["!42501"]),
+        ("create function pg_temp.yes() returns int language sql as 'select 5'", &[]),
+        ("select pg_temp.yes()", &["5"]),
+        ("reset role", &[]),
+        ("drop function s1, s2, l1, l2", &[]),
+    ])
+    .await;
+}
+
+/// The functions in `pg_temp` of the sessions a killed server had are gone
+/// when the database is opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_pg_temp_does_not_outlive_its_server() {
+    use super::{feature_round_tests::{db, ok}, owner_tests::session};
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "create function \"__cte_tmp_00000000000000ab_left\"() returns int language sql as 'select 1'").await;
+    ok(&db, &mut s, "create function stays() returns int language sql as 'select 2'").await;
+    super::drop_left_routines(&db).await;
+    let left = crate::core::rql::functions::load(&db, None, None).await.unwrap();
+    assert_eq!(left.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["stays"]);
+}

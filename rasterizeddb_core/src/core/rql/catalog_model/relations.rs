@@ -760,10 +760,10 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 let sql = p.language_oid() == 14;
                 values.extend([
                     ("specific_catalog", database()),
-                    ("specific_schema", public()),
+                    ("specific_schema", t(p.schema().1)),
                     ("specific_name", t(format!("{}_{}", p.name, p.oid))),
                     ("routine_catalog", database()),
-                    ("routine_schema", public()),
+                    ("routine_schema", t(p.schema().1)),
                     ("routine_name", t(&p.name)),
                     ("routine_type", t(if p.kind == "p" { "PROCEDURE" } else { "FUNCTION" })),
                     ("routine_body", t(if sql { "SQL" } else { "EXTERNAL" })),
@@ -802,7 +802,7 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     }
                     values.extend([
                         ("specific_catalog", database()),
-                        ("specific_schema", public()),
+                        ("specific_schema", t(p.schema().1)),
                         ("specific_name", t(format!("{}_{}", p.name, p.oid))),
                         ("ordinal_position", V::I(i as i64 + 1)),
                         ("parameter_mode", t(mode)),

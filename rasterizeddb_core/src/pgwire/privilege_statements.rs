@@ -1293,7 +1293,17 @@ fn makes_temp_view(words: &[String]) -> bool {
         .is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
 }
 
-/// Whether `stmt` creates a temporary table, view or sequence.
+/// Whether `words`, as [`makes_temp_view`] has them, make a routine in
+/// `pg_temp`, which has the name the engine gave it by now.
+fn makes_temp_routine(words: &[String]) -> bool {
+    let name = match words {
+        [kind, name, ..] if matches!(kind.as_str(), "FUNCTION" | "PROCEDURE") => name.strip_prefix('"'),
+        _ => None,
+    };
+    name.is_some_and(|name| crate::core::rql::temp_views::shown_name(&format!("{}_", name.to_ascii_lowercase())).is_some())
+}
+
+/// Whether `stmt` creates a temporary table, view, sequence or routine.
 fn creates_temp_object(stmt: &str) -> bool {
     let words: Vec<String> = stmt.split_whitespace().take(6).map(str::to_ascii_uppercase).collect();
     if words.first().map(String::as_str) != Some("CREATE") {
@@ -1306,7 +1316,7 @@ fn creates_temp_object(stmt: &str) -> bool {
     if matches!(rest.first().map(String::as_str), Some("GLOBAL" | "LOCAL")) {
         rest = &rest[1..];
     }
-    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest)
+    matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) || makes_temp_routine(rest)
 }
 
 /// Whether `stmt` creates an object of the schema: a table (not a temporary
@@ -1322,7 +1332,7 @@ fn creates_schema_object(stmt: &str) -> bool {
     if rest.first().map(String::as_str) == Some("OR") {
         rest = rest.get(2..).unwrap_or(&[]);
     }
-    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) {
+    if matches!(rest.first().map(String::as_str), Some("TEMP" | "TEMPORARY")) || makes_temp_view(rest) || makes_temp_routine(rest) {
         return false;
     }
     while matches!(rest.first().map(String::as_str), Some("UNLOGGED" | "GLOBAL" | "LOCAL" | "RECURSIVE" | "MATERIALIZED" | "LEDGER" | "FOREIGN")) {
