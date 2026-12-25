@@ -176,6 +176,10 @@ fn plain(message: &str) -> &str {
     }
 }
 
+fn told_to_a_client(message: &str) -> &str {
+    crate::pgwire::error_position::plain_words(plain(message))
+}
+
 /// A statement of a COPY that failed: its rows as they waited, its tuples as
 /// they were written, and the one that failed, where the engine told it.
 pub(super) struct Failed<'a> {
@@ -242,7 +246,8 @@ impl Failed<'_> {
                 return false;
             }
             let reason = lexer_ir::take_refusal().unwrap_or_else(|| crate::core::value_codec::refusal_for_column(field, value));
-            plain(&reason) == message
+            // (Without the column: the client's message has none.)
+            told_to_a_client(&reason) == told_to_a_client(message)
         })?;
         let value = values[found];
         let quoted = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''));
