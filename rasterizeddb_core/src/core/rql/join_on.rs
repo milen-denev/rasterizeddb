@@ -150,6 +150,14 @@ fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<
                 continue;
             };
             let sides = [term[..eq].trim(), term[eq + 1..].trim()];
+            // `x = ANY (b.arr)` is a quantified comparison, not an equality
+            // with an operand to compute: as `b.__j0 = ANY (b.arr)` its
+            // derived table failed ("function 'ANY' is not supported yet"),
+            // and so did a key of it (`__rdb_ci_key(any(b.arr))`).
+            if sides.iter().any(|side| ["ANY", "SOME", "ALL"].iter().any(|q| starts_with_word(side, q))) {
+                terms.push(term.to_string());
+                continue;
+            }
             let alike = crate::core::rql::collation_given::joined_sides(sides, &|side| {
                 let (label, column) = is_bare_reference(side).then(|| side.rsplit_once('.')).flatten()?;
                 let label = label.trim_matches('"');
@@ -160,13 +168,6 @@ fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<
                 Some([left, right]) => [left.as_str(), right.as_str()],
                 None => sides,
             };
-            // `x = ANY (b.arr)` is a quantified comparison, not an equality
-            // with an operand to compute: as `b.__j0 = ANY (b.arr)` its
-            // derived table failed ("function 'ANY' is not supported yet").
-            if sides.iter().any(|side| ["ANY", "SOME", "ALL"].iter().any(|q| starts_with_word(side, q))) {
-                terms.push(term.to_string());
-                continue;
-            }
             let owners = sides.map(|side| owner(side, &all_known).and_then(|at| relations.iter().position(|r| r.label == all_known[at].0)));
             let mut rewritten = [sides[0].to_string(), sides[1].to_string()];
             // Not a name a relation already has: one materialised from an
