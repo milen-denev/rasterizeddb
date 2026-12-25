@@ -14958,7 +14958,7 @@ impl RecheckRef {
             Some(t) if literal.starts_with('\'') && literal.ends_with('\'') && QUOTED.iter().any(|q| t.to_ascii_uppercase().starts_with(q)) => {
                 format!("{literal}::{t}")
             }
-            _ => literal,
+            _ => numeric_operand(literal, carried),
         }
     }
 }
@@ -15585,8 +15585,18 @@ fn joined_operand(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, 
     Some(match cell.column_type {
         DbType::DATETIME if !crate::core::session_zone::current().is_utc() => format!("{literal}::timestamptz"),
         DbType::TIMESTAMP if !crate::core::session_zone::current().is_utc() => format!("{literal}::timestamp"),
-        _ => literal,
+        _ => numeric_operand(literal, &cell.column_type),
     })
+}
+
+/// `literal` of a cell of `db_type`, with a point when it is a `NUMERIC`'s
+/// whole number: `5` alone is an integer, and `5 / 2` is 2.
+fn numeric_operand(literal: String, db_type: &crate::core::db_type::DbType) -> String {
+    let digits = literal.strip_prefix('-').unwrap_or(&literal);
+    let whole = *db_type == crate::core::db_type::DbType::DECIMAL
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    if whole { literal + "." } else { literal }
 }
 
 /// A float cell as a typed literal — `'1e+20'::float8`, `'0.25'::real` — so
@@ -15608,17 +15618,19 @@ fn typed_float_literal(cell: &crate::core::row::row::Column) -> Option<String> {
 /// bare `-1.50` is a literal at the engine's scale and `s.d::text` on a
 /// NUMERIC(6,2) stored '-1.5' where PostgreSQL stores '-1.50'. Only here:
 /// a key predicate or a recheck compares by value, which no scale changes,
-/// and a CAST there costs a point lookup its literal. Past the engine's
-/// nine places a cast is refused, so those stay bare (and the expression
-/// reads them at nine places, as before).
+/// and a CAST there costs a point lookup its literal. The scale is that of
+/// the literal, whose cell may say its own: past the engine's nine places, or
+/// what such a cast holds before the point, it stays bare and is read whole.
 fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, at: usize) -> Option<String> {
     if let Some(typed) = typed_float_literal(cell) {
         return Some(typed);
     }
     let literal = joined_operand(cell, scales, at)?;
-    let scale = scales.and_then(|s| s.get(at)).copied().unwrap_or(0);
+    let (whole, places) = literal.split_once('.').unwrap_or((literal.as_str(), ""));
+    let scale = places.len();
     let typed = cell.column_type == crate::core::db_type::DbType::DECIMAL
-        && (1..=crate::core::value_codec::DECIMAL_SCALE).contains(&scale)
+        && (1..=crate::core::value_codec::DECIMAL_SCALE as usize).contains(&scale)
+        && whole.trim_start_matches('-').len() + crate::core::value_codec::DECIMAL_SCALE as usize <= 38
         && literal.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'.');
     Some(if typed { format!("CAST({literal} AS NUMERIC(38, {scale}))") } else { literal })
 }
