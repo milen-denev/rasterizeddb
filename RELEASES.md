@@ -85,6 +85,7 @@ This release keeps the databases of different customers on one server further ap
 - **A role's rights are also asked as each table is opened**, besides when the statement is read. A statement that needs a right its role does not have is refused as before (42501). The server logs a line `relation guard: …` when this second question is the one that refuses: if a statement that ran on 1.2.9 is refused with it, please report it. `RDB_RELATION_GUARD=log` in the server's environment then lets such statements run, and logs them.
 
 - **A `CHECK` or an index that calls a function which reads a table is refused** (0A000). 1.2.9 took it and kept `CHECK (1 = 1)`, which lets every row in, so a dump from another server that has one now stops there. Use a foreign key or a trigger. Constraints that a 1.2.9 server took this way are still in its tables and still hold nothing: look for `1 = 1` in `pg_get_constraintdef`.
+- **A domain is one type with one default.** `CREATE DOMAIN d AS int DEFAULT 1, …` and `ALTER DOMAIN d SET DEFAULT 1, …` are syntax errors (42601), as in PostgreSQL: 1.2.9 kept what followed and ran it in the `ALTER TABLE` of a table that uses the domain. A domain that a 1.2.9 server took this way is refused where it is used: drop it and create it again.
 - **A name in a function's argument is never read as a column of the function's own tables.** `greet(secret)` answered with the function's `secret` where the calling query has no such column. It is an error now (42703), as in PostgreSQL.
 
 ### Going back to 1.2.9
