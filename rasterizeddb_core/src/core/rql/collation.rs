@@ -1415,15 +1415,20 @@ pub fn constraint_on_keys(
             .collect()
     };
     let render = |cols: &[String]| cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
-    if crate::core::rql::exclusion::is_clause(description) {
-        let Some(read) = crate::core::rql::exclusion::parse(description, "")? else { return Ok(None) };
-        if read.key.columns.iter().all(|c| of(c, fields).is_binary()) {
+    let (exclusion, tolerant) = crate::core::rql::unique_key::strip_if_not_exists(description);
+    if crate::core::rql::exclusion::is_clause(&exclusion) {
+        let Some(read) = crate::core::rql::exclusion::parse(&exclusion, "")? else { return Ok(None) };
+        let tolerance = if tolerant { "IF NOT EXISTS " } else { "" };
+        // (One over an expression is read again over its hidden column.)
+        if !read.expressions.is_empty() || read.key.columns.iter().all(|c| of(c, fields).is_binary()) {
             return Ok(None);
         }
-        // (An unnamed one was named before its columns were read.)
         let shown = |c: &str| ident(&companion_name(c, of(c, fields)).unwrap_or_else(|| c.to_string()));
+        // Without a name it stays so, with what its name is derived from.
+        let name = if read.named { format!("CONSTRAINT {} ", ident(&read.key.name)) } else { String::new() };
+        let included = if read.included.is_empty() { String::new() } else { format!(" INCLUDE ({})", render(&read.included)) };
         return Ok(crate::core::rql::exclusion::definition(&read.key, shown)
-            .map(|clause| format!("CONSTRAINT {} {clause}", ident(&read.key.name))));
+            .map(|clause| format!("{tolerance}{name}{clause}{included}")));
     }
     if let Some(fk) = find("FOREIGN", 0) {
         let Some(child_span) = list_after(fk) else { return Ok(None) };

@@ -286,6 +286,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         // and the hidden columns the expressions of any are kept in.
         let mut unnamed_exclusions: Vec<(usize, String)> = Vec::new();
         let mut exclusion_columns: Vec<(String, String)> = Vec::new();
+        let mut exclusion_included: Vec<String> = Vec::new();
         let mut checks: Vec<crate::core::rql::check::CheckConstraint> = Vec::new();
         // Whether each check's name was written (`CONSTRAINT c CHECK …`)
         // rather than derived, for the duplicate rule below.
@@ -363,6 +364,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                             unnamed_exclusions.push((unique_keys.len(), read.stem));
                         }
                         unique_keys.push(read.key);
+                        exclusion_included.extend(read.included);
                         for expression in read.expressions {
                             if !exclusion_columns.contains(&expression) {
                                 exclusion_columns.push(expression);
@@ -845,6 +847,12 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 }
             }
+        }
+
+        let declared = |c: &str| columns.iter().any(|have| have.name.eq_ignore_ascii_case(c));
+        if let Some(reason) = crate::core::rql::exclusion::included_missing(&exclusion_included, declared) {
+            rejection.replace(reason);
+            return None;
         }
 
         // An unnamed exclusion constraint is `<table>_<columns>_excl`,

@@ -453,7 +453,9 @@ pub fn dropped_with_column(
         .filter(|k| !k.is_deleted)
         .filter(|k| {
             // An exclusion constraint goes with any column of it.
-            if k.exclusion.is_some() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+            // (Over a collation's companion, with the column that has it.)
+            let of_it = |c: &String| c.eq_ignore_ascii_case(column) || super::collation::base_of_key(c).eq_ignore_ascii_case(column);
+            if k.exclusion.is_some() && k.columns.iter().any(of_it) {
                 return true;
             }
             let Some(text) = k.predicate.as_deref() else {

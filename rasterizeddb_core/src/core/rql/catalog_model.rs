@@ -1847,7 +1847,7 @@ fn table_indexes(
     // An exclusion constraint has an index of its own, which finds no key.
     for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
         let Some(exclusion) = &key.exclusion else { continue };
-        let shown = |c: &str| crate::core::rql::exclusion::shown_column(c, &schema.generated);
+        let shown = |c: &str| crate::core::rql::exclusion::defined_column(c, &schema.generated);
         let fields: Option<Vec<&SchemaField>> =
             key.columns.iter().map(|c| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(c))).collect();
         let Some(fields) = fields else { continue };

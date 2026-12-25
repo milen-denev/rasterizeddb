@@ -56,10 +56,8 @@ pub enum AlterAction {
     },
     /// A table-level constraint clause, as written.
     ///
-    /// The executor decides what to do with it: `FOREIGN KEY` and `UNIQUE` are
-    /// stored and enforced, while the rest — `CHECK`, `EXCLUDE` — are accepted
-    /// so a migration can proceed and reported as unenforced rather than as
-    /// done.
+    /// The executor decides what to do with it: each kind there is is stored
+    /// and enforced, and any other clause is a syntax error.
     ConstraintClause {
         /// Whether the statement drops the constraint rather than adding one.
         ///

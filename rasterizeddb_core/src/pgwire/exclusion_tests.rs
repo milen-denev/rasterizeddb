@@ -150,6 +150,34 @@ async fn added_renamed_and_dropped() {
     .await;
 }
 
+/// Breaks when an action of several is read before the one ahead of it has run:
+/// its column is not there yet, and two unnamed ones get one name.
+#[tokio::test(flavor = "multi_thread")]
+async fn added_beside_other_changes() {
+    in_order(&[
+        ("CREATE TABLE m1 (a int, b text)", ""),
+        ("INSERT INTO m1 VALUES (1, 'x'), (2, 'y')", ""),
+        ("ALTER TABLE m1 ADD COLUMN z text, ADD EXCLUDE (lower(z) WITH =), ADD EXCLUDE (lower(z) WITH =)", ""),
+        ("SELECT conname FROM pg_constraint WHERE contype = 'x' ORDER BY 1", "m1_lower_excl / m1_lower_excl1"),
+        ("UPDATE m1 SET z = 'A' WHERE a = 1", ""),
+        ("UPDATE m1 SET z = 'a' WHERE a = 2", "!23P01 conflicting key value violates exclusion constraint \"m1_lower_excl\" -- Key (lower(z))=(a) conflicts with existing key (lower(z))=(a)."),
+        // The first change goes with the second that failed.
+        ("ALTER TABLE m1 ADD COLUMN w int DEFAULT 1, ADD EXCLUDE ((w + 1) WITH =)", "!23P01 could not create exclusion constraint \"m1_expr_excl\" -- Key ((w + 1))=(2) conflicts with key ((w + 1))=(2)."),
+        ("SELECT * FROM m1 ORDER BY a", "1|x|A / 2|y|NULL"),
+        // Included columns are in the name, and have to be there.
+        ("ALTER TABLE m1 ADD EXCLUDE (a WITH =) INCLUDE (b)", ""),
+        ("ALTER TABLE m1 ADD EXCLUDE (a WITH =) INCLUDE (b)", ""),
+        ("INSERT INTO m1 VALUES (1, 'q')", "!23P01 conflicting key value violates exclusion constraint \"m1_a_b_excl\" -- Key (a)=(1) conflicts with existing key (a)=(1)."),
+        ("SELECT count(*) FROM pg_constraint WHERE conname = 'm1_a_b_excl1'", "1"),
+        ("ALTER TABLE m1 ADD EXCLUDE (a WITH =) INCLUDE (nope)", "!42703 column \"nope\" named in key does not exist"),
+        ("CREATE TABLE m2 (a int, EXCLUDE (a WITH =) INCLUDE (nope))", "!42703 column \"nope\" named in key does not exist"),
+        ("ALTER TABLE m1 ADD EXCLUDE USING hash (a WITH =) INCLUDE (b)", "!0A000 access method \"hash\" does not support included columns"),
+        ("ALTER TABLE m1 ADD EXCLUDE (a WITH =) NOT ENFORCED", "!0A000 EXCLUDE constraints cannot be marked NOT ENFORCED"),
+        ("CREATE TABLE m2 (a int, EXCLUDE (a WITH =) NO INHERIT)", "!0A000 EXCLUDE constraints cannot be marked NO INHERIT"),
+    ])
+    .await;
+}
+
 /// Breaks when the catalogues, and with them `\d` and `pg_dump`, tell another
 /// constraint than was declared.
 #[tokio::test(flavor = "multi_thread")]
@@ -167,6 +195,7 @@ async fn the_catalogues_show_it() {
             "a5_lower_expr_excl|f|t / a6_a_r_excl|f|t",
         ),
         ("SELECT indexdef FROM pg_indexes WHERE indexname = 'a6_a_r_excl'", "CREATE INDEX a6_a_r_excl ON public.a6 USING gist (a, r) WHERE (a > 0)"),
+        ("SELECT indexdef FROM pg_indexes WHERE indexname = 'a5_lower_expr_excl'", "CREATE INDEX a5_lower_expr_excl ON public.a5 USING btree (lower(b), ((a + 1)))"),
         ("SELECT count(*) FROM information_schema.table_constraints WHERE constraint_name LIKE 'a%_excl'", "0"),
         ("SELECT column_name FROM information_schema.columns WHERE table_name = 'a5' ORDER BY ordinal_position", "a / b"),
         // Copied by LIKE, under the new table's name.
@@ -219,6 +248,22 @@ async fn a_partitioned_table_has_its_key_among_the_equal_columns() {
         ("CREATE TABLE p2 (a int, r int4range, EXCLUDE USING gist (r WITH &&)) PARTITION BY LIST (a)", LACKS),
     ])
     .await;
+}
+
+/// Breaks when a constraint over a case-insensitive column is named by the
+/// hidden column it compares, or stays when the column goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_a_case_insensitive_column() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE COLLATION ci1 (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").await;
+    ok(&db, &mut s, "CREATE TABLE cc (a int, b text COLLATE ci1)").await;
+    ok(&db, &mut s, "ALTER TABLE cc ADD EXCLUDE (b WITH =)").await;
+    ok(&db, &mut s, "INSERT INTO cc VALUES (1, 'x')").await;
+    let said = read(&db, &mut s, "INSERT INTO cc VALUES (2, 'X')").await;
+    assert!(said.starts_with("!23P01 conflicting key value violates exclusion constraint \"cc_b_excl\""), "{said}");
+    ok(&db, &mut s, "ALTER TABLE cc DROP COLUMN b").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(*) FROM pg_constraint WHERE contype = 'x'").await, "0");
 }
 
 /// What this engine has no check for, and what PostgreSQL refuses too: never

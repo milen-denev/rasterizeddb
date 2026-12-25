@@ -19957,7 +19957,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("does not support exclusion constraints")
         || has("does not support multicolumn indexes")
-        || has("constraints cannot be marked not valid")
+        || has("does not support included columns")
+        || has("constraints cannot be marked")
         || has("must include all partitioning columns")
         || has("cannot match partition key to index")
     {

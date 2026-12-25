@@ -141,6 +141,8 @@ pub struct Parsed {
     pub expressions: Vec<(String, String)>,
     /// `<table>_<columns>`, what a derived name begins with.
     pub stem: String,
+    /// The columns of `INCLUDE (…)`: nothing but part of the derived name.
+    pub included: Vec<String>,
 }
 
 /// Whether `clause`, a table constraint with or without its name, is an
@@ -190,7 +192,8 @@ pub fn parse(clause: &str, table: &str) -> Result<Option<Parsed>, String> {
     for item in items {
         let (element, operator) = element(item, method)?;
         stem.push('_');
-        stem.push_str(&super::expression_key::label(element));
+        // (A key over a companion is named by the column it stands for.)
+        stem.push_str(&super::collation::base_of_key(&super::expression_key::label(element)));
         let column = if super::expression_key::is_expression(element) {
             let text = super::expression_key::expression_of(element);
             let column = super::expression_key::column_name(text);
@@ -208,7 +211,14 @@ pub fn parse(clause: &str, table: &str) -> Result<Option<Parsed>, String> {
         operators.push(operator);
     }
 
-    let predicate = trailer(&rest[close + 1..])?;
+    let (predicate, included) = trailer(&rest[close + 1..])?;
+    if method == Method::Hash && !included.is_empty() {
+        return Err("access method \"hash\" does not support included columns".to_string());
+    }
+    for column in &included {
+        stem.push('_');
+        stem.push_str(column);
+    }
     let named = name.is_some();
     Ok(Some(Parsed {
         key: UniqueKey {
@@ -219,7 +229,13 @@ pub fn parse(clause: &str, table: &str) -> Result<Option<Parsed>, String> {
         named,
         expressions,
         stem,
+        included,
     }))
+}
+
+/// PostgreSQL's words for the first of `included` that `has` does not know.
+pub(crate) fn included_missing(included: &[String], has: impl Fn(&str) -> bool) -> Option<String> {
+    included.iter().find(|c| !has(c)).map(|c| format!("column \"{c}\" named in key does not exist"))
 }
 
 fn near(word: &str) -> String {
@@ -285,18 +301,30 @@ fn element(item: &str, method: Method) -> Result<(&str, Operator), String> {
     Ok((element, operator))
 }
 
-/// What follows the list, to its predicate. `INCLUDE (…)`, storage options
-/// and a tablespace change no answer.
-fn trailer(tail: &str) -> Result<Option<String>, String> {
+/// What follows the list: its predicate and the columns of `INCLUDE (…)`.
+/// Those, storage options and a tablespace change no answer.
+fn trailer(tail: &str) -> Result<(Option<String>, Vec<String>), String> {
     let mut rest = tail.trim();
     let group = |text: &str| -> Result<usize, String> {
         let open = text.find('(').ok_or("syntax error at end of input")?;
         Ok(open + unique_key::list_close(&text[open..]).ok_or("syntax error at end of input")? + 1)
     };
     let mut predicate = None;
+    let mut included = Vec::new();
     while !rest.is_empty() {
         let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(rest, word);
-        if starts("INCLUDE") || starts("WITH") {
+        if starts("INCLUDE") {
+            let open = rest.find('(').ok_or("syntax error at end of input")?;
+            let end = group(rest)?;
+            for item in unique_key::split_items(&rest[open + 1..end - 1]) {
+                let column = unique_key::key_column(item).map_err(|_| near("("))?;
+                if column.is_empty() {
+                    return Err(near(")"));
+                }
+                included.push(column);
+            }
+            rest = rest[end..].trim_start();
+        } else if starts("WITH") {
             rest = rest[group(rest)?..].trim_start();
         } else if starts("USING") {
             // `USING INDEX TABLESPACE name`
@@ -332,7 +360,7 @@ fn trailer(tail: &str) -> Result<Option<String>, String> {
             break;
         }
     }
-    Ok(predicate)
+    Ok((predicate, included))
 }
 
 /// `[NOT] DEFERRABLE [INITIALLY IMMEDIATE | DEFERRED]`, which is checked at
@@ -346,7 +374,9 @@ fn attributes(text: &str) -> Result<(), String> {
             ("NOT", Some("DEFERRABLE")) | ("INITIALLY", Some("IMMEDIATE" | "DEFERRED")) => {
                 words.next();
             }
-            ("NOT", Some("VALID")) => return Err("EXCLUDE constraints cannot be marked NOT VALID".to_string()),
+            ("NOT", Some(mark @ ("VALID" | "ENFORCED"))) => return Err(format!("EXCLUDE constraints cannot be marked NOT {mark}")),
+            ("NO", Some("INHERIT")) => return Err("EXCLUDE constraints cannot be marked NO INHERIT".to_string()),
+            ("ENFORCED", _) => return Err("EXCLUDE constraints cannot be marked ENFORCED".to_string()),
             _ => return Err(near(word)),
         }
     }
@@ -443,6 +473,20 @@ pub fn shown_column(column: &str, generated: &[super::generated::GeneratedColumn
     }
     let base = super::collation::companion_of(column).map_or(column, |(base, _)| base);
     super::collation::ident(base)
+}
+
+/// [`shown_column`] as a definition has it: PostgreSQL puts an expression that
+/// is no call in parentheses once more there.
+pub fn defined_column(column: &str, generated: &[super::generated::GeneratedColumn]) -> String {
+    let shown = shown_column(column, generated);
+    if super::expression_key::is_column(column) && shown.starts_with('(') { format!("({shown})") } else { shown }
+}
+
+/// Whether `clause` is an `EXCLUDE` that needs a hidden column made: rows are
+/// written again for it. In doubt, yes.
+pub(crate) fn writes_rows(clause: &str) -> bool {
+    let (clause, _) = unique_key::strip_if_not_exists(clause);
+    is_clause(&clause) && parse(&clause, "").map_or(true, |read| read.is_some_and(|r| !r.expressions.is_empty()))
 }
 
 /// The live exclusion constraint of `schema` called `name`.
@@ -551,6 +595,9 @@ pub(crate) fn expanded(
         return Ok(None);
     }
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+    if let Some(e) = included_missing(&read.included, |c| fields.iter().any(|f| f.name.eq_ignore_ascii_case(c))) {
+        return Err(e);
+    }
     if !read.named {
         read.key.name = unique_key::choose_name(&read.stem, LABEL, taken)?;
     }

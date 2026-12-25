@@ -3092,7 +3092,7 @@ pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(
         ));
     }
     for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_some()) {
-        let shown = |c: &str| crate::core::rql::exclusion::shown_column(c, &schema.generated);
+        let shown = |c: &str| crate::core::rql::exclusion::defined_column(c, &schema.generated);
         defs.extend(crate::core::rql::exclusion::index_definition(key, name, shown).map(|definition| (key.name.clone(), definition)));
     }
     for g in indexes.gin().iter() {
