@@ -20858,7 +20858,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "42704";
     }
     // A row as a value (`rql::records`).
-    if has("has pseudo-type record") {
+    if has("has pseudo-type record") || has("has pseudo-type void") {
         return "42P16";
     }
     if has("input of anonymous composite types is not implemented") {

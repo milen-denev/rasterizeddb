@@ -4937,6 +4937,10 @@ async fn build_table_as(
             return Err(format!("column \"{name}\" specified more than once"));
         }
     }
+    // (What a statement keeps of a query for itself has one as an empty text.)
+    if lasting && let Some(at) = lengths.iter().position(|told| told.is_some_and(|(oid, _)| oid == crate::core::rql::wire_types::VOID)) {
+        return Err(format!("column \"{}\" has pseudo-type void", names.get(at).copied().unwrap_or("?")));
+    }
     let telling = rows.telling(labels.len())?;
     if let Some(row) = telling.first() {
         if row.columns.len() < labels.len() {
