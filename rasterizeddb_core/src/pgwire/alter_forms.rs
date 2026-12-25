@@ -453,3 +453,104 @@ async fn of_a_materialized_view(database: &Arc<Database>, state: &SessionState, 
     }
     Some(Ok(Meant::Done(TAG)))
 }
+
+/// PostgreSQL's refusal of the action of `stmt`, an `ALTER` of a view, a
+/// sequence or an index, that such a relation has none of; `None` for an
+/// action that one does have.
+pub(super) fn not_on_a(noun: &str, name: &str, stmt: &str) -> Option<Failure> {
+    let (toks, _) = lock_set::tokens_spanned(crate::core::sql_scan::after_leading_comments(stmt));
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let any = |i: usize, words: &[&str]| words.iter().any(|w| kw(i, w));
+    let mut at = match () {
+        () if !kw(0, "ALTER") => return None,
+        () if kw(1, "MATERIALIZED") => 3,
+        () => 2,
+    };
+    if kw(at, "IF") && kw(at + 1, "EXISTS") {
+        at += 2;
+    }
+    let (_, _, mut at) = lock_set::relation_span_at(&toks, at)?;
+    if toks.get(at) == Some(&Tok::Punct('*')) {
+        at += 1;
+    }
+    let next = at + 1;
+    let columns = matches!(noun, "materialized view" | "index");
+    let action = match () {
+        () if kw(at, "ADD") => match any(next, &["CONSTRAINT", "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "EXCLUDE"]) {
+            true => "ADD CONSTRAINT",
+            false => "ADD COLUMN",
+        },
+        () if kw(at, "DROP") => if kw(next, "CONSTRAINT") { "DROP CONSTRAINT" } else { "DROP COLUMN" },
+        () if kw(at, "ALTER") => {
+            let past = if kw(next, "COLUMN") { next + 2 } else { next + 1 };
+            match () {
+                () if kw(past, "TYPE") || kw(past, "SET") && kw(past + 1, "DATA") => "ALTER COLUMN ... SET DATA TYPE",
+                () if kw(past, "SET") && kw(past + 1, "NOT") => "ALTER COLUMN ... SET NOT NULL",
+                () if kw(past, "DROP") && kw(past + 1, "NOT") => "ALTER COLUMN ... DROP NOT NULL",
+                () if any(past, &["SET", "DROP"]) && kw(past + 1, "DEFAULT") && noun != "view" => match kw(past, "SET") {
+                    true => "ALTER COLUMN ... SET DEFAULT",
+                    false => "ALTER COLUMN ... DROP DEFAULT",
+                },
+                () if kw(past, "DROP") && kw(past + 1, "EXPRESSION") => "ALTER COLUMN ... DROP EXPRESSION",
+                () if columns => return None,
+                () if kw(past, "SET") && kw(past + 1, "STATISTICS") => "ALTER COLUMN ... SET STATISTICS",
+                () if kw(past, "SET") && kw(past + 1, "STORAGE") => "ALTER COLUMN ... SET STORAGE",
+                () if kw(past, "SET") && kw(past + 1, "COMPRESSION") => "ALTER COLUMN ... SET COMPRESSION",
+                () => return None,
+            }
+        }
+        () if any(at, &["ENABLE", "DISABLE", "FORCE"]) && kw(next, "ROW") || kw(at, "NO") && kw(next, "FORCE") => match () {
+            () if kw(at, "ENABLE") => "ENABLE ROW SECURITY",
+            () if kw(at, "DISABLE") => "DISABLE ROW SECURITY",
+            () if kw(at, "FORCE") => "FORCE ROW SECURITY",
+            () => "NO FORCE ROW SECURITY",
+        },
+        () if any(at, &["ENABLE", "DISABLE"]) && kw(next, "TRIGGER") => match (kw(at, "ENABLE"), kw(next + 1, "ALL"), kw(next + 1, "USER")) {
+            (true, true, _) => "ENABLE TRIGGER ALL",
+            (true, _, true) => "ENABLE TRIGGER USER",
+            (true, ..) => "ENABLE TRIGGER",
+            (_, true, _) => "DISABLE TRIGGER ALL",
+            (_, _, true) => "DISABLE TRIGGER USER",
+            _ => "DISABLE TRIGGER",
+        },
+        () if kw(at, "INHERIT") => "INHERIT",
+        () if kw(at, "NO") && kw(next, "INHERIT") => "NO INHERIT",
+        () if kw(at, "REPLICA") => "REPLICA IDENTITY",
+        () if kw(at, "VALIDATE") => "VALIDATE CONSTRAINT",
+        () if kw(at, "SET") && any(next, &["LOGGED", "UNLOGGED"]) && noun != "sequence" => match kw(next, "LOGGED") {
+            true => "SET LOGGED",
+            false => "SET UNLOGGED",
+        },
+        () if columns => return None,
+        () if kw(at, "CLUSTER") => "CLUSTER ON",
+        () if kw(at, "SET") && kw(next, "TABLESPACE") => "SET TABLESPACE",
+        () => return None,
+    };
+    let kinds = if noun == "index" { "indexes".to_string() } else { format!("{noun}s") };
+    Some((
+        "42809",
+        format!(
+            "ALTER action {action} cannot be performed on relation \"{}\" (DETAIL: This operation is not supported for {kinds}.)",
+            shown_spaces(name)
+        ),
+    ))
+}
+
+/// `refusal` of the statement `stmt`, in PostgreSQL's words when it is an
+/// `ALTER [MATERIALIZED] VIEW` of an action no view has.
+pub(super) async fn told_of_a_view(database: &Arc<Database>, state: &SessionState, stmt: &str, refusal: Failure) -> Failure {
+    let (toks, _) = lock_set::tokens_spanned(crate::core::sql_scan::after_leading_comments(stmt));
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(0, "ALTER") {
+        return refusal;
+    }
+    let mut at = if kw(1, "MATERIALIZED") { 3 } else { 2 };
+    if kw(at, "IF") && kw(at + 1, "EXISTS") {
+        at += 2;
+    }
+    let Some((name, ..)) = lock_set::relation_span_at(&toks, at) else { return refusal };
+    match views::lookup(database, &name, state.current_tx()).await {
+        Ok(Some(view)) => not_on_a(view.kind.noun(), &name, stmt).unwrap_or(refusal),
+        _ => refusal,
+    }
+}

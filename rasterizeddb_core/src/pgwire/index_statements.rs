@@ -267,6 +267,28 @@ async fn kind_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Opti
     }
 }
 
+/// The refusal of a statement that drops the `said` kind of relation, when
+/// `name` is one of another.
+pub(super) async fn wrong_kind(database: &Arc<Database>, name: &str, said: &str, tx: Option<TxId>) -> Option<Failure> {
+    let kind = match kind_of(database, name, tx).await {
+        Some(kind) => kind,
+        None if database.index_owner(name).is_some() => "index",
+        None => return None,
+    };
+    if kind == said {
+        return None;
+    }
+    let article = |noun: &str| if noun == "index" { "an" } else { "a" };
+    let message = format!(
+        "\"{}\" is not {} {said} (HINT: Use DROP {} to remove {} {kind}.)",
+        crate::core::sql_scan::shown_spaces(name),
+        article(said),
+        kind.to_ascii_uppercase(),
+        article(kind)
+    );
+    Some(("42809", message))
+}
+
 /// The names a `DROP INDEX` gives, each with whether it is in quotes, and
 /// whether it says `IF EXISTS`; `None` for any other statement.
 pub(super) fn dropped(stmt: &str) -> Option<(Vec<(String, bool)>, bool)> {
@@ -327,8 +349,8 @@ pub(super) async fn found(
         }
         let shown = crate::core::sql_scan::shown_spaces(name);
         let real = state.temp_tables.iter().find(|t| t.name == *name).map_or(name.as_str(), |t| t.real.as_str());
-        if let Some(kind) = kind_of(database, real, tx).await {
-            return Err(("42809", format!("\"{shown}\" is not an index (HINT: Use DROP {} to remove a {kind})", kind.to_ascii_uppercase())));
+        if let Some(refusal) = wrong_kind(database, real, "index", tx).await {
+            return Err(refusal);
         }
         if !if_exists {
             return Err(("42704", format!("index \"{shown}\" does not exist")));

@@ -1605,6 +1605,32 @@ pub fn owned_sequences(database: &Database) -> Vec<(String, String, String)> {
     all
 }
 
+/// The counters the serial and identity columns of the temporary table
+/// `table` (its real name) read: each with its column. They are listed to
+/// their session alone, so [`implicit_sequences`] has none of them.
+pub(crate) fn temporary_counters(database: &Database, table: &str) -> Vec<(String, String)> {
+    if !table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        return Vec::new();
+    }
+    let Some(view) = database.schema_view(table) else { return Vec::new() };
+    let read = view.schema().defaults.iter().filter(|d| !d.is_deleted);
+    // (Not a permanent sequence that a default of it names.)
+    read.filter_map(|d| Some((sequence::parse_nextval(&d.expression)?.to_ascii_lowercase(), d.column.clone())))
+        .filter(|(name, _)| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX))
+        .collect()
+}
+
+/// The table and the column whose [`temporary_counters`] `name` is among.
+pub(crate) fn temporary_counter(database: &Database, name: &str) -> Option<(String, String)> {
+    if !name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        return None;
+    }
+    database.relation_names().into_iter().find_map(|table| {
+        let (_, column) = temporary_counters(database, &table).into_iter().find(|(counter, _)| counter == name)?;
+        Some((table, column))
+    })
+}
+
 /// The table whose column the implicit sequence `name` of `all`
 /// ([`implicit_sequences`]) is: the one it is named by, not one that reads it
 /// too (`CREATE TABLE … (LIKE …)`), which may be another role's.
@@ -1684,6 +1710,7 @@ pub fn implicit_floor(database: &Database, table: &str, name: &str) -> Option<i6
 pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     matches!(load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
         || implicit_sequences(database).iter().any(|(s, _, _)| s == name)
+        || temporary_counter(database, name).is_some()
 }
 
 /// `sql` with each sequence it reads as a relation (`SELECT last_value FROM
@@ -1745,6 +1772,9 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
             )
         } else {
             let names = implicit_names.get_or_insert_with(|| implicit_sequences(database));
+            if let Some((table, column)) = temporary_counter(database, &r.name) {
+                names.push((r.name.clone(), table, column));
+            }
             let Some((_, table, column)) = names.iter().find(|(s, _, _)| *s == r.name) else {
                 continue;
             };

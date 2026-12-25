@@ -14929,6 +14929,10 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    if let Some((code, message)) = Box::pin(another_kind(database, state, stmt, &ddl)).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     if let Some((code, message)) = drop_table_refusal(database, state, &ddl) {
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
@@ -15003,6 +15007,37 @@ where
         }
     }
     Ok(false)
+}
+
+/// The refusal of a `DROP TABLE` or `ALTER TABLE` of a relation that is no
+/// table. (An `ALTER` of a view is told of where views are.)
+async fn another_kind(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::views::TableDdl;
+    let tx = state.current_tx();
+    match ddl {
+        TableDdl::Drop { names, .. } => {
+            for name in names.iter().filter(|n| !database.has_table(n)) {
+                if let Some(refusal) = index_statements::wrong_kind(database, name, "table", tx).await {
+                    return Some(refusal);
+                }
+            }
+            None
+        }
+        TableDdl::Alter { name, rename_to: None } if !database.has_table(name) && !database.views.contains(name) => {
+            let kind = match crate::core::rql::sequence_catalog::exists(database, name, tx).await {
+                true => "sequence",
+                false if database.index_owner(name).is_some() => "index",
+                false => return None,
+            };
+            alter_forms::not_on_a(kind, name, stmt)
+        }
+        _ => None,
+    }
 }
 
 /// Why the `DROP TABLE` `ddl` of a statement of its own is refused, asked before
@@ -16519,8 +16554,21 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
     if let Some(parsed) = crate::core::rql::views::parse_view_statement(stmt) {
+        let parsed = match parsed {
+            Err(refusal) => Err(Box::pin(alter_forms::told_of_a_view(database, state, stmt, refusal)).await),
+            Ok(statement) => Ok(statement),
+        };
         return view_statements::handle_view_statement(database, state, stream, parsed).await;
     }
+    let counted;
+    let stmt = match temp_tables::with_counters(database, &state.temp_tables, stmt) {
+        Some(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            counted = text;
+            counted.as_str()
+        }
+        None => stmt,
+    };
     if let Some(parsed) = crate::core::rql::sequence_catalog::parse_sequence_statement(stmt) {
         return sequence_statements::handle_sequence_statement(database, state, stream, parsed).await;
     }

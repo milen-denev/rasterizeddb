@@ -1038,9 +1038,14 @@ impl Model {
         for (name, real) in own {
             let Some(relation) = database.relation(real) else { continue };
             let schema = relation.schema();
-            let columns = typed_columns(&schema, &self.types);
+            let mut columns = typed_columns(&schema, &self.types);
             let shared = crate::core::rql::catalog_views::shared_declarations(&schema);
             let (mut indexes, mut constraints) = table_indexes(real, &schema, &columns, shared, true);
+            for default in columns.iter_mut().filter_map(|c| c.default.as_mut()) {
+                if let Some(shown) = crate::core::rql::temp_views::as_shown(default) {
+                    *default = shown;
+                }
+            }
             constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
             let written = |text: &mut String| *text = crate::core::rql::own_temporaries::as_written(text, name, real);
             for index in &mut indexes {
@@ -1052,6 +1057,49 @@ impl Model {
                 written(&mut constraint.definition);
             }
             let (bytes, tuples, index_bytes) = sizes.get(real).copied().unwrap_or((0, -1, 0));
+            for (counter, column) in crate::core::rql::sequence_catalog::temporary_counters(database, real) {
+                let Some(shown) = crate::core::rql::temp_views::shown_name(&counter) else { continue };
+                let Some(of) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column)) else { continue };
+                let (data_type, max) = match of.type_oid {
+                    21 => ("smallint", i16::MAX as i64),
+                    23 => ("integer", i32::MAX as i64),
+                    _ => ("bigint", i64::MAX),
+                };
+                let oid = oid_of(&counter);
+                self.owned_sequences.push((oid, oid_of(real), of.attnum, !of.identity.is_empty()));
+                self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
+                    name: counter.clone(),
+                    data_type: data_type.to_string(),
+                    start: 1,
+                    min: 1,
+                    max,
+                    increment: 1,
+                    cycle: false,
+                    cache: 1,
+                    last: None,
+                    table: Some(real.clone()),
+                });
+                self.temporaries.push(Rel {
+                    oid,
+                    name: shown.to_string(),
+                    kind: "S",
+                    owner,
+                    columns: Vec::new(),
+                    indexes: Vec::new(),
+                    constraints: Vec::new(),
+                    bytes: 0,
+                    index_bytes: 0,
+                    tuples: 1,
+                    partition_key: Vec::new(),
+                    options: Vec::new(),
+                    acl: Vec::new(),
+                    rls: (false, false),
+                    search: Vec::new(),
+                    columnar: false,
+                    column_only: false,
+                });
+                self.real_names.push((oid, counter));
+            }
             self.real_names.push((oid_of(real), real.clone()));
             self.temporaries.push(Rel {
                 oid: oid_of(real),
@@ -2664,7 +2712,9 @@ pub(crate) fn publish(database: u64, model: StdArc<Model>) {
         true => model,
         false => {
             crate::core::rql::own_temporaries::keep_model(model.clone());
-            StdArc::new(Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) })
+            let mut shared = Model { temporaries: Vec::new(), real_names: Vec::new(), ..Model::clone(&model) };
+            shared.sequences.retain(|s| !s.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+            StdArc::new(shared)
         }
     };
     let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());

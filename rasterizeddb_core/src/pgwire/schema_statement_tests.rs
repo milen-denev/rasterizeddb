@@ -428,3 +428,74 @@ async fn what_a_table_keeps_names_its_columns() {
     ])
     .await;
 }
+
+/// Statements that name a relation of another kind, `IF EXISTS` or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_is_for_its_kind_of_relation() {
+    in_order(&[""], &[
+        ("A create table xx (a int)", ""),
+        ("A create view xv as select a from xx", ""),
+        ("A create materialized view xm as select 1 as a", ""),
+        ("A create sequence sq", ""),
+        ("A create index xi on xx (a)", ""),
+        ("A drop table xv", "!42809 \"xv\" is not a table"),
+        ("A drop table xm", "!42809 \"xm\" is not a table"),
+        ("A drop table sq", "!42809 \"sq\" is not a table"),
+        ("A drop table xi", "!42809 \"xi\" is not a table"),
+        ("A drop view xx", "!42809 \"xx\" is not a view"),
+        ("A drop view if exists nosuch, xx", "!42809 \"xx\" is not a view"),
+        ("A drop view xm", "!42809 \"xm\" is not a view"),
+        ("A drop view sq", "!42809 \"sq\" is not a view"),
+        ("A drop materialized view xv", "!42809 \"xv\" is not a materialized view"),
+        ("A drop sequence xx", "!42809 \"xx\" is not a sequence"),
+        ("A drop sequence if exists xv", "!42809 \"xv\" is not a sequence"),
+        ("A drop index xx", "!42809 \"xx\" is not an index"),
+        ("A alter view if exists xx rename to y", "!42809 \"xx\" is not a view"),
+        ("A alter table xv add column b int", "!42809 ALTER action ADD COLUMN cannot be performed on relation \"xv\""),
+        ("A alter view xv add column b int", "!42809 ALTER action ADD COLUMN cannot be performed on relation \"xv\""),
+        ("A alter table xv alter a type text", "!42809 ALTER action ALTER COLUMN ... SET DATA TYPE cannot be performed on relation \"xv\""),
+        ("A alter table xv add check (a > 0)", "!42809 ALTER action ADD CONSTRAINT cannot be performed on relation \"xv\""),
+        ("A alter table xm drop column a", "!42809 ALTER action DROP COLUMN cannot be performed on relation \"xm\""),
+        ("A alter table sq add column b int", "!42809 ALTER action ADD COLUMN cannot be performed on relation \"sq\""),
+        ("A alter table xi add column b int", "!42809 ALTER action ADD COLUMN cannot be performed on relation \"xi\""),
+        ("A alter table xv alter a set default 5", ""),
+        ("A create view xp as select $1::int as a", "!42P02 there is no parameter $1"),
+        ("A select count(*) from pg_class where relname in ('xx', 'xv', 'xm', 'sq', 'xi')", "5"),
+    ])
+    .await;
+}
+
+/// The counter of a serial column is a sequence by name, a temporary table's
+/// too, which hides a permanent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_columns_counter_is_a_sequence() {
+    in_order(&[""], &[
+        ("A create table sd (a serial, g int generated always as identity, c int)", ""),
+        ("A drop sequence sd_a_seq", "!2BP01 cannot drop sequence sd_a_seq because other objects depend on it"),
+        ("A drop sequence sd_g_seq", "!2BP01 cannot drop sequence sd_g_seq because column g of table sd requires it"),
+        ("A drop sequence sd_g_seq cascade", "!2BP01 cannot drop sequence sd_g_seq because column g of table sd requires it"),
+        ("A drop sequence sd_a_seq cascade", ""),
+        ("A insert into sd (c) values (1)", "!23502"),
+        ("A select relname from pg_class where relname like 'sd%' order by 1", "sd / sd_g_seq"),
+        ("A create table tz (id serial, b int)", ""),
+        ("A insert into tz (b) values (1), (2), (3)", ""),
+        ("A create temp table tz (id serial, b int)", ""),
+        ("A insert into tz (b) values (1) returning id", "1"),
+        ("A select nextval('tz_id_seq')", "2"),
+        ("A select currval('pg_temp.tz_id_seq')", "2"),
+        ("A select nextval('public.tz_id_seq')", "4"),
+        ("A select setval('tz_id_seq', 10)", "10"),
+        ("A insert into tz (b) values (1) returning id", "11"),
+        ("A select last_value from tz_id_seq", "11"),
+        ("A select pg_get_serial_sequence('tz', 'id')", "pg_temp.tz_id_seq"),
+        ("A select nextval(pg_get_serial_sequence('tz', 'id'))", "12"),
+        ("A alter sequence tz_id_seq restart", ""),
+        ("A insert into tz (b) values (1) returning id", "1"),
+        ("B select nextval('tz_id_seq')", "5"),
+        ("A select relpersistence from pg_class where relname = 'tz_id_seq' order by 1", "p / t"),
+        ("B select relpersistence from pg_class where relname = 'tz_id_seq'", "p"),
+        ("A drop table tz", ""),
+        ("A select nextval('tz_id_seq')", "6"),
+    ])
+    .await;
+}

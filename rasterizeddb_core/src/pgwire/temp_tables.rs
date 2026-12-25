@@ -771,6 +771,92 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     written_with(given, edits)
 }
 
+/// `stmt` with the counters of the session's temporary tables by the names
+/// they are kept under: in `nextval`, `currval` and `setval`, read as a
+/// relation, altered or dropped, and as `pg_get_serial_sequence` tells them.
+pub(super) fn with_counters(database: &Database, temps: &[TempTable], stmt: &str) -> Option<String> {
+    use crate::core::rql::{sequence, sequence_catalog, temp_views};
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, split_top_level, whole_select_item};
+    const TOLD: &str = "pg_get_serial_sequence";
+    let asks = contains_ignore_ascii_case(stmt, TOLD.as_bytes());
+    if temps.is_empty() || !(asks || contains_ignore_ascii_case(stmt, b"_seq")) {
+        return None;
+    }
+    let mut counters: Vec<TempTable> = Vec::new();
+    for table in temps.iter().filter(|t| !t.view && t.on_commit != OnCommit::Transition) {
+        for (real, _) in sequence_catalog::temporary_counters(database, &table.real) {
+            let Some(name) = temp_views::shown_name(&real).map(str::to_string) else { continue };
+            counters.push(TempTable { name, real, on_commit: OnCommit::PreserveRows, view: false });
+        }
+    }
+    let mut text = stmt.to_string();
+    // (Answered first: a `setval` may name what it tells.)
+    let mut from = 0;
+    while asks && let Some(at) = text[from..].to_ascii_lowercase().find(TOLD).map(|at| at + from) {
+        from = at + TOLD.len();
+        let open = from + text[from..].len() - text[from..].trim_start().len();
+        let Some(close) = text[open..].starts_with('(').then(|| matching_close(&text, open)).flatten() else { continue };
+        let literal = |argument: &str| {
+            let inner = argument.trim().strip_prefix('\'')?;
+            let inner = &inner[..inner.rfind('\'')?];
+            Some(inner.replace("''", "'"))
+        };
+        let answer = match split_top_level(&text[open + 1..close], b',').as_slice() {
+            [table, column] => (|| {
+                let table = meant_by(temps, &literal(table)?)?;
+                let column = literal(column)?;
+                let column = crate::core::sql_scan::stored_identifier(column.trim()).into_owned();
+                sequence_catalog::temporary_counters(database, &table.real).into_iter().find(|(_, c)| c.eq_ignore_ascii_case(&column))
+            })(),
+            _ => None,
+        };
+        let Some(name) = answer.as_ref().and_then(|(real, _)| temp_views::shown_name(real)) else { continue };
+        let name = crate::core::rql::reg_casts::regclass_text(name).replace('\'', "''");
+        let named = if whole_select_item(&text, at, close + 1) { format!(" AS {TOLD}") } else { String::new() };
+        text.replace_range(at..close + 1, &format!("'pg_temp.{name}'{named}"));
+    }
+    let calls: Vec<std::ops::Range<usize>> = sequence_catalog::call_arguments(&text).into_iter().map(|(_, argument)| argument).collect();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for argument in calls {
+        if !text[argument.clone()].starts_with('\'') {
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(text.as_bytes(), argument.start, b'\'');
+        let Some(written) = text.get(argument.start + 1..end.saturating_sub(1)) else { continue };
+        let written = written.replace("''", "'");
+        let own = written.split_once('.').is_none_or(|(schema, _)| matches!(schema, "pg_temp" | "pg_temp_3"));
+        let name = sequence::sequence_name_of(&written);
+        if own && let Some(counter) = counters.iter().find(|c| c.name == name) {
+            edits.push((argument.start..end, format!("'{}'", crate::core::rql::views::quote_ident(&counter.real).replace('\'', "''"))));
+        }
+    }
+    text = written_with(&text, edits).unwrap_or(text);
+    // `ALTER SEQUENCE [IF EXISTS] s …`, `DROP SEQUENCE [IF EXISTS] s, …`.
+    let (toks, spans) = lock_set::tokens_spanned(&text);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let changed = if (kw(0, "ALTER") || kw(0, "DROP")) && kw(1, "SEQUENCE") {
+        let mut edits = Vec::new();
+        let mut at = if kw(2, "IF") { 4 } else { 2 };
+        while let Some((_, first, next)) = lock_set::relation_span_at(&toks, at) {
+            let (Some(start), Some(end)) = (spans.get(first), spans.get(next - 1)) else { break };
+            if let Some(counter) = meant_by(&counters, &text[start.start..end.end]) {
+                edits.push((start.start..end.end, crate::core::rql::views::quote_ident(&counter.real)));
+            }
+            if kw(0, "ALTER") || toks.get(next) != Some(&Tok::Punct(',')) {
+                break;
+            }
+            at = next + 1;
+        }
+        written_with(&text, edits)
+    } else if lock_set::is_kw(toks.first()?, "SELECT") || kw(0, "WITH") {
+        rewrite(&counters, &text)
+    } else {
+        None
+    };
+    let text = changed.unwrap_or(text);
+    (text != stmt).then_some(text)
+}
+
 /// Whether `sql` is DDL or one of the statements that name tables as it does.
 fn names_the_catalogue(sql: &str) -> bool {
     let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();

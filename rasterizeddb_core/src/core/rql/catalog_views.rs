@@ -2328,6 +2328,14 @@ async fn build(
                 if let Some((name, _)) = own {
                     row[1] = text(crate::core::rql::own_temporaries::SCHEMA);
                     row[2] = text(name);
+                    // (A serial column's default names its counter.)
+                    for cell in row.iter_mut() {
+                        if let V::T(said) = cell
+                            && let Some(shown) = crate::core::rql::temp_views::as_shown(said)
+                        {
+                            *said = shown;
+                        }
+                    }
                 }
             }
             listed(rows)

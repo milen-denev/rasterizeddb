@@ -617,6 +617,11 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
+    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
+    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
+        return fail_statement(state, stream, code, &message).await;
+    }
+
     // What a rollup computes and keeps is made of its query's parts: they
     // are in the engine's own types.
     let query = if kind == ViewKind::Rollup {
@@ -907,21 +912,18 @@ pub(super) async fn drop_order(
     let all = views::load_every(database, tx).await.map_err(|e| ("XX000", e))?;
     let mut targets: Vec<ViewDef> = Vec::new();
     for name in names {
-        match all.iter().find(|v| v.name == *name) {
-            Some(view) => {
-                if let Some(kind) = kind
-                    && !view.kind.is(kind)
-                {
-                    return Err(("42809", format!("\"{name}\" is not a {}", kind.noun())));
-                }
-                targets.push(view.clone());
-            }
+        let found = all.iter().find(|v| v.name == *name);
+        if let Some(kind) = kind
+            && !found.is_some_and(|v| v.kind.is(kind))
+            && let Some(refusal) = super::index_statements::wrong_kind(database, name, kind.noun(), tx).await
+        {
+            return Err(refusal);
+        }
+        match found {
+            Some(view) => targets.push(view.clone()),
             None if if_exists => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
                 crate::core::notice::push("NOTICE", "00000", format!("{noun} \"{name}\" does not exist, skipping"));
-            }
-            None if kind.is_some() && database.has_table(name) => {
-                return Err(("42809", format!("\"{name}\" is not a {}", kind.unwrap_or(ViewKind::View).noun())));
             }
             None => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
@@ -1149,13 +1151,13 @@ where
     let tx = state.current_tx();
     let view = match views::lookup(database, from, tx).await {
         Ok(Some(view)) => view,
-        Ok(None) if if_exists => {
-            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
-            return send_command_complete(stream, verb).await;
-        }
         Ok(None) if database.has_table(from) => {
             let noun = kind.unwrap_or(ViewKind::View).noun();
             return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {noun}")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
         }
         Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{from}\" does not exist")).await,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
@@ -1651,12 +1653,10 @@ where
         TableDdl::Drop { names, cascade, .. } => {
             let found = views::views_among(database, &names, tx).await.unwrap_or_default();
             if let Some(view) = found.first() {
-                let hint = match view.kind {
-                    ViewKind::View => "DROP VIEW",
-                    ViewKind::Materialized | ViewKind::Rollup => "DROP MATERIALIZED VIEW",
-                };
-                fail_statement(state, stream, "42809", &format!("\"{}\" is not a table (use {hint} to remove it)", view.name))
-                    .await?;
+                let (code, message) = super::index_statements::wrong_kind(database, &view.name, "table", tx)
+                    .await
+                    .unwrap_or_else(|| ("42809", format!("\"{}\" is not a table", view.name)));
+                fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
             let tables: Vec<String> = names.iter().filter(|n| database.has_table(n)).cloned().collect();
@@ -1714,6 +1714,9 @@ where
                     Some(to) => {
                         let verb = "ALTER TABLE";
                         rename_view(database, state, stream, &name, &to, None, false, verb).await?;
+                    }
+                    None if let Some((code, message)) = super::alter_forms::not_on_a(view.kind.noun(), &name, stmt) => {
+                        fail_statement(state, stream, code, &message).await?;
                     }
                     None if options.is_some() => {
                         if read_only(state) {
