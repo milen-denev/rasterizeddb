@@ -9742,6 +9742,10 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     let mut alone = if query.contains(';') { crate::pgwire::split_statements(query) } else { Vec::new() };
     let alone = if alone.len() == 1 { alone.pop() } else { None };
     let query = alone.as_deref().unwrap_or(query);
+    // Words no part of a write takes (`rql::whole_clauses`), as over pgwire.
+    if let Some((_, message)) = crate::core::rql::whole_clauses::refusal(query, crate::core::statement_clock::front_end()) {
+        return error_response(&message);
+    }
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
     // `execute_single_statement` sets (`statement_clock`). With no clock set
