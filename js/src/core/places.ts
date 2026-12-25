@@ -74,6 +74,9 @@ const BEFORE_A_DATE = /^\s*[*+]\s*(?:(?:date|time|timestamp|timestamptz|interval
  */
 const TO_ITS_COLUMN = /(?:\bset|,)\s*"?([^\s"=,]+)"?\s*=\s*"?\1"?\s*[-+*]\s*$/i;
 
+/** Behind these a sign is an operator, not a part of the value. */
+const AFTER_A_VALUE: ReadonlySet<Before> = new Set<Before>(['word', 'value', 'name']);
+
 /**
  * Sets `keeps` on each span. `text` is the statement with a character per
  * byte, and `masked` the same with its strings, quoted names and comments
@@ -173,7 +176,7 @@ export function markPlaces(text: string, masked: string, spans: Span[]): void {
       before = 'word';
     } else if (OPERATOR.test(t)) {
       // A sign leaves the value where it was: `= -$1`, `(-$1`.
-      const prefix = before !== 'word' && before !== 'value' && before !== 'name';
+      const prefix: boolean = !AFTER_A_VALUE.has(before);
       const sign = prefix && (t === '-' || t === '+');
       if (!sign) before = ARITHMETIC.test(t) ? 'arithmetic' : BITS.test(t) || (prefix && NOT.test(t)) ? 'bits' : 'operator';
     } else if (/^[A-Za-z_\x80-\xff]/.test(t)) {

@@ -312,6 +312,20 @@ public class ValueReaderTests
     }
 
     [Fact]
+    public void Addresses_decode_and_a_network_keeps_its_prefix()
+    {
+        // As a server sends them: an IPv4 address in the first four of the sixteen bytes.
+        byte[] v4 = [4, 10, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32];
+        Assert.Equal("10.1.2.3", ValueReader.Read<string>(Tag.Inet, v4));
+        Assert.Equal("10.1.2.3/32", ValueReader.Read<string>(Tag.Cidr, v4));
+        v4[17] = 8;
+        Assert.Equal("10.1.2.3/8", ValueReader.Read<string>(Tag.Inet, v4));
+        byte[] v6 = [6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 128];
+        Assert.Equal("2001:db8::1", ValueReader.Read<string>(Tag.Inet, v6));
+        Assert.Equal("2001:db8::1/128", ValueReader.Read<string>(Tag.Cidr, v6));
+    }
+
+    [Fact]
     public void Dates_and_times_decode()
     {
         var micros = (new DateTime(2024, 2, 29, 13, 14, 15, DateTimeKind.Utc).Ticks - DateTime.UnixEpoch.Ticks) / 10 + 123456;

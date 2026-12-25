@@ -14,7 +14,7 @@ export const Tag = {
   F32: 11, F64: 12, Char: 13, String: 14,
   TimestampTz: 15, Bool: 16, Uuid: 17, Inet: 18, Numeric: 19, Bytea: 20,
   Array: 21, JsonbDocument: 22, Jsonb: 23, Interval: 24,
-  Date: 29, Time: 30, Timestamp: 46, Json: 47, Vector: 48,
+  Date: 29, Time: 30, Timestamp: 46, Json: 47, Vector: 48, Cidr: 52,
   Null: 253,
 } as const;
 
@@ -235,6 +235,7 @@ export function decodeCell(tag: number, buf: Uint8Array, dv: DataView, at: numbe
     case Tag.I128: return wide(i128(dv, at), o.bigint);
     case Tag.U128: return wide(u128(dv, at), o.bigint);
     case Tag.Inet: return inetText(buf, at, size);
+    case Tag.Cidr: return cidrText(inetText(buf, at, size));
     case Tag.JsonbDocument:
       throw new RasterizedDbError('usage', 'this is a stored JSONB document, not JSON text: select the column as col::text');
     default:
