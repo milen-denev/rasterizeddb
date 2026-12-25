@@ -33,42 +33,64 @@ pub(crate) const LENT: &str = "_lent_by_";
 
 /// Whether `role` may call `func` on sequence `name`, as PostgreSQL has it:
 /// `nextval` needs USAGE or UPDATE, `currval` USAGE or SELECT, `setval`
-/// UPDATE. A SERIAL or identity column's sequence, which has no ACL of its
-/// own here, is its table's: a write to the table lets it advance, a read
-/// lets it be read. One neither owned nor a column's is a superuser's alone.
+/// UPDATE. A SERIAL or identity column's sequence, which has no owner of its
+/// own here, is its table's too: a write to the table lets it advance, and
+/// lets `currval` tell what the session took, a read lets it be read. One
+/// neither owned nor a column's is a superuser's alone, to use and to grant.
+/// `last_value` is asked for the value the sequence is at.
 ///
-/// `table_of` is the table whose column reads `name`, asked for only when the
-/// sequence has no owner.
-pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, table_of: impl FnOnce() -> Option<String>) -> bool {
+/// `tables` are those whose column's `name` is ([`tables_of`]), asked for only
+/// when the sequence has no owner: the right on each is needed.
+pub(crate) fn allowed(rows: &[AclRow], role: &str, func: &str, name: &str, tables: impl FnOnce() -> Vec<String>) -> bool {
+    let needs: &[&str] = match func {
+        "nextval" => &["USAGE", "UPDATE"],
+        "currval" | "last_value" => &["USAGE", "SELECT"],
+        _ => &["UPDATE"],
+    };
     if privileges::owner_of(rows, name).is_some() {
-        let needs: &[&str] = match func {
-            "nextval" => &["USAGE", "UPDATE"],
-            "currval" => &["USAGE", "SELECT"],
-            _ => &["UPDATE"],
-        };
         return needs.iter().any(|p| privileges::allows(rows, role, name, p));
     }
-    table_of().is_some_and(|table| of_table(rows, role, func, &table))
+    needs.iter().any(|p| privileges::granted(rows, role, name, p))
+        || of_tables(rows, role, func, &tables())
+}
+
+/// The tables whose column's sequence `name` is, of `columns`
+/// (`sequence_catalog::implicit_sequences`): by its name, or when it has no
+/// such name, every one that reads it. Two may share one
+/// (`ord_items.id` and `ord.items_id`), and neither's rights are the other's.
+/// By the table's part of the name: a renamed column's keeps the name it had.
+pub(crate) fn tables_of(columns: &[(String, String, String)], name: &str) -> Vec<String> {
+    let readers: Vec<(&String, bool)> =
+        columns.iter().filter(|(s, _, _)| s == name).map(|(_, t, _)| (t, sequence::serial_column_of(t, name).is_some())).collect();
+    let named = readers.iter().any(|(_, by_name)| *by_name);
+    readers.into_iter().filter(|(_, by_name)| *by_name || !named).map(|(table, _)| table.clone()).collect()
+}
+
+fn of_tables(rows: &[AclRow], role: &str, func: &str, tables: &[String]) -> bool {
+    !tables.is_empty() && tables.iter().all(|table| of_table(rows, role, func, table))
 }
 
 /// [`allowed`] for a sequence that is a column's of `table`.
 fn of_table(rows: &[AclRow], role: &str, func: &str, table: &str) -> bool {
-    let needs: &[&str] = if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] };
+    let needs: &[&str] = match func {
+        "currval" => &["SELECT", "INSERT", "UPDATE"],
+        "last_value" => &["SELECT"],
+        _ => &["INSERT", "UPDATE"],
+    };
     needs.iter().any(|p| privileges::allows(rows, role, table, p))
 }
 
-/// Whether `role` may be told the value sequence `name` is at, as `currval`
-/// and a read of the sequence are asked: USAGE or SELECT on it, or SELECT on
+/// Whether `role` may be told the value sequence `name` is at: USAGE or SELECT on it, or SELECT on
 /// the table whose column's it is (`columns`,
 /// `sequence_catalog::implicit_sequences`).
 pub(crate) fn told(rows: &[AclRow], role: &str, name: &str, columns: &[(String, String, String)]) -> bool {
-    let of = columns.iter().find(|(s, _, _)| s == name);
-    allowed(rows, role, "currval", name, || of.map(|(_, table, _)| table.clone()))
+    allowed(rows, role, "last_value", name, || tables_of(columns, name))
         // (One `ADD COLUMN … SERIAL` made has the owner its table has.)
-        || of.is_some_and(|(_, table, column)| {
-            sequence::sequence_name(table, column) == name
+        || columns.iter().any(|(s, table, column)| {
+            s == name
+                && sequence::sequence_name(table, column) == name
                 && privileges::owner_of(rows, name) == privileges::owner_of(rows, table)
-                && of_table(rows, role, "currval", table)
+                && of_table(rows, role, "last_value", table)
         })
 }
 
@@ -78,6 +100,9 @@ pub struct Asked {
     role: String,
     /// The session's temporary tables, whose sequences are its own.
     own: Vec<String>,
+    /// Whether this is what is around the statements of a body, each of which
+    /// has one of its own ([`Asked::around_a_body`]).
+    of_a_body: bool,
     held: Mutex<Held>,
 }
 
@@ -86,8 +111,8 @@ struct Held {
     /// The ACL the statement reads; `None` before [`Asked::read`].
     rows: Option<StdArc<Vec<AclRow>>>,
     /// The sequences that have an owner and are a table's column's all the
-    /// same (`sequence_statements::table_of_serial`), and the table.
-    serials: HashMap<String, String>,
+    /// same (`sequence_statements::table_of_serial`), and the tables whose it is.
+    serials: HashMap<String, Vec<String>>,
     /// Whose calls the marks made so far are; `None` for one not asked.
     lenders: Vec<Option<String>>,
     /// What the marks of this statement have that no other's do.
@@ -103,7 +128,20 @@ impl std::fmt::Debug for Asked {
 
 impl Asked {
     pub(crate) fn of(database: &Arc<Database>, role: &str, own: Vec<String>) -> StdArc<Self> {
-        StdArc::new(Self { database: database.clone(), role: role.to_string(), own, held: Mutex::default() })
+        StdArc::new(Self { database: database.clone(), role: role.to_string(), own, of_a_body: false, held: Mutex::default() })
+    }
+
+    /// What is around the statements of a body (a `DO` block's, a routine's,
+    /// a trigger's): each asks the same role with marks of its own. A body
+    /// may catch the error of one and run the next, which a mark read there
+    /// would be good for.
+    pub(crate) fn around_a_body(&self) -> StdArc<Self> {
+        let (database, role, own) = (self.database.clone(), self.role.clone(), self.own.clone());
+        StdArc::new(Self { database, role, own, of_a_body: true, held: Mutex::default() })
+    }
+
+    pub(crate) fn is_around_a_body(&self) -> bool {
+        self.of_a_body
     }
 
     pub(crate) fn role(&self) -> &str {
@@ -118,7 +156,12 @@ impl Asked {
     pub(crate) fn read(&self, rows: StdArc<Vec<AclRow>>, serials: Vec<(String, String)>) {
         let mut held = self.held();
         held.rows = Some(rows);
-        held.serials.extend(serials);
+        for (name, table) in serials {
+            let tables = held.serials.entry(name).or_default();
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
         held.answers.clear();
     }
 
@@ -210,20 +253,40 @@ impl Asked {
         let Some(rows) = held.rows.clone().or_else(|| privileges::cached(&self.database)) else {
             return Err("permission denied: the privileges could not be read".to_string());
         };
-        let column_of = || {
-            sequence_catalog::implicit_sequences(&self.database)
-                .into_iter()
-                .find(|(s, _, _)| s == name)
-                .map(|(_, table, _)| table)
-        };
-        let may = allowed(&rows, &role, func, name, column_of)
-            || held.serials.get(name).is_some_and(|table| of_table(&rows, &role, func, table))
-            || !self.own.is_empty()
-                && privileges::owner_of(&rows, name).is_none()
-                && column_of().is_some_and(|table| self.own.contains(&table));
+        let tables = || tables_of(&sequence_catalog::implicit_sequences(&self.database), name);
+        let its_own = |tables: Vec<String>| !tables.is_empty() && tables.iter().all(|table| self.own.contains(table));
+        let may = allowed(&rows, &role, func, name, tables)
+            || held.serials.get(name).is_some_and(|tables| of_tables(&rows, &role, func, tables))
+            || !self.own.is_empty() && privileges::owner_of(&rows, name).is_none() && its_own(tables());
         held.answers.insert(asked, may);
         Ok(may)
     }
+}
+
+/// `message`, an error's text, without the marks in what it quotes ([`LENT`]):
+/// nobody is shown one.
+pub(crate) fn unmarked(message: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(message, LENT.as_bytes()) {
+        return message.into();
+    }
+    let small = message.to_ascii_lowercase();
+    let mut out = String::with_capacity(message.len());
+    let mut from = 0;
+    while let Some(at) = small[from..].find(LENT).map(|n| from + n) {
+        let secret = at + LENT.len();
+        let end = secret + small[secret..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        // (A name of the client's own that has the word stays.)
+        let (start, end) = match end - secret {
+            0..=32 => (end, end),
+            _ if message[from..at].ends_with(", '") && message[end..].starts_with('\'') => (at - 3, end + 1),
+            _ => (at, end),
+        };
+        out.push_str(&message[from..start]);
+        from = end;
+    }
+    out.push_str(&message[from..]);
+    out.into()
 }
 
 fn lender_at(held: &Held, mark: &str) -> Option<usize> {
@@ -322,6 +385,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_message_shows_no_mark() {
+        let mark = format!("{LENT}{}", "0123456789abcdef".repeat(2));
+        assert_eq!(
+            unmarked(&format!("after 'CAST((nextval('s', '{mark}0')) AS bigint)' and g{mark}1f(2), é{}0", mark.to_uppercase())),
+            "after 'CAST((nextval('s')) AS bigint)' and g(2), é"
+        );
+        for kept in ["no mark", "column \"x_lent_by_ada\" does not exist", "_lent_by_"] {
+            assert_eq!(unmarked(kept), kept);
+        }
+    }
+
+    #[test]
     fn a_sequence_is_asked_about_by_its_own_grants_or_its_tables() {
         let row = |relation: &str, grantee: &str, privilege: &str| AclRow {
             relation: relation.into(),
@@ -336,11 +411,57 @@ mod tests {
             row("t", "ann", "OWNER"),
             row("t", "bob", "SELECT"),
         ];
-        let may = |role: &str, func: &str, name: &str| allowed(&rows, role, func, name, || (name == "t_id_seq").then(|| "t".to_string()));
+        let may = |role: &str, func: &str, name: &str| allowed(&rows, role, func, name, || match name {
+            "t_id_seq" => vec!["t".to_string()],
+            _ => Vec::new(),
+        });
         assert!(may("ann", "setval", "s") && may("bob", "nextval", "s") && may("bob", "currval", "s"));
         assert!(!may("bob", "setval", "s") && !may("eve", "nextval", "s"));
         assert!(may("ann", "nextval", "t_id_seq") && may("bob", "currval", "t_id_seq"));
         assert!(!may("bob", "nextval", "t_id_seq") && !may("eve", "currval", "t_id_seq"));
         assert!(!may("ann", "nextval", "nobodys"));
+        // What was granted on a column's sequence itself, and on its table.
+        let rows = [
+            row("t", "ann", "OWNER"),
+            row("t", "ida", "INSERT"),
+            row("t_id_seq", "uma", "USAGE"),
+            row("t_id_seq", "public", "SELECT"),
+        ];
+        let may = |role: &str, func: &str| allowed(&rows, role, func, "t_id_seq", || vec!["t".to_string()]);
+        assert!(may("uma", "nextval") && !may("uma", "setval") && may("eve", "last_value") && !may("eve", "nextval"));
+        let may = |role: &str, func: &str| allowed(&rows[..2], role, func, "t_id_seq", || vec!["t".to_string()]);
+        assert!(may("ida", "nextval") && may("ida", "currval") && !may("ida", "last_value"));
+    }
+
+    #[test]
+    fn a_shared_sequence_is_asked_of_every_table_whose_it_is() {
+        let of = |s: &str, t: &str, c: &str| (s.to_string(), t.to_string(), c.to_string());
+        let columns = [
+            of("ord_items_id_seq", "ord", "items_id"),
+            of("ord_items_id_seq", "ord_items", "id"),
+            // A partition's, or a copy's, which has none of its own.
+            of("ord_items_id_seq", "ord_items_p1", "id"),
+            of("s", "a", "x"),
+            of("s", "b", "x"),
+        ];
+        assert_eq!(tables_of(&columns, "ord_items_id_seq"), ["ord", "ord_items"]);
+        assert_eq!(tables_of(&columns, "s"), ["a", "b"]);
+        // `ord_items.id` is called `no` now.
+        let renamed = [columns[0].clone(), of("ord_items_id_seq", "ord_items", "no"), columns[2].clone()];
+        assert_eq!(tables_of(&renamed, "ord_items_id_seq"), ["ord", "ord_items"]);
+        assert!(tables_of(&columns, "t").is_empty());
+        let row = |relation: &str, grantee: &str| AclRow {
+            relation: relation.into(),
+            grantee: grantee.into(),
+            privilege: "OWNER".into(),
+            grantor: String::new(),
+            grantable: false,
+        };
+        let rows = [row("ord", "eve"), row("ord_items", "ann"), row("a", "ann"), row("b", "ann")];
+        for (role, name, may) in [("eve", "ord_items_id_seq", false), ("ann", "ord_items_id_seq", false), ("ann", "s", true)] {
+            for func in ["nextval", "currval", "setval", "last_value"] {
+                assert_eq!(allowed(&rows, role, func, name, || tables_of(&columns, name)), may, "{role}: {func} of {name}");
+            }
+        }
     }
 }

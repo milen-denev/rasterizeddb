@@ -118,6 +118,17 @@ pub fn parse_nextval(expression: &str) -> Option<String> {
     Some(inner.trim_matches('"').to_string())
 }
 
+/// The sequence a column's default reads ([`parse_nextval`]), by the name it
+/// has: in small letters, but as written in double quotes
+/// (`nextval('"T_ID_SEQ"')`), which is another sequence.
+pub fn read_by_default(expression: &str) -> Option<String> {
+    let name = parse_nextval(expression)?;
+    match expression.contains(&format!("\"{name}\"")) {
+        true => Some(name),
+        false => Some(name.to_ascii_lowercase()),
+    }
+}
+
 /// Whether a type name declares a serial column, and the integer type it means.
 ///
 /// The width matters: `SMALLSERIAL` past 32767 is an error in PostgreSQL rather
@@ -371,7 +382,7 @@ pub fn owned_by(
 ///
 /// The column part is whatever the column was called when the `SERIAL` was
 /// declared, which a later `RENAME COLUMN` does not change.
-fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
+pub(crate) fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
     let rest = name.strip_prefix(table.to_ascii_lowercase().as_str())?;
     let column = rest.strip_prefix('_')?.strip_suffix("_seq")?;
     (!column.is_empty()).then_some(column)
@@ -1066,6 +1077,8 @@ mod tests {
             parse_nextval("nextval('public.\"T id\"'::regclass)").as_deref(),
             Some("T id")
         );
+        assert_eq!(read_by_default("nextval('T_id_seq'::regclass)").as_deref(), Some("t_id_seq"));
+        assert_eq!(read_by_default("nextval('public.\"T_id_seq\"'::regclass)").as_deref(), Some("T_id_seq"));
         assert!(parse_nextval("CURRENT_TIMESTAMP").is_none());
         assert!(parse_nextval("gen_random_uuid()").is_none());
     }

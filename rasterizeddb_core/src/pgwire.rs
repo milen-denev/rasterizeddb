@@ -9109,6 +9109,8 @@ async fn fail_statement<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let message = crate::core::rql::sequence_rights::unmarked(message);
+    let message = &*message;
     // A value no label of its enum type, which the column's constraint
     // caught: PostgreSQL's 22P02, as a cast of it reports (`user_types`).
     let enum_message;
@@ -12704,6 +12706,10 @@ where
         Some(crate::core::rql::views::TableDdl::Alter { .. }) => renamed_column(database, temp_named.as_deref().unwrap_or(stmt)),
         _ => None,
     };
+    let sequences = match &ddl {
+        Some(crate::core::rql::views::TableDdl::Alter { .. }) => privilege_statements::sequences_before(database, stmt),
+        _ => None,
+    };
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
@@ -12751,6 +12757,12 @@ where
             }
             other => other,
         };
+        if let (Some(before), crate::core::rql::views::TableDdl::Alter { name, rename_to }) = (&sequences, &ddl) {
+            let now = rename_to.as_ref().unwrap_or(name);
+            if let Err(e) = Box::pin(privilege_statements::settle_sequences(database, before, name, now, state.current_tx())).await {
+                log::error!("what is granted on the sequences of \"{now}\" was not settled: {e}");
+            }
+        }
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // (Before the grants on a renamed column take its new name.)
@@ -13043,8 +13055,19 @@ where
         if let Some((code, message)) = privilege_statements::check_parts(database, state, resolved, &[&alter]).await {
             return fail_statement(state, stream, code, &message).await;
         }
+        // (What was granted on an earlier one of its name is not on this one.)
+        let name = sequence.rsplit(' ').next().unwrap_or_default();
+        let made = !privilege_statements::relation_exists(database, name, state.current_tx()).await;
         for sql in [sequence.as_str(), alter.as_str()] {
-            if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
+            let mut ran = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await?;
+            if ran.is_ok()
+                && made
+                && sql == sequence
+                && let Err(e) = Box::pin(crate::core::rql::privileges::forget_relation(database, name, state.current_tx())).await
+            {
+                ran = Err(e);
+            }
+            if let Err(message) = ran {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }

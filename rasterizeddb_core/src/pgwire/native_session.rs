@@ -1787,13 +1787,13 @@ impl NativeSession {
     /// The connection's sequence values, for a statement on the native
     /// autocommit path.
     pub(crate) fn sequence_scope(&self) -> crate::core::rql::sequence::session::Scope {
-        crate::core::rql::sequence::session::Scope {
-            database: self.database.id,
-            values: self.sequence_values.clone(),
-            // (A statement that calls a sequence's function is not run on
-            // this path; a column's default is asked nothing.)
-            asked: None,
-        }
+        // (A statement that calls a sequence's function is not run on this
+        // path, but a column's default may compute the name of one.)
+        let asked = (!self.effective_superuser()).then(|| {
+            let temporary = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| t.real.clone()).collect();
+            crate::core::rql::sequence_rights::Asked::of(&self.database, &self.user, temporary)
+        });
+        crate::core::rql::sequence::session::Scope { database: self.database.id, values: self.sequence_values.clone(), asked }
     }
 
     /// Takes back the temporary tables a statement's session made or dropped.

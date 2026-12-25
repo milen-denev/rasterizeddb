@@ -614,8 +614,8 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
             continue;
         };
         for d in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
-            if let Some(name) = sequence::parse_nextval(&d.expression) {
-                out.push((name.to_ascii_lowercase(), table.clone(), d.column.clone()));
+            if let Some(name) = sequence::read_by_default(&d.expression) {
+                out.push((name, table.clone(), d.column.clone()));
             }
         }
     }

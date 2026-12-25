@@ -193,19 +193,30 @@ pub(super) async fn prepare_statement(
 /// Whose rights the sequence calls of a statement of this session are held to
 /// where they run (`sequence_rights`): the role's, as `prepare_calls` asks
 /// about those the statement names, and for a step of another statement who
-/// that one's are.
+/// that one's are. A statement of a body is none of the one around it
+/// ([`body_scope`]).
 pub(super) fn asked_of(database: &Arc<Database>, state: &SessionState) -> Option<std::sync::Arc<Asked>> {
     if state.principal.may_administer() {
         return None;
     }
     let role = state.principal.name.as_str();
     match sequence::session::asked().filter(|around| around.role() == role) {
-        Some(around) => Some(around),
-        None if state.role_rights() => {
+        Some(around) if !around.is_around_a_body() => Some(around),
+        around if around.is_some() || state.role_rights() => {
             let own = state.own_tables.iter().cloned().chain(state.temp_tables.iter().map(|t| t.real.clone()));
             Some(Asked::of(database, role, own.collect()))
         }
-        None => None,
+        _ => None,
+    }
+}
+
+/// The scope a body's statements run in, once the session is who the body
+/// runs as: each is asked about by itself (`Asked::around_a_body`).
+pub(super) fn body_scope(database: &Arc<Database>, state: &SessionState) -> sequence::session::Scope {
+    sequence::session::Scope {
+        database: database.id,
+        values: state.sequence_values.clone(),
+        asked: asked_of(database, state).map(|asked| asked.around_a_body()),
     }
 }
 
@@ -238,7 +249,7 @@ pub(super) async fn read_rights(database: &Arc<Database>, tx: Option<TxId>, aske
     let mut serials = Vec::new();
     let named = sequence_catalog::calls_in(stmt);
     let any = sequence_catalog::computes_a_name(stmt);
-    if any || named.iter().any(|(func, name)| !sequence_rights::allowed(&rows, asked.role(), func, name, || None)) {
+    if any || named.iter().any(|(func, name)| !sequence_rights::allowed(&rows, asked.role(), func, name, Vec::new)) {
         for (name, table, column) in sequence_catalog::implicit_sequences(database) {
             if (any || named.iter().any(|(_, n)| *n == name))
                 && privileges::owner_of(&rows, &name).is_some()
@@ -283,11 +294,11 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
     };
     let mut implicit = None;
     for (func, name) in calls {
-        let table_of = || {
+        let tables = || {
             let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
-            all.iter().find(|(s, _, _)| *s == name).map(|(_, table, _)| table.clone())
+            sequence_rights::tables_of(all, &name)
         };
-        if !sequence_rights::allowed(&rows, role, func, &name, table_of) {
+        if !sequence_rights::allowed(&rows, role, func, &name, tables) {
             return Some(("42501", format!("permission denied for sequence {name}")));
         }
     }
@@ -298,17 +309,26 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
 /// the column reads it, and it has the name such a one is given. It is a
 /// sequence of its own in the catalogue, with no owner, and at the next start
 /// the database's owner is given it as any relation without one
-/// (`privileges::assign_owners`). `None` for one that is another role's.
+/// (`privileges::assign_owners`). `None` for one that is another role's, or
+/// that the tables of two roles have the name of.
 pub(super) async fn table_of_serial(
     database: &Arc<Database>,
     rows: &[crate::core::rql::privileges::AclRow],
     name: &str,
     tx: Option<TxId>,
 ) -> Option<String> {
-    let (_, table, _) = sequence_catalog::implicit_sequences(database)
-        .into_iter()
-        .find(|(s, table, column)| s == name && sequence::sequence_name(table, column) == *name)?;
-    made_with(database, rows, name, &table, tx).await.then_some(table)
+    let mut found: Option<String> = None;
+    for (sequence, table, column) in sequence_catalog::implicit_sequences(database) {
+        if sequence != name || sequence::sequence_name(&table, &column) != name || !made_with(database, rows, name, &table, tx).await {
+            continue;
+        }
+        let owner = |table: &str| crate::core::rql::privileges::owner_of(rows, table);
+        if found.as_ref().is_some_and(|other| owner(other) != owner(&table)) {
+            return None;
+        }
+        found.get_or_insert(table);
+    }
+    found
 }
 
 /// [`table_of_serial`] for a sequence that has the name of one of a column of
@@ -418,7 +438,7 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
         if privileges::open_to_all(&rows, &r.name) {
             continue;
         }
-        let relation = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {
+        let relations = if crate::core::rql::sequence::explicit(database.id, &r.name).is_some() {
             // (One `ADD COLUMN … SERIAL` made is a column's too.)
             if table_of_serial(database, &rows, &r.name, tx)
                 .await
@@ -426,13 +446,13 @@ async fn read_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, ro
             {
                 continue;
             }
-            &r.name
-        } else if let Some((_, table, _)) = implicit.iter().find(|(s, _, _)| *s == r.name) {
-            table
+            vec![r.name.clone()]
         } else {
-            continue;
+            sequence_rights::tables_of(&implicit, &r.name)
         };
-        if !privileges::allows(&rows, role, relation, "SELECT") {
+        if !relations.iter().all(|relation| privileges::allows(&rows, role, relation, "SELECT"))
+            && !privileges::granted(&rows, role, &r.name, "SELECT")
+        {
             return Some(("42501", format!("permission denied for sequence {}", r.name)));
         }
     }
@@ -511,6 +531,15 @@ fn strip_regclass_casts(stmt: &str) -> Option<String> {
     Some(out)
 }
 
+/// The name `pg_get_serial_sequence` gives sequence `name`, for `nextval` to
+/// read: in double quotes when it has capitals.
+fn serial_sequence(name: &str) -> String {
+    match name.bytes().any(|b| b.is_ascii_uppercase()) {
+        true => format!("public.{}", crate::core::rql::views::quote_ident(name)),
+        false => format!("public.{name}"),
+    }
+}
+
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:
 /// the sequence the column's default reads (`'public.t_id_seq'`), or one
 /// `OWNED BY` it, or NULL.
@@ -556,7 +585,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                         lit(&format!("public.{}", t.to_lowercase())),
                         raw[1],
                         lit(&c.to_lowercase()),
-                        lit(&format!("public.{seq}"))
+                        lit(&serial_sequence(seq))
                     ));
                 }
                 case.push_str(" END)");
@@ -592,7 +621,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             });
         out.push_str(&stmt[cursor..at]);
         match answer {
-            Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
+            Some(seq) => out.push_str(&format!("'{}'", serial_sequence(&seq).replace('\'', "''"))),
             None => out.push_str("NULL"),
         }
         cursor = close + 1;

@@ -3984,6 +3984,240 @@ async fn a_definers_sequence_calls_are_its_owners() {
     }
 }
 
+/// Each statement of a body is asked about by itself: what one of them was
+/// told by, which its error may quote, says nothing in the next. No error
+/// shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_of_a_body_is_asked_about_by_itself() {
+    use crate::core::rql::sequence::session;
+    let db = db().await;
+    let mut s = super::owner_tests::session(&db);
+    roles(&db, &mut s, &["ma"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ma").await;
+    ok(&db, &mut s, "CREATE SEQUENCE sec_seq").await;
+    act_as(&mut s, Some("ma"));
+    for sql in [
+        "CREATE SEQUENCE own_seq",
+        "CREATE FUNCTION own_next() RETURNS bigint LANGUAGE sql SECURITY DEFINER AS $$ SELECT nextval('own_seq') $$",
+        "CREATE TABLE od (id INT PRIMARY KEY, c BIGINT DEFAULT nextval('own_seq'), a INT)",
+        "INSERT INTO od (id, a) VALUES (1, 1)",
+        "CREATE FUNCTION shown() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v text; m text; BEGIN \
+         BEGIN EXECUTE 'SELECT own_next() zz 5' INTO v; EXCEPTION WHEN OTHERS THEN m := SQLERRM; END; RETURN m; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let shown = first_cell(&db, &mut s, "SELECT shown()").await.unwrap_or_default();
+    assert!(shown.contains("nextval('own_seq')") && !shown.contains("_lent_by_"), "{shown}");
+    let e = refused(&db, &mut s, "SELECT own_next() zz 5").await;
+    assert!(!e.contains("_lent_by_"), "{e}");
+
+    let around = session::scoped(sequence_statements::body_scope(&db, &s.state), async {
+        let of = || sequence_statements::asked_of(&db, &s.state).unwrap();
+        let (one, next) = (of(), of());
+        let mark = one.lend(None);
+        assert!(one.lent(&mark) && !next.lent(&mark));
+        assert!(!session::asked().unwrap().lent(&mark));
+        one
+    })
+    .await;
+    // A step of a statement is asked about as the statement is.
+    let scope = session::Scope { asked: Some(around.clone()), ..sequence_statements::body_scope(&db, &s.state) };
+    let step = session::scoped(scope, async { sequence_statements::asked_of(&db, &s.state).unwrap() }).await;
+    assert!(std::sync::Arc::ptr_eq(&around, &step));
+
+    // The body's own calls, those of a function's owner and of a default.
+    ok(
+        &db,
+        &mut s,
+        "DO $$ DECLARE v text; BEGIN UPDATE od SET c = DEFAULT WHERE id = 1; v := own_next(); PERFORM own_next(); \
+         EXECUTE 'SELECT nextval(lower(''OWN_SEQ''))' INTO v; INSERT INTO od (id, a) VALUES (2, v); END $$",
+    )
+    .await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT a FROM od WHERE id = 2").await.as_deref(), Some("5"));
+    for call in ["nextval(lower(''SEC_SEQ''))", "setval(lower(''SEC_SEQ''), 500, true)"] {
+        let sql = format!("DO $$ DECLARE v text; BEGIN EXECUTE 'SELECT {call}' INTO v; END $$");
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("permission denied for sequence sec_seq"), "{sql}: {e}");
+    }
+}
+
+/// What is granted on a SERIAL column's sequence itself counts, without a
+/// right to its table, and goes with the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_on_a_columns_sequence_counts() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ga", "gb", "gc"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ga").await;
+    act_as(&mut s, Some("ga"));
+    for sql in [
+        "CREATE TABLE st (id SERIAL PRIMARY KEY, a INT)",
+        "CREATE TABLE st2 (id SERIAL PRIMARY KEY, a INT)",
+        "CREATE FUNCTION new_id() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''st2_id_seq'')'",
+        "GRANT INSERT ON st TO gb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT USAGE, SELECT ON SEQUENCE st_id_seq, st2_id_seq TO gb").await;
+    act_as(&mut s, Some("gb"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT new_id()").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(pg_get_serial_sequence('st2', 'id'))").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('st2_id_seq')").await.as_deref(), Some("3"));
+    ok(&db, &mut s, "SELECT last_value FROM st2_id_seq").await;
+    ok(&db, &mut s, "INSERT INTO st (a) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT currval(pg_get_serial_sequence('st', 'id'))").await.as_deref(), Some("1"));
+    let e = refused(&db, &mut s, "SELECT setval('st2_id_seq', 90)").await;
+    assert!(e.contains("permission denied for sequence st2_id_seq"), "{e}");
+    act_as(&mut s, Some("gc"));
+    for sql in ["SELECT new_id()", "SELECT nextval('st2_id_seq')", "SELECT last_value FROM st2_id_seq"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence st2_id_seq"), "{sql}: {e}");
+    }
+    // A later table of the name has a sequence nobody was granted.
+    act_as(&mut s, Some("ga"));
+    ok(&db, &mut s, "DROP TABLE st2").await;
+    ok(&db, &mut s, "CREATE TABLE st2 (id SERIAL PRIMARY KEY, a INT)").await;
+    act_as(&mut s, Some("gb"));
+    for sql in ["SELECT new_id()", "SELECT nextval('st2_id_seq')"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence st2_id_seq"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "INSERT INTO st (a) VALUES (2)").await;
+}
+
+/// However a table comes to have a sequence of a name one had before, what was
+/// granted on that is not granted on it; one that follows its renamed table
+/// keeps what was granted on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_altered_tables_sequence_takes_no_earlier_grants() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ea", "eb", "ec", "ed"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ea, ec").await;
+    let by_rename = ["CREATE TABLE et_new (id SERIAL, v INT)", "ALTER TABLE et_new RENAME TO et"];
+    let in_a_block = ["BEGIN", "CREATE TABLE et_new (id SERIAL, v INT)", "ALTER TABLE et_new RENAME TO et", "COMMIT"];
+    let by_serial = ["CREATE TABLE et (v INT)", "ALTER TABLE et ADD COLUMN id SERIAL"];
+    let by_identity = [
+        "CREATE TABLE et (id BIGINT NOT NULL, v INT)",
+        "ALTER TABLE et ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY",
+    ];
+    for made in [&by_rename[..], &in_a_block, &by_identity, &by_serial] {
+        act_as(&mut s, Some("ea"));
+        ok(&db, &mut s, "CREATE TABLE et (id SERIAL, v INT)").await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, "GRANT USAGE, UPDATE ON SEQUENCE et_id_seq TO eb").await;
+        act_as(&mut s, Some("eb"));
+        ok(&db, &mut s, "SELECT nextval('et_id_seq')").await;
+        act_as(&mut s, Some("ea"));
+        ok(&db, &mut s, "DROP TABLE et").await;
+        act_as(&mut s, Some("ec"));
+        for sql in made {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, Some("eb"));
+        for sql in ["SELECT nextval('et_id_seq')", "SELECT setval('et_id_seq', 1)"] {
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("permission denied for sequence et_id_seq"), "{made:?}: {sql}: {e}");
+        }
+        act_as(&mut s, Some("ec"));
+        ok(&db, &mut s, "INSERT INTO et (v) VALUES (1)").await;
+        ok(&db, &mut s, "DROP TABLE et").await;
+    }
+    ok(&db, &mut s, "CREATE TABLE ek (id SERIAL, v INT)").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE ek_id_seq TO ed").await;
+    act_as(&mut s, Some("ec"));
+    ok(&db, &mut s, "ALTER TABLE ek RENAME TO ek2").await;
+    act_as(&mut s, Some("ed"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('ek2_id_seq')").await.as_deref(), Some("1"));
+}
+
+/// A default that reads `"VIC_ID_SEQ"` reads no `vic_id_seq`: its table gives
+/// no right to the other, however the tables are listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_capital_name_is_another_sequence() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ca"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO ca").await;
+    ok(&db, &mut s, "CREATE TABLE vic (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO vic (v) VALUES (1), (2)").await;
+    act_as(&mut s, Some("ca"));
+    ok(&db, &mut s, "CREATE SEQUENCE \"VIC_ID_SEQ\"").await;
+    for n in 0..8 {
+        ok(&db, &mut s, &format!("CREATE TABLE c{n} (id BIGINT DEFAULT nextval('\"VIC_ID_SEQ\"'), v INT)")).await;
+    }
+    for sql in ["SELECT setval('vic_id_seq', 1000)", "SELECT nextval(lower('VIC_ID_SEQ'))", "SELECT last_value FROM vic_id_seq"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for sequence vic_id_seq"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "INSERT INTO c0 (v) VALUES (1)").await;
+    let named = first_cell(&db, &mut s, "SELECT pg_get_serial_sequence('c0', 'id')").await;
+    assert_eq!(named.as_deref(), Some("public.\"VIC_ID_SEQ\""));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(pg_get_serial_sequence('c0', 'id'))").await.as_deref(), Some("2"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('\"VIC_ID_SEQ\"')").await.as_deref(), Some("3"));
+    act_as(&mut s, None);
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('vic_id_seq')").await.as_deref(), Some("3"));
+}
+
+/// Two tables whose SERIAL columns come to one sequence name give no role
+/// the right to it by its own table alone, whichever is listed first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_sequence_is_not_given_by_one_of_its_tables() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["sa"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO sa").await;
+    for n in 0..6 {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE TABLE inv{n}_h (id SERIAL PRIMARY KEY, v INT)")).await;
+        act_as(&mut s, Some("sa"));
+        ok(&db, &mut s, &format!("CREATE TABLE inv{n} (h_id SERIAL, v INT)")).await;
+        let seq = format!("inv{n}_h_id_seq");
+        for sql in [
+            format!("SELECT setval('{seq}', 1000)"),
+            format!("SELECT setval(lower('{seq}'), 1000)"),
+            format!("SELECT last_value FROM {seq}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains(&format!("permission denied for sequence {seq}")), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("INSERT INTO inv{n} (v) VALUES (1)")).await;
+    }
+    // The first table's column has another name since, and its sequence, with
+    // what was granted on it, the one it had.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE ROLE sb").await;
+    for n in 0..6 {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("CREATE TABLE ren{n}_h (id SERIAL, v INT)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO ren{n}_h (v) VALUES (1), (2)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE ren{n}_h RENAME COLUMN id TO no")).await;
+        let seq = format!("ren{n}_h_id_seq");
+        ok(&db, &mut s, &format!("GRANT USAGE ON SEQUENCE {seq} TO sb")).await;
+        act_as(&mut s, Some("sa"));
+        ok(&db, &mut s, &format!("CREATE TABLE ren{n} (h_id SERIAL, v INT)")).await;
+        for sql in [
+            format!("SELECT setval('{seq}', 1)"),
+            format!("SELECT setval(lower('{seq}'), 1)"),
+            format!("SELECT nextval('{seq}')"),
+            format!("SELECT last_value FROM {seq}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains(&format!("permission denied for sequence {seq}")), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("sb"));
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT nextval('{seq}')")).await.as_deref(), Some("3"));
+    }
+    act_as(&mut s, Some("sa"));
+    // Both its own.
+    ok(&db, &mut s, "CREATE TABLE ord_items (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ord (items_id SERIAL, v INT)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT setval('ord_items_id_seq', 30)").await.as_deref(), Some("30"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval(lower('ORD_ITEMS_ID_SEQ'))").await.as_deref(), Some("31"));
+}
+
 /// `pg_sequences` and `pg_dump`'s queries tell the value a sequence is at to
 /// who may read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
