@@ -10289,10 +10289,8 @@ async fn describe_resolved(
     if let Some(Ok(explain)) = explain::parse_explain(stmt) {
         return Ok(Some((vec![("QUERY PLAN".to_string(), explain.format.column_type())], true)));
     }
-    if stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
-        && (notify::call_arguments(stmt).is_some() || matches!(notify::parse_notify_statement(stmt), Some(Ok(_))))
-    {
-        return Ok(Some((vec![("pg_notify".to_string(), DbType::STRING)], true)));
+    if let Some(name) = notify::column_name(stmt) {
+        return Ok(Some((vec![(name, DbType::STRING)], true)));
     }
     if set_config_call(stmt).is_some() {
         return Ok(Some((vec![("set_config".to_string(), DbType::STRING)], true)));
@@ -17200,7 +17198,7 @@ where
     }
     // `LISTEN`, `UNLISTEN`, `NOTIFY`, `SELECT pg_notify(…)` (`notify`).
     if let Some(parsed) = notify::parse_notify_statement(stmt) {
-        let function_form = stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
+        let function_form = notify::column_name(stmt);
         return match parsed {
             // Said, rather than accepted and never answered.
             Ok(notify::NotifyStatement::Listen(_)) if state.native => {
@@ -17212,11 +17210,11 @@ where
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
-    if notify::call_arguments(stmt).is_some()
+    if let Some(name) = notify::column_name(stmt)
         && let Some(notified) = Box::pin(notify::computed(database, state, stmt)).await?
     {
         return match notified {
-            Ok(statement) => notify::run(database, state, stream, statement, true, omit_description).await,
+            Ok(statement) => notify::run(database, state, stream, statement, Some(name), omit_description).await,
             Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
