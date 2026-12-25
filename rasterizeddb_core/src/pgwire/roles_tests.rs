@@ -1166,3 +1166,50 @@ async fn a_types_owner_follows_its_name_and_goes_with_it() {
     assert!(!left("@type:mood2") && !left("@domain:small2"));
     assert!(left("@type:mood") && left("@domain:small"));
 }
+
+/// EXPLAIN asks what the statement would, though it runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_asks_for_the_rights_of_its_statement() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1"]).await;
+    for sql in [
+        "CREATE TABLE emp (id INT PRIMARY KEY, name TEXT, salary INT)",
+        "CREATE TABLE lg (id INT, note TEXT)",
+        "CREATE TABLE oth (id INT PRIMARY KEY, e INT)",
+        "CREATE VIEW salaries AS SELECT salary FROM emp",
+        "CREATE VIEW closed AS SELECT id FROM emp",
+        "CREATE FUNCTION shut(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+        "REVOKE EXECUTE ON FUNCTION shut(int) FROM PUBLIC",
+        "GRANT SELECT (id, name), UPDATE (name), DELETE ON emp TO r1",
+        "GRANT INSERT ON lg TO r1",
+        "GRANT SELECT ON salaries TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    for (sql, refuses) in [
+        ("SELECT id, name FROM emp", false),
+        ("SELECT salary FROM emp", true),
+        ("SELECT * FROM emp", true),
+        ("SELECT id FROM emp WHERE salary = 1", true),
+        ("SELECT * FROM salaries", false),
+        ("SELECT * FROM closed", true),
+        ("INSERT INTO lg VALUES (1, 'x')", false),
+        ("INSERT INTO oth VALUES (1, 1)", true),
+        ("UPDATE emp SET name = 'q' WHERE id = 1", false),
+        ("UPDATE emp SET salary = 1 WHERE id = 1", true),
+        ("DELETE FROM emp WHERE id = 1", false),
+        ("DELETE FROM oth", true),
+        ("SELECT shut(1)", true),
+        ("SELECT 1", false),
+    ] {
+        let sql = format!("EXPLAIN {sql}");
+        if refuses {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        } else {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+}

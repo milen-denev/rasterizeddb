@@ -401,6 +401,103 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
     lines
 }
 
+/// Why the session's role may not run `statement`, which EXPLAIN is asked
+/// about; `None` when it may, or when the session administers.
+async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statement: &str) -> Option<(&'static str, String)> {
+    use super::privilege_statements;
+    use crate::core::rql::{functions, privileges};
+
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let mut text = crate::core::sql_scan::after_leading_comments(statement);
+    // A prepared statement is what it was prepared from, whose names are
+    // resolved as they are when it runs.
+    let body;
+    if crate::core::sql_scan::starts_with_keyword(text, "EXECUTE") {
+        let Some(Ok(super::sql_prepare::SqlPrepare::Execute { name, .. })) = super::sql_prepare::parse(text) else {
+            return None;
+        };
+        let folded = crate::core::sql_scan::fold_core_statement(&state.sql_prepared.get(&name)?.body).into_owned();
+        body = super::temp_tables::rewrite(&state.temp_tables, &folded).unwrap_or(folded);
+        text = &body;
+    }
+    let shorthands = crate::core::sql_scan::statement_shorthands(text);
+    let text: &str = &shorthands;
+    let asked = match crate::core::rql::merge::parse_merge(text) {
+        Some(Ok(merge)) => merge_rights(&merge),
+        // (One that does not parse is refused where it is run.)
+        _ => vec![text.to_string()],
+    };
+    for part in &asked {
+        if let Some(refusal) = privilege_statements::check(database, state, part).await {
+            return Some(refusal);
+        }
+    }
+    let reader = state.principal.name.as_str();
+    // The functions it calls.
+    if functions::may_call_a_routine(database, text).await {
+        let rows = match privileges::load_shared(database, state.current_tx()).await {
+            Ok(rows) => rows,
+            Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        };
+        for name in functions::called_routines(database, text) {
+            if !privileges::may_execute(&rows, reader, &format!("@function:{name}")) {
+                return Some(("42501", format!("permission denied for function {name}")));
+            }
+        }
+    }
+    None
+}
+
+/// Statements that ask between them for the rights `merge` needs: the read
+/// of both sides with every expression it has, and each action's write.
+fn merge_rights(merge: &crate::core::rql::merge::Merge) -> Vec<String> {
+    use crate::core::rql::ctas::quote_ident;
+    use crate::core::rql::merge::Action;
+
+    let target = quote_ident(&merge.target);
+    let mut read: Vec<&str> = Vec::new();
+    let mut writes = Vec::new();
+    let nulls = |n: usize| vec!["NULL"; n].join(", ");
+    for clause in &merge.clauses {
+        read.extend(clause.condition.as_deref());
+        match &clause.action {
+            Action::Update(set) => {
+                read.extend(set.iter().map(|(_, value)| value.as_str()).filter(|v| !v.trim().eq_ignore_ascii_case("DEFAULT")));
+                let set: Vec<String> = set.iter().map(|(column, _)| format!("{} = NULL", quote_ident(column))).collect();
+                writes.push(format!("UPDATE {target} SET {}", set.join(", ")));
+            }
+            Action::Delete => writes.push(format!("DELETE FROM {target}")),
+            Action::Insert { columns, values } => {
+                let values = values.as_deref().unwrap_or(&[]);
+                read.extend(values.iter().map(String::as_str).filter(|v| !v.trim().eq_ignore_ascii_case("DEFAULT")));
+                let columns = columns.as_deref().unwrap_or(&[]);
+                writes.push(match (columns, values.len()) {
+                    ([], 0) => format!("INSERT INTO {target} DEFAULT VALUES"),
+                    ([], n) => format!("INSERT INTO {target} VALUES ({})", nulls(n)),
+                    (named, _) => {
+                        let list: Vec<String> = named.iter().map(|c| quote_ident(c)).collect();
+                        format!("INSERT INTO {target} ({}) VALUES ({})", list.join(", "), nulls(named.len()))
+                    }
+                });
+            }
+            Action::Nothing => {}
+        }
+    }
+    read.extend(merge.returning.as_deref());
+    read.push("1");
+    let mut asked = vec![format!(
+        "SELECT {} FROM {target} AS {}, {} WHERE {}",
+        read.join(", "),
+        quote_ident(&merge.target_alias),
+        merge.source,
+        merge.on
+    )];
+    asked.append(&mut writes);
+    asked
+}
+
 /// Runs `EXPLAIN`.
 pub(super) async fn run_explain<S>(
     database: &Arc<Database>,
@@ -412,6 +509,13 @@ pub(super) async fn run_explain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // The rights the statement itself asks for, as PostgreSQL's EXPLAIN does:
+    // a plan names what is read. ANALYZE runs the statement, which asks.
+    if !explain.analyze
+        && let Some((code, message)) = Box::pin(rights_refusal(database, state, &explain.statement)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // The statement must be one this engine reads, as PostgreSQL plans only
     // a statement it parses: a SELECT is described, so an unknown column or
     // relation is the error it would be.
