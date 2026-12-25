@@ -1,0 +1,552 @@
+//! A subquery with no `FROM` that reads the row around it: `(SELECT cu.id)`,
+//! `x IN (SELECT id)`, `(SELECT cu.v + 1 WHERE cu.id > 1)`.
+//!
+//! It has one row at most and no names of its own, so it is the value it
+//! selects, read where it stands:
+//!
+//! ```sql
+//! SELECT (SELECT cu.id) FROM cu WHERE 1 IN (SELECT id)
+//! -- is run as
+//! SELECT (cu.id) AS "id" FROM cu WHERE 1 = (id)
+//! ```
+//!
+//! One that is more than its value (an aggregate of its own, a function that
+//! may give several rows, a `LIMIT`) is given a relation of one row to read,
+//! and is then a correlated subquery like any other.
+//!
+//! One that reads nothing around it is left as it is written: it is answered
+//! once, not for each row.
+
+use super::distinct_on::figure_name;
+use super::outer_columns::KEYWORDS;
+use super::views::quote_ident;
+use super::whole_rows::{Kind, Text, with_edits};
+use crate::core::database::Database;
+use crate::core::sql_scan::{contains_aggregate_call, contains_ignore_ascii_case, operand_start};
+
+/// Rounds of subqueries within subqueries, innermost first.
+const ROUNDS: usize = 32;
+
+/// The relation of one row.
+const ONE_ROW: &str = "FROM (SELECT 1 AS __rdb_none) AS __rdb_rows";
+
+/// Words a value follows.
+const BEFORE_A_VALUE: &[&str] = &[
+    "SELECT", "DISTINCT", "WHERE", "AND", "OR", "NOT", "ON", "WHEN", "THEN", "ELSE", "CASE", "BY", "HAVING", "BETWEEN", "LIKE", "ILIKE",
+    "RETURNING", "SYMMETRIC",
+];
+
+/// The clauses that tell what a comma separates.
+const CLAUSES: &[&str] =
+    &["SELECT", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "SET", "RETURNING", "VALUES", "USING", "WITH", "INTO"];
+
+/// What an operator ends with, `*` aside.
+const OPERATORS: [char; 16] = ['=', '<', '>', '!', '+', '-', '/', '%', '|', '&', '^', '~', '@', '#', '?', ':'];
+
+const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+
+/// Words that name no column though they are not keywords above.
+const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA", "SYSTEM_USER", "LIKE_REGEX", "OVERLAPS"];
+
+/// `sql` with its subqueries of this kind as the values they are; `None`
+/// where it has none.
+pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
+    rewrite(sql, &|name| database.functions.may_hold(name))
+}
+
+/// [`rewrite_in`]; `own` tells of the names that may be functions of the
+/// database.
+fn rewrite(sql: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
+    if !may_have_one(sql) {
+        return None;
+    }
+    let mut text: Option<String> = None;
+    for _ in 0..ROUNDS {
+        let current = text.as_deref().unwrap_or(sql);
+        let t = Text::new(current)?;
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        // The last ones first: one inside another starts after it.
+        for open in (0..t.t.len()).rev() {
+            if !(t.paren(open) && t.is(open + 1, "SELECT")) {
+                continue;
+            }
+            let end = t.t[t.t[open].mate].end;
+            if edits.last().is_some_and(|(from, to, _)| *from < end && *to > t.t[open].start) {
+                continue;
+            }
+            if let Some(edit) = value_of(&t, open, own) {
+                edits.push(edit);
+            }
+        }
+        if edits.is_empty() {
+            break;
+        }
+        let next = with_edits(current, edits);
+        // A `CASE` writes its condition once for each item.
+        if crate::core::stack_limit::fits_text(crate::core::stack_limit::most_text(sql.len()), next.len()).is_err() {
+            break;
+        }
+        text = Some(next);
+    }
+    text
+}
+
+/// Whether the statement has a `SELECT` in parentheses at all.
+fn may_have_one(sql: &str) -> bool {
+    if !contains_ignore_ascii_case(sql, b"select") {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    memchr::memchr_iter(b'(', bytes).any(|at| {
+        let rest = bytes[at + 1..].trim_ascii_start();
+        rest.len() > 6 && rest[..6].eq_ignore_ascii_case(b"SELECT")
+    })
+}
+
+/// Where a subquery stands.
+enum Place {
+    /// As a value, or as a row of them.
+    Value,
+    /// After `[NOT] IN`, or an operator with `ANY` or `ALL`: the comparison,
+    /// the token it starts at, and whether every row must pass.
+    Compared { op: String, from: usize, all: bool },
+}
+
+/// The edit that puts the value of the subquery in the parenthesis `open` in
+/// its place.
+fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(usize, usize, String)> {
+    let close = t.t[open].mate;
+    let mut list = open + 2;
+    if t.find(list, close, &["FROM", "INTO"]).is_some() || t.find(list, close, SETS).is_some() {
+        return None;
+    }
+    // One row is distinct.
+    if t.is_any(list, &["DISTINCT", "ALL"]) {
+        list += 1;
+        if t.is(list, "ON") {
+            return None;
+        }
+    }
+    let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+    let list_end = t.find(list, close, &clauses).unwrap_or(close);
+    let condition = t
+        .is(list_end, "WHERE")
+        .then(|| (list_end + 1, t.find(list_end + 1, close, &clauses[1..]).unwrap_or(close)));
+    let ends = condition.map_or(list_end, |(_, hi)| hi);
+    let mut items: Vec<(&str, Option<String>)> = Vec::new();
+    for (lo, hi) in t.split(list, list_end) {
+        let item = t.span(lo, hi);
+        if item.is_empty() || t.kind(hi - 1) == Some(Kind::Star) {
+            return None;
+        }
+        let (expression, alias) = super::lexer_query::split_alias(item);
+        // Folded, unless it is written quoted.
+        let alias = alias.map(|name| if item.ends_with('"') { name } else { name.to_ascii_lowercase() });
+        items.push((expression.trim(), alias));
+    }
+    let condition = condition.map(|(lo, hi)| t.span(lo, hi)).filter(|c| !c.is_empty());
+    if items.is_empty() || !(items.iter().any(|(e, _)| reads_around(e)) || condition.is_some_and(reads_around)) {
+        return None;
+    }
+    let place = place_of(t, open)?;
+    // Whether its value alone does not say what it answers.
+    let mut whole = ends < close;
+    let mut folds_around = false;
+    for (expression, _) in &items {
+        let (more, folds) = more_than_a_value(expression, own)?;
+        whole |= more;
+        folds_around |= folds;
+    }
+    // An aggregate of columns around it is of the query those are in.
+    if folds_around && (whole || within_a_subquery(t, open)) {
+        return None;
+    }
+    // `ORDER BY (id)` may name an output column, which the subquery does not.
+    let sorts = t.is(open.wrapping_sub(1), "BY") || clause_of(t, open).is_some_and(|c| t.is_any(c, &["ORDER", "GROUP"]));
+    whole |= sorts && items.iter().any(|(e, _)| e.bytes().all(crate::core::sql_scan::is_identifier_byte));
+    if whole {
+        let at = t.t[list_end].start;
+        return Some((at, at, format!(" {ONE_ROW} ")));
+    }
+    let of_items = |each: &dyn Fn(&str) -> String| -> String {
+        let values: Vec<String> = items.iter().map(|(e, _)| each(e)).collect();
+        values.join(", ")
+    };
+    let (from, end) = (t.t[open].start, t.t[close].end);
+    match place {
+        Place::Value => {
+            // A row, where it is compared with one or assigned to one.
+            if items.len() > 1 {
+                let mut before = open.checked_sub(1)?;
+                while t.kind(before) == Some(Kind::Other) {
+                    before = before.checked_sub(1)?;
+                }
+                if t.kind(before) != Some(Kind::Close) || before + 1 == open {
+                    return None;
+                }
+            }
+            let mut text = match condition {
+                Some(c) => format!("({})", of_items(&|e| format!("CASE WHEN {c} THEN ({e}) END"))),
+                None => format!("({})", of_items(&|e| e.to_string())),
+            };
+            // `SET (v) = (…)`: a row of one, which parentheses alone are not.
+            if items.len() == 1
+                && open > 1
+                && t.text(open - 1) == "="
+                && t.kind(open - 2) == Some(Kind::Close)
+                && clause_of(t, open).is_some_and(|c| t.is(c, "SET"))
+            {
+                text = format!("ROW{text}");
+            }
+            if let [(expression, alias)] = items.as_slice()
+                && names_an_item(t, open, close)
+            {
+                let name = alias.clone().unwrap_or_else(|| figure_name(expression));
+                text.push_str(&format!(" AS {}", quote_ident(&name)));
+            }
+            Some((from, end, text))
+        }
+        Place::Compared { op, from: at, all } => {
+            let test = format!("{op} ({})", of_items(&|e| e.to_string()));
+            let at = t.t[at].start;
+            // `x IN (…) = y` and `y = x IN (…)`: `IN` binds first, `=` does not.
+            let read_on = matches!(t.kind(close + 1), Some(Kind::Other | Kind::Star)) && t.text(close + 1) != ";";
+            match condition {
+                None => match operand_before(t.sql, at) {
+                    Some((operand, compared)) if read_on || compared => {
+                        Some((operand, end, format!("({} {test})", t.sql[operand..at].trim_end())))
+                    }
+                    None if read_on => None,
+                    _ => Some((at, end, test)),
+                },
+                Some(c) => {
+                    let (operand, _) = operand_before(t.sql, at)?;
+                    // No row: `IN` and `ANY` are false, `NOT IN` and `ALL` true.
+                    let text = format!("(CASE WHEN {c} THEN {} {test} ELSE {all} END)", t.sql[operand..at].trim_end());
+                    Some((operand, end, text))
+                }
+            }
+        }
+    }
+}
+
+/// Where the left operand of the comparison at `at` starts, and whether that
+/// is compared with something before it. `None` where it is not told.
+fn operand_before(sql: &str, at: usize) -> Option<(usize, bool)> {
+    let mut start = operand_start(sql, at)?;
+    // A sign before it: a minus between two values was read already.
+    while let Some(rest) = sql[..start].trim_end().strip_suffix(['-', '+']) {
+        start = rest.len();
+    }
+    let before = sql[..start].trim_end();
+    let operator = &before[before.trim_end_matches(['*', '\\']).trim_end_matches(OPERATORS).len()..];
+    match operator {
+        "" => Some((start, false)),
+        "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => Some((start, true)),
+        _ => None,
+    }
+}
+
+/// Where the subquery in the parenthesis `open` stands, `None` where it is no
+/// value: a derived table, a branch of a `UNION`, the query of an `INSERT`.
+fn place_of(t: &Text<'_>, open: usize) -> Option<Place> {
+    let close = t.t[open].mate;
+    if t.is_any(close + 1, SETS) {
+        return None;
+    }
+    let before = open.checked_sub(1)?;
+    if t.is(before, "IN") {
+        let not = before > 0 && t.is(before - 1, "NOT");
+        let from = if not { before - 1 } else { before };
+        return Some(Place::Compared { op: if not { "<>" } else { "=" }.to_string(), from, all: not });
+    }
+    if t.is_any(before, &["ANY", "SOME", "ALL"]) {
+        let mut from = before;
+        while from > 0 && t.kind(from - 1) == Some(Kind::Other) && matches!(t.text(from - 1), "=" | "<" | ">" | "!") {
+            from -= 1;
+        }
+        if from == before {
+            return None;
+        }
+        // `~=` and the like.
+        if from > 0 && t.t[from - 1].end == t.t[from].start && t.text(from - 1).starts_with(OPERATORS) {
+            return None;
+        }
+        let op = t.span(from, before).to_string();
+        return Some(Place::Compared { op, from, all: t.is(before, "ALL") });
+    }
+    is_a_value(t, open).then_some(Place::Value)
+}
+
+/// Whether what the parenthesis `open` holds is read as a value.
+fn is_a_value(t: &Text<'_>, open: usize) -> bool {
+    if t.is_any(t.t[open].mate + 1, SETS) {
+        return false;
+    }
+    let Some(before) = open.checked_sub(1) else { return false };
+    match t.kind(before) {
+        Some(Kind::Word) => {
+            t.is_any(before, BEFORE_A_VALUE) || (t.is(before, "FROM") && before > 0 && t.is(before - 1, "DISTINCT"))
+        }
+        Some(Kind::Comma) => match t.t.get(t.t[open].up) {
+            // A call's arguments, a row, a list.
+            Some(_) if !t.is_any(t.t[open].up + 1, &["SELECT", "WITH"]) => true,
+            _ => clause_of(t, open).is_some_and(|c| !t.is_any(c, &["FROM", "USING", "WITH", "INTO"])),
+        },
+        Some(Kind::Open) if t.paren(before) => match before.checked_sub(1) {
+            None => false,
+            Some(at) if t.kind(at) == Some(Kind::Quoted) => true,
+            // A call, or a word a value follows. `IN ((SELECT …))` is a query's
+            // rows where nothing stands beside it.
+            Some(at) if t.kind(at) == Some(Kind::Word) => {
+                let alone = t.t[before].mate == t.t[open].mate + 1;
+                !(t.is_any(at, &["FROM", "JOIN", "LATERAL", "AS", "USING", "EXISTS", "ARRAY", "MATERIALIZED", "INTO"])
+                    || (alone && t.is_any(at, &["IN", "ANY", "SOME", "ALL"])))
+            }
+            Some(_) => is_a_value(t, before),
+        },
+        Some(Kind::Open | Kind::Star) => true,
+        Some(Kind::Other) => t.text(before).starts_with(OPERATORS),
+        _ => false,
+    }
+}
+
+/// The word of the clause the token `at` stands in, at its own level.
+fn clause_of(t: &Text<'_>, at: usize) -> Option<usize> {
+    let lo = t.levels(at)[0].0;
+    crate::core::cancel::text_read(at - lo);
+    let mut found = None;
+    let mut i = lo;
+    while i < at {
+        if t.is_any(i, CLAUSES)
+            && !(i > lo && (t.kind(i - 1) == Some(Kind::Dot) || t.is(i - 1, "AS")))
+            && !(i > lo && t.is(i, "FROM") && t.is(i - 1, "DISTINCT"))
+        {
+            found = Some(i);
+        }
+        i = t.next(i);
+    }
+    found
+}
+
+/// Whether the parenthesis is a whole item of a select or `RETURNING` list
+/// with no name of its own.
+fn names_an_item(t: &Text<'_>, open: usize, close: usize) -> bool {
+    let first = t.is_any(open - 1, &["SELECT", "RETURNING"])
+        || (t.is(open - 1, "DISTINCT") && open > 1 && t.is(open - 2, "SELECT"))
+        || (t.kind(open - 1) == Some(Kind::Comma) && clause_of(t, open).is_some_and(|c| t.is_any(c, &["SELECT", "RETURNING"])));
+    let last = match t.kind(close + 1) {
+        None | Some(Kind::Comma | Kind::Close) => true,
+        Some(Kind::Word) => {
+            t.is_any(close + 1, &["FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO"])
+                || t.is_any(close + 1, SETS)
+        }
+        _ => t.text(close + 1) == ";",
+    };
+    first && last
+}
+
+/// The calls in `t` that stand in no subquery, by the token of their name.
+fn calls(t: &Text<'_>) -> Vec<usize> {
+    let mut out = outside_subqueries(t);
+    out.retain(|&i| {
+        t.paren(i + 1)
+            && match t.kind(i) {
+                Some(Kind::Quoted) => true,
+                Some(Kind::Word) => !KEYWORDS.iter().any(|k| t.is(i, k)),
+                _ => false,
+            }
+    });
+    out
+}
+
+fn outside_subqueries(t: &Text<'_>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(t.t.len());
+    let mut i = 0;
+    while i < t.t.len() {
+        if t.paren(i) && t.is_any(i + 1, &["SELECT", "WITH", "VALUES"]) {
+            i = t.t[i].mate + 1;
+            continue;
+        }
+        out.push(i);
+        i += 1;
+    }
+    out
+}
+
+/// Whether the tokens `lo..hi` of `t` name a column.
+fn names_a_column(t: &Text<'_>, lo: usize, hi: usize) -> bool {
+    outside_subqueries(t).into_iter().filter(|i| (lo..hi).contains(i)).any(|i| {
+        let after = t.kind(i + 1);
+        let before = |n: usize| i.checked_sub(n);
+        // A type, the last part of a longer name, a call.
+        if before(1).is_some_and(|p| t.kind(p) == Some(Kind::Dot) || t.is(p, "AS") || t.text(p) == ":" && p > 0 && t.text(p - 1) == ":")
+            || t.paren(i + 1)
+        {
+            return false;
+        }
+        match t.kind(i) {
+            Some(Kind::Quoted) => true,
+            Some(Kind::Word) if after == Some(Kind::Dot) => {
+                // `pg_catalog.lower(x)` is a call.
+                let mut last = i;
+                while t.kind(last + 1) == Some(Kind::Dot) {
+                    last += 2;
+                }
+                !t.paren(last + 1)
+            }
+            Some(Kind::Word) => {
+                !(t.text(i).starts_with('$')
+                    // `date '2026-01-01'`
+                    || (after == Some(Kind::Other) && t.text(i + 1).starts_with('\''))
+                    || KEYWORDS.iter().chain(NO_COLUMN).any(|k| t.is(i, k)))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Whether an expression of a query with no relations reads what is around
+/// it. A subquery in it may, which cannot be told here: it does then, if
+/// answering it for each row gives the same.
+fn reads_around(expression: &str) -> bool {
+    let Some(t) = Text::new(expression) else { return false };
+    names_a_column(&t, 0, t.t.len())
+        || ((0..t.t.len()).any(|i| t.paren(i) && t.is_any(i + 1, &["SELECT", "WITH"]))
+            && calls(&t).into_iter().all(|i| t.name(i).is_some_and(|name| super::lateral::is_immutable_function(&name))))
+}
+
+/// Whether the subquery is in another that may read what is around that: not
+/// in a derived table's or a `WITH` item's, which read nothing.
+fn within_a_subquery(t: &Text<'_>, open: usize) -> bool {
+    let mut up = t.t[open].up;
+    while let Some(token) = t.t.get(up) {
+        if t.paren(up) && t.is_any(up + 1, &["SELECT", "WITH"]) {
+            return !(up > 0 && t.is_any(up - 1, &["AS", "MATERIALIZED", "FROM", "JOIN"]));
+        }
+        up = token.up;
+    }
+    false
+}
+
+/// Whether the expression is more than a value of the row around it (it calls
+/// what may give several rows, or folds the one row it has), and whether it
+/// calls an aggregate of columns around it.
+fn more_than_a_value(expression: &str, own: &dyn Fn(&str) -> bool) -> Option<(bool, bool)> {
+    let t = Text::new(expression)?;
+    let (mut more, mut folds_around) = (false, false);
+    for i in calls(&t) {
+        let name = t.name(i)?;
+        let close = t.t[i + 1].mate;
+        if own(&name) || super::select_sets::built_in(&name).is_some() || t.is(close + 1, "OVER") {
+            more = true;
+        } else if contains_aggregate_call(&format!("{name}()")) {
+            match names_a_column(&t, i + 2, close) {
+                true => folds_around = true,
+                false => more = true,
+            }
+        }
+    }
+    Some((more, folds_around))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(sql: &str) -> String {
+        rewrite(sql, &|name| name == "f1").unwrap_or_else(|| "as written".to_string())
+    }
+
+    #[test]
+    fn the_value_stands_where_the_subquery_did() {
+        for (sql, expected) in [
+            ("SELECT (SELECT cu.id) FROM cu", "SELECT (cu.id) AS \"id\" FROM cu"),
+            ("SELECT id, (SELECT v + 1 AS X), 2 FROM cu", "SELECT id, (v + 1) AS \"x\", 2 FROM cu"),
+            ("SELECT (SELECT cu.id) AS k FROM cu", "SELECT (cu.id) AS k FROM cu"),
+            ("SELECT id FROM cu WHERE id = (SELECT cu.id)", "SELECT id FROM cu WHERE id = (cu.id)"),
+            ("SELECT id FROM cu WHERE 1 IN (SELECT id)", "SELECT id FROM cu WHERE 1 = (id)"),
+            ("SELECT id FROM cu WHERE 1 NOT IN (SELECT id)", "SELECT id FROM cu WHERE 1 <> (id)"),
+            ("SELECT id FROM cu WHERE 1 >= ALL (SELECT id)", "SELECT id FROM cu WHERE 1 >= (id)"),
+            ("SELECT id FROM cu WHERE (id, v) IN (SELECT cu.id, 3)", "SELECT id FROM cu WHERE (id, v) = (cu.id, 3)"),
+            ("SELECT id FROM cu WHERE 1 IN (SELECT id) = true", "SELECT id FROM cu WHERE (1 = (id)) = true"),
+            ("SELECT id FROM cu WHERE true = v - 1 IN (SELECT id)", "SELECT id FROM cu WHERE true = (v - 1 = (id))"),
+            ("SELECT 1 IN (SELECT id)::text FROM cu", "SELECT (1 = (id))::text FROM cu"),
+            ("SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name)", "SELECT id FROM cu WHERE j ->> 'a' = (name)"),
+            (
+                "SELECT id FROM cu WHERE -id IN (SELECT id WHERE v > 2)",
+                "SELECT id FROM cu WHERE (CASE WHEN v > 2 THEN -id = (id) ELSE false END)",
+            ),
+            ("UPDATE cu SET (v) = (SELECT cu.id + 10)", "UPDATE cu SET (v) = ROW(cu.id + 10)"),
+            (
+                "SELECT id FROM cu WHERE 1 NOT IN (SELECT id WHERE v > 2)",
+                "SELECT id FROM cu WHERE (CASE WHEN v > 2 THEN 1 <> (id) ELSE true END)",
+            ),
+            (
+                "SELECT id, (SELECT cu.id WHERE cu.id > 1) FROM cu",
+                "SELECT id, (CASE WHEN cu.id > 1 THEN (cu.id) END) AS \"id\" FROM cu",
+            ),
+            ("UPDATE cu SET v = (SELECT cu.id + 10)", "UPDATE cu SET v = (cu.id + 10)"),
+            ("UPDATE cu SET (a, b) = (SELECT cu.b, cu.a)", "UPDATE cu SET (a, b) = (cu.b, cu.a)"),
+            ("DELETE FROM cu WHERE 1 = (SELECT cu.id) RETURNING (SELECT v)", "DELETE FROM cu WHERE 1 = (cu.id) RETURNING (v) AS \"v\""),
+            (
+                "SELECT cid FROM od GROUP BY cid HAVING sum(t) > (SELECT od.cid)",
+                "SELECT cid FROM od GROUP BY cid HAVING sum(t) > (od.cid)",
+            ),
+            ("SELECT cid, (SELECT sum(od.t)) FROM od GROUP BY cid", "SELECT cid, (sum(od.t)) AS \"sum\" FROM od GROUP BY cid"),
+            ("SELECT (SELECT (SELECT cu.id)) FROM cu", "SELECT ((cu.id)) AS \"id\" FROM cu"),
+            ("SELECT (SELECT (SELECT max(k) FROM od WHERE cid = cu.id)) FROM cu", "SELECT ((SELECT max(k) FROM od WHERE cid = cu.id)) AS \"max\" FROM cu"),
+        ] {
+            assert_eq!(seen(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn one_that_is_more_than_its_value_reads_one_row() {
+        for (sql, expected) in [
+            ("SELECT (SELECT f1(cu.id)) FROM cu", "SELECT (SELECT f1(cu.id) FROM (SELECT 1 AS __rdb_none) AS __rdb_rows ) FROM cu"),
+            (
+                "SELECT (SELECT count(*) + cu.id) FROM cu",
+                "SELECT (SELECT count(*) + cu.id FROM (SELECT 1 AS __rdb_none) AS __rdb_rows ) FROM cu",
+            ),
+            (
+                "SELECT (SELECT cu.id LIMIT 1) FROM cu",
+                "SELECT (SELECT cu.id  FROM (SELECT 1 AS __rdb_none) AS __rdb_rows LIMIT 1) FROM cu",
+            ),
+            (
+                "SELECT id FROM cu ORDER BY (SELECT v)",
+                "SELECT id FROM cu ORDER BY (SELECT v FROM (SELECT 1 AS __rdb_none) AS __rdb_rows )",
+            ),
+        ] {
+            assert_eq!(seen(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn what_reads_nothing_around_it_or_is_no_value_is_left() {
+        for sql in [
+            "SELECT (SELECT 1) FROM cu",
+            "SELECT (SELECT random()) FROM cu",
+            "SELECT (SELECT now()), (SELECT current_user), (SELECT 'a'::text), (SELECT date '2026-01-01') FROM cu",
+            "SELECT (SELECT max(o.id) FROM od o WHERE o.cid = cu.id) FROM cu",
+            "SELECT l.x FROM cu, LATERAL (SELECT cu.id AS x) l",
+            "SELECT l.x FROM cu CROSS JOIN LATERAL (SELECT cu.id AS x) l",
+            "SELECT 1 FROM (SELECT x) l",
+            "SELECT 1 FROM a, (SELECT x) l",
+            "INSERT INTO t (SELECT x)",
+            "WITH c AS (SELECT x) SELECT * FROM c",
+            "SELECT id FROM cu WHERE id IN (SELECT cu.id UNION SELECT 5)",
+            "SELECT id FROM cu WHERE EXISTS (SELECT cu.id)",
+            "SELECT '(SELECT cu.id)' FROM cu",
+            "SELECT (SELECT cu.id, cu.v) FROM cu",
+            // What its left operand is cannot be told here.
+            "SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name WHERE v > 2)",
+            "SELECT id FROM cu WHERE j ->> 'a' IN (SELECT name) = true",
+            // The aggregate may be of the query of `cu`.
+            "SELECT id, (SELECT x FROM od WHERE x = (SELECT max(cu.id))) FROM cu GROUP BY id",
+            "SELECT (SELECT max(cu.id) LIMIT 1) FROM cu",
+        ] {
+            assert_eq!(seen(sql), "as written", "{sql}");
+        }
+    }
+}

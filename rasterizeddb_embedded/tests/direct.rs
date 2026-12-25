@@ -40,6 +40,27 @@ async fn direct_statements_answer_as_the_client_does() {
     assert_eq!(row.get::<String>(0).unwrap(), "it's 7");
     assert_eq!(row.get::<f64>(1).unwrap(), 3.5);
 
+    // The parts of a WITH read what was there before it, and the last that
+    // changes a row and is read by none is the first to, as over a server.
+    db.run("CREATE TABLE stock (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+    db.run("INSERT INTO stock VALUES (1, 0), (2, 0)").await.unwrap();
+    for (sql, answer) in [
+        ("WITH a AS (UPDATE stock SET v = v + 1 WHERE id = 1 RETURNING v), b AS (SELECT max(v) AS m FROM stock) SELECT a.v * 10 + b.m FROM a, b", 10),
+        ("WITH a AS (UPDATE stock SET v = 10 WHERE id = 1), b AS (UPDATE stock SET v = 20 WHERE id = 1) SELECT v FROM stock WHERE id = 1", 1),
+        ("SELECT v FROM stock WHERE id = 1", 20),
+        ("WITH a AS (INSERT INTO stock VALUES (3, 3) RETURNING id) SELECT count(*) FROM stock", 2),
+        ("WITH a AS (DELETE FROM stock WHERE id = 3 RETURNING id) UPDATE stock SET v = (SELECT count(*) FROM stock) WHERE id = 2 RETURNING v", 3),
+        ("SELECT count(*) FROM stock", 2),
+    ] {
+        assert_eq!(count(&db, sql).await, answer, "{sql}");
+    }
+    let changed = db
+        .exec("WITH a AS (DELETE FROM stock WHERE id = $1 RETURNING id) UPDATE stock SET v = (SELECT count(*) FROM stock)", &[&1i64])
+        .await
+        .unwrap();
+    // The statement after the WITH changes the row first, which then stays.
+    assert_eq!((changed, count(&db, "SELECT sum(v)::bigint FROM stock").await), (2, 4));
+
     // The same answer a client over the endpoint gets.
     let client = engine.connect().await.unwrap();
     let sql = "SELECT id, body FROM notes WHERE id >= 5 AND id < 9 ORDER BY id";

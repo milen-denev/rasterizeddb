@@ -25,7 +25,8 @@ pub struct ColumnDefault {
     pub column: String,
     pub expression: String,
     /// The client's own text, where a call of a `CREATE FUNCTION` function was
-    /// put in to make `expression` (`stored_calls`).
+    /// put in to make `expression` (`stored_calls`), or a name was read as its
+    /// oid (`reg_columns`).
     pub written: Option<String>,
     pub is_deleted: bool,
     /// `GENERATED … AS IDENTITY`: the expression is the `nextval` of the
@@ -122,13 +123,16 @@ impl ColumnDefault {
                 .map_err(|e| format!("invalid UTF-8 in default record: {}", e))
         };
 
-        let (expression, written) =
+        let (expression, mut written) =
             super::stored_calls::decode(&raw[129..386]).map_err(|e| format!("invalid UTF-8 in default record: {}", e))?;
         // One past the expression's NUL; see `IdentityKind`.
         let identity = raw
             .get(129 + expression.len() + 1)
             .filter(|_| expression.len() <= MAX_IDENTITY_EXPRESSION_LEN)
             .and_then(|b| IdentityKind::from_byte(*b));
+        if identity.is_none() && raw[386] == 0 {
+            super::table_defaults::mark(&expression, &mut written);
+        }
         Ok(ColumnDefault {
             column: read(0, 129)?,
             expression,
@@ -144,23 +148,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's column defaults.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<ColumnDefault> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<ColumnDefault>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<ColumnDefault> = Vec::new();
     if len < COLUMN_DEFAULT_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; COLUMN_DEFAULT_SIZE as usize];
     for i in 0..(len / COLUMN_DEFAULT_SIZE) {
         let mut position = i * COLUMN_DEFAULT_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -181,7 +181,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<ColumnDefault> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a default, superseding any earlier one for the same column.
@@ -291,7 +291,8 @@ pub fn strip_redundant_cast(text: &str) -> &str {
     // And what remains must be a complete literal: a quoted string, or a bare
     // number or keyword. Anything else — a function call, a parenthesised
     // expression — is a shape this cannot vouch for.
-    let simple = (head.starts_with('\'') && head.ends_with('\'') && head.len() >= 2)
+    // (`'a'||'b'` opens and closes with a quote too, and is two of them.)
+    let simple = crate::core::rql::expr::is_one_literal(head)
         || head
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+');
@@ -307,7 +308,7 @@ pub fn strip_redundant_cast(text: &str) -> &str {
 /// PostgreSQL reads it (and as `pg_dump` and ORMs write a default). `(a) + (b)`
 /// is left alone: its first `(` closes before the end. Quotes are honoured, so
 /// a `)` inside a string literal closes nothing.
-fn peel_enclosing_parens(mut text: &str) -> &str {
+pub(crate) fn peel_enclosing_parens(mut text: &str) -> &str {
     loop {
         let t = text.trim();
         if !(t.starts_with('(') && t.ends_with(')')) {
@@ -363,8 +364,7 @@ fn strip_array_literal_cast(text: &str) -> &str {
     };
     let is_type_name = !base.is_empty()
         && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ');
-    let quoted = head.len() >= 2 && head.starts_with('\'') && head.ends_with('\'');
-    if is_type_name && quoted { head } else { text }
+    if is_type_name && crate::core::rql::expr::is_one_literal(head) { head } else { text }
 }
 
 /// The `real` a literal under a `real` cast spells (`'0.1'::real`,
@@ -432,7 +432,31 @@ fn unread_day(expression: &str, db_type: &DbType) -> Option<String> {
 /// only wants to know whether an expression is acceptable calls [`validate`],
 /// which consumes nothing.
 pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<String, String> {
-    evaluate_in(expression, db_type, Some(database))
+    let literal = evaluate_in(expression, db_type, Some(database))?;
+    match out_of_range(&literal, db_type) {
+        Some(refusal) => Err(refusal),
+        None => Ok(literal),
+    }
+}
+
+/// PostgreSQL's refusal of the bare number `literal` where the integer type
+/// `db_type` cannot hold it. A declaration takes such a constant; the row it
+/// is given to is refused.
+pub(crate) fn out_of_range(literal: &str, db_type: &DbType) -> Option<String> {
+    let (named, least, most) = match db_type {
+        DbType::I16 => ("smallint", i64::from(i16::MIN), i64::from(i16::MAX)),
+        DbType::I32 => ("integer", i64::from(i32::MIN), i64::from(i32::MAX)),
+        DbType::I64 => ("bigint", i64::MIN, i64::MAX),
+        _ => return None,
+    };
+    let text = peel_enclosing_parens(literal);
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // (All digits: one that does not parse is too long.)
+    let fits = text.parse::<i64>().is_ok_and(|n| (least..=most).contains(&n));
+    (!fits).then(|| format!("{named} out of range"))
 }
 
 /// The literal `default` gives a row being written. Its error refuses the
@@ -499,7 +523,8 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
             | DbType::F64
             | DbType::DECIMAL
     );
-    if number && !literal.is_empty() && !literal.eq_ignore_ascii_case("NULL") {
+    // (One past an integer column's range is each row's to refuse.)
+    if number && !literal.is_empty() && !literal.eq_ignore_ascii_case("NULL") && out_of_range(&literal, db_type).is_none() {
         let size = if own_scale && *db_type == DbType::DECIMAL {
             crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
         } else {
@@ -509,13 +534,9 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
         let encoded = crate::core::rql::lexer_ir::encode_column_value(&literal, &field, &[]);
         let refusal = crate::core::rql::lexer_ir::take_refusal();
         if encoded.is_none_or(|block| block.into_slice().is_empty()) {
-            return Err(format!(
-                "invalid DEFAULT {}: {}",
-                expression.trim(),
-                refusal
-                    .map(|r| r.trim_end_matches(" for column \"\"").replace(" column \"\" ", " the column "))
-                    .unwrap_or_else(|| crate::core::value_codec::refusal_message(db_type, &literal))
-            ));
+            return Err(refusal
+                .map(|r| r.trim_end_matches(" for column \"\"").replace(" column \"\" ", " the column "))
+                .unwrap_or_else(|| crate::core::value_codec::refusal_message(db_type, &literal)));
         }
     }
     // `DATE DEFAULT 2024.183`, which every insert would refuse.
@@ -532,7 +553,8 @@ pub fn validate(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(
 /// validates what it became.
 pub fn validate_as_read(expression: &str, db_type: &DbType, own_scale: bool) -> Result<(), String> {
     match validate(expression, db_type, own_scale) {
-        Err(_) if super::functions::calls_an_unknown_function(expression) => Ok(()),
+        Err(_) if super::reg_columns::is_kept(expression, db_type) => Ok(()),
+        Err(_) if super::functions::calls_an_unknown_function(expression) || super::table_defaults::asks_the_session(expression) => Ok(()),
         other => other,
     }
 }
@@ -686,12 +708,17 @@ fn evaluate_in(
     }
 
     if upper == "TRUE" || upper == "FALSE" {
+        // Of a text column its text; MySQL's and SQL Server's is a number.
+        if matches!(db_type, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)) && !crate::core::statement_clock::front_end() {
+            return Ok(format!("'{}'", upper.to_ascii_lowercase()));
+        }
         return Ok(if upper == "TRUE" { "1" } else { "0" }.to_string());
     }
 
     // A quoted literal is already in the form an insert takes. A timestamp's
-    // names the same instant whoever inserts: a bare one is UTC's.
-    if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+    // names the same instant whoever inserts: a bare one is UTC's. One
+    // literal only: `'a' || 'b'` is an expression, evaluated below.
+    if crate::core::rql::expr::is_one_literal(text) {
         // `'1700000000000000'`, a count in quotes, is no timestamp and is not
         // declared. A table made when it was read as one keeps its default.
         if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP) {
@@ -768,6 +795,9 @@ fn evaluate_in(
 /// supported"), and the table with it.
 fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Result<String, String> {
     let refused = |why: &str| {
+        if why.contains("is neither a column nor a value") {
+            return "0A000: cannot use column reference in DEFAULT expression".to_string();
+        }
         format!(
             "DEFAULT {} is not supported: {why}; literals, constant expressions, CURRENT_TIMESTAMP, now(), \
              clock_timestamp(), CURRENT_DATE, CURRENT_TIME, gen_random_uuid() and uuidv7() are understood",
@@ -784,7 +814,13 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         });
         spelled = said;
     }
-    let expr = crate::core::rql::expr::parse(&spelled, &[]).map_err(|e| refused(&e))?;
+    // A condition (`DEFAULT (1 = 1)`) is read as a value in its parentheses.
+    let expr = crate::core::rql::expr::parse(&spelled, &[])
+        .or_else(|e| match crate::core::rql::expr::is_predicate(&spelled) {
+            true => crate::core::rql::expr::parse(&format!("({spelled})"), &[]),
+            false => Err(e),
+        })
+        .map_err(|e| refused(&e))?;
     // Declared, not yet inserted: the expression reads, and that is all a
     // declaration asks (a constant's range is checked by `validate`'s caller
     // when the value is known).
@@ -804,9 +840,23 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
     {
         return Ok(format!("'{}'", crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(us))));
     }
+    // (`INT DEFAULT (1 = 1)` of a MySQL client, as its `DEFAULT TRUE` is.)
+    let counted = *made == DbType::BOOL
+        && (is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL));
+    if counted {
+        return Ok(if bytes.first().is_some_and(|b| *b != 0) { "1" } else { "0" }.to_string());
+    }
+    let value_type = made.clone();
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
         crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
         crate::core::rql::expr::Value::Null => return Ok("NULL".to_string()),
+    };
+    // An address given to a text column names its whole mask, as its cast does.
+    let text = match &value_type {
+        DbType::INET if matches!(db_type, DbType::STRING | DbType::CHAR) && !text.contains('/') => {
+            format!("{text}/{}", if text.contains(':') { 128 } else { 32 })
+        }
+        _ => text,
     };
     Ok(if is_integer_type(db_type) || matches!(db_type, DbType::F32 | DbType::F64 | DbType::DECIMAL | DbType::BOOL) {
         text
@@ -873,7 +923,7 @@ fn format_time_of(micros: i64, db_type: &DbType) -> String {
 /// `DEFAULT 0 NOT NULL` keeps the two apart.
 pub fn split_clause(definition: &str) -> (String, Option<String>) {
     let upper = definition.to_ascii_uppercase();
-    let Some(at) = find_keyword(&upper, "DEFAULT") else {
+    let Some(at) = default_clause(&upper) else {
         return (definition.to_string(), None);
     };
 
@@ -940,6 +990,25 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     }
 }
 
+/// Where the `DEFAULT` clause of a definition begins. Not a foreign key's
+/// action: `ON DELETE SET DEFAULT ON UPDATE CASCADE` was read as a default
+/// `ON UPDATE CASCADE`, and the key was left with `ON DELETE SET`.
+fn default_clause(upper: &str) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let at = from + find_keyword(&upper[from..], "DEFAULT")?;
+        // (`ALTER COLUMN c SET DEFAULT 5` is the clause.)
+        let mut before = upper[..at].split_whitespace().rev();
+        let an_action = before.next() == Some("SET")
+            && matches!(before.next(), Some("DELETE" | "UPDATE"))
+            && before.next().is_some_and(|w| w.ends_with("ON"));
+        if !an_action {
+            return Some(at);
+        }
+        from = at + "DEFAULT".len();
+    }
+}
+
 /// Position of `keyword` as a whole word, outside quotes.
 ///
 /// `_` counts as part of a word, or a column named `default_subscription` would
@@ -987,6 +1056,16 @@ mod tests {
     /// No database has this id, so a `nextval` reached by mistake here counts
     /// on a sequence nothing else reads.
     const NO_DB: u64 = u64::MAX;
+
+    #[test]
+    fn a_bare_number_no_integer_column_holds_is_told() {
+        assert_eq!(out_of_range("99999999999", &DbType::I32).as_deref(), Some("integer out of range"));
+        assert_eq!(out_of_range("(-40000)", &DbType::I16).as_deref(), Some("smallint out of range"));
+        assert_eq!(out_of_range("99999999999999999999", &DbType::I64).as_deref(), Some("bigint out of range"));
+        for (text, db_type) in [("-32768", DbType::I16), ("99999999999", DbType::I64), ("1e30", DbType::I32), ("99999999999", DbType::F64), ("", DbType::I32)] {
+            assert_eq!(out_of_range(text, &db_type), None, "{text}");
+        }
+    }
 
     /// Checking a `DEFAULT nextval('…')` takes no value from the sequence:
     /// it used to, so a table declared with one wrote 2 into its first row.
@@ -1072,6 +1151,26 @@ mod tests {
         assert_eq!(rest, "plain TEXT");
     }
 
+    /// Mutation: the action of a key, or the `SET DEFAULT` of an `ALTER
+    /// COLUMN`, taken for the other.
+    #[test]
+    fn a_keys_set_default_is_no_default_clause() {
+        for key in [
+            "b INT REFERENCES p ON DELETE SET DEFAULT ON UPDATE CASCADE",
+            "ADD CONSTRAINT q FOREIGN KEY (a) REFERENCES p (id)on delete set default (a) DEFERRABLE",
+            "ADD FOREIGN KEY (a) REFERENCES p ON UPDATE SET DEFAULT ON DELETE SET DEFAULT NOT VALID",
+        ] {
+            assert_eq!(split_clause(key), (key.to_string(), None));
+        }
+        assert_eq!(
+            split_clause("b INT REFERENCES p ON DELETE SET DEFAULT DEFAULT 5 NOT NULL"),
+            ("b INT REFERENCES p ON DELETE SET DEFAULT NOT NULL".to_string(), Some("5".to_string())),
+        );
+        for (alter, rest) in [("ALTER COLUMN c SET DEFAULT 5", "ALTER COLUMN c SET"), ("ALTER update SET DEFAULT 5", "ALTER update SET")] {
+            assert_eq!(split_clause(alter), (rest.to_string(), Some("5".to_string())));
+        }
+    }
+
     /// A default that is itself a function call keeps its parentheses.
     #[test]
     fn a_function_default_is_kept_whole() {
@@ -1093,6 +1192,7 @@ mod tests {
         assert_eq!(evaluate("-3.5", &DbType::F64, NO_DB).unwrap(), "-3.5");
         assert_eq!(evaluate("'EUR'", &DbType::STRING, NO_DB).unwrap(), "'EUR'");
         assert_eq!(evaluate("TRUE", &DbType::BOOL, NO_DB).unwrap(), "1");
+        assert_eq!(evaluate("TRUE", &DbType::STRING, NO_DB).unwrap(), "'true'");
         assert_eq!(evaluate("false", &DbType::BOOL, NO_DB).unwrap(), "0");
         assert_eq!(evaluate("NULL", &DbType::STRING, NO_DB).unwrap(), "NULL");
     }
@@ -1109,6 +1209,18 @@ mod tests {
         assert_eq!(evaluate("(0)", &DbType::I32, NO_DB).unwrap(), "0");
         assert_eq!(evaluate("(')(')", &DbType::STRING, NO_DB).unwrap(), "')('");
         assert_eq!(peel_enclosing_parens("(a) + (b)"), "(a) + (b)");
+    }
+
+    /// An expression that opens and closes with a quote is no literal: the
+    /// quotes at its ends were taken off, and `a'||'b` was stored.
+    #[test]
+    fn an_expression_between_two_literals_is_evaluated() {
+        for text in ["'a'||'b'", "'a' || 'b'", "('a'||'b')", "'a'::text||'b'", "'a'||'b'::text", "('a'::text || 'b'::text)"] {
+            assert_eq!(evaluate(text, &DbType::STRING, NO_DB).unwrap(), "'ab'", "{text}");
+        }
+        assert_eq!(evaluate("'it''s'::text", &DbType::STRING, NO_DB).unwrap(), "'it''s'");
+        assert_eq!(strip_redundant_cast("'a'||'b'::text"), "'a'||'b'::text");
+        assert_eq!(strip_redundant_cast("'a''b'::text"), "'a''b'");
     }
 
     /// A number defaulting a text column is text, not a number.
@@ -1152,8 +1264,11 @@ mod tests {
 
     #[test]
     fn an_expression_that_cannot_be_understood_is_refused() {
-        let e = evaluate("some_function(a, b)", &DbType::I32, NO_DB).unwrap_err();
+        let e = evaluate("some_function(1, 2)", &DbType::I32, NO_DB).unwrap_err();
         assert!(e.contains("not supported"), "{}", e);
+        // PostgreSQL reads the arguments before it looks for the function.
+        let e = evaluate("some_function(a, b)", &DbType::I32, NO_DB).unwrap_err();
+        assert_eq!(e, "0A000: cannot use column reference in DEFAULT expression");
     }
 
     #[test]

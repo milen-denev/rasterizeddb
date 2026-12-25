@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy_paths::run_client_statement;
 use super::trigger_exec::query_as_caller;
-use super::{SessionState, fail_statement, send_command_complete, send_message, sqlstate_for};
+use super::{SessionState, TxId, fail_statement, send_command_complete, send_message, sqlstate_for};
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::rql::join::find_keyword;
@@ -439,6 +439,80 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
     lines
 }
 
+/// What a line of a plan that reads a view begins with. Under it stands what
+/// the view reads.
+const VIEW_SCAN: &str = "Subquery Scan on ";
+
+/// How deep the views under a view are shown.
+const VIEWS_SHOWN: usize = 16;
+
+/// `lines`, the plan of `statement`, with the plan of each view's query under
+/// the scan of the view, and a write of a view as one of the table it goes to.
+/// `hidden` are names that are no view's here (a temporary table's).
+///
+/// Boxed: a view may read another.
+fn with_views<'a>(
+    database: &'a Arc<Database>,
+    statement: &'a str,
+    lines: Vec<String>,
+    hidden: &'a [String],
+    tx: Option<TxId>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+    use crate::core::rql::views::{self, ViewKind};
+    Box::pin(async move {
+        let named = |line: &str, start: &str| line.trim_start().strip_prefix(start).map(|r| r.split(' ').next().unwrap_or(r).to_string());
+        if depth >= VIEWS_SHOWN || !lines.iter().any(|l| named(l, "Scan on ").is_some_and(|name| database.views.contains(&name))) {
+            return lines;
+        }
+        let items = views::cte_names(statement);
+        let mut out = Vec::with_capacity(lines.len());
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            let view = match named(line, "Scan on ").filter(|name| !items.contains(name) && !hidden.contains(name)) {
+                Some(name) if database.views.contains(&name) => views::lookup(database, &name, tx).await.ok().flatten(),
+                _ => None,
+            };
+            let Some(view) = view.filter(|v| v.kind == ViewKind::View) else {
+                out.push(line.clone());
+                continue;
+            };
+            let indent = line.len() - line.trim_start().len();
+            out.push(format!("{}{VIEW_SCAN}{}", &line[..indent], &line[indent + "Scan on ".len()..]));
+            // What is said of the scan, before what it reads.
+            while at < lines.len() && lines[at].len() - lines[at].trim_start().len() > indent {
+                out.push(lines[at].clone());
+                at += 1;
+            }
+            let query = views::as_read(database, &view.definition, tx).await.unwrap_or_else(|_| view.definition.clone());
+            let under = with_views(database, &query, plan_lines_with(&query, None), &[], tx, depth + 1).await;
+            out.extend(under.into_iter().map(|line| format!("{}  {line}", " ".repeat(indent))));
+        }
+        out
+    })
+}
+
+/// The table a write of the view `name` goes to; `None` for no view, or for a
+/// write that triggers of a view do.
+async fn table_written(database: &Arc<Database>, name: &str, event: crate::core::rql::triggers::Event, tx: Option<TxId>) -> Option<String> {
+    use super::view_writes;
+    let mut name = name.to_string();
+    for _ in 0..VIEWS_SHOWN {
+        let view = match database.views.contains(&name) {
+            true => crate::core::rql::views::lookup(database, &name, tx).await.ok()?,
+            false => None,
+        };
+        let Some(view) = view else { return Some(name) };
+        if view_writes::done_instead(database, &name, tx).await.ok()?.contains(&event) {
+            return None;
+        }
+        name = Box::pin(view_writes::target(database, &view, None, tx)).await.ok()?.ok()?.0.relation;
+    }
+    None
+}
+
 /// A plan's step, for the formats a program reads.
 #[derive(Debug, Default, PartialEq)]
 struct Node {
@@ -510,6 +584,9 @@ fn read_line(line: &str) -> Line {
     }
     if let Some(count) = line.strip_prefix("Limit: ") {
         return Line::Node(Node::new("Limit").with("Limit", count));
+    }
+    if let Some(view) = line.strip_prefix(VIEW_SCAN) {
+        return Line::Node(Node::new("Subquery Scan").with("Alias", view.rsplit_once(' ').map_or(view, |(_, label)| label)));
     }
     if let Some(relation) = line.strip_prefix("Scan on ") {
         return Line::Node(Node::new("Scan").relation(relation));
@@ -583,8 +660,9 @@ fn settle(node: &mut Node) {
     node.inputs.iter_mut().for_each(settle);
 }
 
-/// Puts the rows of each scan's table on it.
-async fn count_rows(database: &Arc<Database>, root: &mut Node) {
+/// Puts the rows of each scan's table on it; of one that a view reads only
+/// with `views`.
+async fn count_rows(database: &Arc<Database>, root: &mut Node, views: bool) {
     let mut left = vec![root];
     while let Some(node) = left.pop() {
         let table = node.about.iter().find_map(|(name, value)| match value {
@@ -603,7 +681,9 @@ async fn count_rows(database: &Arc<Database>, root: &mut Node) {
             let grouped = crate::core::rql::catalog_views::grouped_rows(database, &table).await.max(0) as u64;
             node.about.push(("Plan Rows", Value::Number(rows.saturating_add(grouped))));
         }
-        left.extend(node.inputs.iter_mut());
+        if views || node.about.first().is_none_or(|(_, kind)| *kind != Value::Text("Subquery Scan".to_string())) {
+            left.extend(node.inputs.iter_mut());
+        }
     }
 }
 
@@ -686,6 +766,108 @@ fn plan_value(format: Format, plan: &Node, took: Option<f64>) -> String {
     }
 }
 
+/// Why the session's role may not run `statement`, which EXPLAIN is asked
+/// about; `None` when it may, or when the session administers.
+async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statement: &str) -> Option<(&'static str, String)> {
+    use super::privilege_statements;
+    use crate::core::rql::{functions, privileges, views};
+
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let mut text = crate::core::sql_scan::after_leading_comments(statement);
+    // A prepared statement is what it was prepared from, whose names are
+    // resolved as they are when it runs.
+    let body;
+    if crate::core::sql_scan::starts_with_keyword(text, "EXECUTE") {
+        let Some(Ok(super::sql_prepare::SqlPrepare::Execute { name, .. })) = super::sql_prepare::parse(text) else {
+            return None;
+        };
+        let folded = crate::core::sql_scan::fold_core_statement(&state.sql_prepared.get(&name)?.body).into_owned();
+        body = super::temp_tables::rewrite(&state.temp_tables, &folded).unwrap_or(folded);
+        text = &body;
+    }
+    let shorthands = crate::core::sql_scan::statement_shorthands(text);
+    let text: &str = &shorthands;
+    let asked = match crate::core::rql::merge::parse_merge(text) {
+        Some(Ok(merge)) => merge_rights(&merge),
+        // (One that does not parse is refused where it is run.)
+        _ => vec![text.to_string()],
+    };
+    for part in &asked {
+        if let Some(refusal) = privilege_statements::check(database, state, part).await {
+            return Some(refusal);
+        }
+    }
+    let reader = state.principal.name.as_str();
+    // The functions it calls, and those its views call, which PostgreSQL
+    // asks of the role that reads the view.
+    if functions::may_call_a_routine(database, text).await {
+        let rows = match privileges::load_shared(database, state.current_tx()).await {
+            Ok(rows) => rows,
+            Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
+        };
+        for name in functions::called_routines(database, text) {
+            if !privileges::may_execute(&rows, reader, &format!("@function:{name}")) {
+                return Some(("42501", format!("permission denied for function {name}")));
+            }
+        }
+    }
+    if views::has_any(database) {
+        // Another error of theirs is told when the statement runs.
+        return super::view_calls_refusal(database, state, text, Some(reader)).await.filter(|(code, _)| *code == "42501");
+    }
+    None
+}
+
+/// Statements that ask between them for the rights `merge` needs: the read
+/// of both sides with every expression it has, and each action's write.
+fn merge_rights(merge: &crate::core::rql::merge::Merge) -> Vec<String> {
+    use crate::core::rql::ctas::quote_ident;
+    use crate::core::rql::merge::Action;
+
+    let target = quote_ident(&merge.target);
+    let mut read: Vec<&str> = Vec::new();
+    let mut writes = Vec::new();
+    let nulls = |n: usize| vec!["NULL"; n].join(", ");
+    for clause in &merge.clauses {
+        read.extend(clause.condition.as_deref());
+        match &clause.action {
+            Action::Update(set) => {
+                read.extend(set.iter().map(|(_, value)| value.as_str()).filter(|v| !v.trim().eq_ignore_ascii_case("DEFAULT")));
+                let set: Vec<String> = set.iter().map(|(column, _)| format!("{} = NULL", quote_ident(column))).collect();
+                writes.push(format!("UPDATE {target} SET {}", set.join(", ")));
+            }
+            Action::Delete => writes.push(format!("DELETE FROM {target}")),
+            Action::Insert { columns, values } => {
+                let values = values.as_deref().unwrap_or(&[]);
+                read.extend(values.iter().map(String::as_str).filter(|v| !v.trim().eq_ignore_ascii_case("DEFAULT")));
+                let columns = columns.as_deref().unwrap_or(&[]);
+                writes.push(match (columns, values.len()) {
+                    ([], 0) => format!("INSERT INTO {target} DEFAULT VALUES"),
+                    ([], n) => format!("INSERT INTO {target} VALUES ({})", nulls(n)),
+                    (named, _) => {
+                        let list: Vec<String> = named.iter().map(|c| quote_ident(c)).collect();
+                        format!("INSERT INTO {target} ({}) VALUES ({})", list.join(", "), nulls(named.len()))
+                    }
+                });
+            }
+            Action::Nothing => {}
+        }
+    }
+    read.extend(merge.returning.as_deref());
+    read.push("1");
+    let mut asked = vec![format!(
+        "SELECT {} FROM {target} AS {}, {} WHERE {}",
+        read.join(", "),
+        quote_ident(&merge.target_alias),
+        merge.source,
+        merge.on
+    )];
+    asked.append(&mut writes);
+    asked
+}
+
 /// Runs `EXPLAIN`.
 pub(super) async fn run_explain<S>(
     database: &Arc<Database>,
@@ -697,6 +879,13 @@ pub(super) async fn run_explain<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // The rights the statement itself asks for, as PostgreSQL's EXPLAIN does:
+    // a plan names what is read. ANALYZE runs the statement, which asks.
+    if !explain.analyze
+        && let Some((code, message)) = Box::pin(rights_refusal(database, state, &explain.statement)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // The statement must be one this engine reads, as PostgreSQL plans only
     // a statement it parses: a SELECT is described, so an unknown column or
     // relation is the error it would be.
@@ -721,6 +910,20 @@ where
         None
     };
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
+    if crate::core::rql::views::has_any(database) {
+        use crate::core::rql::triggers::Event;
+        let hidden: Vec<String> = state.temp_tables.iter().filter(|t| !t.view).map(|t| t.name.clone()).collect();
+        let tx = state.current_tx();
+        for (start, event) in [("Insert on ", Event::Insert), ("Update on ", Event::Update), ("Delete on ", Event::Delete)] {
+            if let Some(name) = lines.first().and_then(|l| l.strip_prefix(start)).filter(|name| !hidden.iter().any(|h| h == name))
+                && database.views.contains(name)
+                && let Some(table) = table_written(database, name, event, tx).await
+            {
+                lines[0] = format!("{start}{table}");
+            }
+        }
+        lines = with_views(database, &explain.statement, lines, &hidden, tx, 0).await;
+    }
     let mut plan = None;
     if explain.format != Format::Text {
         let mut root = plan_tree(&lines);
@@ -728,7 +931,7 @@ where
         if state.principal.may_administer()
             || super::privilege_statements::check(database, state, &explain.statement).await.is_none()
         {
-            count_rows(database, &mut root).await;
+            count_rows(database, &mut root, state.principal.may_administer()).await;
         }
         plan = Some(root);
     }

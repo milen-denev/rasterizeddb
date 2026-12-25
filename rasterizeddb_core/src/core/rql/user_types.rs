@@ -73,13 +73,17 @@ impl EnumType {
     }
 }
 
+/// Where the types a client makes are numbered from; the array of one is next
+/// to it. A table's row has a type by the table's name.
+pub(crate) const FIRST_OID: i64 = 900_000_000;
+
 pub fn oid_of(name: &str) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in name.bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    900_000_000 + ((h % 50_000_000) as i64) * 2
+    FIRST_OID + ((h % 50_000_000) as i64) * 2
 }
 
 /// The names of the types a database has had: a superset of those any
@@ -327,6 +331,16 @@ pub fn place_label(labels: &[String], label: &str, place: &Option<(bool, String)
 // ---------------------------------------------------------------------------
 // Storage
 
+/// `made`, what came of the `CREATE` of a catalogue's `table`: two sessions
+/// whose statements are the first to need it both make it, and the one that
+/// waited for the other has it as well.
+pub(crate) fn there_now<T>(database: &Database, table: &str, made: Result<T, String>) -> Result<(), String> {
+    match made {
+        Err(e) if !database.has_table(table) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run(
     database: &Arc<Database>,
     sql: &str,
@@ -363,29 +377,205 @@ pub fn display_name(name: &str) -> String {
 
 /// A violated enum constraint's error as PostgreSQL reports a value that is
 /// no label: 22P02, naming the type. The value is not in the engine's
-/// message, so it is not in this one.
+/// message, so it is not in this one ([`EnumCheck`] names it).
 pub fn violation(message: &str) -> Option<String> {
-    let at = message.find(&format!("violates check constraint \"{CONSTRAINT_PREFIX}"))?;
-    let name_at = at + "violates check constraint \"".len() + CONSTRAINT_PREFIX.len();
-    let rest = &message[name_at..];
-    let name = &rest[..rest.find('"')?];
+    let name = broken_check(message, CONSTRAINT_PREFIX)?;
     let (ty, _) = name.rsplit_once("__")?;
     Some(format!("invalid input value for enum {}", display_name(ty)))
+}
+
+/// The name, after `prefix`, of the check constraint that `message` says a
+/// row breaks: one written, or one stored that a change of the table is not
+/// made over.
+pub(crate) fn broken_check<'m>(message: &'m str, prefix: &str) -> Option<&'m str> {
+    let head = format!("check constraint \"{prefix}");
+    let at = message.find(&head)?;
+    let rest = &message[at + head.len()..];
+    let (name, after) = rest.split_at(rest.find('"')?);
+    (message[..at].ends_with("violates ") || after.contains("is violated by some row")).then_some(name)
+}
+
+/// The labels an enum constraint's expression lists, each once.
+pub(crate) fn constraint_labels(expression: &str) -> Vec<String> {
+    let bytes = expression.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) else {
+            i += 1;
+            continue;
+        };
+        if bytes[i] == b'\''
+            && let Some(label) = literal(&expression[i..end])
+            && !out.contains(&label)
+        {
+            out.push(label);
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The labels of the enum type of `column`, each as the literal a statement
+/// writes; `None` for a column of another type. For what runs a statement
+/// from an earlier one's parse, which skips [`rewrite`].
+pub(crate) fn label_literals(schema: &crate::core::row::schema::TableSchema, column: &str) -> Option<Vec<String>> {
+    schema.checks.iter().filter(|c| !c.is_deleted && !c.expression.contains("cardinality(")).find_map(|c| {
+        let (_, own) = constraint_parts(&c.name, &c.expression)?;
+        own.eq_ignore_ascii_case(column).then(|| constraint_labels(&c.expression).iter().map(|l| crate::auth::quote(l)).collect())
+    })
+}
+
+/// The string literal `text` begins with, in parentheses or not, where nothing
+/// but a word (a column's next constraint) follows it.
+fn literal_first(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    let mut depth = 0usize;
+    while let Some(inner) = rest.strip_prefix('(') {
+        (rest, depth) = (inner.trim_start(), depth + 1);
+    }
+    if !rest.starts_with('\'') {
+        return None;
+    }
+    let end = skip_quoted(rest.as_bytes(), 0)?;
+    let value = literal(rest.get(..end)?)?;
+    let mut after = rest[end..].trim_start();
+    for _ in 0..depth {
+        after = after.strip_prefix(')')?.trim_start();
+    }
+    (after.is_empty() || after.as_bytes()[0].is_ascii_alphabetic()).then_some(value)
+}
+
+/// Why `expression` is no default of `column`: a string that is no label of
+/// the column's enum type.
+pub(crate) fn refused_default(schema: &crate::core::row::schema::TableSchema, column: &str, expression: &str) -> Option<String> {
+    let value = literal_first(expression)?;
+    schema.checks.iter().filter(|c| !c.is_deleted && !c.expression.contains("cardinality(")).find_map(|c| {
+        let (ty, own) = constraint_parts(&c.name, &c.expression)?;
+        (own.eq_ignore_ascii_case(column) && !constraint_labels(&c.expression).contains(&value))
+            .then(|| format!("invalid input value for enum {}: \"{value}\"", display_name(&ty)))
+    })
+}
+
+/// Whether one of `literals` stands where `labels` says a label has to, and
+/// is none.
+pub(crate) fn breaks_a_label(labels: &[(usize, Vec<String>)], literals: &[impl AsRef<str>]) -> bool {
+    labels.iter().any(|(at, known)| {
+        literals.get(*at).is_some_and(|l| l.as_ref().starts_with('\'') && !known.iter().any(|k| k == l.as_ref()))
+    })
+}
+
+/// The parameters an `UPDATE` or `DELETE` of one table compares with, or
+/// assigns to, its enum columns (`column = $n`), with those types' labels.
+pub(crate) fn labelled_params(database: &Database, sql: &str) -> Vec<(usize, Vec<String>)> {
+    use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
+    let (toks, spans) = tokens_spanned(sql);
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some(if *quoted { word_text(text, true) } else { text.to_ascii_lowercase() }),
+        _ => None,
+    };
+    let mut at = match word(0).as_deref() {
+        Some("update") => 1,
+        Some("delete") => 2,
+        _ => return Vec::new(),
+    };
+    while toks.get(at + 1) == Some(&Tok::Punct('.')) {
+        at += 2;
+    }
+    let Some(view) = word(at).and_then(|table| database.schema_view(&table)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in at..toks.len().saturating_sub(2) {
+        if toks[i + 1] == Tok::Punct('=')
+            && let Some(column) = word(i)
+            && let Some(param) = sql[spans[i + 2].clone()].strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
+            && let Some(at) = param.checked_sub(1)
+            && let Some(labels) = label_literals(view.schema(), &column)
+        {
+            out.push((at, labels));
+        }
+    }
+    out
+}
+
+/// The enum constraint of a column, to say which value of a row broke it.
+pub(crate) struct EnumCheck {
+    ty: String,
+    write_order: u64,
+    /// The column that marks a NULL, whose own bytes are an empty text.
+    flag: Option<u64>,
+    /// The column is an array, which a row to be written calls text.
+    array: bool,
+    labels: Vec<String>,
+}
+
+impl EnumCheck {
+    /// `None` for a check that is no enum's.
+    pub(crate) fn of(name: &str, expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<Self> {
+        let (ty, column) = constraint_parts(name, expression)?;
+        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))?;
+        let flag = crate::core::rql::nullable::flag_field(&column, fields).map(|f| f.write_order);
+        let array = field.db_type == crate::core::db_type::DbType::ARRAY;
+        Some(EnumCheck { ty, write_order: field.write_order, flag, array, labels: constraint_labels(expression) })
+    }
+
+    /// PostgreSQL's 22P02 for the value of `row` that is no label.
+    pub(crate) fn refused(&self, row: &crate::core::row::row::Row) -> Option<String> {
+        use crate::core::db_type::DbType;
+        let cell = |write_order: u64| {
+            let id = crate::core::row::row::schema_id_of(write_order);
+            row.columns.iter().find(|c| c.schema_id == id)
+        };
+        let column = cell(self.write_order).filter(|c| c.column_type != DbType::NULL)?;
+        let bytes = column.data.into_slice();
+        // Another check broke, and the enum's value is a NULL.
+        if self.flag.is_some_and(|at| match cell(at) {
+            Some(flag) => crate::core::rql::nullable::flag_is_set(flag.data.into_slice()),
+            None => bytes.is_empty(),
+        }) {
+            return None;
+        }
+        let unknown = |value: &[u8]| {
+            let value = String::from_utf8_lossy(value);
+            (!self.labels.iter().any(|l| *l == value)).then(|| value.into_owned())
+        };
+        let value = if self.array || column.column_type == DbType::ARRAY {
+            crate::core::value_codec::decode_array_dims(bytes)?.2.into_iter().flatten().find_map(unknown)?
+        } else {
+            unknown(bytes)?
+        };
+        Some(format!("invalid input value for enum {}: \"{value}\"", display_name(&self.ty)))
+    }
 }
 
 /// The registry, read from the table once per process: a read that failed is
 /// made again by the next statement, which must not go on with no types.
 pub async fn ensure_loaded(database: &Arc<Database>) {
+    ensure_loaded_in(database, None).await
+}
+
+/// [`ensure_loaded`] for a statement of `tx`, read as that sees the catalogue:
+/// a statement of its own would wait for ever for a catalogue `tx` has just
+/// made. A name that is rolled back is looked up and not found.
+pub(crate) async fn ensure_loaded_in(database: &Arc<Database>, tx: Option<TxId>) {
     if database.types.loaded.load(Ordering::Acquire) {
         return;
     }
     if database.has_table(TYPE_TABLE) {
-        let Ok(all) = load(database, None, None).await else { return };
+        let Ok(all) = load(database, None, tx).await else { return };
         for t in all {
             database.types.note(&t.name);
         }
     }
     database.types.loaded.store(true, Ordering::Release);
+}
+
+/// Adds the names `tx` sees, some of which another node's changes wrote
+/// (`applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    for t in load(database, None, tx).await? {
+        database.types.note(&t.name);
+    }
+    Ok(())
 }
 
 /// The types `tx` sees whose names are in `names`, or all of them.
@@ -429,7 +619,7 @@ pub async fn store(database: &Arc<Database>, def: &EnumType, previous: Option<&s
         return Err("an enum label may not hold a line break here".to_string());
     }
     if !database.has_table(TYPE_TABLE) {
-        run(database, TYPE_TABLE_DDL, None).await?;
+        there_now(database, TYPE_TABLE, run(database, TYPE_TABLE_DDL, None).await)?;
     }
     let labels = def.labels.join("\n");
     let sql = match previous {
@@ -523,16 +713,19 @@ pub(crate) fn type_check_name(name: String, expression: &str) -> String {
 
 /// The name of the type check `name` of the column `from`, once that column
 /// is called `to`; `None` for a check that is not that column's type.
-pub(crate) fn renamed_type_check(name: &str, expression: &str, from: &str, to: &str) -> Option<String> {
+pub(crate) fn renamed_type_check(
+    name: &str,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    from: &str,
+    to: &str,
+) -> Option<String> {
     if let Some((ty, column)) = constraint_parts(name, expression) {
         return column.eq_ignore_ascii_case(from).then(|| format!("{CONSTRAINT_PREFIX}{ty}__{to}"));
     }
     let prefix = crate::core::rql::domains::CONSTRAINT_PREFIX;
-    let (domain, rest) = name.strip_prefix(prefix)?.split_once("__")?;
-    let (column, check) = match rest.split_once("__") {
-        Some((column, _)) => (column, &rest[column.len()..]),
-        None => (rest, ""),
-    };
+    let (domain, column) = crate::core::rql::domains::constraint_parts(name, expression, fields)?;
+    let check = name.get(prefix.len() + domain.len() + 2 + column.len()..)?;
     column.eq_ignore_ascii_case(from).then(|| format!("{prefix}{domain}__{to}{check}"))
 }
 
@@ -589,15 +782,26 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     // the same name; and the functions that read comments, on every path a
     // statement takes (`rql::comments`).
     crate::core::rql::comments::sweep(database, sql, tx).await;
+    // And the declared indexes of dropped tables.
+    if crate::core::rql::declared_indexes::may_sweep(database, sql, tx) {
+        crate::core::rql::declared_indexes::sweep(database, sql, tx).await;
+    }
     // The names a `regclass` cast could not place (`rql::reg_casts`).
     let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
     let sql = named.as_deref().unwrap_or(sql);
     let with_comments = crate::core::rql::comments::rewrite(database, sql, tx).await;
     let sql = with_comments.as_deref().unwrap_or(sql);
+    // The types a statement's text alone says of what it computes, while its
+    // casts still name them (`rql::output_types`).
+    let with_outputs = match defines_view(sql) {
+        true => None,
+        false => crate::core::rql::output_types::rewrite(database, sql, tx).await?,
+    };
+    let sql = with_outputs.as_deref().unwrap_or(sql);
     // Domains first (`domains`): a domain over an enum is then the enum.
     let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
     let sql_now = with_domains.as_deref().unwrap_or(sql);
-    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_comments).or(named))
+    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_outputs).or(with_comments).or(named))
 }
 
 async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
@@ -606,8 +810,17 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         return Ok(None);
     }
     let mentioned = database.types.mentioned_in(sql);
+    // A view keeps its query with the types as written, which its definition
+    // shows and its columns have: they are read when it is ([`run_view`]).
+    if defines_view(sql) {
+        if !mentioned.is_empty() {
+            let defs = load(database, Some(&mentioned), tx).await.map_err(|e| refusal("XX000", e))?;
+            casts(sql, &defs, &mut Vec::new())?;
+        }
+        return Ok(None);
+    }
     let creates = crate::core::rql::ctas::with_enum_columns(sql, || Some((1, vec![(0, String::new())]))).is_some();
-    let relations = if creates || may_order(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
+    let relations = if creates || may_order(sql) || may_compare(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
     let mut wanted = mentioned;
     wanted.extend(relations.types());
     wanted.sort();
@@ -628,30 +841,70 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
 }
 
 /// How many columns the query in `sql` has, and the place and the type of
-/// those that are of an enum.
+/// those that are of an enum, or an array of it.
 fn enum_outputs(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_order::Columns>) -> Option<(usize, Vec<(usize, String)>)> {
     let columns = enum_order::columns_of(sql, defs, table)?;
-    let named = columns.iter().enumerate().filter_map(|(at, (_, ty))| Some((at, defs[(*ty)?].name.clone()))).collect();
+    let named = columns.iter().enumerate().filter_map(|(at, (_, ty))| Some((at, defs.get((*ty)? & !enum_order::ARRAY)?.name.clone()))).collect();
     Some((columns.len(), named))
 }
 
-/// A view's stored query with its enum values ordered by their labels
-/// ([`enum_order`]): what [`rewrite`] does for the statement naming it. The
-/// labels are read now, not when the view was made.
-pub(crate) async fn order_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    if database.types.names.is_empty() || !may_order(query) {
-        return Ok(None);
+/// A view's stored query as the engine runs it: its enum values in their
+/// stored form and ordered by their labels ([`enum_order`]), what [`rewrite`]
+/// does for the statement naming the view. The labels are read now, not when
+/// the view was made.
+pub(crate) async fn run_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    let with_outputs = crate::core::rql::output_types::rewrite(database, query, tx).await?;
+    let query = with_outputs.as_deref().unwrap_or(query);
+    Ok(rewrite_enums(database, query, tx).await?.or(with_outputs))
+}
+
+/// Whether `sql` makes a view of any kind.
+fn defines_view(sql: &str) -> bool {
+    let mut words = crate::core::sql_scan::after_leading_comments(sql).split_ascii_whitespace();
+    if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) {
+        return false;
     }
-    let relations = relations_of(database, query, tx).await?;
-    let mut wanted = relations.types();
-    wanted.sort();
-    wanted.dedup();
-    if wanted.is_empty() {
-        return Ok(None);
+    let before = ["OR", "REPLACE", "TEMP", "TEMPORARY", "MATERIALIZED", "RECURSIVE"];
+    words.find(|w| !before.iter().any(|b| w.eq_ignore_ascii_case(b))).is_some_and(|w| w.eq_ignore_ascii_case("VIEW"))
+}
+
+/// The views whose query names the enum type `name`.
+pub(crate) async fn views_using(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<crate::core::rql::views::ViewDef>, String> {
+    let def = [EnumType { name: name.to_string(), labels: Vec::new() }];
+    let views = crate::core::rql::views::load_every(database, tx).await?;
+    Ok(views.into_iter().filter(|v| !cast_sites(&v.definition, &def).is_empty()).collect())
+}
+
+/// `query` after its enum type `from` became `to`, one label renamed by
+/// `label`; `None` when it does not name the type.
+pub(crate) fn follow_type(query: &str, from: &str, to: &str, label: Option<&(String, String)>) -> Option<String> {
+    let def = [EnumType { name: from.to_string(), labels: Vec::new() }];
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for site in cast_sites(query, &def) {
+        if let (Some((start, end, value)), Some((old, new))) = (&site.label, label)
+            && value == old
+        {
+            edits.push((*start, *end, crate::auth::quote(new)));
+        }
+        if from != to {
+            let array = if site.array { "[]" } else { "" };
+            edits.push((site.start, site.end, format!("{}{array}", crate::core::rql::views::quote_ident(to))));
+        }
     }
-    let defs = load(database, Some(&wanted), tx).await.map_err(|e| refusal("XX000", e))?;
-    let found = relations.resolved(&defs);
-    ordered(query, &defs, &|name| found.get(name).cloned())
+    (!edits.is_empty()).then(|| with_edits(query, edits))
+}
+
+/// `query` with each of its enum types' names under the schema they are in,
+/// as a dump writes them.
+pub(crate) fn qualify_types(query: &str, defs: &[EnumType]) -> String {
+    let edits = cast_sites(query, defs)
+        .into_iter()
+        .map(|site| {
+            let array = if site.array { "[]" } else { "" };
+            (site.start, site.end, format!("public.{}{array}", crate::core::rql::catalog_views::pg_ident(&site.def.name)))
+        })
+        .collect();
+    with_edits(query, edits)
 }
 
 /// [`enum_order::rewrite`], and a grouped query sorted by a key it does not
@@ -664,33 +917,57 @@ fn ordered(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_ord
 
 /// Whether `sql` has a word or an operator that orders values.
 fn may_order(sql: &str) -> bool {
+    let has = |word: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes());
     sql.contains(['<', '>'])
-        || ["order", "between", "max", "min", "greatest", "least"]
-            .iter()
-            .any(|word| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes()))
+        || ["order", "between", "max", "min", "greatest", "least", "array_sort"].into_iter().any(has)
+        || (has("distinct") && has("_agg"))
+}
+
+/// Whether `sql` may compare a column with a string, which an enum's has to
+/// be a label of.
+fn may_compare(sql: &str) -> bool {
+    // (`=` and `IN` compare in a select list too.)
+    sql.contains('\'')
+        && (sql.contains('=')
+            || ["where", "join", "case", "coalesce", "nullif", "having", "filter", "update", "distinct", " in (", " in("]
+                .iter()
+                .any(|word| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes())))
 }
 
 /// The tables and views a statement may name, with their columns.
 #[derive(Default)]
-struct Relations {
-    /// Each table's columns, with the enum type of those that have one.
-    tables: Vec<(String, Vec<(String, Option<String>)>)>,
-    views: Vec<crate::core::rql::views::ViewDef>,
+pub(super) struct Relations {
+    /// Each table's columns, with the enum type of those that have one and
+    /// whether the column is an array of it.
+    pub(super) tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
+    pub(super) views: Vec<crate::core::rql::views::ViewDef>,
+    /// The session's temporary tables among them, each as `tables` has it
+    /// (`enum_order::temporary`), and the name it is kept under.
+    pub(super) temporary: Vec<(String, String)>,
 }
 
 impl Relations {
+    /// The name the table `name` is kept under.
+    pub(super) fn kept<'a>(&'a self, name: &'a str) -> &'a str {
+        self.temporary.iter().find(|(own, _)| own == name).map_or(name, |(_, real)| real.as_str())
+    }
+
     fn types(&self) -> Vec<String> {
-        self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.clone())).collect()
+        self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.as_ref().map(|(t, _)| t.clone()))).collect()
     }
 
     /// The columns by relation, each type an index into `defs`. A view's
     /// come from its query, once those of the views it reads are known.
-    fn resolved(self, defs: &[EnumType]) -> std::collections::HashMap<String, enum_order::Columns> {
+    pub(super) fn resolved(self, defs: &[EnumType]) -> std::collections::HashMap<String, enum_order::Columns> {
         let mut out: std::collections::HashMap<String, enum_order::Columns> = self
             .tables
             .into_iter()
             .map(|(table, columns)| {
-                let typed = |ty: Option<String>| ty.and_then(|t| defs.iter().position(|d| d.name == t));
+                let typed = |ty: Option<(String, bool)>| {
+                    let (name, array) = ty?;
+                    let at = defs.iter().position(|d| d.name == name)?;
+                    Some(if array { at | enum_order::ARRAY } else { at })
+                };
                 (table, columns.into_iter().map(|(c, ty)| (c, typed(ty))).collect())
             })
             .collect();
@@ -731,18 +1008,20 @@ pub(crate) async fn with_temporaries<T>(temporaries: Vec<(String, String)>, work
     TEMPORARIES.scope(temporaries, work).await
 }
 
-async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
+pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
-    if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(sql) {
-        names.push(merge.target);
-    }
+    names.extend(crate::core::rql::merge::targets(sql));
     names.sort();
     names.dedup();
     // The temporary tables `sql` names, beside the relations of those names:
     // `public.t` and what a view reads are not the session's. Which is meant
     // is read where the name stands (`enum_order`).
-    let mut temporaries = TEMPORARIES.try_with(Clone::clone).unwrap_or_default();
+    let mut temporaries = TEMPORARIES
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| crate::core::rql::own_temporaries::all().map(|own| own.to_vec()))
+        .unwrap_or_default();
     temporaries.retain(|(name, _)| names.contains(name));
     let mut out = Relations::default();
     if crate::core::rql::views::may_name_a_view(database, sql).await {
@@ -769,17 +1048,19 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
     // as the table declares none.
     names.retain(|name| !out.views.iter().any(|v| v.name == *name));
     // Each relation by the name it is asked for by, and its own.
-    let own = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real));
-    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(own).collect();
+    out.temporary = temporaries.into_iter().map(|(name, real)| (enum_order::temporary(&name), real)).collect();
+    let relations: Vec<(String, String)> = names.into_iter().map(|name| (name.clone(), name)).chain(out.temporary.iter().cloned()).collect();
     for (name, real) in relations {
         let Some(view) = database.schema_view(&real) else { continue };
         let schema = view.schema();
-        let enums: Vec<(String, String)> = schema
+        let enums: Vec<(String, (String, bool))> = schema
             .checks
             .iter()
-            .filter(|check| !check.is_deleted && !check.expression.contains("cardinality("))
-            .filter_map(|check| constraint_parts(&check.name, &check.expression))
-            .map(|(ty, column)| (column, ty))
+            .filter(|check| !check.is_deleted)
+            .filter_map(|check| {
+                let (ty, column) = constraint_parts(&check.name, &check.expression)?;
+                Some((column, (ty, check.expression.contains("cardinality("))))
+            })
             .collect();
         let columns = schema
             .fields
@@ -804,7 +1085,7 @@ pub(crate) fn rewrite_with(
     table: &dyn Fn(&str) -> Option<enum_order::Columns>,
 ) -> Result<Option<String>, Refusal> {
     // First, while the casts still say which type they are to.
-    let ordered = if may_order(sql) { ordered(sql, defs, table)? } else { None };
+    let ordered = if may_order(sql) || may_compare(sql) { ordered(sql, defs, table)? } else { None };
     let sql = ordered.as_deref().unwrap_or(sql);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let head = sql.trim_start();
@@ -817,6 +1098,11 @@ pub(crate) fn rewrite_with(
     if edits.is_empty() {
         return Ok(ordered);
     }
+    Ok(Some(with_edits(sql, edits)))
+}
+
+/// `sql` with each range replaced; one that starts inside another is left out.
+fn with_edits(sql: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     edits.sort_by_key(|e| e.0);
     let mut out = String::with_capacity(sql.len() + 64);
     let mut copied = 0;
@@ -829,7 +1115,7 @@ pub(crate) fn rewrite_with(
         copied = end;
     }
     out.push_str(&sql[copied..]);
-    Ok(Some(out))
+    out
 }
 
 /// A type name written at `sql[at..]` (`mood`, `"Mood"`, `public.mood`,
@@ -965,7 +1251,55 @@ fn enum_functions(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, S
 /// `x::mood`, `CAST(x AS mood)`: the cast to `text` (`text[]` for an
 /// array). A string literal cast so must be a label (22P02).
 fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) -> Result<(), Refusal> {
+    for site in cast_sites(sql, defs) {
+        if let Some((_, _, value)) = &site.label
+            && !site.def.labels.contains(value)
+        {
+            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&site.def.name))));
+        }
+        edits.push((site.start, site.end, if site.array { "text[]" } else { "text" }.to_string()));
+    }
+    Ok(())
+}
+
+/// A cast to an enum type.
+struct CastSite<'d> {
+    def: &'d EnumType,
+    array: bool,
+    /// Where the type's name is, with its `[]`.
+    start: usize,
+    end: usize,
+    /// The string literal it casts to one value: where it is, and its text.
+    label: Option<(usize, usize, String)>,
+}
+
+/// The string literal alone in the parentheses `operand` ends with, `('ok')`
+/// or `(('ok'))`: where it is, and its text. Not a call's argument.
+fn literal_in_parentheses(operand: &str) -> Option<(usize, usize, String)> {
+    let mut inner = operand;
+    let mut depth = 0usize;
+    while let Some(rest) = inner.strip_suffix(')') {
+        (inner, depth) = (rest.trim_end(), depth + 1);
+    }
+    if depth == 0 || !inner.ends_with('\'') {
+        return None;
+    }
+    let open = inner[..inner.len() - 1].rfind('\'')?;
+    let value = literal(&inner[open..])?;
+    let mut before = &inner[..open];
+    for _ in 0..depth {
+        before = before.trim_end().strip_suffix('(')?;
+    }
+    let before = before.trim_end();
+    let word = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(before, |p| &before[p + 1..]);
+    let opens = ["SELECT", "DISTINCT", "ALL", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "BY", "RETURNING", "BETWEEN", "HAVING", "ON"];
+    (!before.ends_with(['"', '\'']) && (word.is_empty() || opens.iter().any(|o| word.eq_ignore_ascii_case(o)))).then_some((open, inner.len(), value))
+}
+
+/// Every `x::mood` and `CAST(x AS mood)` of `sql`, in order.
+fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
     let bytes = sql.as_bytes();
+    let mut out = Vec::new();
     let mut cast_parens: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -992,17 +1326,15 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
                     at += 1;
                 }
                 if let Some((def, array, end)) = type_at(sql, at, defs) {
-                    // A literal cast: one of the labels, or 22P02.
                     let operand = sql[..i].trim_end();
+                    let mut label = if array { None } else { literal_in_parentheses(operand) };
                     if !array && operand.ends_with('\'') {
                         let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
-                        if let Some(value) = literal(&operand[open..]) {
-                            if !operand[..open].ends_with('\'') && !def.labels.contains(&value) {
-                                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name))));
-                            }
-                        }
+                        label = literal(&operand[open..])
+                            .filter(|_| !operand[..open].ends_with('\''))
+                            .map(|value| (open, operand.len(), value));
                     }
-                    edits.push((at, end, if array { "text[]" } else { "text" }.to_string()));
+                    out.push(CastSite { def, array, start: at, end, label });
                     i = end;
                     continue;
                 }
@@ -1018,10 +1350,19 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
                 while at < bytes.len() && bytes[at].is_ascii_whitespace() {
                     at += 1;
                 }
-                if let Some((_, array, end)) = type_at(sql, at, defs)
+                if let Some((def, array, end)) = type_at(sql, at, defs)
                     && sql[end..].trim_start().starts_with(')')
                 {
-                    edits.push((at, end, if array { "text[]" } else { "text" }.to_string()));
+                    // `CAST('ok' AS mood)`: the literal alone in it.
+                    let operand = sql[..i].trim_end();
+                    let mut label = if array { None } else { literal_in_parentheses(operand) };
+                    if !array && operand.ends_with('\'') {
+                        let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
+                        label = literal(&operand[open..])
+                            .filter(|_| operand[..open].trim_end().ends_with('('))
+                            .map(|value| (open, operand.len(), value));
+                    }
+                    out.push(CastSite { def, array, start: at, end, label });
                     i = end;
                     continue;
                 }
@@ -1031,12 +1372,13 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
         }
         i += 1;
     }
-    Ok(())
+    out
 }
 
 /// A column declared with an enum type in `CREATE TABLE … (…)` or `ALTER
 /// TABLE … ADD [COLUMN]`: `text` with the constraint keeping it to the
-/// labels. `ALTER COLUMN … TYPE mood` is refused (0A000).
+/// labels. `ALTER COLUMN … TYPE mood` is written before this
+/// (`type_changes`), but for a statement of no session (0A000).
 /// Where each column definition of a `CREATE TABLE` (or each `ADD [COLUMN]`
 /// of an `ALTER TABLE`) starts and ends, and each `ALTER COLUMN … TYPE`'s
 /// type; `None` for any other statement. Shared with `domains`.
@@ -1135,7 +1477,7 @@ fn column_types(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, Str
         if let Some((def, _, _)) = type_at(sql, *at, defs) {
             return Err(refusal(
                 "0A000",
-                format!("changing a column's type to the enum {} is not supported; add a new column of it instead", def.name),
+                format!("a statement of no session cannot change a column's type to the enum {}", def.name),
             ));
         }
     }
@@ -1143,6 +1485,15 @@ fn column_types(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, Str
     for (start, end) in definitions {
         let Some((column, type_start)) = column_name_and_type(sql, start, end) else { continue };
         if let Some((def, array, type_end)) = type_at(sql, type_start, defs) {
+            // Its default is judged now, as PostgreSQL does.
+            if !array
+                && let Some(rest) = sql.get(type_end..end)
+                && let Some(at) = crate::core::rql::join::find_keyword(rest, "DEFAULT", 0)
+                && let Some(value) = literal_first(&rest[at + 7..])
+                && !def.labels.contains(&value)
+            {
+                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name))));
+            }
             edits.push((
                 type_start,
                 type_end,
@@ -1237,6 +1588,31 @@ mod tests {
     }
 
     #[test]
+    fn a_view_keeps_its_types_and_follows_their_names() {
+        for sql in ["CREATE VIEW v AS SELECT 1", "create or replace view v as select 1", "CREATE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1"] {
+            assert!(defines_view(sql), "{sql}");
+        }
+        for sql in ["CREATE TABLE view (id int)", "SELECT 'CREATE VIEW'", "CREATE", "DROP VIEW v", "CREATE INDEX view ON t (a)"] {
+            assert!(!defines_view(sql), "{sql}");
+        }
+        let query = "SELECT id FROM t WHERE m = 'ok'::mood OR m = ANY(ARRAY['sad']::mood[]) OR note = 'ok'::text";
+        assert_eq!(
+            qualify_types(query, &mood()),
+            "SELECT id FROM t WHERE m = 'ok'::public.mood OR m = ANY(ARRAY['sad']::public.mood[]) OR note = 'ok'::text"
+        );
+        assert_eq!(
+            follow_type(query, "mood", "state", None).as_deref(),
+            Some("SELECT id FROM t WHERE m = 'ok'::\"state\" OR m = ANY(ARRAY['sad']::\"state\"[]) OR note = 'ok'::text")
+        );
+        let label = ("ok".to_string(), "fine".to_string());
+        assert_eq!(
+            follow_type(query, "mood", "mood", Some(&label)).as_deref(),
+            Some("SELECT id FROM t WHERE m = 'fine'::mood OR m = ANY(ARRAY['sad']::mood[]) OR note = 'ok'::text")
+        );
+        assert_eq!(follow_type("SELECT 1 AS mood", "mood", "state", None), None);
+    }
+
+    #[test]
     fn enum_functions_answer_from_the_labels() {
         let d = mood();
         let r = |sql: &str| rewrite_with(sql, &d, &[]).unwrap();
@@ -1250,6 +1626,20 @@ mod tests {
         );
         assert_eq!(rewrite_with("SELECT enum_first('glad'::mood)", &d, &[]).unwrap_err().0, "22P02");
         assert_eq!(r("SELECT enum_first(x)"), None);
+    }
+
+    #[test]
+    fn a_literal_in_parentheses_is_judged_as_one() {
+        let d = mood();
+        for refused in ["SELECT ('glad')::mood", "SELECT CAST(('glad') AS mood)", "SELECT 1, (( 'glad' ))::mood"] {
+            assert_eq!(rewrite_with(refused, &d, &[]).unwrap_err().0, "22P02", "{refused}");
+        }
+        assert_eq!(rewrite_with("CREATE TABLE t (m mood NOT NULL DEFAULT 'glad', n int)", &d, &[]).unwrap_err().0, "22P02");
+        assert_eq!(rewrite_with("CREATE TABLE t (m mood DEFAULT ('glad') NOT NULL)", &d, &[]).unwrap_err().0, "22P02");
+        assert!(rewrite_with("CREATE TABLE t (m mood DEFAULT 'ok' NOT NULL, n text DEFAULT 'glad')", &d, &[]).is_ok());
+        assert_eq!(rewrite_with("SELECT ('ok')::mood", &d, &[]).unwrap().as_deref(), Some("SELECT ('ok')::text"));
+        assert_eq!(rewrite_with("SELECT lower('OK')::mood", &d, &[]).unwrap().as_deref(), Some("SELECT lower('OK')::text"));
+        assert_eq!(rewrite_with("SELECT CAST(lower ('OK') AS mood)", &d, &[]).unwrap().as_deref(), Some("SELECT CAST(lower ('OK') AS text)"));
     }
 
     #[test]
@@ -1350,5 +1740,15 @@ mod tests {
             Some("invalid input value for enum \"Status\"")
         );
         assert_eq!(violation("violates check constraint \"t_check\""), None);
+        assert_eq!(
+            violation("check constraint \"__enum_mood__m\" of relation \"t\" is violated by some row").as_deref(),
+            Some("invalid input value for enum mood")
+        );
+        assert_eq!(violation("check constraint \"__enum_mood__m\" of relation \"t\" does not exist"), None);
+        let def = EnumType { name: "e".into(), labels: vec!["a".into(), "o'k".into()] };
+        for array in [false, true] {
+            let declared = column_constraint(&def, "m", array);
+            assert_eq!(constraint_labels(&declared[declared.find("CHECK").unwrap()..]), def.labels);
+        }
     }
 }

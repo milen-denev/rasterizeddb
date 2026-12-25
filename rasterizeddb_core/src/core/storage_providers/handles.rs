@@ -121,6 +121,11 @@ pub fn out_of_handles(e: &io::Error) -> bool {
     }
 }
 
+/// Whether the text of an error says what [`out_of_handles`] asks of it.
+pub(crate) fn says_none_left(text: &str) -> bool {
+    text.contains("insufficient resources: ") || cfg!(unix) && (text.contains("(os error 24)") || text.contains("(os error 23)"))
+}
+
 /// Runs `open`, and once more after closing idle files if it found no handle
 /// left.
 pub(crate) fn retrying<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {

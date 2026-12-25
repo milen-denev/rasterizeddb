@@ -880,6 +880,16 @@ impl StorageIO for MirrorStorageProvider {
         Self::over(primary, &self.backup_locations(), &name).await
     }
 
+    /// [`Self::create_new`], with a file that cannot be opened as an error.
+    async fn try_create_new(&self, name: String) -> std::io::Result<Self> {
+        let primary = self.primary.try_create_new(name.clone()).await?;
+        // `over` opens each copy as it needs it, and does not return an error.
+        for backup in self.backups.iter() {
+            drop(backup.try_create_new(name.clone()).await?);
+        }
+        Ok(Self::over(primary, &self.backup_locations(), &name).await)
+    }
+
     #[allow(refining_impl_trait)]
     async fn create_new_at(&self, location: &str, name: String) -> Self {
         // The primary moves; the backup set does not. A backup location is a

@@ -36,8 +36,10 @@
 //!
 //! A declared parent (`PARTITION BY RANGE`, an analytics table) is dumped as
 //! PostgreSQL dumps one: its own `CREATE TABLE … PARTITION BY`, each
-//! partition a table with its rows, then `ATTACH PARTITION`. An index a
-//! partition has from its parent is left to the parent's.
+//! partition a table with its rows, then `ATTACH PARTITION`. A primary key
+//! or a UNIQUE constraint is the parent's and each partition's own, joined
+//! by `ALTER INDEX … ATTACH PARTITION`; a plain index a partition has from
+//! its parent is left to the parent's, whose `CREATE INDEX` makes both.
 //!
 //! **Functions, procedures, triggers, domains, row-level security and
 //! comments** are dumped as PostgreSQL dumps them. What is left out is said
@@ -60,6 +62,7 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::rql::catalog_model::{self, Model, Rel};
+use crate::core::rql::collation::{self, Strength};
 
 use super::SessionState;
 
@@ -71,6 +74,8 @@ const PG_ATTRDEF: i64 = 2604;
 const PG_CONSTRAINT: i64 = 2606;
 /// `pg_namespace`'s.
 const PG_NAMESPACE: i64 = 2615;
+/// `pg_collation`'s.
+const PG_COLLATION: i64 = 3456;
 /// `pg_type`'s.
 const PG_TYPE: i64 = 1247;
 /// `pg_enum`'s.
@@ -104,6 +109,10 @@ pub(super) enum Kind {
     Tables,
     /// `getTypes`: the enum types and the domains.
     Types,
+    /// `getCollations`: the ones a client made.
+    Collations,
+    /// `dumpCollation`: what one of them is made of.
+    Collation(i64),
     /// `getTableAttrs`: the columns of the listed tables.
     Attributes,
     /// Their defaults (`pg_attrdef`).
@@ -222,6 +231,12 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     if has("from pg_class c") && has("relkind in (") && has("relpersistence") {
         return Some(Kind::Tables);
     }
+    if has("from pg_collation c where c.oid =") {
+        return quoted_number_after(f, "where c.oid =").map(Kind::Collation);
+    }
+    if has("from pg_collation") {
+        return Some(Kind::Collations);
+    }
     if has("from pg_type") && has("typrelkind") {
         return Some(Kind::Types);
     }
@@ -296,7 +311,6 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_foreign_data_wrapper",
         "from pg_foreign_server",
         "from pg_default_acl",
-        "from pg_collation",
         "from pg_conversion",
         "from pg_cast",
         "from pg_transform",
@@ -499,6 +513,9 @@ pub(super) struct DumpModel {
     attached: HashMap<i64, (i64, String)>,
     /// A settling table's rule as an option of its `CREATE TABLE`, by oid.
     settling: HashMap<i64, Vec<String>>,
+    /// The collation of the engine's own a column was declared with, by its
+    /// table's oid and its name.
+    engine_collations: HashMap<(i64, String), &'static EngineCollation>,
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
@@ -506,7 +523,52 @@ pub(super) struct DumpModel {
     not_dumped: Vec<String>,
 }
 
+/// A collation the engine has and no client made (`rql::collation`). It is
+/// listed under `pg_catalog`, so that a dump names it and does not make it.
+#[derive(Debug, PartialEq)]
+struct EngineCollation {
+    strength: Strength,
+    name: &'static str,
+    locale: &'static str,
+}
+
+static ENGINE_COLLATIONS: [EngineCollation; 3] = [
+    EngineCollation { strength: Strength::CaseInsensitive, name: collation::CI_NAME, locale: "und-u-ks-level2" },
+    EngineCollation { strength: Strength::CaseAccentInsensitive, name: collation::CIA_NAME, locale: "und-u-ks-level1" },
+    EngineCollation { strength: Strength::GuidOrder, name: collation::GUID_NAME, locale: collation::GUID_NAME },
+];
+
+impl EngineCollation {
+    fn oid(&self) -> i64 {
+        catalog_model::collation_oid(self.name)
+    }
+}
+
+/// The columns of `model`'s tables under a collation of the engine's own, not
+/// one that a client made, which is held in the same way.
+fn engine_collations(database: &Database, model: &Model) -> HashMap<(i64, String), &'static EngineCollation> {
+    let made: Vec<i64> = model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name)).collect();
+    let mut found = HashMap::new();
+    for rel in model.rels.iter().filter(|r| matches!(r.kind, "r" | "p")) {
+        let Some(view) = database.schema_view(&rel.name) else { continue };
+        for field in view.schema().fields.iter().filter(|f| !f.is_deleted) {
+            if let Some((column, strength)) = collation::companion_of(&field.name)
+                && let Some(of) = ENGINE_COLLATIONS.iter().find(|c| c.strength == strength)
+                && !rel.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column) && made.contains(&c.collation))
+            {
+                found.insert((rel.oid, column.to_ascii_lowercase()), of);
+            }
+        }
+    }
+    found
+}
+
 impl DumpModel {
+    /// Those of the engine's own collations that a column has.
+    fn used_engine_collations(&self) -> impl Iterator<Item = &'static EngineCollation> + '_ {
+        ENGINE_COLLATIONS.iter().filter(|c| self.engine_collations.values().any(|used| used == c))
+    }
+
     fn rel(&self, oid: i64) -> Option<&Rel> {
         self.model.rels.iter().find(|r| r.oid == oid)
     }
@@ -535,6 +597,12 @@ impl DumpModel {
     }
 }
 
+/// `proconfig` as an array prints; NULL for a routine with no settings.
+fn settings_text(settings: &[String]) -> Option<String> {
+    let quoted = |s: &String| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    (!settings.is_empty()).then(|| format!("{{{}}}", settings.iter().map(quoted).collect::<Vec<_>>().join(",")))
+}
+
 fn oid_of_type(name: &str) -> i64 {
     crate::core::rql::user_types::oid_of(name)
 }
@@ -547,6 +615,8 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     // dump fails where one cannot be.
     Box::pin(crate::core::rql::user_types::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::domains::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::collations::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::comments::collated(database, view_tx)).await?;
     Box::pin(crate::core::rql::functions::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::triggers::load(database, None, view_tx)).await?;
     Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await?;
@@ -590,6 +660,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     }
     let names: Vec<String> = model.rels.iter().map(|r| r.name.clone()).collect();
     let functions = function_names(&model);
+    let enums = &model.types.enums;
     let mut view_map = HashMap::new();
     for def in &defs {
         let deps = def
@@ -597,7 +668,11 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
-        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&def.definition, &names), &functions), deps));
+        let typed = match enums.is_empty() {
+            true => std::borrow::Cow::Borrowed(def.definition.as_str()),
+            false => std::borrow::Cow::Owned(crate::core::rql::user_types::qualify_types(&def.definition, enums)),
+        };
+        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&typed, &names), &functions), deps));
     }
     let mut partitions = HashMap::new();
     for rel in model.rels.iter().filter(|r| r.kind == "p") {
@@ -643,10 +718,14 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             && a.privilege != crate::core::rql::policies::RLS_FORCE
             && a.relation != crate::auth::ROLE_ATTR_RELATION
         {
-            not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
+            not_dumped.push(match crate::core::rql::privileges::gives_up(&a) {
+                Some(privilege) => format!("REVOKE {privilege} ON {} FROM its owner", a.relation),
+                None => format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee),
+            });
         }
     }
-    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, settling, database: database.name.clone(), not_dumped })
+    let engine_collations = engine_collations(database, &model);
+    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, settling, engine_collations, database: database.name.clone(), not_dumped })
 }
 
 /// The model this session's transaction sees, built once per transaction:
@@ -775,6 +854,45 @@ pub(super) async fn imported_files(
     Ok(Some(files.into_iter().map(|row| at.iter().map(|i| row.get(*i).cloned()).collect()).collect()))
 }
 
+/// The `SELECT` of the same list, by which a dump with `--inserts` reads it
+/// (the query of its cursor), over its rows; `None` for any other statement.
+#[cfg(feature = "columnar")]
+pub(super) async fn select_imported_files(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Result<Option<String>, String> {
+    use super::declared_partition_statements::crdb;
+    let Some(columns) = listed_columns(stmt, crdb::RESTORED_TABLE) else { return Ok(None) };
+    let Some(rows) = imported_files(database, state, crdb::RESTORED_TABLE, &columns).await? else { return Ok(None) };
+    Ok(Some(rows_as_query(crdb::RESTORED_TABLE, &columns, &rows)))
+}
+
+/// `SELECT a, b FROM ONLY public.name`: its columns.
+#[cfg(feature = "columnar")]
+fn listed_columns(stmt: &str, name: &str) -> Option<Vec<String>> {
+    let list = stmt.trim_end().trim_end_matches(';').trim_end().strip_suffix(name)?.strip_suffix("FROM ONLY public.")?;
+    let list = list.trim_start().strip_prefix("SELECT ")?;
+    Some(list.split(',').map(|c| c.trim().trim_matches('"').to_string()).collect())
+}
+
+/// A query that gives `rows`, columns of the list of files, in its types.
+#[cfg(feature = "columnar")]
+fn rows_as_query(name: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    use super::declared_partition_statements::crdb;
+    let ty = |i: usize| crdb::FILES_COLUMNS.iter().find(|(c, _)| columns.get(i).is_some_and(|n| n == c)).map_or("TEXT", |(_, ty)| *ty);
+    let cell = |i: usize, value: Option<&str>| match value {
+        Some(value) => format!("CAST({} AS {})", crate::auth::quote(value), ty(i)),
+        None => format!("CAST(NULL AS {})", ty(i)),
+    };
+    let listed = columns.join(", ");
+    if rows.is_empty() {
+        let nulls: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("{} AS {c}", cell(i, None))).collect();
+        return format!("SELECT {} WHERE FALSE", nulls.join(", "));
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| format!("({})", row.iter().enumerate().map(|(i, v)| cell(i, v.as_deref())).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("SELECT {listed} FROM (VALUES {}) AS {name}({listed})", rows.join(", "))
+}
+
 /// The `LOCK TABLE` of a dump without the table [`list_imported_files`]
 /// lists, which is none to lock; empty when it names no other. `None` for
 /// any other statement.
@@ -857,7 +975,7 @@ fn ident(name: &str) -> String {
         "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
         "where", "window", "with",
     ];
-    // One with a stand-in is shown with what that is for ([`s`]).
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let simple = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && matches!(crate::core::sql_scan::shown_spaces(name), std::borrow::Cow::Borrowed(_))
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$');
@@ -1221,7 +1339,7 @@ fn attrdef_oid(rel: &Rel, column: &str) -> i64 {
 
 /// The defaults `pg_attrdef` holds for `rel`: (attnum, column name, text).
 fn defaults_of(rel: &Rel) -> Vec<(i64, &str, String)> {
-    if !matches!(rel.kind, "r" | "p") {
+    if !matches!(rel.kind, "r" | "p" | "v") {
         return Vec::new();
     }
     rel.columns
@@ -1303,10 +1421,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 // view more than a materialized one.
                 let options = match parent {
                     Some((_, settings)) => Some(settings),
-                    None => (rel.kind == "m").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
+                    None => matches!(rel.kind, "m" | "v").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
                 };
-                let options = options.filter(|o| !o.is_empty()).map(|o| {
-                    let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+                // `pg_dump` asks for a view's check option apart from the rest.
+                let checked = |o: &&String| rel.kind == "v" && o.starts_with("check_option=");
+                let checkoption = options.and_then(|o| o.iter().find(checked)).map(|o| o["check_option=".len()..].to_ascii_uppercase());
+                let options = options.filter(|o| !o.iter().all(|o| checked(&o))).map(|o| {
+                    let quoted: Vec<String> = o.iter().filter(|o| !checked(o)).map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
                     format!("{{{}}}", quoted.join(","))
                 });
                 rows.push(vec![
@@ -1346,7 +1467,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relminmxid", s(0)),
                     ("tminmxid", s(0)),
                     ("reloptions", options),
-                    ("checkoption", None),
+                    ("checkoption", checkoption),
                     // A partitioned table's only when it has one of its own:
                     // `pg_dump` 17 writes it as `SET ACCESS METHOD`.
                     (
@@ -1406,14 +1527,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 checks.sort();
                 let functions = function_names(&dm.model);
                 for (name, expression) in checks {
+                    let valid = !d.not_valid.contains(name);
+                    let not_valid = if valid { "" } else { " NOT VALID" };
                     rows.push(vec![
                         ("tableoid", s(PG_CONSTRAINT)),
                         ("oid", s(catalog_model::domain_constraint_oid(&d.name, name))),
                         ("conname", s(name)),
                         // One pair of parentheses: a second would be kept
                         // as part of the check, one more at each restore.
-                        ("consrc", s(format!("CHECK ({})", qualify_routines(expression.trim(), &functions)))),
-                        ("convalidated", flag(true)),
+                        ("consrc", s(format!("CHECK ({}){not_valid}", qualify_routines(expression.trim(), &functions)))),
+                        ("convalidated", flag(valid)),
                         ("contype", s("c")),
                     ]);
                 }
@@ -1453,7 +1576,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("proisstrict", flag(p.strict)),
                     ("prosecdef", flag(p.definer)),
                     ("lanname", s(p.language.to_ascii_lowercase())),
-                    ("proconfig", None),
+                    ("proconfig", settings_text(&p.settings)),
                     ("procost", s(100)),
                     ("prorows", s(if p.returns_set { 1000 } else { 0 })),
                     ("funcargs", arguments.clone()),
@@ -1478,7 +1601,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("tgrelid", s(rel.oid)),
                         ("tgname", s(&t.name)),
                         ("tgdef", s(catalog_model::trigger_definition(t, false, true))),
-                        ("tgenabled", s("O")),
+                        ("tgenabled", s(if t.disabled { "D" } else { "O" })),
                         ("tableoid", s(PG_TRIGGER)),
                         ("oid", s(catalog_model::trigger_oid(&t.table, &t.name))),
                         ("tgispartition", flag(false)),
@@ -1536,7 +1659,54 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 }
             }
         }
+        Kind::Collations => {
+            for c in &dm.model.types.collations {
+                rows.push(vec![
+                    ("tableoid", s(PG_COLLATION)),
+                    ("oid", s(catalog_model::collation_oid(&c.name))),
+                    ("collname", s(&c.name)),
+                    ("collnamespace", s(catalog_model::NS_PUBLIC)),
+                    ("collowner", s(catalog_model::collation_owner(&dm.model, &c.name))),
+                    ("collencoding", s(-1)),
+                ]);
+            }
+            for c in dm.used_engine_collations() {
+                rows.push(vec![
+                    ("tableoid", s(PG_COLLATION)),
+                    ("oid", s(c.oid())),
+                    ("collname", s(c.name)),
+                    ("collnamespace", s(catalog_model::NS_CATALOG)),
+                    ("collowner", s(catalog_model::BOOTSTRAP_ROLE)),
+                    ("collencoding", s(-1)),
+                ]);
+            }
+        }
+        Kind::Collation(oid) => {
+            if let Some(c) = dm.used_engine_collations().find(|c| c.oid() == *oid) {
+                rows.push(vec![
+                    ("collprovider", s("i")),
+                    ("collversion", None),
+                    ("collisdeterministic", flag(c.strength == Strength::GuidOrder)),
+                    ("colllocale", s(c.locale)),
+                    ("collicurules", None),
+                    ("collcollate", None),
+                    ("collctype", None),
+                ]);
+            } else if let Some(c) = dm.model.types.collations.iter().find(|c| catalog_model::collation_oid(&c.name) == *oid) {
+                let of = |provided: bool| provided.then(|| c.dumped_locale().to_string());
+                rows.push(vec![
+                    ("collprovider", s(c.provider)),
+                    ("collversion", None),
+                    ("collisdeterministic", flag(c.strength.is_binary())),
+                    ("colllocale", of(c.provider != "c")),
+                    ("collicurules", None),
+                    ("collcollate", of(c.provider == "c")),
+                    ("collctype", of(c.provider == "c")),
+                ]);
+            }
+        }
         Kind::Attributes => {
+            let own_collations: Vec<i64> = dm.model.types.collations.iter().map(|c| catalog_model::collation_oid(&c.name)).collect();
             for rel in listed(dm, &listed_oids(sql)) {
                 for c in &rel.columns {
                     let storage = if c.len == -1 { "x" } else { "p" };
@@ -1549,7 +1719,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("attstattarget", s(-1)),
                         ("attstorage", s(storage)),
                         ("typstorage", s(storage)),
-                        ("atthasdef", flag(c.identity.is_empty() && c.default.is_some() && matches!(rel.kind, "r" | "p"))),
+                        ("atthasdef", flag(c.identity.is_empty() && c.default.is_some() && matches!(rel.kind, "r" | "p" | "v"))),
                         ("attisdropped", flag(false)),
                         ("attlen", s(c.len)),
                         ("attalign", s("i")),
@@ -1557,7 +1727,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("atttypname", s(type_name(dm, c.type_oid, c.typmod))),
                         ("attoptions", s("")),
                         ("attversion", None),
-                        ("attcollation", s(0)),
+                        // 0 for the type's own; one a client made by its oid.
+                        // (`citext` is text under one of the engine's own.)
+                        ("attcollation", s(if own_collations.contains(&c.collation) {
+                            c.collation
+                        } else {
+                            dm.engine_collations.get(&(rel.oid, c.name.to_ascii_lowercase())).map_or(0, |of| of.oid())
+                        })),
                         ("attfdwoptions", s("")),
                         // `pg_dump` before 18 reads NOT NULL here; 18 off
                         // `notnull_name`.
@@ -1600,7 +1776,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("conname", s(&c.name)),
                         ("consrc", s(&c.definition)),
                         ("conislocal", flag(true)),
-                        ("convalidated", flag(true)),
+                        ("convalidated", flag(c.validated())),
                     ]);
                 }
             }
@@ -1616,13 +1792,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 };
                 for index in &rel.indexes {
                     let mine = named(rel, &index.keys);
-                    if above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
-                        continue;
-                    }
                     let constraint = rel
                         .constraints
                         .iter()
-                        .find(|c| matches!(c.contype, "p" | "u") && c.index == index.oid);
+                        .find(|c| matches!(c.contype, "p" | "u" | "x") && c.index == index.oid);
+                    // The parent's key this one is a part of: `pg_dump` adds
+                    // a constraint to the parent `ONLY`.
+                    let part_of = above.zip(constraint).and_then(|(p, own)| {
+                        let theirs = p.constraints.iter().filter(|c| c.contype == own.contype);
+                        theirs.filter_map(|c| p.indexes.iter().find(|i| i.oid == c.index)).find(|i| named(p, &i.keys) == mine)
+                    });
+                    if part_of.is_none() && above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
+                        continue;
+                    }
                     let keys = index.keys.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(index.name.clone());
                     entries.push(index_row(
@@ -1632,13 +1814,15 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         &index.definition,
                         &keys,
                         index.keys.len(),
-                        constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str())),
+                        constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str(), c.deferral)),
+                        part_of.map_or(0, |i| i.oid),
+                        index.nulls_equal,
                     ));
                 }
                 if let Some((oid, name, definition)) = partition_index(dm, rel) {
                     let keys = rel.partition_key.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(name.clone());
-                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None));
+                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None, 0, false));
                 }
                 let mut order: Vec<usize> = (0..entries.len()).collect();
                 order.sort_by(|a, b| names[*a].cmp(&names[*b]));
@@ -1834,6 +2018,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
     Rows::Named(rows)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_row(
     rel: &Rel,
     oid: i64,
@@ -1841,7 +2026,9 @@ fn index_row(
     definition: &str,
     keys: &str,
     count: usize,
-    constraint: Option<(&str, &str, i64, &str)>,
+    constraint: Option<(&str, &str, i64, &str, crate::core::rql::foreign_key::Deferral)>,
+    part_of: i64,
+    nulls_equal: bool,
 ) -> Vec<(&'static str, Cell)> {
     vec![
         ("tableoid", s(PG_CLASS)),
@@ -1856,22 +2043,22 @@ fn index_row(
         ("indkey", s(keys)),
         ("indisclustered", flag(false)),
         ("contype", constraint.map(|c| c.0.to_string())),
-        ("conname", constraint.map(|c| c.1.to_string())),
-        ("condeferrable", constraint.map(|_| "f".to_string())),
-        ("condeferred", constraint.map(|_| "f".to_string())),
+        ("conname", constraint.and_then(|c| s(c.1))),
+        ("condeferrable", constraint.and_then(|c| flag(c.4.deferrable()))),
+        ("condeferred", constraint.and_then(|c| flag(c.4.initially_deferred()))),
         ("contableoid", constraint.map(|_| PG_CONSTRAINT.to_string())),
         ("conoid", constraint.map(|c| c.2.to_string())),
-        ("condef", constraint.map(|c| c.3.to_string())),
+        ("condef", constraint.and_then(|c| s(c.3))),
         ("indattnames", None),
         ("tablespace", None),
         ("indreloptions", None),
         ("indisreplident", flag(false)),
-        ("parentidx", s(0)),
+        ("parentidx", s(part_of)),
         ("indnkeyatts", s(count)),
         ("indnatts", s(count)),
         ("indstatcols", None),
         ("indstatvals", None),
-        ("indnullsnotdistinct", flag(false)),
+        ("indnullsnotdistinct", flag(nulls_equal)),
         ("conperiod", None),
     ]
 }
@@ -2048,6 +2235,23 @@ mod tests {
         assert_eq!(q(&format!("LOCK TABLE {name}_2, public.b {mode}")), None);
     }
 
+    /// The list of imported files, as a dump with `--inserts` reads it.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn a_dumps_select_of_the_imported_files_is_their_rows() {
+        let name = "rdb_imported_files";
+        assert_eq!(listed_columns("SELECT id, row_count FROM ONLY public.rdb_imported_files", name).unwrap(), ["id", "row_count"]);
+        assert_eq!(listed_columns("SELECT id FROM ONLY public.my_rdb_imported_files", name), None);
+        assert_eq!(listed_columns("SELECT id FROM rdb_imported_files", name), None);
+        let columns = ["id".to_string(), "row_count".to_string()];
+        let rows = [vec![Some("a'b".to_string()), Some("3".to_string())], vec![Some("c".to_string()), None]];
+        assert_eq!(
+            rows_as_query(name, &columns, &rows),
+            "SELECT id, row_count FROM (VALUES (CAST('a''b' AS TEXT), CAST('3' AS BIGINT)), (CAST('c' AS TEXT), CAST(NULL AS BIGINT))) AS \
+             rdb_imported_files(id, row_count)"
+        );
+    }
+
     #[test]
     fn foreign_keys_reference_qualified_tables() {
         assert_eq!(
@@ -2090,6 +2294,8 @@ mod tests {
             ("SELECT tableoid, oid, typname, typnamespace, typacl, CASE WHEN typrelid = 0 THEN ' '::\"char\" ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid) END AS typrelkind, typtype FROM pg_type", Kind::Types),
             ("SELECT tableoid, oid, amname, amtype, amhandler::pg_catalog.regproc AS amhandler FROM pg_am", Kind::Empty),
             ("SELECT inhrelid, inhparent FROM pg_inherits", Kind::Inherits),
+            ("SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation", Kind::Collations),
+            ("SELECT collprovider, collversion, collisdeterministic, colliculocale AS colllocale, collicurules, collcollate, collctype FROM pg_catalog.pg_collation c WHERE c.oid = '9001'::pg_catalog.oid", Kind::Collation(9001)),
             ("SELECT pg_get_partkeydef('16431')", Kind::PartitionKey(16431)),
             ("SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c WHERE c.oid = CAST('16431' AS pg_catalog.oid)", Kind::PartitionBound(16431)),
             ("SELECT\na.attrelid,\na.attnum\nFROM unnest('{16391,16405}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)\nWHERE a.attnum > 0::pg_catalog.int2\nORDER BY a.attrelid, a.attnum", Kind::Attributes),

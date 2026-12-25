@@ -353,3 +353,58 @@ async fn create_database_takes_the_options_that_are_already_true() {
     assert!(["0A000", "22023", "42601"].contains(&refused.as_str()), "{refused}");
     assert!(rows(&c, "SELECT datname FROM pg_database WHERE datname = 'other'").await.is_empty());
 }
+
+/// Catches a call that is refused, left out or asked without end where
+/// PostgreSQL runs it, and an ended session told of a cancelled statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_are_signalled_wherever_the_call_stands() {
+    let server = TestServer::start_with(TlsMode::Disable, AuthMethod::Trust, None).await.expect("server");
+    let admin = connect(&server.url()).await;
+    let two = "(VALUES (999998), (999999)) v(p)";
+    for (sql, want) in [
+        ("SELECT pg_terminate_backend(NULL), pg_cancel_backend(NULL)".to_string(), &["NULL|NULL"][..]),
+        ("SELECT pg_terminate_backend(999999, 5) IS NULL, NOT pg_cancel_backend(999999)".into(), &["f|t"]),
+        ("SELECT * FROM pg_cancel_backend(999999)".into(), &["f"]),
+        ("SELECT x.ok FROM pg_cancel_backend(999999) AS x(ok)".into(), &["f"]),
+        ("SELECT 1 WHERE pg_cancel_backend(999999)".into(), &[]),
+        ("SELECT 1 WHERE NOT pg_cancel_backend(999999)".into(), &["1"]),
+        (format!("SELECT count(*) FROM {two} WHERE NOT pg_cancel_backend(p)"), &["2"]),
+        (format!("SELECT p, pg_cancel_backend(p) FROM {two} ORDER BY 1"), &["999998|f", "999999|f"]),
+        ("WITH v AS (SELECT 999999 AS p) SELECT pg_cancel_backend(p) FROM v".into(), &["f"]),
+        (format!("WITH v AS (SELECT pg_cancel_backend(p) AS ok FROM {two}) SELECT count(*) FROM v WHERE NOT ok"), &["2"]),
+        (format!("SELECT 1 AS a, bool_or(pg_cancel_backend(p)) FROM {two} GROUP BY 1"), &["1|f"]),
+        ("SELECT pg_cancel_backend(999998) UNION ALL SELECT pg_cancel_backend(999999)".into(), &["f", "f"]),
+    ] {
+        assert_eq!(rows(&admin, &sql).await, want, "{sql}");
+    }
+    let prepared = admin.query("SELECT pg_terminate_backend($1::int) AS gone", &[&999_999i32]).await.expect("prepared");
+    assert!(!prepared[0].get::<_, bool>("gone"));
+    assert_eq!(code(&admin, "SELECT pg_terminate_backend(999999, -1)").await, "22003");
+
+    // Its own statement, and no other.
+    assert_eq!(code(&admin, "SELECT pg_cancel_backend(pg_backend_pid())").await, "57014");
+    assert_eq!(rows(&admin, "SELECT 1").await, ["1"]);
+
+    admin.batch_execute("CREATE TABLE lk (id int PRIMARY KEY, v int); INSERT INTO lk VALUES (1, 1)").await.unwrap();
+    // One that does nothing has nothing to cancel; its block goes on.
+    let idle = connect(&server.url()).await;
+    let its = pid(&idle).await;
+    idle.batch_execute("BEGIN; UPDATE lk SET v = 2 WHERE id = 1").await.unwrap();
+    assert_eq!(rows(&admin, &format!("SELECT pid = {its} FROM pg_stat_activity WHERE pid = {its} AND pg_cancel_backend(pid)")).await, ["t"]);
+    assert_eq!(rows(&idle, "SELECT v FROM lk").await, ["2"]);
+
+    // One that waits for that block's lock.
+    for (call, told) in [("pg_cancel_backend", "57014"), ("pg_terminate_backend", "57P01")] {
+        let waits = connect(&server.url()).await;
+        let its = pid(&waits).await;
+        let waiting = tokio::spawn(async move { code(&waits, "UPDATE lk SET v = 3 WHERE id = 1").await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(rows(&admin, &format!("SELECT {call}({its})")).await, ["t"]);
+        let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await.expect("ends soon").unwrap();
+        assert_eq!(ended, told, "{call}");
+    }
+
+    // The block goes with its session.
+    assert_eq!(rows(&admin, &format!("SELECT pg_terminate_backend({its}, 5000)")).await, ["t"]);
+    assert_eq!(rows(&admin, "SELECT v FROM lk").await, ["1"]);
+}

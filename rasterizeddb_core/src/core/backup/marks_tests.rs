@@ -45,14 +45,21 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
         assert_ne!(out.first(), Some(&3), "{}", String::from_utf8_lossy(&out[1..]));
     };
     #[cfg(feature = "sharding_2pc")]
-    let undecided = {
+    let (undecided, held) = {
         let (done, open) = (db.transactions.begin(), db.transactions.begin());
         write(done, 10).await;
         write(open, 11).await;
+        // As a session's statement in the block takes them.
+        let locked = crate::core::mvcc::row_locks::HeldLocks {
+            tables: vec![("t".to_string(), crate::core::mvcc::table_locks::TableMode::RowExclusive)],
+            ..db.row_locks.held_by_block(open)
+        };
+        db.row_locks.retake(open, &locked).unwrap();
+        let held = db.row_locks.held_by_block(open);
         db.prepare_transaction(done, "rdb2pc:gw:done", || Ok(())).unwrap();
         db.finish_prepared("rdb2pc:gw:done", true, None, || {}).unwrap();
         db.prepare_transaction(open, "rdb2pc:gw:open", || Ok(())).unwrap();
-        open
+        (open, held)
     };
     #[cfg(not(feature = "sharding_2pc"))]
     let _ = &write;
@@ -76,6 +83,9 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     {
         assert_eq!(ids(&copy).await, [1, 2, 10], "the undecided one is not visible");
         assert_eq!(copy.prepared().unwrap().into_iter().collect::<Vec<_>>(), [("rdb2pc:gw:open".to_string(), undecided)]);
+        let locks = copy.row_locks.held_by_block(undecided);
+        assert!(!locks.tables.is_empty(), "its locks came with it");
+        assert_eq!(locks, held);
         copy.finish_prepared("rdb2pc:gw:open", false, None, || {}).unwrap();
         assert!(copy.prepared().unwrap().is_empty());
     }
@@ -134,7 +144,13 @@ fn a_restored_shard_serves_the_marks_map_and_refuses_another() {
         taken_at: 1,
         lsns: vec![CutLsn { database: String::new(), lsn: Some(5) }],
         segment_sequence: 1,
-        prepared: vec![PreparedAt { database: "shop".to_string(), gid: "rdb2pc:g:1".to_string(), transaction: 7, savepoints: vec![8, 9] }],
+        prepared: vec![PreparedAt {
+            database: "shop".to_string(),
+            gid: "rdb2pc:g:1".to_string(),
+            transaction: 7,
+            savepoints: vec![8, 9],
+            held: "aGVsZA==".to_string(),
+        }],
         shard: Some(ShardAt { shard: 1, map_epoch: map.epoch(), map_digest: String::new(), map: map.to_text(), signature: None }),
     };
     // What the snapshot copied, of another moment.
@@ -147,6 +163,7 @@ fn a_restored_shard_serves_the_marks_map_and_refuses_another() {
     let gone = |f: &str| !dir.path().join(f).exists();
     assert!(gone("rdb_prepared") && gone("rdb_2pc_decisions") && gone(ownership::STATE_FILE) && gone("raft"));
     assert_eq!(std::fs::read_to_string(dir.path().join("shop/rdb_prepared")).unwrap(), "rdb2pc:g:1 7\t8,9\n");
+    assert_eq!(std::fs::read(dir.path().join("shop/rdb_prepared.7")).unwrap(), b"held");
     assert!(dir.path().join("shop").join(RESET_APPLIED_FILE).exists());
     assert_eq!(start::recorded_epoch(dir.path()).unwrap(), Some((map.epoch(), map.digest())));
 

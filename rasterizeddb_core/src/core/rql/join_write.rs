@@ -32,6 +32,34 @@ pub(crate) struct SourceRelation {
     pub list: std::ops::Range<usize>,
 }
 
+/// What writes the comparisons with a source's case-insensitive columns, whose
+/// values each row's own write is given as text, by their keys
+/// (`collation_given::PutIn`). `None` when no source has such a column.
+pub(crate) fn on_keys<'a>(
+    table: &str,
+    target_alias: &str,
+    source_clause: &str,
+    database: &'a Database,
+) -> Option<super::collation_given::PutIn<'a>> {
+    let sources: Vec<(String, String, Vec<String>)> =
+        source_relations(source_clause).into_iter().filter_map(|s| Some((s.label, s.table?, s.columns))).collect();
+    super::collation_given::PutIn::of(&sources, vec![(target_alias.to_string(), table.to_string())], &[], database)
+}
+
+/// The same for a correlated condition, which each joined row's values are put
+/// into, the target's too.
+pub(crate) fn on_keys_of_both<'a>(
+    table: &str,
+    target_alias: &str,
+    source_clause: &str,
+    database: &'a Database,
+) -> Option<super::collation_given::PutIn<'a>> {
+    let mut read: Vec<(String, String, Vec<String>)> =
+        source_relations(source_clause).into_iter().filter_map(|s| Some((s.label, s.table?, s.columns))).collect();
+    read.push((target_alias.trim_matches('"').to_string(), table.to_string(), Vec::new()));
+    super::collation_given::PutIn::of(&read, Vec::new(), &[], database)
+}
+
 /// Each relation of the list `clause`, those of its `JOIN`s among them, in
 /// the order written.
 pub(crate) fn source_relations(clause: &str) -> Vec<SourceRelation> {
@@ -65,7 +93,10 @@ pub(crate) fn source_relations(clause: &str) -> Vec<SourceRelation> {
             (None, None, past_parens(&toks, i))
         } else if let Some((name, start, next)) = relation_span_at(&toks, i) {
             if toks.get(next) == Some(&Tok::Punct('(')) {
-                (None, Some(start..next), past_parens(&toks, next))
+                // (`WITH ORDINALITY` is the call's, before its alias.)
+                let end = past_parens(&toks, next);
+                let numbered = toks.get(end).is_some_and(|t| is_kw(t, "WITH")) && toks.get(end + 1).is_some_and(|t| is_kw(t, "ORDINALITY"));
+                (None, Some(start..next), if numbered { end + 2 } else { end })
             } else {
                 (Some(name), Some(start..next), next)
             }
@@ -136,8 +167,8 @@ pub(crate) fn computed_sources(clause: &str) -> Vec<ComputedSource> {
     let mut text = format!("SELECT 1 FROM {clause}");
     for index in 0..16usize {
         let Some(item) = crate::core::rql::table_functions::next_item(&text) else { break };
-        let Ok(computed) = crate::core::rql::table_functions::compute(&item) else { break };
-        out.push((item.alias.clone(), computed.columns.into_iter().map(|(name, _, sql_type)| (name, sql_type)).collect()));
+        let Ok(columns) = crate::core::rql::table_functions::declared(&item) else { break };
+        out.push((item.alias.clone(), columns.into_iter().map(|(name, _, sql_type)| (name, sql_type)).collect()));
         text.replace_range(item.start..item.end, &format!("__computed_{index}"));
     }
     out
@@ -187,8 +218,9 @@ pub(crate) fn columns_of(table: &str, database: &Database) -> Option<Vec<String>
 /// Every bare name that means something of `query`'s own when it is read in
 /// it: the columns of the relations it reads, at any depth, and those
 /// relations' names and aliases. `None` when it reads something whose columns
-/// are not known here: a query in brackets, a function, a CTE.
-pub(crate) fn own_names(query: &str, database: &Database) -> Option<Vec<String>> {
+/// are not known here: a query in brackets, a function, a CTE that is not
+/// among `known`, each with its columns.
+pub(crate) fn own_names(query: &str, known: &[(String, Vec<String>)], database: &Database) -> Option<Vec<String>> {
     let toks = tokens_spanned(query).0;
     let opens_query = |i: usize| {
         toks.get(i) == Some(&Tok::Punct('('))
@@ -204,17 +236,72 @@ pub(crate) fn own_names(query: &str, database: &Database) -> Option<Vec<String>>
     }
     let mut out = Vec::new();
     for relation in crate::core::rql::lock_set::relation_references(query) {
-        out.extend(columns_of(&relation.name, database)?);
-        out.push(relation.name.clone());
-        if relation.aliased {
-            let after = tokens_spanned(&query[relation.span.end..]).0;
-            let at = usize::from(after.first().is_some_and(|t| is_kw(t, "AS")));
-            if let Some(Tok::Word { text, quoted }) = after.get(at) {
-                out.push(column_key(text, *quoted));
-            }
+        match known.iter().find(|(name, _)| *name == relation.name) {
+            Some((_, columns)) => out.extend(columns.iter().cloned()),
+            None => out.extend(columns_of(&relation.name, database)?),
         }
+        out.push(relation.name.clone());
+        out.extend(alias_of(query, &relation));
     }
     Some(out)
+}
+
+/// The alias `relation` of `query` is given.
+fn alias_of(query: &str, relation: &crate::core::rql::lock_set::RelationRef) -> Option<String> {
+    if !relation.aliased {
+        return None;
+    }
+    let after = tokens_spanned(&query[relation.span.end..]).0;
+    let at = usize::from(after.first().is_some_and(|t| is_kw(t, "AS")));
+    match after.get(at) {
+        Some(Tok::Word { text, quoted }) => Some(column_key(text, *quoted)),
+        _ => None,
+    }
+}
+
+/// The names what `query` reads goes by in it: `a.` before a column means
+/// this query's `a` where it has one, whatever is called so around it. What a
+/// query further in reads is known in that one alone: `(SELECT count(*) FROM
+/// (SELECT v FROM a) z WHERE z.v < a.v)` compares with the `a` around it.
+pub(crate) fn own_relations(query: &str) -> Vec<String> {
+    let (toks, spans) = tokens_spanned(query);
+    let mut out = Vec::new();
+    // Where the queries further in are, and for each open parenthesis whether
+    // it opens one, and one that is a relation: `FROM (SELECT …) a`.
+    let mut inner: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut open: Vec<(usize, bool, bool)> = Vec::new();
+    for i in 0..toks.len() {
+        match &toks[i] {
+            Tok::Punct('(') => {
+                let opens = ["SELECT", "WITH", "VALUES"].iter().any(|k| toks.get(i + 1).is_some_and(|t| is_kw(t, k)));
+                let relation = i > 0
+                    && !open.iter().any(|(_, query, _)| *query)
+                    && (["FROM", "JOIN", "LATERAL"].iter().any(|k| is_kw(&toks[i - 1], k))
+                        || (toks[i - 1] == Tok::Punct(',')
+                            && crate::core::rql::subquery::after_comma_in_from_list(query, spans[i].start)));
+                open.push((spans[i].start, opens, relation));
+            }
+            Tok::Punct(')') => {
+                let Some((start, opens, relation)) = open.pop() else { continue };
+                if opens {
+                    inner.push(start..spans[i].start);
+                }
+                let at = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| is_kw(t, "AS")));
+                if relation && let Some(Tok::Word { text, quoted }) = toks.get(at) {
+                    out.push(column_key(text, *quoted));
+                }
+            }
+            _ => {}
+        }
+    }
+    let functions = crate::core::rql::lock_set::function_references(query);
+    for relation in crate::core::rql::lock_set::relation_references(query).into_iter().chain(functions) {
+        if !inner.iter().any(|query| query.contains(&relation.span.start)) {
+            let name = || crate::core::sql_scan::last_name_segment(&relation.name).trim_matches('"').to_string();
+            out.push(alias_of(query, &relation).unwrap_or_else(name));
+        }
+    }
+    out
 }
 
 /// Words that are no column's name unless quoted.
@@ -507,6 +594,23 @@ mod tests {
     }
 
     #[test]
+    fn what_a_query_reads_is_its_own_at_its_level() {
+        for (query, own) in [
+            ("SELECT max(v) FROM a", vec!["a"]),
+            ("SELECT max(v) FROM public.a x, \"B\" JOIN c AS y ON true", vec!["B", "x", "y"]),
+            ("SELECT count(*) FROM (SELECT v FROM a) z WHERE z.v < a.v", vec!["z"]),
+            ("SELECT (SELECT max(v) FROM a) + a.v FROM b, (SELECT 1 FROM c) AS d", vec!["b", "d"]),
+            ("WITH q AS (SELECT v FROM a) SELECT a.v FROM q", vec!["q"]),
+            ("SELECT g.x FROM (b JOIN c ON b.id = c.id), generate_series(1, 2) g(x)", vec!["b", "c", "g"]),
+            ("SELECT a.v", vec![]),
+        ] {
+            let mut found = own_relations(query);
+            found.sort();
+            assert_eq!(found, own, "{query}");
+        }
+    }
+
+    #[test]
     fn every_relation_of_a_joined_source_is_found() {
         assert_eq!(labels("s"), [table("s", "s")]);
         assert_eq!(labels("public.s AS x, \"T\" y"), [table("s", "x"), table("T", "y")]);
@@ -524,6 +628,10 @@ mod tests {
                 table("u", "u"),
                 table("w", "w")
             ]
+        );
+        assert_eq!(
+            labels("s r, unnest(r.a, r.b) WITH ORDINALITY k (x, y, n), unnest(r.a) WITH ORDINALITY"),
+            [table("s", "r"), (None, "k".to_string()), (None, "unnest".to_string())]
         );
         let renamed: Vec<bool> = source_relations("s x (a, b), t, u AS y").iter().map(|s| s.renamed).collect();
         assert_eq!(renamed, [true, false, false]);

@@ -171,7 +171,12 @@ impl InPlaceSeq {
         if end > self.end.0.load(Ordering::Acquire) {
             self.end.0.fetch_max(end, Ordering::AcqRel);
         }
-        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        // The odd count is seen before any byte of the write. The add alone
+        // does not say so: its store may pass behind the stores that follow
+        // it on ARM, and a reader would then take new bytes under the old
+        // count. Pairs with the fence in `read_valid`.
+        fence(Ordering::Release);
         let result = write();
         self.seq.fetch_add(1, Ordering::Release);
         result

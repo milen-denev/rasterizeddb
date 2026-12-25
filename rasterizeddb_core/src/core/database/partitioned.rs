@@ -162,6 +162,35 @@ pub(crate) fn unique_key_refusal<K: AsRef<str>>(key: &[K], columns: &[String]) -
     ))
 }
 
+/// [`unique_key_refusal`] for `unique`, a key or an exclusion constraint of
+/// `table`: rows are compared inside one partition, so every partition key
+/// column is among those compared with `=`.
+pub(crate) fn declared_key_refusal<K: AsRef<str>>(
+    key: &[K],
+    unique: &crate::core::rql::unique_key::UniqueKey,
+    table: &str,
+) -> Option<String> {
+    use crate::core::rql::exclusion::Operator;
+    let Some(exclusion) = &unique.exclusion else { return unique_key_refusal(key, &unique.columns) };
+    key.iter().map(AsRef::as_ref).find_map(|k| {
+        let operators: Vec<Operator> =
+            unique.columns.iter().zip(&exclusion.operators).filter(|(c, _)| c.eq_ignore_ascii_case(k)).map(|(_, op)| *op).collect();
+        if operators.contains(&Operator::Equal) {
+            return None;
+        }
+        match operators.first() {
+            None => Some(format!(
+                "unique constraint on partitioned table must include all partitioning columns (DETAIL: EXCLUDE constraint \
+                 on table \"{table}\" lacks column \"{k}\" which is part of the partition key.)"
+            )),
+            Some(other) => Some(format!(
+                "cannot match partition key to index on column \"{k}\" using non-equal operator \"{}\"",
+                other.text()
+            )),
+        }
+    })
+}
+
 /// `VACUUM` of a partitioned table: [`Table::vacuum_now`] on every
 /// materialized partition (on a shard, of those it holds), summed into one
 /// report. An unmaterialized one holds no row. A partition's failure fails
@@ -795,10 +824,14 @@ impl Database {
             .unique_columns
             .iter()
             .map(|c| std::slice::from_ref(c))
-            .chain(ct.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.columns.as_slice()))
             .chain(ct.primary_key.iter().map(std::slice::from_ref));
         for columns in constraints {
             if let Some(why) = unique_key_refusal(key, columns) {
+                return Err(unsupported(why));
+            }
+        }
+        for unique in ct.unique_keys.iter().filter(|k| !k.is_deleted) {
+            if let Some(why) = declared_key_refusal(key, unique, &ct.table_name) {
                 return Err(unsupported(why));
             }
         }
@@ -910,7 +943,7 @@ impl Database {
         uid: u64,
     ) -> io::Result<(Arc<DbStorageProvider>, TableSchema)> {
         files::create_parent_files(root, uid)?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(format!("{}.db", files::schema_stem(uid))).await);
+        let io_schema = Arc::new(self.db_io_pointers.try_create_new(format!("{}.db", files::schema_stem(uid))).await?);
         // `ct.columns` was taken for `columns`: asked of the columns given.
         let own_scale: Vec<String> = columns
             .iter()
@@ -940,6 +973,15 @@ impl Database {
         }
         if ct.foreign_keys.iter().any(|fk| fk.is_composite()) {
             self.require_composite_foreign_keys()?;
+        }
+        if ct.unique_keys.iter().any(|k| k.nulls_equal) {
+            self.may_have_equal_nulls(&ct.table_name)?;
+        }
+        if ct.unique_keys.iter().any(|k| k.exclusion.is_some()) {
+            self.may_exclude(&ct.table_name)?;
+        }
+        if ct.unique_keys.iter().any(|k| k.deferral.deferrable()) {
+            self.may_defer_keys(&ct.table_name, ct.special, true)?;
         }
         let mut schema =
             Table::create_schema_files_with(io_schema.clone(), &ct.table_name, columns, &ct.unique_columns, &own_scale)
@@ -1205,7 +1247,12 @@ impl Database {
             return Err("partitioned tables in a storage pool with backup mirrors are not supported yet".to_string());
         }
         files::require_existing(&root, std::slice::from_ref(&schema_file)).map_err(|e| e.to_string())?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(schema_file.clone()).await);
+        let io_schema = Arc::new(
+            self.db_io_pointers
+                .try_create_new(schema_file.clone())
+                .await
+                .map_err(|e| format!("its schema {schema_file} could not be opened: {e}"))?,
+        );
         let mut schema = TableSchema::load(io_schema.clone())
             .await
             .map_err(|e| format!("its schema {schema_file} could not be read: {e}"))?;
@@ -1215,6 +1262,8 @@ impl Database {
             super::incompat::fence_numeric_own_scale(Path::new(location), &schema.fields).map_err(|e| {
                 format!("the directory could not be marked for its NUMERIC columns ({}): {e}", super::incompat::NUMERIC_OWN_SCALE_V1)
             })?;
+            super::incompat::fence_unique_keys(Path::new(location), &schema)
+                .map_err(|e| format!("the directory could not be marked for its unique keys: {e}"))?;
             super::incompat::fence_compressed_values(Path::new(location), &schema).map_err(|e| {
                 format!(
                     "the directory could not be marked for its compressed columns ({}): {e}",

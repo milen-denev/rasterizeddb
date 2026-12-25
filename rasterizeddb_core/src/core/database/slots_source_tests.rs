@@ -37,7 +37,7 @@ const EXEC: &str = "core/rql/executor.rs";
 /// "<items>" for outside any fn, count)`.
 const MAP_FIELDS: &[(&str, &str, &str, usize)] = &[
     ("table_slots", MOD, "<items>", 1),
-    ("table_slots", MOD, "try_new_named", 5),
+    ("table_slots", MOD, "try_new_named", 6),
     ("partitioned_tables", MOD, "<items>", 1),
     ("partitioned_tables", MOD, "try_new_named", 1),
 ];
@@ -92,7 +92,9 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     // B5: the lookup moved to its own fn, called twice (before and under
     // the shadow's DDL latch).
     (EXEC, "resolve_shadow_column", "table_for"),
-    (EXEC, "execute_alter_table_action", "table_for"),
+    // `execute_alter_table_action` asks only what a block's snapshot is to
+    // read after the change; the change, and its lock, are this fn's.
+    (EXEC, "alter_table_action", "table_for"),
     (EXEC, "execute_create_index", "table_for"),
     (EXEC, "execute_create_path_index", "table_for"),
     (EXEC, "execute_drop_index", "table_for"),
@@ -131,7 +133,8 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
 /// lookup, locking or not, and no escape hatch, so none can drift back to
 /// reading a table of its own.
 const SCHEMA_FROM_CALLER: &[(&str, &str)] = &[
-    (EXEC, "supply_generated_values"),
+    (EXEC, "generated_inputs"),
+    (EXEC, "with_generated_values"),
     (EXEC, "supply_insert_column_list"),
 ];
 

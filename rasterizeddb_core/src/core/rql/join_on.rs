@@ -25,8 +25,14 @@
 //! relations, a relation whose columns are not known here (a CTE, a derived
 //! table), a comma-separated `FROM`, and a statement other than `SELECT`.
 
-use crate::core::rql::join::{find_keyword, parse_from_clause, split_conjuncts};
+use crate::core::rql::join::{JoinKind, RelationRef, find_keyword, parse_from_clause, split_conjuncts};
 use crate::core::rql::window_join::{is_bare_reference, matching_paren, replace_references};
+
+/// The columns of a table, by its name.
+type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<String>>;
+
+/// The nondeterministic collation of a table's column, when it has one.
+type StrengthOf<'a> = &'a dyn Fn(&str, &str) -> Option<crate::core::rql::collation::Strength>;
 
 const CLAUSE_ENDS: &[&str] = &[
     "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT",
@@ -105,9 +111,18 @@ pub(crate) fn names_another_item(sql: &str) -> Option<String> {
     None
 }
 
+/// [`rewrite_with`] where no column has a collation.
+#[cfg(test)]
+fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    rewrite_with(sql, columns_of, &|_, _| None)
+}
+
 /// The rewritten statement, or `None` when `sql` has no join operand to
-/// compute or cannot be rewritten faithfully.
-pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+/// compute or cannot be rewritten faithfully. A join on a column with a
+/// nondeterministic collation and one compared otherwise is on the keys (or
+/// the bytes) of both (`collation_given::joined_sides`). `strength_of` tells a
+/// table's column.
+pub(crate) fn rewrite_with(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     if !sql.to_ascii_uppercase().contains("JOIN") {
         return None;
     }
@@ -115,7 +130,18 @@ pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<V
     if crate::core::rql::cte::has_with_clause(trimmed) {
         return None;
     }
-    rewrite_select(trimmed, columns_of)
+    rewrite_select(trimmed, columns_of, strength_of)
+}
+
+/// The nondeterministic collation of the column `column` of `table`, if any.
+pub(crate) fn strength_in(
+    database: &crate::core::database::Database,
+    table: &str,
+    column: &str,
+) -> Option<crate::core::rql::collation::Strength> {
+    use crate::core::rql::collation;
+    let view = database.schema_view(table.trim_matches('"'))?;
+    Some(collation::of(column, &view.schema().fields)).filter(|strength| !strength.is_binary())
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -124,7 +150,7 @@ fn starts_with_word(text: &str, word: &str) -> bool {
         && !t[word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+fn rewrite_select(sql: &str, columns_of: ColumnsOf<'_>, strength_of: StrengthOf<'_>) -> Option<String> {
     crate::core::stack_limit::must();
     if !starts_with_word(sql, "SELECT") {
         return None;
@@ -149,7 +175,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let open = source.len() - t.len();
         let close = matching_paren(source, open)?;
-        let inner = rewrite_select(&source[open + 1..close], columns_of)?;
+        let inner = rewrite_select(&source[open + 1..close], columns_of, strength_of)?;
         return Some(format!(
             "{}{}{}{}",
             &sql[..source_at],
@@ -175,7 +201,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let crossed = pieces.iter().map(|p| p.trim()).collect::<Vec<_>>().join(" CROSS JOIN ");
         let respelled = format!("{} {} {}", &sql[..source_at], crossed, &sql[source_end..]);
-        return rewrite_select(&respelled, columns_of);
+        return rewrite_select(&respelled, columns_of, strength_of);
     }
 
     // The relations, in order, and where each one's text and `ON` are.
@@ -210,34 +236,110 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
             let sides = [term[..eq].trim(), term[eq + 1..].trim()];
             // `x = ANY (b.arr)` is a quantified comparison, not an equality
             // with an operand to compute: as `b.__j0 = ANY (b.arr)` its
-            // derived table failed ("function 'ANY' is not supported yet").
+            // derived table failed ("function 'ANY' is not supported yet"),
+            // and so did a key of it (`__rdb_ci_key(any(b.arr))`).
             if sides.iter().any(|side| ["ANY", "SOME", "ALL"].iter().any(|q| starts_with_word(side, q))) {
                 terms.push(term.to_string());
                 continue;
             }
-            let owners = sides.map(|side| owner(side, &all_known));
-            let mut rewritten = [sides[0].to_string(), sides[1].to_string()];
-            for k in 0..2 {
-                let (Some(rel), Some(other)) = (owners[k], owners[1 - k]) else { continue };
-                if rel == other || is_bare_reference(sides[k]) || known[rel].1.is_none() {
+            let of_reference = |reference: &str| {
+                let (label, column) = reference.rsplit_once('.')?;
+                let label = label.trim_matches('"');
+                let relation = relations.iter().find(|r| r.label.trim_matches('"').eq_ignore_ascii_case(label))?;
+                strength_of(&relation.table, column.trim_matches('"'))
+            };
+            // Arrays made of texts with such a collation: a computed column
+            // has their bytes, so their keys are, or the evaluator reads the
+            // condition as it stands.
+            let mut strengths = Vec::new();
+            if sides.iter().any(|side| makes_an_array(side)) {
+                let mut refs = Vec::new();
+                for side in sides {
+                    let _ = replace_references(side, &all_known, &mut refs);
+                }
+                strengths.extend(refs.iter().filter_map(|r| of_reference(r)).filter(|strength| !strength.orders_only()));
+            }
+            let alike = match strengths.first() {
+                None => crate::core::rql::collation_given::joined_sides(sides, &|side| is_bare_reference(side).then(|| of_reference(side)).flatten()),
+                Some(strength)
+                    if strengths.iter().all(|other| other == strength)
+                        && sides.iter().all(|side| is_bare_reference(side) || is_array_of_plain_items(side))
+                        && matches!(sides.map(|side| owner(side, &all_known)), [Some(a), Some(b)] if a != b) =>
+                {
+                    Some(sides.map(|side| crate::core::rql::collation_given::keys_of_array(side, *strength)))
+                }
+                Some(_) => {
+                    terms.push(term.to_string());
                     continue;
                 }
-                // Not a name a relation already has: one materialised from an
-                // earlier rewrite carries its `__j0` (`lateral`, two items
-                // keyed on one outer relation).
-                let taken = |n: &str| all_known.iter().any(|(_, cols)| cols.iter().any(|c| c.eq_ignore_ascii_case(n)));
-                let name = loop {
-                    let candidate = format!("__j{next}");
-                    next += 1;
-                    if !taken(&candidate) {
-                        break candidate;
-                    }
-                };
+            };
+            let sides = match &alike {
+                Some([left, right]) => [left.as_str(), right.as_str()],
+                None => sides,
+            };
+            let owners = sides.map(|side| owner(side, &all_known).and_then(|at| relations.iter().position(|r| r.label == all_known[at].0)));
+            let mut rewritten = [sides[0].to_string(), sides[1].to_string()];
+            // Not a name a relation already has: one materialised from an
+            // earlier rewrite carries its `__j0` (`lateral`, two items keyed
+            // on one outer relation).
+            let mut fresh = || loop {
+                let candidate = format!("__j{next}");
+                next += 1;
+                if !all_known.iter().any(|(_, cols)| cols.iter().any(|c| c.eq_ignore_ascii_case(&candidate))) {
+                    break candidate;
+                }
+            };
+            // An operand with a value for a row its relation has none of:
+            // `y.r` is NULL where an earlier `LEFT JOIN y` matched nothing,
+            // and `coalesce(y.r, 3)` is 3 there, which no row of y's copy
+            // can hold.
+            let mut without_row: Option<(usize, String)> = None;
+            let computes = |k: usize| match (owners[k], owners[1 - k]) {
+                (Some(rel), Some(other)) => rel != other && !is_bare_reference(sides[k]) && known[rel].1.is_some(),
+                _ => false,
+            };
+            // (Not the key of a `LATERAL` item, `rql::lateral`: that pass
+            // answers for a row that matched nothing itself, and its join on
+            // the key alone is a hash join; with the `OR` it tested every
+            // pair, 2.4 s where it takes 20 ms.)
+            let of_no_row = |k: usize| {
+                if sides[1 - k].contains(".__lat_k") {
+                    return None;
+                }
+                let rel = owners[k].filter(|&rel| computes(k) && may_be_padded(&relations, rel, i))?;
+                may_have_a_value_for_null(sides[k]).then(|| (rel, sides[k]))
+            };
+            if let (Some(_), Some(_)) = (of_no_row(0), of_no_row(1)) {
+                terms.push(term.to_string());
+                continue;
+            }
+            for k in 0..2 {
+                if !computes(k) {
+                    continue;
+                }
+                let Some(rel) = owners[k] else { continue };
+                if of_no_row(k).is_some() {
+                    // The value for no row stands in the relation being
+                    // joined, which has one wherever the condition is asked.
+                    let (Some(_), Some(value)) = (known[i].1.as_ref(), over_nulls(sides[k], &all_known)) else {
+                        return None;
+                    };
+                    let (present, constant) = (fresh(), fresh());
+                    computed[rel].push(format!("1 AS {present}"));
+                    computed[i].push(format!("{value} AS {constant}"));
+                    without_row =
+                        Some((k, format!("{}.{present} IS NULL AND {{}} = {}.{constant}", relations[rel].label, relations[i].label)));
+                }
+                let name = fresh();
                 computed[rel].push(format!("{} AS {name}", sides[k]));
                 rewritten[k] = format!("{}.{name}", relations[rel].label);
                 changed = true;
             }
-            terms.push(format!("{} = {}", rewritten[0], rewritten[1]));
+            let equal = format!("{} = {}", rewritten[0], rewritten[1]);
+            terms.push(match without_row {
+                Some((k, otherwise)) => format!("({equal} OR ({}))", otherwise.replacen("{}", &rewritten[1 - k], 1)),
+                None => equal,
+            });
         }
         if changed {
             conditions[i] = Some(terms.join(" AND "));
@@ -346,6 +448,61 @@ fn row_equality_as_pairs(term: String) -> Vec<String> {
         }
     }
     vec![expanded]
+}
+
+/// Whether the rows the `ON` of relation `at` is asked for may have none of
+/// `rel`: the optional side of a join before it.
+fn may_be_padded(relations: &[RelationRef], rel: usize, at: usize) -> bool {
+    let kind = |r: usize| relations[r].join.as_ref().map(|j| j.kind);
+    rel < at
+        && (matches!(kind(rel), Some(JoinKind::Left | JoinKind::Full))
+            || (rel + 1..at).any(|r| matches!(kind(r), Some(JoinKind::Right | JoinKind::Full))))
+}
+
+/// Whether `side` can be other than NULL while every column in it is: it has
+/// one of the forms that read a NULL. (Arithmetic, casts and the other
+/// functions give NULL for one.)
+fn may_have_a_value_for_null(side: &str) -> bool {
+    side.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
+        [
+            "coalesce", "case", "is", "concat", "concat_ws", "format", "greatest", "least", "isnull", "notnull", "ifnull",
+            "nvl", "num_nulls", "num_nonnulls", "or", "and", "array", "row",
+        ]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
+/// Whether `side` makes an array of its texts, anywhere in it, and is no
+/// number read from one: it compares under their collation. (An array column
+/// has none.)
+fn makes_an_array(side: &str) -> bool {
+    const NUMBERS: [&str; 6] = ["array_length", "array_upper", "array_lower", "array_ndims", "array_position", "cardinality"];
+    const ARRAYS: [&str; 7] =
+        ["array", "string_to_array", "array_append", "array_prepend", "array_cat", "array_remove", "array_replace"];
+    !NUMBERS.iter().any(|word| starts_with_word(side, word))
+        && side
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| ARRAYS.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `side` is an `ARRAY[…]` of columns and constants.
+fn is_array_of_plain_items(side: &str) -> bool {
+    let list = side.get("ARRAY".len()..).filter(|_| starts_with_word(side, "ARRAY"));
+    let Some(list) = list.and_then(|l| l.trim().strip_prefix('[')).and_then(|l| l.strip_suffix(']')) else { return false };
+    crate::core::sql_scan::split_top_level(list, b',').into_iter().all(|item| {
+        is_bare_reference(item) || item.starts_with('\'') && crate::core::sql_scan::skip_quoted(item.as_bytes(), 0) == Some(item.len())
+    })
+}
+
+/// `side` with NULL for each of its columns.
+fn over_nulls(side: &str, known: &[(String, Vec<String>)]) -> Option<String> {
+    let mut refs = Vec::new();
+    let mut text = replace_references(side, known, &mut refs)?;
+    for at in (0..refs.len()).rev() {
+        text = text.replace(&format!("__w{at}"), "NULL");
+    }
+    Some(text)
 }
 
 fn quote(name: &str) -> String {
@@ -547,6 +704,59 @@ mod tests {
         ] {
             assert_eq!(rewrite_statement(sql, &columns), None, "{sql}");
         }
+    }
+
+    /// `coalesce(b.v, 'n')` is `'n'` where no `b` matched, which b's copy has
+    /// no row for; `lower(b.v)` is NULL there, and matches nothing.
+    #[test]
+    fn an_operand_over_the_optional_side_keeps_its_value_for_no_row() {
+        let sql = |kind: &str, side: &str| {
+            format!("SELECT a.id FROM t a {kind} JOIN u b ON a.id = b.id LEFT JOIN w ON w.k = {side}")
+        };
+        assert_eq!(
+            rewrite_statement(&sql("LEFT", "coalesce(b.v, 'n')"), &columns).unwrap(),
+            "SELECT a.id FROM t a LEFT JOIN (SELECT \"id\", \"v\", 1 AS __j0, coalesce(b.v, 'n') AS __j2 FROM u b) b ON a.id = b.id \
+             LEFT JOIN (SELECT \"k\", coalesce(NULL, 'n') AS __j1 FROM w) w \
+             ON (w.k = b.__j2 OR (b.__j0 IS NULL AND w.k = w.__j1))"
+        );
+        for (kind, side) in [("LEFT", "lower(b.v)"), ("INNER", "coalesce(b.v, 'n')"), ("RIGHT", "coalesce(b.v, 'n')")] {
+            let got = rewrite_statement(&sql(kind, side), &columns).unwrap();
+            assert!(got.ends_with("LEFT JOIN w ON w.k = b.__j0"), "{got}");
+        }
+        // A `LATERAL` item's own key stays one equality.
+        let lateral = |name: &str| if name == "x" { Some(vec!["__lat_k1".to_string()]) } else { columns(name) };
+        let keyed = "SELECT a.id FROM t a LEFT JOIN u b ON a.id = b.id LEFT JOIN x ON x.__lat_k1 = coalesce('v' || b.v::text, 'n')";
+        let got = rewrite_statement(keyed, &lateral).unwrap();
+        assert!(got.ends_with("LEFT JOIN x ON x.__lat_k1 = b.__j0"), "{got}");
+        let got = rewrite_statement(&sql("RIGHT", "coalesce(a.g, 'n')"), &columns).unwrap();
+        assert!(got.ends_with("ON (w.k = a.__j2 OR (a.__j0 IS NULL AND w.k = w.__j1))"), "{got}");
+    }
+
+    /// Arrays of a text without case are equal by their elements' keys; what
+    /// only the evaluator can tell is left to it.
+    #[test]
+    fn arrays_of_a_text_without_case_are_joined_by_their_keys() {
+        let read = |on: &str| {
+            super::rewrite_with(&format!("SELECT a.id FROM t a JOIN u b ON {on}"), &columns, &|table, column| {
+                (table == "t" && column == "g").then_some(crate::core::rql::collation::Strength::CaseInsensitive)
+            })
+        };
+        assert_eq!(
+            read("ARRAY[a.g, 'x'] = ARRAY[b.v, 'X']").unwrap(),
+            "SELECT a.id FROM (SELECT \"id\", \"g\", \"n\", __rdb_ci_keys(ARRAY[a.g, 'x'], '') AS __j0 FROM t a) a \
+             JOIN (SELECT \"id\", \"v\", __rdb_ci_keys(ARRAY[b.v, 'X'], '') AS __j1 FROM u b) b ON a.__j0 = b.__j1"
+        );
+        for left in [
+            "ARRAY[upper(a.g)] = ARRAY[b.v]",
+            "ARRAY[a.g] || 'x' = ARRAY[b.v]",
+            "a.g || ARRAY[]::text[] = ARRAY[b.v]",
+            "CASE WHEN true THEN ARRAY[a.g] END = ARRAY[b.v]",
+            "string_to_array(a.g, ',') = ARRAY[b.v]",
+        ] {
+            assert_eq!(read(left), None, "{left}");
+        }
+        assert!(read("ARRAY[a.n] = ARRAY[b.id]").unwrap().ends_with("ON a.__j0 = b.__j1"));
+        assert!(read("array_length(ARRAY[a.g], 1) = b.id").unwrap().ends_with("ON a.__j0 = b.id"));
     }
 
     #[test]

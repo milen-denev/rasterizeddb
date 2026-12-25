@@ -126,6 +126,8 @@ pub(crate) struct Dial {
     /// The database selection of a login that runs no exchange
     /// ([`crate::Options::database`]).
     pub(crate) setup: Option<Arc<dyn rastcp::session::ConnectionSetup>>,
+    /// The client's name for itself ([`crate::Options::application_name`]).
+    pub(crate) application: Option<Arc<dyn rastcp::session::ConnectionSetup>>,
     pub(crate) trust: crate::Trust,
     /// The client certificate of a certificate login
     /// ([`crate::Client::connect_with_certificate`]).
@@ -178,6 +180,9 @@ impl Connections {
         }
         if let Some(setup) = &self.dial.setup {
             builder = builder.setup(setup.clone());
+        }
+        if let Some(name) = &self.dial.application {
+            builder = builder.add_setup(name.clone());
         }
         builder = builder.add_setup(crate::notice::setup(Arc::default()));
         let mut tcp = builder.build().await?;

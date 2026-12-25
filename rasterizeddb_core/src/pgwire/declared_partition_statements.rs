@@ -11,7 +11,8 @@
 // What is run here names tables by their own names: a temporary table of the
 // session that has a partition's name, or the parent's, is not it.
 use super::trigger_exec::{
-    cast_of, field, literal, query_resolved as query, query_resolved_as_caller as query_as_caller, quote_ident, visible_fields,
+    cast_of, decode, each_message, field, literal, query_resolved as query, query_resolved_as_caller as query_as_caller, quote_ident,
+    visible_fields, wire_resolved_as_caller,
 };
 use super::view_statements::{open_own_block, run_resolved as run_internal, run_resolved_ddl as run_internal_ddl};
 use super::*;
@@ -21,11 +22,14 @@ use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::declared_partitions::{
     self as dp, Bound, Edge, KeyConstraint, Kind, Parent, ParentDdl, Partition, Scalar, Statement, Strategy, WrittenBound,
 };
+use crate::core::rql::exclusion;
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
 #[cfg(feature = "columnar")]
 pub(crate) mod crdb;
+mod attached;
+mod each_alone;
 pub(super) mod rollups;
 #[cfg(feature = "columnar")]
 pub(crate) mod settling;
@@ -78,7 +82,19 @@ impl Loaded {
     /// table with buckets the first key is a row's bucket, as the bounds
     /// name it.
     fn condition(&self, partition: &Partition) -> String {
-        let mut keys = self.quoted_keys();
+        self.condition_over(partition, self.quoted_keys())
+    }
+
+    /// [`Self::condition`] over `keys`, the key columns as they are written.
+    fn condition_over(&self, partition: &Partition, mut keys: Vec<String>) -> String {
+        // A row is placed by its value's bytes, so the condition compares
+        // them too (as under `COLLATE "C"`): a row the two disagreed on was
+        // taken for one to be moved, and routed back to where it was.
+        for (name, key) in self.parent.keys.iter().zip(&mut keys) {
+            if !crate::core::rql::collation::of(name, &self.schema.fields).is_binary() {
+                *key = format!("(CASE WHEN TRUE THEN {key} END)");
+            }
+        }
         if let Some(n) = self.parent.buckets() {
             keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
         }
@@ -110,6 +126,15 @@ impl Loaded {
 }
 
 async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<Loaded>, Failure> {
+    let mut loaded = load_in(database, name, state.current_tx()).await?;
+    if let Some(loaded) = &mut loaded {
+        analytics::with_made(database, state, &mut loaded.parent);
+    }
+    Ok(loaded)
+}
+
+/// [`load`] as the transaction `tx` sees it.
+async fn load_in(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<Loaded>, Failure> {
     if !database.has_table(dp::PART_TABLE) {
         return Ok(None);
     }
@@ -119,21 +144,90 @@ async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Res
     let schema = view.schema().clone();
     drop(view);
     let fields = visible_fields(&schema);
-    let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), state.current_tx())
-        .await
-        .map_err(engine)?;
-    Ok(parent.and_then(|mut parent| {
-        analytics::with_made(database, state, &mut parent);
+    let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), tx).await.map_err(engine)?;
+    Ok(parent.and_then(|parent| {
         let mut kinds = Vec::with_capacity(parent.keys.len());
         let mut casts = Vec::with_capacity(parent.keys.len());
         for key in &parent.keys {
             let column = field(&fields, key)?;
             let kind = Kind::of(column)?;
-            casts.push(cast_of(column).unwrap_or(kind.cast()));
+            casts.push(rounding_cast(column, &schema).or_else(|| cast_of(column)).unwrap_or(kind.cast()));
             kinds.push(kind);
         }
         Some(Loaded { parent, kinds, casts, schema, fields })
     }))
+}
+
+/// The cast of a key declared `numeric(p, s)`, `timestamp(p)` or `time(p)`:
+/// a row is placed by its value as the column keeps it, rounded.
+fn rounding_cast(column: &SchemaField, schema: &TableSchema) -> Option<&'static str> {
+    use crate::core::rql::type_modifier::{TextTypmod, precision_of, scale_of};
+    // One text a declared type, for as long as the server runs.
+    static CASTS: parking_lot::Mutex<std::collections::BTreeSet<&'static str>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    let cast = match (Kind::of(column)?, column.text_typmod()) {
+        (Kind::Numeric, _) => {
+            let precision = precision_of(&column.name, &schema.type_modifiers)?;
+            format!("numeric({precision},{})", scale_of(&column.name, &schema.type_modifiers))
+        }
+        (kind @ (Kind::Timestamp | Kind::TimestampTz | Kind::Time), Some(TextTypmod::Precision(p))) if p < 6 => {
+            format!("{}({p})", kind.cast())
+        }
+        _ => return None,
+    };
+    let mut casts = CASTS.lock();
+    if let Some(known) = casts.get(cast.as_str()) {
+        return Some(*known);
+    }
+    let cast: &'static str = cast.leak();
+    casts.insert(cast);
+    Some(cast)
+}
+
+/// Whether a column written with `cast` ([`rounding_cast`]) may keep another
+/// value than `text`, which only the engine then reads.
+fn may_round(cast: &str, text: &str) -> bool {
+    cast.ends_with(')') && text.contains('.')
+}
+
+/// The partitions of a table, told apart by a row's key: what a row is in
+/// where no partition is read or written by its name (`table_oids`).
+pub(super) struct ByKey {
+    loaded: Loaded,
+}
+
+/// `None` for a table whose partitions are made as its rows come: the one a
+/// new row is in may not be there yet.
+pub(super) async fn by_key(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<ByKey>, Failure> {
+    let loaded = load_in(database, name, tx).await?;
+    Ok(loaded.filter(|l| l.parent.time_unit().is_none() && !l.parent.partitions.is_empty()).map(|loaded| ByKey { loaded }))
+}
+
+impl ByKey {
+    pub(super) fn is_key(&self, column: &str) -> bool {
+        self.loaded.parent.keys.iter().any(|k| k.eq_ignore_ascii_case(column))
+    }
+
+    /// `value` of the partition that takes the row `label`.
+    pub(super) fn case(&self, label: &str, value: impl Fn(&str) -> String) -> String {
+        let mut text = "CASE".to_string();
+        for partition in &self.loaded.parent.partitions {
+            let keys = self.loaded.parent.keys.iter().map(|k| format!("{label}.{}", quote_ident(k))).collect();
+            text.push_str(&format!(" WHEN {} THEN {}", self.loaded.condition_over(partition, keys), value(&partition.name)));
+        }
+        text.push_str(" END");
+        text
+    }
+}
+
+/// Whether the query `stmt` reads more than one partition of the table
+/// `name`, by what its `WHERE` says when that table is all it reads.
+pub(super) async fn reads_several(database: &Arc<Database>, stmt: &str, name: &str, tx: Option<TxId>) -> bool {
+    let Ok(Some(loaded)) = load_in(database, name, tx).await else { return false };
+    let reached = match lock_set::single_relation(stmt).filter(|s| s.name.eq_ignore_ascii_case(name)) {
+        Some(s) => loaded.parent.reachable(&constraints(&loaded, &s.conjuncts)).len(),
+        None => loaded.parent.partitions.len(),
+    };
+    reached > 1
 }
 
 /// What is committed now, with the session's own: the catalogue under a lock
@@ -189,16 +283,24 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
 
 /// Whether `stmt` is an `UPDATE` or `DELETE` of a partitioned table that
 /// reads a relation besides the rows it writes (a subquery's, a `FROM` or
-/// `USING` table, the parent again): run a partition at a time, all of it
+/// `USING` table, the parent again), or a `WITH` with such a write beside
+/// its others: run a partition at a time, all of it
 /// has to read as of one moment, before any partition was written.
 pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
     let written = &stmt[after_with(stmt)..];
     let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(written.trim_start(), word);
-    if !database.has_table(dp::PART_TABLE) || !(starts("UPDATE") || starts("DELETE")) || !dp::may_name_a_parent(database, stmt).await {
+    let with = crate::core::rql::cte::has_with_clause(stmt);
+    if !database.has_table(dp::PART_TABLE)
+        || !(with || starts("UPDATE") || starts("DELETE"))
+        || !dp::may_name_a_parent(database, stmt).await
+    {
         return false;
     }
+    if with && super::trigger_exec::parts_write_a_parent(database, stmt).is_some() {
+        return true;
+    }
     let refs = lock_set::relation_references(stmt);
-    refs.len() > 1 && refs.iter().any(|r| r.mode != TableMode::AccessShare && database.declared_partitions.contains(&r.name))
+    (starts("UPDATE") || starts("DELETE")) && refs.len() > 1 && refs.iter().any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
 }
 
 /// Takes `mode` on `name`, a parent, for the statement, as every statement
@@ -223,6 +325,7 @@ where
 {
     let mut result = result;
     if own_block {
+        let _notices = crate::core::notice::hold();
         let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
         if result.is_ok()
             && let Err((code, message)) = ended
@@ -245,13 +348,7 @@ where
             stream.write_all(out).await?;
             send_command_complete(stream, &tag).await
         }
-        Err((code, message)) => {
-            if state.transaction.is_some() {
-                fail_statement(state, stream, &code, &message).await
-            } else {
-                refuse_message(&mut state.error_in_batch, stream, &code, &message).await
-            }
-        }
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
 }
 
@@ -381,6 +478,8 @@ async fn evaluate(
 fn printed(kind: Kind, value: &str) -> String {
     match kind {
         Kind::Int => value.to_string(),
+        // As PostgreSQL prints a constant of the type.
+        Kind::Numeric if value.starts_with(|c: char| c.is_ascii_digit()) && value.contains('.') => value.to_string(),
         _ => crate::auth::quote(value),
     }
 }
@@ -527,22 +626,28 @@ async fn bound_of(
 /// The unique constraint of `schema` that leaves a key column out, if
 /// any: each partition keeps its own rows unique, so a constraint is the
 /// whole table's only when the whole key is part of it (PostgreSQL's rule).
-fn unique_without_key(schema: &TableSchema, keys: &[String]) -> Option<String> {
+fn unique_without_key(schema: &TableSchema, keys: &[String]) -> Option<Failure> {
     let has = |columns: &[String]| keys.iter().all(|key| columns.iter().any(|c| c.eq_ignore_ascii_case(key)));
     if let Some(pk) = &schema.primary_key {
         let columns: Vec<String> = pk.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
         if !columns.is_empty() && !has(&columns) {
-            return Some("PRIMARY KEY".to_string());
+            return Some(unique_refusal("PRIMARY KEY", keys));
         }
     }
-    if let Some(k) = schema.unique_keys.iter().find(|k| !k.is_deleted && !has(&k.columns)) {
-        return Some(format!("unique constraint \"{}\"", k.name));
+    for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+        if k.exclusion.is_some() {
+            if let Some(why) = crate::core::database::partitioned::declared_key_refusal(keys, k, &schema.name) {
+                return Some(refuse("0A000", why));
+            }
+        } else if !has(&k.columns) {
+            return Some(unique_refusal(&format!("unique constraint \"{}\"", k.name), keys));
+        }
     }
     schema
         .fields
         .iter()
         .find(|f| !f.is_deleted && f.is_unique && !has(std::slice::from_ref(&f.name)))
-        .map(|f| format!("UNIQUE on column \"{}\"", f.name))
+        .map(|f| unique_refusal(&format!("UNIQUE on column \"{}\"", f.name), keys))
 }
 
 fn unique_refusal(what: &str, keys: &[String]) -> Failure {
@@ -677,7 +782,7 @@ where
     }
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
-        Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,
+        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
     };
     let result = Box::pin(run_statement_steps(database, state, statement)).await?;
     finish(database, state, stream, own_block, result.map(|()| tag.to_string()), &[]).await
@@ -712,12 +817,20 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if dp::generated_key(database, &name, std::slice::from_ref(key)).is_some() {
                     return Ok(Err(refuse("42P17", format!("cannot use generated column in partition key: \"{key}\" is a generated column"))));
                 }
+                // The bounds are compared by the values' bytes, which would
+                // part values that are equal under the collation.
+                if !crate::core::rql::collation::of(&column.name, &schema.fields).is_binary() {
+                    return Ok(Err(refuse(
+                        "0A000",
+                        format!("a partition key over column \"{key}\" is not supported with a case-insensitive collation yet"),
+                    )));
+                }
                 let Some(kind) = Kind::of(column) else {
                     return Ok(Err(refuse(
                         "0A000",
                         format!(
-                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, date, \
-                             timestamp, timestamptz, text or uuid column"
+                            "a column of this type cannot be a partition key here: \"{key}\" must be an integer, numeric, \
+                             double precision, date, time, timestamp, timestamptz, bytea, text or uuid column"
                         ),
                     )));
                 };
@@ -732,13 +845,17 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if strategy == Strategy::Range && !kind.ordered() && !bucketed {
                     return Ok(Err(refuse(
                         "0A000",
-                        format!("PARTITION BY RANGE needs an integer, date, timestamp or timestamptz column; \"{key}\" is {}", kind.cast()),
+                        format!(
+                            "PARTITION BY RANGE needs an integer, numeric, double precision, date, time, timestamp, timestamptz or bytea \
+                             column; \"{key}\" is {}",
+                            kind.cast()
+                        ),
                     )));
                 }
                 named.push(column.name.clone());
             }
-            if let Some(what) = unique_without_key(&schema, &named) {
-                return Ok(Err(unique_refusal(&what, &named)));
+            if let Some(refusal) = unique_without_key(&schema, &named) {
+                return Ok(Err(refusal));
             }
             if let Some(options) = &analytics {
                 // By time alone, or by `partition_by` and then time.
@@ -790,7 +907,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             );
             Ok(Ok(()))
         }
-        Statement::CreatePartition { name, parent, bound, .. } => {
+        Statement::CreatePartition { name, parent, bound, method, .. } => {
+            if let Some(Err(e)) = method.as_deref().map(crate::core::rql::lexer_ct::access_method_named) {
+                let (code, message) = e.split_once(": ").unwrap_or(("42704", e.as_str()));
+                return Ok(Err(refuse(code, message)));
+            }
             // (A partition made beside a statement: that one holds it.)
             if !state.parent_held {
                 step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
@@ -832,8 +953,12 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // and every row it is given is written into row groups.
             // Last: such a table takes no `SET DEFAULT`.
             #[cfg(feature = "columnar")]
-            if loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
+            if method.is_none() && loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
                 let sql = format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&name));
+                step!(run_plain(database, state, &sql, true).await?);
+            }
+            if let Some(method) = &method {
+                let sql = format!("ALTER TABLE {} SET ACCESS METHOD {}", quote_ident(&name), quote_ident(method));
                 step!(run_plain(database, state, &sql, true).await?);
             }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, state.current_tx()).await.map_err(engine));
@@ -857,6 +982,19 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(e) = owner_refusal(database, state, &name).await {
                 return Ok(Err(e));
             }
+            if crate::core::rql::triggers::may_have_triggers(database, &name).await {
+                let all = step!(crate::core::rql::triggers::load(database, Some(&name), state.current_tx()).await.map_err(engine));
+                if let Some(trigger) = all.iter().find(|t| t.row_level && t.has_tables()) {
+                    return Ok(Err(refuse(
+                        "0A000",
+                        format!(
+                            "trigger \"{}\" prevents table \"{name}\" from becoming a partition \
+                             (DETAIL: ROW triggers with transition tables are not supported on partitions.)",
+                            trigger.name
+                        ),
+                    )));
+                }
+            }
             // No row goes in between the count of its rows and the bound.
             if database.has_table(&name) {
                 step!(lock_parent(database, &name, TableMode::AccessExclusive).await);
@@ -864,8 +1002,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
             };
-            let theirs = visible_fields(view.schema());
-            let refusal = loaded.parent.analytics.as_ref().and_then(|o| column_only_refusal(o, view.schema(), &name));
+            let refusal = (loaded.parent.analytics.as_ref())
+                .and_then(|o| column_only_refusal(o, view.schema(), &name))
+                .or_else(|| attached::refusal(&loaded, view.schema(), &name));
             drop(view);
             if let Some(e) = refusal {
                 return Ok(Err(e));
@@ -876,20 +1015,6 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             }
             if step!(load(database, state, &name).await).is_some() {
                 return Ok(Err(refuse("0A000", "attaching a partitioned table as a partition (sub-partitioning) is not supported")));
-            }
-            let same = theirs.len() == loaded.fields.len()
-                && theirs.iter().zip(&loaded.fields).all(|(a, b)| {
-                    a.name.eq_ignore_ascii_case(&b.name) && a.db_type == b.db_type && a.without_time_zone == b.without_time_zone
-                });
-            if !same {
-                return Ok(Err(refuse(
-                    "42804",
-                    format!(
-                        "table \"{name}\" must have the same columns as \"{}\", in the same order and of the same types, \
-                         to be attached",
-                        loaded.parent.name
-                    ),
-                )));
             }
             let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
             step!(admit(database, state, &loaded, &name, &bound, &text).await?);
@@ -912,7 +1037,20 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             // Its identity columns are the parent's from now on, as in
             // PostgreSQL; a SERIAL's own default stays.
             step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &[]).await?);
+            // The parent's keys: each partition holds its own rows to them.
+            for statement in attached::keys_to_add(database, &loaded, &name) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
+            // And its other indexes.
+            for statement in step!(attached::indexes_to_add(database, state, &loaded, &name).await?) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
+            // The parent's foreign keys, which its rows are held to from now
+            // on: last, for one may reference another of its own rows.
+            for statement in foreign_keys_to_add(database, &loaded, &name) {
+                step!(run_plain(database, state, &statement, true).await?);
+            }
             // The files it took are in the parent now.
             #[cfg(feature = "columnar")]
             step!(crdb::after_attach(database, tx, &name, &loaded.parent.name).await.map_err(engine));
@@ -934,6 +1072,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     format!("relation \"{name}\" is not a partition of relation \"{}\"", loaded.parent.name),
                 )));
             }
+            step!(leaves_no_reference(database, state, &loaded.parent.name, &name).await?);
             // A column numbered by the parent is no identity of a table that
             // is no longer part of it (PostgreSQL's rule).
             for column in identities_from(database, &name, &loaded.schema) {
@@ -944,6 +1083,94 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             Ok(Ok(()))
         }
     }
+}
+
+/// The statements that give the table `name`, attached to the parent, the
+/// foreign keys of it that it does not have.
+fn foreign_keys_to_add(database: &Database, loaded: &Loaded, name: &str) -> Vec<String> {
+    use crate::core::rql::collation::base_of_key;
+    let wanted = &loaded.schema.foreign_keys;
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some(view) = database.schema_view(name) else { return Vec::new() };
+    let has = &view.schema().foreign_keys;
+    let list = |columns: &[String]| columns.iter().map(|c| quote_ident(&base_of_key(c))).collect::<Vec<_>>().join(", ");
+    let mut out = Vec::new();
+    for fk in wanted.iter().filter(|fk| !fk.is_deleted) {
+        if has.iter().any(|k| !k.is_deleted && k.parent_table.eq_ignore_ascii_case(&fk.parent_table) && dp::same_columns(k, fk)) {
+            continue;
+        }
+        let set = match fk.on_delete_columns.as_slice() {
+            [] => String::new(),
+            columns => format!(" ({})", list(columns)),
+        };
+        out.push(format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){} ON DELETE {}{set} ON UPDATE {}{}",
+            quote_ident(name),
+            quote_ident(&dp::own_name(&fk.name, &loaded.parent.name, name)),
+            list(&fk.columns),
+            quote_ident(&fk.parent_table),
+            list(&fk.parent_columns),
+            if fk.match_full { " MATCH FULL" } else { "" },
+            fk.on_delete.sql(),
+            fk.on_update.sql(),
+            fk.deferral.sql(),
+        ));
+    }
+    out
+}
+
+/// Whether the partition `name` may be taken out of `parent`: not while a row
+/// references one of its rows as the parent's (23503, as in PostgreSQL, also
+/// for a row of its own).
+async fn leaves_no_reference(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    parent: &str,
+    name: &str,
+) -> io::Result<Result<(), Failure>> {
+    use crate::core::rql::collation::base_of_key;
+    let keys = database.referencing_keys(parent);
+    if keys.is_empty() {
+        return Ok(Ok(()));
+    }
+    // A row that is being written found its parent here, and holds the table.
+    if let Err(e) = lock_parent(database, name, TableMode::AccessExclusive).await {
+        return Ok(Err(e));
+    }
+    for (child, fk) in keys {
+        if fk.is_deleted || child.eq_ignore_ascii_case(parent) {
+            continue;
+        }
+        let same: Vec<String> =
+            fk.columns.iter().zip(&fk.parent_columns).map(|(c, p)| format!("rdb_child.{} = rdb_gone.{}", quote_ident(c), quote_ident(p))).collect();
+        let shown: Vec<String> = fk.columns.iter().map(|c| format!("(rdb_child.{})::text", quote_ident(&base_of_key(c)))).collect();
+        let sql = format!(
+            "SELECT '(' || {} || ')' FROM {} AS rdb_child JOIN {} AS rdb_gone ON {} LIMIT 1",
+            shown.join(" || ', ' || "),
+            quote_ident(&child),
+            quote_ident(name),
+            same.join(" AND ")
+        );
+        let found = crate::core::rql::statement_snapshot::under(as_of_now(database, state), Box::pin(count(database, state, &sql))).await?;
+        match found {
+            Ok(key) if key.is_empty() => {}
+            Ok(key) => {
+                let of = if dp::onto_itself(database, &child, &fk) { parent } else { child.as_str() };
+                return Ok(Err(refuse(
+                    "23503",
+                    format!(
+                        "removing partition \"{name}\" violates foreign key constraint \"{}\": key ({})={key} is still referenced from table \"{of}\"",
+                        fk.name,
+                        fk.column_list()
+                    ),
+                )));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// `CREATE TABLE name PARTITION OF parent FOR VALUES WITH (MODULUS m,
@@ -1245,7 +1472,11 @@ where
         Some(r) => Some(r),
         // Before the catalogue guards, which hold the owner's check.
         None if state.role_rights() => {
-            privilege_statements::check(database, state, stmt).await.map(|(code, message)| (code.to_string(), message))
+            let refusal = match privilege_statements::check(database, state, stmt).await {
+                None => Box::pin(super::policy_paths::called_refusal(database, state, stmt)).await,
+                refusal => refusal,
+            };
+            refusal.map(|(code, message)| (code.to_string(), message))
         }
         None => None,
     };
@@ -1260,16 +1491,20 @@ where
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => {
-            refuse_message(&mut state.error_in_batch, stream, &code, &message).await?;
+            fail_statement(state, stream, &code, &message).await?;
             return Ok(true);
         }
     };
+    // What it says of the parent is said with its own completion: each
+    // statement it runs, the block's end too, took the notices with it.
+    let notices = crate::core::notice::hold();
     // Only now, for a role that may change the table: one that may not would
     // hold up its readers by asking.
     let result = match Box::pin(lock_with_partitions(database, state, &table)).await {
         Ok(loaded) => Box::pin(change_parent(database, state, stmt, &ddl, &table, &loaded)).await?,
         Err(failure) => Err(failure),
     };
+    drop(notices);
     finish(database, state, stream, own_block, result, &[]).await?;
     Ok(true)
 }
@@ -1392,7 +1627,7 @@ where
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
         Err((code, message)) => {
-            refuse_message(&mut state.error_in_batch, stream, &code, &message).await?;
+            fail_statement(state, stream, &code, &message).await?;
             return Ok(true);
         }
     };
@@ -1435,11 +1670,26 @@ async fn drop_parent_index_steps(
     stmt: &str,
     found: &[(Vec<String>, Loaded)],
 ) -> io::Result<Result<String, Failure>> {
+    let there = super::index_statements::stored_names(database, state).await;
     for (indexes, loaded) in found {
         for index in indexes {
+            // The partition's is named after the parent's as it was written.
+            let Some(step) = loaded.parent.recipe.iter().find(|step| dp::created_index(step).as_deref() == Some(index.as_str())) else {
+                continue;
+            };
             for partition in &loaded.parent.partitions {
-                let theirs = dp::own_name(index, &loaded.parent.name, &partition.name);
-                if let Err(e) = run_plain(database, state, &format!("DROP INDEX IF EXISTS {}", quote_ident(&theirs)), true).await? {
+                // (The second is what an older version called it where the
+                // parent's name has capitals.)
+                let theirs = [
+                    dp::created_index_as_written(&dp::retarget(step, &loaded.parent.name, &partition.name)),
+                    dp::created_index_as_written(step).map(|name| format!("{}_{name}", partition.name)),
+                ];
+                let is = |stored: &str| theirs.iter().flatten().any(|name| name == stored);
+                let is_nearly = |stored: &str| theirs.iter().flatten().any(|name| name.eq_ignore_ascii_case(stored));
+                // One that a partition has dropped is passed over in silence.
+                let stored = there.iter().find(|name| is(name.as_str())).or_else(|| there.iter().find(|name| is_nearly(name.as_str())));
+                let Some(stored) = stored else { continue };
+                if let Err(e) = run_plain(database, state, &format!("DROP INDEX IF EXISTS {}", quote_ident(stored)), true).await? {
                     return Ok(Err(e));
                 }
             }
@@ -1464,6 +1714,197 @@ async fn drop_parent_index_steps(
     Ok(Ok(if tag.is_empty() { "DROP INDEX".to_string() } else { tag }))
 }
 
+/// A key of a table that covers every row.
+struct TableKey {
+    name: String,
+    columns: Vec<String>,
+    primary: bool,
+    /// `NULLS NOT DISTINCT`, which another key over the same columns is not.
+    nulls_equal: bool,
+    /// What an exclusion constraint compares (`exclusion::rule`).
+    rule: Option<String>,
+}
+
+impl TableKey {
+    fn is_as(&self, primary: bool, columns: &[String], nulls_equal: bool, rule: Option<&str>) -> bool {
+        self.primary == primary
+            && self.rule.as_deref() == rule
+            && self.nulls_equal == nulls_equal
+            && self.columns.len() == columns.len()
+            && self.columns.iter().zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
+/// The primary key and the UNIQUE constraints of `table`.
+fn keys_of(database: &Database, table: &str) -> Vec<TableKey> {
+    use crate::core::rql::unique_key;
+    let Some(view) = database.schema_view(table) else { return Vec::new() };
+    let schema = view.schema();
+    let mut keys: Vec<TableKey> = Vec::new();
+    if let Some(key) = unique_key::primary_key_of(schema) {
+        keys.push(TableKey { name: key.name, columns: key.columns, primary: true, nulls_equal: false, rule: None });
+    }
+    let named = schema
+        .unique_keys
+        .iter()
+        .filter(|k| !k.is_deleted && !k.is_index())
+        .map(|k| (k.name.clone(), k.columns.clone(), k.nulls_equal, exclusion::rule(k)));
+    let inline = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && f.is_unique)
+        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()], false, None));
+    for (name, columns, nulls_equal, rule) in named.chain(inline) {
+        // (A primary key declared with its column is marked unique too.)
+        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns, false, rule.as_deref())));
+        if !is_primary {
+            keys.push(TableKey { name, columns, primary: false, nulls_equal, rule });
+        }
+    }
+    keys
+}
+
+/// The table and the key of `ALTER TABLE t ADD [CONSTRAINT k] PRIMARY KEY |
+/// UNIQUE (…) | EXCLUDE …`; `None` for a statement that is not that alone.
+fn added_key(stmt: &str) -> Option<(String, crate::core::rql::unique_key::UniqueKey)> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if ![b"PRIMARY KEY".as_slice(), b"UNIQUE", b"EXCLUDE"].iter().any(|word| contains_ignore_ascii_case(stmt, word)) {
+        return None;
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let [one] = actions.as_slice() else { return None };
+    let AlterAction::ConstraintClause { drop: false, description } = &one.action else { return None };
+    let (clause, _) = crate::core::rql::unique_key::strip_if_not_exists(description);
+    // (An exclusion's expressions are read as the columns that keep them.)
+    let key = match exclusion::parse(&clause, &one.table_name).ok()? {
+        Some(read) => read.key,
+        None => crate::core::rql::unique_key::parse_clause(description, &one.table_name).ok()??,
+    };
+    (!key.is_index()).then(|| (one.table_name.clone(), key))
+}
+
+/// `theirs`, the parent's `ALTER TABLE` `stmt` as `partition` is given it,
+/// with each constraint it drops named as the partition names it: one a
+/// dump restored or that was there before `ATTACH` has a name of its own.
+/// One the partition does not have is passed over; whether there is one of
+/// the name is the parent's to say.
+fn drops_their_own(database: &Database, stmt: &str, theirs: String, parent: &str, partition: &str) -> String {
+    let dropped = dp::dropped_constraints(stmt);
+    if dropped.is_empty() {
+        return theirs;
+    }
+    let (above, own) = (keys_of(database, parent), keys_of(database, partition));
+    // Its checks and its foreign keys.
+    let checks: Vec<String> = database.schema_view(partition).map_or_else(Vec::new, |view| {
+        let schema = view.schema();
+        let foreign = schema.foreign_keys.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone());
+        schema.checks.iter().filter(|c| !c.is_deleted).map(|c| c.name.clone()).chain(foreign).collect()
+    });
+    let mut out = theirs;
+    let written = dp::dropped_constraints(&out);
+    for ((name, _, _), (carried, span, if_exists)) in dropped.iter().zip(written).rev() {
+        let key = above.iter().find(|k| k.name.eq_ignore_ascii_case(name));
+        let has = |n: &str| own.iter().any(|k| k.name.eq_ignore_ascii_case(n)) || checks.iter().any(|c| c.eq_ignore_ascii_case(n));
+        let called = if has(&carried) {
+            carried
+        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns, key.nulls_equal, key.rule.as_deref()))) {
+            k.name.clone()
+        } else if key.is_none() && checks.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            name.clone()
+        } else {
+            carried
+        };
+        let condition = if if_exists { "" } else { "IF EXISTS " };
+        out.replace_range(span, &format!("{condition}{}", quote_ident(&called)));
+    }
+    out
+}
+
+/// `ALTER TABLE ONLY partition ADD CONSTRAINT … PRIMARY KEY | UNIQUE (…)`, or `EXCLUDE …`, of
+/// a key the partition already has from its parent, as a dump writes it
+/// beside the parent's: the key takes the name. `Ok(false)` for any other
+/// statement.
+pub(super) async fn restored_partition_key<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((table, key)) = added_key(stmt) else {
+        return Ok(false);
+    };
+    let Ok(Some(parent)) = dp::parent_of(database, &table, state.current_tx()).await else {
+        return Ok(false);
+    };
+    let rule = exclusion::rule(&key);
+    let same = |k: &TableKey| k.is_as(key.primary, &key.columns, key.nulls_equal, rule.as_deref());
+    let Some(held) = keys_of(database, &table).into_iter().find(|k| same(k)) else {
+        return Ok(false);
+    };
+    if !keys_of(database, &parent).iter().any(same) {
+        return Ok(false);
+    }
+    if read_only(state) {
+        fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+        return Ok(true);
+    }
+    if state.role_rights()
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    if !held.name.eq_ignore_ascii_case(&key.name) {
+        let rename =
+            format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quote_ident(&table), quote_ident(&held.name), quote_ident(&key.name));
+        if let Err((code, message)) = Box::pin(run_plain(database, state, &rename, true)).await? {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(true);
+        }
+    }
+    send_command_complete(stream, "ALTER TABLE").await?;
+    Ok(true)
+}
+
+/// `ALTER INDEX above ATTACH PARTITION own`, which a dump ends an index of
+/// a partitioned table with. A partition's indexes are its parent's here
+/// from the start, so the two are looked up and nothing is changed.
+pub(super) async fn attach_index<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    above: &str,
+    own: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let shown = crate::core::sql_scan::shown_spaces;
+    let indexes = Box::pin(crate::core::rql::catalog_model::table_index_names(database, state.current_tx())).await;
+    let table_of = |index: &str| {
+        let found = indexes.iter().find(|(_, name)| shown(name) == shown(index));
+        found.or_else(|| indexes.iter().find(|(_, name)| shown(name).eq_ignore_ascii_case(&shown(index)))).map(|(table, _)| table.clone())
+    };
+    let (Some(parent), Some(partition)) = (table_of(above), table_of(own)) else {
+        let missing = if table_of(above).is_none() { above } else { own };
+        return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", shown(missing))).await;
+    };
+    let of = match dp::parent_of(database, &partition, state.current_tx()).await {
+        Ok(of) => of,
+        Err(message) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+    };
+    if !of.is_some_and(|of| of.eq_ignore_ascii_case(&parent)) {
+        let message = format!("cannot attach index \"{}\" as a partition of index \"{}\"", shown(own), shown(above));
+        return fail_statement(state, stream, "42P17", &message).await;
+    }
+    send_command_complete(stream, "ALTER INDEX").await
+}
+
 async fn carry_ddl(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1480,15 +1921,35 @@ async fn carry_ddl(
     if alters && let Err(e) = share_counters(database, state, &parent.name, &partitions, &[]).await? {
         return Ok(Err(e));
     }
+    let key = if alters { added_key(stmt) } else { None };
+    // One statement empties them all where a foreign key names the table: a
+    // partition emptied alone would leave rows of another that reference it.
+    if truncate && !database.referencing_keys(&parent.name).is_empty() {
+        let with = match crate::core::rql::truncate::parse(stmt) {
+            Some(Ok(t)) => (if t.restart_identity { " RESTART IDENTITY" } else { "" }, if t.cascade { " CASCADE" } else { "" }),
+            _ => ("", ""),
+        };
+        let sql = format!("TRUNCATE TABLE {}{}{}", quote_ident(&parent.name), with.0, with.1);
+        return Ok(run_plain(database, state, &sql, false).await?.map(|_| "TRUNCATE TABLE".to_string()));
+    }
+    let said = crate::core::notice::kept();
     for partition in &parent.partitions {
+        // A partition that has the key keeps its own, as in PostgreSQL.
+        if let Some((_, key)) = &key
+            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns, key.nulls_equal, exclusion::rule(key).as_deref()))
+        {
+            continue;
+        }
         let theirs = if truncate {
             format!("TRUNCATE TABLE {}", quote_ident(&partition.name))
         } else {
-            dp::retarget(&dp::without_identity_options(stmt), &parent.name, &partition.name)
+            let theirs = dp::retarget(&dp::without_identity_options(stmt), &parent.name, &partition.name);
+            if alters { drops_their_own(database, stmt, theirs, &parent.name, &partition.name) } else { theirs }
         };
         if let Err(e) = run_plain(database, state, &theirs, !truncate).await? {
             return Ok(Err(e));
         }
+        crate::core::notice::forget_since(said);
     }
     if truncate {
         // The counters are the parent's, which holds no rows: restarted once
@@ -1522,8 +1983,8 @@ async fn carry_ddl(
     {
         let found = unique_without_key(view.schema(), &parent.keys);
         drop(view);
-        if let Some(what) = found {
-            return Ok(Err(unique_refusal(&what, &parent.keys)));
+        if let Some(refusal) = found {
+            return Ok(Err(refusal));
         }
     }
     // A key, an index or a JSON column added where the partitions are to
@@ -1599,16 +2060,92 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
     })
 }
 
-/// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
-/// parents first and then the other tables, the order every statement on a
-/// parent locks in: while it waits for a reader it holds nothing that reader
-/// needs. Nothing for a `DROP` that names no parent.
-pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
-    let (parents, others): (Vec<&String>, Vec<&String>) =
-        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
-    if parents.is_empty() {
-        return Ok(());
+/// Takes ACCESS EXCLUSIVE on every name a `DROP TABLE` has, the parents
+/// first and then the other tables, the order every statement on a parent
+/// locks in: while it waits for a reader it holds nothing that reader needs.
+/// The foreign keys onto the parent of a partition that goes alone go first
+/// with `cascade`, or refuse the statement.
+pub(super) async fn lock_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    if database.has_table(dp::PART_TABLE)
+        && let Err(e) = keys_onto_dropped(database, state, names, cascade).await?
+    {
+        return Ok(Err(e));
     }
+    if let Err(e) = lock_dropped_names(database, state, names).await {
+        return Ok(Err(e));
+    }
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(Ok(()));
+    }
+    // A partition made while this waited for its name has such keys too.
+    keys_onto_dropped(database, state, names, cascade).await
+}
+
+/// The foreign keys that name the parent of a partition among `names`, which
+/// goes without that parent: the rows that reference it would be left without
+/// theirs. With `cascade` the keys are dropped, as in PostgreSQL.
+async fn keys_onto_dropped(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    names: &[String],
+    cascade: bool,
+) -> io::Result<Result<(), Failure>> {
+    let listed = |table: &str| names.iter().any(|n| n.eq_ignore_ascii_case(table));
+    for name in names {
+        if dp::is_no_partition(database, name) {
+            continue;
+        }
+        let parent = match dp::parent_of(database, name, state.current_tx()).await {
+            Ok(Some(parent)) if !listed(&parent) => parent,
+            Ok(_) => continue,
+            Err(e) => return Ok(Err(engine(e))),
+        };
+        let mut dropped: Vec<(String, String)> = Vec::new();
+        loop {
+            // A partitioned table's own first: its partitions' go with it.
+            let mut keys = database.referencing_keys(&parent);
+            keys.retain(|(child, fk)| !fk.is_deleted && !listed(child));
+            let at = keys.iter().position(|(child, _)| database.declared_partitions.contains(child)).unwrap_or(0);
+            let Some((child, fk)) = keys.get(at) else { break };
+            let key = (child.clone(), fk.name.clone());
+            if !cascade || dropped.contains(&key) {
+                return Ok(Err(refuse(
+                    "2BP01",
+                    format!(
+                        "cannot drop table {name} because other objects depend on it: constraint {} on table {child} depends on \
+                         table {name} (HINT: use DROP ... CASCADE to drop the constraint too, or detach it from \"{parent}\" first)",
+                        fk.name
+                    ),
+                )));
+            }
+            crate::core::notice::push("NOTICE", "00000", format!("drop cascades to constraint {} on table {child}", fk.name));
+            let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(child), quote_ident(&fk.name));
+            let resolved = state.names_resolved;
+            let ran = Box::pin(run_internal_ddl(database, state, &sql)).await;
+            state.names_resolved = resolved;
+            if let Err(e) = ran? {
+                return Ok(Err(engine(e)));
+            }
+            dropped.push(key);
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// What belongs to a table (its owner, its place among the partitions) goes
+/// before the table does, so its name is locked before that: also in a
+/// block, and one no table has yet. A `CREATE` that was not committed was
+/// waited for only by the drop itself: the table went, and what was
+/// committed with it stayed, a partition that is listed and is not there.
+async fn lock_dropped_names(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+    let (parents, mut others): (Vec<&String>, Vec<&String>) =
+        names.iter().partition(|n| database.has_table(n) && database.declared_partitions.contains(n));
+    others.sort_unstable();
     for name in &parents {
         lock_parent(database, name, TableMode::AccessExclusive).await?;
     }
@@ -1623,6 +2160,18 @@ pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState,
     }
     for name in others {
         lock_parent(database, name, TableMode::AccessExclusive).await?;
+        // Under a snapshot from before the wait its row is not seen, and
+        // would stay.
+        if let Some(tx) = state.current_tx()
+            && database.has_table(dp::PART_TABLE)
+            && !dp::is_no_partition(database, name)
+        {
+            let now = dp::parent_of(database, name, Some(tx));
+            let now = crate::core::rql::statement_snapshot::under(as_of_now(database, state), now).await.map_err(engine)?;
+            if now.is_some() && dp::parent_of(database, name, Some(tx)).await.map_err(engine)?.is_none() {
+                return Err(refuse("40001", format!("the partition \"{name}\" was made while its DROP waited; run it again")));
+            }
+        }
     }
     Ok(())
 }
@@ -1639,7 +2188,11 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         return;
     }
     let done = match ddl {
-        TableDdl::Alter { name, rename_to: Some(to) } => dp::rename(database, name, to, tx).await,
+        TableDdl::Alter { name, rename_to: Some(to) } => match dp::rename(database, name, to, tx).await {
+            Ok(()) => dp::remade(database, to, tx).await,
+            Err(e) => Err(e),
+        },
+        TableDdl::Create { name, .. } => dp::remade(database, name, tx).await,
         _ => Ok(()),
     };
     if let Err(e) = done {
@@ -1847,7 +2400,31 @@ pub(super) enum Rewrite {
     /// Several, run in one block; the first `counted` statements' counts
     /// add up under `verb` (the rest move rows a key `UPDATE` sent to
     /// another partition, and are not the statement's own).
-    Many { statements: Vec<String>, verb: &'static str, counted: usize },
+    Many { statements: Statements, verb: &'static str, counted: usize },
+}
+
+/// The statements of a [`Rewrite::Many`].
+#[derive(Default)]
+pub(super) struct Statements {
+    texts: Vec<String>,
+    /// For an `INSERT … RETURNING`, which of its rows each one writes: they
+    /// are answered in the order they were given, whatever partition took
+    /// them. Empty for any other statement.
+    rows: Vec<Vec<u32>>,
+    /// For an `INSERT`, the partitioned table and the partitions written.
+    tables: Vec<String>,
+    /// For an `INSERT`, the partition each text writes.
+    into: Vec<String>,
+    /// What each is held to as the write of a view (`view_writes`).
+    pub(super) through: Option<std::sync::Arc<super::view_writes::Through>>,
+    /// The memory the texts were given.
+    _room: crate::core::large_memory::Growth,
+}
+
+impl From<Vec<String>> for Statements {
+    fn from(texts: Vec<String>) -> Self {
+        Statements { texts, ..Default::default() }
+    }
 }
 
 /// The constraints a statement's `WHERE` puts on the key columns, each one
@@ -1861,6 +2438,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             // Its rows were placed without the value (a table made before
             // such a key was refused): they may be in any partition.
             if loaded.generated_key(c.column.as_str()) {
+                return None;
+            }
+            // Nor does its bytes' place say where its equals are.
+            if !crate::core::rql::collation::of(&c.column, &loaded.schema.fields).is_binary() {
                 return None;
             }
             if !(kind.ordered() || c.op == "=") {
@@ -1901,6 +2482,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                         Kind::Text => to == "text",
                         Kind::Padded => matches!(to.as_str(), "text" | "bpchar"),
                         Kind::Uuid => to == "uuid",
+                        Kind::Numeric => matches!(to.as_str(), "numeric" | "decimal"),
+                        Kind::Double => to == "float8",
+                        Kind::Time => to == "time",
+                        Kind::Bytes => to == "bytea",
                     };
                     if same { read_plain(kind, &inner) } else { None }
                 }
@@ -2022,6 +2607,44 @@ fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: 
     format!("({})", branches.join(" UNION ALL "))
 }
 
+/// [`union_of`] for a statement that asks which partition a row is in: each
+/// one's rows have its `tableoid` beside them (`table_oids`).
+fn union_with_oids(
+    loaded: &Loaded,
+    partitions: &[&str],
+    alias: &str,
+    condition: Option<&str>,
+    named: Option<&[&str]>,
+) -> String {
+    use super::table_oids::{READ_NAME, READ_OID, of_table, values_of};
+    let columns = loaded
+        .fields
+        .iter()
+        .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
+        .map(|f| quote_ident(&f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let branches: Vec<String> = partitions
+        .iter()
+        .map(|p| {
+            let (oid, name) = values_of(p);
+            let mut branch = format!("SELECT {columns}, {oid} AS {READ_OID}, {name} AS {READ_NAME} FROM {}", quote_ident(p));
+            if let Some(condition) = condition {
+                branch.push_str(&format!(" AS {alias} WHERE {}", of_table(condition, (READ_OID, READ_NAME), p)));
+            }
+            branch
+        })
+        .collect();
+    format!("({})", branches.join(" UNION ALL "))
+}
+
+/// `text`, which writes the partition `partition`, with that one's
+/// `tableoid`.
+fn with_target(text: String, partition: &str) -> String {
+    use super::table_oids::{TARGET_NAME, TARGET_OID, of_table};
+    if text.contains(TARGET_OID) { of_table(&text, (TARGET_OID, TARGET_NAME), partition) } else { text }
+}
+
 /// Plans `stmt`, which may name a parent: [`rewrite_once`], and again on
 /// what it wrote while that still reads a parent (the routed `INSERT` of
 /// values that read one).
@@ -2050,12 +2673,64 @@ fn after_with(stmt: &str) -> usize {
 
 /// `WITH … INSERT INTO t … SELECT …` as `INSERT INTO t … WITH … SELECT …`,
 /// which is the same statement with its items beside the query that reads
-/// them. `None` for one whose rows are not from a query.
-fn with_in_source(stmt: &str) -> Option<String> {
+/// them. What else reads one is given them by [`with_in_queries`].
+fn with_in_source(database: &Database, stmt: &str) -> Option<String> {
     let at = after_with(stmt);
+    if at == 0 {
+        return None;
+    }
     let (with, insert) = stmt.split_at(at);
-    let query = insert_query(insert)?;
-    (at > 0).then(|| format!("{}{} {}", &insert[..query.start], with.trim(), &insert[query.start..]))
+    let Some(query) = insert_query(insert) else { return with_in_queries(database, with.trim(), insert, 0) };
+    let text = with_in_queries(database, with.trim(), insert, query.end)?;
+    Some(format!("{}{} {}", &text[..query.start], with.trim(), &text[query.start..]))
+}
+
+/// What [`with_in_source`] became, with the items each value or `RETURNING`
+/// query was given in front of the statement again, where one is run: read
+/// where it stood, the item's own query was taken for a value, and `(WITH m
+/// AS (SELECT 300 AS top) SELECT top FROM m)` became `WITH m AS 300 …`.
+fn items_in_front(rewrite: Rewrite) -> Rewrite {
+    let front = |text: String| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text);
+    match rewrite {
+        Rewrite::Unchanged => Rewrite::Unchanged,
+        Rewrite::Text(text) => Rewrite::Text(front(text)),
+        Rewrite::Many { mut statements, verb, counted } => {
+            for text in &mut statements.texts {
+                *text = front(std::mem::take(text));
+            }
+            Rewrite::Many { statements, verb, counted }
+        }
+    }
+}
+
+/// `WITH m AS (…) INSERT INTO t VALUES (1, (SELECT v FROM m))` with the items
+/// before each query of the `INSERT` from `from` on that reads one. `None`
+/// where an item is read outside a query, or may give another answer to each
+/// that reads it.
+fn with_in_queries(database: &Database, with: &str, insert: &str, from: usize) -> Option<String> {
+    let (defs, _) = crate::core::rql::cte::split_with(&format!("{with} SELECT 1")).ok()??;
+    let queries = queries_within(insert);
+    let mut readers: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in lock_set::relation_references(insert) {
+        if r.is_written() || r.span.start < from || !defs.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)) {
+            continue;
+        }
+        // The outermost, as they are in the order they open.
+        let query = queries.iter().find(|q| q.contains(&r.span.start))?;
+        if !readers.contains(query) {
+            readers.push(query.clone());
+        }
+    }
+    if !readers.is_empty() && defs.iter().any(|d| answers_anew(database, &d.body)) {
+        return None;
+    }
+    readers.sort_unstable_by_key(|q| q.start);
+    let mut text = insert.to_string();
+    for query in readers.into_iter().rev() {
+        let read = super::trigger_exec::with_before(&format!("{with} "), &insert[query.clone()]);
+        text.replace_range(query, &read);
+    }
+    Some(text)
 }
 
 /// Whether a reference to `name` at `at` reads a WITH item rather than the
@@ -2089,10 +2764,11 @@ pub(super) async fn rewrite(
         match planned {
             Rewrite::Text(next) => text = Some(next),
             Rewrite::Unchanged => break,
-            many => return Ok(Ok(many)),
+            many => return Ok(updated_with_parents_defaults(database, state, stmt, many).await),
         }
     }
-    Ok(Ok(text.map_or(Rewrite::Unchanged, Rewrite::Text)))
+    let made = text.map_or(Rewrite::Unchanged, Rewrite::Text);
+    Ok(updated_with_parents_defaults(database, state, stmt, made).await)
 }
 
 /// What a statement that reads a parent reads it as.
@@ -2183,18 +2859,18 @@ async fn rewrite_once(
         if parents.is_empty() {
             return Ok(Ok(Rewrite::Unchanged));
         }
-        let Some(planned) = tri!(plan(state, stmt, &refs, &parents)) else {
-            let target = refs.iter().find(|r| r.mode != TableMode::AccessShare).expect("an INSERT has a target");
+        let Some(planned) = tri!(plan(database, state, stmt, &refs, &parents)) else {
+            let target = refs.iter().find(|r| r.is_written()).expect("an INSERT has a target");
             let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
             if after_with(stmt) > 0 {
-                let moved = with_in_source(stmt);
+                let moved = with_in_source(database, stmt);
                 let target = moved.as_deref().and_then(|text| {
-                    lock_set::relation_references(text).into_iter().find(|r| r.mode != TableMode::AccessShare && r.name == target.name)
+                    lock_set::relation_references(text).into_iter().find(|r| r.is_written() && r.name == target.name)
                 });
                 let (Some(text), Some(target)) = (moved, target) else {
                     return Ok(Err(refuse("0A000", WRITES_FROM_INSIDE)));
                 };
-                return Box::pin(route_insert(database, state, &text, &target, loaded)).await;
+                return Ok(Box::pin(route_insert(database, state, &text, &target, loaded)).await?.map(items_in_front));
             }
             // Its source may read parents: those reads are rewritten when the
             // statements made here run.
@@ -2202,10 +2878,10 @@ async fn rewrite_once(
         };
         if let Some(before) = &before {
             if before.uses == planned.uses {
-                return Ok(Ok(planned.rewrite));
+                return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
             }
             if plans >= PLANS {
-                return Ok(Ok(planned.rewrite));
+                return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
             }
         }
         // Every relation it reads or writes, before the snapshot.
@@ -2220,6 +2896,13 @@ async fn rewrite_once(
             // Dropped as this was planned. Its name's lock comes when the one
             // who dropped it is done, and the list is without it then.
             tri!(database.lock_names(&gone, owner).await.map_err(engine));
+            // Kept, they were in the way of whoever makes the partition
+            // again, this statement itself too.
+            for (partition, mode) in gone.iter().filter(|(p, _)| !database.has_table(p)) {
+                if let Some(o) = owner {
+                    database.row_locks.table_locks().release_mode(o.owner, &database.lock_key(partition), *mode);
+                }
+            }
             if before.take().is_some() {
                 statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
             }
@@ -2229,7 +2912,7 @@ async fn rewrite_once(
         if widened {
             // The partitions made since the list the snapshot was taken by,
             // and all of that list.
-            return Ok(Ok(planned.rewrite));
+            return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
         }
         if before.is_some() {
             statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
@@ -2251,7 +2934,7 @@ async fn rewrite_once(
             }
         }
         if settled.still(database) {
-            return Ok(Ok(planned.rewrite));
+            return Ok(Ok(Box::pin(each_alone::chosen(database, state, planned)).await));
         }
         before = Some(planned);
     }
@@ -2278,19 +2961,33 @@ struct Planned {
     rewrite: Rewrite,
     /// The partitions it reads and writes, in name order.
     uses: Vec<(String, TableMode)>,
+    /// The same read, a partition at a time, where it can be one
+    /// (`each_alone::text`).
+    alone: Option<(String, String)>,
 }
 
 /// `stmt` for the partitions `parents` have; `None` for an `INSERT` into
 /// one, which is routed ([`route_insert`]).
-fn plan(state: &SessionState, stmt: &str, refs: &[lock_set::RelationRef], parents: &[Loaded]) -> Result<Option<Planned>, Failure> {
+fn plan(
+    database: &Database,
+    state: &SessionState,
+    stmt: &str,
+    refs: &[lock_set::RelationRef],
+    parents: &[Loaded],
+) -> Result<Option<Planned>, Failure> {
     let mut uses: Vec<(String, TableMode)> = Vec::new();
-    let rewrite = plan_into(state, stmt, refs, parents, &mut uses)?;
+    let rewrite = plan_into(database, state, stmt, refs, parents, &mut uses)?;
     uses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     uses.dedup();
-    Ok(rewrite.map(|rewrite| Planned { rewrite, uses }))
+    let alone = match (&rewrite, refs, parents) {
+        (Some(Rewrite::Text(_)), [_], [loaded]) => each_alone::text(database, stmt, loaded),
+        _ => None,
+    };
+    Ok(rewrite.map(|rewrite| Planned { rewrite, uses, alone }))
 }
 
 fn plan_into(
+    database: &Database,
     state: &SessionState,
     stmt: &str,
     refs: &[lock_set::RelationRef],
@@ -2314,7 +3011,7 @@ fn plan_into(
     };
     let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
     let written: Vec<&lock_set::RelationRef> =
-        refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
+        refs.iter().filter(|r| !reads_only && r.is_written() && of(&r.name).is_some()).collect();
     let target = match (written.as_slice(), verb) {
         ([], _) => None,
         ([one], Some(_)) if one.span.start >= start && !stmt[start..one.span.start].contains('(') => Some(*one),
@@ -2346,6 +3043,8 @@ fn plan_into(
             .filter_map(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)))
             .collect()
     };
+    // Whether it asks which partition a row it reads is in.
+    let asks_oids = stmt.contains(super::table_oids::READ_OID);
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in refs {
@@ -2376,10 +3075,32 @@ fn plan_into(
         let ordered_by = in_key_order(loaded, &mut reachable);
         uses.extend(reachable.iter().map(|p| (p.name.clone(), TableMode::AccessShare)));
         let own_alias = quote_ident(&r.name);
+        if asks_oids {
+            let mut read: Vec<&str> = reachable.iter().map(|p| p.name.as_str()).collect();
+            let none = read.is_empty();
+            if let Some(first) = loaded.parent.partitions.first().filter(|_| none) {
+                // No partition can hold such a row: no row of one, which has
+                // the columns.
+                uses.push((first.name.clone(), TableMode::AccessShare));
+                read.push(&first.name);
+            } else if none {
+                read.push(&loaded.parent.name);
+            }
+            let named = narrowed.and_then(|s| {
+                super::partition_aggregates::named_columns(query, &loaded.fields, &s.name, &s.name_span, s.alias.as_deref())
+            });
+            let condition = narrowed.and_then(|s| query.get(s.condition.clone()?)).map(str::trim).filter(|c| !c.is_empty());
+            let condition = if none { Some("FALSE") } else { condition };
+            let alias = narrowed.and_then(|s| s.alias.clone()).unwrap_or_else(|| own_alias.clone());
+            let union = union_with_oids(loaded, &read, &alias, condition, named.as_deref());
+            edits.push((r.span.clone(), if r.aliased { union } else { format!("{union} AS {own_alias}") }));
+            continue;
+        }
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
             [] => continue,
-            [one] => {
+            // (One whose columns are in another order is read by their names.)
+            [one] if attached::in_parents_order(database, loaded, &one.name) => {
                 if r.aliased {
                     quote_ident(&one.name)
                 } else {
@@ -2462,29 +3183,25 @@ fn plan_into(
         .iter()
         .map(|p| {
             let mut all = edits.clone();
-            let name = if keep_name {
+            let by_name = match attached::in_parents_order(database, loaded, &p.name) {
+                true => Vec::new(),
+                false => attached::returned_by_name(stmt, start, target, loaded)?,
+            };
+            // (They may say whose the columns are, where the client did not.)
+            let own = format!("{}.", quote_ident(&target.name));
+            let name = if keep_name || !target.aliased && by_name.iter().any(|(_, text)| text.starts_with(&own)) {
                 format!("{} AS {}", quote_ident(&p.name), quote_ident(&target.name))
             } else {
                 quote_ident(&p.name)
             };
             all.push((target.span.clone(), name));
-            apply(&all)
+            all.extend(by_name);
+            Ok(with_target(apply(&all), &p.name))
         })
-        .collect();
-    // Each partition's statement works the items out again, over the same
-    // rows: the same answer, unless an item asks for another each time.
-    if statements.len() > 1
-        && items.iter().any(|(_, body, _)| crate::core::rql::replicated_values::calls_volatile(&stmt[body.clone()]))
-    {
-        return Err(refuse(
-            "0A000",
-            format!(
-                "a WITH query that calls a volatile function (random(), clock_timestamp()) cannot feed an {verb} of the \
-                 partitioned table \"{}\": keep its rows in a temporary table first",
-                loaded.parent.name
-            ),
-        ));
-    }
+        .collect::<Result<_, Failure>>()?;
+    // (Each partition's statement works the items out again, over the same
+    // rows: the same answer. One that asks for another each time is worked
+    // out once before them, `work_out_once`.)
     // An `UPDATE` of the key: a row it leaves outside its partition's
     // bound moves, as PostgreSQL moves it. After every partition's update,
     // each partition's strays go through the parent (routed as an INSERT
@@ -2492,6 +3209,18 @@ fn plan_into(
     // in the one block. A partition's own rows meet its condition, so a
     // row moved in is never moved again.
     if moves_key && !statements.is_empty() {
+        // A row that moves is returned before it does.
+        let returned = crate::core::rql::join::find_keyword(stmt, "RETURNING", start);
+        if returned.is_some_and(|at| stmt[at..].contains(super::table_oids::TARGET_OID)) {
+            return Err(refuse(
+                "0A000",
+                format!(
+                    "tableoid cannot be returned by an UPDATE that may move rows of the partitioned table \"{}\" to \
+                     another partition: read it with a SELECT afterwards",
+                    loaded.parent.name
+                ),
+            ));
+        }
         let counted = statements.len();
         let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
         for p in &reachable {
@@ -2504,17 +3233,17 @@ fn plan_into(
             ));
             statements.push(format!("DELETE FROM {} WHERE {stray}", quote_ident(&p.name)));
         }
-        return Ok(Some(Rewrite::Many { statements, verb, counted }));
+        return Ok(Some(Rewrite::Many { statements: statements.into(), verb, counted }));
     }
     Ok(Some(match statements.len() {
         // No partition can hold such a row: the parent, which holds none,
         // answers with its count of zero and its RETURNING's columns.
-        0 if edits.is_empty() => Rewrite::Unchanged,
-        0 => Rewrite::Text(apply(&edits)),
+        0 if edits.is_empty() && !stmt.contains(super::table_oids::TARGET_OID) => Rewrite::Unchanged,
+        0 => Rewrite::Text(with_target(apply(&edits), &loaded.parent.name)),
         1 => Rewrite::Text(statements.remove(0)),
         _ => {
             let counted = statements.len();
-            Rewrite::Many { statements, verb, counted }
+            Rewrite::Many { statements: statements.into(), verb, counted }
         }
     }))
 }
@@ -2537,7 +3266,7 @@ fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option
 /// The bytes of the query an `INSERT … SELECT` reads its rows from: from its
 /// `SELECT` to `ON CONFLICT`, `RETURNING` or the end. `None` for any other
 /// `INSERT` (`VALUES`, a `WITH` query, a parenthesised one).
-fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
+pub(super) fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     if !kw(0, "INSERT") {
@@ -2687,14 +3416,23 @@ fn insert_shape(stmt: &str, target: &lock_set::RelationRef) -> Option<InsertShap
     Some(InsertShape { columns, list_at, source: InsertSource::Query(spans.get(at)?.start..tail), tail })
 }
 
-fn no_partition(parent: &Parent, values: &[Option<String>]) -> Failure {
-    let shown = |value: &Option<String>| value.as_ref().map_or("null".to_string(), |v| format!("'{v}'"));
+fn no_partition(loaded: &Loaded, values: &[Option<String>]) -> Failure {
+    let parent = &loaded.parent;
+    // A number is told as it prints, not as the client wrote it: `'nan'`.
+    let printed = |kind: Kind, v: &str| match kind {
+        Kind::Double => crate::core::value_codec::parse_float8(v).map(crate::core::value_codec::pg_float8_text),
+        Kind::Int => v.trim().parse::<i128>().ok().map(|n| n.to_string()),
+        _ => None,
+    };
+    let shown = |(value, kind): (&Option<String>, &Kind)| {
+        value.as_ref().map_or("null".to_string(), |v| format!("'{}'", printed(*kind, v).as_deref().unwrap_or(v)))
+    };
     let detail = match (parent.keys.as_slice(), values) {
-        ([key], [value]) => format!("partition key \"{key}\" is {}", shown(value)),
+        ([key], [value]) => format!("partition key \"{key}\" is {}", shown((value, &loaded.kinds[0]))),
         _ => format!(
             "partition key ({}) is ({})",
             parent.keys.iter().map(|k| format!("\"{k}\"")).collect::<Vec<_>>().join(", "),
-            values.iter().map(shown).collect::<Vec<_>>().join(", ")
+            values.iter().zip(&loaded.kinds).map(shown).collect::<Vec<_>>().join(", ")
         ),
     };
     refuse("23514", format!("no partition of relation \"{}\" found for row ({detail})", parent.name))
@@ -2719,6 +3457,9 @@ impl Routes {
     /// The value of the key column at `column` a field's text is; `None` when
     /// only the engine can read it.
     pub(super) fn scalar(&self, column: usize, text: &str) -> Option<Scalar> {
+        if may_round(self.loaded.casts[column], text) {
+            return None;
+        }
         compared_instant_or_plain(self.loaded.kinds[column], text)
     }
 
@@ -2737,6 +3478,16 @@ impl Routes {
 
     pub(super) fn name(&self, at: usize) -> &str {
         &self.loaded.parent.partitions[at].name
+    }
+
+    /// The place of the partition `name`.
+    pub(super) fn place(&self, name: &str) -> Option<usize> {
+        self.loaded.parent.partitions.iter().position(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The refusal of a row whose key no partition takes.
+    pub(super) fn no_partition(&self, key: &[Option<String>]) -> Failure {
+        no_partition(&self.loaded, key)
     }
 
     /// Whether a row with no partition gets one made.
@@ -2760,6 +3511,187 @@ fn compared_instant_or_plain(kind: Kind, text: &str) -> Option<Scalar> {
     }
 }
 
+/// The columns whose default in `partition` is another than the parent's,
+/// each with the parent's as an expression: a statement on the parent takes
+/// those. (An identity column's is the parent's in every partition.)
+async fn parents_defaults(
+    database: &Arc<Database>,
+    state: &SessionState,
+    loaded: &Loaded,
+    partition: &str,
+) -> Result<Vec<(String, String)>, Failure> {
+    let ours = &loaded.schema.defaults;
+    let mut found = Vec::new();
+    {
+        let Some(view) = database.schema_view(partition) else { return Ok(Vec::new()) };
+        let theirs = &view.schema().defaults;
+        if ours == theirs {
+            return Ok(Vec::new());
+        }
+        for column in loaded.fields.iter().filter(|f| !loaded.generated_key(&f.name)) {
+            let of = |d: &&crate::core::rql::column_default::ColumnDefault| !d.is_deleted && d.column.eq_ignore_ascii_case(&column.name);
+            let (our, their) = (ours.iter().find(of), theirs.iter().find(of));
+            let identity = [our, their].into_iter().flatten().any(|d| d.identity.is_some());
+            if !identity && our.map(|d| &d.expression) != their.map(|d| &d.expression) {
+                found.push((column.name.clone(), our.cloned()));
+            }
+        }
+    }
+    let tx = state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+    let mut out = Vec::with_capacity(found.len());
+    for (column, default) in found {
+        let Some(d) = default else {
+            out.push((column, "NULL".to_string()));
+            continue;
+        };
+        // A default that reads a table reads it as the role that writes.
+        if crate::core::rql::table_defaults::reads(database.id, &d) {
+            crate::core::rql::table_defaults::allowed(database, &d, tx).await.map_err(engine)?;
+        }
+        let expression = d.current(database.id).map(|e| e.into_owned()).unwrap_or_else(|_| d.expression.clone());
+        out.push((column, expression));
+    }
+    Ok(out)
+}
+
+/// The `DEFAULT`s the `SET` of an `UPDATE` or an `ON CONFLICT` in `text`
+/// assigns: each one's column, and where the word is.
+fn defaults_set(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"default") {
+        return Vec::new();
+    }
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let name = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some(lock_set::word_text(text, *quoted)),
+        _ => None,
+    };
+    let Some(set) = (0..toks.len()).find(|&i| kw(i, "SET") && lock_set::depth_at(&toks, i) == 0) else {
+        return Vec::new();
+    };
+    // Where the item that starts at `from` ends: at a comma, a word that
+    // ends the list, or a bracket that closes what it is in.
+    let end_of = |from: usize| {
+        let mut i = from;
+        while i < toks.len() {
+            match &toks[i] {
+                Tok::Punct('(') => i = lock_set::past_parens(&toks, i),
+                Tok::Punct(',' | ')') => break,
+                _ if ["WHERE", "FROM", "RETURNING"].iter().any(|w| kw(i, w)) => break,
+                _ => i += 1,
+            }
+        }
+        i
+    };
+    let mut out = Vec::new();
+    let mut at = set + 1;
+    while at < toks.len() {
+        let end = end_of(at);
+        let Some(equals) = (at..end).find(|&i| toks[i] == Tok::Punct('=') && lock_set::depth_at(&toks[at..], i - at) == 0) else {
+            break;
+        };
+        if toks[at] == Tok::Punct('(') {
+            // `(a, b) = (1, DEFAULT)`, or `= ROW (…)`.
+            let names: Vec<String> = (at..equals).filter_map(name).collect();
+            let mut value = if kw(equals + 1, "ROW") { equals + 3 } else { equals + 2 };
+            for column in names {
+                let past = end_of(value);
+                if past == value + 1 && kw(value, "DEFAULT") {
+                    out.push((column, spans[value].clone()));
+                }
+                value = past + 1;
+            }
+        } else if end == equals + 2 && kw(equals + 1, "DEFAULT") {
+            // `column`, or `alias.column`.
+            let column = if toks.get(at + 1) == Some(&Tok::Punct('.')) { name(at + 2) } else { name(at) };
+            out.extend(column.map(|column| (column, spans[equals + 1].clone())));
+        }
+        if toks.get(end) != Some(&Tok::Punct(',')) {
+            break;
+        }
+        at = end + 1;
+    }
+    out
+}
+
+/// `text` with the defaults its `SET` assigns as the parent has them, where
+/// the partition's `differ` ([`parents_defaults`]).
+fn setting_parents_defaults(text: String, differ: &[(String, String)]) -> String {
+    if differ.is_empty() {
+        return text;
+    }
+    let mut out = text.clone();
+    for (column, span) in defaults_set(&text).into_iter().rev() {
+        if let Some((_, expression)) = differ.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column)) {
+            out.replace_range(span, expression);
+        }
+    }
+    out
+}
+
+/// The statements an `UPDATE` of a parent became, each with the parent's
+/// defaults where it sets one.
+async fn updated_with_parents_defaults(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    mut made: Rewrite,
+) -> Result<Rewrite, Failure> {
+    let update = &stmt[after_with(stmt)..];
+    if matches!(made, Rewrite::Unchanged)
+        || !crate::core::sql_scan::starts_with_keyword(update.trim_start(), "UPDATE")
+        || defaults_set(update).is_empty()
+    {
+        return Ok(made);
+    }
+    let target = |text: &str| lock_set::relation_references(text).into_iter().find(|r| r.is_written()).map(|r| r.name);
+    let Some(parent) = target(stmt).filter(|name| database.declared_partitions.contains(name)) else { return Ok(made) };
+    let Some(loaded) = load(database, state, &parent).await? else { return Ok(made) };
+    let texts: &mut [String] = match &mut made {
+        Rewrite::Unchanged => &mut [],
+        Rewrite::Text(text) => std::slice::from_mut(text),
+        Rewrite::Many { statements, counted, .. } => &mut statements.texts[..*counted],
+    };
+    for text in texts {
+        let Some(partition) = target(text).filter(|name| !name.eq_ignore_ascii_case(&parent)) else { continue };
+        let differ = parents_defaults(database, state, &loaded, &partition).await?;
+        let from = after_with(text);
+        let update = setting_parents_defaults(text[from..].to_string(), &differ);
+        text.replace_range(from.., &update);
+    }
+    Ok(made)
+}
+
+/// The next `count` values of the sequence `name`, in their order.
+async fn numbers_of(database: &Arc<Database>, state: &mut SessionState, name: &str, count: usize) -> io::Result<Result<Vec<String>, Failure>> {
+    let sql = format!("SELECT nextval({}) FROM generate_series(1, {count})", crate::auth::quote(&quote_ident(name)));
+    Ok(match query(database, state, &sql).await? {
+        Ok(rows) => {
+            let found: Vec<String> = rows.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
+            match found.len() == count {
+                true => Ok(found),
+                false => Err(engine(format!("the sequence \"{name}\" gave {} values of {count}", found.len()))),
+            }
+        }
+        Err(e) => Err(engine(e)),
+    })
+}
+
+/// The tuples of an `INSERT` for one partition that no statement has yet.
+struct Group {
+    name: String,
+    /// Their text, how many they are, and which rows.
+    tuples: String,
+    count: usize,
+    numbers: Vec<u32>,
+    /// The parent's defaults this partition's differ from: of the columns
+    /// the tuples leave out, and by its place in them of each other.
+    left_out: Vec<(String, String)>,
+    given: Vec<(usize, String)>,
+    /// What follows them, `ON CONFLICT` and `RETURNING`.
+    tail: String,
+}
+
 async fn route_insert(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -2771,7 +3703,6 @@ async fn route_insert(
     let Some(shape) = insert_shape(stmt, target) else {
         return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
     };
-    let key_count = parent.keys.len();
     // Each key column's default.
     let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     let defaults: Vec<Option<String>> = parent
@@ -2789,6 +3720,10 @@ async fn route_insert(
     // Each key column's place among the named columns.
     let key_at: Vec<Option<usize>> = parent.keys.iter().map(|key| named.iter().position(|c| c.eq_ignore_ascii_case(key))).collect();
 
+    // The rows of a query, as they came: each is a tuple's text once its
+    // partition is known, and they are taken apart some at a time.
+    let mut wire: Vec<u8> = Vec::new();
+    let mut wire_at = 0;
     // Each row as its tuple's pieces, the key among them or to be added.
     let mut rows: Vec<Vec<String>> = Vec::new();
     // What the tuples have of the named columns when there is no list.
@@ -2814,38 +3749,343 @@ async fn route_insert(
             // were asked before its views were put in: asked again, those
             // of the tables under a view were the role's to hold.
             let was = std::mem::replace(&mut state.partition_internal, true);
-            let ran = query_as_caller(database, state, &stmt[span.clone()], &[]).await;
+            let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
             state.partition_internal = was;
             let found = match ran? {
                 Ok(found) => found,
                 Err(e) => return Ok(Err(engine(e))),
             };
-            if found.names.len() > named.len() {
+            wire_at = each_message(&found).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum();
+            let given = decode(&found[..wire_at]).names.len();
+            if given > named.len() {
                 return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
             }
             if shape.columns.is_none() {
-                width = found.names.len();
+                width = given;
             }
-            for row in found.rows {
-                rows.push(
-                    row.iter()
-                        .zip(&named)
-                        .map(|(value, column)| routed_literal(value, field(&loaded.fields, column).and_then(cast_of)))
-                        .collect(),
-                );
-            }
+            wire = found;
         }
     }
     let from_query = matches!(shape.source, InsertSource::Query(_));
     // Each key column's place in a tuple, when the tuples carry it.
     let carried: Vec<Option<usize>> = key_at.iter().map(|at| at.filter(|at| *at < width)).collect();
+    // The key columns the tuples leave out whose one default was computed:
+    // appended to every row, in this order, and to the column list.
+    let mut appended: Vec<usize> = Vec::new();
+    // The columns a sequence numbers, when the rows go to several partitions:
+    // in the order of the rows, and not partition by partition. Each with its
+    // sequence and its place in the tuples; those with none go behind the
+    // key columns. Known once the first rows are.
+    let mut sequenced: Vec<(String, String, Option<usize>)> = Vec::new();
+    let mut overrides = false;
+    let mut first_rows = true;
+    // An analytics table's partitions with those these rows need and it did
+    // not have.
+    let mut grown: Option<Loaded> = None;
+    // The text around the tuples, for a partition's name.
+    let tail = &stmt[shape.tail..];
+    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
+    let source_at = match &shape.source {
+        InsertSource::Values { first, .. } => *first,
+        InsertSource::Defaults { at } => *at,
+        InsertSource::Query(span) => span.start,
+    };
+    let overriding = crate::core::sql_scan::contains_ignore_ascii_case(
+        &stmt[shape.columns.as_ref().map_or(shape.list_at, |(span, _)| span.end)..source_at],
+        b"overriding",
+    );
+    // (`more`: the columns put behind the tuples; `overrides`: an identity
+    // column's numbers are among them.)
+    let head = |partition: &str, more: &[String], overrides: bool| {
+        let system = if overrides { " OVERRIDING SYSTEM VALUE " } else { "" };
+        let mut text = stmt[..target.span.start].to_string();
+        text.push_str(&quote_ident(partition));
+        if keep_name {
+            text.push_str(&format!(" AS {}", quote_ident(&target.name)));
+        }
+        let listed = |names: &[String]| names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+        let rebuilt = from_query || matches!(shape.source, InsertSource::Defaults { .. });
+        match &shape.columns {
+            Some((span, names)) => {
+                text.push_str(&stmt[target.span.end..span.end - 1]);
+                for column in more {
+                    text.push_str(&format!(", {}", quote_ident(column)));
+                }
+                let _ = names;
+                text.push(')');
+                text.push_str(system);
+                text.push_str(&stmt[span.end..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+            None => {
+                text.push_str(&stmt[target.span.end..shape.list_at]);
+                if !more.is_empty() || rebuilt || overrides || !attached::in_parents_order(database, loaded, partition) {
+                    let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
+                    names.extend(more.iter().cloned());
+                    if names.is_empty() {
+                        // `DEFAULT VALUES` with nothing computed.
+                        text.push_str(&stmt[shape.list_at..source_at]);
+                        text.push_str("DEFAULT VALUES");
+                        return text;
+                    }
+                    text.push_str(&format!(" ({}) {system}", listed(&names)));
+                }
+                text.push_str(&stmt[shape.list_at..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+        }
+        text
+    };
+    let returning = crate::core::rql::lexer_ir::returning_split(stmt).is_some();
+    let mut statements = Statements { tables: vec![loaded.parent.name.clone()], ..Default::default() };
+    let mut text_bytes = 0u64;
+    let mut groups: Vec<Group> = Vec::new();
+    let mut number = 0u32;
+    let most = ROWS_PER_INSERT.min(crate::core::rql::row_pieces::piece_rows());
+    loop {
+        if from_query {
+            let mut taken = 0;
+            for (kind, message) in each_message(&wire[wire_at..]) {
+                if rows.len() >= crate::core::rql::row_pieces::piece_rows() || taken > ROUTED_BYTES {
+                    break;
+                }
+                taken += message.len();
+                if kind != b'D' {
+                    continue;
+                }
+                rows.push(
+                    super::copy::data_row_fields(message)
+                        .into_iter()
+                        .zip(&named)
+                        .map(|(value, column)| {
+                            let value = value.map(|v| String::from_utf8_lossy(v).into_owned());
+                            routed_literal(&value, field(&loaded.fields, column).and_then(cast_of))
+                        })
+                        .collect(),
+                );
+            }
+            wire_at = if taken == 0 { wire.len() } else { wire_at + taken };
+        }
+        let (keys, texts) = match key_values(database, state, loaded, &defaults, &carried, &mut rows, &mut appended).await? {
+            Ok(found) => found,
+            Err(e) => return Ok(Err(e)),
+        };
+        let known = &grown.as_ref().unwrap_or(loaded).parent;
+        if known.analytics.is_some() && keys.iter().any(|k| known.route(k).is_none()) {
+            let mut more = grown.take().unwrap_or_else(|| loaded.clone());
+            if let Err(e) = analytics::make_missing(database, state, &mut more, &keys).await? {
+                return Ok(Err(e));
+            }
+            grown = Some(more);
+        }
+        let parent = &grown.as_ref().unwrap_or(loaded).parent;
+        if std::mem::take(&mut first_rows) {
+            let one = keys.first().and_then(|k| parent.route(k)).map(|p| p.name.as_str());
+            let several = from_query && wire_at < wire.len()
+                || keys.iter().skip(1).any(|k| parent.route(k).map(|p| p.name.as_str()) != one);
+            for d in loaded.schema.defaults.iter().filter(|d| several && !d.is_deleted) {
+                let always = d.identity == Some(crate::core::rql::column_default::IdentityKind::Always);
+                let place = named[..width].iter().position(|c| c.eq_ignore_ascii_case(&d.column));
+                let left = |row: &Vec<String>| place.is_none_or(|at| row.get(at).is_some_and(|e| e.eq_ignore_ascii_case("DEFAULT")));
+                if (d.identity.is_some() && overriding)
+                    || parent.keys.iter().any(|k| k.eq_ignore_ascii_case(&d.column))
+                    || (place.is_some() && from_query)
+                    || !rows.iter().all(left)
+                {
+                    continue;
+                }
+                if let Some(sequence) = crate::core::rql::sequence::parse_nextval(&d.expression) {
+                    sequenced.push((d.column.clone(), sequence, place));
+                    overrides |= always;
+                }
+            }
+            // `OVERRIDING SYSTEM VALUE` is for every column: beside another
+            // `GENERATED ALWAYS` one that is given a value, which is refused,
+            // each partition numbers its own rows.
+            if overrides {
+                use crate::core::rql::column_default::IdentityKind;
+                let always: Vec<&String> = loaded
+                    .schema
+                    .defaults
+                    .iter()
+                    .filter(|d| !d.is_deleted && d.identity == Some(IdentityKind::Always))
+                    .map(|d| &d.column)
+                    .collect();
+                let numbered = |c: &String| sequenced.iter().any(|(s, ..)| s == c);
+                if always.iter().any(|c| !numbered(c) && named[..width].iter().any(|n| n.eq_ignore_ascii_case(c))) {
+                    sequenced.retain(|(s, ..)| !always.contains(&s));
+                    overrides = false;
+                }
+            }
+        }
+        for (_, sequence, place) in &sequenced {
+            let numbers = match numbers_of(database, state, sequence, rows.len()).await? {
+                Ok(numbers) => numbers,
+                Err(e) => return Ok(Err(e)),
+            };
+            for (row, number) in rows.iter_mut().zip(numbers) {
+                match place {
+                    Some(at) => row[*at] = number,
+                    None => row.push(number),
+                }
+            }
+        }
+        // What the tuples have behind the named columns.
+        let behind: Vec<String> = appended
+            .iter()
+            .map(|column| parent.keys[*column].clone())
+            .chain(sequenced.iter().filter(|(_, _, place)| place.is_none()).map(|(column, ..)| column.clone()))
+            .collect();
+        for (i, mut row) in rows.drain(..).enumerate() {
+            let Some(partition) = parent.route(&keys[i]) else {
+                crate::core::rql::failing_row::at_tuple(&parent.name, i);
+                return Ok(Err(no_partition(loaded, &texts[i])));
+            };
+            let at = match groups.iter().position(|g| g.name == partition.name) {
+                Some(at) => at,
+                None => {
+                    statements.tables.push(partition.name.clone());
+                    let (mut left_out, mut given) = (Vec::new(), Vec::new());
+                    let mut tail = tail.to_string();
+                    if !tail.trim().is_empty() && !attached::in_parents_order(database, loaded, &partition.name) {
+                        let mut edits = match attached::returned_by_name(stmt, 0, target, loaded) {
+                            Ok(edits) => edits,
+                            Err(e) => return Ok(Err(e)),
+                        };
+                        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+                        for (span, with) in edits.into_iter().filter(|(span, _)| span.start >= shape.tail) {
+                            tail.replace_range(span.start - shape.tail..span.end - shape.tail, &with);
+                        }
+                    }
+                    let mut tail = with_target(tail, &partition.name);
+                    match parents_defaults(database, state, loaded, &partition.name).await {
+                        Ok(differ) => {
+                            tail = setting_parents_defaults(tail, &differ);
+                            for (column, expression) in differ {
+                                match named[..width].iter().position(|c| c.eq_ignore_ascii_case(&column)) {
+                                    Some(at) => given.push((at, expression)),
+                                    None if behind.iter().any(|c| c.eq_ignore_ascii_case(&column)) => {}
+                                    None => left_out.push((column, expression)),
+                                }
+                            }
+                        }
+                        Err(e) => return Ok(Err(e)),
+                    }
+                    let name = partition.name.clone();
+                    groups.push(Group { name, tuples: String::new(), count: 0, numbers: Vec::new(), left_out, given, tail });
+                    groups.len() - 1
+                }
+            };
+            let Group { name, tuples, count, numbers, left_out, given, tail } = &mut groups[at];
+            for (at, expression) in given.iter().filter(|_| !from_query) {
+                if let Some(piece) = row.get_mut(*at).filter(|p| p.eq_ignore_ascii_case("DEFAULT")) {
+                    piece.clone_from(expression);
+                }
+            }
+            row.extend(left_out.iter().map(|(_, expression)| expression.clone()));
+            if *count > 0 {
+                tuples.push_str(", ");
+            }
+            tuples.push('(');
+            tuples.push_str(&row.join(", "));
+            tuples.push(')');
+            *count += 1;
+            if returning {
+                numbers.push(number);
+            }
+            number = number.wrapping_add(1);
+            if from_query && (*count >= most || tuples.len() >= ROUTED_BYTES) {
+                let more: Vec<String> = behind.iter().cloned().chain(left_out.iter().map(|(c, _)| c.clone())).collect();
+                let text = format!("{}{tuples} {tail}", head(name, &more, overrides));
+                text_bytes += text.len() as u64;
+                statements.texts.push(text);
+                statements.into.push(name.clone());
+                statements.rows.push(std::mem::take(numbers));
+                tuples.clear();
+                *count = 0;
+            }
+        }
+        if let Err(e) = statements._room.reach(wire.len() as u64 + text_bytes) {
+            return Ok(Err(engine(e)));
+        }
+        if !from_query || wire_at >= wire.len() {
+            break;
+        }
+    }
+    for Group { name, tuples, count, numbers, left_out, tail, .. } in groups {
+        if count == 0 {
+            continue;
+        }
+        let more: Vec<String> = appended
+            .iter()
+            .map(|column| parent.keys[*column].clone())
+            .chain(sequenced.iter().filter(|(_, _, place)| place.is_none()).map(|(column, ..)| column.clone()))
+            .chain(left_out.into_iter().map(|(column, _)| column))
+            .collect();
+        let head = head(&name, &more, overrides);
+        statements.into.push(name);
+        statements.texts.push(match head.ends_with("DEFAULT VALUES") {
+            true => format!("{head} {tail}"),
+            false => format!("{head}{tuples} {tail}"),
+        });
+        statements.rows.push(numbers);
+    }
+    if !returning {
+        statements.rows.clear();
+    }
+    // A partition's own `DROP TABLE` does not lock the parent: one of these
+    // may have gone since the rows were given their places.
+    let mut wanted: Vec<(String, TableMode)> = Vec::new();
+    for partition in &statements.into {
+        if !wanted.iter().any(|(name, _)| name == partition) {
+            wanted.push((partition.clone(), TableMode::RowExclusive));
+        }
+    }
+    if let Err(e) = database.tables_for(&wanted, crate::core::mvcc::owner::ensure()).await {
+        return Ok(Err(engine(e)));
+    }
+    if let Some((gone, _)) = wanted.iter().find(|(name, _)| !database.has_table(name)) {
+        return Ok(Err(refuse("40001", format!("the partition \"{gone}\" was dropped while a row was written to it; run it again"))));
+    }
+    Ok(Ok(match statements.texts.len() {
+        1 => Rewrite::Text(statements.texts.remove(0)),
+        counted => Rewrite::Many { statements, verb: "INSERT", counted },
+    }))
+}
+
+/// The most bytes of a query's rows taken apart at once, and of the tuples
+/// one statement writes to a partition.
+const ROUTED_BYTES: usize = 1 << 20;
+
+/// What places each of `rows`: the values of the key columns, and those as
+/// written, for a refusal's words.
+type KeyValues = (Vec<Vec<Option<Scalar>>>, Vec<Vec<Option<String>>>);
+
+/// The key values of `rows`, an `INSERT`'s tuples, which have a key column at
+/// its place in `carried`, or leave it out: it has then its one of
+/// `defaults`. A value that had to be computed is put in its row, so that
+/// the one routed is the one stored; `appended` are the key columns put
+/// behind the row for it.
+async fn key_values(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    defaults: &[Option<String>],
+    carried: &[Option<usize>],
+    rows: &mut [Vec<String>],
+    appended: &mut Vec<usize>,
+) -> io::Result<Result<KeyValues, Failure>> {
+    let parent = &loaded.parent;
+    let key_count = parent.keys.len();
+    let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     // Each row's key values, read here when a value is a plain literal,
     // else by the engine; and as written, for a refusal's words.
     let mut keys: Vec<Vec<Option<Scalar>>> = vec![vec![None; key_count]; rows.len()];
     let mut texts: Vec<Vec<Option<String>>> = vec![vec![None; key_count]; rows.len()];
-    // The key columns the tuples leave out whose one default was computed:
-    // appended to every row, in this order, and to the column list.
-    let mut appended: Vec<usize> = Vec::new();
     for column in 0..key_count {
         let kind = loaded.kinds[column];
         // The row, the expression, and whether the client wrote it (the
@@ -2867,7 +4107,7 @@ async fn route_insert(
             // out is the same default when the engine stores the row.
             match dp::plain_literal(&expression) {
                 Some(None) => {}
-                Some(Some(inner)) => match read_plain(kind, &inner) {
+                Some(Some(inner)) => match read_plain(kind, &inner).filter(|_| !may_round(loaded.casts[column], &inner)) {
                     Some(scalar) => {
                         keys[i][column] = Some(scalar);
                         texts[i][column] = Some(inner);
@@ -2925,102 +4165,12 @@ async fn route_insert(
             }
             texts[*i][column] = value;
         }
-        if pushed {
+        // (Every row leaves out the same ones.)
+        if pushed && !appended.contains(&column) {
             appended.push(column);
         }
     }
-    // An analytics table gets the partitions these rows need and it does not
-    // have.
-    let grown;
-    let parent = if parent.analytics.is_some() && keys.iter().any(|k| parent.route(k).is_none()) {
-        let mut more = loaded.clone();
-        if let Err(e) = analytics::make_missing(database, state, &mut more, &keys).await? {
-            return Ok(Err(e));
-        }
-        grown = more;
-        &grown.parent
-    } else {
-        parent
-    };
-    let mut groups: Vec<(&Partition, Vec<String>)> = Vec::new();
-    for (i, row) in rows.into_iter().enumerate() {
-        let Some(partition) = parent.route(&keys[i]) else {
-            return Ok(Err(no_partition(parent, &texts[i])));
-        };
-        let routed = format!("({})", row.join(", "));
-        match groups.iter_mut().find(|(p, _)| p.name == partition.name) {
-            Some((_, list)) => list.push(routed),
-            None => groups.push((partition, vec![routed])),
-        }
-    }
-    // The text around the tuples, for a partition's name.
-    let tail = &stmt[shape.tail..];
-    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
-    let head = |partition: &Partition| {
-        let mut text = stmt[..target.span.start].to_string();
-        text.push_str(&quote_ident(&partition.name));
-        if keep_name {
-            text.push_str(&format!(" AS {}", quote_ident(&target.name)));
-        }
-        let listed = |names: &[String]| names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
-        let source_at = match &shape.source {
-            InsertSource::Values { first, .. } => *first,
-            InsertSource::Defaults { at } => *at,
-            InsertSource::Query(span) => span.start,
-        };
-        let rebuilt = from_query || matches!(shape.source, InsertSource::Defaults { .. });
-        match &shape.columns {
-            Some((span, names)) => {
-                text.push_str(&stmt[target.span.end..span.end - 1]);
-                for column in &appended {
-                    text.push_str(&format!(", {}", quote_ident(&parent.keys[*column])));
-                }
-                let _ = names;
-                text.push(')');
-                text.push_str(&stmt[span.end..source_at]);
-                if rebuilt {
-                    text.push_str(" VALUES ");
-                }
-            }
-            None => {
-                text.push_str(&stmt[target.span.end..shape.list_at]);
-                if !appended.is_empty() || rebuilt {
-                    let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
-                    names.extend(appended.iter().map(|column| parent.keys[*column].clone()));
-                    if names.is_empty() {
-                        // `DEFAULT VALUES` with nothing computed.
-                        text.push_str(&stmt[shape.list_at..source_at]);
-                        text.push_str("DEFAULT VALUES");
-                        return text;
-                    }
-                    text.push_str(&format!(" ({}) ", listed(&names)));
-                }
-                text.push_str(&stmt[shape.list_at..source_at]);
-                if rebuilt {
-                    text.push_str(" VALUES ");
-                }
-            }
-        }
-        text
-    };
-    let mut statements = Vec::new();
-    for (partition, rows) in &groups {
-        let head = head(partition);
-        if head.ends_with("DEFAULT VALUES") {
-            statements.push(format!("{head} {tail}"));
-            continue;
-        }
-        for chunk in rows.chunks(if from_query { ROWS_PER_INSERT } else { usize::MAX }) {
-            statements.push(format!("{head}{} {tail}", chunk.join(", ")));
-        }
-    }
-    Ok(Ok(match statements.len() {
-        1 => Rewrite::Text(statements.remove(0)),
-        _ => {
-            let counted = statements.len();
-            Rewrite::Many { statements, verb: "INSERT", counted }
-        }
-    }))
+    Ok(Ok((keys, texts)))
 }
 
 /// A query's value as it is written into its column in a routed `VALUES`
@@ -3042,13 +4192,287 @@ fn whole_number(v: &str) -> bool {
     !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The parenthesised queries of `text`, each between its parentheses, in the
+/// order they open; one inside another comes after it.
+pub(super) fn queries_within(text: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::core::sql_scan::{skip_comment, skip_quoted, starts_with_keyword};
+    let bytes = text.as_bytes();
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    // For each parenthesis still open, where its query is in `found`.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || (c == b'$' && crate::core::sql_scan::dollar_tag_len(bytes, i).is_some()) {
+            i = skip_quoted(bytes, i).unwrap_or(bytes.len());
+            continue;
+        }
+        if c == b'(' {
+            let body = text[i + 1..].trim_start();
+            let query = starts_with_keyword(body, "SELECT") || starts_with_keyword(body, "WITH");
+            open.push(query.then_some(found.len()));
+            if query {
+                found.push(i + 1..i + 1);
+            }
+        } else if c == b')'
+            && let Some(Some(at)) = open.pop()
+        {
+            found[at].end = i;
+        }
+        i += 1;
+    }
+    found.retain(|q| q.end > q.start);
+    found
+}
+
+/// Whether running `query` twice may give two answers, or change what the
+/// second reads: a volatile call, a sequence moved, rows locked.
+fn answers_anew(database: &Database, query: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as holds;
+    crate::core::rql::replicated_values::calls_volatile(query)
+        || crate::core::rql::generated::moves_a_sequence(query)
+        || (holds(query, b" for ") && (holds(query, b"update") || holds(query, b"share")))
+        || (database.has_table(crate::core::rql::functions::FUNCTION_TABLE)
+            && crate::core::rql::stored_calls::calls_volatile(database.id, query))
+}
+
+/// The most rows a query worked out once is written back into its statement
+/// as. More are kept in a relation made for the statement.
+const ROWS_KEPT: usize = if cfg!(test) { 500 } else { 10_000 };
+
+/// `rows` as a query that gives them, with their names and types.
+fn as_constant_query(rows: &super::trigger_exec::Rows) -> String {
+    let casts: Vec<Option<String>> = rows
+        .types
+        .iter()
+        .map(|oid| match super::trigger_exec::cast_of_oid(*oid) {
+            Some(cast) => Some(cast.to_string()),
+            None => crate::pg_params::array_element_oid(*oid as i32)
+                .and_then(|element| super::trigger_exec::cast_of_oid(element as u32))
+                .map(|cast| format!("{cast}[]")),
+        })
+        .collect();
+    let row = |values: &[Option<String>]| -> Vec<String> {
+        values.iter().zip(&casts).map(|(value, cast)| literal(value, cast.as_deref())).collect()
+    };
+    let named = |values: Vec<String>| -> String {
+        values.iter().zip(&rows.names).map(|(v, name)| format!("{v} AS {}", quote_ident(name))).collect::<Vec<_>>().join(", ")
+    };
+    match rows.rows.as_slice() {
+        [] => format!("SELECT {} WHERE FALSE", named(row(&vec![None; rows.names.len()]))),
+        [one] => format!("SELECT {}", named(row(one))),
+        many => {
+            let places: Vec<String> = (1..=rows.names.len()).map(|n| format!("__c{n}")).collect();
+            let tuples = many.iter().map(|r| format!("({})", row(r).join(", "))).collect::<Vec<_>>().join(", ");
+            format!("SELECT {} FROM (VALUES {tuples}) AS __v({})", named(places.clone()), places.join(", "))
+        }
+    }
+}
+
+/// `rows`, which the statement of the open block goes on with, as a query that
+/// gives them. Many are kept in a relation, which `temps` then names: who
+/// calls this drops it when the statement is done.
+pub(super) async fn kept_query(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    rows: &super::trigger_exec::Rows,
+    temps: &mut Vec<String>,
+) -> Result<String, Failure> {
+    use crate::core::rql::cte;
+    if rows.rows.len() <= ROWS_KEPT || rows.names.is_empty() {
+        return Ok(as_constant_query(rows));
+    }
+    let Some(tx) = tx else {
+        return Err(engine("the rows of a subquery were kept outside a transaction".to_string()));
+    };
+    // The values, and the messages they came in.
+    let bytes = rows.rows.iter().flatten().map(|v| 32 + 2 * v.as_ref().map_or(0, String::len) as u64).sum::<u64>();
+    let mut room = crate::core::large_memory::Growth::default();
+    room.reach(bytes).map_err(engine)?;
+    let types: Vec<String> = rows
+        .types
+        .iter()
+        .map(|oid| match super::trigger_exec::cast_of_oid(*oid) {
+            Some("bpchar") => "text".to_string(),
+            Some(cast) => cast.to_string(),
+            None => crate::pg_params::array_element_oid(*oid as i32)
+                .and_then(|element| super::trigger_exec::cast_of_oid(element as u32))
+                .map_or_else(|| "text".to_string(), |cast| format!("{cast}[]")),
+        })
+        .collect();
+    let places: Vec<String> = (1..=rows.names.len()).map(|n| format!("__c{n}")).collect();
+    let columns: Vec<String> = places.iter().zip(&types).map(|(place, of)| format!("{place} {of}")).collect();
+    let temp = cte::temp_name_for("kept", &rows.names.join(","), temps.len());
+    cte::create_temporary(&format!("CREATE TABLE {temp} ({})", columns.join(", ")), database, tx).await.map_err(engine)?;
+    temps.push(temp.clone());
+    let places = places.join(", ");
+    for some in rows.rows.chunks(1_000) {
+        crate::core::cancel::go_on().map_err(engine)?;
+        let tuples: Vec<String> = some
+            .iter()
+            .map(|row| format!("({})", row.iter().zip(&types).map(|(v, of)| literal(v, Some(of.as_str()))).collect::<Vec<_>>().join(", ")))
+            .collect();
+        let insert = format!("INSERT INTO {temp} ({places}) VALUES {}", tuples.join(", "));
+        crate::core::rql::executor::run_statement(&insert, database, tx).await.map_err(engine)?;
+    }
+    let named: Vec<String> = rows.names.iter().enumerate().map(|(n, name)| format!("__c{} AS {}", n + 1, quote_ident(name))).collect();
+    Ok(format!("SELECT {} FROM {temp}", named.join(", ")))
+}
+
+/// Works out once each query inside a fanned-out write that reads nothing of
+/// the row and answers anew each time it is run (`SET r = (SELECT
+/// random())`), and writes its rows in its place in every partition's
+/// statement: run by each, `r` had as many values as there are partitions.
+///
+/// The statements differ in their target's name alone, which stands before
+/// all of them: a place is told from the end. The items of a `WITH`, which
+/// stand before it and are the same in all, are worked out first.
+async fn work_out_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statements: &mut [String],
+    temps: &mut Vec<String>,
+) -> io::Result<Result<(), Failure>> {
+    let Some(first) = statements.first() else { return Ok(Ok(())) };
+    let start = if statements.len() < 2 { 0 } else { after_with(first) };
+    if statements.len() < 2
+        || !(start > 0 || crate::core::sql_scan::contains_ignore_ascii_case(first, b"select"))
+        || !answers_anew(database, first)
+    {
+        return Ok(Ok(()));
+    }
+    let first = first.clone();
+    let (written_with, write) = first.split_at(start);
+    let with = match Box::pin(items_once(database, state, written_with, &first, temps)).await? {
+        Ok(None) => written_with.to_string(),
+        Ok(Some(with)) => {
+            for statement in statements.iter_mut() {
+                let Some(rest) = statement.strip_prefix(written_with) else {
+                    return Ok(Err(refuse("0A000", "a WITH query of this write of a partitioned table cannot be worked out once")));
+                };
+                *statement = format!("{with}{rest}");
+            }
+            with
+        }
+        Err(e) => return Ok(Err(e)),
+    };
+    let with = with.as_str();
+    let queries = queries_within(write);
+    // With the row's columns that a query names bare told from its own.
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, write);
+    let read = qualified.as_deref().unwrap_or(write);
+    let read_queries = queries_within(read);
+    if read_queries.len() != queries.len() {
+        return Ok(Ok(()));
+    }
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (query, as_read) in queries.iter().zip(&read_queries) {
+        if edits.last().is_some_and(|(done, _)| query.start < done.end) {
+            continue;
+        }
+        let body = &write[query.clone()];
+        if !answers_anew(database, body) || crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+            continue;
+        }
+        let sql = if with.is_empty() { body.trim().to_string() } else { format!("{with} SELECT * FROM ({body}) AS __q") };
+        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+            Ok(kept) => edits.push((query.clone(), kept)),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Ok(()));
+    }
+    let tail = write.len() - edits[0].0.start;
+    for statement in statements.iter_mut() {
+        if statement.len() < tail || statement.as_bytes()[statement.len() - tail..] != write.as_bytes()[write.len() - tail..] {
+            return Ok(Err(refuse("0A000", "a subquery of this write of a partitioned table cannot be worked out once")));
+        }
+        let mut text = statement[..statement.len() - tail].to_string();
+        let mut at = edits[0].0.start;
+        for (range, constant) in &edits {
+            text.push_str(&write[at..range.start]);
+            text.push_str(constant);
+            at = range.end;
+        }
+        text.push_str(&write[at..]);
+        *statement = text;
+    }
+    Ok(Ok(()))
+}
+
+/// The rows of `sql`, a part of a fanned-out write, as [`kept_query`] has them.
+async fn rows_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    temps: &mut Vec<String>,
+) -> io::Result<Result<String, Failure>> {
+    let was = std::mem::replace(&mut state.partition_internal, true);
+    let ran = query_as_caller(database, state, sql, &[]).await;
+    state.partition_internal = was;
+    Ok(match ran? {
+        Ok(rows) => kept_query(database, state.current_tx(), &rows, temps).await,
+        Err(message) => Err(match state.statement_sqlstate.clone() {
+            Some(code) if code != "XX000" && state.statement_failed => (code, message),
+            _ => engine(message),
+        }),
+    })
+}
+
+/// `with`, the `WITH` that `first` begins with, whose items that answer anew
+/// each time they are run have been run and stand as their rows; `None` when
+/// it has none. Run by each partition's statement, `random()` gave each its
+/// own rows, and a `FOR UPDATE SKIP LOCKED` took others for the second one
+/// where the first had changed what it asks for.
+async fn items_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    with: &str,
+    first: &str,
+    temps: &mut Vec<String>,
+) -> io::Result<Result<Option<String>, Failure>> {
+    if with.is_empty() || !answers_anew(database, with) {
+        return Ok(Ok(None));
+    }
+    let Ok(Some((defs, _))) = crate::core::rql::cte::split_with(first) else { return Ok(Ok(None)) };
+    let items = with_items(first);
+    if items.len() != defs.len() {
+        return Ok(Err(refuse("0A000", "a WITH query of this write of a partitioned table cannot be worked out once")));
+    }
+    let mut out = String::with_capacity(with.len());
+    let mut copied = 0;
+    for ((_, body, _), def) in items.into_iter().zip(&defs) {
+        if !answers_anew(database, &with[body.clone()]) {
+            continue;
+        }
+        out.push_str(&with[copied..body.start]);
+        copied = body.end;
+        // With those before it, which it may read.
+        let sql = format!("{out}{}) SELECT * FROM {}", &with[body.clone()], crate::core::rql::cte::written_name(&def.name));
+        match Box::pin(rows_once(database, state, &sql, temps)).await? {
+            Ok(kept) => out.push_str(&kept),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if copied == 0 {
+        return Ok(Ok(None));
+    }
+    out.push_str(&with[copied..]);
+    Ok(Ok(Some(out)))
+}
+
 /// Runs the statements of a [`Rewrite::Many`] in one block and answers as
 /// the one statement they stand for: one description, every row, one count.
 pub(super) async fn run_many<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
-    statements: Vec<String>,
+    statements: Statements,
     verb: &'static str,
     counted: usize,
     result_formats: &[i16],
@@ -3059,16 +4483,192 @@ where
 {
     let own_block = match begin_own(database, state).await? {
         Ok(own) => own,
-        Err((code, message)) => return refuse_message(&mut state.error_in_batch, stream, &code, &message).await,
+        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
     };
     if own_block && let Some(tx) = state.current_tx() {
         crate::core::rql::statement_snapshot::hand_over(&database.transactions, tx);
     }
+    // (An INSERT's rows are worked out before they are routed.)
+    let mut statements = statements;
+    let mut temps: Vec<String> = Vec::new();
+    if verb != "INSERT"
+        && let Err(failure) = Box::pin(work_out_once(database, state, &mut statements.texts[..counted], &mut temps)).await?
+    {
+        drop_kept(database, state.current_tx(), &temps).await;
+        return finish(database, state, stream, own_block, Err(failure), &[]).await;
+    }
+    // The triggers and the foreign keys' actions of all of them, once each has
+    // written its rows, and those that move to another partition are there:
+    // what references one finds it nowhere before.
+    let each: analytics::Boxed<'_, io::Result<Ran>> = if verb != "INSERT" && statements.texts.len() > 1 {
+        let (statements, state) = (&statements, &mut *state);
+        Box::pin(async move {
+            let whole = super::trigger_exec::OverPartitions::new();
+            let part = run_each(database, &mut *state, statements, verb, counted, result_formats, omit_description);
+            let mut ran = whole.within(part).await?;
+            if ran.result.is_ok() {
+                ran.result = whole.end(database, state).await?;
+            }
+            Ok(ran)
+        })
+    } else {
+        run_each(database, state, &statements, verb, counted, result_formats, omit_description)
+    };
+    use crate::core::rql::executor;
+    let mut checks = executor::ChecksLeft::default();
+    let several = statements.texts.len() > 1;
+    let mut ran = if verb == "INSERT" && several {
+        as_one_insert(database, &statements, each).await?
+    } else if several && !executor::every_check_waits() {
+        (executor::one_write_of_partitions(&mut checks, each).await?, None)
+    } else {
+        (each.await?, None)
+    };
+    if ran.0.result.is_ok() && !checks.is_empty() {
+        ran.0.result = Box::pin(ask_of_foreign_keys(database, state, &mut checks)).await?;
+    }
+    if ran.0.result.is_ok()
+        && let Some(deferred) = ran.1.filter(|d| !d.is_empty())
+        && let Some(tx) = state.current_tx()
+        && let Err(e) = crate::core::rql::executor::check_deferred_self_references_in_txn(database, deferred, tx).await
+    {
+        ran.0.result = Err(engine(e));
+    }
+    drop_kept(database, state.current_tx(), &temps).await;
+    let Ran { out, total, result } = ran.0;
+    let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
+    finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}
+
+/// Drops the relations [`kept_query`] made.
+pub(super) async fn drop_kept(database: &Arc<Database>, tx: Option<TxId>, temps: &[String]) {
+    if let Some(tx) = tx.filter(|_| !temps.is_empty()) {
+        Box::pin(crate::core::rql::cte::drop_temps(database, temps, tx)).await;
+    }
+}
+
+/// What an `UPDATE` or `DELETE` of several partitions left to its foreign
+/// keys (`executor::one_write_of_partitions`): what they ask, what they do,
+/// and the triggers of the tables they do it to.
+async fn ask_of_foreign_keys(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    checks: &mut crate::core::rql::executor::ChecksLeft,
+) -> io::Result<Result<(), Failure>> {
+    let Some(tx) = state.current_tx() else {
+        return Ok(Err(engine("a write's foreign keys were checked outside its transaction".to_string())));
+    };
+    let asked = async {
+        checks.check_children(database, tx).await?;
+        checks.check_parents(database, tx).await
+    };
+    let (asked, held) = crate::core::rql::triggers::holding(false, asked).await;
+    if let Err(e) = asked {
+        return Ok(Err(engine(e)));
+    }
+    Box::pin(super::trigger_exec::act_on_held(database, state, held)).await
+}
+
+/// What the statements of a [`Rewrite::Many`] gave: the messages for the
+/// client, and the rows counted.
+struct Ran {
+    out: Vec<u8>,
+    total: u64,
+    result: Result<(), Failure>,
+}
+
+/// Runs `each`, the statements one `INSERT` became, as the one it is: a row
+/// that would update one of another statement's is refused, a default that is
+/// one value is worked out once, and a row may name one of a later statement
+/// as its parent. The keys asked again when all are written are returned.
+async fn as_one_insert(
+    database: &Arc<Database>,
+    statements: &Statements,
+    each: analytics::Boxed<'_, io::Result<Ran>>,
+) -> io::Result<(Ran, Option<crate::core::rql::executor::DeferredSelfReferences>)> {
+    use crate::core::rql::{executor, triggers::may_have_triggers};
+    // A trigger's function may write the same tables by statements of its own.
+    let mut fires = false;
+    for table in &statements.tables {
+        fires = fires || may_have_triggers(database, table).await;
+    }
+    let each: analytics::Boxed<'_, io::Result<Ran>> = if fires {
+        each
+    } else {
+        let known = executor::InsertPieces::of(statements.tables.clone());
+        Box::pin(async move { executor::pieces_of_one_insert(known, each).await.0 })
+    };
+    if !database.may_reference_itself() {
+        return Ok((each.await?, None));
+    }
+    Ok(match executor::statement_foreign_keys_scope(each).await {
+        Ok((ran, deferred)) => (ran?, Some(deferred)),
+        Err(ran) => (ran?, None),
+    })
+}
+
+/// The statements of [`run_many`], one after the other in the session's
+/// block. Boxed with its type hidden: a statement is run from inside one.
+fn run_each<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    statements: &'a Statements,
+    verb: &'static str,
+    counted: usize,
+    result_formats: &'a [i16],
+    omit_description: bool,
+) -> analytics::Boxed<'a, io::Result<Ran>> {
+    Box::pin(run_each_of(database, state, statements, verb, counted, result_formats, omit_description))
+}
+
+async fn run_each_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statements: &Statements,
+    verb: &'static str,
+    counted: usize,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Ran> {
     let mut out = Vec::<u8>::new();
+    // The rows returned, when each has a place among them: where each is in
+    // `rows_out`, by the row's number.
+    let mut rows_out = Vec::<u8>::new();
+    let mut placed: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let mut in_order = !statements.rows.is_empty();
+    let mut room = crate::core::large_memory::Growth::default();
     let mut described = false;
     let mut total: u64 = 0;
     let mut result: Result<(), Failure> = Ok(());
-    for (at_statement, sql) in statements.iter().enumerate() {
+    let several = verb == "INSERT" && statements.texts.len() > 1;
+    state.pieces_upserted = several.then(Default::default);
+    // Where some partitions have triggers, the statements of the others know
+    // of each other here; elsewhere all do (`as_one_insert`).
+    let mut without_triggers: Vec<String> = Vec::new();
+    if several {
+        for table in &statements.tables {
+            if !crate::core::rql::triggers::may_have_triggers(database, table).await {
+                without_triggers.push(table.clone());
+            }
+        }
+    }
+    let mixed = several && without_triggers.len() < statements.tables.len();
+    // The rows an UPDATE moves have been through their triggers as they were
+    // written (`moved_rows`): none fires as they are taken on.
+    let mut told = Vec::new();
+    if verb == "UPDATE"
+        && database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
+        && let Some(first) = statements.texts.get(counted)
+        && let Some(parent) = lock_set::relation_references(first).into_iter().find(|r| r.is_written())
+    {
+        let names = dp::partition_names(database, &parent.name, state.current_tx());
+        match crate::core::rql::statement_snapshot::apart(names).await {
+            Ok(names) => told = names,
+            Err(e) => return Ok(Ran { out, total, result: Err(engine(e)) }),
+        }
+    }
+    let mut pieces = mixed.then(|| crate::core::rql::executor::InsertPieces::of(without_triggers.clone()));
+    for (at_statement, sql) in statements.texts.iter().enumerate() {
         let own_count = at_statement < counted;
         // Its time is up, or its client gone: asked here too, since a
         // partition's short statement may end before it asks.
@@ -3092,21 +4692,44 @@ where
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         state.names_resolved = true;
+        // Nor is it held to the views the client wrote through, and their
+        // owner's policies: the UPDATE of each partition was. Held to them,
+        // the copy was refused, or the row left where it was as well.
+        state.through = if own_count { statements.through.clone() } else { None };
+        let fired_before = state.triggers_suppressed.len();
+        if !own_count {
+            state.triggers_suppressed.extend(told.iter().cloned());
+        }
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
-        let ran = if !own_count {
+        let ran = if !own_count && verb == "UPDATE" {
+            // Moved as the statement left them, and no foreign key's business.
+            crate::core::rql::statement_snapshot::apart(dp::rows_that_move(sql, one)).await
+        } else if !own_count {
             // Rows are moved as the statement left them, not as it read them.
             crate::core::rql::statement_snapshot::apart(one).await
         } else if verb == "UPDATE" {
             // And until then one may stand where its new key does not belong.
             dp::rows_may_move(sql, one).await
+        } else if mixed
+            && statements.into.get(at_statement).is_some_and(|into| without_triggers.contains(into))
+            && let Some(known) = pieces.take()
+        {
+            let (ran, known) = crate::core::rql::executor::pieces_of_one_insert(known, Box::pin(one)).await;
+            pieces = Some(known);
+            ran
         } else {
             one.await
         };
         state.names_resolved = false;
+        state.through = None;
+        state.triggers_suppressed.truncate(fired_before);
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;
         (state.view_internal, state.client_text) = was_view;
+        if ran.is_err() {
+            state.pieces_upserted = None;
+        }
         ran?;
         if state.statement_failed {
             let message = state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string());
@@ -3118,6 +4741,8 @@ where
             });
             break;
         }
+        let numbers = statements.rows.get(at_statement).map_or(&[][..], Vec::as_slice);
+        let mut returned = 0;
         let bytes = sink.get_ref();
         let mut at = 0;
         while at + 5 <= bytes.len() {
@@ -3136,20 +4761,55 @@ where
                     let tag = String::from_utf8_lossy(&message[5..]);
                     total += tag.trim_end_matches('\0').rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
                 }
+                b'D' if !statements.rows.is_empty() => {
+                    let from = rows_out.len();
+                    rows_out.extend_from_slice(message);
+                    placed.push((numbers.get(returned).copied().unwrap_or(u32::MAX), from..rows_out.len()));
+                    returned += 1;
+                }
                 // An empty query's or a ready's are not this statement's.
                 b'Z' | b'I' => {}
                 _ => out.extend_from_slice(message),
             }
             at = end.max(at + 5);
         }
+        // (A row an `ON CONFLICT` skipped is not told from the others: the
+        // rows are then left partition by partition.)
+        in_order &= returned == numbers.len();
+        // Twice the rows: they are put in their order in a copy.
+        if let Err(e) = room.reach(out.len() as u64 + 2 * rows_out.len() as u64) {
+            result = Err(engine(e));
+            break;
+        }
     }
-    let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
-    finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+    state.pieces_upserted = None;
+    if in_order {
+        placed.sort_unstable_by_key(|(number, _)| *number);
+    }
+    out.reserve(rows_out.len());
+    for (_, row) in placed {
+        out.extend_from_slice(&rows_out[row]);
+    }
+    Ok(Ran { out, total, result })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_defaults_a_set_assigns() {
+        let found = |sql: &str| {
+            let set = defaults_set(sql);
+            assert!(set.iter().all(|(_, span)| sql[span.clone()].eq_ignore_ascii_case("default")), "{sql}");
+            set.into_iter().map(|(column, _)| column).collect::<Vec<_>>()
+        };
+        assert_eq!(found("UPDATE t SET a = DEFAULT, b = coalesce(b, 1), t.c = default WHERE d = 1"), ["a", "c"]);
+        assert_eq!(found("UPDATE t SET (a, b, c) = (1, DEFAULT, f(2, 3)), d = DEFAULT FROM u"), ["b", "d"]);
+        assert_eq!(found("ON CONFLICT (id) DO UPDATE SET (a, b) = ROW (DEFAULT, 2) RETURNING a"), ["a"]);
+        assert!(found("UPDATE t SET a = 'DEFAULT', b = (SELECT max(x) FROM u) WHERE c = 1").is_empty());
+        assert!(found("INSERT INTO t VALUES (DEFAULT)").is_empty());
+    }
 
     #[test]
     fn a_query_that_reads_nothing_outside_itself_is_found() {

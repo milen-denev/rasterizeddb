@@ -2,13 +2,14 @@
 //! query of an `INSERT … SELECT` into a partitioned table, `COPY`, `MERGE`,
 //! `EXPLAIN ANALYZE`, `CREATE TABLE … AS`, a materialized view, a routine's
 //! body and an `UPDATE` that moves a row to another partition. Each result
-//! is PostgreSQL 18's, but for the refusals said to be this engine's.
+//! is PostgreSQL 18's, but for the refusals said to be this engine's. So are
+//! an upsert, a `MERGE` and a write in a `WITH`.
 
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
 /// Acts as `role` (not a superuser) from now on; `None` is the superuser.
-fn act_as(s: &mut Session, role: Option<&str>) {
+pub(super) fn act_as(s: &mut Session, role: Option<&str>) {
     s.state.session_user = None;
     s.state.principal = match role {
         Some(name) => Principal { name: name.to_string(), superuser: false, authenticated: true },
@@ -18,7 +19,7 @@ fn act_as(s: &mut Session, role: Option<&str>) {
 
 /// The error of `sql`, which must fail. Bounded: a `COPY … FROM STDIN` that
 /// is not refused waits for its rows.
-async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     let ran = tokio::time::timeout(std::time::Duration::from_secs(60), send(db, s, sql)).await;
     match ran.unwrap_or_else(|_| panic!("{sql}: not refused")) {
         Ok(rows) => panic!("{sql}: expected a refusal, got {rows} rows"),
@@ -27,7 +28,7 @@ async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
 }
 
 /// The first column of every row `sql` returns, or every line it copies out.
-async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+pub(super) async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     let mut out = Vec::new();
@@ -107,39 +108,365 @@ async fn copy_gives_out_the_roles_rows_and_takes_none_in() {
     assert_eq!(column(&db, &mut s, "COPY docs (id) TO STDOUT").await.len(), 3);
 }
 
-/// PostgreSQL runs these `MERGE`s held to the policies; here they are
-/// refused, and one that reads no guarded table runs.
+/// A `MERGE` reads its source, its target and what its conditions call as the
+/// role may: a row that is hidden is not matched, one it may not write is an
+/// error, and the rows it stores are held to the policies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_is_refused_where_a_policy_holds_the_role() {
+async fn a_merge_is_held_to_the_policies_of_what_it_reads_and_writes() {
     let (db, mut s) = guarded().await;
     for sql in [
         "CREATE TABLE plain (id INT PRIMARY KEY, body TEXT)",
         "CREATE TABLE src (id INT PRIMARY KEY, body TEXT)",
         "INSERT INTO src VALUES (2, 'm'), (9, 'm')",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON plain, src TO ra",
-        "CREATE VIEW all_docs AS SELECT id, body FROM docs",
-        "GRANT SELECT ON all_docs TO ra",
         "CREATE FUNCTION n_docs() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM docs'",
     ] {
         ok(&db, &mut s, sql).await;
     }
-    let merges = [
-        "MERGE INTO docs d USING src s ON d.id = s.id WHEN MATCHED THEN UPDATE SET body = s.body",
-        "MERGE INTO plain p USING docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)",
-        "MERGE INTO plain p USING all_docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)",
-        "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED AND n_docs() > 2 THEN INSERT (id, body) VALUES (s.id, s.body)",
-    ];
     act_as(&mut s, Some("ra"));
-    for sql in merges {
-        let e = refused(&db, &mut s, sql).await;
-        assert!(e.contains("MERGE is not supported here"), "{sql}: {e}");
-    }
+    let matched = "MERGE INTO docs d USING src s ON d.id = s.id WHEN MATCHED THEN UPDATE SET body = s.body";
+    ok(&db, &mut s, matched).await;
+    ok(&db, &mut s, "MERGE INTO plain p USING docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM plain ORDER BY id").await, ["1", "3"]);
+    ok(&db, &mut s, "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED AND n_docs() > 2 THEN INSERT (id, body) VALUES (s.id, s.body)").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 2, "the function counts the role's rows");
     ok(&db, &mut s, "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (s.id, s.body)").await;
-    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 4);
     act_as(&mut s, None);
-    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 0);
-    ok(&db, &mut s, merges[0]).await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 0, "a hidden row is not matched");
+    ok(&db, &mut s, matched).await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 1, "a superuser is exempt");
+}
+
+/// `rl`, of which `ra` may read its own rows and those that say `seen`, make
+/// its own and gifts, and write its own but `locked` ones, never into `bad`.
+async fn by_command(using: &str) -> (Arc<Database>, Session) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let table = format!("CREATE TABLE rl (id INT PRIMARY KEY, who TEXT, body TEXT){using}");
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        table.as_str(),
+        "INSERT INTO rl VALUES (1, 'ra', 'a'), (2, 'rb', 'b'), (3, 'ra', 'c'), (4, 'rb', 'seen'), (5, 'ra', 'locked')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON rl TO ra",
+        "ALTER TABLE rl ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON rl FOR SELECT USING (who = current_user OR body = 'seen')",
+        "CREATE POLICY i ON rl FOR INSERT WITH CHECK (who = current_user OR body = 'gift')",
+        "CREATE POLICY u ON rl FOR UPDATE USING (who = current_user AND body <> 'locked') WITH CHECK (body <> 'bad')",
+        "CREATE POLICY d ON rl FOR DELETE USING (who = current_user AND body <> 'locked')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    (db, s)
+}
+
+/// The rows of `rl` as a superuser reads them, the session's role kept.
+async fn all_rows(db: &Arc<Database>, s: &mut Session) -> Vec<String> {
+    act_as(s, None);
+    let rows = column(db, s, "SELECT id || ' ' || who || ' ' || body FROM rl ORDER BY id").await;
+    act_as(s, Some("ra"));
+    rows
+}
+
+const NEW_ROW: &str = "new row violates row-level security policy for table \"rl\"";
+const THERE: &str = "new row violates row-level security policy (USING expression) for table \"rl\"";
+const TARGET: &str = "target row violates row-level security policy (USING expression) for table \"rl\"";
+
+async fn fails_with(db: &Arc<Database>, s: &mut Session, cases: &[(&str, &str)]) {
+    for (sql, message) in cases {
+        let e = refused(db, s, sql).await;
+        assert!(e.contains(message) && e.contains("42501"), "{sql}: {e}");
+    }
+}
+
+async fn upserts_are_held(using: &str) {
+    let (db, mut s) = by_command(using).await;
+    // The row there is not told of, and stays.
+    ok(&db, &mut s, "INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT DO NOTHING").await;
+    ok(&db, &mut s, "INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO NOTHING").await;
+    // One that names no key reads nothing: the new row need not be readable.
+    ok(&db, &mut s, "INSERT INTO rl VALUES (20, 'rb', 'gift') ON CONFLICT DO NOTHING").await;
+    let to_own = "INSERT INTO rl VALUES (1, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET";
+    assert_eq!(column(&db, &mut s, &format!("{to_own} body = EXCLUDED.body RETURNING body")).await, ["x"]);
+    let (bad, gives, shows) = (format!("{to_own} body = 'bad'"), format!("{to_own} who = 'rb'"), format!("{to_own} who = 'rb', body = 'seen'"));
+    fails_with(
+        &db,
+        &mut s,
+        &[
+            // The proposed row, conflicting or not.
+            ("INSERT INTO rl VALUES (2, 'rb', 'x') ON CONFLICT DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (9, 'rb', 'x') ON CONFLICT (id) DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (1, 'rb', 'x') ON CONFLICT (id) DO UPDATE SET body = 'y'", NEW_ROW),
+            // One the role may make and not read, where the table is read.
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT (id) DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT ON CONSTRAINT rl_pkey DO UPDATE SET body = 'q'", NEW_ROW),
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT DO NOTHING RETURNING id", NEW_ROW),
+            // The row there: another's, one it may read alone, a locked one.
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (4, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (5, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (30, 'ra', 'n'), (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z'", THERE),
+            // Said before the clause reads it: an error there tells its value.
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z' WHERE rl.body = 'nope'", THERE),
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z' WHERE rl.body::int = 1", THERE),
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = rl.body::int::text", THERE),
+            // The changed row.
+            (bad.as_str(), NEW_ROW),
+            (gives.as_str(), NEW_ROW),
+        ],
+    )
+    .await;
+    // Another's from now on, and one the role still reads.
+    ok(&db, &mut s, &shows).await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 rb seen", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked", "20 rb gift"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_is_held_to_the_policies() {
+    upserts_are_held("").await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_a_columnar_table_is_held_to_the_policies() {
+    upserts_are_held(" USING columnar").await;
+}
+
+/// A row that breaks a policy and a constraint of the table breaks the
+/// policy, which PostgreSQL asks first; in a block and out of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_asked_before_a_constraint() {
+    let (db, mut s) = by_command("").await;
+    let cases = [
+        ("INSERT INTO rl VALUES (2, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (NULL, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (40, 'ra', 'x'), (2, 'rb', 'x')", NEW_ROW),
+        ("UPDATE rl SET id = 2, body = 'bad' WHERE id = 1", NEW_ROW),
+    ];
+    fails_with(&db, &mut s, &cases).await;
+    ok(&db, &mut s, "BEGIN").await;
+    fails_with(&db, &mut s, &cases[..1]).await;
+    let e = refused(&db, &mut s, "SELECT 1").await;
+    assert!(e.contains("25P02"), "the block has failed: {e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    for (sql, code) in [
+        ("INSERT INTO rl VALUES (2, 'ra', 'x')", "23505"),
+        ("INSERT INTO rl VALUES (NULL, 'ra', 'x')", "23502"),
+        ("UPDATE rl SET id = 2 WHERE id = 1", "23505"),
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra a", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked"]);
+}
+
+/// The policies read the row the triggers and the engine make of it: what a
+/// `BEFORE` trigger changed, a default, a generated column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_is_checked_with_its_defaults_and_triggers() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE g (id INT PRIMARY KEY, who TEXT DEFAULT 'ra', n INT, twice INT GENERATED ALWAYS AS (n * 2) STORED)",
+        "GRANT SELECT, INSERT, UPDATE ON g TO ra",
+        "ALTER TABLE g ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON g USING (who = current_user AND twice < 10)",
+        "INSERT INTO g (id, n) VALUES (1, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    let upsert = "ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n";
+    ok(&db, &mut s, &format!("INSERT INTO g (id, n) VALUES (1, 3), (2, 4) {upsert}")).await;
+    let e = refused(&db, &mut s, &format!("INSERT INTO g (id, n) VALUES (1, 7) {upsert}")).await;
+    assert!(e.contains("new row violates row-level security policy for table \"g\""), "{e}");
+    refused(&db, &mut s, "INSERT INTO g (id, n) VALUES (1, 7) ON CONFLICT DO NOTHING").await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM g ORDER BY id").await, ["3", "4"]);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.who := 'ra'; RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER m BEFORE INSERT ON g FOR EACH ROW EXECUTE FUNCTION mine()").await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, &format!("INSERT INTO g VALUES (3, 'rb', 1), (1, 'rb', 2) {upsert}")).await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM g ORDER BY id").await, ["2", "4", "1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_into_a_partition_is_held_to_the_policies() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, who TEXT, body TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE pt_a PARTITION OF pt FOR VALUES FROM (0) TO (50)",
+        "CREATE TABLE pt_b PARTITION OF pt FOR VALUES FROM (50) TO (100)",
+        "INSERT INTO pt VALUES (1, 'ra', 'a'), (2, 'rb', 'b'), (60, 'rb', 'c')",
+        "GRANT SELECT, INSERT, UPDATE ON pt TO ra",
+        "ALTER TABLE pt ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON pt USING (who = current_user)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "INSERT INTO pt VALUES (1, 'ra', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body").await;
+    for sql in [
+        "INSERT INTO pt VALUES (60, 'ra', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+        "INSERT INTO pt VALUES (1, 'rb', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("violates row-level security policy"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT body FROM pt ORDER BY id").await, ["n", "b", "c"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_asks_the_policies_of_each_command() {
+    let (db, mut s) = by_command("").await;
+    let merge = |id: i32, then: &str| format!("MERGE INTO rl USING (SELECT {id} AS id) s ON rl.id = s.id {then}");
+    let own = merge(1, "WHEN MATCHED THEN UPDATE SET body = 'm1' RETURNING rl.body");
+    assert_eq!(column(&db, &mut s, &own).await, ["m1"]);
+    for then in [
+        "WHEN MATCHED THEN DO NOTHING",
+        "WHEN MATCHED AND rl.who = 'ra' THEN DELETE",
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 'x')",
+    ] {
+        ok(&db, &mut s, &merge(4, then)).await;
+    }
+    let hidden = merge(2, "WHEN MATCHED THEN UPDATE SET body = 'm' WHEN NOT MATCHED THEN DO NOTHING");
+    ok(&db, &mut s, &hidden).await;
+    let e = refused(&db, &mut s, &merge(2, "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 'x')")).await;
+    assert!(e.contains("23505"), "{e}");
+    // A row inserted is read where something is returned.
+    ok(&db, &mut s, &merge(20, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'gift')")).await;
+    let cases = [
+        (merge(4, "WHEN MATCHED THEN UPDATE SET body = 'm'"), TARGET),
+        (merge(4, "WHEN MATCHED THEN DELETE"), TARGET),
+        (merge(5, "WHEN MATCHED THEN DELETE"), TARGET),
+        (merge(3, "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET body = 'q'"), TARGET),
+        (merge(1, "WHEN MATCHED THEN UPDATE SET who = 'rb'"), NEW_ROW),
+        (merge(1, "WHEN MATCHED THEN UPDATE SET body = 'bad'"), NEW_ROW),
+        (merge(21, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'x')"), NEW_ROW),
+        (merge(21, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'gift') RETURNING rl.id"), NEW_ROW),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), *message)).collect();
+    fails_with(&db, &mut s, &cases).await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra m1", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked", "20 rb gift"]);
+    // The next locking read is held to the UPDATE policies again.
+    assert_eq!(column(&db, &mut s, "SELECT id FROM rl ORDER BY id FOR UPDATE").await, ["1", "3"]);
+    ok(&db, &mut s, &merge(3, "WHEN MATCHED THEN DELETE")).await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM rl WHERE id = 3").await, 0);
+}
+
+/// A `MERGE` after a `WITH`, one in it, and one of a table without a key ask
+/// the policies as a plain one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_with_a_with_or_without_a_key_asks_the_policies() {
+    let (db, mut s) = guarded().await;
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE mw (id INT PRIMARY KEY, who TEXT, n INT)",
+        "CREATE TABLE mu (id INT, who TEXT, n INT)",
+        "INSERT INTO mw VALUES (1, 'ra', 0), (2, 'shared', 0), (3, 'other', 0)",
+        "INSERT INTO mu VALUES (1, 'ra', 0), (2, 'shared', 0), (3, 'other', 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for t in ["mw", "mu"] {
+        for sql in [
+            format!("GRANT ALL ON {t} TO ra"),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+            format!("CREATE POLICY r ON {t} FOR SELECT USING (who IN (current_user, 'shared'))"),
+            format!("CREATE POLICY w ON {t} FOR UPDATE USING (who = current_user)"),
+            format!("CREATE POLICY d ON {t} FOR DELETE USING (who = current_user)"),
+            format!("CREATE POLICY i ON {t} FOR INSERT WITH CHECK (who = current_user)"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("ra"));
+    let after = |id: i32, then: &str| format!("WITH s AS (SELECT {id} AS id) MERGE INTO mw USING s ON mw.id = s.id {then}");
+    let unkeyed = |id: i32, then: &str| format!("MERGE INTO mu USING (SELECT {id} AS id) s ON mu.id = s.id {then}");
+    let within = |id: i32| {
+        format!("WITH m AS (MERGE INTO mw USING (SELECT {id} AS id) s ON mw.id = s.id WHEN MATCHED THEN UPDATE SET n = 7 RETURNING mw.id) SELECT * FROM m")
+    };
+    let add = "WHEN MATCHED THEN UPDATE SET n = n + 1";
+    assert_eq!(column(&db, &mut s, &after(1, "WHEN MATCHED THEN UPDATE SET n = n + 1 RETURNING mw.n")).await, ["1"]);
+    assert_eq!(column(&db, &mut s, &unkeyed(1, "WHEN MATCHED THEN UPDATE SET n = n + 1 RETURNING mu.n")).await, ["1"]);
+    let cases = [
+        (after(2, add), TARGET),
+        (after(2, "WHEN MATCHED THEN DELETE"), TARGET),
+        (after(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'other', 0)"), NEW_ROW),
+        (within(2), TARGET),
+        (unkeyed(2, add), TARGET),
+        (unkeyed(2, "WHEN MATCHED THEN DELETE"), TARGET),
+        (unkeyed(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'other', 0)"), NEW_ROW),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), message.trim_end_matches("\"rl\""))).collect();
+    fails_with(&db, &mut s, &cases).await;
+    ok(&db, &mut s, &after(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 0)")).await;
+    assert_eq!(column(&db, &mut s, &within(1)).await, ["1"]);
+    // The definition gives the rows the role may see: 1, 2 and 5.
+    let read = "WITH s AS (SELECT id FROM mw) MERGE INTO mw t USING s ON t.id = s.id \
+                WHEN MATCHED AND t.id = 1 THEN UPDATE SET n = (SELECT count(*) FROM s)::int";
+    ok(&db, &mut s, read).await;
+    // A row the role does not see is not matched, and stays.
+    ok(&db, &mut s, &unkeyed(3, "WHEN MATCHED THEN DELETE")).await;
+    ok(&db, &mut s, &unkeyed(1, "WHEN MATCHED THEN DELETE")).await;
+    act_as(&mut s, None);
+    let rows = |t: &str| format!("SELECT id || ' ' || who || ' ' || n FROM {t} ORDER BY id");
+    assert_eq!(column(&db, &mut s, &rows("mw")).await, ["1 ra 3", "2 shared 0", "3 other 0", "5 ra 0"]);
+    assert_eq!(column(&db, &mut s, &rows("mu")).await, ["2 shared 0", "3 other 0"]);
+}
+
+/// A write in a `WITH`, and one after it, is held as it is by itself.
+async fn with_writes_are_held(using: &str) {
+    let (db, mut s) = by_command(using).await;
+    for (sql, rows) in [
+        ("WITH u AS (UPDATE rl SET body = body || 'w' RETURNING id, body) SELECT id || body FROM u ORDER BY 1", vec!["1aw", "3cw"]),
+        ("WITH d AS (DELETE FROM rl WHERE id IN (2, 3, 4, 5) RETURNING *) SELECT id FROM d", vec!["3"]),
+        ("WITH i AS (INSERT INTO rl VALUES (30, 'ra', 'i'), (31, 'ra', 'j') RETURNING *) SELECT body FROM i ORDER BY id", vec!["i", "j"]),
+        ("WITH i AS (INSERT INTO rl VALUES (32, 'rb', 'gift')) SELECT 1", vec!["1"]),
+        ("WITH s AS (SELECT 34 AS id) INSERT INTO rl SELECT id, 'ra', 'k' FROM s RETURNING id", vec!["34"]),
+        ("WITH s AS (SELECT 30 AS id) UPDATE rl SET body = 'z' FROM s WHERE rl.id = s.id RETURNING rl.body", vec!["z"]),
+        ("WITH s AS (SELECT 30 AS id) DELETE FROM rl USING s WHERE rl.id = s.id RETURNING rl.id", vec!["30"]),
+        (
+            "WITH u AS (INSERT INTO rl VALUES (31, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body RETURNING *) SELECT body FROM u",
+            vec!["x"],
+        ),
+        // Two writes of the one table: the second reads what was there.
+        (
+            "WITH a AS (UPDATE rl SET body = 'a1' WHERE id = 31 RETURNING id), b AS (SELECT body FROM rl WHERE id IN (2, 31)) SELECT body FROM b",
+            vec!["x"],
+        ),
+        // An item with the name of the table is not what is written.
+        ("WITH rl AS (SELECT 34 AS id) DELETE FROM rl WHERE id = 2 RETURNING id", vec![]),
+    ] {
+        assert_eq!(column(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    fails_with(
+        &db,
+        &mut s,
+        &[
+            ("WITH u AS (UPDATE rl SET body = 'bad' WHERE id = 1) SELECT 1", NEW_ROW),
+            ("WITH u AS (UPDATE rl SET who = 'rb' WHERE id = 1) SELECT 1", NEW_ROW),
+            ("WITH i AS (INSERT INTO rl VALUES (40, 'rb', 'i')) SELECT 1", NEW_ROW),
+            ("WITH i AS (INSERT INTO rl VALUES (40, 'rb', 'gift') RETURNING id) SELECT 1", NEW_ROW),
+            ("WITH s AS (SELECT 40 AS id) INSERT INTO rl SELECT id, 'rb', 'k' FROM s", NEW_ROW),
+            ("WITH a AS (INSERT INTO rl VALUES (40, 'ra', 'k')), b AS (INSERT INTO rl VALUES (41, 'rb', 'k')) SELECT 1", NEW_ROW),
+            ("WITH u AS (INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'h') SELECT 1", THERE),
+        ],
+    )
+    .await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra aw", "2 rb b", "4 rb seen", "5 ra locked", "31 ra a1", "32 rb gift", "34 ra k"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_a_with_is_held_to_the_policies() {
+    with_writes_are_held("").await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_a_with_to_a_columnar_table_is_held_to_the_policies() {
+    with_writes_are_held(" USING columnar").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -327,6 +654,71 @@ async fn a_row_moves_between_partitions_by_its_update_policies() {
     assert_eq!(column(&db, &mut s, "SELECT id FROM ev_25").await, ["2"]);
 }
 
+/// A row that a `BEFORE INSERT` trigger of its new partition changed is asked
+/// the `UPDATE`'s policy and the view's check option as it is then: nothing
+/// is moved when it does not meet them. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_asked_again_after_the_new_partitions_trigger() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE mp (id INT, k INT, v INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE mp1 PARTITION OF mp FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE mp2 PARTITION OF mp FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO mp VALUES (1, 1, 1), (2, 2, 2)",
+        "CREATE FUNCTION mpf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.k = 15 THEN NEW.v = -5; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER mpt BEFORE INSERT ON mp2 FOR EACH ROW EXECUTE FUNCTION mpf()",
+        "CREATE VIEW mv AS SELECT * FROM mp WHERE v > 0 WITH CHECK OPTION",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let rows = "SELECT id || ':' || k || ':' || v FROM mp ORDER BY id";
+    let e = refused(&db, &mut s, "UPDATE mv SET k = 15 WHERE id = 1").await;
+    assert!(e.contains("44000") && e.contains("violates check option for view \"mv\""), "{e}");
+    assert_eq!(column(&db, &mut s, rows).await, ["1:1:1", "2:2:2"]);
+    for sql in [
+        "GRANT ALL ON mp TO ra",
+        "ALTER TABLE mp ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON mp USING (true) WITH CHECK (v > 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "UPDATE mp SET k = 15 WHERE id = 1").await;
+    assert!(e.contains("42501") && e.contains("violates row-level security policy"), "{e}");
+    assert_eq!(column(&db, &mut s, rows).await, ["1:1:1", "2:2:2"]);
+    ok(&db, &mut s, "UPDATE mp SET k = 16 WHERE id = 1").await;
+    act_as(&mut s, None);
+    // No policy holds a superuser.
+    ok(&db, &mut s, "UPDATE mp SET k = 15 WHERE id = 2").await;
+    assert_eq!(column(&db, &mut s, rows).await, ["1:16:1", "2:15:-5"]);
+}
+
+/// Rows that such a trigger itself puts into the parent are its own, held to
+/// the policies of the role it runs as and not to the `UPDATE`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_new_partitions_trigger_inserts_is_not_a_moved_row() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE mq (id INT, k INT, v INT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE mq1 PARTITION OF mq FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE mq2 PARTITION OF mq FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO mq VALUES (1, 1, 1)",
+        "CREATE FUNCTION mqf() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
+         IF NEW.k = 15 THEN INSERT INTO mq VALUES (2, 16, -1); END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER mqt BEFORE INSERT ON mq2 FOR EACH ROW EXECUTE FUNCTION mqf()",
+        "GRANT ALL ON mq TO ra",
+        "ALTER TABLE mq ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON mq USING (true) WITH CHECK (v > 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "UPDATE mq SET k = 15 WHERE id = 1").await;
+    act_as(&mut s, None);
+    let rows = "SELECT id || ':' || k || ':' || v FROM mq ORDER BY id";
+    assert_eq!(column(&db, &mut s, rows).await, ["1:15:1", "2:16:-1"]);
+}
+
 /// What the analytics job does as a superuser is not a way past a policy.
 /// These statements are this engine's own.
 #[cfg(feature = "columnar")]
@@ -484,7 +876,8 @@ async fn a_body_written_as_table_t_is_asked_for_t() {
     }
     act_as(&mut s, Some("ra"));
     let merge = "MERGE INTO plain p USING (SELECT id FROM doc_ids()) d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id) VALUES (d.id)";
-    refused(&db, &mut s, merge).await;
+    ok(&db, &mut s, merge).await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM plain ORDER BY id").await, ["1", "3"]);
     act_as(&mut s, Some("rb"));
     // The owner holds nothing on `secret`: refused as it is made, or called.
     let made = send(&db, &mut s, "CREATE FUNCTION peek() RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS 'TABLE secret'").await;
@@ -704,4 +1097,555 @@ async fn a_checked_write_to_one_partition_asks_the_parents_privilege() {
     // Nor does the parent's privilege cover what the statement itself reads.
     let e = refused(&db, &mut s, "UPDATE trg SET org = (SELECT id FROM secret) WHERE id = 1 AND at = '2026-05-01'").await;
     assert!(e.contains("permission denied for table secret"), "{e}");
+}
+
+/// A `DROP` of several functions, types or domains asks for each of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_of_several_objects_asks_for_each() {
+    let (db, mut s) = guarded().await;
+    let make = |who: &str| {
+        [
+            format!("CREATE FUNCTION f_{who}() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            format!("CREATE TYPE t_{who} AS ENUM ('a')"),
+            format!("CREATE DOMAIN d_{who} AS int"),
+        ]
+    };
+    for (role, names) in [("ra", ["a", "a2"]), ("rb", ["b", "b2"])] {
+        act_as(&mut s, None);
+        ok(&db, &mut s, &format!("GRANT CREATE ON SCHEMA public TO {role}")).await;
+        act_as(&mut s, Some(role));
+        for sql in names.iter().flat_map(|n| make(n)) {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("ra"));
+    for (kind, p, args) in [("FUNCTION", "f", "()"), ("TYPE", "t", ""), ("DOMAIN", "d", "")] {
+        for sql in [
+            format!("DROP {kind} {p}_a{args}, {p}_b{args}"),
+            format!("DROP {kind} {p}_a{args},{p}_b{args}"),
+            format!("DROP {kind} IF EXISTS {p}_a{args}, /* x */ {p}_b{args} CASCADE"),
+            format!("DROP {kind} {p}_b{args}"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501"), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("DROP {kind} {p}_a{args}, {p}_a2{args}")).await;
+    }
+    act_as(&mut s, Some("rb"));
+    for sql in ["DROP FUNCTION f_b(), f_b2()", "DROP TYPE t_b, t_b2", "DROP DOMAIN d_b, d_b2"] {
+        ok(&db, &mut s, sql).await;
+    }
+}
+
+/// A function without `SECURITY DEFINER` reads as the role that writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_defaults_function_reads_under_the_policies_of_who_writes() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE TABLE s (id INT PRIMARY KEY, who TEXT, v INT)",
+            "INSERT INTO s VALUES (1, 'wr', 10), (2, 'ot', 20), (3, 'wr', 30)",
+            "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY own_rows ON s USING (who = current_user)",
+            "CREATE FUNCTION seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM s'",
+            "CREATE FUNCTION top(k int) RETURNS int LANGUAGE sql AS 'SELECT max(v) FROM s WHERE v > k'",
+            "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT DEFAULT seen(), m INT DEFAULT top(5) + 1)",
+            "CREATE TABLE x (id INT PRIMARY KEY, team TEXT, v INT)",
+            "CREATE TABLE mem (who TEXT, team TEXT)",
+            "INSERT INTO mem VALUES ('wr', 'a'), ('ot', 'b')",
+            "INSERT INTO x VALUES (1, 'a', 0), (2, 'b', 5), (3, 'a', 7)",
+            "ALTER TABLE x ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY teams ON x USING (team IN (SELECT team FROM mem WHERE mem.who = current_user))",
+            "CREATE FUNCTION sum_x() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT sum(v) FROM x'",
+            "CREATE TABLE tx (id INT PRIMARY KEY, n BIGINT DEFAULT sum_x())",
+            "GRANT ALL ON s, t, x, tx, mem TO wr, ot",
+        ],
+        &[
+            ("wr", "INSERT INTO t (id) VALUES (1) RETURNING n, m", "2|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t (id) VALUES (2) RETURNING n, m", "1|21; INSERT 0 1"),
+            ("", "INSERT INTO t (id) VALUES (3) RETURNING n, m", "3|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t VALUES (4, DEFAULT, 1), (5, 9, DEFAULT) RETURNING n, m", "1|1; 9|21; INSERT 0 2"),
+            ("wr", "UPDATE t SET m = DEFAULT WHERE id = 5 RETURNING m", "31; UPDATE 1"),
+            ("wr", "INSERT INTO t (id) SELECT 6 RETURNING n, m", "2|31; INSERT 0 1"),
+            ("ot", "INSERT INTO t (id) VALUES (6) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING n, m", "1|31; INSERT 0 1"),
+            ("wr", "INSERT INTO tx (id) VALUES (1) RETURNING n", "7; INSERT 0 1"),
+            ("ot", "INSERT INTO tx (id) VALUES (2) RETURNING n", "5; INSERT 0 1"),
+            ("", "SELECT id, n, m FROM t ORDER BY id", "1|2|31; 2|1|21; 3|3|31; 4|1|1; 5|9|31; 6|1|31; SELECT 6"),
+        ],
+    )
+    .await;
+}
+
+
+/// A default is worked out with the settings of the session that writes,
+/// which a policy of what it reads may ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_under_a_policy_of_a_setting_asks_the_session() {
+    let made = [
+        "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+        "CREATE TABLE s (id INT PRIMARY KEY, who TEXT)",
+        "INSERT INTO s VALUES (1, 'wr'), (2, 'ot')",
+        "ALTER TABLE s ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own_rows ON s USING (who = current_setting('app.who', true))",
+        "CREATE FUNCTION seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM s'",
+        "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT DEFAULT seen())",
+        "GRANT ALL ON s, t TO wr",
+    ];
+    let cases = [
+        ("wr", "INSERT INTO t (id) VALUES (1) RETURNING n", "0; INSERT 0 1"),
+        ("wr", "SET app.who = 'ot'", "SET"),
+        ("wr", "INSERT INTO t (id) VALUES (3) RETURNING n", "1; INSERT 0 1"),
+        ("wr", "INSERT INTO t (id) SELECT 4 RETURNING n", "1; INSERT 0 1"),
+        ("wr", "UPDATE t SET n = DEFAULT WHERE id = 1 RETURNING n", "1; UPDATE 1"),
+        ("", "INSERT INTO t (id) VALUES (2) RETURNING n", "2; INSERT 0 1"),
+        ("", "SELECT id, n FROM t ORDER BY id", "1|1; 2|2; 3|1; 4|1; SELECT 4"),
+    ];
+    super::view_write_tests::check(&made, &cases).await;
+}
+
+/// What `docs`' policy reads through `teams` is the session's own to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_held_for_a_views_owner_reads_an_invokers_view_as_the_reader() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE own LOGIN PASSWORD 'pw'",
+            "CREATE ROLE ot LOGIN PASSWORD 'pw'",
+            "CREATE ROLE wr LOGIN PASSWORD 'pw'",
+            "CREATE TABLE mem (who TEXT, team TEXT)",
+            "INSERT INTO mem VALUES ('own', 'a'), ('ot', 'b'), ('wr', 'c'), ('wr', 'a')",
+            "ALTER TABLE mem ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY mine ON mem USING (who = current_user)",
+            "CREATE VIEW teams WITH (security_invoker = true) AS SELECT team FROM mem",
+            "CREATE TABLE docs (id INT PRIMARY KEY, team TEXT, v INT)",
+            "INSERT INTO docs VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 0)",
+            "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY of_team ON docs USING (team IN (SELECT team FROM teams))",
+            "GRANT CREATE ON SCHEMA public TO own",
+            "GRANT SELECT ON mem, teams TO own, ot, wr",
+            "GRANT ALL ON docs TO own, wr",
+        ],
+        &[
+            ("own", "CREATE VIEW dv AS SELECT id, team, v FROM docs", "CREATE VIEW"),
+            ("own", "GRANT ALL ON dv TO ot, wr", "GRANT"),
+            ("own", "SELECT id FROM dv ORDER BY id", "1; SELECT 1"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; SELECT 1"),
+            ("wr", "SELECT id FROM dv ORDER BY id", "1; 3; SELECT 2"),
+            ("", "SELECT id FROM dv ORDER BY id", "1; 2; 3; SELECT 3"),
+            ("wr", "SELECT id FROM docs ORDER BY id", "1; 3; SELECT 2"),
+            ("ot", "SELECT id FROM docs", "42501 permission denied for table docs"),
+            ("ot", "SELECT id, 10 / v FROM dv ORDER BY id", "2|0; SELECT 1"),
+            ("ot", "UPDATE dv SET v = v + 1 RETURNING id", "2; UPDATE 1"),
+            ("wr", "UPDATE dv SET team = 'b' WHERE id = 3", "42501 new row violates row-level security policy for table \"docs\""),
+            ("wr", "DELETE FROM dv WHERE id = 3 RETURNING id", "3; DELETE 1"),
+            ("ot", "INSERT INTO dv VALUES (7, 'b', 1) RETURNING id", "7; INSERT 0 1"),
+            ("ot", "INSERT INTO dv VALUES (8, 'a', 1)", "42501 new row violates row-level security policy for table \"docs\""),
+            ("", "REVOKE SELECT ON mem FROM ot", "REVOKE"),
+            ("ot", "SELECT id FROM dv", "42501 permission denied for table mem"),
+            ("wr", "SELECT id FROM dv ORDER BY id", "1; SELECT 1"),
+            ("", "GRANT SELECT ON mem TO ot", "GRANT"),
+            ("", "REVOKE SELECT ON teams FROM ot", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; 7; SELECT 2"),
+            ("", "REVOKE SELECT ON mem FROM own", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "2; 7; SELECT 2"),
+            ("own", "SELECT id FROM dv", "42501 permission denied for table mem"),
+            ("", "REVOKE SELECT ON teams FROM own", "REVOKE"),
+            ("ot", "SELECT id FROM dv ORDER BY id", "42501 permission denied for view teams"),
+        ],
+    )
+    .await;
+}
+
+
+/// Row security turned on for a table while a role's COPY into it is still
+/// being sent waits for the COPY, as in PostgreSQL; for another table it does
+/// not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_is_held_to_policies_that_come_while_it_is_sent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (db, mut admin) = guarded().await;
+    let mut kinds = vec![""];
+    if cfg!(feature = "columnar") {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    let mut n = 0;
+    for kind in kinds {
+        for (rows, meanwhile, waits) in [
+            (1, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", true),
+            (3000, "ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", true),
+            (3000, "ALTER TABLE secret ENABLE ROW LEVEL SECURITY", false),
+        ] {
+            n += 1;
+            let t = format!("loaded_{n}");
+            ok(&db, &mut admin, &format!("CREATE TABLE {t} (id INT, v INT){kind}")).await;
+            ok(&db, &mut admin, &format!("GRANT SELECT, INSERT ON {t} TO ra")).await;
+            let mut s = session(&db);
+            act_as(&mut s, Some("ra"));
+            let Session { state, server, client } = &mut s;
+            let sql = format!("COPY {t} FROM STDIN");
+            let run = Box::pin(execute_recorded(&db, state, server, &sql, &[], false, None));
+            let talk = async {
+                let part = |from: usize| (from..from + rows).map(|i| format!("{i}\t1\n")).collect::<String>().into_bytes();
+                // CopyInResponse: the COPY has begun.
+                assert_eq!(client.read_u8().await.unwrap(), b'G');
+                let len = client.read_i32().await.unwrap() as usize;
+                client.read_exact(&mut vec![0u8; len - 4]).await.unwrap();
+                for from in [0, rows] {
+                    let data = part(from);
+                    client.write_u8(b'd').await.unwrap();
+                    client.write_i32(data.len() as i32 + 4).await.unwrap();
+                    client.write_all(&data).await.unwrap();
+                    if from == 0 {
+                        ok(&db, &mut admin, "SET lock_timeout = '200ms'").await;
+                        let ran = send(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
+                        assert_eq!(ran.as_ref().is_err_and(|e| e.contains("55P03")), waits, "{kind}: {rows} rows, {meanwhile}: {ran:?}");
+                        ok(&db, &mut admin, "RESET lock_timeout").await;
+                    }
+                }
+                client.write_u8(b'c').await.unwrap();
+                client.write_i32(4).await.unwrap();
+                loop {
+                    let kind = client.read_u8().await.unwrap();
+                    let len = client.read_i32().await.unwrap() as usize;
+                    let mut body = vec![0u8; len - 4];
+                    client.read_exact(&mut body).await.unwrap();
+                    match kind {
+                        b'C' => return Ok(()),
+                        b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+                        _ => {}
+                    }
+                }
+            };
+            let (ran, said) = tokio::join!(run, talk);
+            ran.unwrap();
+            let there = column(&db, &mut admin, &format!("SELECT count(*) FROM {t}")).await;
+            assert_eq!((said, there), (Ok(()), vec![(2 * rows).to_string()]), "{kind}: {rows} rows, {meanwhile}");
+            ok(&db, &mut admin, &meanwhile.replace("{t}", &t)).await;
+        }
+    }
+}
+
+const CALLED: [&str; 7] = [
+    "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+    "CREATE TABLE sec (id INT PRIMARY KEY, v INT)",
+    "INSERT INTO sec VALUES (1, 77)",
+    "CREATE FUNCTION peek(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT max(v) FROM sec WHERE $1 IS NOT NULL'",
+    "CREATE FUNCTION fine(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0'",
+    "REVOKE EXECUTE ON FUNCTION fine(int) FROM PUBLIC",
+    "GRANT CREATE ON SCHEMA public TO ow",
+];
+
+/// An `ALTER TABLE` that is run in parts is held to what one of a single
+/// action is: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_that_numbers_a_column_asks_for_its_other_actions() {
+    let (execute, read) = ("42501 permission denied for function fine", "42501 permission denied for table sec");
+    let depends = "2BP01 cannot drop column x of table mine because other objects depend on it";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE mine (id INT PRIMARY KEY, c INT, x INT)", "CREATE TABLE"),
+            ("ow", "INSERT INTO mine VALUES (1, 5, 6)", "INSERT 0 1"),
+            ("ow", "CREATE VIEW mv AS SELECT id, x FROM mine", "CREATE VIEW"),
+            ("ow", "ALTER TABLE mine ALTER COLUMN c TYPE bigint USING peek(c)", read),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, ALTER COLUMN c TYPE bigint USING peek(c)", read),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, ADD COLUMN k int CHECK (fine(k))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial CHECK (fine(s))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s int GENERATED ALWAYS AS IDENTITY CHECK (fine(s))", execute),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial, DROP COLUMN x", depends),
+            ("ow", "SELECT * FROM mine", "1|5|6; SELECT 1"),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ADD COLUMN k int CHECK (fine(k))", execute),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            // With the view, which goes first, also in a block.
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "BEGIN", "BEGIN"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "ROLLBACK", "ROLLBACK"),
+            ("ow", "BEGIN", "BEGIN"),
+            ("ow", "ALTER TABLE mine DROP COLUMN x CASCADE, ADD COLUMN s serial, ALTER COLUMN c TYPE bigint USING peek(1)", read),
+            ("ow", "ROLLBACK", "ROLLBACK"),
+            ("ow", "SELECT * FROM mine", "1|5|6; SELECT 1"),
+            ("ow", "SELECT * FROM mv", "1|6; SELECT 1"),
+            ("", "GRANT EXECUTE ON FUNCTION fine(int) TO ow", "GRANT"),
+            ("ow", "ALTER TABLE mine ADD COLUMN s serial CHECK (fine(s)), DROP COLUMN x CASCADE", "ALTER TABLE"),
+            ("ow", "SELECT * FROM mine", "1|5|1; SELECT 1"),
+            ("ow", "SELECT count(*) FROM information_schema.views WHERE table_name = 'mv'", "0; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// So is one of a partitioned table, which is carried to its partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_of_a_partitioned_table_asks_for_the_functions_it_calls() {
+    let refused = "42501 permission denied for function fine";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE pp (id INT, k INT) PARTITION BY LIST (k)", "CREATE TABLE"),
+            ("ow", "CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1)", "CREATE TABLE"),
+            ("ow", "INSERT INTO pp VALUES (1, 1)", "INSERT 0 1"),
+            ("ow", "ALTER TABLE pp ADD COLUMN x int CHECK (fine(x))", refused),
+            ("ow", "ALTER TABLE pp ADD COLUMN z boolean GENERATED ALWAYS AS (fine(id)) STORED", refused),
+            ("ow", "ALTER TABLE pp ADD CONSTRAINT cc CHECK (fine(id))", refused),
+            ("ow", "SELECT * FROM pp", "1|1; SELECT 1"),
+            ("", "GRANT EXECUTE ON FUNCTION fine(int) TO ow", "GRANT"),
+            ("ow", "ALTER TABLE pp ADD CONSTRAINT cc CHECK (fine(id))", "ALTER TABLE"),
+            ("ow", "ALTER TABLE pp ADD COLUMN y int", "ALTER TABLE"),
+        ],
+    )
+    .await;
+}
+
+/// The rows there are get their values and numbers whoever may see them, and
+/// a view over the column reads the new ones: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_column_computed_anew_or_numbered_is_so_in_rows_a_policy_hides() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+            "CREATE TABLE rl (id INT PRIMARY KEY, own TEXT, g INT GENERATED ALWAYS AS (id + 1) STORED)",
+            "INSERT INTO rl VALUES (1, 'ow'), (2, 'zz')",
+            "ALTER TABLE rl OWNER TO ow",
+            "ALTER TABLE rl ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE rl FORCE ROW LEVEL SECURITY",
+            "CREATE POLICY pp ON rl USING (own = current_user AND g > 0)",
+            "CREATE VIEW rlv AS SELECT id, g FROM rl",
+        ],
+        &[
+            ("ow", "SELECT * FROM rl", "1|ow|2; SELECT 1"),
+            ("ow", "ALTER TABLE rl ALTER COLUMN g SET EXPRESSION AS (id + 10)", "ALTER TABLE"),
+            ("ow", "ALTER TABLE rl ADD COLUMN n serial", "ALTER TABLE"),
+            ("ow", "SELECT * FROM rl", "1|ow|11|1; SELECT 1"),
+            ("", "SELECT * FROM rl ORDER BY id", "1|ow|11|1; 2|zz|12|2; SELECT 2"),
+            ("", "SELECT * FROM rlv ORDER BY id", "1|11; 2|12; SELECT 2"),
+        ],
+    )
+    .await;
+}
+
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alter_of_a_settling_table_asks_for_what_it_calls_and_reads() {
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE SETTLING TABLE st (id INT PRIMARY KEY, c INT, done BOOLEAN) SETTLE WHEN (done)", "CREATE TABLE"),
+            ("ow", "INSERT INTO st VALUES (1, 5, false)", "INSERT 0 1"),
+            ("ow", "ALTER TABLE st ALTER COLUMN c TYPE bigint USING peek(c)", "42501 permission denied for table sec"),
+            ("ow", "ALTER TABLE st ADD COLUMN k boolean DEFAULT fine(1)", "42501 permission denied for function fine"),
+            ("ow", "SELECT * FROM st", "1|5|f; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// A query with a locking clause that is run ahead of the statement around it,
+/// or over a view, asks for what it locks, calls and reads: PostgreSQL 18's
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_that_locks_rows_ahead_of_its_statement_asks_for_its_rights() {
+    let made = CALLED.iter().copied().chain([
+        "CREATE TABLE pt (id INT, k INT, own TEXT, PRIMARY KEY (id, k)) PARTITION BY LIST (k)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)",
+        "CREATE TABLE pt2 PARTITION OF pt FOR VALUES IN (2)",
+        "INSERT INTO pt VALUES (1, 1, 'ow'), (2, 2, 'zz'), (3, 2, 'ow')",
+        "CREATE TABLE jobs (id INT PRIMARY KEY, done BOOLEAN)",
+        "INSERT INTO jobs VALUES (1, false), (2, false), (3, false)",
+        "CREATE TABLE ls (id INT)",
+        "INSERT INTO ls VALUES (1), (3)",
+        "CREATE VIEW ptv AS SELECT id, k FROM pt",
+        "CREATE VIEW ptf AS SELECT id, k FROM pt WHERE fine(id)",
+        "GRANT SELECT ON pt, ptv, ptf, ls TO ow",
+        "GRANT SELECT, UPDATE ON jobs TO ow",
+    ]);
+    let execute = "42501 permission denied for function fine";
+    super::view_write_tests::check(
+        &made.collect::<Vec<_>>(),
+        &[
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt FOR UPDATE)", "42501 permission denied for table pt"),
+            ("ow", "WITH q AS (SELECT id FROM ptv FOR UPDATE) SELECT count(*) FROM q", "42501 permission denied for view ptv"),
+            ("", "GRANT UPDATE ON pt, ptv, ptf TO ow", "GRANT"),
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt WHERE fine(id) FOR UPDATE)", execute),
+            ("ow", "WITH q AS (SELECT id FROM ptf FOR UPDATE) SELECT count(*) FROM q", execute),
+            ("ow", "SELECT id FROM ptf ORDER BY id FOR UPDATE", execute),
+            (
+                "ow",
+                "WITH q AS (SELECT id FROM pt WHERE id < (SELECT max(v) FROM sec) FOR UPDATE) SELECT count(*) FROM q",
+                "42501 permission denied for table sec",
+            ),
+            ("ow", "SELECT s.id FROM (SELECT id FROM pt WHERE id IN (SELECT id FROM ls)) s ORDER BY s.id FOR UPDATE", "1; 3; SELECT 2"),
+            ("ow", "SELECT s.id FROM (SELECT pt.id FROM pt JOIN ls ON ls.id = pt.id) s FOR UPDATE", "42501 permission denied for table ls"),
+            // The clause outside the parentheses of what it locks.
+            ("ow", "WITH q AS ((SELECT id FROM ls) FOR UPDATE) SELECT count(*) FROM q", "42501 permission denied for table ls"),
+            ("", "ALTER TABLE pt ENABLE ROW LEVEL SECURITY", "ALTER TABLE"),
+            ("", "CREATE POLICY p ON pt USING (own = current_user)", "CREATE POLICY"),
+            ("ow", "UPDATE jobs SET done = true WHERE id IN (SELECT id FROM pt FOR UPDATE)", "UPDATE 2"),
+            ("", "SELECT id FROM jobs WHERE done ORDER BY id", "1; 3; SELECT 2"),
+            ("ow", "WITH q AS (SELECT id FROM ptv FOR UPDATE) SELECT count(*) FROM q", "3; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// The first row a function gives is the first its reader may see:
+/// PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_one_row_gives_the_first_its_reader_sees() {
+    super::view_write_tests::check(
+        &[
+            "CREATE ROLE ow LOGIN PASSWORD 'pw'",
+            "CREATE TABLE d (id INT PRIMARY KEY, own TEXT, c CHAR(4), v INT)",
+            "INSERT INTO d VALUES (1, 'zz', 'a', 10), (2, 'ow', 'b', 20), (3, 'zz', 'c', 30), (4, 'ow', 'd', 40)",
+            "ALTER TABLE d ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY pd ON d USING (own = current_user)",
+            "CREATE FUNCTION f_row() RETURNS d LANGUAGE sql STABLE AS 'SELECT * FROM d ORDER BY id'",
+            "CREATE FUNCTION f_val() RETURNS int LANGUAGE sql STABLE AS 'SELECT v FROM d ORDER BY id'",
+            "CREATE FUNCTION f_none() RETURNS int LANGUAGE sql STABLE AS 'SELECT v FROM d WHERE id = 1'",
+            "CREATE FUNCTION f_nrow() RETURNS d LANGUAGE sql STABLE AS 'SELECT * FROM d WHERE id = 3'",
+            "CREATE FUNCTION f_def() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT v FROM d ORDER BY id'",
+            "CREATE VIEW dv AS SELECT id, coalesce(c, 'zz') AS c FROM d",
+            "CREATE VIEW di WITH (security_invoker = true) AS SELECT id, coalesce(c, 'zz') AS c FROM d",
+            "GRANT SELECT ON d, dv, di TO ow",
+        ],
+        &[
+            ("ow", "SELECT id, v FROM f_row()", "2|20; SELECT 1"),
+            ("ow", "SELECT * FROM f_val()", "20; SELECT 1"),
+            ("ow", "SELECT f_val(), f_none()", "20|NULL; SELECT 1"),
+            ("ow", "SELECT * FROM f_none()", "NULL; SELECT 1"),
+            ("ow", "SELECT id, v FROM f_nrow()", "NULL|NULL; SELECT 1"),
+            ("ow", "SELECT (f_row()).v, (f_nrow()).v", "20|NULL; SELECT 1"),
+            ("ow", "SELECT * FROM f_def()", "10; SELECT 1"),
+            // The values with their blanks, of the rows it may see.
+            ("ow", "SELECT DISTINCT coalesce(c, 'zz') AS c FROM d ORDER BY c", "b   ; d   ; SELECT 2"),
+            ("ow", "SELECT c FROM di ORDER BY id", "b   ; d   ; SELECT 2"),
+            ("ow", "SELECT count(*) FROM dv", "4; SELECT 1"),
+        ],
+    )
+    .await;
+}
+
+/// A foreign key needs `REFERENCES` on what it names: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_key_asks_for_references() {
+    let refused = "42501 permission denied for table sec";
+    super::view_write_tests::check(
+        &CALLED,
+        &[
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec (id))", refused),
+            ("ow", "CREATE TABLE fk (a INT REFERENCES sec)", refused),
+            ("ow", "CREATE TABLE fk (a INT, FOREIGN KEY (a) REFERENCES public.sec (id))", refused),
+            // A table of its own, and the one that is made.
+            ("ow", "CREATE TABLE fk (a INT PRIMARY KEY, up INT REFERENCES fk)", "CREATE TABLE"),
+            ("ow", "CREATE TABLE f2 (a INT REFERENCES fk (a))", "CREATE TABLE"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", refused),
+            ("ow", "ALTER TABLE f2 ADD COLUMN b INT REFERENCES sec", refused),
+            ("", "GRANT REFERENCES (id) ON sec TO ow", "GRANT"),
+            ("ow", "ALTER TABLE f2 ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES sec (id)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f3 (a INT REFERENCES sec)", "CREATE TABLE"),
+            ("", "ALTER TABLE sec ADD CONSTRAINT sec_v UNIQUE (v)", "ALTER TABLE"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", refused),
+            ("", "GRANT REFERENCES ON sec TO ow", "GRANT"),
+            ("ow", "CREATE TABLE f4 (a INT REFERENCES sec (v))", "CREATE TABLE"),
+        ],
+    )
+    .await;
+}
+
+/// A row that an `UPDATE` moves to another partition is held to the `UPDATE`'s
+/// policies, the view's check option and the constraints as a `BEFORE INSERT`
+/// trigger of that partition leaves it: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_is_asked_again_after_the_triggers_where_it_goes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "CREATE TABLE p (id INT, k INT, v INT, CONSTRAINT vpos CHECK (v < 100)) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p WHERE v < 20 WITH CHECK OPTION",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON p TO ra",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY look ON p FOR SELECT USING (true)",
+        "CREATE POLICY change ON p FOR UPDATE USING (true) WITH CHECK (p.v < 20)",
+        "CREATE POLICY make ON p FOR INSERT WITH CHECK (false)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (n, (makes, role, sql, code)) in [
+        (50, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", Some("42501")),
+        (50, None, "UPDATE w SET k = 2 WHERE id = 1", Some("44000")),
+        (200, None, "UPDATE p SET k = 2 WHERE id = 1", Some("23514")),
+        (10, Some("ra"), "UPDATE p SET k = 2 WHERE id = 1", None),
+        (11, None, "UPDATE w SET k = 2 WHERE id = 2", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        act_as(&mut s, None);
+        ok(&db, &mut s, "DROP TRIGGER IF EXISTS b ON p2").await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION f{n}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := {makes}; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f{n}()")).await;
+        act_as(&mut s, role);
+        match code {
+            Some(code) => {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains(code), "{sql} with {makes}: {e}");
+            }
+            None => drop(ok(&db, &mut s, sql).await),
+        }
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2 ORDER BY id").await, ["10", "11"]);
+    assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p1").await, ["0"]);
+}
+
+/// A row that an `UPDATE` moves past a trigger that changes it is returned as
+/// the trigger left it: PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_trigger_changes_as_it_moves_is_returned_so() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id INT, k INT, v INT) PARTITION BY LIST (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3)",
+        "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)",
+        "CREATE VIEW w AS SELECT * FROM p",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := 50; RETURN NEW; END $$",
+        "CREATE TRIGGER b BEFORE INSERT ON p2 FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, returned) in [
+        ("UPDATE p SET k = 2 WHERE id = 1 RETURNING v", vec!["50"]),
+        ("UPDATE p SET k = id RETURNING v", vec!["1", "50"]),
+        ("UPDATE w SET k = 2 WHERE id = 1 RETURNING v", vec!["50"]),
+        // (Its value is worked out by a function that is run first.)
+        ("UPDATE p SET k = abs(-2) WHERE id = 1 RETURNING v", vec!["50"]),
+        ("MERGE INTO p USING (SELECT 1 AS i) s ON p.id = s.i WHEN MATCHED THEN UPDATE SET k = 2 RETURNING p.v", vec!["50"]),
+    ] {
+        let mut got = column(&db, &mut s, sql).await;
+        got.sort();
+        assert_eq!(got, returned, "{sql}");
+        assert_eq!(column(&db, &mut s, "SELECT count(*) FROM p").await, ["2"], "{sql}");
+        ok(&db, &mut s, "DELETE FROM p").await;
+        ok(&db, &mut s, "INSERT INTO p VALUES (1, 1, 1), (2, 1, 2)").await;
+    }
+    // It stays, it goes where no trigger is, or nothing of it is returned.
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 1, v = 7 WHERE id = 1 RETURNING v").await, ["7"]);
+    assert_eq!(column(&db, &mut s, "UPDATE p SET k = 3 WHERE id = 1 RETURNING v").await, ["7"]);
+    ok(&db, &mut s, "UPDATE p SET k = 2 WHERE id = 2").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM p2").await, ["50"]);
+    // (A MERGE is made of an UPDATE that returns its rows to the engine.)
+    for target in ["p", "w"] {
+        ok(&db, &mut s, "INSERT INTO p VALUES (4, 1, 4)").await;
+        let merge = format!("MERGE INTO {target} USING (SELECT 4 AS i) s ON {target}.id = s.i WHEN MATCHED THEN UPDATE SET k = 2");
+        ok(&db, &mut s, &merge).await;
+        assert_eq!(column(&db, &mut s, "DELETE FROM p2 WHERE id = 4 RETURNING v").await, ["50"], "{target}");
+    }
 }

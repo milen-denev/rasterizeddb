@@ -228,10 +228,10 @@ async fn a_failed_sync_leaves_the_statement_aborted_in_memory() {
         let dir = base.path().join("db");
         let db = seeded(&dir, "one_sync_fail").await;
         let before = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
-        crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+        crate::core::wal::test_hooks::fail_log_sync(&dir, 5);
         let failed = exec(&db, sql).await;
-        let armed = crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.take());
-        assert!(armed.is_none(), "{sql}: the sync ran on another thread, so nothing was failed");
+        let armed = crate::core::wal::test_hooks::disarm_log_sync();
+        assert!(!armed, "{sql}: the sync ran on another thread, so nothing was failed");
         assert!(failed.is_err(), "{sql}: reported success over a failed sync");
         assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), before, "{sql}: read after the failed sync");
         close(&dir, db);

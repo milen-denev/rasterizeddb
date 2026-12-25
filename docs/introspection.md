@@ -139,6 +139,17 @@ examines and removes that file (the server logs it once per open, at the first
 compaction it holds off). `partition_maintenance_panics` counts panics the
 shared partition maintenance caught and survived.
 
+`open_transactions` is how many transactions run at that moment: open blocks,
+statements outside one, and prepared transactions. `oldest_transaction_seconds`
+is how long the oldest of a session has been open, and its `detail` names the
+session's `pid`, which `pg_stat_activity` and `SHOW SESSIONS` list and
+`pg_terminate_backend` ends. A block left open holds back what `VACUUM` can
+return, so an age that only grows is worth a look (1.2.10).
+
+In `SHOW COLUMNS`, `is_indexed` says whether an index has the column, as a key
+or in an expression. `filter_indexed` says whether the scan filters are built
+for it, which `SET FILTER` decides; until 1.2.10 `is_indexed` said that.
+
 ## What `SHOW DATABASE STATS` does not report
 
 Two kinds of row used to be there and are not.
@@ -400,12 +411,13 @@ pid | protocol | database | role | application | client | state | connected_at |
   milliseconds. `transaction_ms` is NULL outside a transaction,
   `statement_ms` while nothing runs, `idle_ms` while something does.
 - A superuser sees every session. Any other role sees its own database's
-  sessions, and the details of its own only: another role's session shows its
+  sessions, and the details of its own and of the roles whose rights it has.
+  After a `SET ROLE` the role it names is asked. Another role's session shows its
   `pid`, `protocol`, `database`, `role` and `application`, NULL for the rest,
   and `<insufficient privilege>` for its `statement`, as `pg_stat_activity`
   shows it. `SHOW QUERIES`
   and `pg_stat_statements` follow the same rule since 1.2.7: a role sees only
-  its own statements' text.
+  its own statements' text, after a `SET ROLE` that of the role it names.
 
 ## `SHOW QUERIES` and `SHOW QUERY STATS`
 
@@ -420,6 +432,10 @@ when a statement finishes.
 started_at | duration_ms | rows | rows_scanned | materialised | materialised_ms | status | database | username | statement | error
 queryid | calls | total_ms | mean_ms | min_ms | max_ms | stddev_ms | rows | rows_scanned | materialised | materialised_ms | errors | last_seen | statement
 ```
+
+`SHOW QUERY STATS` ends with `database`, `last_sqlstate` and `last_error`: the
+code and the message of the shape's latest failure. A role that is not a
+superuser reads the message only of a failure of its own.
 
 ### `rows_scanned` says *why* — when the statement is scan-bound
 
@@ -465,6 +481,11 @@ through the ordinary executor. No scan happens, so `rows_scanned` reports such a
 statement honestly and uselessly: the column that exists to say *why* says "it
 did no work" for what may be the most expensive shape on the server. A correct
 number that means nothing is harder to distrust than a wrong one.
+
+Conditions of the outer query over plain columns of a derived table (comparisons with
+literals, `IN`, `BETWEEN`, `LIKE`, `= ANY` of an array, and the values another
+item of the query gives them) are asked while it is built, except past a `LIMIT`,
+`DISTINCT ON`, a window or a grouping by something else.
 
 `materialised` counts the relations one statement built and `materialised_ms`
 says what they cost. They are separate columns rather than one summed "cost",
@@ -529,9 +550,11 @@ QUERY STATS`, not to `pg_stat_statements`. One that **failed** is kept: what
 the server refused and why is half of what that surface answers, and a refused
 `SHOW COLUMNS FROM …` is exactly the row somebody looks for when a console has
 gone blank. It cannot flood the log either — an introspection statement that
-fails is rare by construction. Three families count: `SHOW`/`SET`/`RESET`/`DISCARD`
+fails is rare by construction. Four families count: `SHOW`/`SET`/`RESET`/`DISCARD`/`DESCRIBE`
 statements; anything naming `pg_catalog.…`, `information_schema.…` or a bare
-`pg_…` relation; and anything naming a `__…` internal relation. Names inside
+`pg_…` relation; anything naming a `__…` internal relation; and the stores asked
+about themselves (`KV DBSIZE`, `KV SCAN`, `KV INFO`, `BROKER SHOW …`,
+`VAULT … LIST`). Names inside
 string literals do not count — `WHERE relname = 'pg_class'` is a query *about*
 the catalogue name, run against a table the application owns.
 
@@ -564,7 +587,9 @@ query_stats.recent = N` resizes the ring.
 Two things are deliberately not stored. A statement's text is cut at the first
 keyword that means a secret follows — `PASSWORD`, and the S3 credential options
 a store carries (`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN` and their
-shorter spellings) — whatever the statement is, because this surface is readable
+shorter spellings) — at the password of a connection URI
+(`postgres://user:<redacted>`), and at a `KV` or `VAULT` statement, of which the
+command alone is kept, wherever in the text it stands — whatever the statement is, because this surface is readable
 by any session that can run `SHOW QUERIES` and a credential that reached the ring
 would outlive the statement that set it. Per-store keys are deliberately kept out
 of `db_kv.cfg` and written to a second file at mode 0600; recording the statement

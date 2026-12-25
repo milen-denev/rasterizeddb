@@ -2107,7 +2107,9 @@ impl Twin {
         // answers nothing yet; Execute refuses) and under a finding's `or_like_twin`.
         let refuses_success = answers && refused.is_some_and(|r| r.or_like_twin.is_none());
         match (refused, p) {
-            (Some(r), Err(e)) if e.code == r.code && e.message.to_ascii_lowercase().contains("not supported") => {
+            (Some(r), Err(e))
+                if e.code == r.code && (e.is_unsupported() || e.message.to_ascii_lowercase().contains("not supported")) =>
+            {
                 Verdict::Refused
             }
             (Some(r), Ok(reply)) if refuses_success => self.fail(

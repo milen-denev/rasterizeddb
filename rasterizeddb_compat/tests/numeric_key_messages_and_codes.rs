@@ -43,7 +43,7 @@ async fn a_duplicate_key_is_named_at_its_declared_scale() {
     run(&c, "INSERT INTO k5 VALUES (1, 1.5)").await;
     let (code, message) = refusal(&c, "INSERT INTO k5 VALUES (1, 1.5)").await;
     assert_eq!(code, "23505");
-    assert!(message.contains("b = 1.500"), "{message}");
+    assert!(message.ends_with(" DETAIL: Key (a, b)=(1, 1.500) already exists."), "{message}");
 
     // The same when a UNIQUE constraint is added over rows that break it.
     run(&c, "CREATE TABLE k6 (a INT, b NUMERIC(10,2))").await;

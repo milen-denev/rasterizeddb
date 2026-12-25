@@ -509,6 +509,43 @@ impl Database {
         })
     }
 
+    /// Whether a table `name` is there and no one is making, dropping or
+    /// changing it: all that `CREATE TABLE IF NOT EXISTS` needs to know.
+    pub(crate) fn table_stands(&self, name: &str) -> bool {
+        (self.has_table(name) || self.is_partitioned(name))
+            && crate::core::mvcc::owner::ensure().is_none_or(|o| {
+                let (locks, key) = (self.row_locks.table_locks(), self.lock_key(name));
+                // (Only ACCESS EXCLUSIVE conflicts with this one.)
+                !locks.holds(o.owner, &key).contains(TableMode::AccessExclusive)
+                    && locks.conflicting_holder(o.owner, &key, TableMode::AccessShare).is_none()
+            })
+    }
+
+    /// Gives back the running statement's ACCESS EXCLUSIVE on `name`.
+    pub(crate) fn release_exclusive(&self, name: &str) {
+        if let Some(o) = crate::core::mvcc::owner::current() {
+            self.row_locks.table_locks().release_mode(o.owner, &self.lock_key(name), TableMode::AccessExclusive);
+        }
+    }
+
+    /// The names the running statement's owner holds ACCESS EXCLUSIVE on.
+    pub(crate) fn exclusive_names(&self) -> Vec<String> {
+        crate::core::mvcc::owner::current().map_or_else(Vec::new, |o| self.row_locks.table_locks().exclusive_tables(o.owner))
+    }
+
+    /// After a block's `DROP TABLE IF EXISTS`: gives back its locks on names
+    /// that no table has, but those of `before` (a rename of the block's may
+    /// need one). Every `DROP TABLE IF EXISTS t; CREATE TEMP TABLE t` of
+    /// another session waited for the block's end.
+    pub(crate) fn release_absent(&self, before: &[String]) {
+        let Some(o) = crate::core::mvcc::owner::current() else { return };
+        for name in self.exclusive_names() {
+            if !before.contains(&name) && !self.has_table(&name) && !self.is_partitioned(&name) {
+                self.row_locks.table_locks().release_mode(o.owner, &name, TableMode::AccessExclusive);
+            }
+        }
+    }
+
     /// The instance registered under `name`, for a DDL's internals that run
     /// under the ACCESS EXCLUSIVE their statement took on it: DROP's,
     /// RENAME's and MOVE's own table, a reload's old instance, and the FK

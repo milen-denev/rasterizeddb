@@ -24,6 +24,9 @@ pub struct UpdateRow {
     /// `CASE WHEN …`, a cast. Evaluated per row by the write path, since one
     /// value cannot stand for all of them.
     pub expressions: SmallVec<[(u32, crate::core::rql::expr::Expr); 8]>,
+    /// The condition as the statement spells it, and the alias the table
+    /// goes by in it: see `DeleteRow::written`.
+    pub written: Option<(String, Option<String>)>,
 }
 
 fn extract_where_columns(
@@ -90,12 +93,7 @@ fn parse_scalar<T: std::str::FromStr>(value_str: &str, db_type: &DbType) -> Opti
 
 #[inline(always)]
 fn parse_postgres_bool(s: &str) -> Option<u8> {
-    let lower = s.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "true" | "t" | "yes" | "y" | "on" | "1" => Some(1),
-        "false" | "f" | "no" | "n" | "off" | "0" => Some(0),
-        _ => None,
-    }
+    crate::core::value_codec::parse_bool(s).map(u8::from)
 }
 
 /// Encodes one SQL literal for `db_type`.
@@ -162,6 +160,8 @@ fn encode_assignment(
         .flatten()
         .map(|text| crate::core::value_codec::quote_sql(&text));
     let trimmed = address.as_deref().unwrap_or(trimmed);
+    let in_fields = crate::core::rql::type_modifier::in_declared_fields(trimmed, field);
+    let trimmed = in_fields.as_ref();
     // An unconstrained NUMERIC that keeps each value's own scale takes the
     // number as written, every digit and its display scale.
     if crate::core::value_codec::keeps_own_scale(field) && !trimmed.eq_ignore_ascii_case("NULL") {
@@ -259,6 +259,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::HALFVEC
         | DbType::SPARSEVEC
         | DbType::TSVECTOR
+        | DbType::RECORD
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -567,6 +568,7 @@ fn parse_update_row(
     // Every qualifier names the target or its alias; one naming no relation
     // was dropped, so `SET v = 5 WHERE nosuch.id = 2` updated t's row 2.
     let own_qualifiers: Vec<String>;
+    let mut written_alias: Option<String> = None;
     {
         let words: Vec<&str> = before_set.split_whitespace().collect();
         let mut allowed = crate::core::sql_scan::relation_qualifiers(table_name, None);
@@ -574,6 +576,7 @@ fn parse_update_row(
             [_, _] => {}
             [_, _, alias] | [_, _, _, alias] if words.len() == 3 || words[2].eq_ignore_ascii_case("AS") => {
                 // Aliased, the table is known only by the alias.
+                written_alias = Some(alias.to_string());
                 allowed = crate::core::sql_scan::relation_qualifiers(table_name, Some(alias));
             }
             _ => {
@@ -866,6 +869,7 @@ fn parse_update_row(
     // names, `IN`/`BETWEEN`/`LIKE`, and the guards that keep a `NULL` row from
     // satisfying a comparison. Without it an ORM's `"users"."id" = …` reaches a
     // tokenizer that panics on the quote character.
+    let written = (!where_clause.is_empty()).then(|| (where_clause.to_string(), written_alias));
     let where_clause: String =
         match crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(where_clause, schema) {
             Ok(clause) => clause,
@@ -901,6 +905,7 @@ fn parse_update_row(
         },
         updates,
         expressions,
+        written,
     })
 }
 

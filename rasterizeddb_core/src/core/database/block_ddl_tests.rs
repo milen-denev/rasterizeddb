@@ -78,6 +78,46 @@ async fn a_crash_before_commit_undoes_the_blocks_ddl() {
     shut(db, dir.path());
 }
 
+/// An entry of a Raft group that is one change: a crash before its applied
+/// index leaves the table as the entry finds it when it is applied again.
+#[cfg(feature = "sharding_raft")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_undoes_an_entrys_only_change() {
+    use crate::core::mvcc::owner;
+    for (sql, copied) in [
+        ("ALTER TABLE t RENAME COLUMN name TO other", 0),
+        ("ALTER TABLE t ALTER COLUMN name SET DEFAULT 'x'", 0),
+        ("ALTER TABLE t ADD CONSTRAINT longer CHECK (length(name) > 0)", 0),
+        ("ALTER TABLE t ADD CONSTRAINT once UNIQUE (name)", 0),
+        ("ALTER TABLE t ADD COLUMN extra INT", 1),
+        ("CREATE TABLE fresh (id INT PRIMARY KEY)", 0),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Arc::new(open(dir.path()).await);
+        exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)").await.expect("create");
+        exec(&db, "INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b')").await.expect("insert");
+        let root = db.transactions.begin();
+        let db2 = db.clone();
+        owner::under(&db.transactions, root, owner::OwnerKind::Block, async move {
+            assert!(db2.block_ddl_prepare_alone(root, sql).await.expect("prepare"), "{sql}");
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).expect("parse");
+            let out = crate::core::rql::executor::execute_in_txn(purpose, db2.clone(), root).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out[1..]));
+        })
+        .await;
+        // The rows are copied only for a change that may write them.
+        assert_eq!(usize::from(db.block_holds_rows("t")), copied, "{sql}");
+        shut(db, dir.path());
+
+        let db = Arc::new(open(dir.path()).await);
+        assert_eq!(columns(&db, "t"), vec!["id".to_string(), "name".to_string()], "{sql}");
+        assert_eq!(ids(&db, "t").await, 2, "{sql}");
+        assert!(db.relation("fresh").is_none(), "{sql}");
+        exec(&db, sql).await.unwrap_or_else(|e| panic!("a second time: {e}"));
+        shut(db, dir.path());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_after_a_recorded_commit_keeps_the_blocks_ddl() {
     let dir = tempfile::tempdir().expect("dir");
@@ -890,5 +930,121 @@ async fn an_add_column_outside_a_block_moves_the_waiting_rows_first() {
     db.abort_transaction(root);
     assert_eq!(count(&db, "SELECT id FROM cold").await, 4);
     assert_eq!(count(&db, "SELECT id FROM cold WHERE u IS NOT NULL").await, 0, "a made-up value");
+    shut(db, dir.path());
+}
+
+/// Forgets as far as the registry lets it, with every open table swept.
+async fn forget(db: &Arc<Database>) -> crate::core::mvcc::TxId {
+    for _ in 0..9_000 {
+        db.transactions.commit(db.transactions.begin());
+    }
+    db.transactions.settle_now();
+    for name in db.table_names() {
+        if let Some(t) = db.table_for_tests(&name)
+            && !t.is_shell()
+        {
+            t.neutralize_aborted_now().await.expect("sweep");
+        }
+    }
+    db.transactions.try_forget()
+}
+
+/// [`forget`], until `x` is forgotten. (An instance of a table that another
+/// has replaced holds its place until its vacuum task sees that it is gone.)
+async fn forget_past(db: &Arc<Database>, x: crate::core::mvcc::TxId) -> crate::core::mvcc::TxId {
+    let mut forgotten = forget(db).await;
+    for _ in 0..600 {
+        if forgotten > x {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        forgotten = db.transactions.try_forget();
+    }
+    forgotten
+}
+
+/// The copy a block holds of a table keeps the stamps of a transaction that
+/// rolled back before it, and no sweep looks at it: that one is not forgotten
+/// while the copy may go back, or its row would be there after a ROLLBACK or
+/// a crash.
+///
+/// Mutation: `hold_aside` registers its step without a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_rolled_back_before_a_block_does_not_come_back_with_its_copy() {
+    #[cfg(feature = "columnar")]
+    const KINDS: &[&str] = &["", " USING column_only"];
+    #[cfg(not(feature = "columnar"))]
+    const KINDS: &[&str] = &[""];
+    for kind in KINDS {
+        for crash in [false, true] {
+            let what = format!("t{kind}, crash: {crash}");
+            let dir = tempfile::tempdir().expect("dir");
+            let db = Arc::new(open(dir.path()).await);
+            exec(&db, &format!("CREATE TABLE t (id INT, v INT){kind}")).await.expect("create");
+            exec(&db, "INSERT INTO t (id, v) VALUES (1, 10)").await.expect("insert");
+            let x = db.transactions.begin();
+            let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, x);
+            in_block(&db, x, "INSERT INTO t (id, v) VALUES (999, 0)").await.expect("insert");
+            db.abort_transaction(x);
+            owner.release();
+            assert_eq!(ids(&db, "t").await, 1, "{what}");
+            // (Outcomes are settled by thousands, below whoever runs.)
+            for _ in 0..9_000 {
+                db.transactions.commit(db.transactions.begin());
+            }
+            let root = db.transactions.begin();
+            block_ddl(&db, root, &["ALTER TABLE t ADD COLUMN extra INT"]).await;
+            assert!(db.block_holds_rows("t"), "{what}: no copy, so nothing is shown");
+            let forgotten = forget(&db).await;
+            assert!(forgotten <= x, "{what}: forgotten below {forgotten}, past the {x} of the copy");
+
+            let db = end_block(db, root, if crash { End::Crash } else { End::Rollback }, dir.path()).await;
+            assert_eq!(ids(&db, "t").await, 1, "{what}: the rolled-back row came back");
+            let forgotten = forget_past(&db, x).await;
+            assert!(forgotten > x, "{what}: forgotten below {forgotten} only: something still holds {x}");
+            assert_eq!(ids(&db, "t").await, 1, "{what}: once forgotten");
+            shut(db, dir.path());
+            let db = Arc::new(open(dir.path()).await);
+            assert_eq!(ids(&db, "t").await, 1, "{what}: opened again");
+            shut(db, dir.path());
+        }
+    }
+}
+
+/// A journal left beside the data (its undo failed, or a start could not read
+/// the outcome) is settled by the recorded outcome of its transaction, though
+/// that is forgotten by the time of the start that takes it up.
+///
+/// Mutation: `recover_files` is given `outcome` for `recorded_outcome`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_of_a_forgotten_transaction_is_settled_by_how_it_ended() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let db = Arc::new(open(dir.path()).await);
+    let mut ended = Vec::new();
+    for (table, commits) in [("undone", false), ("done", true)] {
+        exec(&db, &format!("CREATE TABLE {table} (id INT)")).await.expect("create");
+        let tx = db.transactions.begin();
+        if commits {
+            // On disk, as a block's COMMIT is before it is answered.
+            db.commit_written_transaction(tx).expect("commit");
+            db.transactions.flush_deferred().expect("outcome");
+            db.sync_own_location().expect("sync");
+        } else {
+            db.transactions.abort(tx);
+        }
+        let undo = block_ddl::Undo::Drop { table: table.to_string() };
+        rewrite::write_intent(&block_ddl::intent_path(&root, tx, 0), &block_ddl::encode(tx, &undo)).expect("intent");
+        ended.push(tx);
+    }
+    let forgotten = forget_past(&db, ended[1]).await;
+    assert!(ended.iter().all(|tx| *tx < forgotten), "forgotten below {forgotten} only, not {ended:?}");
+    shut(db, dir.path());
+
+    let db = Arc::new(open(dir.path()).await);
+    assert_eq!((db.has_table("undone"), db.has_table("done")), (false, true));
+    for tx in ended {
+        assert!(!block_ddl::intent_path(&root, tx, 0).exists(), "the journal of {tx} is settled");
+    }
     shut(db, dir.path());
 }

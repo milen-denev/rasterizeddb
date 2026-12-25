@@ -136,7 +136,8 @@ pub async fn as_replica<F: std::future::Future>(work: F) -> F::Output {
     REPLICA.scope((), work).await
 }
 
-fn is_replica() -> bool {
+/// Whether this is the application of a Raft entry ([`as_replica`]).
+pub(crate) fn is_replica() -> bool {
     #[cfg(feature = "sharding_raft")]
     return REPLICA.try_with(|_| ()).is_ok();
     #[cfg(not(feature = "sharding_raft"))]

@@ -224,22 +224,25 @@ async fn a_filter_that_is_not_the_outer_item_s_own_is_left_to_the_statement() {
     ok(&db, &mut s, "CREATE TABLE csl_pick (cid INT PRIMARY KEY)").await;
     ok(&db, &mut s, "INSERT INTO csl_pick (cid) VALUES (3), (295), (400)").await;
 
-    // Joined to another item, filtered by it and by the outer item: only the
-    // outer item's own conjunct is applied first.
+    // Joined to another item, filtered by it and by the outer item. The count
+    // runs for the customers the join keeps (`lateral::values_of_the_join`);
+    // the sum is one grouped query over those the outer item's own conjunct
+    // keeps, which asks nothing of the join.
     let sql = "SELECT ocl.id, (SELECT COUNT(*) FROM csl_orders o WHERE o.customer_id = ocl.id), \
                (SELECT SUM(amount) FROM csl_orders o WHERE o.customer_id = ocl.id) \
                FROM csl_customers ocl JOIN csl_pick p ON p.cid = ocl.id WHERE p.cid > 1 AND ocl.id < 299";
     let (got, runs) = answers(&db, &mut s, sql, "csl_customers", ALIAS_LEFT).await;
     assert_eq!(got, want([3, 295].into_iter()));
-    assert_eq!(runs, 2 * 298);
+    assert_eq!(runs, 2 + 298);
 
-    // The outer item second in the FROM list: nothing applied first.
+    // The outer item second in the FROM list: its conjunct is not applied
+    // first. The join is still asked for the count.
     let sql = "SELECT ocl.id, (SELECT COUNT(*) FROM csl_orders o WHERE o.customer_id = ocl.id), \
                (SELECT SUM(amount) FROM csl_orders o WHERE o.customer_id = ocl.id) \
                FROM csl_pick p JOIN csl_customers ocl ON p.cid = ocl.id WHERE ocl.id < 10";
     let (got, runs) = answers(&db, &mut s, sql, "csl_customers", ALIAS_LEFT).await;
     assert_eq!(got, want([3].into_iter()));
-    assert_eq!(runs, 2 * CUSTOMERS as usize);
+    assert_eq!(runs, 1 + CUSTOMERS as usize);
 }
 
 #[test]

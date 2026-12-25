@@ -98,7 +98,7 @@ pieces table is the client's. `COPY` does the same without a table of pieces: se
 
 | Clause | Meaning |
 |---|---|
-| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. Any table but a plain column-only one is locked against writes (each partition too) until the transaction ends, so writers wait and no change is lost; the drain itself waits for writes already under way, and fails with `40001` if its snapshot is older than one of them. A column-only table with triggers, or on a node that replicates, is locked too. See also [Replication](#replication). |
+| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. Any table but a plain column-only one is locked against writes (each partition too) until the transaction ends, so writers wait and no change is lost; the drain itself waits for writes already under way, and fails with `40001` if its snapshot is older than one of them. A column-only table with triggers, that a foreign key references, or on a node that replicates, is locked too. A foreign key does what it does on a `DELETE`: it refuses the drain (`23503`) or acts on the rows that reference. See also [Replication](#replication). |
 | `META '<hex>'` | A block of your own in the file's header, at most 1 MiB, kept byte for byte and never read by the server. |
 | `FILE ID '<hex>'` | The file's 16-byte id (a UUID works). A random one otherwise. |
 | `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0`, with a notice that names the file. See [What `ONCE` remembers](#what-once-remembers). |
@@ -214,7 +214,7 @@ until the import commits.
   replication stream between them stops.
 - An export with `DRAIN` deletes on the peers exactly the rows that are in the file, by their key.
   It is refused (`0A000`) when the table has no key, has `DELETE` triggers, or has a row with a NULL in
-  its key. A column-only table has no key, so it cannot be drained there. Export without `DRAIN`
+  its key. A column-only table cannot be drained there, with a key or without. Export without `DRAIN`
   and delete the rows with a statement.
 
 ## Limits

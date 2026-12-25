@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use rclite::Arc;
 
 use super::schema::TableSchema;
-use crate::core::processor::concurrent_processor::ConcurrentProcessor;
+use crate::core::processor::concurrent_processor::{ConcurrentProcessor, MatchedPointers};
 use crate::core::rql::lexer_ct::CreateColumnData;
 
 use crate::core::{
@@ -32,6 +32,7 @@ use crate::core::mvcc::TransactionManager;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX, TxId};
 use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+use crate::core::row::written_rows::WrittenRows;
 
 /// [`Table::resident_estimate`]'s fixed part: an open table's providers,
 /// caches and empty structures.
@@ -69,6 +70,8 @@ pub struct Table<S: StorageIO> {
     /// the same reason and with the same remedy — leave it out, and let the
     /// query say the table does not exist.
     pub schema_unreadable: bool,
+    /// Why, where `schema_unreadable` is set.
+    pub schema_unread_why: Option<String>,
     pub io_schema: Arc<S>,
     /// Everything that reads or writes rows. `None` on a partition shell
     /// ([`Table::partition_shell`]), whose rows live in its partitions: every
@@ -211,6 +214,9 @@ pub struct Table<S: StorageIO> {
     /// the drain would still be holding a pointer that compaction is about to
     /// invalidate.
     pub(crate) compaction_gate: StdArc<tokio::sync::RwLock<()>>,
+    /// Counts the compactions that may have given rows other slots, under
+    /// the exclusive gate ([`Within`]).
+    renumbered: AtomicU64,
     /// This table's place in the forget registry, set when versioning is
     /// enabled; shared with the vacuum service, which advances it.
     forget: StdArc<std::sync::OnceLock<crate::core::mvcc::transaction::ForgetHandle>>,
@@ -291,6 +297,9 @@ pub struct Table<S: StorageIO> {
     /// The starts a scan-only open deferred; run once, under this lock, by
     /// the first [`Table::ensure_full`].
     deferred_starts: parking_lot::Mutex<Vec<DeferredStart>>,
+    /// See [`Self::stream_layout`].
+    #[cfg(feature = "logical_replication")]
+    stream_layout: std::sync::OnceLock<StdArc<crate::core::cdc::Layout>>,
 }
 
 /// A table's row storage and what indexes it: the part a partition shell does
@@ -452,7 +461,8 @@ impl<S: StorageIO> IdSource<S> {
         Ok(Self::starting_at(io, 0))
     }
 
-    /// Ids handed out so far: the next one to hand out.
+    /// The highest id handed out so far, 0 for none: the next row's is one
+    /// more ([`RowPointer::new`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handed_out(&self) -> u64 {
         self.last_row_id.load(AtomicOrdering::Acquire)
@@ -582,6 +592,7 @@ struct Assembly<'a, S: StorageIO> {
     stem: &'a str,
     schema: TableSchema,
     schema_unreadable: bool,
+    schema_unread_why: Option<String>,
     io_schema: Arc<S>,
     io_pointers: Arc<S>,
     io_rows: Arc<S>,
@@ -612,7 +623,7 @@ pub(crate) fn column_only_refusal(name: &str, what: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         format!(
-            "0A000: {what} is not supported on column-only table \"{name}\": its rows are loaded, read by queries, and deleted all at once"
+            "0A000: {what} is not supported on column-only table \"{name}\": its rows are kept by column, where a row is not found one by one"
         ),
     )
 }
@@ -631,10 +642,13 @@ fn shell_refusal(name: &str) -> std::io::Error {
 
 /// A `DELETE` of `table`'s rows, as [`Table::delete_rows_as_of`]: that of
 /// a column-only table with a condition too, which takes the rows it holds
-/// for out of the row groups (each group that holds one made again without
-/// them, [`crate::core::columnar::store::delete_where`]) and out of the row
-/// files. `written` is the condition as the statement spells it, and the
+/// for out of the row groups ([`crate::core::columnar::store::delete_where`])
+/// and out of the row files. `written` is the condition as the statement spells it, and the
 /// alias the table goes by in it ([`crate::core::rql::lexer_dr::DeleteRow`]).
+///
+/// With `collect` the rows of the groups are first written as rows
+/// ([`crate::core::columnar::store::mark_out`]), where each is read as it is
+/// deleted; so are those of a condition no reader of the groups can ask.
 pub async fn delete_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     where_clause: &str,
@@ -642,29 +656,79 @@ pub async fn delete_rows_routed(
     limit: Option<u64>,
     deleted_by: TxId,
     visibility: Option<Visibility>,
-    collect: Option<&mut Vec<Row>>,
+    collect: Option<&mut WrittenRows>,
     written: Option<&(String, Option<String>)>,
 ) -> Result<u64> {
     #[cfg(feature = "columnar")]
-    if table.schema.special.is_column_only()
-        && !where_clause.trim().is_empty()
-        && limit.is_none()
-        && collect.is_none()
-        && let Some((condition, alias)) = written
-    {
+    if table.schema.special.is_column_only() && limit.is_none() && (collect.is_some() || !where_clause.trim().is_empty()) {
+        use crate::core::columnar::store;
         table.data()?;
         crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
         // One snapshot for both halves. A snapshot of its own for the row
         // files let rows moved into groups between the two be found in
         // neither: `DELETE 0`, and every row still there.
         let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(deleted_by));
-        let groups = crate::core::columnar::store::delete_where(table, condition, alias.as_deref(), &seen, deleted_by).await?;
-        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), None).await?;
-        if groups > 0 {
-            crate::core::columnar::store::reclaim_soon(table.clone());
+        let condition = written_condition(where_clause, written);
+        let marked = match condition {
+            Some((text, alias)) if collect.is_none() => match Box::pin(store::delete_where(
+                table,
+                text,
+                alias,
+                Some((where_clause, &query_row_fetch)),
+                &seen,
+                deleted_by,
+            ))
+            .await
+            {
+                Ok(n) => Some(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+                Err(e) => return Err(e.into()),
+            },
+            _ => None,
+        };
+        let mut collect = collect;
+        let mut n = marked.unwrap_or(0);
+        let mut taken = match marked {
+            Some(_) => None,
+            None => {
+                Some(Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, deleted_by, None)).await?)
+            }
+        };
+        let reclaims = n > 0 || taken.as_ref().is_some_and(|t| t.more());
+        // Rows the condition has chosen are not asked it again: it is asked
+        // of the waiting rows first.
+        if let Some(taken) = taken.as_mut().filter(|t| !t.chosen) {
+            Box::pin(taken.write(&**table, deleted_by, u64::MAX)).await?;
         }
-        return Ok(groups + rows);
+        n += table
+            .delete_rows_stamping(where_clause, query_row_fetch.clone(), limit, deleted_by, Some(seen.clone()), collect.as_deref_mut())
+            .await?;
+        while let Some(taken) = taken.as_mut().filter(|t| t.more()) {
+            let first = table.data()?.ids.handed_out();
+            let here = table.slots_from_here().await?;
+            Box::pin(taken.write(&**table, deleted_by, store::taken_at_once(&**table, None))).await?;
+            let brought = |p: &RowPointer| p.xmin == deleted_by && p.row_id() > first;
+            n += Box::pin(table.delete_rows_locked(
+                "",
+                query_row_fetch.clone(),
+                None,
+                deleted_by,
+                Some(seen.clone()),
+                None,
+                collect.as_deref_mut(),
+                Some(&brought),
+                None,
+                Some(&here),
+            ))
+            .await?
+            .unwrap_or_default();
+        }
+        if reclaims {
+            store::reclaim_soon(table.clone());
+        }
+        return Ok(n);
     }
+    let _ = written;
     let n = table.delete_rows_as_of(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
     // The row groups a DELETE of every row dropped give their room back.
     #[cfg(feature = "columnar")]
@@ -672,6 +736,246 @@ pub async fn delete_rows_routed(
         crate::core::columnar::store::reclaim_soon(table.clone());
     }
     Ok(n)
+}
+
+/// The condition a statement asks of a column-only table's row groups:
+/// `written`, as the statement spells it, or `where_clause` where no one
+/// kept that; `None` for a statement without one.
+#[cfg(feature = "columnar")]
+fn written_condition<'a>(where_clause: &'a str, written: Option<&'a (String, Option<String>)>) -> Option<(&'a str, Option<&'a str>)> {
+    if where_clause.trim().is_empty() {
+        return None;
+    }
+    Some(match written {
+        Some((text, alias)) => (text.as_str(), alias.as_deref()),
+        None => (where_clause, None),
+    })
+}
+
+/// An `UPDATE` of `table`'s rows, as [`Table::update_rows_as_of`]: that of a
+/// column-only table too. The rows of its row groups that `written` (see
+/// [`delete_rows_routed`]) holds for are first written as rows, by the
+/// statement's own transaction
+/// ([`crate::core::columnar::store::mark_out`]), and changed there as a row
+/// table's are. They go into row groups again once it has committed.
+///
+/// Many of them go from their row groups into new ones instead, when the
+/// statement asks for nothing that is done row by row
+/// ([`Table::changes_groups`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_rows_routed(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_clause: &str,
+    query_row_fetch: RowFetch,
+    updates: smallvec::SmallVec<[ColumnWritePayload; 32]>,
+    expressions: &[(u32, crate::core::rql::expr::Expr)],
+    written_by: TxId,
+    visibility: Option<Visibility>,
+    collect: Option<&mut WrittenRows>,
+    written: Option<&(String, Option<String>)>,
+) -> Result<u64> {
+    #[cfg(feature = "columnar")]
+    if table.schema.special.is_column_only() {
+        use crate::core::columnar::store;
+        table.data()?;
+        crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        // One snapshot for both halves, as in `delete_rows_routed`.
+        let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(written_by));
+        let condition = written_condition(where_clause, written);
+        let mut taken =
+            Box::pin(store::mark_out(table, condition, Some((where_clause, &query_row_fetch)), &seen, written_by, None)).await?;
+        let reclaims = taken.more();
+        let mut collect = collect;
+        let mut n = 0;
+        // Rows the condition has chosen are not asked it again: it is asked
+        // of the waiting rows first, and of nothing after that.
+        let asked = condition.map(|(text, _)| text).filter(|_| !taken.chosen);
+        // So many rows are changed from group to group: no row of them is
+        // written to the row files.
+        let directly = collect.is_none() && store::regroup::worth(&**table, &taken) && table.changes_groups(&updates, expressions, written_by);
+        if taken.chosen || directly {
+            n += Box::pin(table.update_rows_body(
+                where_clause,
+                query_row_fetch.clone(),
+                updates.iter().map(copied).collect(),
+                expressions,
+                None,
+                written_by,
+                Some(seen.clone()),
+                collect.as_deref_mut(),
+                None,
+                None,
+                None,
+            ))
+            .await?;
+            if !taken.more() {
+                if store::worth_gathering(&**table, n, asked).await? {
+                    Box::pin(store::gather(&**table, written_by, None)).await?;
+                }
+                return Ok(n);
+            }
+        }
+        if directly {
+            let waited = n;
+            n += Box::pin(store::regroup::change(&**table, &mut taken, &updates, expressions, written_by)).await?;
+            if waited > 0 && store::worth_gathering(&**table, waited, None).await? {
+                Box::pin(store::gather(&**table, written_by, None)).await?;
+            }
+            store::reclaim_soon(table.clone());
+            return Ok(n);
+        }
+        let at_once = store::taken_at_once(&**table, asked);
+        // So many rows at a time, however many the statement changes. Those
+        // changed are in row groups again before the next are brought out:
+        // the row files hold no row then that this statement has written, and
+        // none is changed twice. The rows of all slices but the first are
+        // looked for in the slots they were brought to: each look through all
+        // the slots the earlier ones left cost more than the one before.
+        let mut slices = 0u64;
+        loop {
+            let first = table.data()?.ids.handed_out();
+            let here = table.slots_from_here().await?;
+            Box::pin(taken.write(&**table, written_by, at_once)).await?;
+            let brought = |p: &RowPointer| p.xmin == written_by && p.row_id() > first;
+            let changed = Box::pin(table.update_rows_body(
+                if taken.chosen { "" } else { where_clause },
+                query_row_fetch.clone(),
+                updates.iter().map(copied).collect(),
+                expressions,
+                None,
+                written_by,
+                Some(seen.clone()),
+                collect.as_deref_mut(),
+                None,
+                taken.chosen.then_some(&brought as &(dyn Fn(&RowPointer) -> bool + Send + Sync)),
+                // (The first asks the waiting rows too, unless the condition
+                // has been asked of them.)
+                (taken.chosen || slices > 0).then_some(&here),
+            ))
+            .await?;
+            n += changed;
+            let more = taken.more();
+            if more || store::worth_gathering(&**table, changed, asked).await? {
+                // (The first takes what earlier statements left too.)
+                let gathered = Box::pin(store::gather(&**table, written_by, (slices > 0).then_some(&here))).await?;
+                if more && gathered < changed {
+                    return Err(std::io::Error::other(format!(
+                        "{}: {changed} rows were changed and {gathered} put into row groups again",
+                        table.schema.name
+                    )));
+                }
+            }
+            if !more {
+                break;
+            }
+            slices += 1;
+        }
+        if reclaims {
+            store::reclaim_soon(table.clone());
+        }
+        return Ok(n);
+    }
+    let _ = written;
+    table.update_rows_as_of(where_clause, query_row_fetch, updates, expressions, None, written_by, visibility, collect).await
+}
+
+/// Locks the rows of column-only `table` that `named` names, as `seen` sees
+/// them, by making each a row `own` has written, with the values it had: those
+/// of its row groups are brought out of them, those that wait are written
+/// again. False when a key has no row there, and none is locked, or when one
+/// was changed meanwhile.
+///
+/// Each row is looked at once, however many are named. `by`: a condition that
+/// holds for all of them (as the row files are asked it, its columns, and as
+/// it is written), which passes over most row groups when they are few.
+#[cfg(feature = "columnar")]
+pub(crate) async fn lock_rows_routed(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    named: &mut crate::core::columnar::store::Named,
+    seen: &Visibility,
+    own: TxId,
+    by: Option<(&str, &RowFetch, Option<&(String, Option<String>)>)>,
+) -> Result<bool> {
+    use crate::core::columnar::store;
+    table.data()?;
+    crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+    let waiting = Box::pin(store::waiting_named(&**table, named, seen)).await?;
+    let condition = by.and_then(|(clause, _, written)| written_condition(clause, written));
+    let by_row = by.map(|(clause, fetch, _)| (clause, fetch));
+    let mut taken = Box::pin(store::mark_out(table, condition, by_row, seen, own, Some(&mut *named))).await?;
+    if named.missing() {
+        return Ok(false);
+    }
+    let reclaims = taken.more();
+    if !waiting.is_empty() {
+        let these = |p: &RowPointer| waiting.contains(&(p.row_id(), p.xmin));
+        let written = Box::pin(table.update_rows_body(
+            "",
+            Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(&table.schema.fields),
+            smallvec::SmallVec::new(),
+            &[],
+            None,
+            own,
+            Some(seen.clone()),
+            None,
+            None,
+            Some(&these),
+            None,
+        ))
+        .await?;
+        if written < waiting.len() as u64 {
+            return Ok(false);
+        }
+    }
+    // (Once gathered, no row it has written lies before those of the next.)
+    let mut gathered = false;
+    while taken.more() {
+        let here = table.slots_from_here().await?;
+        let n = Box::pin(taken.write(&**table, own, store::taken_at_once(&**table, None))).await?;
+        if taken.more() || store::worth_gathering(&**table, n, None).await? {
+            Box::pin(store::gather(&**table, own, gathered.then_some(&here))).await?;
+            gathered = true;
+        }
+    }
+    if reclaims {
+        store::reclaim_soon(table.clone());
+    }
+    Ok(true)
+}
+
+/// The slots a write looks for its rows in, when the statement knows them: a
+/// new version is always appended, so what it brings in lies past where the
+/// pointers ended before. Of use while no compaction has renumbered them.
+#[cfg_attr(not(any(feature = "columnar", feature = "sharding_raft")), allow(dead_code))]
+pub(crate) struct Within {
+    slots: Arc<CandidateBitmap>,
+    renumbered: u64,
+}
+
+impl Within {
+    /// `slots`, in order, and those from `end` on, where the pointers ended
+    /// when they were read.
+    #[cfg(feature = "sharding_raft")]
+    fn at(slots: Vec<u64>, end: u64, renumbered: u64) -> Within {
+        Within { slots: Arc::new(CandidateBitmap::sparse(slots, end)), renumbered }
+    }
+
+    /// The slots from `slot` on.
+    #[cfg(feature = "columnar")]
+    fn from(slot: u64, renumbered: u64) -> Within {
+        Within { slots: Arc::new(CandidateBitmap::sparse(Vec::new(), slot)), renumbered }
+    }
+}
+
+/// An assignment once more, for a write that takes its own.
+#[cfg(feature = "columnar")]
+fn copied(payload: &ColumnWritePayload) -> ColumnWritePayload {
+    ColumnWritePayload {
+        data: payload.data.clone(),
+        write_order: payload.write_order,
+        column_type: payload.column_type.clone(),
+        size: payload.size,
+    }
 }
 
 /// The database that owns `table`, as its cache scope names it: nothing for
@@ -692,11 +996,23 @@ impl<S: StorageIO> Table<S> {
         self.data.as_ref().ok_or_else(|| shell_refusal(&self.schema.name))
     }
 
-    /// Refuses a read of the row files of a column-only table: its rows
-    /// are in its row groups, which only the columnar engine reads, and an
-    /// answer from the row files alone would be short of them.
+    /// Refuses a read of the row files of a column-only table alone: its
+    /// rows are in its row groups, and an answer from the row files would be
+    /// short of them. A scan reads both (`columnar::store::scan`), unless
+    /// `RDB_COLUMN_ONLY_FALLBACK_ROWS=0` leaves them to the columnar engine.
     #[inline]
     fn row_reads(&self) -> std::io::Result<()> {
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() && !crate::core::columnar::exec::fallback::scans(&self.schema.name) {
+            return Err(column_only_refusal(&self.schema.name, "this statement"));
+        }
+        Ok(())
+    }
+
+    /// Refuses what finds a row of a column-only table by its place in the
+    /// row files.
+    #[inline]
+    fn row_writes(&self) -> std::io::Result<()> {
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only() {
             return Err(column_only_refusal(&self.schema.name, "this statement"));
@@ -704,11 +1020,16 @@ impl<S: StorageIO> Table<S> {
         Ok(())
     }
 
-    /// Refuses a write that finds its rows in the row files, as
-    /// [`Self::row_reads`] refuses a read.
+    /// What a scan of a column-only table sees under `visibility`; `None` for
+    /// any other table.
+    #[cfg(feature = "columnar")]
     #[inline]
-    fn row_writes(&self) -> std::io::Result<()> {
-        self.row_reads()
+    fn column_only_scan(&self, visibility: &Visibility) -> Option<Visibility> {
+        if !self.schema.special.is_column_only() {
+            return None;
+        }
+        let passing = crate::core::rql::statement_snapshot::passed_over(&self.max_writer, visibility);
+        Some(passing.unwrap_or_else(|| visibility.clone()))
     }
 
     /// Whether this is a partitioned table's shell: schema only, no rows.
@@ -1051,7 +1372,7 @@ fn cache_generation_for(_visibility: &Visibility, generation: u64) -> Option<u64
 /// `{"a":1.0}` collide in PostgreSQL's unique index, and the hash index and
 /// key stripe a check goes through already key them alike.
 #[inline]
-fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
+pub(crate) fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
     // A legacy `CHAR` by its one stored form: an older build's `'a '` cell is
     // the `'a'` a new write stores (`value_codec::legacy_char_canonical`), and
     // compared byte for byte a UNIQUE column took the second.
@@ -1092,6 +1413,9 @@ pub struct UniqueViolation {
     /// Each clashing key's columns, as declared: one column for a `UNIQUE`
     /// column or a single-column primary key.
     pub keys: Vec<Vec<String>>,
+    /// The name of each, empty for a column's own: two partial indexes may
+    /// be over the same columns.
+    pub names: Vec<String>,
     message: String,
 }
 
@@ -1114,13 +1438,15 @@ impl std::error::Error for UniqueViolation {}
 #[derive(Default)]
 struct UniqueViolations {
     keys: Vec<Vec<String>>,
+    names: Vec<String>,
     first_message: Option<String>,
 }
 
 impl UniqueViolations {
-    fn push(&mut self, key: Vec<String>, message: String) {
+    fn push(&mut self, key: Vec<String>, name: &str, message: String) {
         self.first_message.get_or_insert(message);
         self.keys.push(key);
+        self.names.push(name.to_string());
     }
 
     fn into_result(self) -> Result<()> {
@@ -1128,7 +1454,7 @@ impl UniqueViolations {
             None => Ok(()),
             Some(message) => Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                UniqueViolation { keys: self.keys, message },
+                UniqueViolation { keys: self.keys, names: self.names, message },
             )),
         }
     }
@@ -1155,13 +1481,45 @@ pub(crate) struct OwnKeys {
     /// Their keys are the ones in `written`, so the table's view of them is
     /// skipped.
     updated: std::collections::HashSet<u64>,
+    /// Per exclusion constraint and the values of its `=` columns, the keys
+    /// written so far: they are compared, not looked up.
+    excluding: std::collections::HashMap<(usize, Vec<u8>), Vec<Vec<Vec<u8>>>>,
 }
 
+/// A new row's key under an exclusion constraint, and what it met.
+struct Excluding<'a> {
+    /// Each column, the value written to it, and its operator.
+    compared: Vec<(&'a SchemaField, &'a [u8], crate::core::rql::exclusion::Operator)>,
+    /// The key of the row it conflicts with.
+    existing: Vec<Vec<u8>>,
+}
+
+impl Excluding<'_> {
+    /// Whether every operator is true of the key and the one `other` gives,
+    /// column by column; a NULL (`None`) conflicts with nothing.
+    fn conflicts<'v>(&self, other: impl Fn(usize) -> Option<&'v [u8]>) -> std::result::Result<bool, String> {
+        for (at, (field, value, operator)) in self.compared.iter().enumerate() {
+            let Some(stored) = other(at) else { return Ok(false) };
+            if !operator.holds(&field.db_type, stored, value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// About what the log keeps in memory of a row overwritten in place, until
+/// the commit.
+const STAGED_OVERWRITE: u64 = 200;
+
 impl OwnKeys {
+    /// About what a row takes here.
+    const HELD: u64 = 128;
+
     /// A key as the check compares it: each value length-prefixed, a
     /// document in its canonical form (`same_unique_value` compares documents
     /// by value and everything else by bytes).
-    fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
+    pub(crate) fn key<'a>(values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> Vec<u8> {
         let mut out = Vec::new();
         for (field, value) in values {
             let mut one = Vec::new();
@@ -1195,6 +1553,23 @@ impl OwnKeys {
     fn claim(&mut self, constraint: usize, key: Vec<u8>) -> bool {
         self.written.entry(constraint).or_default().insert(key)
     }
+
+    /// Whether an earlier row of the statement wrote a key `row` conflicts
+    /// with under the exclusion constraint `constraint`, that key then in
+    /// `row.existing`; else `row`'s is kept for the rows to come.
+    fn meets(&mut self, constraint: usize, row: &mut Excluding<'_>) -> std::result::Result<bool, String> {
+        use crate::core::rql::exclusion::Operator;
+        let equal = Self::key(row.compared.iter().filter(|(_, _, op)| *op == Operator::Equal).map(|(f, v, _)| (*f, *v)));
+        let earlier = self.excluding.entry((constraint, equal)).or_default();
+        for other in earlier.iter() {
+            if row.conflicts(|at| other.get(at).map(Vec::as_slice))? {
+                row.existing = other.clone();
+                return Ok(true);
+            }
+        }
+        earlier.push(row.compared.iter().map(|(_, v, _)| v.to_vec()).collect());
+        Ok(false)
+    }
 }
 
 /// A filter-index change staged until the write it describes is durable.
@@ -1218,8 +1593,88 @@ enum PendingFilterOp {
     /// for an in-place overwrite: the slot keeps its number and changes its
     /// value, so its old keys must go now that the new value is durable.
     /// `None` for a version written at a fresh slot, which has no old keys.
-    Insert(u64, RowWrite, Option<Vec<Option<crate::core::index::KeyBuf>>>),
+    Insert(u64, StagedCells, Option<Vec<Option<crate::core::index::KeyBuf>>>),
 }
+
+/// The values of a written row its filters and indexes read, each with its
+/// `write_order`. A [`RowWrite`] has room for 32 columns in itself, over a
+/// kilobyte whatever the row holds, and every row of a statement was kept as
+/// one until its commit.
+struct StagedCells(Box<[(u32, crate::memory_pool::MemoryBlock)]>);
+
+impl StagedCells {
+    /// `row`'s values of `columns`, or all of them.
+    fn of(row: RowWrite, columns: Option<&[u32]>) -> StagedCells {
+        StagedCells(
+            row.columns_writing_data
+                .into_iter()
+                .filter(|c| columns.is_none_or(|columns| columns.contains(&c.write_order)))
+                .map(|c| (c.write_order, c.data))
+                .collect(),
+        )
+    }
+
+    /// About what it holds in memory.
+    fn bytes(&self) -> usize {
+        self.0.iter().map(|(_, data)| std::mem::size_of_val(data) + 8 + data.len()).sum()
+    }
+
+    /// The row as filters and indexes take it: they go by a value's column
+    /// and its bytes alone.
+    fn into_row(self) -> RowWrite {
+        RowWrite {
+            columns_writing_data: self
+                .0
+                .into_vec()
+                .into_iter()
+                .map(|(write_order, data)| ColumnWritePayload {
+                    size: data.len() as u32,
+                    data,
+                    write_order,
+                    column_type: DbType::UNKNOWN,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What waits for a statement's storage commit may take this much: past it
+/// the commit is made in parts, as it is when the log asks for that.
+const STAGED_AT_MOST: u64 = 16 << 20;
+
+fn staged_at_most() -> u64 {
+    #[cfg(test)]
+    match staged_test_hooks::AT_MOST.load(AtomicOrdering::Relaxed) {
+        0 => {}
+        bytes => return bytes,
+    }
+    STAGED_AT_MOST
+}
+
+#[cfg(test)]
+pub(crate) mod staged_test_hooks {
+    use super::AtomicU64;
+
+    /// In place of [`super::STAGED_AT_MOST`], for every statement of the
+    /// process; 0 is that one.
+    pub(crate) static AT_MOST: AtomicU64 = AtomicU64::new(0);
+    /// Commits made in parts for it.
+    pub(crate) static PARTS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// An UPDATE of more rows than this writes new versions, also where it could
+/// overwrite the old ones: those are held until the statement's end, as
+/// nothing could take a part of them back.
+const OVERWRITTEN_AT_MOST: usize = 100_000;
+
+/// And one of more rows than this whose rows are collected: those may lie in
+/// a file once they are written. One that cannot be read back fails the
+/// statement, and an overwritten row could not be put back then.
+const COLLECTED_AT_MOST: usize = 4096;
+
+/// Rows written between two looks at the statement's memory and at whether
+/// it is to stop.
+const ROWS_BETWEEN_LOOKS: u64 = 256;
 
 impl<S: StorageIO> TableData<S> {
     /// Applies filter-index changes staged during a batch, now that the batch's
@@ -1238,7 +1693,8 @@ impl<S: StorageIO> TableData<S> {
                     // A secondary index keeps the slot: vacuum forgets it once
                     // nothing can reach the version, reading its key back then.
                 }
-                PendingFilterOp::Insert(slot, row_write, old_keys) => {
+                PendingFilterOp::Insert(slot, cells, old_keys) => {
+                    let row_write = cells.into_row();
                     if let Some(filters) = self.filters.as_ref() {
                         filters.on_insert(Proof::from(ticket), slot, &row_write);
                     }
@@ -1259,6 +1715,15 @@ impl<S: StorageIO> TableData<S> {
     #[inline]
     fn maintains_indexes(&self) -> bool {
         self.filters.is_some() || self.indexes.is_some()
+    }
+
+    /// The columns that maintenance reads, by `write_order`.
+    fn maintained_columns(&self) -> Vec<u32> {
+        let mut columns = self.indexes.as_ref().map(|i| i.columns()).unwrap_or_default();
+        columns.extend(self.filters.iter().flat_map(|f| f.columns_read()));
+        columns.sort_unstable();
+        columns.dedup();
+        columns
     }
 
     /// Registers this read with the epoch registry, so reclamation cannot hand
@@ -1290,7 +1755,7 @@ impl<S: StorageIO> Table<S> {
     /// concurrent scan had not inserted yet, so a `DELETE` racing a `SELECT`
     /// left the deleted rows cached.
     #[inline]
-    fn invalidate_query_caches(&self) {
+    pub(crate) fn invalidate_query_caches(&self) {
         self.cache_generation.fetch_add(1, AtomicOrdering::AcqRel);
     }
 
@@ -1378,6 +1843,7 @@ impl<S: StorageIO> Table<S> {
         Self {
             schema,
             schema_unreadable: false,
+            schema_unread_why: None,
             io_schema,
             data: None,
             in_place_column_updates: AtomicU64::new(0).into(),
@@ -1399,6 +1865,7 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             columnar_changes: Default::default(),
             compaction_gate: StdArc::new(tokio::sync::RwLock::new(())),
+            renumbered: AtomicU64::new(0),
             forget: StdArc::new(std::sync::OnceLock::new()),
             write_generation: StdArc::new(CacheGuard::new(AtomicU64::new(0))),
             dead_stamps: StdArc::new(AtomicU64::new(0)),
@@ -1414,6 +1881,8 @@ impl<S: StorageIO> Table<S> {
             external: None,
             scan_only: StdArc::new(AtomicBool::new(false)),
             deferred_starts: parking_lot::Mutex::new(Vec::new()),
+            #[cfg(feature = "logical_replication")]
+            stream_layout: std::sync::OnceLock::new(),
         }
     }
 
@@ -1497,15 +1966,21 @@ impl<S: StorageIO> Table<S> {
         // table — and fabricating one both answers every later query wrongly
         // and *overwrites* whatever was still on disk.
         let mut schema_unreadable = false;
+        let mut schema_unread_why = None;
         let schema = {
-            if let Ok(schema) = TableSchema::load(io_schema.clone()).await {
+            let loaded = TableSchema::load(io_schema.clone()).await;
+            // Files that are there and could not be read are not written over.
+            let unread = loaded.as_ref().is_err_and(|e| !crate::core::torn_tail::says_no_schema(e));
+            if let Ok(schema) = loaded {
                 schema
-            } else if columns.is_empty() {
+            } else if columns.is_empty() || unread {
+                let why = loaded.err().map(|e| e.to_string()).unwrap_or_default();
                 error!(
                     "table '{}' was opened but its schema could not be read; it is left \
-                     unusable rather than answering queries with no columns",
-                    table_name
+                     unusable rather than answering queries with no columns: {}",
+                    table_name, why
                 );
+                schema_unread_why = Some(why);
                 schema_unreadable = true;
                 // Deliberately not saved: the bytes on disk are the only copy
                 // of the real schema, and a recovery that could not read them
@@ -1527,6 +2002,7 @@ impl<S: StorageIO> Table<S> {
                     Err(e) => {
                         error!("table '{}': its schema could not be written: {}", table_name, e);
                         schema_unreadable = true;
+                        schema_unread_why = Some(e.to_string());
                         TableSchema::new(table_name.to_string(), false)
                     }
                 }
@@ -1546,6 +2022,7 @@ impl<S: StorageIO> Table<S> {
             stem: table_name,
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             io_pointers,
             io_rows,
@@ -1656,6 +2133,7 @@ impl<S: StorageIO> Table<S> {
             stem: &physical,
             schema,
             schema_unreadable: false,
+            schema_unread_why: None,
             io_schema,
             io_pointers,
             io_rows,
@@ -1735,6 +2213,7 @@ impl<S: StorageIO> Table<S> {
             stem,
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             io_pointers,
             io_rows,
@@ -2304,11 +2783,19 @@ impl<S: StorageIO> Table<S> {
         // forget sweep before one can run.
         #[cfg(feature = "columnar")]
         if schema.special.is_column_only() {
-            crate::core::columnar::store::register_only(&*io_pointers, columnar_changes.clone(), io_schema.clone());
+            let alive = maintenance_alive.clone();
+            crate::core::columnar::store::register_only(
+                &*io_pointers,
+                columnar_changes.clone(),
+                io_schema.clone(),
+                compaction_gate.clone(),
+                move || alive.load(AtomicOrdering::Acquire),
+            );
         }
         Self {
             schema,
             schema_unreadable,
+            schema_unread_why,
             io_schema,
             data: Some(TableData {
                 seal,
@@ -2344,6 +2831,7 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             columnar_changes,
             compaction_gate,
+            renumbered: AtomicU64::new(0),
             forget,
             write_generation,
             dead_stamps,
@@ -2357,6 +2845,8 @@ impl<S: StorageIO> Table<S> {
             external,
             scan_only: scan_only_flag,
             deferred_starts: parking_lot::Mutex::new(deferred_starts),
+            #[cfg(feature = "logical_replication")]
+            stream_layout: std::sync::OnceLock::new(),
         }
     }
 
@@ -2418,6 +2908,13 @@ impl<S: StorageIO> Table<S> {
         let manager = self.versions.load_full()?;
         let owner = crate::core::mvcc::owner::family_for(&manager)?;
         Some(gate::Family { manager, owner })
+    }
+
+    /// Who gives out this table's transactions: none for a table built
+    /// outside a database.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn transactions(&self) -> Option<StdArc<TransactionManager>> {
+        self.versions.load_full()
     }
 
     /// The addresses of this table's in-memory structures, for the census
@@ -2494,12 +2991,18 @@ impl<S: StorageIO> Table<S> {
         // too.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
+            #[cfg(feature = "columnar")]
+            crate::core::columnar::store::writes_ended(self).await;
         }
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only()
             && let Ok(d) = self.data()
         {
             crate::core::columnar::store::unregister_only(&*d.io_pointers);
+            // The instance that follows this one is told which row groups
+            // were made of rows that had waited: an older snapshot still
+            // sees them there.
+            crate::core::columnar::store::carry_moved(self).await;
         }
     }
 
@@ -2719,14 +3222,146 @@ impl<S: StorageIO> Table<S> {
         crate::core::cdc::database_of_scope(&self.cache_scope)
     }
 
+    /// The table as its rows' changes are told of it: made with the first
+    /// one. A schema change opens the table anew, so it stays right.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn stream_layout(&self) -> &StdArc<crate::core::cdc::Layout> {
+        self.stream_layout.get_or_init(|| StdArc::new(crate::core::cdc::Layout::of(&self.schema)))
+    }
+
+    /// The database whose Raft group this table's rows are recorded for.
+    #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
+    pub(crate) fn shard_database(&self) -> Option<u64> {
+        crate::core::shard::capture::database_of_scope(&self.cache_scope)
+    }
+
+    /// What a shard's Raft group is told of `row`, which goes: the row, or,
+    /// of a column-only table, what names it.
+    #[cfg(feature = "sharding_raft")]
+    fn gone_row(&self, row: &Row) -> crate::core::shard::capture::Op {
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return crate::core::columnar::store::named::gone_row(self, row);
+        }
+        crate::core::shard::capture::Op::Delete {
+            table: self.schema.name.clone(),
+            old: crate::core::shard::capture::image_of_row(row),
+        }
+    }
+
     /// Deletes, as `deleted_by`, the rows of a column-only table's row files
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
+    ///
+    /// `among`: only those of them it says yes to. `within`: where they are,
+    /// if that is known.
     #[cfg(feature = "columnar")]
-    pub(crate) async fn delete_waiting_rows(&self, deleted_by: TxId, visibility: Visibility) -> Result<u64> {
+    pub(crate) async fn delete_waiting_rows(
+        &self,
+        deleted_by: TxId,
+        visibility: Visibility,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
+    ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
-        self.delete_rows_stamping("", fetch, None, deleted_by, Some(visibility), None).await
+        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among, None, within).await?;
+        Ok(deleted.unwrap_or_default())
+    }
+
+    /// Stamps, as deleted by `tx` too, the rows of a column-only table's row
+    /// files that `before`, `tx`'s own snapshot, sees and `now` does not:
+    /// others deleted them since. How many. `tx` has put them where it finds
+    /// them, or wants none of them, and would read them by another layout
+    /// here ([`crate::core::columnar::store::apart`]).
+    ///
+    /// The stamp of who deleted a row is lost by it: the caller has the files
+    /// kept aside, whose copy a rollback puts back.
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn stamp_replaced(&self, tx: TxId, before: &Visibility, now: &Visibility) -> Result<u64> {
+        let d = self.data()?;
+        self.note_write(tx);
+        // As a DELETE takes them (`delete_rows_locked`).
+        let _watch = self.enter_write().await?;
+        let _ticket = gate::ticket(&self.gate, self.family()).await?;
+        let _gate = self.compaction_gate.read().await;
+        let _read = d.read_guard();
+        let _write = self.write_lock.write().await;
+        let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let mut txn = d.io_pointers.begin_txn();
+        let mut stamped = 0u64;
+        let mut at = 0;
+        while at < slots {
+            let n = (slots - at).min(4096);
+            let mut bytes = vec![0u8; n as usize * ROW_POINTER_RECORD_LEN];
+            if let Err(e) = d.io_pointers.read_data_into_buffer(&mut (at * ROW_POINTER_RECORD_LEN as u64), &mut bytes).await {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e);
+            }
+            for (record, slot) in bytes.chunks_exact(ROW_POINTER_RECORD_LEN).zip(at..) {
+                let mut p = RowPointer::from_slice(record.try_into().expect("one record"));
+                if !before.visible(p.deleted, p.xmin, p.xmax) || now.visible(p.deleted, p.xmin, p.xmax) {
+                    continue;
+                }
+                if let Err(e) = p.delete(d.io_pointers.clone(), slot * ROW_POINTER_RECORD_LEN as u64, Some(txn), tx).await {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+                stamped += 1;
+            }
+            at += n;
+            if crate::core::wal::should_break_transaction(&*d.io_pointers) {
+                d.io_pointers.commit_durable(txn).await?;
+                txn = d.io_pointers.begin_txn();
+            }
+        }
+        d.io_pointers.commit_durable(txn).await?;
+        // (Counted as dead by who deleted them.)
+        self.write_generation.fetch_add(1, AtomicOrdering::AcqRel);
+        if stamped > 0 {
+            self.invalidate_query_caches();
+        }
+        Ok(stamped)
+    }
+
+    /// The slots that rows written from now on are put in.
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn slots_from_here(&self) -> std::io::Result<Within> {
+        let d = self.data()?;
+        // (The length and the count are of one numbering.)
+        let _gate = self.compaction_gate.read().await;
+        Ok(Within::from(d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64, self.renumbered.load(AtomicOrdering::Acquire)))
+    }
+
+    /// [`Self::slots_from_here`] from `slot` on. The caller holds the gate
+    /// the slot was read under.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn slots_from(&self, slot: u64) -> Within {
+        Within::from(slot, self.renumbered.load(AtomicOrdering::Acquire))
+    }
+
+    /// The first slot `within` names; 0 once a compaction has renumbered
+    /// them. The caller holds the gate.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn first_slot_within(&self, within: Option<&Within>) -> u64 {
+        within.filter(|w| w.renumbered == self.renumbered.load(AtomicOrdering::Acquire)).map_or(0, |w| w.slots.next_candidate(0))
+    }
+
+    /// What a write's scan looks at: the slots `within` names, or what the
+    /// indexes and filters give for its clause. The caller holds the gate.
+    async fn candidates_of_write(
+        &self,
+        d: &TableData<S>,
+        within: Option<&Within>,
+        where_clause: &str,
+        limit: Option<u64>,
+    ) -> Option<Arc<CandidateBitmap>> {
+        if let Some(within) = within
+            && within.renumbered == self.renumbered.load(AtomicOrdering::Acquire)
+        {
+            return Some(within.slots.clone());
+        }
+        self.candidates_for(d, where_clause, limit).await
     }
 
     /// A row on its way into a column-only table's row groups, held to what
@@ -2946,10 +3581,29 @@ impl<S: StorageIO> Table<S> {
     /// snapshot: the statement is outside any transaction, but other
     /// transactions may be in flight and their rows must stay hidden.
     pub fn visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.kept_visibility_for(tx))
+    }
+
+    /// [`Self::visibility_for`] before what `tx` has done to this table is
+    /// asked: the rule for any table, which a statement may share.
+    fn kept_visibility_for(&self, tx: TxId) -> Visibility {
         match self.versions.load_full() {
             Some(manager) => Visibility::for_snapshot(manager.snapshot(tx), manager),
             None => Visibility::All,
         }
+    }
+
+    /// `seen` as it is for this table: a block that keeps its snapshot, and
+    /// has emptied the table or written every row of it again, reads it as of
+    /// then (`TransactionManager::renew`).
+    #[inline]
+    pub(crate) fn renewed(&self, seen: Visibility) -> Visibility {
+        if let Visibility::AsOf { snapshot, manager } = &seen
+            && let Some(now) = manager.renewed_as(snapshot, &self.schema.name)
+        {
+            return Visibility::for_snapshot(now, manager.clone());
+        }
+        seen
     }
 
     /// Whether this is a relation a statement made for itself (a CTE's or a
@@ -2965,6 +3619,12 @@ impl<S: StorageIO> Table<S> {
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
     /// everything, whatever the statement holds.
     pub fn read_visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.shared_visibility_for(tx))
+    }
+
+    /// [`Self::read_visibility_for`] for a statement that reads several tables
+    /// by the one it gets: each is asked for its own of it ([`Self::renewed`]).
+    pub(crate) fn shared_visibility_for(&self, tx: TxId) -> Visibility {
         let versions = self.versions.load();
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
@@ -2982,10 +3642,16 @@ impl<S: StorageIO> Table<S> {
             if filled_by > crate::core::mvcc::transaction::FROZEN_TX {
                 return self.visibility_for(filled_by);
             }
-            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
+            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.kept_visibility_for(tx));
         }
         let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
-        crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.kept_visibility_for(tx))
+    }
+
+    /// What this table is known by to `statement_snapshot::passing_over`.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn writer_mark(&self) -> &StdArc<AtomicU64> {
+        &self.max_writer
     }
 
     /// The highest transaction id that ever wrote this table (since it was
@@ -3010,20 +3676,20 @@ impl<S: StorageIO> Table<S> {
         if crate::core::rql::statement_snapshot::defer_target(manager, tx, &self.max_writer) {
             return None;
         }
-        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.kept_visibility_for(tx)).map(|seen| self.renewed(seen))
     }
 
     /// The snapshot a write scans under when its caller passed none: taken
     /// now, under the write lock, and settled against a deferred target
     /// (`statement_snapshot::settle_target`).
     fn target_visibility_under_lock(&self, tx: TxId) -> Visibility {
-        crate::core::rql::statement_snapshot::settle_target(&self.max_writer, tx, self.visibility_for(tx))
+        self.renewed(crate::core::rql::statement_snapshot::settle_target(&self.max_writer, tx, self.kept_visibility_for(tx)))
     }
 
     pub fn statement_visibility(&self, tx: TxId) -> Option<Visibility> {
         let versions = self.versions.load();
         let manager = versions.as_ref()?;
-        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(manager, tx, || self.kept_visibility_for(tx)).map(|seen| self.renewed(seen))
     }
 
     /// The rule for `tx` as of now, ignoring a snapshot it has pinned.
@@ -3040,8 +3706,8 @@ impl<S: StorageIO> Table<S> {
     }
 
     /// Announces a read of the row file: while the ticket is held, no bytes
-    /// of a version it may have found are given to another row.
-    #[cfg(feature = "columnar")]
+    /// of a version it may have found are given to another row, and the
+    /// outcome of no stamp it may have read is forgotten.
     pub(crate) fn reading(&self) -> std::io::Result<crate::core::vacuum::ReadTicket> {
         Ok(self.data()?.read_guard())
     }
@@ -3181,6 +3847,8 @@ impl<S: StorageIO> Table<S> {
         if self.is_retired() {
             return Ok(CompactReport::default());
         }
+        // Before a slot moves: a compaction that fails has moved some.
+        self.renumbered.fetch_add(1, AtomicOrdering::AcqRel);
         // The express lane's reads take no part in the gate: their cells
         // are closed and waited empty (`ReaderRegistry::lane_close`).
         let _lanes = d.readers.lane_close().await;
@@ -4065,6 +4733,29 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Ends the key `tuple` of a `NULLS NOT DISTINCT` constraint: the NULL
+    /// flags of its columns after their values, and nothing for the value of a
+    /// NULL, so that a NULL equals a NULL and neither `''` nor 0. Whoever is
+    /// handed the key tells it from a plain one by the flags.
+    fn with_null_flags<'a>(&'a self, tuple: &mut Vec<(&'a SchemaField, &'a [u8])>, row_write: &RowWrite) {
+        for at in 0..tuple.len() {
+            let (field, value) = tuple[at];
+            let Some(flag) = self.null_companion(field) else { continue };
+            let null = self.written_value_is_null(row_write, field, value);
+            if null {
+                tuple[at].1 = &[];
+            }
+            tuple.push((flag, if null { &[1] } else { &[0] }));
+        }
+    }
+
+    /// Whether the key `tuple` says that its column `field` is NULL.
+    fn null_in_key(tuple: &[(&SchemaField, &[u8])], field: &SchemaField) -> bool {
+        tuple.iter().any(|(flag, set)| {
+            crate::core::rql::nullable::is_flag_name_of(&flag.name, &field.name) && crate::core::rql::nullable::flag_is_set(set)
+        })
+    }
+
     /// The constraint a column's own UNIQUE is, as PostgreSQL names it: the
     /// table's `_pkey` when it is the primary key, its `_<column>_key`
     /// otherwise.
@@ -4113,6 +4804,54 @@ impl<S: StorageIO> Table<S> {
             }
             _ => key.name.clone(),
         }
+    }
+
+    /// What a clash on `key`, of the constraint `name`, is reported as: the
+    /// key after a colon, which pgwire sends as DETAIL (`Key (a, b)=(1, x)
+    /// already exists.`), as it does a foreign key's.
+    fn duplicate_key(&self, name: &str, key: &[(&SchemaField, &[u8])], row_write: Option<&RowWrite>) -> String {
+        let mut columns = Vec::with_capacity(key.len());
+        let mut values = Vec::with_capacity(key.len());
+        for (field, value) in key.iter().filter(|(f, _)| !crate::core::rql::nullable::is_flag(&f.name)) {
+            let null = Self::null_in_key(key, field);
+            // A companion holds its column's value folded: the column is
+            // named, with the value written to it.
+            let base = crate::core::rql::collation::companion_of(&field.name).and_then(|(base, _)| {
+                let field = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base))?;
+                let cell = row_write?.columns_writing_data.iter().find(|c| c.write_order == field.write_order as u32)?;
+                Some((field, cell.data.into_slice()))
+            });
+            // (What a collation compares is not the value written.)
+            if base.is_none() && crate::core::rql::collation::is_companion(&field.name) {
+                let message = format!("duplicate key value violates unique constraint \"{name}\"");
+                crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+                return message;
+            }
+            let (field, value) = base.unwrap_or((*field, *value));
+            // An expression of a unique index is kept in a hidden column: the
+            // client reads the expression it wrote.
+            columns.push(if crate::core::rql::expression_key::is_column(&field.name) {
+                crate::core::rql::expression_key::shown(&field.name, &self.schema.generated)
+            } else {
+                crate::core::rql::catalog_views::pg_ident(&field.name)
+            });
+            values.push(match field.literal_type() {
+                _ if null => "null".to_string(),
+                // As SQL Server and MySQL write a bit.
+                DbType::BOOL if crate::core::statement_clock::front_end() => {
+                    value.first().copied().unwrap_or(0).min(1).to_string()
+                }
+                ty => crate::pgwire::format_column_text_scaled(ty, value, field.scale)
+                    .unwrap_or_else(|| format!("{value:02x?}")),
+            });
+        }
+        let message = format!(
+            "duplicate key value violates unique constraint \"{name}\": key ({})=({}) already exists",
+            columns.join(", "),
+            values.join(", ")
+        );
+        crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+        message
     }
 
     async fn check_unique(
@@ -4181,10 +4920,16 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_value(field, value, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by)
-                .await?
-            {
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&[(field, value)], exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_value(field, value, exclude_id, stale, visibility, written_by).await?;
+            if let Some((existing, in_flight)) = found {
                 if in_flight {
                     // Another transaction is writing this value and has not
                     // finished. Whether that is a duplicate depends on whether
@@ -4207,34 +4952,16 @@ impl<S: StorageIO> Table<S> {
                         ),
                     ));
                 }
-                // The value, as a table-level key's message names it (the
-                // TDS front end shows it: `The duplicate key value is (1).`).
-                let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                    .unwrap_or_else(|| format!("{:02x?}", value));
-                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
-                violations.push(
-                    vec![field.name.clone()],
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {} = {}{}",
-                        self.column_constraint_name(&field.name),
-                        existing,
-                        field.name,
-                        rendered,
-                        updated
-                    ),
-                );
+                let name = self.column_constraint_name(&field.name);
+                log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(field.write_order as usize, OwnKeys::key(std::iter::once((field, value))))
             {
-                violations.push(
-                    vec![field.name.clone()],
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.column_constraint_name(&field.name)
-                    ),
-                );
+                let name = self.column_constraint_name(&field.name);
+                violations.push(vec![field.name.clone()], "", self.duplicate_key(&name, &[(field, value)], Some(row_write)));
             }
         }
 
@@ -4282,11 +5009,14 @@ impl<S: StorageIO> Table<S> {
                 // like a repeat of the first and a nullable `UNIQUE (col)` could
                 // hold exactly one NULL — which is what stopped an import of a
                 // table PostgreSQL was perfectly happy with.
-                if self.written_value_is_null(row_write, field, value) {
+                if !key.nulls_equal && self.written_value_is_null(row_write, field, value) {
                     skip = true;
                     break;
                 }
                 tuple.push((field, value));
+            }
+            if key.nulls_equal && !skip {
+                self.with_null_flags(&mut tuple, row_write);
             }
 
             // A partial unique index constrains only the rows its predicate
@@ -4313,10 +5043,31 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
 
-            if let Some((existing, in_flight)) = self
-                .find_row_with_tuple(&tuple, exclude_id, own.as_deref().map(|o| &o.updated), visibility, written_by, condition)
-                .await?
-            {
+            // An exclusion constraint compares by its operators.
+            if let Some(exclusion) = &key.exclusion {
+                let compared = tuple.iter().zip(&exclusion.operators).map(|((f, v), op)| (*f, *v, *op)).collect();
+                let excluding = Excluding { compared, existing: Vec::new() };
+                let met = Box::pin(self.excluded(position, excluding, exclude_id, visibility, written_by, own.as_deref_mut(), condition))
+                    .await?;
+                if let Some(message) = met {
+                    violations.push(key.columns.clone(), &key.name, message);
+                }
+                continue;
+            }
+
+            let stale = own.as_deref().map(|o| &o.updated);
+            #[cfg(feature = "columnar")]
+            let found = if self.schema.special.is_column_only() {
+                Box::pin(self.column_only_holder(&tuple, exclude_id, stale, written_by)).await?
+            } else {
+                self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?
+            };
+            #[cfg(not(feature = "columnar"))]
+            let found = self.find_row_with_tuple(&tuple, exclude_id, stale, visibility, written_by, condition, None).await?;
+            if let Some((existing, in_flight)) = found {
+                if self.puts_off(key, &tuple, row_write, written_by, assigned.is_some(), in_flight) {
+                    continue;
+                }
                 // Another transaction's unfinished write: replayed, not
                 // guessed at — the single-column rule above, for the reason
                 // given there.
@@ -4336,53 +5087,175 @@ impl<S: StorageIO> Table<S> {
                 // and a table with no duplicate values at all has produced it.
                 // Printing what the two rows are said to share is what makes
                 // the next occurrence diagnosable rather than another hunt.
-                let shown: Vec<String> = tuple
-                    .iter()
-                    .map(|(field, value)| {
-                        let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
-                            .unwrap_or_else(|| format!("{:02x?}", value));
-                        // An expression of a unique index is kept in a hidden
-                        // column: the client reads the expression it wrote.
-                        format!(
-                            "{} = {}",
-                            crate::core::rql::expression_key::shown(&field.name, &self.schema.generated),
-                            rendered
-                        )
-                    })
-                    .collect();
-                // An update names the row it moves; an insert's row has no id
-                // yet, and printed as `None` it read like a lost value.
-                let updated = exclude_id.map(|id| format!("; the row being updated is {}", id)).unwrap_or_default();
-                violations.push(
-                    key.columns.clone(),
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (row {} already holds it): {}{}",
-                        self.shown_key_name(key),
-                        existing,
-                        shown.join(", "),
-                        updated
-                    ),
-                );
+                // (The rows' ids are the log's: a client has no use for them.)
+                let name = self.shown_key_name(key);
+                log::debug!("{name}: row {existing} holds the key written (updating {exclude_id:?})");
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&name, &tuple, Some(row_write)));
                 continue;
             }
             if let Some(own) = own.as_deref_mut()
                 && !own.claim(Self::unique_key_constraint(position), OwnKeys::key(tuple.iter().copied()))
+                && !self.puts_off(key, &tuple, row_write, written_by, true, false)
             {
-                violations.push(
-                    key.columns.clone(),
-                    format!(
-                        "duplicate key value violates unique constraint \"{}\" (an earlier row of this statement holds it)",
-                        self.shown_key_name(key)
-                    ),
-                );
+                violations.push(key.columns.clone(), &key.name, self.duplicate_key(&self.shown_key_name(key), &tuple, Some(row_write)));
             }
         }
 
         violations.into_result()
     }
 
+    /// What a new row's key is refused for under the exclusion constraint at
+    /// `position`: the message of the first row it conflicts with, `None`
+    /// when there is none. As a key's own check in [`Self::check_unique`]
+    /// has it: the rows under the values of its `=` columns are asked, one
+    /// that is not finished yet is waited for, and an UPDATE's own rows count.
+    #[allow(clippy::too_many_arguments)]
+    async fn excluded(
+        &self,
+        position: usize,
+        mut row: Excluding<'_>,
+        exclude_id: Option<u64>,
+        visibility: &Visibility,
+        written_by: TxId,
+        own: Option<&mut OwnKeys>,
+        condition: Option<&crate::core::rql::expr::Cond>,
+    ) -> Result<Option<String>> {
+        use crate::core::rql::exclusion::Operator;
+        let key = &self.schema.unique_keys[position];
+        let equal: Vec<(&SchemaField, &[u8])> =
+            row.compared.iter().filter(|(_, _, op)| *op == Operator::Equal).map(|(f, v, _)| (*f, *v)).collect();
+        let stale = own.as_deref().map(|o| &o.updated);
+        // (A column-only table takes none: `Database::add_table`.)
+        let found =
+            self.find_row_with_tuple(&equal, exclude_id, stale, visibility, written_by, condition, Some(&mut row)).await?;
+        if let Some((existing, in_flight)) = found {
+            if in_flight {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "exclusion constraint {} is being written by another transaction{}",
+                        key.describe(),
+                        Self::CONFLICT_RETRYABLE
+                    ),
+                ));
+            }
+            log::debug!("{}: row {existing} conflicts with the one written (updating {exclude_id:?})", key.name);
+            return Ok(Some(self.exclusion_message(key, &row)));
+        }
+        if let Some(own) = own
+            && own
+                .meets(Self::unique_key_constraint(position), &mut row)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+        {
+            return Ok(Some(self.exclusion_message(key, &row)));
+        }
+        Ok(None)
+    }
+
+    /// The conflict of `row` with the key it met, which pgwire sends as
+    /// PostgreSQL's message and DETAIL (`duplicate_key`).
+    fn exclusion_message(&self, key: &crate::core::rql::unique_key::UniqueKey, row: &Excluding<'_>) -> String {
+        let mut message = format!("conflicting key value violates exclusion constraint \"{}\"", key.name);
+        // (What a collation compares is not the value written.)
+        if !row.compared.iter().any(|(f, _, _)| crate::core::rql::collation::is_companion(&f.name)) {
+            let shown = |value: &[u8], field: &SchemaField| {
+                crate::core::rql::failing_row::text_of(field, value).unwrap_or_else(|| format!("{value:02x?}"))
+            };
+            let columns: Vec<String> = row
+                .compared
+                .iter()
+                .map(|(f, _, _)| crate::core::rql::exclusion::shown_column(&f.name, &self.schema.generated))
+                .collect();
+            let written: Vec<String> = row.compared.iter().map(|(f, v, _)| shown(v, f)).collect();
+            let existing: Vec<String> = row.compared.iter().zip(&row.existing).map(|((f, _, _), v)| shown(v, f)).collect();
+            let columns = columns.join(", ");
+            message.push_str(&format!(
+                ": key ({columns})=({}) conflicts with existing key ({columns})=({})",
+                written.join(", "),
+                existing.join(", ")
+            ));
+        }
+        crate::core::rql::failing_row::note_table(&message, &self.schema.name);
+        message
+    }
+
+    /// Whether the clash of `row_write` on `key`, whose value is `tuple`, is
+    /// looked at later ([`deferred_constraints::put_off`]). `changes`: the
+    /// statement updates rows.
+    ///
+    /// [`deferred_constraints::put_off`]: crate::core::rql::deferred_constraints::put_off
+    fn puts_off(
+        &self,
+        key: &crate::core::rql::unique_key::UniqueKey,
+        tuple: &[(&SchemaField, &[u8])],
+        row_write: &RowWrite,
+        written_by: TxId,
+        changes: bool,
+        in_flight: bool,
+    ) -> bool {
+        use crate::core::rql::deferred_constraints::{KeyValue, put_off};
+        if !key.deferral.deferrable() {
+            return false;
+        }
+        let Some(manager) = self.versions.load_full() else { return false };
+        // `cache_scope`: the database's id, the table's name, the instance.
+        let mut scope = self.cache_scope.split('\0');
+        let Some(Ok(database)) = scope.next().map(str::parse::<u64>) else { return false };
+        let Some(table) = scope.next() else { return false };
+        let value = || KeyValue {
+            table: table.to_string(),
+            name: key.name.clone(),
+            values: tuple.iter().map(|(field, value)| (field.name.clone(), value.to_vec())).collect(),
+            message: self.duplicate_key(&self.shown_key_name(key), tuple, Some(row_write)),
+        };
+        put_off(database, manager.top_level(written_by), key.deferral, changes, in_flight, value, &key.name)
+    }
+
+    /// Whether two rows that `tx` sees have the value `values` of the key
+    /// `name`. An error to be tried again where the second is of a
+    /// transaction that has not ended.
+    pub(crate) async fn key_held_twice(&self, name: &str, values: &[(String, Vec<u8>)], tx: TxId) -> Result<bool> {
+        let found = self.schema.unique_keys.iter().enumerate().find(|(_, k)| !k.is_deleted && k.name.eq_ignore_ascii_case(name));
+        let Some((position, _)) = found else { return Ok(false) };
+        let mut tuple: Vec<(&SchemaField, &[u8])> = Vec::with_capacity(values.len());
+        for (column, value) in values {
+            let Some(field) = self.schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)) else {
+                return Ok(false);
+            };
+            tuple.push((field, value.as_slice()));
+        }
+        // As an insert of the value looks for it (`index_probe`).
+        let stripe = Self::constraint_stripe(Self::unique_key_constraint(position), tuple.iter().copied());
+        let _write = self.unique_lock.lock(&[stripe]).await;
+        let visibility = self.visibility_for(tx);
+        let mut met = std::collections::HashSet::new();
+        let (mut held, mut waits) = (0, false);
+        while let Some((row, in_flight)) = self.find_row_with_tuple(&tuple, None, Some(&met), &visibility, tx, None, None).await? {
+            met.insert(row);
+            if in_flight {
+                waits = true;
+            } else {
+                held += 1;
+            }
+            if held > 1 {
+                return Ok(true);
+            }
+        }
+        if held == 1 && waits {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("UNIQUE constraint {name} is being written by another transaction{}", Self::CONFLICT_RETRYABLE),
+            ));
+        }
+        Ok(false)
+    }
+
     /// Id of a live row whose whole tuple equals `tuple`, other than
     /// `exclude_id`.
+    ///
+    /// `excluding`: of an exclusion constraint, whose `=` columns `tuple` is
+    /// (it may have none, and every row is read then), a row conflicts only
+    /// when all its operators are true; its key is put there.
     ///
     /// The filter can only narrow on one column at a time, so the probe runs on
     /// the first column it indexes and every surviving candidate is then
@@ -4397,13 +5270,23 @@ impl<S: StorageIO> Table<S> {
         visibility: &Visibility,
         written_by: TxId,
         predicate: Option<&crate::core::rql::expr::Cond>,
+        mut excluding: Option<&mut Excluding<'_>>,
     ) -> Result<Option<(u64, bool)>> {
         // As for one column: sampled again while a round meets a version
         // replaced after the snapshot (see `Supersessions`).
         let mut supersessions = Supersessions::default();
         for _ in 0..Supersessions::MAX_ROUNDS {
             let found = self
-                .find_row_with_tuple_once(tuple, exclude_id, stale, visibility, written_by, predicate, &mut supersessions)
+                .find_row_with_tuple_once(
+                    tuple,
+                    exclude_id,
+                    stale,
+                    visibility,
+                    written_by,
+                    predicate,
+                    excluding.as_deref_mut(),
+                    &mut supersessions,
+                )
                 .await?;
             if found.is_some() || !supersessions.take_fresh() {
                 return Ok(found);
@@ -4430,6 +5313,7 @@ impl<S: StorageIO> Table<S> {
         // A partial key's predicate: a row holding the tuple conflicts only
         // when the predicate holds for it too.
         predicate: Option<&crate::core::rql::expr::Cond>,
+        excluding: Option<&mut Excluding<'_>>,
         supersessions: &mut Supersessions,
     ) -> Result<Option<(u64, bool)>> {
         let d = self.data()?;
@@ -4457,10 +5341,12 @@ impl<S: StorageIO> Table<S> {
         };
 
         if let (false, Some(filters), true) = (from_index, d.filters.as_ref(), by_bytes) {
-            match tuple
-                .iter()
-                .find(|(field, _)| filters.indexes(field.write_order as u32))
-            {
+            // (A NULL is told by its flag, which no filter holds.)
+            match tuple.iter().find(|(field, _)| {
+                filters.indexes(field.write_order as u32)
+                    && !crate::core::rql::nullable::is_flag(&field.name)
+                    && !Self::null_in_key(tuple, field)
+            }) {
                 Some((field, value)) => {
                     let program = SargProgram {
                         root: MaskExpr::Pred(SargPredicate {
@@ -4499,11 +5385,38 @@ impl<S: StorageIO> Table<S> {
         let schema_ids: Vec<u64> = columns_fetching_data.iter().map(|c| c.schema_id).collect();
         // A stored NULL holds the type's zeroes — empty bytes for text — so a
         // row whose companion says NULL must not match a written `''`.
+        // (The key of a `NULLS NOT DISTINCT` constraint holds the flags.)
+        let nulls_equal = tuple.iter().any(|(f, _)| crate::core::rql::nullable::is_flag(&f.name));
         let mut flag_ids: Vec<u64> = Vec::new();
-        for (field, _) in tuple.iter() {
+        for (field, _) in tuple.iter().filter(|_| !nulls_equal) {
             if let Some(flag) = self.null_companion(field) {
                 let (column_offset, schema_id) =
                     calc.calculate_schema_offset(&flag.name, &self.schema.fields);
+                columns_fetching_data.push(ColumnFetchingData {
+                    column_offset,
+                    column_type: flag.db_type.clone(),
+                    size: flag.size,
+                    schema_id,
+                });
+                flag_ids.push(schema_id);
+            }
+        }
+        // The columns an exclusion constraint compares otherwise than by `=`.
+        let mut compared_ids: Vec<u64> = Vec::new();
+        for (field, _, _) in excluding.as_deref().into_iter().flat_map(|e| e.compared.iter()) {
+            let (column_offset, schema_id) = calc.calculate_schema_offset(&field.name, &self.schema.fields);
+            compared_ids.push(schema_id);
+            if columns_fetching_data.iter().any(|c| c.schema_id == schema_id) {
+                continue;
+            }
+            columns_fetching_data.push(ColumnFetchingData {
+                column_offset,
+                column_type: field.db_type.physical(),
+                size: field.size,
+                schema_id,
+            });
+            if let Some(flag) = self.null_companion(field) {
+                let (column_offset, schema_id) = calc.calculate_schema_offset(&flag.name, &self.schema.fields);
                 columns_fetching_data.push(ColumnFetchingData {
                     column_offset,
                     column_type: flag.db_type.clone(),
@@ -4594,6 +5507,10 @@ impl<S: StorageIO> Table<S> {
             });
             let all_match = !stored_null
                 && tuple.iter().zip(schema_ids.iter()).all(|((field, value), id)| {
+                    // What a NULL has stored for a value is compared to none.
+                    if nulls_equal && Self::null_in_key(tuple, field) {
+                        return true;
+                    }
                     row.columns
                         .iter()
                         .find(|c| u64::from(c.schema_id) == *id)
@@ -4602,6 +5519,17 @@ impl<S: StorageIO> Table<S> {
                         })
                 });
             if !all_match {
+                continue;
+            }
+            let compared = |at: usize| {
+                let id = *compared_ids.get(at)?;
+                row.columns.iter().find(|c| u64::from(c.schema_id) == id).map(|c| c.data.into_slice())
+            };
+            if let Some(excluding) = excluding.as_deref()
+                && !excluding
+                    .conflicts(compared)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            {
                 continue;
             }
             if let Some(predicate) = predicate {
@@ -4621,6 +5549,10 @@ impl<S: StorageIO> Table<S> {
                 }
                 continue;
             };
+            if let Some(excluding) = excluding {
+                excluding.existing =
+                    (0..compared_ids.len()).map(|at| compared(at).unwrap_or_default().to_vec()).collect();
+            }
             return Ok(Some((pointer.row_id(), in_flight)));
         }
 
@@ -4638,6 +5570,20 @@ impl<S: StorageIO> Table<S> {
     /// included, before this one looks.
     async fn index_probe(&self, d: &TableData<S>, columns: &[(&SchemaField, &[u8])]) -> Option<(Vec<u64>, u64)> {
         let indexes = d.indexes.as_ref()?;
+        // An index knows no flags: a NULL is under what is stored for its
+        // value, the zeroes of a fixed-width type and nothing for any other.
+        // A type wider than these has no short cut.
+        static ZEROES: [u8; 64] = [0; 64];
+        let mut keyed: SmallVec<[(&SchemaField, &[u8]); 4]> = SmallVec::new();
+        for (field, value) in columns.iter().filter(|(f, _)| !crate::core::rql::nullable::is_flag(&f.name)) {
+            let stored: &[u8] = match Self::null_in_key(columns, field) {
+                false => value,
+                true if field.db_type.is_variable_width() => &[],
+                true => ZEROES.get(..field.size as usize)?,
+            };
+            keyed.push((*field, stored));
+        }
+        let columns = &keyed[..];
         let wos: SmallVec<[u32; 4]> = columns.iter().map(|(f, _)| f.write_order as u32).collect();
         let index = indexes.exact(&wos)?;
         let n_slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
@@ -4813,14 +5759,29 @@ impl<S: StorageIO> Table<S> {
             let Some(fields) = self.unique_key_fields(key) else {
                 continue;
             };
-            let values: Option<SmallVec<[(&SchemaField, &[u8]); 4]>> = fields
+            let values: Option<Vec<(&SchemaField, &[u8])>> = fields
                 .iter()
                 .map(|f| value_of(f.write_order as u32).map(|v| (*f, v)))
                 .collect();
-            let Some(values) = values else {
+            let Some(mut values) = values else {
                 continue;
             };
-            if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
+            // Two rows that may conflict under an exclusion constraint have
+            // its `=` columns alike, all rows of one that has none.
+            if let Some(exclusion) = &key.exclusion {
+                if !values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
+                    let equal = values
+                        .into_iter()
+                        .zip(&exclusion.operators)
+                        .filter(|(_, op)| **op == crate::core::rql::exclusion::Operator::Equal)
+                        .map(|(value, _)| value);
+                    stripes.push(Self::constraint_hash(Self::unique_key_constraint(position), equal));
+                }
+                continue;
+            }
+            if key.nulls_equal {
+                self.with_null_flags(&mut values, row_write);
+            } else if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
                 continue;
             }
             stripes.push(Self::constraint_hash(
@@ -4892,8 +5853,10 @@ impl<S: StorageIO> Table<S> {
         }
         for (position, key) in self.schema.unique_keys.iter().enumerate() {
             // A partial key names no single row: every soft-deleted copy
-            // shares it. Its stripe is still taken through `lock_more`.
-            if key.predicate.is_some() {
+            // shares it. Its stripe is still taken through `lock_more`. (So is
+            // that of a key whose NULLs are equal, which has them in it.)
+            // An exclusion constraint names no single row either.
+            if !key.is_whole() || key.nulls_equal {
                 continue;
             }
             let fields = self.unique_key_fields(key)?;
@@ -5187,7 +6150,7 @@ impl<S: StorageIO> Table<S> {
     /// Linear in the pointer file. Intended for resolving a handle, not for
     /// query execution, which goes through the filter index.
     pub async fn locate_row_by_id(&self, id: u64) -> Result<Option<(u64, RowPointer)>> {
-        self.row_reads()?;
+        self.row_writes()?;
         let d = self.data()?;
         const RECORD: usize = ROW_POINTER_RECORD_LEN;
 
@@ -5815,6 +6778,10 @@ impl<S: StorageIO> Table<S> {
     /// one: a full-key equality on it is not a point.
     pub(crate) fn point_indexes(&self) -> Result<Vec<Vec<(u32, DbType, StdArc<str>)>>> {
         let d = self.data()?;
+        // (A column-only table's index knows the rows of its row files alone.)
+        if self.schema.special.is_column_only() {
+            return Ok(Vec::new());
+        }
         let Some(indexes) = d.indexes.as_ref().filter(|i| i.is_ready()) else {
             return Ok(Vec::new());
         };
@@ -6115,7 +7082,6 @@ impl<S: StorageIO> Table<S> {
     /// stops (`ON CONFLICT` skipping or updating it, or 23505) never has its
     /// key checked.
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
-        self.row_writes()?;
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
         if !self.has_unique {
@@ -6124,6 +7090,12 @@ impl<S: StorageIO> Table<S> {
         // The key as the insert would compare it (`character(n)` padding).
         self.hold_text_lengths(&mut row_write, |_| true, true)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        // A column-only table's check reads the pointers of its row files, which
+        // a compaction moves. Before the key's stripe, as an insert takes them.
+        let _gate = match self.schema.special.is_column_only() {
+            true => Some(self.compaction_gate.read().await),
+            false => None,
+        };
         let _write = self.unique_lock.lock(&self.unique_stripes(&row_write)).await;
         self.check_unique(&row_write, None, &self.visibility_for(written_by), written_by, None, None)
             .await
@@ -6260,8 +7232,8 @@ impl<S: StorageIO> Table<S> {
             crate::core::cdc::record(
                 db,
                 written_by,
+                self.stream_layout(),
                 crate::core::cdc::Raw::Insert {
-                    table: self.schema.name.clone(),
                     new: crate::core::cdc::image_of_write(&row_write),
                 },
             );
@@ -6346,10 +7318,24 @@ impl<S: StorageIO> Table<S> {
     /// retired) must both go in. The caller holds ACCESS EXCLUSIVE, so
     /// nothing else writes the table meanwhile. Indexed and filtered like any
     /// insert.
-    pub(crate) async fn insert_version(&self, mut row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+    pub(crate) async fn insert_version(&self, row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
         self.row_writes()?;
-        let d = self.data()?;
+        self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
+        self.write_version(row_write, xmin, xmax).await
+    }
+
+    /// [`Table::insert_version`] of a row out of a column-only table's row
+    /// groups, before the table keeps its rows in its row files
+    /// (`columnar::store::leave`).
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn insert_version_of_group(&self, row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+        self.data()?;
+        self.write_version(row_write, xmin, xmax).await
+    }
+
+    async fn write_version(&self, mut row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+        let d = self.data()?;
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
@@ -6484,6 +7470,13 @@ impl<S: StorageIO> Table<S> {
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
 
+        // (Boxed here and below: held inline it would be part of every
+        // read's future.)
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::count(self, query, schema_fields, &query_row_fetch, &seen)).await;
+        }
+
         let generation = self.cache_generation();
         let cache_generation = (cache && self.caches_queries()).then(|| cache_generation_for(&visibility, generation)).flatten();
         let base_candidates = self.candidates_unless_cached(d, query, None, cache_generation, false).await;
@@ -6589,6 +7582,21 @@ impl<S: StorageIO> Table<S> {
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
 
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::rows(
+                self,
+                query,
+                schema_fields,
+                query_row_fetch,
+                requested_row_fetch,
+                limit,
+                order_by,
+                &seen,
+            ))
+            .await;
+        }
+
         // Read before the scan, so a mutation that commits while it runs leaves
         // this query's cache entry stamped with a generation nobody will match.
         let generation = self.cache_generation();
@@ -6639,6 +7647,7 @@ impl<S: StorageIO> Table<S> {
             let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
                 .await
                 .unwrap();
+            iterator.set_in_order(order_by.is_none() && crate::core::rql::cte::keeps_order(&self.schema.name));
             iterator.set_candidates(match ceiling {
                 Some(upto) => {
                     let mut mask = CandidateBitmap::leading(n_slots, upto);
@@ -6837,6 +7846,10 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<Option<Vec<u8>>> {
         self.row_reads()?;
         let d = self.data()?;
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Ok(None);
+        }
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
         let Some(by_keys) = self.join_key_candidates(d, key_column, keys).await else {
@@ -7028,7 +8041,7 @@ impl<S: StorageIO> Table<S> {
         info!("Querying row (bytes mode)");
 
         let _gate = self.compaction_gate.read().await;
-        crate::core::row::row_stream::scan_holds(&self.compaction_gate);
+        let _told = crate::core::row::row_stream::scan_holds(&self.compaction_gate);
         let _read = d.read_guard();
 
         // The SNAPSHOT is taken first, then the generation — that order is
@@ -7048,6 +8061,20 @@ impl<S: StorageIO> Table<S> {
         // real. Still read before the scan, so an entry this query stamps is
         // retired by a mutation that lands while it runs.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            return Box::pin(crate::core::columnar::store::scan::bytes(
+                self,
+                query,
+                schema_fields,
+                query_row_fetch,
+                requested_row_fetch,
+                limit,
+                order_by,
+                &seen,
+            ))
+            .await;
+        }
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
 
@@ -7160,6 +8187,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
+        iterator.set_in_order(order_by.is_none() && crate::core::rql::cte::keeps_order(&self.schema.name));
         iterator.set_candidates(candidates);
 
         let (bytes, overfetched) = self
@@ -7331,6 +8359,11 @@ impl<S: StorageIO> Table<S> {
         out: &mut Vec<u8>,
     ) -> Option<u64> {
         let d = self.data().ok()?;
+        // Nor is a column-only table read by its index, which knows the rows
+        // of its row files alone.
+        if self.schema.special.is_column_only() {
+            return None;
+        }
         // A table that checks each row it reads against its checksum reads
         // through its scan, which does.
         // With the scan-less read of a key switched off (`set_point_rows`)
@@ -7515,12 +8548,18 @@ impl<S: StorageIO> Table<S> {
         // The snapshot first, then the generation: see
         // `query_row_bytes_reporting`, whose cache rule this shares.
         let visibility = visibility.unwrap_or_else(|| self.read_visibility_for(reader));
+        #[cfg(feature = "columnar")]
+        if let Some(seen) = self.column_only_scan(&visibility) {
+            let scan = crate::core::columnar::store::scan::cells(self, query, schema_fields, query_row_fetch, layout, &seen);
+            return Box::pin(scan).await;
+        }
         let generation = self.cache_generation();
         let cache_generation = cache_generation_for(&visibility, generation).filter(|_| cache && self.caches_queries());
 
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
+        iterator.set_in_order(crate::core::rql::cte::keeps_order(&self.schema.name));
         iterator.set_candidates(self.candidates_unless_cached(d, query, None, cache_generation, false).await);
 
         self.concurrent_processor
@@ -7806,7 +8845,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A column-only table gives up all its rows or none: its row groups
@@ -7826,6 +8865,98 @@ impl<S: StorageIO> Table<S> {
         self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await
     }
 
+    /// Deletes one of the rows `where_clause` finds that are written as
+    /// `like` is, for an entry of a Raft group's log: of equal rows one is as
+    /// good as another. How many went, none or one.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn delete_row_like(
+        &self,
+        where_clause: &str,
+        like: &crate::core::row::identifying_key::RowAsWritten,
+        deleted_by: TxId,
+        visibility: Option<Visibility>,
+    ) -> Result<u64> {
+        self.data()?;
+        let fetch = Self::build_full_row_fetch(&self.schema.fields);
+        self.delete_rows_locked(where_clause, fetch, None, deleted_by, visibility, None, None, None, Some(like), None)
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
+    /// Whether `n` rows are found sooner one by one than by a look through
+    /// the whole table, one of them being one that `clause` finds: a look
+    /// through the slots the indexes and filters name for each, and what
+    /// asking them costs.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn sooner_one_by_one(&self, n: usize, clause: &str) -> Result<bool> {
+        let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
+        let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let looked_at = match self.candidates_for(d, clause, None).await {
+            Some(c) if c.is_nothing() => 0,
+            Some(c) => c.count() + slots.saturating_sub(c.n_slots()),
+            None => slots,
+        };
+        Ok((n as u64).saturating_mul(looked_at + slots / 256 + 64) < slots)
+    }
+
+    /// Deletes the rows `alike` names, all in one look through the table, for
+    /// an entry of a Raft group's log. How many went; the others are not
+    /// here.
+    ///
+    /// The look takes no lock a writer waits for. The rows it finds are
+    /// deleted by their ids, under the locks of any DELETE.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) async fn delete_rows_alike(
+        &self,
+        alike: &mut crate::core::shard::alike::Alike<'_>,
+        deleted_by: TxId,
+    ) -> Result<u64> {
+        let d = self.data()?;
+        const SLOTS_AT_ONCE: u64 = 4096;
+        let visibility = self.target_visibility_under_lock(deleted_by);
+        let fetch = Self::build_full_row_fetch(&self.schema.fields);
+        // (An UPDATE keeps a row's id: a version is told by who wrote it too.)
+        let mut found: std::collections::HashSet<(u64, TxId)> = std::collections::HashSet::new();
+        let within = {
+            let _gate = self.compaction_gate.read().await;
+            let _read = d.read_guard();
+            let mut slots = Vec::new();
+            let mut row = Row::default();
+            let end = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+            let mut at = 0;
+            while at < end && alike.left() > 0 {
+                crate::core::cancel::step().await.map_err(|e| std::io::Error::other(e.as_str()))?;
+                let n = (end - at).min(SLOTS_AT_ONCE);
+                let mut bytes = vec![0u8; n as usize * ROW_POINTER_RECORD_LEN];
+                d.io_pointers.read_data_into_buffer(&mut (at * ROW_POINTER_RECORD_LEN as u64), &mut bytes).await?;
+                for (i, record) in bytes.chunks_exact(ROW_POINTER_RECORD_LEN).enumerate() {
+                    if alike.left() == 0 {
+                        break;
+                    }
+                    let p = RowPointer::from_slice(record.try_into().expect("one record"));
+                    if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                        continue;
+                    }
+                    p.fetch_row_reuse_async(&*d.io_rows, &fetch, &mut row).await?;
+                    if alike.take(&row) {
+                        found.insert((p.row_id(), p.xmin));
+                        slots.push(at + i as u64);
+                    }
+                }
+                at += n;
+            }
+            Within::at(slots, end, self.renumbered.load(AtomicOrdering::Acquire))
+        };
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let these = |p: &RowPointer| found.contains(&(p.row_id(), p.xmin));
+        self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, Some(&these), None, Some(&within))
+            .await
+            .map(|n| n.unwrap_or_default())
+    }
+
     /// [`Self::delete_rows_as_of`] of the rows in the row files.
     async fn delete_rows_stamping(
         &self,
@@ -7834,7 +8965,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         deleted_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         // A statement naming its row by a unique key tries the point path
@@ -7857,6 +8988,9 @@ impl<S: StorageIO> Table<S> {
                     visibility.clone(),
                     Some(stripe),
                     collect.as_deref_mut(),
+                    None,
+                    None,
+                    None,
                 )
                 .await?
             {
@@ -7868,7 +9002,7 @@ impl<S: StorageIO> Table<S> {
                 collect.clear();
             }
         }
-        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect)
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None, None, None)
             .await
             .map(|n| n.unwrap_or_default())
     }
@@ -7884,6 +9018,10 @@ impl<S: StorageIO> Table<S> {
     /// point update's scan valid makes this one's: from the scan to the
     /// stamp, every other writer of a row it can match needs a stripe it
     /// holds, or the write lock exclusively.
+    ///
+    /// `among`: of the rows found, only those with an id it holds. `like`:
+    /// only the first that is written as it is. `within`: the slots they are
+    /// in, if that is known.
     #[allow(clippy::too_many_arguments)]
     async fn delete_rows_locked(
         &self,
@@ -7893,7 +9031,10 @@ impl<S: StorageIO> Table<S> {
         deleted_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
+        mut collect: Option<&mut WrittenRows>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        like: Option<&crate::core::row::identifying_key::RowAsWritten>,
+        within: Option<&Within>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -7955,7 +9096,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(self.candidates_for(d, where_clause, limit).await);
+        iterator.set_candidates(self.candidates_of_write(d, within, where_clause, limit).await);
 
         let matches = self
             .concurrent_processor
@@ -8019,9 +9160,30 @@ impl<S: StorageIO> Table<S> {
         // Applied only after each batch's commit — see `PendingFilterOp`.
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
-        for pwo in matches.into_iter() {
-            if pwo.pointer.deleted {
+        // Many rows are stamped a run at a time (`table_rewrites`).
+        let mut stamps = rewrites::in_runs(matches.len(), deleted_by).then(rewrites::Stamps::default);
+        // What the statement holds while it writes, on its account.
+        let MatchedPointers { chunks, mut held } = matches;
+        let versioned = deleted_by != NO_TX && deleted_by != FROZEN_TX;
+        let mut holding = 0u64;
+        let (mut like_fetch, mut like_row) = (None::<RowFetch>, Row::default());
+
+        for pwo in chunks.into_iter().flatten() {
+            if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
+            }
+            if let Some(like) = like {
+                if deleted_count > 0 {
+                    break;
+                }
+                let fetch = like_fetch.get_or_insert_with(|| Self::build_full_row_fetch(&self.schema.fields));
+                if let Err(e) = pwo.pointer.fetch_row_reuse_async(&*d.io_rows, fetch, &mut like_row).await {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+                if !like.is(&like_row) {
+                    continue;
+                }
             }
 
             // No re-read: the scan ran under this same lock, so no other
@@ -8077,7 +9239,7 @@ impl<S: StorageIO> Table<S> {
             // The row as it was, for `RETURNING` (and a shard's Raft group,
             // which carries the old image), read before the tombstone.
             #[cfg(feature = "sharding_raft")]
-            let capturing = crate::core::shard::capture::active();
+            let capturing = crate::core::shard::capture::active() && !crate::core::shard::certified::is_uncaptured();
             #[cfg(not(feature = "sharding_raft"))]
             let capturing = false;
             #[cfg(feature = "logical_replication")]
@@ -8102,9 +9264,11 @@ impl<S: StorageIO> Table<S> {
                 _ => None,
             };
 
-            if let Err(e) = pointer
-                .delete(d.io_pointers.clone(), record_pos, Some(txn), deleted_by)
-                .await
+            let taken = stamps.as_mut().is_some_and(|run| run.take(&mut pointer, record_pos, deleted_by));
+            if !taken
+                && let Err(e) = pointer
+                    .delete(d.io_pointers.clone(), record_pos, Some(txn), deleted_by)
+                    .await
             {
                 error!("Failed to delete row pointer {:?}: {}", pointer, e);
                 d.io_pointers.abort_txn(txn).await;
@@ -8114,14 +9278,7 @@ impl<S: StorageIO> Table<S> {
             if capturing
                 && let (Some(db), Some(row)) = (crate::core::shard::capture::database_of_scope(&self.cache_scope), before.as_ref())
             {
-                crate::core::shard::capture::record(
-                    db,
-                    deleted_by,
-                    crate::core::shard::capture::Op::Delete {
-                        table: self.schema.name.clone(),
-                        old: crate::core::shard::capture::image_of_row(row),
-                    },
-                );
+                crate::core::shard::capture::record(db, deleted_by, self.gone_row(row));
             }
             #[cfg(feature = "logical_replication")]
             if streaming
@@ -8130,14 +9287,14 @@ impl<S: StorageIO> Table<S> {
                 crate::core::cdc::record(
                     db,
                     deleted_by,
+                    self.stream_layout(),
                     crate::core::cdc::Raw::Delete {
-                        table: self.schema.name.clone(),
                         old: crate::core::cdc::image_of_row(row),
                     },
                 );
             }
             if let (Some(collect), Some(row)) = (collect.as_deref_mut(), before) {
-                collect.push(row);
+                holding += collect.push(&row, versioned);
             }
 
             // Exact removal: clearing the slot's fingerprint bits *improves*
@@ -8160,17 +9317,35 @@ impl<S: StorageIO> Table<S> {
                 stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
             }
 
+            // Between two rows, so that a long statement can be ended, and
+            // is when it holds too much. One outside a transaction may have
+            // committed a part, and goes on.
+            if deleted_count % ROWS_BETWEEN_LOOKS == 0
+                && let Err(e) = held.more(std::mem::take(&mut holding))
+                && versioned
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
+            }
+
             // An open transaction blocks checkpointing, so a DELETE running over
             // millions of rows would grow the log without bound — the same
             // reason UPDATE breaks its own. Batching costs the statement its
             // all-or-nothing property, which is the price of a reclaimable log.
-            if crate::core::wal::should_break_transaction(&*d.io_pointers) {
+            if let Some(run) = stamps.as_mut().filter(|run| run.is_full()) {
+                run.write(&*d.io_pointers, txn).await;
+            }
+            // (Asked once a run, of all its rows.)
+            if stamps.as_ref().is_none_or(|run| run.is_empty()) && crate::core::wal::should_break_transaction(&*d.io_pointers) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
                 txn = d.io_pointers.begin_txn();
             }
         }
 
+        if let Some(run) = stamps.as_mut() {
+            run.write(&*d.io_pointers, txn).await;
+        }
         // End the statement transaction: this is the single flush the whole
         // DELETE pays, and the point at which its tombstones become durable.
         //
@@ -8290,11 +9465,17 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
+        collect: Option<&mut WrittenRows>,
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None)
+        // Those of a column-only table's rows that lie in its row groups
+        // would be passed over: `update_rows_routed` brings them here first.
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
+        self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None, None, None)
             .await
     }
 
@@ -8315,11 +9496,15 @@ impl<S: StorageIO> Table<S> {
         expressions: &[(u32, crate::core::rql::expr::Expr)],
         written_by: TxId,
         visibility: Option<Visibility>,
-        collect: Option<&mut Vec<Row>>,
-        moves: &mut Vec<RowWrite>,
+        collect: Option<&mut WrittenRows>,
+        moves: &mut Vec<Vec<ColumnWritePayload>>,
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this UPDATE"));
+        }
         self.update_rows_body(
             where_clause,
             query_row_fetch,
@@ -8330,6 +9515,8 @@ impl<S: StorageIO> Table<S> {
             visibility,
             collect,
             Some(moves),
+            None,
+            None,
         )
         .await
     }
@@ -8375,6 +9562,228 @@ impl<S: StorageIO> Table<S> {
         image
     }
 
+    /// Whether an `UPDATE` as `tx` that assigns this column-only table
+    /// `updates` and `expressions` may change the rows of its row groups from
+    /// group to group (`store::regroup`): where nobody is to be told of each
+    /// row, and none is asked anything once it is changed. What `RETURNING`
+    /// and foreign keys want of the rows is for the caller to see.
+    #[cfg(feature = "columnar")]
+    fn changes_groups(&self, updates: &[ColumnWritePayload], expressions: &[(u32, crate::core::rql::expr::Expr)], tx: TxId) -> bool {
+        use crate::core::rql::nullable;
+        if !crate::core::columnar::store::regroup::enabled()
+            || updates.is_empty()
+            || tx == NO_TX
+            || tx == FROZEN_TX
+            || self.versions.load().is_none()
+            || self.schema.special.is_special()
+        {
+            return false;
+        }
+        let Ok(d) = self.data() else { return false };
+        #[cfg(feature = "logical_replication")]
+        if self.stream_database().is_some_and(|db| crate::core::cdc::streams(db, &self.schema.name)) {
+            return false;
+        }
+        // An entry of the group's log names each row by its values.
+        #[cfg(feature = "sharding_raft")]
+        if self.shard_database().is_some_and(|db| crate::core::shard::capture::records_rows(db, tx, &self.schema.name)) {
+            return false;
+        }
+        let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).chain(expressions.iter().map(|(wo, _)| *wo)).collect();
+        // (A row given another key may belong to another partition.)
+        if d.guard.as_ref().is_some_and(|g| g.spec().levels().iter().any(|l| assigned.contains(&l.write_order))) {
+            return false;
+        }
+        if self.has_unique && self.assigns_unique(&assigned) {
+            return false;
+        }
+        let live = crate::core::columnar::store::group_fields(&self.schema.fields);
+        for f in self.schema.fields.iter().filter(|f| assigned.contains(&(f.write_order as u32))) {
+            if live.iter().any(|(l, _)| l.write_order == f.write_order) {
+                // A constant says by the flag beside it whether it is NULL.
+                let computed = expressions.iter().any(|(wo, _)| u64::from(*wo) == f.write_order);
+                let flag = nullable::flag_field(&f.name, &self.schema.fields);
+                if !computed && flag.is_some_and(|flag| !assigned.contains(&(flag.write_order as u32))) {
+                    return false;
+                }
+            } else if f.is_deleted || !nullable::is_flag(&f.name) {
+                // What the engine keeps beside a column: a key to compare it
+                // by, a count of changes.
+                return false;
+            }
+        }
+        crate::core::rql::executor::UpdateRowChecks::compile(&self.schema, updates, expressions).is_empty()
+    }
+
+    /// Gives the row in `row_write` what an `UPDATE` assigns it: the constants
+    /// in `updates`, and `expressions`, each computed from `row`, the row as
+    /// it was, and held to its column as an assignment holds it. The reason
+    /// when one cannot be computed or is no value of its column.
+    ///
+    /// `row_write` has the assigned columns and their NULL flags at least.
+    /// `whole` makes the row of all columns out of it, for a refusal that
+    /// shows it; `None` when it has them all.
+    pub(crate) fn assign_to(
+        &self,
+        row: &Row,
+        row_write: &mut RowWrite,
+        updates: &[ColumnWritePayload],
+        expressions: &[(u32, crate::core::rql::expr::Expr)],
+        whole: Option<&dyn Fn(&RowWrite) -> RowWrite>,
+    ) -> std::io::Result<()> {
+        let refused = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
+        // Apply updates in-place in the RowWrite payloads.
+        for upd in updates.iter() {
+            if let Some(existing) = row_write
+                .columns_writing_data
+                .iter_mut()
+                .find(|c| c.write_order == upd.write_order)
+            {
+                existing.data = upd.data.clone();
+                existing.column_type = upd.column_type.clone();
+                existing.size = upd.size;
+            }
+        }
+
+        // Expressions are evaluated against the row as it was *before* this
+        // statement touched it, which is what `COALESCE(c, x)` means, and
+        // then overwrite the placeholder their assignment left behind.
+        for (write_order, expression) in expressions.iter() {
+            // Computed for the target, at its own scale (`eval_into`: a
+            // `NUMERIC(p, s)` value exactly, anything else at the engine
+            // scale and put back). The declared precision is enforced on
+            // the stored value, as PostgreSQL's assignment does: `numeric
+            // field overflow`.
+            let fields = self.schema.fields.as_slice();
+            // An unwind out of the expression is its error too: past this
+            // loop nothing would give the storage transaction up, and the
+            // log could not be checkpointed again.
+            let value = crate::core::stack_limit::caught_now(|| match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
+                Some(target) => crate::core::rql::expr::eval_into(expression, row, fields, target).and_then(|value| {
+                    crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
+                    // A declared text length, as an assignment holds it
+                    // (`type_modifier::assign_bytes`): `SET c = c || 'zz'`
+                    // past it is 22001.
+                    crate::core::rql::expr::held_to_text_length(value, target)
+                }),
+                None => crate::core::rql::expr::eval(expression, row, fields),
+            });
+            let value = value.map_err(refused)?;
+
+            let Some(slot_index) = row_write
+                .columns_writing_data
+                .iter()
+                .position(|c| c.write_order == *write_order)
+            else {
+                continue;
+            };
+
+            let is_null = matches!(value, crate::core::rql::expr::Value::Null);
+            // NULL into a column with no companion (`NOT NULL`: a column
+            // is nullable exactly when it has one) is 23502, per row, as
+            // in PostgreSQL. The statement-level check
+            // (`executor::check_not_null`) only sees a NULL written as a
+            // constant; `SET n = m`, `n + m`, `NULLIF(…)` or a `CASE` that
+            // is NULL for this row reached here, and the empty value below
+            // was stored as the type's zero (or `''`) without a word.
+            if is_null
+                && let Some(target) = self
+                    .schema
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_deleted && f.write_order as u32 == *write_order)
+                && !crate::core::rql::nullable::is_hidden(&target.name)
+                && crate::core::rql::nullable::flag_field(&target.name, &self.schema.fields).is_none()
+            {
+                let message = format!(
+                    "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                    target.name, self.schema.name
+                );
+                // (Before the last of them the row is not made yet.)
+                if expressions.last().is_some_and(|(last, _)| last == write_order) {
+                    let all = whole.map(|whole| whole(&*row_write));
+                    crate::core::rql::failing_row::note_with_nulls(
+                        &message,
+                        &self.schema.name,
+                        &self.schema.fields,
+                        &all.as_ref().unwrap_or(&*row_write).columns_writing_data,
+                        &[target.name.as_str()],
+                    );
+                }
+                return Err(refused(message));
+            }
+            let bytes = match value {
+                crate::core::rql::expr::Value::Null => Vec::new(),
+                crate::core::rql::expr::Value::Data { bytes, .. } => bytes,
+            };
+
+            // The companion moves with the value, and per row: an
+            // expression may be NULL for one row and not another, which is
+            // the whole point of `COALESCE`. Leaving it behind kept a row
+            // reading as NULL however real the value written beside it.
+            let column_name = self
+                .schema
+                .fields
+                .iter()
+                .find(|f| f.write_order as u32 == *write_order)
+                .map(|f| f.name.clone());
+            if let Some(name) = column_name {
+                let flag_name = crate::core::rql::nullable::flag_column_name(&name);
+                // Tombstones excluded. A by-name lookup that does not say
+                // this resolves to a dropped column whenever one still holds
+                // the name, and here that is a *write*: the null flag would
+                // be written at a dead column's write_order, so the row's
+                // nullability silently stops being recorded. Cheap to say,
+                // and it stops depending on a dropped column's name
+                // happening to be unique to it.
+                if let Some(flag) = self
+                    .schema
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag_name))
+                {
+                    if let Some(flag_payload) = row_write
+                        .columns_writing_data
+                        .iter_mut()
+                        .find(|c| c.write_order == flag.write_order as u32)
+                    {
+                        let bits = crate::core::rql::nullable::flag_bytes(is_null);
+                        let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bits.len());
+                        mb.into_slice_mut().copy_from_slice(&bits);
+                        flag_payload.data = mb;
+                    }
+                }
+            }
+            // A fixed-width column has to fill its slot however short the
+            // value is, exactly as the constant path pads it.
+            let (width, variable) = {
+                let existing = &row_write.columns_writing_data[slot_index];
+                (
+                    existing.size as usize,
+                    existing.column_type.is_variable_width()
+                        || (existing.column_type == DbType::DECIMAL
+                            && crate::core::value_codec::fits_slot(&existing.column_type, existing.size, &bytes)
+                            && bytes.len() != existing.size as usize),
+                )
+            };
+            let mut mb = crate::memory_pool::MEMORY_POOL.acquire(if variable {
+                bytes.len()
+            } else {
+                width
+            });
+            let slot = mb.into_slice_mut();
+            slot.fill(0);
+            let n = bytes.len().min(slot.len());
+            slot[..n].copy_from_slice(&bytes[..n]);
+            row_write.columns_writing_data[slot_index].data = mb;
+        }
+
+        // A declared text length holds for the merged row too, whichever
+        // encoder produced the assigned value: the assigned columns only,
+        // since the rest already hold.
+        self.hold_text_lengths(row_write, |wo| updates.iter().any(|u| u.write_order == wo), true).map_err(refused)
+    }
+
     async fn update_rows_body(
         &self,
         where_clause: &str,
@@ -8384,8 +9793,10 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         written_by: TxId,
         visibility: Option<Visibility>,
-        mut collect: Option<&mut Vec<Row>>,
-        mut moves: Option<&mut Vec<RowWrite>>,
+        mut collect: Option<&mut WrittenRows>,
+        mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
     ) -> Result<u64> {
         info!("Updating rows");
         crate::core::shard_hooks::check_stamp(
@@ -8411,6 +9822,8 @@ impl<S: StorageIO> Table<S> {
                     Some(stripe),
                     collect.as_deref_mut(),
                     moves.as_deref_mut(),
+                    among,
+                    within,
                 )
                 .await?
             {
@@ -8435,6 +9848,8 @@ impl<S: StorageIO> Table<S> {
             None,
             collect,
             moves,
+            among,
+            within,
         )
         .await
         .map(|n| n.unwrap_or_default())
@@ -8486,6 +9901,7 @@ impl<S: StorageIO> Table<S> {
     /// chooses: with `Some(stripe)`, the write lock shared and that key's
     /// stripe; with `None`, the write lock exclusively and, for the rewrite,
     /// every stripe. `Ok(None)` when a point update gave up before writing.
+    /// `among` and `within` as in [`Self::delete_rows_locked`].
     #[allow(clippy::too_many_arguments)]
     async fn update_rows_locked(
         &self,
@@ -8497,8 +9913,10 @@ impl<S: StorageIO> Table<S> {
         written_by: TxId,
         visibility: Option<Visibility>,
         point: Option<usize>,
-        mut collect: Option<&mut Vec<Row>>,
-        mut moves: Option<&mut Vec<RowWrite>>,
+        mut collect: Option<&mut WrittenRows>,
+        mut moves: Option<&mut Vec<Vec<ColumnWritePayload>>>,
+        among: Option<&(dyn Fn(&RowPointer) -> bool + Send + Sync)>,
+        within: Option<&Within>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         // A change outside any transaction leaves no stamp to find it by.
@@ -8574,7 +9992,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
-        iterator.set_candidates(self.candidates_for(d, where_clause, limit).await);
+        iterator.set_candidates(self.candidates_of_write(d, within, where_clause, limit).await);
 
         let matches = self
             .concurrent_processor
@@ -8619,10 +10037,8 @@ impl<S: StorageIO> Table<S> {
         // deleted; an insert's check now samples again when it meets a
         // version deleted that way (`Supersessions`). The write lock above,
         // held exclusively, still keeps every other writer of these rows out.
-        let changes_keys = self.has_unique && {
-            let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
-            self.assigns_unique(&assigned)
-        };
+        let assigned: std::collections::HashSet<u32> = updates.iter().map(|u| u.write_order).collect();
+        let changes_keys = self.has_unique && self.assigns_unique(&assigned);
         // The check notices only a version that keeps its deleter in `xmax`
         // until it is retired. A write outside a transaction (no manager,
         // `NO_TX`) or a frozen one marks the old version deleted outright,
@@ -8697,8 +10113,28 @@ impl<S: StorageIO> Table<S> {
         let row_checks =
             crate::core::rql::executor::UpdateRowChecks::compile(&self.schema, updates, expressions);
 
-        for pwo in matches.into_iter() {
-            if pwo.pointer.deleted {
+        // What the statement holds while it writes, on its account: what is
+        // staged goes with each part that is committed, the rest stays.
+        let count = matches.len();
+        let undone = versioned && (may_fail_after_write || (collect.is_some() && count > COLLECTED_AT_MOST));
+        let many = versioned && (undone || count > OVERWRITTEN_AT_MOST);
+        // Whether any row may be written over where it stands.
+        let may_overwrite = !(versioned && (many || may_fail_after_write));
+        let maintained = (count > 64 && d.maintains_indexes()).then(|| d.maintained_columns());
+        // Not where a key is checked against the rows written before, nor for a
+        // table that chains its rows or names slot ranges.
+        let mut runs = (rewrites::in_runs(count, written_by)
+            && versioned
+            && point.is_none()
+            && !changes_keys
+            && !self.schema.special.is_special()
+            && !self.schema.special.is_columnar())
+        .then(rewrites::Rewrites::default);
+        let MatchedPointers { chunks, mut held } = matches;
+        let (mut staged, mut holding, mut charged) = (0u64, 0u64, 0u64);
+
+        for pwo in chunks.into_iter().flatten() {
+            if pwo.pointer.deleted || among.is_some_and(|among| !among(&pwo.pointer)) {
                 continue;
             }
 
@@ -8761,165 +10197,15 @@ impl<S: StorageIO> Table<S> {
 
             // The version's index keys as it stands, before the assignments:
             // an in-place overwrite has to take the slot out from under them.
-            let old_keys = d.indexes.as_ref().map(|ix| ix.keys_of(&row_write));
+            let old_keys = d.indexes.as_ref().filter(|_| may_overwrite).map(|ix| ix.keys_of(&row_write));
 
             // A partition's point for the version as it stands, checked
             // against the merged row below.
             let point_before = d.guard.as_ref().map(|g| g.point_of_write(&row_write));
 
-            // Apply updates in-place in the RowWrite payloads.
-            for upd in updates.iter() {
-                if let Some(existing) = row_write
-                    .columns_writing_data
-                    .iter_mut()
-                    .find(|c| c.write_order == upd.write_order)
-                {
-                    existing.data = upd.data.clone();
-                    existing.column_type = upd.column_type.clone();
-                    existing.size = upd.size;
-                }
-            }
-
-            // Expressions are evaluated against the row as it was *before* this
-            // statement touched it, which is what `COALESCE(c, x)` means, and
-            // then overwrite the placeholder their assignment left behind.
-            for (write_order, expression) in expressions.iter() {
-                // Computed for the target, at its own scale (`eval_into`: a
-                // `NUMERIC(p, s)` value exactly, anything else at the engine
-                // scale and put back). The declared precision is enforced on
-                // the stored value, as PostgreSQL's assignment does: `numeric
-                // field overflow`.
-                let fields = self.schema.fields.as_slice();
-                // An unwind out of the expression is its error too: past this
-                // loop nothing would give the storage transaction up, and the
-                // log could not be checkpointed again.
-                let value = crate::core::stack_limit::caught_now(|| match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
-                    Some(target) => crate::core::rql::expr::eval_into(expression, &row, fields, target).and_then(|value| {
-                        crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
-                        // A declared text length, as an assignment holds it
-                        // (`type_modifier::assign_bytes`): `SET c = c || 'zz'`
-                        // past it is 22001.
-                        crate::core::rql::expr::held_to_text_length(value, target)
-                    }),
-                    None => crate::core::rql::expr::eval(expression, &row, fields),
-                });
-                let value = match value {
-                        Ok(value) => value,
-                        Err(e) => {
-                            d.io_pointers.abort_txn(txn).await;
-                            return Err(
-                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into()
-                            );
-                        }
-                    };
-
-                let Some(slot_index) = row_write
-                    .columns_writing_data
-                    .iter()
-                    .position(|c| c.write_order == *write_order)
-                else {
-                    continue;
-                };
-
-                let is_null = matches!(value, crate::core::rql::expr::Value::Null);
-                // NULL into a column with no companion (`NOT NULL`: a column
-                // is nullable exactly when it has one) is 23502, per row, as
-                // in PostgreSQL. The statement-level check
-                // (`executor::check_not_null`) only sees a NULL written as a
-                // constant; `SET n = m`, `n + m`, `NULLIF(…)` or a `CASE` that
-                // is NULL for this row reached here, and the empty value below
-                // was stored as the type's zero (or `''`) without a word.
-                if is_null
-                    && let Some(target) = self
-                        .schema
-                        .fields
-                        .iter()
-                        .find(|f| !f.is_deleted && f.write_order as u32 == *write_order)
-                    && !crate::core::rql::nullable::is_hidden(&target.name)
-                    && crate::core::rql::nullable::flag_field(&target.name, &self.schema.fields).is_none()
-                {
-                    d.io_pointers.abort_txn(txn).await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                            target.name, self.schema.name
-                        ),
-                    )
-                    .into());
-                }
-                let bytes = match value {
-                    crate::core::rql::expr::Value::Null => Vec::new(),
-                    crate::core::rql::expr::Value::Data { bytes, .. } => bytes,
-                };
-
-                // The companion moves with the value, and per row: an
-                // expression may be NULL for one row and not another, which is
-                // the whole point of `COALESCE`. Leaving it behind kept a row
-                // reading as NULL however real the value written beside it.
-                let column_name = self
-                    .schema
-                    .fields
-                    .iter()
-                    .find(|f| f.write_order as u32 == *write_order)
-                    .map(|f| f.name.clone());
-                if let Some(name) = column_name {
-                    let flag_name = crate::core::rql::nullable::flag_column_name(&name);
-                    // Tombstones excluded. A by-name lookup that does not say
-                    // this resolves to a dropped column whenever one still holds
-                    // the name, and here that is a *write*: the null flag would
-                    // be written at a dead column's write_order, so the row's
-                    // nullability silently stops being recorded. Cheap to say,
-                    // and it stops depending on a dropped column's name
-                    // happening to be unique to it.
-                    if let Some(flag) = self
-                        .schema
-                        .fields
-                        .iter()
-                        .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag_name))
-                    {
-                        if let Some(flag_payload) = row_write
-                            .columns_writing_data
-                            .iter_mut()
-                            .find(|c| c.write_order == flag.write_order as u32)
-                        {
-                            let bits = crate::core::rql::nullable::flag_bytes(is_null);
-                            let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bits.len());
-                            mb.into_slice_mut().copy_from_slice(&bits);
-                            flag_payload.data = mb;
-                        }
-                    }
-                }
-                // A fixed-width column has to fill its slot however short the
-                // value is, exactly as the constant path pads it.
-                let (width, variable) = {
-                    let existing = &row_write.columns_writing_data[slot_index];
-                    (
-                        existing.size as usize,
-                        existing.column_type.is_variable_width()
-                            || (existing.column_type == DbType::DECIMAL
-                                && crate::core::value_codec::fits_slot(&existing.column_type, existing.size, &bytes)
-                                && bytes.len() != existing.size as usize),
-                    )
-                };
-                let mut mb = crate::memory_pool::MEMORY_POOL.acquire(if variable {
-                    bytes.len()
-                } else {
-                    width
-                });
-                let slot = mb.into_slice_mut();
-                slot.fill(0);
-                let n = bytes.len().min(slot.len());
-                slot[..n].copy_from_slice(&bytes[..n]);
-                row_write.columns_writing_data[slot_index].data = mb;
-            }
-
-            // A declared text length holds for the merged row too, whichever
-            // encoder produced the assigned value: the assigned columns only,
-            // since the rest already hold.
-            if let Err(e) = self.hold_text_lengths(&mut row_write, |wo| updates.iter().any(|u| u.write_order == wo), true) {
+            if let Err(e) = self.assign_to(&row, &mut row_write, updates, expressions, None) {
                 d.io_pointers.abort_txn(txn).await;
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into());
+                return Err(e.into());
             }
 
             // Refused as an expression that fails to evaluate is refused: the
@@ -8932,7 +10218,7 @@ impl<S: StorageIO> Table<S> {
             let returned_image = collect.is_some().then(|| self.returning_image(&row, &row_write, expressions));
             if !row_checks.is_empty() {
                 let held = crate::core::stack_limit::caught_now(|| {
-                    row_checks.hold(&self.schema.name, &self.schema.fields, &row_write.columns_writing_data)
+                    row_checks.hold(&self.schema.name, &self.schema.fields, &row_write.columns_writing_data, &row)
                 });
                 if let Err(e) = held {
                     d.io_pointers.abort_txn(txn).await;
@@ -8980,7 +10266,7 @@ impl<S: StorageIO> Table<S> {
                         stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
                     }
                     if let Some(collect) = collect.as_deref_mut() {
-                        collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                        holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
                     }
                     // The old version leaves this partition; the caller's
                     // insert of the merged row is captured where it lands.
@@ -8988,14 +10274,7 @@ impl<S: StorageIO> Table<S> {
                     if crate::core::shard::capture::active()
                         && let Some(db) = crate::core::shard::capture::database_of_scope(&self.cache_scope)
                     {
-                        crate::core::shard::capture::record(
-                            db,
-                            written_by,
-                            crate::core::shard::capture::Op::Delete {
-                                table: self.schema.name.clone(),
-                                old: crate::core::shard::capture::image_of_row(&row),
-                            },
-                        );
+                        crate::core::shard::capture::record(db, written_by, self.gone_row(&row));
                     }
                     #[cfg(feature = "logical_replication")]
                     if crate::core::cdc::active()
@@ -9004,13 +10283,23 @@ impl<S: StorageIO> Table<S> {
                         crate::core::cdc::record(
                             db,
                             written_by,
+                            self.stream_layout(),
                             crate::core::cdc::Raw::Delete {
-                                table: self.schema.name.clone(),
                                 old: crate::core::cdc::image_of_row(&row),
                             },
                         );
                     }
-                    moves.push(row_write);
+                    // (As a list of its own size: see `StagedCells`.)
+                    let moved = row_write.columns_writing_data.into_vec();
+                    holding += moved.iter().map(|c| (std::mem::size_of_val(c) + c.data.len()) as u64).sum::<u64>();
+                    moves.push(moved);
+                    if updated_count % ROWS_BETWEEN_LOOKS == 0
+                        && let Err(e) = held.more(std::mem::take(&mut holding))
+                        && versioned
+                    {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
                     continue;
                 }
                 let checked = before
@@ -9030,10 +10319,11 @@ impl<S: StorageIO> Table<S> {
             }
 
             // The row keeps the value it already holds, so it is excluded from
-            // its own check.
-            let assigned: std::collections::HashSet<u32> =
-                updates.iter().map(|u| u.write_order).collect();
-            if let Err(e) = self
+            // its own check. None to make where no key changes
+            // (`assigns_unique`, by the check's own rule): it was asked of
+            // every row, with a snapshot taken for each.
+            if changes_keys
+                && let Err(e) = self
                 .check_unique(
                     &row_write,
                     Some(row_id),
@@ -9111,15 +10401,15 @@ impl<S: StorageIO> Table<S> {
             if crate::core::shard::capture::active()
                 && let Some(db) = crate::core::shard::capture::database_of_scope(&self.cache_scope)
             {
-                crate::core::shard::capture::record(
-                    db,
-                    written_by,
-                    crate::core::shard::capture::Op::Update {
-                        table: self.schema.name.clone(),
-                        old: crate::core::shard::capture::image_of_row(&row),
-                        new: crate::core::shard::capture::image_of_write(&row_write),
-                    },
-                );
+                use crate::core::shard::capture::{self, Op};
+                let table = self.schema.name.clone();
+                let new = capture::image_of_write(&row_write);
+                if self.schema.special.is_column_only() {
+                    capture::record(db, written_by, self.gone_row(&row));
+                    capture::record(db, written_by, Op::Insert { table, row: new });
+                } else {
+                    capture::record(db, written_by, Op::Update { table, old: capture::image_of_row(&row), new });
+                }
             }
             #[cfg(feature = "logical_replication")]
             if crate::core::cdc::active()
@@ -9128,8 +10418,8 @@ impl<S: StorageIO> Table<S> {
                 crate::core::cdc::record(
                     db,
                     written_by,
+                    self.stream_layout(),
                     crate::core::cdc::Raw::Update {
-                        table: self.schema.name.clone(),
                         old: crate::core::cdc::image_of_row(&row),
                         new: crate::core::cdc::image_of_write(&row_write),
                     },
@@ -9148,6 +10438,7 @@ impl<S: StorageIO> Table<S> {
             // which a versioned ledger's history is made of.
             if !updates.is_empty()
                 && !may_fail_after_write
+                && !many
                 && !assigns_key
                 && !self.schema.special.is_special()
                 // Nor on a columnar one, whose row groups find a change by
@@ -9159,91 +10450,136 @@ impl<S: StorageIO> Table<S> {
                     .await
             {
                 if d.maintains_indexes() {
-                    pending_filters.push(PendingFilterOp::Insert(
-                        record_pos / ROW_POINTER_RECORD_LEN as u64,
-                        row_write,
-                        old_keys,
-                    ));
+                    let cells = StagedCells::of(row_write, maintained.as_deref());
+                    staged += cells.bytes() as u64;
+                    pending_filters.push(PendingFilterOp::Insert(record_pos / ROW_POINTER_RECORD_LEN as u64, cells, old_keys));
                 }
                 updated_count = updated_count.saturating_add(1);
                 overwrote_in_place = true;
                 if checks_own_keys {
                     own_keys.updated.insert(row_id);
+                    holding += OwnKeys::HELD;
                 }
                 if let Some(collect) = collect.as_deref_mut() {
-                    collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                    holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
+                }
+                // The overwrites wait in the log's own list as well.
+                staged += STAGED_OVERWRITE;
+                if updated_count % ROWS_BETWEEN_LOOKS == 0
+                    && let Err(e) = held.more(staged - std::mem::replace(&mut charged, staged) + std::mem::take(&mut holding))
+                    && versioned
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
                 }
                 continue;
             }
 
-            // Outside a transaction a row that does not grow is overwritten
-            // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
-            // for `write_columns_in_place`.
-            if written_by == FROZEN_TX {
-                self.gate.forfeit_snapshot().await?;
+            // Many rows are written a run at a time (`table_rewrites`).
+            let taken = runs.is_some() && rewrites::Rewrites::takes(&row_write);
+            // One that is not comes after those before it, as it would alone.
+            if let Some(run) = runs.as_mut().filter(|run| !taken && !run.is_empty())
+                && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e);
             }
-            let update_result = pointer
-                .update_with_pointer_record_pos_compressed(
-                    d.io_pointers.clone(),
-                    d.io_rows.clone(),
-                    record_pos,
-                    &d.ids.last_row_id,
-                    &d.len,
-                    // Clustering is not implemented; every row goes to cluster 0.
-                    #[cfg(feature = "enable_long_row")]
-                    0u32,
-                    &row_write,
-                    // The columns that store their values compressed (`core::compression`).
-                    &self.schema.compression,
-                    Some(txn),
-                    // A columnar table's row groups name slot ranges: a slot
-                    // in one is never another row's.
-                    (!self.schema.special.is_columnar()).then_some(&d.free_space),
-                    written_by,
-                )
-                .await;
-            // A version that cannot be stored (a value over the limit) fails
-            // the statement: passed over, the client was told `UPDATE 0` and
-            // the old value stayed.
-            let relocated = match update_result {
-                Ok((_, relocated)) => relocated,
-                Err(e) => {
+            if let Some(run) = runs.as_mut().filter(|_| taken) {
+                let stored = match RowPointer::encode_row(&row_write, Some(&self.schema.compression)) {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
+                };
+                let cells = d.maintains_indexes().then(|| StagedCells::of(row_write, maintained.as_deref()));
+                staged += cells.as_ref().map_or(0, |cells| cells.bytes() as u64);
+                if !run.take(&mut pointer, record_pos, stored.into_slice(), cells, written_by)
+                    && let Err(e) = Box::pin(pointer.delete(d.io_pointers.clone(), record_pos, Some(txn), written_by)).await
+                {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(e.into());
                 }
-            };
+                if (run.is_full() || staged > staged_at_most())
+                    && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+                {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e);
+                }
+            } else {
+                // Outside a transaction a row that does not grow is overwritten
+                // in place (`RowPointer::update_encoded`): `.ixs` goes first, as
+                // for `write_columns_in_place`.
+                if written_by == FROZEN_TX {
+                    self.gate.forfeit_snapshot().await?;
+                }
+                let update_result = pointer
+                    .update_with_pointer_record_pos_compressed(
+                        d.io_pointers.clone(),
+                        d.io_rows.clone(),
+                        record_pos,
+                        &d.ids.last_row_id,
+                        &d.len,
+                        // Clustering is not implemented; every row goes to cluster 0.
+                        #[cfg(feature = "enable_long_row")]
+                        0u32,
+                        &row_write,
+                        // The columns that store their values compressed (`core::compression`).
+                        &self.schema.compression,
+                        Some(txn),
+                        // A columnar table's row groups name slot ranges: a slot
+                        // in one is never another row's.
+                        (!self.schema.special.is_columnar()).then_some(&d.free_space),
+                        written_by,
+                    )
+                    .await;
+                // A version that cannot be stored (a value over the limit) fails
+                // the statement: passed over, the client was told `UPDATE 0` and
+                // the old value stayed.
+                let relocated = match update_result {
+                    Ok((_, relocated)) => relocated,
+                    Err(e) => {
+                        d.io_pointers.abort_txn(txn).await;
+                        return Err(e.into());
+                    }
+                };
 
-            {
-                if d.maintains_indexes() {
-                    let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
-                    match relocated {
-                        // A fresh pointer was appended for the new version.
-                        // Index it — but only clear the old slot when the
-                        // version it holds is dead for everyone. Under
-                        // versioning it is not: a snapshot older than this
-                        // update is still entitled to read it, and clearing the
-                        // fingerprint makes the scan prune the slot before it
-                        // ever decodes the pointer, so the row vanishes for
-                        // exactly the readers that should still see it.
-                        // Reclamation clears it once no snapshot can reach it.
-                        // Staged until the new version is durable — see
-                        // `PendingFilterOp`.
-                        Some(new_pos) => {
-                            if written_by == FROZEN_TX {
-                                pending_filters.push(PendingFilterOp::Delete(old_slot));
+                {
+                    if d.maintains_indexes() {
+                        let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
+                        match relocated {
+                            // A fresh pointer was appended for the new version.
+                            // Index it — but only clear the old slot when the
+                            // version it holds is dead for everyone. Under
+                            // versioning it is not: a snapshot older than this
+                            // update is still entitled to read it, and clearing the
+                            // fingerprint makes the scan prune the slot before it
+                            // ever decodes the pointer, so the row vanishes for
+                            // exactly the readers that should still see it.
+                            // Reclamation clears it once no snapshot can reach it.
+                            // Staged until the new version is durable — see
+                            // `PendingFilterOp`.
+                            Some(new_pos) => {
+                                if written_by == FROZEN_TX {
+                                    pending_filters.push(PendingFilterOp::Delete(old_slot));
+                                }
+                                let cells = StagedCells::of(row_write, maintained.as_deref());
+                                staged += cells.bytes() as u64;
+                                pending_filters.push(PendingFilterOp::Insert(new_pos / ROW_POINTER_RECORD_LEN as u64, cells, None));
                             }
-                            pending_filters.push(PendingFilterOp::Insert(
-                                new_pos / ROW_POINTER_RECORD_LEN as u64,
-                                row_write,
-                                None,
-                            ));
+                            // Overwritten in place: same slot, new fingerprints,
+                            // and the old index keys go.
+                            None => {
+                                let cells = StagedCells::of(row_write, maintained.as_deref());
+                                staged += cells.bytes() as u64;
+                                pending_filters.push(PendingFilterOp::Insert(old_slot, cells, old_keys));
+                            }
                         }
-                        // Overwritten in place: same slot, new fingerprints,
-                        // and the old index keys go.
-                        None => pending_filters.push(PendingFilterOp::Insert(old_slot, row_write, old_keys)),
                     }
                 }
             }
+            // The rows of an open run are asked about with its last.
+            let between_runs = runs.as_ref().is_none_or(|run| run.is_empty());
 
             updated_count = updated_count.saturating_add(1);
             #[cfg(feature = "columnar")]
@@ -9252,9 +10588,18 @@ impl<S: StorageIO> Table<S> {
             }
             if checks_own_keys {
                 own_keys.updated.insert(row_id);
+                holding += OwnKeys::HELD;
             }
             if let Some(collect) = collect.as_deref_mut() {
-                collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
+                holding += collect.push(returned_image.as_ref().unwrap_or(&row), undone);
+            }
+            // As in the DELETE.
+            if updated_count % ROWS_BETWEEN_LOOKS == 0
+                && let Err(e) = held.more(staged - std::mem::replace(&mut charged, staged) + std::mem::take(&mut holding))
+                && versioned
+            {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
 
             // An open transaction blocks checkpointing, so a statement running
@@ -9263,13 +10608,29 @@ impl<S: StorageIO> Table<S> {
             // stays atomic, since every row written so far is a new version its
             // abort makes invisible, but not after an overwrite in place (see
             // `overwrote_in_place`).
-            if !overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers) {
+            let full = staged > staged_at_most()
+                && versioned
+                && !overwrote_in_place
+                && crate::core::wal::may_break_transaction(&*d.io_pointers);
+            if between_runs && (full || (!overwrote_in_place && crate::core::wal::should_break_transaction(&*d.io_pointers))) {
                 d.io_pointers.commit_durable(txn).await?;
                 d.apply_pending_filters(&ticket, &mut pending_filters);
+                #[cfg(test)]
+                if full {
+                    staged_test_hooks::PARTS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                held.less(charged);
+                (staged, charged) = (0, 0);
                 txn = d.io_pointers.begin_txn();
             }
         }
 
+        if let Some(run) = runs.as_mut()
+            && let Err(e) = Box::pin(run.write(d, txn, written_by, &mut pending_filters)).await
+        {
+            d.io_pointers.abort_txn(txn).await;
+            return Err(e);
+        }
         // The row groups give these rows up before anything can commit.
         #[cfg(feature = "columnar")]
         if let Err(e) = crate::core::columnar::store::note_changes(self, &stamped).await {
@@ -9986,6 +11347,9 @@ mod snapshot_order_tests;
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 #[path = "table_load.rs"]
 pub(crate) mod load;
+#[cfg(feature = "columnar")]
+#[path = "table_column_keys.rs"]
+mod column_keys;
 #[path = "table_seal.rs"]
 pub(crate) mod table_seal;
 
@@ -9997,6 +11361,8 @@ pub mod counts;
 pub(crate) mod table_checksums;
 #[path = "table_serials.rs"]
 pub(crate) mod serials;
+#[path = "table_rewrites.rs"]
+mod rewrites;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

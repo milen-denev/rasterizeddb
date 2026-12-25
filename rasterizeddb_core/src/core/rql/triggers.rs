@@ -23,7 +23,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::plpgsql_statements;
+use crate::core::rql::{plpgsql_cursors, plpgsql_statements};
 
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
@@ -40,6 +40,8 @@ pub type Refusal = (&'static str, String);
 pub enum Timing {
     Before,
     After,
+    /// `INSTEAD OF`: of a view, in place of the write.
+    Instead,
 }
 
 /// What a trigger fires on.
@@ -85,9 +87,76 @@ pub struct TriggerDef {
     pub when: String,
     pub function: String,
     pub args: Vec<String>,
+    /// `REFERENCING OLD TABLE AS o`: the name its function reads the rows
+    /// as they were by, all of them that the statement changed.
+    pub old_table: Option<String>,
+    /// `REFERENCING NEW TABLE AS n`: the rows as they are.
+    pub new_table: Option<String>,
+    /// `ALTER TABLE … DISABLE TRIGGER`: it is kept and does not fire.
+    pub disabled: bool,
+}
+
+/// What a trigger's `REFERENCING` names, as it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referencing {
+    /// `NEW`, not `OLD`.
+    pub new: bool,
+    /// `TABLE`, not `ROW`.
+    pub table: bool,
+    pub name: String,
 }
 
 impl TriggerDef {
+    /// Whether its function reads all the rows of a statement by a name.
+    pub(crate) fn has_tables(&self) -> bool {
+        self.old_table.is_some() || self.new_table.is_some()
+    }
+
+    /// Gives the trigger the tables of `referencing`, or says why it takes
+    /// none, in PostgreSQL's order of asking.
+    pub(crate) fn take_tables(&mut self, referencing: &[Referencing]) -> Result<(), Refusal> {
+        for named in referencing {
+            if !named.table {
+                let message = "ROW variable naming in the REFERENCING clause is not supported \
+                               (HINT: Use OLD TABLE or NEW TABLE for naming transition tables.)";
+                return Err(("0A000", message.to_string()));
+            }
+            if self.timing != Timing::After {
+                return Err(("42P17", "transition table name can only be specified for an AFTER trigger".to_string()));
+            }
+            if self.events.contains(&Event::Truncate) {
+                return Err(("0A000", "TRUNCATE triggers with transition tables are not supported".to_string()));
+            }
+            let [event] = self.events.as_slice() else {
+                let message = "transition tables cannot be specified for triggers with more than one event";
+                return Err(("0A000", message.to_string()));
+            };
+            if !self.update_columns.is_empty() {
+                return Err(("0A000", "transition tables cannot be specified for triggers with column lists".to_string()));
+            }
+            let (which, other, without, place) = match named.new {
+                true => ("NEW", "INSERT", Event::Delete, &mut self.new_table),
+                false => ("OLD", "DELETE", Event::Insert, &mut self.old_table),
+            };
+            if *event == without {
+                return Err(("42P17", format!("{which} TABLE can only be specified for {} {other} or UPDATE trigger", if named.new { "an" } else { "a" })));
+            }
+            if place.is_some() {
+                return Err(("42P17", format!("{which} TABLE cannot be specified multiple times")));
+            }
+            *place = Some(named.name.clone());
+        }
+        if self.old_table.is_some() && self.old_table == self.new_table {
+            return Err(("42P17", "OLD TABLE name and NEW TABLE name cannot be the same".to_string()));
+        }
+        // It would be asked where the names mean nothing; PostgreSQL has no
+        // query in any `WHEN`.
+        if self.has_tables() && crate::core::rql::lock_set::tokens_spanned(&self.when).0.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "SELECT")) {
+            return Err(("0A000", "cannot use subquery in trigger WHEN condition".to_string()));
+        }
+        Ok(())
+    }
+
     fn id(&self) -> String {
         format!("{}/{}", self.table, self.name)
     }
@@ -96,7 +165,7 @@ impl TriggerDef {
 /// A trigger statement, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerStatement {
-    Create { trigger: TriggerDef, or_replace: bool },
+    Create { trigger: TriggerDef, or_replace: bool, referencing: Vec<Referencing> },
     Drop { name: String, table: String, if_exists: bool },
 }
 
@@ -194,6 +263,10 @@ pub fn parse_trigger_statement(sql: &str) -> Option<Result<TriggerStatement, Ref
         i += 2;
     }
     if is(i, "CONSTRAINT") {
+        // (Its grammar has no such clause.)
+        if w.iter().any(|x| x.eq_ignore_ascii_case("REFERENCING")) {
+            return Some(Err(("42601", "syntax error at or near \"REFERENCING\"".to_string())));
+        }
         return Some(Err(("0A000", "constraint triggers are not supported".to_string())));
     }
     if !is(i, "TRIGGER") {
@@ -211,10 +284,11 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
         Timing::Before
     } else if is(i, "AFTER") {
         Timing::After
-    } else if is(i, "INSTEAD") {
-        return Err(("0A000", "INSTEAD OF triggers are not supported: views here are not updatable".to_string()));
+    } else if is(i, "INSTEAD") && is(i + 1, "OF") {
+        i += 1;
+        Timing::Instead
     } else {
-        return Err(syntax("expected BEFORE or AFTER"));
+        return Err(syntax("expected BEFORE, AFTER or INSTEAD OF"));
     };
     i += 1;
     let mut events = Vec::new();
@@ -249,8 +323,30 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
     if is(i, "FROM") || is(i, "NOT") || is(i, "DEFERRABLE") || is(i, "INITIALLY") {
         return Err(("0A000", "deferrable and constraint trigger options are not supported".to_string()));
     }
+    let mut referencing = Vec::new();
     if is(i, "REFERENCING") {
-        return Err(("0A000", "transition tables (REFERENCING) are not supported yet".to_string()));
+        i += 1;
+        while is(i, "NEW") || is(i, "OLD") {
+            let new = is(i, "NEW");
+            if !(is(i + 1, "TABLE") || is(i + 1, "ROW")) {
+                return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i + 1).map_or("", String::as_str))));
+            }
+            let table = is(i + 1, "TABLE");
+            i += if is(i + 2, "AS") { 3 } else { 2 };
+            let named = w.get(i).filter(|n| {
+                let first = n.as_bytes().first().copied().unwrap_or(0);
+                let word = n.starts_with('"') || first == b'_' || first.is_ascii_alphabetic() || !first.is_ascii();
+                word && !n.contains('.') && !["FOR", "WHEN", "EXECUTE"].iter().any(|k| n.eq_ignore_ascii_case(k))
+            });
+            let Some(name) = named else {
+                return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i).map_or("", String::as_str))));
+            };
+            referencing.push(Referencing { new, table, name: ident(name) });
+            i += 1;
+        }
+        if referencing.is_empty() {
+            return Err(("42601", format!("syntax error at or near \"{}\"", w.get(i).map_or("", String::as_str))));
+        }
     }
     let mut row_level = false;
     if is(i, "FOR") {
@@ -288,12 +384,42 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
     if !row_level && !when.is_empty() && (when.to_ascii_uppercase().contains("NEW.") || when.to_ascii_uppercase().contains("OLD.")) {
         return Err(("42P17", "statement trigger's WHEN condition cannot reference column values".to_string()));
     }
+    if timing == Timing::Instead {
+        let refused = if events.contains(&Event::Truncate) {
+            Some(("42601", "INSTEAD OF triggers fire on INSERT, UPDATE and DELETE, not on TRUNCATE"))
+        } else if !row_level {
+            Some(("0A000", "INSTEAD OF triggers must be FOR EACH ROW"))
+        } else if !when.is_empty() {
+            Some(("0A000", "INSTEAD OF triggers cannot have WHEN conditions"))
+        } else if !update_columns.is_empty() {
+            Some(("0A000", "INSTEAD OF triggers cannot have column lists"))
+        } else {
+            None
+        };
+        if let Some((code, message)) = refused {
+            return Err((code, message.to_string()));
+        }
+    }
     if events.contains(&Event::Truncate) && row_level {
         return Err(("0A000", "TRUNCATE FOR EACH ROW triggers are not supported".to_string()));
     }
     Ok(TriggerStatement::Create {
-        trigger: TriggerDef { name, table, timing, events, update_columns, row_level, when, function, args },
+        trigger: TriggerDef {
+            name,
+            table,
+            timing,
+            events,
+            update_columns,
+            row_level,
+            when,
+            function,
+            args,
+            old_table: None,
+            new_table: None,
+            disabled: false,
+        },
         or_replace,
+        referencing,
     })
 }
 
@@ -301,7 +427,7 @@ fn parse_create(w: &[String], mut i: usize, or_replace: bool) -> Result<TriggerS
 // Storage
 // ---------------------------------------------------------------------------
 
-fn run(
+pub(super) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -313,9 +439,12 @@ fn run(
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the trigger catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the trigger catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -323,6 +452,15 @@ fn run(
         Ok(response)
     })
 }
+
+/// What stands before a transition table's name among a trigger's events. Kept
+/// there, the catalogue is one an earlier release reads: it passes over what is
+/// no event.
+const OLD_TABLE: &str = "OLD TABLE ";
+const NEW_TABLE: &str = "NEW TABLE ";
+/// And what says there that the trigger does not fire. (An earlier release
+/// fires it.)
+const DISABLED: &str = "DISABLED";
 
 fn joined(items: &[String]) -> String {
     items.join("\u{1}")
@@ -353,11 +491,20 @@ pub async fn load(database: &Arc<Database>, table: Option<&str>, tx: Option<TxId
                 row.columns.get(i).map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned()).unwrap_or_default()
             };
             let flag = |i: usize| row.columns.get(i).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0);
+            let events = split_joined(&text(3));
+            let named = |mark: &str| events.iter().find_map(|e| e.strip_prefix(mark)).map(str::to_string);
             TriggerDef {
+                old_table: named(OLD_TABLE),
+                new_table: named(NEW_TABLE),
+                disabled: events.iter().any(|e| e == DISABLED),
                 name: text(0),
                 table: text(1),
-                timing: if text(2) == "before" { Timing::Before } else { Timing::After },
-                events: split_joined(&text(3)).iter().filter_map(|e| Event::from_word(e)).collect(),
+                timing: match text(2).as_str() {
+                    "before" => Timing::Before,
+                    "instead" => Timing::Instead,
+                    _ => Timing::After,
+                },
+                events: events.iter().filter_map(|e| Event::from_word(e)).collect(),
                 update_columns: split_joined(&text(4)),
                 row_level: flag(5),
                 when: text(6),
@@ -379,19 +526,26 @@ pub async fn users_of(database: &Arc<Database>, function: &str, tx: Option<TxId>
 pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(TRIGGER_TABLE) {
-        run(database, TRIGGER_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, TRIGGER_TABLE, run(database, TRIGGER_TABLE_DDL, None).await)?;
     }
     if replace {
         run(database, &format!("DELETE FROM {TRIGGER_TABLE} WHERE id = {}", quote(&trigger.id())), tx).await?;
     }
-    let events: Vec<String> = trigger.events.iter().map(|e| e.word().to_string()).collect();
+    let mut events: Vec<String> = trigger.events.iter().map(|e| e.word().to_string()).collect();
+    events.extend(trigger.old_table.iter().map(|name| format!("{OLD_TABLE}{name}")));
+    events.extend(trigger.new_table.iter().map(|name| format!("{NEW_TABLE}{name}")));
+    events.extend(trigger.disabled.then(|| DISABLED.to_string()));
     let sql = format!(
         "INSERT INTO {TRIGGER_TABLE} (id, name, tbl, timing, events, update_columns, row_level, when_condition, function, args) \
          VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
         quote(&trigger.id()),
         quote(&trigger.name),
         quote(&trigger.table),
-        quote(if trigger.timing == Timing::Before { "before" } else { "after" }),
+        quote(match trigger.timing {
+            Timing::Before => "before",
+            Timing::After => "after",
+            Timing::Instead => "instead",
+        }),
         quote(&joined(&events)),
         quote(&joined(&trigger.update_columns)),
         trigger.row_level,
@@ -401,6 +555,16 @@ pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool
     );
     run(database, &sql, tx).await?;
     database.triggers.tables.insert(trigger.table.clone(), ());
+    Ok(())
+}
+
+/// Gives the triggers of the view `from` to `to`, its new name.
+pub async fn rename_table(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut trigger in load(database, Some(from), tx).await? {
+        remove(database, &trigger, tx).await?;
+        trigger.table = to.to_string();
+        store(database, &trigger, false, tx).await?;
+    }
     Ok(())
 }
 
@@ -444,16 +608,19 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
 
 /// Whether an `UPDATE` (of `columns`, or of any when `None`) or a `DELETE`
 /// of `table` reaches, through `CASCADE`, `SET NULL` and `SET DEFAULT`
-/// actions, a table that may have triggers.
+/// actions, a table that may have triggers, or one whose rows are changed one
+/// at a time.
 pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, event: Event, columns: Option<&[String]>) -> bool {
-    if !database.has_table(TRIGGER_TABLE) {
+    // (A table whose checks ask more than their row is changed a row at a
+    // time too: `rql::asked`.)
+    if !database.has_table(TRIGGER_TABLE) && !super::asked::any_declared() {
         return false;
     }
     let mut seen: Vec<(String, Event, Option<Vec<String>>)> = vec![(table.to_string(), event, columns.map(<[String]>::to_vec))];
     let mut at = 0;
     while let Some((parent, event, columns)) = seen.get(at).cloned() {
         at += 1;
-        for (child, fk) in database.referencing_keys(&parent) {
+        for (child, fk) in crate::core::rql::declared_partitions::referencing(database, &parent) {
             if fk.is_deleted {
                 continue;
             }
@@ -479,6 +646,9 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
                 let written: Vec<String> = fk.columns.iter().map(|c| crate::core::rql::collation::base_of_key(c)).collect();
                 (child, Event::Update, Some(written))
             };
+            if next.1 == Event::Update && super::asked::of_table(database, &next.0) {
+                return true;
+            }
             if !seen.contains(&next) {
                 seen.push(next);
             }
@@ -495,6 +665,10 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
 pub(crate) struct HeldAction {
     /// The action as a statement on the child, its names quoted.
     pub statement: String,
+    /// The rows it is for: the child and the statement's `WHERE`.
+    pub rows: String,
+    /// `SET DEFAULT`, whose value may be a key that is gone too.
+    pub to_default: bool,
     pub parent: String,
     pub child: String,
     pub fk: crate::core::rql::foreign_key::ForeignKey,
@@ -506,15 +680,19 @@ pub(crate) struct HeldAction {
 tokio::task_local! {
     /// The actions the statement running has put off, under [`holding`]
     /// only: any other statement's run in the engine, as they always did.
-    static HELD: parking_lot::Mutex<Vec<HeldAction>>;
+    /// With `true` every action is, one on a table with no trigger too.
+    static HELD: (bool, parking_lot::Mutex<Vec<HeldAction>>);
 }
 
 /// Runs `write`, putting off the foreign key actions on tables with triggers
-/// for them, and gives those back with its answer.
-pub(crate) async fn holding<F: std::future::Future>(write: F) -> (F::Output, Vec<HeldAction>) {
-    HELD.scope(parking_lot::Mutex::new(Vec::new()), async move {
+/// for them, or all of them (`all`), and gives those back with its answer.
+///
+/// All of them for one row of several whose `AFTER` triggers are to come:
+/// the trigger of the first row sees the children of the second still there.
+pub(crate) async fn holding<F: std::future::Future>(all: bool, write: F) -> (F::Output, Vec<HeldAction>) {
+    HELD.scope((all, parking_lot::Mutex::new(Vec::new())), async move {
         let out = write.await;
-        let held = HELD.with(|held| std::mem::take(&mut *held.lock()));
+        let held = HELD.with(|(_, held)| std::mem::take(&mut *held.lock()));
         (out, held)
     })
     .await
@@ -528,25 +706,89 @@ pub(crate) fn is_holding() -> bool {
 /// Whether the action of `event` on `child` is to be put off: something is
 /// there to run it later, and the child has a trigger for it.
 pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, tx: TxId) -> Result<bool, String> {
-    if !is_holding() || !may_have_triggers(database, child).await {
+    if HELD.try_with(|(all, _)| *all).unwrap_or(false) {
+        return Ok(true);
+    }
+    if !is_holding() {
+        return Ok(false);
+    }
+    // Its rows are changed one at a time (`rql::asked`).
+    if event == Event::Update && super::asked::of_table(database, child) {
+        return Ok(true);
+    }
+    if !may_have_triggers(database, child).await {
         return Ok(false);
     }
     Ok(load(database, Some(child), Some(tx)).await?.iter().any(|t| t.events.contains(&event)))
 }
 
 pub(crate) fn hold(action: HeldAction) {
-    let _ = HELD.try_with(|held| held.lock().push(action));
+    let _ = HELD.try_with(|(_, held)| held.lock().push(action));
+}
+
+const KEYS_MARK: &str = " /*rdb:keys=";
+
+/// What of a statement's foreign keys the client's statement it is part of
+/// does later, as a peer is told it ([`marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PutOff {
+    /// Which of its actions were put off, as [`holding`] is told it: the peer
+    /// is sent those as statements of their own.
+    pub actions: Option<bool>,
+    /// The client's statement whose writes the checks waited for, by a number
+    /// of its own; 0 when none did.
+    pub checks: u64,
+}
+
+/// A statement's text as a peer is sent it: with a mark after it when its
+/// foreign keys' actions or checks were put off. Run at once at the peer, a
+/// child row was gone there that a write before the action still found here,
+/// and a row was refused whose parent comes with the next statement. A
+/// comment, which a peer of an older release passes over.
+pub(crate) fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
+    let put_off = PutOff {
+        actions: HELD.try_with(|(all, held)| (!held.lock().is_empty()).then_some(*all)).ok().flatten(),
+        checks: crate::core::rql::executor::checks_put_off(),
+    };
+    // A client's comment that reads as a mark is followed by one that says
+    // nothing was put off: the peer reads the last.
+    if put_off == PutOff::default() && unmarked(sql).0.len() == sql.len() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let which = match put_off.actions {
+        None => "none",
+        Some(true) => "all",
+        Some(false) => "fired",
+    };
+    std::borrow::Cow::Owned(format!("{}{KEYS_MARK}{which}.{}*/", sql.trim_end().trim_end_matches(';'), put_off.checks))
+}
+
+/// What [`marked`] made, taken apart.
+pub(crate) fn unmarked(text: &str) -> (&str, PutOff) {
+    text.strip_suffix("*/")
+        .and_then(|t| t.rsplit_once(KEYS_MARK))
+        .and_then(|(sql, mark)| {
+            let (which, checks) = mark.split_once('.')?;
+            let actions = match which {
+                "none" => None,
+                "all" => Some(true),
+                "fired" => Some(false),
+                _ => return None,
+            };
+            Some((sql, PutOff { actions, checks: checks.parse().ok()? }))
+        })
+        .unwrap_or((text, PutOff::default()))
 }
 
 /// How many actions are put off so far, for [`forget_held`].
 pub(crate) fn held_mark() -> usize {
-    HELD.try_with(|held| held.lock().len()).unwrap_or(0)
+    HELD.try_with(|(_, held)| held.lock().len()).unwrap_or(0)
 }
 
 /// Drops the actions put off since `mark`: the attempt that asked for them
 /// was undone, and the next may find other rows.
 pub(crate) fn forget_held(mark: usize) {
-    let _ = HELD.try_with(|held| held.lock().truncate(mark));
+    let _ = HELD.try_with(|(_, held)| held.lock().truncate(mark));
 }
 
 /// Adds the tables with triggers `tx` sees to those writes are checked for
@@ -568,6 +810,19 @@ pub struct PlBlock {
     /// `DECLARE`d variables: name, type, initial value (an expression).
     pub declarations: Vec<(String, String, Option<String>)>,
     pub body: Vec<PlStmt>,
+    /// Those of the function a trigger runs (`Routine::settings`).
+    pub settings: Vec<String>,
+    /// What a name is that is a variable's and a column's.
+    pub conflict: Conflict,
+}
+
+/// `#variable_conflict { error | use_variable | use_column }`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Conflict {
+    #[default]
+    Error,
+    Variable,
+    Column,
 }
 
 /// One PL/pgSQL statement.
@@ -579,6 +834,12 @@ pub enum PlStmt {
     If { branches: Vec<(String, Vec<PlStmt>)>, otherwise: Vec<PlStmt> },
     /// `RETURN expr`, `None` for a bare `RETURN`.
     Return(Option<String>),
+    /// `RETURN NEXT [expr]`: one more row of a function that returns a set;
+    /// without an expression, the columns of its `RETURNS TABLE`.
+    ReturnNext(Option<String>),
+    /// `RETURN QUERY query`, or with `dynamic` `RETURN QUERY EXECUTE expr`:
+    /// the rows of the query, added to the set.
+    ReturnQuery { query: String, dynamic: bool },
     /// `RAISE`: a format and what its `%` places take, or a condition (its
     /// name, or its five characters), and the `USING` options, each an
     /// expression.
@@ -587,6 +848,12 @@ pub enum PlStmt {
     Reraise,
     /// `CALL procedure(…)`, as written.
     Call(String),
+    /// `OPEN cursor …`.
+    Open { cursor: String, scroll: String, of: plpgsql_cursors::Opened },
+    /// `FETCH way count FROM cursor INTO targets`, or a `MOVE`.
+    Fetch { cursor: String, way: String, count: Option<String>, targets: Vec<String>, moving: bool },
+    /// `CLOSE cursor`.
+    Close(String),
     Assert { condition: String, message: Option<String> },
     /// `GET [STACKED] DIAGNOSTICS variable = ITEM, …`.
     Diagnostics { stacked: bool, items: Vec<(String, String)> },
@@ -603,6 +870,8 @@ pub enum PlStmt {
     Perform(String),
     /// An SQL statement.
     Sql(String),
+    /// A statement an `EXECUTE` computed, run as its text stands.
+    Computed(String),
     Null,
     /// A nested `BEGIN … [EXCEPTION WHEN … THEN …] END`: its statements,
     /// and each handler's conditions (lowercase: a condition name,
@@ -611,7 +880,8 @@ pub enum PlStmt {
     Block { body: Vec<PlStmt>, handlers: Vec<(Vec<String>, Vec<PlStmt>)> },
     /// `FOR target IN <query> LOOP … END LOOP`: `target` a record, a scalar
     /// or several scalars. `dynamic`: the query is `EXECUTE <expression>`.
-    ForQuery { targets: Vec<String>, query: String, dynamic: bool, body: Vec<PlStmt> },
+    /// `array`: the one whose elements a `FOREACH` without `SLICE` goes over.
+    ForQuery { targets: Vec<String>, query: String, dynamic: bool, array: Option<String>, body: Vec<PlStmt> },
     /// `FOR i IN [REVERSE] a .. b [BY step] LOOP … END LOOP`.
     ForRange { var: String, from: String, to: String, step: Option<String>, reverse: bool, body: Vec<PlStmt> },
     /// `WHILE cond LOOP … END LOOP`; a bare `LOOP` has no condition.
@@ -649,8 +919,12 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // Comments first: one before a statement was read as part of it
     // ("syntax error in PL/pgSQL: -- …"). The statement's own were taken
     // off before it got here, but not those inside its dollar-quoted body.
+    // Nor were its `E'…'` and `$$…$$` strings made plain ones, which is all
+    // that its statements are searched for.
     let body = without_comments(body);
-    let mut text = body.trim().trim_end_matches(';').trim_end().to_string();
+    let body = crate::core::sql_scan::normalize_string_literals(&body).map_err(|e| ("22025", e))?;
+    let (options, conflict) = compile_options(&body)?;
+    let mut text = body[options..].trim().trim_end_matches(';').trim_end().to_string();
     // A `<<label>>` before the block.
     let mut label = None;
     if text.starts_with("<<") {
@@ -660,7 +934,17 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         }
     }
     let mut declarations = Vec::new();
+    if let Some(label) = label.as_ref().filter(|label| qualified_by(&text, label)) {
+        declarations.push((plpgsql_statements::LABEL.to_string(), label.clone(), None));
+    }
     if head(&text) == "DECLARE" {
+        let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
+        let aliases: Vec<(String, String)> = statements(&text[7..begin]).iter().filter_map(|decl| plpgsql_statements::alias(decl)).collect();
+        if !aliases.is_empty() {
+            let kept: Vec<String> =
+                statements(&text[7..begin]).into_iter().filter(|decl| plpgsql_statements::alias(decl).is_none()).collect();
+            text = plpgsql_statements::without_aliases(&format!("DECLARE {};\n{}", kept.join(";"), &text[begin..]), &aliases);
+        }
         let begin = keyword_at(&text, "BEGIN").ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
         for decl in statements(&text[7..begin]) {
             let decl = decl.trim();
@@ -694,7 +978,55 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
         Some(label) if names_it(b"EXIT") || names_it(b"CONTINUE") => vec![PlStmt::Named { label, body }],
         _ => body,
     };
-    Ok(PlBlock { declarations, body })
+    if let Some(refusal) = plpgsql_cursors::misused(&declarations, &body, &mut Vec::new()) {
+        return Err(refusal);
+    }
+    Ok(PlBlock { declarations, body, settings: Vec::new(), conflict })
+}
+
+/// The `#option` lines a body starts with: where they end, and what they say
+/// of a name that is a variable's and a column's.
+fn compile_options(body: &str) -> Result<(usize, Conflict), Refusal> {
+    let mut conflict = Conflict::default();
+    let mut at = body.len() - body.trim_start().len();
+    while body[at..].starts_with('#') {
+        let end = body[at..].find('\n').map_or(body.len(), |n| at + n);
+        let mut words = body[at + 1..end].split_whitespace();
+        let (name, value) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        conflict = match (name.to_ascii_lowercase().as_str(), value.to_ascii_lowercase().as_str()) {
+            ("variable_conflict", "error") => Conflict::Error,
+            ("variable_conflict", "use_variable") => Conflict::Variable,
+            ("variable_conflict", "use_column") => Conflict::Column,
+            // (What they add to a message or a log is not given here.)
+            ("option", "dump") | ("print_strict_params", "on" | "off") => conflict,
+            _ => return Err(("42601", format!("syntax error at or near \"{}\"", if value.is_empty() { "#" } else { value }))),
+        };
+        at = end + (body[end..].len() - body[end..].trim_start().len());
+    }
+    Ok((at, conflict))
+}
+
+/// `t.c%TYPE` or `t%ROWTYPE`, its words in lowercase but for a quoted name.
+pub(crate) fn copied_type(ty: &str) -> Result<String, Refusal> {
+    let refused = || ("42601", "syntax error at or near \"%\"".to_string());
+    let (name, kind) = ty.rsplit_once('%').ok_or_else(refused)?;
+    let kind = kind.trim().to_ascii_lowercase();
+    if name.trim().is_empty() || !matches!(kind.as_str(), "type" | "rowtype" | "type[]") {
+        return Err(refused());
+    }
+    let name: Vec<String> = name
+        .trim()
+        .split('"')
+        .enumerate()
+        .map(|(n, part)| if n % 2 == 0 { part.to_ascii_lowercase() } else { part.to_string() })
+        .collect();
+    Ok(format!("{}%{kind}", name.join("\"")))
+}
+
+/// The text after an `INTO`, and whether it said `STRICT`.
+pub(crate) fn after_strict(after: &str) -> (&str, bool) {
+    let after = after.trim_start();
+    if head(after) == "STRICT" { (after[6..].trim_start(), true) } else { (after, false) }
 }
 
 /// `text` with each comment outside its strings made a space.
@@ -762,6 +1094,8 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
         _ if item.starts_with("<<") => {
             let end = item.find(">>").ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?;
             let label = ident(&item[2..end]);
+            // (Asked of the whole body: a name before the block is no harm.)
+            let qualifies = items.iter().any(|item| qualified_by(item, &label));
             let mut labelled = statement(item[end + 2..].trim_start(), items, at)?;
             match &mut labelled {
                 PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => {
@@ -771,18 +1105,28 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
                 PlStmt::Block { .. } | PlStmt::Scoped { .. } => {}
                 _ => return Err(("42601", format!("syntax error in PL/pgSQL: {item}"))),
             }
-            Ok(PlStmt::Named { label, body: vec![labelled] })
+            let named = PlStmt::Named { label: label.clone(), body: vec![labelled] };
+            Ok(match qualifies {
+                true => PlStmt::Scoped { declarations: vec![(plpgsql_statements::LABEL.to_string(), label, None)], block: Box::new(named) },
+                false => named,
+            })
         }
         _ => simple(item),
     }
 }
 
+/// Whether `text` may name something of the block or function `label`:
+/// `label.x`.
+pub(crate) fn qualified_by(text: &str, label: &str) -> bool {
+    if !text.contains('.') {
+        return false;
+    }
+    crate::core::sql_scan::contains_ignore_ascii_case(text, format!("{label}.").as_bytes())
+        || crate::core::sql_scan::contains_ignore_ascii_case(text, format!("\"{label}\".").as_bytes())
+}
+
 /// What follows a loop's label in the name of its body, one turn of it.
 pub(crate) const TURN: &str = "/turn";
-
-/// How the query of a `FOREACH` begins, told by its two spaces from a query
-/// loop over `unnest`: one without rows leaves the loop's variable as it is.
-pub(crate) const ELEMENTS_OF: &str = "SELECT  unnest(";
 
 /// `BEGIN … [EXCEPTION WHEN … THEN …] END`, from the item that opens it.
 fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
@@ -903,25 +1247,26 @@ fn for_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refu
         _ => (source.to_string(), false),
     };
     let body = loop_body(body_tail, items, at)?;
-    Ok(PlStmt::ForQuery { targets, query, dynamic, body })
+    Ok(PlStmt::ForQuery { targets, query, dynamic, array: None, body })
 }
 
-/// `FOREACH target [SLICE 0] IN ARRAY expr LOOP … END LOOP`: each element
+/// How the query of a `FOREACH … SLICE n` loop starts ([`foreach_loop`]).
+pub(crate) const SLICES: &str = "SELECT unnest(__rdb_array_slices(";
+
+/// `FOREACH target [SLICE n] IN ARRAY expr LOOP … END LOOP`: each element
 /// of the array in storage order, as the query loop over `unnest(expr)`
 /// gives them (one target; several for a composite element are not taken).
-/// A slice of a multidimensional array is not supported yet.
+/// With `SLICE n`, each part of the array over its last `n` dimensions, as
+/// the text of an array.
 fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let loop_at = keyword_at(item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
     let header = &item["FOREACH".len()..loop_at];
     let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
     let mut target = header[..in_at].trim();
+    let mut slice = 0;
     if let Some(slice_at) = keyword_at(target, "SLICE") {
         let n = target[slice_at + 5..].trim();
-        match n.parse::<u32>() {
-            Ok(0) => {}
-            Ok(_) => return Err(("0A000", "PL/pgSQL FOREACH … SLICE is not supported yet".to_string())),
-            Err(_) => return Err(("42601", format!("SLICE needs an integer constant: {item}"))),
-        }
+        slice = n.parse::<i32>().ok().filter(|n| *n >= 0).ok_or_else(|| ("42601", format!("SLICE needs an integer constant: {item}")))?;
         target = target[..slice_at].trim();
     }
     let targets: Vec<String> =
@@ -937,7 +1282,11 @@ fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, 
     // loop's, and what follows it the array expression.
     let array = source[5..].trim();
     let body = loop_body(item[loop_at + 4..].trim(), items, at)?;
-    Ok(PlStmt::ForQuery { targets, query: format!("{ELEMENTS_OF}{array})"), dynamic: false, body })
+    let query = match slice {
+        0 => format!("SELECT unnest({array})"),
+        n => format!("{SLICES}{array}, {n}))"),
+    };
+    Ok(PlStmt::ForQuery { targets, query, dynamic: false, array: (slice == 0).then(|| array.to_string()), body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and
@@ -1090,9 +1439,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
 /// `item` without its `INTO [STRICT] a, b`, which is at `into`: the targets
 /// end at the clause that follows them.
 fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
-    let after = item[into + 4..].trim_start();
-    let strict = head(after) == "STRICT";
-    let after = if strict { after[6..].trim_start() } else { after };
+    let (after, strict) = after_strict(&item[into + 4..]);
     let end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION"]
         .iter()
         .filter_map(|k| keyword_at(after, k))
@@ -1136,7 +1483,6 @@ pub(crate) fn is_utility(first: &str) -> bool {
 }
 
 fn simple(item: &str) -> Result<PlStmt, Refusal> {
-    let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     let first = head(item);
     // A variable may have the name of a statement: `lock := 1`, `set = 2`.
     let after = item[first.len()..].trim_start();
@@ -1146,10 +1492,20 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
     Ok(match first.as_str() {
         "RETURN" => {
             let rest = item[6..].trim();
-            if rest.to_ascii_uppercase().starts_with("NEXT") || rest.to_ascii_uppercase().starts_with("QUERY") {
-                return Err(unsupported("RETURN NEXT/QUERY"));
+            let expression = |text: &str| Some(text.trim()).filter(|t| !t.is_empty()).map(str::to_string);
+            match head(rest).as_str() {
+                "NEXT" => PlStmt::ReturnNext(expression(&rest[4..])),
+                "QUERY" => {
+                    let query = rest[5..].trim();
+                    let dynamic = head(query) == "EXECUTE";
+                    let query = if dynamic { query[7..].trim() } else { query };
+                    if query.is_empty() {
+                        return Err(("42601", "missing expression after RETURN QUERY".to_string()));
+                    }
+                    PlStmt::ReturnQuery { query: query.to_string(), dynamic }
+                }
+                _ => PlStmt::Return(expression(rest)),
             }
-            PlStmt::Return((!rest.is_empty()).then(|| rest.to_string()))
         }
         "RAISE" => plpgsql_statements::raise(item)?,
         "CALL" => PlStmt::Call(item.to_string()),
@@ -1160,23 +1516,24 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         "INSERT" | "UPDATE" | "DELETE" | "SELECT" | "WITH" => {
             // `SELECT a, b INTO x, y FROM …`: the query without its `INTO`,
             // whose targets end at the clause that follows them.
-            // After a `WITH` too, whose `INSERT INTO` stands before any
-            // SELECT of its own.
-            if matches!(first.as_str(), "SELECT" | "WITH")
-                && let Some(into) = keyword_at(item, "INTO")
-                && (first == "SELECT" || keyword_at(item, "SELECT").is_some_and(|at| at < into))
+            // After a `WITH`, the statement it is for.
+            let main = match first.as_str() {
+                "WITH" => ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().filter_map(|k| Some((keyword_at(item, k)?, *k))).min(),
+                word => Some((0, word)),
+            };
+            let (main_at, main) = main.unwrap_or((0, ""));
+            if main == "SELECT"
+                && let Some(into) = keyword_at(&item[main_at..], "INTO").map(|at| at + main_at)
             {
                 return into_variables(item, into);
             }
             // `INSERT … RETURNING a, b INTO x, y`: the write without its
             // `INTO`, whose targets end the statement.
-            if matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE")
+            if matches!(main, "INSERT" | "UPDATE" | "DELETE")
                 && let Some(returning) = keyword_at(item, "RETURNING")
                 && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
             {
-                let after = item[into + 4..].trim_start();
-                let strict = head(after) == "STRICT";
-                let after = if strict { after[6..].trim_start() } else { after };
+                let (after, strict) = after_strict(&item[into + 4..]);
                 let targets: Vec<String> =
                     after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
                 if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
@@ -1226,9 +1583,9 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Sql(item.to_string())
         }
-        "OPEN" | "FETCH" | "CLOSE" => {
-            return Err(unsupported(&first));
-        }
+        "OPEN" => plpgsql_cursors::open(item)?,
+        "FETCH" | "MOVE" => plpgsql_cursors::fetch(item, first == "MOVE")?,
+        "CLOSE" => plpgsql_cursors::close(item)?,
         _ => assignment(item)?,
     })
 }
@@ -1239,12 +1596,30 @@ fn assignment(item: &str) -> Result<PlStmt, Refusal> {
         Some(at) => (at, 2),
         None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
     };
-    let target = item[..at].trim().to_ascii_lowercase();
+    // (`js['Key'] := 1`: what a subscript holds is an expression.)
+    let written = item[..at].trim();
+    let name = subscripts_at(written).unwrap_or(written.len());
+    let subscripts = &written[name..];
+    let target = written[..name].trim_end().to_ascii_lowercase();
     // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
     if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
         return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
     }
-    Ok(PlStmt::Assign { target, expr: item[at + len..].trim().to_string() })
+    Ok(PlStmt::Assign { target: format!("{target}{subscripts}"), expr: item[at + len..].trim().to_string() })
+}
+
+/// Where the subscripts of an assignment's target start: `[1]` in `a[1]`.
+pub(crate) fn subscripts_at(target: &str) -> Option<usize> {
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => return Some(i),
+            b'"' => i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// The columns that name one row of a table, and that `FOR UPDATE` locks it
@@ -1253,9 +1628,20 @@ fn assignment(item: &str) -> Result<PlStmt, Refusal> {
 /// names rows outside it too, one of them perhaps hidden by a policy, and a
 /// NULL in a key names none. Nor does the hidden column of a key on an
 /// expression, which no row read here holds.
+///
+/// None of a column-only table's, whose rows are locked by all their values.
 pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
+    if schema.special.is_column_only() {
+        return None;
+    }
+    naming_columns(schema)
+}
+
+/// [`key_columns`], of a column-only table too: for a condition that names
+/// rows by them and takes no lock by them.
+pub(crate) fn naming_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
     let columns: Vec<String> =
-        crate::core::row::identifying_key::identifying_key(schema)?.fields.into_iter().map(|f| f.name).collect();
+        crate::core::row::identifying_key::declared_key(schema)?.fields.into_iter().map(|f| f.name).collect();
     let primary = crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|key| {
         key.columns.len() == columns.len() && key.columns.iter().zip(&columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
     });
@@ -1266,16 +1652,61 @@ pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Opt
 
 /// Whether the rows of a table can be written one at a time: by
 /// [`key_columns`], or, with a unique key that may hold NULL or covers part
-/// of the table, by all their values.
+/// of the table, by all their values. So are a column-only table's, with
+/// a key or without one.
 pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool {
     key_columns(schema).is_some()
         || schema.unique_keys.iter().any(|k| !k.is_deleted)
         || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted)
+        || schema.special.is_column_only()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peers_mark_is_read_back() {
+        use super::{PutOff, unmarked};
+        assert_eq!(unmarked("DELETE FROM t"), ("DELETE FROM t", PutOff::default()));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=all.7*/"), ("DELETE FROM t", PutOff { actions: Some(true), checks: 7 }));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=fired.0*/"), ("DELETE FROM t", PutOff { actions: Some(false), checks: 0 }));
+        // A client's comment is not taken for one.
+        let written = "DELETE FROM t /*rdb:keys=all.7*/";
+        assert_eq!(unmarked(&marked(written)), (written, PutOff::default()));
+        assert_eq!(marked("DELETE FROM t"), "DELETE FROM t");
+        assert_eq!(unmarked("SELECT 1 /*rdb:keys=x*/"), ("SELECT 1 /*rdb:keys=x*/", PutOff::default()));
+    }
+
     use super::*;
+
+    #[test]
+    fn a_list_of_statements_may_be_empty() {
+        let body = |text: &str| parse_plpgsql(text).unwrap().body;
+        let empty = || vec![PlStmt::Null];
+        assert_eq!(body("BEGIN END"), empty());
+        assert_eq!(body("DECLARE a int; BEGIN BEGIN END; END;"), vec![PlStmt::Block { body: empty(), handlers: vec![] }]);
+        assert_eq!(
+            body("BEGIN IF a THEN ELSIF b THEN ELSE c := 1; END IF; FOR i IN 1..2 LOOP END LOOP; END"),
+            vec![
+                PlStmt::If {
+                    branches: vec![("a".into(), empty()), ("b".into(), empty())],
+                    otherwise: vec![PlStmt::Assign { target: "c".into(), expr: "1".into() }],
+                },
+                PlStmt::ForRange { var: "i".into(), from: "1".into(), to: "2".into(), step: None, reverse: false, body: empty() },
+            ]
+        );
+        assert_eq!(
+            body("BEGIN BEGIN a := 1; EXCEPTION WHEN no_data_found THEN WHEN others THEN END; END"),
+            vec![PlStmt::Block {
+                body: vec![PlStmt::Assign { target: "a".into(), expr: "1".into() }],
+                handlers: vec![(vec!["no_data_found".into()], empty()), (vec!["others".into()], empty())],
+            }]
+        );
+        // The words of an expression stay in it.
+        assert_eq!(
+            body("BEGIN a := CASE WHEN b THEN begin END; END"),
+            vec![PlStmt::Assign { target: "a".into(), expr: "CASE WHEN b THEN begin END".into() }]
+        );
+    }
 
     #[test]
     fn utility_statements_and_variables_of_their_names() {
@@ -1321,7 +1752,7 @@ mod tests {
 
     #[test]
     fn trigger_statements_are_read() {
-        let TriggerStatement::Create { trigger, or_replace } = parse_trigger_statement(
+        let TriggerStatement::Create { trigger, or_replace, .. } = parse_trigger_statement(
             "CREATE OR REPLACE TRIGGER set_at BEFORE INSERT OR UPDATE OF a, b ON public.t FOR EACH ROW \
              WHEN (NEW.a IS NOT NULL) EXECUTE FUNCTION touch('x', 'y')",
         )
@@ -1342,13 +1773,57 @@ mod tests {
                 when: "NEW.a IS NOT NULL".into(),
                 function: "touch".into(),
                 args: vec!["x".into(), "y".into()],
+                old_table: None,
+                new_table: None,
+                disabled: false,
             }
         );
         assert_eq!(
             parse_trigger_statement("DROP TRIGGER IF EXISTS set_at ON t").unwrap().unwrap(),
             TriggerStatement::Drop { name: "set_at".into(), table: "t".into(), if_exists: true }
         );
-        assert!(parse_trigger_statement("CREATE TRIGGER x INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f()").unwrap().is_err());
+        let instead = |rest: &str| parse_trigger_statement(&format!("CREATE TRIGGER x INSTEAD OF {rest} EXECUTE FUNCTION f()")).unwrap();
+        let Ok(TriggerStatement::Create { trigger, .. }) = instead("INSERT OR DELETE ON v FOR EACH ROW") else { panic!("a trigger") };
+        assert_eq!((trigger.timing, trigger.events), (Timing::Instead, vec![Event::Insert, Event::Delete]));
+        for (rest, message) in [
+            ("INSERT ON v", "INSTEAD OF triggers must be FOR EACH ROW"),
+            ("INSERT ON v FOR EACH ROW WHEN (NEW.a > 1)", "INSTEAD OF triggers cannot have WHEN conditions"),
+            ("UPDATE OF a ON v FOR EACH ROW", "INSTEAD OF triggers cannot have column lists"),
+        ] {
+            assert_eq!(instead(rest).unwrap_err(), ("0A000", message.to_string()));
+        }
+    }
+
+    #[test]
+    fn transition_tables_are_read_and_refused_as_postgresql_does() {
+        let made = |rest: &str| -> Result<TriggerDef, Refusal> {
+            let sql = format!("CREATE TRIGGER x {rest} EXECUTE FUNCTION f()");
+            let TriggerStatement::Create { mut trigger, referencing, .. } = parse_trigger_statement(&sql).unwrap()? else { panic!("a trigger") };
+            trigger.take_tables(&referencing)?;
+            Ok(trigger)
+        };
+        let t = made("AFTER UPDATE ON t REFERENCING NEW TABLE \"N x\" OLD TABLE AS O FOR EACH ROW").unwrap();
+        assert_eq!((t.old_table.as_deref(), t.new_table.as_deref(), t.row_level), (Some("o"), Some("N x"), true));
+        let t = made("AFTER INSERT ON t REFERENCING NEW TABLE AS n WHEN (1 > 0)").unwrap();
+        assert_eq!((t.new_table.as_deref(), t.row_level, t.when.as_str()), (Some("n"), false, "1 > 0"));
+        for (rest, code, message) in [
+            ("BEFORE INSERT ON t REFERENCING NEW TABLE AS n", "42P17", "transition table name can only be specified for an AFTER trigger"),
+            ("AFTER INSERT OR UPDATE ON t REFERENCING NEW TABLE AS n", "0A000", "transition tables cannot be specified for triggers with more than one event"),
+            ("AFTER UPDATE OF v ON t REFERENCING NEW TABLE AS n", "0A000", "transition tables cannot be specified for triggers with column lists"),
+            ("AFTER INSERT ON t REFERENCING OLD TABLE AS n", "42P17", "OLD TABLE can only be specified for a DELETE or UPDATE trigger"),
+            ("AFTER DELETE ON t REFERENCING NEW TABLE AS n", "42P17", "NEW TABLE can only be specified for an INSERT or UPDATE trigger"),
+            ("AFTER TRUNCATE ON t REFERENCING OLD TABLE AS n", "0A000", "TRUNCATE triggers with transition tables are not supported"),
+            ("AFTER UPDATE ON t REFERENCING NEW TABLE n OLD TABLE n", "42P17", "OLD TABLE name and NEW TABLE name cannot be the same"),
+            ("AFTER UPDATE ON t REFERENCING NEW TABLE n NEW TABLE m", "42P17", "NEW TABLE cannot be specified multiple times"),
+            ("AFTER INSERT ON t REFERENCING NEW n FOR EACH ROW", "42601", "syntax error at or near \"n\""),
+            ("AFTER INSERT ON t REFERENCING FOR EACH ROW", "42601", "syntax error at or near \"FOR\""),
+            ("AFTER INSERT ON t REFERENCING NEW TABLE AS n WHEN (EXISTS (SELECT 1 FROM n))", "0A000", "cannot use subquery in trigger WHEN condition"),
+        ] {
+            assert_eq!(made(rest).unwrap_err(), (code, message.to_string()), "{rest}");
+        }
+        assert!(made("AFTER INSERT ON t REFERENCING NEW ROW AS n FOR EACH ROW").unwrap_err().1.starts_with("ROW variable naming"));
+        let constraint = parse_trigger_statement("CREATE CONSTRAINT TRIGGER x AFTER INSERT ON t REFERENCING NEW TABLE AS n EXECUTE FUNCTION f()");
+        assert_eq!(constraint.unwrap().unwrap_err().0, "42601");
     }
 
     #[test]
@@ -1374,13 +1849,25 @@ mod tests {
         assert_eq!(otherwise, &vec![PlStmt::Assign { target: "new.at".into(), expr: "NULL".into() }]);
         assert_eq!(block.body[2], PlStmt::Return(Some("NEW".into())));
         // What is still refused, by name.
-        for body in [
-            "DECLARE x t.c%TYPE; BEGIN NULL; END",
-            "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
-        ] {
-            assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
-        }
+        // `SLICE` is a loop over the parts of the array.
+        let block = parse_plpgsql("BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END").unwrap();
+        assert_eq!(block.body, vec![PlStmt::ForQuery {
+            targets: vec!["x".into()],
+            query: format!("{SLICES}a, 1))"),
+            dynamic: false,
+            array: None,
+            body: vec![PlStmt::Null],
+        }]);
+        let refused = parse_plpgsql("BEGIN FOREACH x SLICE n IN ARRAY a LOOP NULL; END LOOP; END");
+        assert_eq!(refused.unwrap_err().0, "42601");
         assert_eq!(parse_plpgsql("BEGIN LOOP NULL; END").unwrap_err().0, "42601");
+        // A type taken from the catalogue, kept for when the body runs.
+        let block = parse_plpgsql("DECLARE x T.\"C d\"%Type := 1; r CONSTANT T%ROWTYPE; BEGIN NULL; END").unwrap();
+        assert_eq!(block.declarations, vec![
+            ("x".into(), "t.\"C d\"%type".into(), Some("1".into())),
+            ("r".into(), "constant t%rowtype".into(), None),
+        ]);
+        assert_eq!(parse_plpgsql("DECLARE x t%NAME; BEGIN NULL; END").unwrap_err().0, "42601");
         // A label is what an EXIT leaves; a CONTINUE leaves the turn.
         let block = parse_plpgsql("BEGIN <<o>> LOOP EXIT o; CONTINUE \"o\" WHEN n > 1; END LOOP o; END").unwrap();
         let leave = |label: &str, when: Option<&str>, exit| PlStmt::Leave { exit, label: Some(label.into()), when: when.map(str::to_string) };
@@ -1438,14 +1925,21 @@ mod tests {
                 targets: vec!["r".into()],
                 query: "SELECT a, 'LOOP; x' AS b FROM t WHERE a IN (SELECT 1)".into(),
                 dynamic: false,
+                array: None,
                 body: vec![PlStmt::Leave { exit: false, label: None, when: Some("r.a IS NULL".into()) }, PlStmt::Leave { exit: true, label: None, when: None }],
             },
             PlStmt::ForRange { var: "i".into(), from: "10".into(), to: "1".into(), step: Some("2".into()), reverse: true, body: null() },
-            PlStmt::ForQuery { targets: vec!["k".into(), "v".into()], query: "'SELECT 1, 2'".into(), dynamic: true, body: null() },
+            PlStmt::ForQuery { targets: vec!["k".into(), "v".into()], query: "'SELECT 1, 2'".into(), dynamic: true, array: None, body: null() },
             PlStmt::While { cond: Some("n < 3".into()), body: vec![PlStmt::Assign { target: "n".into(), expr: "n + 1".into() }] },
             PlStmt::While { cond: None, body: vec![PlStmt::Leave { exit: true, label: None, when: Some("n > 9".into()) }] },
         ]);
 
+        // After a `WITH` too, whose own queries keep what they have.
+        let with = parse_plpgsql("BEGIN WITH q AS (SELECT 1 AS a) SELECT a INTO v FROM q; WITH q AS (SELECT 1) INSERT INTO t SELECT 1; END").unwrap();
+        assert_eq!(with.body, vec![
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "WITH q AS (SELECT 1 AS a) SELECT a FROM q".into(), strict: false },
+            PlStmt::Sql("WITH q AS (SELECT 1) INSERT INTO t SELECT 1".into()),
+        ]);
         // `SELECT … INTO` is the query without its targets.
         let block = parse_plpgsql("BEGIN SELECT sum(v), max(g) INTO STRICT total, label FROM src WHERE v > 0; END").unwrap();
         assert_eq!(block.body, vec![PlStmt::SelectInto {

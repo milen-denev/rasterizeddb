@@ -50,30 +50,99 @@ pub const SECRET_BEARING: &[&str] = &[
     // MySQL's password clause, `CREATE USER … IDENTIFIED [WITH plugin] BY 'x'`,
     // which holds none of the words above.
     "IDENTIFIED",
+    // What libpq, drivers and key files call one, in a connection string.
+    "PASSWD",
+    "PGPASSWORD",
+    "SSLPASSWORD",
+    "PASSPHRASE",
 ];
 
-/// `sql` with everything from the first secret-bearing keyword onward removed.
+/// `sql` with everything from the first secret onward removed: a
+/// secret-bearing keyword, the password of a connection URI, or a `KV` or
+/// `VAULT` statement, wherever in the text it stands.
 ///
 /// Returns the statement unchanged when it carries none, which is every
 /// ordinary one — the cost is a scan of the text per surface that stores it.
 pub fn statement(sql: &str) -> String {
-    if let Some(kept) = kv_command(sql) {
-        return kept;
-    }
     // A statement about a table with an encrypted column: its literals are
     // the plaintext the column encrypts (`INSERT … VALUES (…, '123-45-6789')`),
     // and every place that keeps the text kept them too.
     if crate::core::column_crypto::names_any(sql) {
         let blanked = blank_literals(sql);
-        return match earliest_secret(blanked.as_bytes()) {
-            Some((at, word)) => format!("{}{} <redacted>", &blanked[..at], word),
+        return match earliest_cut(&blanked, blanked.len()) {
+            Some(cut) => cut_text(&blanked, cut),
             None => blanked,
         };
     }
-    match earliest_secret(sql.as_bytes()) {
-        Some((at, word)) => format!("{}{} <redacted>", &sql[..at], word),
+    match earliest_cut(sql, sql.len()) {
+        Some(cut) => cut_text(sql, cut),
         None => sql.to_string(),
     }
+}
+
+/// Where the first secret of `sql` starts, and what stands in for the text
+/// from there on. Only one that starts before the byte `limit` counts.
+fn earliest_cut(sql: &str, limit: usize) -> Option<(usize, String)> {
+    let window = sql.len().min(limit.saturating_add(KEYWORD_MAX_LEN + 2));
+    let mut best = earliest_secret(&sql.as_bytes()[..window])
+        .filter(|&(at, _)| at < limit)
+        .map(|(at, word)| (at, format!("{word} <redacted>")));
+    if let Some(at) = uri_password(sql, best.as_ref().map_or(limit, |b| b.0)) {
+        best = Some((at, "<redacted>".to_string()));
+    }
+    if let Some(at) = store_command(sql, best.as_ref().map_or(limit, |b| b.0)) {
+        // First of the text, it is kept without the space before it.
+        let from = if sql[..at].trim_start().is_empty() { 0 } else { at };
+        best = Some((from, store_command_kept(&sql[at..])));
+    }
+    best
+}
+
+/// `sql` up to a cut of [`earliest_cut`], and what stands in for the rest.
+fn cut_text(sql: &str, (at, kept): (usize, String)) -> String {
+    if at == 0 { kept } else { format!("{}{kept}", &sql[..at]) }
+}
+
+/// Where the password of the first connection URI of `sql` starts
+/// (`postgres://user:pass@host/db`, as `IMPORT` takes one), before `limit`.
+///
+/// `IMPORT` allows any character in the password, so for its schemes
+/// whatever follows the first colon is taken for one. Another scheme's needs
+/// its `@` before the path: `http://host:8080/` holds none.
+fn uri_password(sql: &str, limit: usize) -> Option<usize> {
+    let b = sql.as_bytes();
+    let mut from = 0;
+    while let Some(found) = memchr::memmem::find(&b[from..], b"://") {
+        let scheme_end = from + found;
+        if scheme_end >= limit {
+            return None;
+        }
+        let start = scheme_end + 3;
+        let ends_with = |s: &[u8]| scheme_end >= s.len() && b[scheme_end - s.len()..scheme_end].eq_ignore_ascii_case(s);
+        let postgres = ends_with(b"postgres") || ends_with(b"postgresql");
+        let mut colon = None;
+        let mut i = start;
+        while i < b.len() {
+            match b[i] {
+                b'\'' | b'"' | b'/' => break,
+                c if c.is_ascii_whitespace() => break,
+                b':' if colon.is_none() => {
+                    colon = Some(i + 1);
+                    if postgres {
+                        break;
+                    }
+                }
+                b'@' => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(at) = colon.filter(|_| postgres || b.get(i) == Some(&b'@')) {
+            return (at < limit).then_some(at);
+        }
+        from = start;
+    }
+    None
 }
 
 thread_local! {
@@ -135,7 +204,7 @@ pub fn for_log(sql: &str) -> String {
 /// values apart) and has to know, piece by piece, that putting them together
 /// later gives text this module would not have changed.
 pub(crate) fn keeps(text: &str) -> bool {
-    kv_command(text).is_none() && !crate::core::column_crypto::names_any(text) && earliest_secret(text.as_bytes()).is_none()
+    !crate::core::column_crypto::names_any(text) && earliest_cut(text, text.len()).is_none()
 }
 
 /// What `statement(sql)` would be after keeping only its first `max_chars`
@@ -151,26 +220,14 @@ pub(crate) fn keeps(text: &str) -> bool {
 /// from the keyword onwards. So no secret can straddle the cut: either its
 /// keyword is before it and the text is cut there, or none of it is kept.
 pub fn statement_bounded(sql: &str, max_chars: usize) -> String {
-    if let Some(kept) = kv_command(sql) {
-        return cut_chars(kept, max_chars);
-    }
     if crate::core::column_crypto::names_any(sql) {
         return cut_chars(statement(sql), max_chars);
     }
     // The byte where the `max_chars`-th character starts, if there is one.
     let cut = sql.char_indices().nth(max_chars).map(|(i, _)| i);
-    let window_end = match cut {
-        Some(c) => sql.len().min(c + KEYWORD_MAX_LEN + 2),
-        None => sql.len(),
-    };
-    let bytes = &sql.as_bytes()[..window_end];
-    let found = earliest_secret(bytes).filter(|&(at, _)| cut.is_none_or(|c| at < c));
-    match found {
-        Some((at, word)) => {
-            // At most `max_chars` + the keyword + the marker: cheap to cut.
-            let redacted = format!("{}{} <redacted>", &sql[..at], word);
-            cut_chars(redacted, max_chars)
-        }
+    match earliest_cut(sql, cut.unwrap_or(sql.len())) {
+        // At most `max_chars` + what stands in for the rest: cheap to cut.
+        Some(found) => cut_chars(cut_text(sql, found), max_chars),
         None => match cut {
             None => sql.to_string(),
             Some(c) => {
@@ -267,50 +324,127 @@ pub fn blank_literals(sql: &str) -> String {
     out
 }
 
-/// A `KV …` statement (the key/value store's commands) reduced to its
-/// command: `KV SET <redacted>`. `None` for anything else.
+/// Where the first `KV …` or `VAULT …` statement of `sql` starts, before
+/// `limit`.
 ///
 /// Keyword cutting cannot protect these. Their arguments are the
 /// application's own keys and values, and a key is as likely as a value to be
-/// a secret: `session:<token>`, `reset:<one-time-code>`. What stays still says
-/// what ran, which is what an operator reading the log needs. Checked here
-/// rather than in the store's module because that module is behind a feature
-/// and this must not be.
-fn kv_command(sql: &str) -> Option<String> {
-    if let Some(kept) = vault_command(sql) {
-        return Some(kept);
+/// a secret: `session:<token>`, `reset:<one-time-code>`. Checked here rather
+/// than in the store's module because that module is behind a feature and
+/// this must not be.
+///
+/// The statement may be any of a text with several, stand after a comment,
+/// under `EXPLAIN` or `PREPARE`, or in a string a routine executes. So each
+/// word `KV` and `VAULT` is looked at together with what is before it, and
+/// one that only looks like a statement costs a log line.
+fn store_command(sql: &str, limit: usize) -> Option<usize> {
+    let b = sql.as_bytes();
+    // Where the first of [`WRAPPING`] stands, once something asked.
+    let mut wrapping: Option<Option<usize>> = None;
+    // Both words hold a `v`, and little else in a statement does. `KV` has
+    // it second, so one byte past the limit is read.
+    for v in memchr::memchr2_iter(b'v', b'V', &b[..b.len().min(limit.saturating_add(1))]) {
+        let (start, end) = if v > 0 && matches!(b[v - 1], b'k' | b'K') {
+            (v - 1, v + 1)
+        } else if b.get(v + 1..v + 5).is_some_and(|w| w.eq_ignore_ascii_case(b"ault")) {
+            (v, v + 5)
+        } else {
+            continue;
+        };
+        if start >= limit {
+            return None;
+        }
+        let ended = match b.get(end) {
+            Some(b'/') => b.get(end + 1) == Some(&b'*'),
+            Some(b'-') => b.get(end + 1) == Some(&b'-'),
+            Some(&c) => c.is_ascii_whitespace() || c == 0x0b || c >= 0x80,
+            None => false,
+        };
+        if ended && (start == 0 || !is_ident_byte(b[start - 1])) && starts_statement(sql, start, &mut wrapping) {
+            return Some(start);
+        }
     }
-    let t = sql.trim_start();
-    let b = t.as_bytes();
-    if b.len() < 3 || !b[..2].eq_ignore_ascii_case(b"KV") || !b[2].is_ascii_whitespace() {
-        return None;
-    }
-    let rest = t[2..].trim_start();
-    let command_end = rest.find(|c: char| c.is_ascii_whitespace() || c == ';').unwrap_or(rest.len());
-    let command = &rest[..command_end];
-    let has_arguments = !rest[command_end..].trim_matches(|c: char| c.is_ascii_whitespace() || c == ';').is_empty();
-    Some(if has_arguments {
-        format!("KV {command} <redacted>")
-    } else {
-        format!("KV {command}")
-    })
+    None
 }
 
-/// A `VAULT …` statement (secret vaults, `ledger_hooks`) reduced to the
-/// vault and its verb: `VAULT app_secrets SET <redacted>`. Every argument a
-/// vault statement takes may be a secret or a plaintext (`SET`'s value,
-/// `ENCRYPT`'s and `DECRYPT`'s input), so none is kept. `None` for anything
-/// else.
-fn vault_command(sql: &str) -> Option<String> {
-    let mut words = sql.trim_start().split_whitespace();
-    let first = words.next()?;
-    if !first.eq_ignore_ascii_case("VAULT") {
-        return None;
+/// Words that put a statement inside another: [`starts_statement`] takes a
+/// quote, a closing parenthesis or `AS` for the start of one only after one
+/// of them.
+const WRAPPING: &[&str] = &["EXPLAIN", "PREPARE", "EXEC", "EXECUTE", "SP_EXECUTESQL", "FUNCTION", "PROCEDURE"];
+
+/// Whether a statement may start at the byte `at`, by what is before it.
+fn starts_statement(sql: &str, at: usize, wrapping: &mut Option<Option<usize>>) -> bool {
+    let head = sql[..at].trim_end();
+    let b = head.as_bytes();
+    let Some(&last) = b.last() else { return true };
+    // After a `--` comment: the line before holds one. Looked for backwards
+    // from here, so each line is read for the one word after it.
+    if sql[head.len()..at].contains('\n') {
+        let line = memchr::memrchr(b'\n', b).map_or(0, |n| n + 1);
+        if memchr::memmem::find(&b[line..], b"--").is_some() {
+            return true;
+        }
     }
-    let vault = words.next().map(|w| w.trim_end_matches(';')).unwrap_or("");
-    let verb = words.next().map(|w| w.trim_end_matches(';')).unwrap_or("");
-    let more = words.next().is_some();
-    Some(format!("VAULT {vault} {verb}{}", if more { " <redacted>" } else { "" }).trim_end().to_string())
+    let mut wrapped = || {
+        let first = *wrapping.get_or_insert_with(|| {
+            let b = sql.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let start = i;
+                while i < b.len() && is_ident_byte(b[i]) {
+                    i += 1;
+                }
+                if WRAPPING.iter().any(|w| w.as_bytes().eq_ignore_ascii_case(&b[start..i])) {
+                    return Some(start);
+                }
+                i += 1;
+            }
+            None
+        });
+        first.is_some_and(|w| w < at)
+    };
+    match last {
+        b';' => true,
+        b'/' => b.len() > 1 && b[b.len() - 2] == b'*',
+        b'\'' | b'$' | b')' => wrapped(),
+        c if is_ident_byte(c) => {
+            let start = b.iter().rposition(|&c| !is_ident_byte(c)).map_or(0, |n| n + 1);
+            let word = |list: &[&str]| list.iter().any(|w| w.as_bytes().eq_ignore_ascii_case(&b[start..]));
+            word(&["EXPLAIN", "ANALYZE", "ANALYSE", "VERBOSE", "BEGIN", "LOOP"]) || (word(&["AS", "THEN", "ELSE"]) && wrapped())
+        }
+        _ => false,
+    }
+}
+
+/// What is kept of `rest`, which starts with a `KV` or `VAULT` statement
+/// ([`store_command`]): `KV SET <redacted>`, and for a vault the vault and
+/// its verb, `VAULT app_secrets SET <redacted>`. It says what ran, which is
+/// what an operator reading the log needs. Every argument may be a secret or
+/// a plaintext (`SET`'s value, `DECRYPT`'s input), so none is kept, nor
+/// anything after them.
+fn store_command_kept(rest: &str) -> String {
+    // The next word and what follows it. A word glued to something else may
+    // hold an argument and is not one.
+    fn word(text: &str) -> Option<(&str, &str)> {
+        let text = text.strip_prefix(|c: char| c.is_whitespace())?.trim_start();
+        let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+        let after = &text[end..];
+        let ends = after.chars().next().is_none_or(|c| c.is_whitespace() || c == ';' || c == '\'');
+        (end > 0 && ends).then_some((&text[..end], after))
+    }
+    let vault = matches!(rest.as_bytes()[0], b'v' | b'V');
+    let (mut kept, mut left) = if vault { ("VAULT".to_string(), &rest[5..]) } else { ("KV".to_string(), &rest[2..]) };
+    let words = if vault { 2 } else { 1 };
+    for _ in 0..words {
+        let Some((next, after)) = word(left) else { break };
+        kept.push(' ');
+        kept.push_str(next);
+        left = after;
+    }
+    if !left.trim_matches(|c: char| c.is_whitespace() || c == ';').is_empty() {
+        kept.push_str(" <redacted>");
+    }
+    kept
 }
 
 /// `text` kept to its first `max_chars` characters, `…` marking a cut.
@@ -696,6 +830,73 @@ mod tests {
         // Not a KV statement: unchanged rules apply.
         assert_eq!(statement("SELECT kv FROM t"), "SELECT kv FROM t");
         assert_eq!(statement("KVX SET a"), "KVX SET a");
+    }
+
+    /// Every place a store's statement can stand in a text, not the first
+    /// word alone.
+    #[test]
+    fn a_store_statement_is_cut_wherever_it_stands() {
+        for (sql, want) in [
+            ("SELECT 1; KV SET s hunter2", "SELECT 1; KV SET <redacted>"),
+            ("SELECT 1;\n\tkv set s hunter2; SELECT 2", "SELECT 1;\n\tKV set <redacted>"),
+            ("SELECT 1;VAULT app SET SECRET 'db' = 'hunter2'", "SELECT 1;VAULT app SET <redacted>"),
+            ("KV GET a; KV SET s hunter2", "KV GET <redacted>"),
+            ("KV DBSIZE; KV SET s hunter2", "KV DBSIZE <redacted>"),
+            ("/* c */ KV/*x*/SET s hunter2", "/* c */ KV <redacted>"),
+            ("-- c\nKV SET s hunter2", "-- c\nKV SET <redacted>"),
+            ("SELECT 1; -- c\n KV SET s hunter2", "SELECT 1; -- c\n KV SET <redacted>"),
+            ("SELECT 1;\u{a0}VAULT app/**/SET/**/SECRET/**/'db'='hunter2'", "SELECT 1;\u{a0}VAULT <redacted>"),
+            ("EXPLAIN KV GET hunter2", "EXPLAIN KV GET <redacted>"),
+            ("EXPLAIN (ANALYZE) KV GET hunter2", "EXPLAIN (ANALYZE) KV GET <redacted>"),
+            ("PREPARE p AS KV GET hunter2", "PREPARE p AS KV GET <redacted>"),
+            ("DO ' BEGIN EXECUTE ''KV SET s hunter2''; END '", "DO ' BEGIN EXECUTE ''KV SET <redacted>"),
+            ("DO $$ BEGIN EXECUTE $q$KV SET s hunter2$q$; END $$", "DO $$ BEGIN EXECUTE $q$KV SET <redacted>"),
+            // An earlier secret cuts the later one with it.
+            ("ALTER ROLE a PASSWORD 'x'; KV SET s hunter2", "ALTER ROLE a PASSWORD <redacted>"),
+        ] {
+            assert_eq!(statement(sql), want, "{sql}");
+            assert!(!keeps(sql), "{sql}");
+            for max in 0..sql.chars().count() + 12 {
+                let bounded = statement_bounded(sql, max);
+                assert_eq!(bounded, reference_bounded(sql, max), "{sql} at {max}");
+                assert!(!bounded.contains("hunter"), "{sql} at {max}");
+            }
+        }
+        for sql in [
+            "SELECT kv FROM t",
+            "UPDATE kv SET v = 1 WHERE k = 'a'",
+            "SELECT a.x FROM orders AS kv WHERE kv.id = 1",
+            "INSERT INTO notes VALUES ('kv store'), ('vault of gold')",
+            "SELECT 1; SELECT * FROM kv WHERE a = 1",
+            "SELECT count(*) kv FROM t",
+            "SELECT vault FROM t",
+        ] {
+            assert_eq!(statement(sql), sql);
+            assert!(keeps(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_password_of_a_connection_uri_is_cut() {
+        for (sql, want) in [
+            (
+                "IMPORT DATABASE FROM POSTGRES 'postgresql://bob:hunter2@db:5433/shop' INTO a",
+                "IMPORT DATABASE FROM POSTGRES 'postgresql://bob:<redacted>",
+            ),
+            ("IMPORT FROM POSTGRES 'postgres://bob:a/b hunter2@db/d' INTO a", "IMPORT FROM POSTGRES 'postgres://bob:<redacted>"),
+            ("SELECT 'redis://:hunter2@cache:6379'", "SELECT 'redis://:<redacted>"),
+            ("SELECT 'host=h sslpassword=hunter2'", "SELECT 'host=h SSLPASSWORD <redacted>"),
+        ] {
+            assert_eq!(statement(sql), want, "{sql}");
+            for max in 0..sql.len() + 12 {
+                let bounded = statement_bounded(sql, max);
+                assert_eq!(bounded, reference_bounded(sql, max), "{sql} at {max}");
+                assert!(!bounded.contains("hunter"), "{sql} at {max}");
+            }
+        }
+        for sql in ["SELECT 'http://host:8080/a@b'", "SELECT 'https://example.com/x'", "SELECT 'mailto://a@b:1'", "SELECT '://'"] {
+            assert_eq!(statement(sql), sql);
+        }
     }
 
     /// Bounded redaction must equal redact-then-truncate byte for byte, for

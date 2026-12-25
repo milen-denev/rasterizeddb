@@ -582,9 +582,10 @@ pub async fn compaction_permit() -> tokio::sync::RwLockReadGuard<'static, ()> {
     compaction_gate().read().await
 }
 
-/// [`compaction_permit`], or `None` while a snapshot or a branch copy holds
-/// the gate or waits for it.
-pub(crate) fn try_compaction_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+/// [`compaction_permit`] without waiting: `None` while a snapshot or a branch
+/// copy copies files, or is about to. For work that can be left for another
+/// time.
+pub fn try_compaction_permit() -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
     compaction_gate().try_read().ok()
 }
 

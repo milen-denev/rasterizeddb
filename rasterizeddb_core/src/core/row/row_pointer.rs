@@ -114,6 +114,8 @@ pub struct RowPointerIterator<S: StorageIO> {
     /// of a few thousand candidates is cut finer so several workers share it;
     /// see `ConcurrentProcessor::spawn_batch_tasks`.
     batch_limit: Option<usize>,
+    /// The rows are wanted in the order they stand in: one worker reads them.
+    in_order: bool,
     /// `--data-checksums-verify`: every row a batch hands out is first read
     /// whole and compared with its checksum (`row_checksums::Verifier`).
     /// `None` when the knob is off or the table keeps no checksums.
@@ -164,6 +166,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier: None,
         };
         iterator.verifier = crate::core::row_checksums::verifier_for(&*iterator.io);
@@ -200,6 +203,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier,
         })
     }
@@ -258,6 +262,15 @@ impl<S: StorageIO> RowPointerIterator<S> {
     /// Hands out at most `limit` pointers per batch.
     pub fn set_batch_limit(&mut self, limit: usize) {
         self.batch_limit = Some(limit.max(1));
+    }
+
+    /// Asks for the rows in the order they stand in.
+    pub fn set_in_order(&mut self, in_order: bool) {
+        self.in_order = in_order;
+    }
+
+    pub fn in_order(&self) -> bool {
+        self.in_order
     }
 
     /// Whether the candidates are a slot list rather than a mask.
@@ -1721,12 +1734,17 @@ impl RowPointer {
     ///
     /// Off with `RDB_FILL_AHEAD=0`.
     pub(crate) async fn fill_extent<S: StorageIO>(io: &S, txn: u64, position: u64, stored: &[u8]) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0")) {
+        if Self::fills_ahead() {
             let _ = io.write_data_txn_ahead(txn, position, stored).await;
         } else {
             let _ = io.write_data_txn(txn, position, stored).await;
         }
+    }
+
+    /// Whether [`Self::fill_extent`] writes before its log record is durable.
+    pub(crate) fn fills_ahead() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0"))
     }
 
     /// [`Self::save_at_in_txn`] through `StorageIO::write_data_txn_ahead`.
@@ -3612,7 +3630,7 @@ pub(crate) mod write_park {
         park
     }
 
-    pub(super) async fn reached(free_space: &FreeSpace) {
+    pub(crate) async fn reached(free_space: &FreeSpace) {
         let park = {
             let mut armed = PARK.lock();
             match armed.as_ref() {

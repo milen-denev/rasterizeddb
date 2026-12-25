@@ -12,11 +12,8 @@
 //!
 //! Every expectation is PostgreSQL 17's answer to the same statement, in the
 //! same order; its refusals by code and message (without the position).
-//! Three things differ and are asserted as they are here, each a refusal
-//! where PostgreSQL answers, never an answer where it refuses: a date beside
-//! a timestamp (PostgreSQL makes the date a timestamp), a string constant
-//! in the first branch beside a typed column, and the wording for a time
-//! beside a date or a timestamp.
+//! One thing differs and is not asserted: the wording for a time beside a
+//! date or a timestamp.
 
 use rasterizeddb_compat::TestServer;
 use sqlx::{AssertSqlSafe, Row};
@@ -153,16 +150,16 @@ async fn set_operations_match_type_families_as_postgres_does() {
         assert_eq!(run(&pool, sql).await.expect_err(sql).0, "42804", "{sql}");
     }
 
-    // Refused here where PostgreSQL answers, and said so: never garbage.
-    for sql in [
-        "SELECT d FROM mx UNION ALL SELECT ts FROM mx",
-        "SELECT d FROM mx UNION ALL SELECT tz FROM mx",
-        "SELECT d FROM mx UNION ALL SELECT d::timestamp FROM mx",
-        "SELECT '5' UNION ALL SELECT i FROM mx",
-        "SELECT '2026-05-05' UNION ALL SELECT d FROM mx",
+    // A date beside a timestamp is one, and a string constant of the first
+    // branch takes the type of the column below it.
+    for (sql, expected) in [
+        ("SELECT d FROM mx UNION ALL SELECT ts FROM mx", ["2026-01-02 00:00:00", "2026-01-02 03:04:05"]),
+        ("SELECT d FROM mx UNION ALL SELECT tz FROM mx", ["2026-01-02 00:00:00+00", "2026-01-02 03:04:05+00"]),
+        ("SELECT d FROM mx UNION ALL SELECT d::timestamp FROM mx", ["2026-01-02 00:00:00", "2026-01-02 00:00:00"]),
+        ("SELECT '5' UNION ALL SELECT i FROM mx", ["5", "7"]),
+        ("SELECT '2026-05-05' UNION ALL SELECT d FROM mx", ["2026-05-05", "2026-01-02"]),
     ] {
-        let (code, message) = run(&pool, sql).await.expect_err(sql);
-        assert_eq!(code, "0A000", "{sql}: {message}");
+        assert_eq!(run(&pool, sql).await, Ok(expected.map(String::from).to_vec()), "{sql}");
     }
     // A constant that is no value of its column's type: PostgreSQL's 22P02.
     assert_eq!(run(&pool, "SELECT i FROM mx UNION ALL SELECT 'abc'").await.expect_err("abc").0, "22P02");

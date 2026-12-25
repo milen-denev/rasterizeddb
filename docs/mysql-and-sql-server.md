@@ -140,7 +140,8 @@ goes, and `AUTO_INCREMENT` numbers from past the largest id there is.
 has `user` and `db`. One about something this server has not (events, files,
 histograms) is empty. A plain account sees its own connections and grants, the
 definition of a view it may read, the tables it holds a privilege on (`SHOW
-TABLES` lists every name), and not `mysql.user` (1142). A trigger made
+TABLES` lists every name), and not `mysql.user` (1142). `VIEWS` says which
+views can be written and their check option. A trigger made
 over PostgreSQL is not in `TRIGGERS`. The row counts of `TABLES` and
 `SHOW TABLE STATUS` are the last `ANALYZE`'s; the next `AUTO_INCREMENT` of a
 large table is NULL after a restart until a row is inserted.
@@ -191,7 +192,8 @@ without `FROM`, or `DO SLEEP(n)`; elsewhere it is refused.
   options, a column list and `IGNORE n LINES`; one transaction. A server-side
   file (`LOAD DATA INFILE`) is refused as under `secure_file_priv`.
 - **Server-side cursors**: `COM_STMT_EXECUTE` with a cursor type and
-  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`).
+  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`). The rows are read when it
+  opens and wait in a temporary file for the client to fetch them.
 
 **Full-text search** is the engine's (`to_tsvector`, `@@`, and a GIN index
 over `to_tsvector(…)`). A `FULLTEXT` key (in `CREATE TABLE`, `ALTER TABLE …
@@ -347,7 +349,8 @@ The help procedures `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_columns`,
 `COMMENT ON`; `fn_listextendedproperty` and `sys.extended_properties` read it.
 
 **Views.** `CREATE VIEW`, `CREATE OR ALTER VIEW` and `ALTER VIEW` keep the
-text they were written with. As in the engine, altering a view may add
+text they were written with. `INFORMATION_SCHEMA.VIEWS` says `NO` under `IS_UPDATABLE` of
+every view, as SQL Server does, also of one that can be written. As in the engine, altering a view may add
 columns at its end, not drop or rename those it has.
 
 **Names show as declared.** The engine folds identifiers to lower case;

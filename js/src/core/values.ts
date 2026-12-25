@@ -360,11 +360,12 @@ export function parseArrayText(text: string, element: ElementParser | undefined)
 
 /** PostgreSQL type OIDs this client reads specially. */
 export const Oid = {
-  bool: 16, bytea: 17, char: 18, int8: 20, int2: 21, int4: 23, text: 25, oid: 26,
-  json: 114, cidr: 650, float4: 700, float8: 701, varchar: 1043, date: 1082, time: 1083,
+  bool: 16, bytea: 17, char: 18, name: 19, int8: 20, int2: 21, int4: 23, text: 25, oid: 26,
+  json: 114, cidr: 650, float4: 700, float8: 701, bpchar: 1042, varchar: 1043, date: 1082, time: 1083,
   timestamp: 1114, timestamptz: 1184, interval: 1186, numeric: 1700, uuid: 2950, jsonb: 3802,
   boolArray: 1000, int2Array: 1005, int4Array: 1007, int8Array: 1016, textArray: 1009,
   float4Array: 1021, float8Array: 1022, numericArray: 1231, varcharArray: 1015, uuidArray: 2951,
+  charArray: 1002, nameArray: 1003, bpcharArray: 1014, oidArray: 1028,
   jsonArray: 199, jsonbArray: 3807, timestampArray: 1115, timestamptzArray: 1185, dateArray: 1182,
 } as const;
 
@@ -372,6 +373,7 @@ const ARRAY_ELEMENT: Record<number, number> = {
   [Oid.boolArray]: Oid.bool, [Oid.int2Array]: Oid.int2, [Oid.int4Array]: Oid.int4,
   [Oid.int8Array]: Oid.int8, [Oid.textArray]: Oid.text, [Oid.float4Array]: Oid.float4,
   [Oid.float8Array]: Oid.float8, [Oid.numericArray]: Oid.numeric, [Oid.varcharArray]: Oid.varchar,
+  [Oid.charArray]: Oid.char, [Oid.nameArray]: Oid.name, [Oid.bpcharArray]: Oid.bpchar, [Oid.oidArray]: Oid.oid,
   [Oid.uuidArray]: Oid.uuid, [Oid.jsonArray]: Oid.json, [Oid.jsonbArray]: Oid.jsonb,
   [Oid.timestampArray]: Oid.timestamp, [Oid.timestamptzArray]: Oid.timestamptz, [Oid.dateArray]: Oid.date,
 };

@@ -26,6 +26,9 @@ const MOST_KEPT: usize = 4 << 20;
 /// What is taken to be usable below the first check where the platform does
 /// not say how large the stack is.
 const UNKNOWN: usize = 1 << 20;
+/// The most one statement run inside another is given above the part kept
+/// free ([`low_for_a_statement`]). A trigger's body takes some 170 KB.
+const MOST_A_STATEMENT: usize = 1 << 20;
 
 thread_local! {
     /// The address below which this thread's stack is "low"; `usize::MAX`
@@ -55,21 +58,21 @@ pub fn low() -> bool {
 #[cold]
 #[inline(never)]
 fn measure(at: usize) -> usize {
-    let (floor, kept) = match bounds() {
-        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => {
-            let kept = (size / 8).min(MOST_KEPT);
-            (lowest + kept, kept)
-        }
-        _ => (at.saturating_sub(UNKNOWN), UNKNOWN / 2),
+    let (floor, size) = match bounds() {
+        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => (lowest + (size / 8).min(MOST_KEPT), size),
+        _ => (at.saturating_sub(UNKNOWN), UNKNOWN),
     };
     FLOOR.with(|f| f.set(floor));
-    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + kept / 2));
+    // The larger of what one statement may take and half of what is kept.
+    let a_statement = (size / 8).min(MOST_A_STATEMENT).max((size / 8).min(MOST_KEPT) / 2);
+    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + a_statement));
     floor
 }
 
 /// [`low`] for a statement about to run inside another one, as a trigger's
 /// does: it stops while there is still room for what one statement uses, so
-/// that the end is this answer and not an unwind out of the middle of it.
+/// that the end is this answer and not an unwind out of the middle of it:
+/// many walkers inside a statement can only unwind ([`must`]).
 /// A level of these takes some 60 to 100 KB of stack.
 #[inline]
 pub fn low_for_a_statement() -> bool {
@@ -608,6 +611,25 @@ mod tests {
         };
         assert!(on(1 << 20, 100));
         assert!(!on(1 << 20, 1 << 20));
+    }
+
+    /// Where another statement is refused, what the last one runs still has
+    /// room.
+    #[test]
+    fn another_statement_is_refused_before_the_stack_is_low() {
+        fn nest(level: usize) -> (usize, bool) {
+            if low_for_a_statement() {
+                return (level, low());
+            }
+            let kept = std::hint::black_box([level as u8; 512]);
+            let below = nest(level + 1);
+            std::hint::black_box(&kept);
+            below
+        }
+        for size in [2 << 20, 32 << 20] {
+            let (levels, was_low) = std::thread::Builder::new().stack_size(size).spawn(|| nest(0)).unwrap().join().unwrap();
+            assert!(levels > 50 && !was_low, "{size}: {levels} {was_low}");
+        }
     }
 
     #[test]

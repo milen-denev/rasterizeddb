@@ -260,8 +260,37 @@ fn blind_backoff(n: usize) -> Duration {
 
 /// Waits for `blocker` to end: see the module comment.
 async fn wait_for(database: &Database, site: Site, waiter: TxId, blocker: TxId, since: Instant) -> Pause {
-    let transactions = &database.transactions;
-    let row_locks = &database.row_locks;
+    wait_between(&database.transactions, &database.row_locks, site, waiter, blocker, since).await
+}
+
+/// Waits until `blocker` has ended for a write of `tx` that cannot be run
+/// again, a load, and so waits where it met it: as the retry sites do, or the
+/// message it fails with.
+#[cfg(feature = "columnar")]
+pub(crate) async fn wait_out(
+    transactions: &crate::core::mvcc::TransactionManager,
+    tx: TxId,
+    blocker: TxId,
+) -> Result<(), String> {
+    let Some(row_locks) = transactions.row_locks() else {
+        return Err(format!("transaction {blocker} cannot be waited for"));
+    };
+    let waiter = row_locks.owner_of(tx);
+    match wait_between(transactions, &row_locks, Site::Batch, waiter, blocker, Instant::now()).await {
+        Pause::Fail(message) => Err(message),
+        Pause::Retry | Pause::GiveUp => Ok(()),
+    }
+}
+
+/// [`wait_for`], of the two it needs.
+async fn wait_between(
+    transactions: &crate::core::mvcc::TransactionManager,
+    row_locks: &crate::core::mvcc::row_locks::RowLocks,
+    site: Site,
+    waiter: TxId,
+    blocker: TxId,
+    since: Instant,
+) -> Pause {
     // As in `Pacing::pause`. `watch_ends` is signalled after retirement
     // (`TransactionManager::commit`), so the wait wakes when this changes.
     let live = |tx: TxId| transactions.unfinished(tx);

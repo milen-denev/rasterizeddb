@@ -126,7 +126,7 @@ async fn a_negative_key_assigned_its_own_value_is_accepted_and_a_change_still_re
         format!("{upsert} (-6, 3, 21, 0) {target} tenant_id = 6, n = 18"),
     ] {
         match try_exec(&db, &sql).await {
-            Err(e) => assert!(e.contains(MOVE_REFUSED) && e.contains("not supported"), "`{sql}`: {e}"),
+            Err(e) => assert!(e.contains(MOVE_REFUSED) && e.contains("0A000"), "`{sql}`: {e}"),
             Ok(_) => panic!("`{sql}` was accepted"),
         }
     }

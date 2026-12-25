@@ -259,16 +259,17 @@ pub(crate) fn arith(
         }
         _ => return Ok(None),
     };
-    add_interval(us, Interval { months: sign * iv.months, days: sign * iv.days, micros: i64::from(sign) * iv.micros }, zone)
+    let iv = if sign < 0 { iv.negated().ok_or("interval out of range")? } else { iv };
+    add_interval(us, iv, zone)
         .map(|us| Some(stamp(us)))
 }
 
 pub(crate) fn add_interval(us: i64, iv: Interval, zone: SessionZone) -> Result<i64, String> {
-    // An infinity stays one, whatever is added.
-    if is_infinite(us) {
-        return Ok(us);
-    }
     let out_of_range = || "timestamp out of range".to_string();
+    // An infinity is no time of a clock.
+    if is_infinite(us) || iv.infinity().is_some() {
+        return shift_timestamp(us, iv).ok_or_else(out_of_range);
+    }
     let days_moved = if iv.months == 0 && iv.days == 0 {
         us
     } else {

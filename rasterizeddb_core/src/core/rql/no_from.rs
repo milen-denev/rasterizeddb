@@ -342,6 +342,23 @@ impl NoFrom {
             .collect()
     }
 
+    /// [`Self::columns`] as they are sent: a `character(n)` value is held
+    /// without its blanks, and its column's length fills it.
+    pub(crate) fn sent_columns(&self) -> Vec<(String, DbType)> {
+        let mut columns = self.columns();
+        for ((_, db_type), width) in columns.iter_mut().zip(self.bpchar_widths()) {
+            if let Some(n @ 1..) = width {
+                *db_type = DbType::bpchar(n);
+            }
+        }
+        columns
+    }
+
+    /// Each column's `character(n)` length, where it has one.
+    pub(crate) fn bpchar_widths(&self) -> Vec<Option<u32>> {
+        self.items.iter().map(|i| expr::bpchar_width(&i.expr)).collect()
+    }
+
     /// Each column's NUMERIC scale: an expression's display scale, as a row
     /// expression's slot is sent at.
     pub(crate) fn scales(&self) -> Vec<u32> {

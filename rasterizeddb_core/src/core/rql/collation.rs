@@ -185,6 +185,60 @@ pub fn key_bytes(value: &[u8], strength: Strength) -> Vec<u8> {
     }
 }
 
+/// `text` with each place that equals `part` under `strength` written as
+/// `part` is, from the left, none over another. A letter goes with the marks
+/// that follow it: `e` is not found in an `é` written as two characters
+/// unless accents do not count.
+pub fn spelled(text: &str, part: &str, strength: Strength) -> String {
+    if part.is_empty() || part.len() > text.len().saturating_mul(4) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    if text.is_ascii() && part.is_ascii() {
+        let (bytes, wanted) = (text.as_bytes(), part.as_bytes());
+        let (first, other) = (wanted[0].to_ascii_lowercase(), wanted[0].to_ascii_uppercase());
+        let (mut copied, mut i) = (0usize, 0usize);
+        while let Some(found) = memchr::memchr2(first, other, &bytes[i..]) {
+            let at = i + found;
+            if bytes.get(at..at + wanted.len()).is_some_and(|b| b.eq_ignore_ascii_case(wanted)) {
+                out.push_str(&text[copied..at]);
+                out.push_str(part);
+                copied = at + wanted.len();
+                i = copied;
+            } else {
+                i = at + 1;
+            }
+        }
+        out.push_str(&text[copied..]);
+        return out;
+    }
+    let letters = |of: &str| -> Vec<(usize, String)> {
+        let mut starts: Vec<usize> = Vec::new();
+        for (at, c) in of.char_indices() {
+            if starts.is_empty() || !unicode_normalization::char::is_combining_mark(c) {
+                starts.push(at);
+            }
+        }
+        let ends = starts.iter().skip(1).copied().chain(std::iter::once(of.len()));
+        starts.iter().zip(ends).map(|(start, end)| (*start, key(&of[*start..end], strength))).collect()
+    };
+    let (read, wanted) = (letters(text), letters(part));
+    let end_of = |i: usize| read.get(i).map_or(text.len(), |(at, _)| *at);
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i + wanted.len() <= read.len() {
+        if read[i..i + wanted.len()].iter().zip(&wanted).all(|((_, a), (_, b))| a == b) {
+            out.push_str(&text[copied..end_of(i)]);
+            out.push_str(part);
+            i += wanted.len();
+            copied = end_of(i);
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Two stored text values in a collation's order: by their keys, then by
 /// their bytes, so values that compare equal still come in one order (as an
 /// `ORDER BY` over the column sorts them).
@@ -265,6 +319,36 @@ pub fn companion_of(name: &str) -> Option<(&str, Strength)> {
     } else {
         None
     }
+}
+
+/// Whether the unique key `name` is the engine's own, kept on the companions
+/// of a primary key's columns ([`primary_key_companion_unique`], [`declared`]):
+/// a client declared the primary key alone, and that is what the catalogues
+/// list.
+pub(crate) fn kept_for_primary_key(schema: &crate::core::row::schema::TableSchema, name: &str) -> bool {
+    let Some(key) = schema.unique_keys.iter().find(|k| {
+        !k.is_deleted && !k.primary && !k.from_index && k.is_whole() && k.name.eq_ignore_ascii_case(name)
+    }) else {
+        return false;
+    };
+    if !key.columns.iter().any(|c| companion_of(c).is_some()) {
+        return false;
+    }
+    let Some(primary) = crate::core::rql::unique_key::primary_key_of(schema) else { return false };
+    let base = |c: &str| companion_of(c).map_or(c, |(base, _)| base).to_string();
+    let same = primary.columns.len() == key.columns.len()
+        && primary.columns.iter().zip(&key.columns).all(|(a, b)| base(a).eq_ignore_ascii_case(&base(b)));
+    if !same || primary.name.eq_ignore_ascii_case(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    // `a text COLLATE … PRIMARY KEY` flags its column unique too, and that key
+    // went to the companion under the name of a `UNIQUE`.
+    let inline = || {
+        let declared = schema.unique_keys.iter().any(|k| !k.is_deleted && k.name.eq_ignore_ascii_case(&primary.name));
+        primary.columns.len() == 1 && !declared && lower.ends_with(&format!("_{}_key", base(&primary.columns[0]).to_ascii_lowercase()))
+    };
+    lower.ends_with("_ci_key") || inline()
 }
 
 /// The live companion of `column` in `fields`, if it has one.
@@ -456,7 +540,7 @@ fn declared(sql: &str) -> Result<Vec<(String, Strength)>, String> {
         let head = first.to_ascii_uppercase();
         if matches!(
             head.as_str(),
-            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "EXCLUDE" | "LIKE"
+            "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "EXCLUDE" | "NOT" | "LIKE"
         ) {
             continue;
         }
@@ -625,17 +709,9 @@ pub fn apply_to_create(
         // own collation made unique (an `'ABC'` child finds an `'abc'`
         // parent, as SQL Server's CI key does). The parent's column must
         // have the same collation (its companion is named for it). An action
-        // that writes the child's key column — SET NULL, SET DEFAULT, ON
-        // UPDATE CASCADE — would write the companion, which only the column
-        // itself may set: refused for now.
+        // finds its rows by the companion and writes the column itself
+        // ([`base_of_key`]), which the companion follows.
         for fk in ct.foreign_keys.iter_mut().filter(|fk| fk.has_column(&name)) {
-            use crate::core::rql::foreign_key::ReferentialAction as A;
-            let writes_child = |a: &A| matches!(a, A::SetNull | A::SetDefault);
-            if writes_child(&fk.on_delete) || writes_child(&fk.on_update) || matches!(fk.on_update, A::Cascade) {
-                return unsupported(&format!(
-                    "ON DELETE/UPDATE SET NULL, SET DEFAULT or ON UPDATE CASCADE on a foreign key over column \"{name}\""
-                ));
-            }
             let Some(at) = fk.columns.iter().position(|c| c.eq_ignore_ascii_case(&name)) else { continue };
             let companion = companion_name(&name, strength).expect("nondeterministic");
             fk.columns[at] = companion;
@@ -650,20 +726,20 @@ pub fn apply_to_create(
         if ct.checks.iter().any(|c| mentions(&c.expression, &name)) {
             return unsupported(&format!("a CHECK reading column \"{name}\""));
         }
+        // The key that would be put off is the companion's, the rows are found
+        // by the column.
+        if ct.unique_keys.iter().any(|k| k.deferral.deferrable() && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&name))) {
+            return unsupported(&format!("a DEFERRABLE key over column \"{name}\""));
+        }
         let companion = add_companion(ct, &name, strength)?;
         // Uniqueness under the collation: on the key, under the constraint's
         // own name.
         if let Some(at) = ct.unique_columns.iter().position(|c| c.eq_ignore_ascii_case(&name)) {
             ct.unique_columns.remove(at);
-            ct.unique_keys.push(unique_key::UniqueKey {
-                name: unique_key::implicit_key_name(&ct.table_name, &name),
-                columns: vec![companion.clone()],
-                is_deleted: false,
-                predicate: None,
-                compiled: Default::default(),
-                from_index: false,
-                primary: false,
-            });
+            ct.unique_keys.push(unique_key::UniqueKey::new(
+                unique_key::implicit_key_name(&ct.table_name, &name),
+                vec![companion.clone()],
+            ));
         }
         for key in ct.unique_keys.iter_mut() {
             for c in key.columns.iter_mut() {
@@ -675,15 +751,10 @@ pub fn apply_to_create(
         // A primary key stays on the column (rows are found by it); the
         // collation's uniqueness is a key on the companion beside it.
         if ct.primary_key.as_deref().is_some_and(|pk| pk.eq_ignore_ascii_case(&name)) {
-            ct.unique_keys.push(unique_key::UniqueKey {
-                name: unique_key::name_with_label(&format!("{}_{}", ct.table_name, name), "_ci_key"),
-                columns: vec![companion.clone()],
-                is_deleted: false,
-                predicate: None,
-                compiled: Default::default(),
-                from_index: false,
-                primary: false,
-            });
+            ct.unique_keys.push(unique_key::UniqueKey::new(
+                unique_key::name_with_label(&format!("{}_{}", ct.table_name, name), "_ci_key"),
+                vec![companion.clone()],
+            ));
         }
     }
     Ok(())
@@ -774,7 +845,9 @@ pub fn plan_single(
             .filter(|f| !of(&f.name, fields).is_binary())
             .map(|f| f.name.clone())
     };
-    if let Some(f) = group_by.iter().find(|f| !of(&f.name, fields).is_binary()) {
+    // (A computed key only has a name like it.)
+    let stored = |f: &SchemaField| fields.iter().any(|c| c.write_order == f.write_order);
+    if let Some(f) = group_by.iter().find(|f| !of(&f.name, fields).is_binary() && stored(f)) {
         return refuse("GROUP BY", &f.name);
     }
     // `SELECT DISTINCT *` selects every column, such ones among them. A
@@ -788,20 +861,6 @@ pub fn plan_single(
     if distinct && star_item {
         if let Some(f) = fields.iter().find(|f| !f.is_deleted && !is_companion(&f.name) && !of(&f.name, fields).is_binary()) {
             return refuse("SELECT DISTINCT", &f.name);
-        }
-    }
-    // The select list's words, for what it does with such a column.
-    let words = words_of_list(select_list);
-    for (k, w) in words.iter().enumerate() {
-        let Some(column) = ci(w) else { continue };
-        let before = |n: usize| k.checked_sub(n).and_then(|i| words.get(i)).map(|s| s.to_ascii_uppercase());
-        // `min`, `max` and DISTINCT aggregates compare by the key
-        // (`mark_aggregates`), and a window partitions and sorts by it
-        // (`collate_rewrite::rewrite_windows`); `min`/`max` as a window
-        // function does not yet.
-        let windowed = words.iter().any(|w| w.eq_ignore_ascii_case("OVER"));
-        if windowed && matches!(before(1).as_deref(), Some("MIN" | "MAX")) {
-            return refuse("min/max as a window function", &column);
         }
     }
     // A sort key in SQL Server's `uniqueidentifier` order: by its key, then
@@ -828,7 +887,14 @@ pub fn plan_single(
             continue;
         }
         let Some(column) = ci(&term.token) else {
-            out.push(term);
+            // A text made of such a column sorts by its key too.
+            let made = term.token.contains(['(', '|']) && !distinct && !grouped;
+            let strength = if made { crate::core::rql::collated::strength_of_text(&term.token, fields) } else { None };
+            let token = match strength.and_then(Strength::function) {
+                Some(function) => format!("{function}({})", term.token),
+                None => term.token.clone(),
+            };
+            out.push(crate::core::rql::order_by::SortTerm { token, ..term });
             continue;
         };
         if distinct {
@@ -902,7 +968,9 @@ pub fn group_by_keys(
     if !any(fields) {
         return false;
     }
-    let ci = |f: &SchemaField| !of(&f.name, fields).is_binary();
+    // A computed key has its output's name, which may be a column's:
+    // `SELECT upper(a) AS a … GROUP BY upper(a)`.
+    let ci = |f: &SchemaField| !of(&f.name, fields).is_binary() && fields.iter().any(|c| c.write_order == f.write_order);
     let mut converted = false;
     if as_distinct {
         let plain = items.iter().all(|i| matches!(i, SelectItem::Column { .. }));
@@ -1029,13 +1097,16 @@ pub fn refuse_in_having(having: &str, fields: &[SchemaField]) -> Result<(), Stri
 /// other DISTINCT aggregates keep one value per key.
 pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fields: &[SchemaField]) {
     use crate::core::rql::aggregate::{AggCall, SelectItem};
-    if !any_order(fields) {
+    if !any_order(fields) && !crate::core::rql::collated::may_compare(fields) {
         return;
     }
     // By the order: `min`/`max` of a `uuid` in SQL Server's order pick by
     // it, and its DISTINCT keys are its values' (one key per value).
-    let strength_of = |arg: &Option<SchemaField>, expr: bool| -> Option<Strength> {
-        let f = arg.as_ref().filter(|_| !expr)?;
+    let strength_of = |arg: &Option<SchemaField>, expr: &Option<crate::core::rql::aggregate::ArgExpression>| -> Option<Strength> {
+        if let Some(computed) = expr {
+            return crate::core::rql::collated::grouped_under(&computed.expr, fields);
+        }
+        let f = arg.as_ref()?;
         Some(order_of(&f.name, fields)).filter(|s| !s.is_binary())
     };
     let mark = |call: &mut Option<Box<AggCall>>, strength: Option<Strength>| {
@@ -1046,12 +1117,12 @@ pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fi
     for item in items.iter_mut() {
         match item {
             SelectItem::Aggregate { arg, arg_expr, call, .. } => {
-                let strength = strength_of(arg, arg_expr.is_some());
+                let strength = strength_of(arg, arg_expr);
                 mark(call, strength);
             }
             SelectItem::Computed { inputs, .. } => {
                 for input in inputs.iter_mut() {
-                    let strength = strength_of(&input.arg, input.arg_expr.is_some());
+                    let strength = strength_of(&input.arg, &input.arg_expr);
                     mark(&mut input.call, strength);
                 }
             }
@@ -1062,8 +1133,7 @@ pub fn mark_aggregates(items: &mut [crate::core::rql::aggregate::SelectItem], fi
 
 /// Refuses a multi-table query that compares a column with a
 /// nondeterministic collation (in a join condition, `WHERE`, `GROUP BY`,
-/// `HAVING`, `ORDER BY`, or the select list's `DISTINCT`, `min`/`max` and
-/// windows): the join planner reads the relations' columns under labels of
+/// `HAVING`, `ORDER BY`, or the select list's `DISTINCT`): the join planner reads the relations' columns under labels of
 /// its own, where the key companions are not found, and would compare by
 /// the bytes. Selecting such a column is fine. `relations` is each
 /// relation's label and fields.
@@ -1102,15 +1172,10 @@ pub fn refuse_in_join(
         }
     }
     let words = words_of_list(select_list);
-    let distinct = words.first().is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT"));
-    let window = words.iter().any(|w| w.eq_ignore_ascii_case("OVER"));
-    for (k, w) in words.iter().enumerate() {
-        let Some(c) = ci(w) else { continue };
-        let before = k.checked_sub(1).map(|i| words[i].to_ascii_uppercase());
-        // `min`, `max` and DISTINCT aggregates compare by the key, and a
-        // window partitions and sorts by it; a DISTINCT over more than plain
-        // columns and `min`/`max` as a window function do not yet.
-        if distinct || window && matches!(before.as_deref(), Some("MIN" | "MAX")) {
+    // Aggregates and windows compare by the key; a DISTINCT that is no
+    // grouping (`join::distinct_texts`) does not.
+    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+        if let Some(c) = words.iter().find_map(|w| ci(w)) {
             return refuse(c);
         }
     }
@@ -1276,8 +1341,16 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
     // The column, without the collation (and its UNIQUE, which goes on the
     // key).
     let mut cut: Vec<(usize, usize)> = vec![(words[collate_at].0, words[collate_at + 1].1)];
+    // (`UNIQUE NULLS [NOT] DISTINCT`: the words go with it.)
+    let mut nulls = "";
     if let Some(u) = unique_at {
         cut.push(words[u]);
+        if is(u + 1, "NULLS") && is(u + 2, "NOT") && is(u + 3, "DISTINCT") {
+            cut.push((words[u + 1].0, words[u + 3].1));
+            nulls = " NULLS NOT DISTINCT";
+        } else if is(u + 1, "NULLS") && is(u + 2, "DISTINCT") {
+            cut.push((words[u + 1].0, words[u + 2].1));
+        }
     }
     cut.sort();
     let mut plain = String::with_capacity(sql.len());
@@ -1303,7 +1376,7 @@ pub fn add_column_statements(sql: &str) -> Option<Result<Vec<String>, String>> {
     if unique_at.is_some() {
         let bare = crate::core::sql_scan::bare_name(&table);
         out.push(format!(
-            "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE ({})",
+            "ALTER TABLE {table} ADD CONSTRAINT {} UNIQUE{nulls} ({})",
             ident(&crate::core::rql::unique_key::implicit_key_name(&bare, &column)),
             ident(&companion)
         ));
@@ -1347,6 +1420,21 @@ pub fn constraint_on_keys(
             .collect()
     };
     let render = |cols: &[String]| cols.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
+    let (exclusion, tolerant) = crate::core::rql::unique_key::strip_if_not_exists(description);
+    if crate::core::rql::exclusion::is_clause(&exclusion) {
+        let Some(read) = crate::core::rql::exclusion::parse(&exclusion, "")? else { return Ok(None) };
+        let tolerance = if tolerant { "IF NOT EXISTS " } else { "" };
+        // (One over an expression is read again over its hidden column.)
+        if !read.expressions.is_empty() || read.key.columns.iter().all(|c| of(c, fields).is_binary()) {
+            return Ok(None);
+        }
+        let shown = |c: &str| ident(&companion_name(c, of(c, fields)).unwrap_or_else(|| c.to_string()));
+        // Without a name it stays so, with what its name is derived from.
+        let name = if read.named { format!("CONSTRAINT {} ", ident(&read.key.name)) } else { String::new() };
+        let included = if read.included.is_empty() { String::new() } else { format!(" INCLUDE ({})", render(&read.included)) };
+        return Ok(crate::core::rql::exclusion::definition(&read.key, shown)
+            .map(|clause| format!("{tolerance}{name}{clause}{included}")));
+    }
     if let Some(fk) = find("FOREIGN", 0) {
         let Some(child_span) = list_after(fk) else { return Ok(None) };
         let Some(refs) = find("REFERENCES", child_span.1) else { return Ok(None) };
@@ -1362,14 +1450,8 @@ pub fn constraint_on_keys(
             return Err("a foreign key over a case-insensitive column needs its referenced column list".to_string());
         };
         let mut parent = names(parent_span);
-        let tail = &upper[parent_span.1..];
-        // SET NULL / SET DEFAULT write the column itself, its companion
-        // following (`collation::base_of_key`). ON UPDATE CASCADE would copy
-        // the parent's key, folded, not its value: refused.
-        let _ = tail;
-        if find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
-            return Err("ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
-        }
+        // An action writes the column itself, its companion following
+        // (`collation::base_of_key`).
         for (k, c) in child.iter_mut().enumerate() {
             let strength = of(c, fields);
             if strength.is_binary() {
@@ -1513,16 +1595,26 @@ pub fn set_op_collations(
     branches: &[String],
     table_fields: &dyn Fn(&str) -> Option<Vec<SchemaField>>,
 ) -> Result<Vec<Option<Strength>>, String> {
+    Ok(set_op_columns(branches, table_fields)?.into_iter().map(|(_, strength)| strength).collect())
+}
+
+/// [`set_op_collations`] with the name each column has, the first branch's.
+/// `table_fields` is asked of a derived table too, by its text in
+/// parentheses.
+pub(crate) fn set_op_columns(
+    branches: &[String],
+    table_fields: &dyn Fn(&str) -> Option<Vec<SchemaField>>,
+) -> Result<Vec<(String, Option<Strength>)>, String> {
     use crate::core::rql::join::find_keyword;
-    let mut out: Vec<Option<Strength>> = Vec::new();
+    let mut out: Vec<(String, Option<Strength>)> = Vec::new();
     for branch in branches {
         let branch = crate::core::sql_scan::without_outer_parentheses(branch.trim());
         let upper = branch.to_ascii_uppercase();
         let Some(select) = find_keyword(&upper, "SELECT", 0) else { continue };
-        let Some(from) = find_keyword(&upper, "FROM", select) else { continue };
+        let from = find_keyword(&upper, "FROM", select);
         let end = ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "WINDOW"]
             .iter()
-            .filter_map(|k| find_keyword(&upper, k, from))
+            .filter_map(|k| find_keyword(&upper, k, from.unwrap_or(select)))
             .min()
             .unwrap_or(branch.len());
         // The relations: `table [AS] alias`, between commas and JOINs.
@@ -1530,7 +1622,7 @@ pub fn set_op_collations(
         // A relation whose columns are not known here (a derived table, a
         // name not found): a `*` over it says nothing of the positions.
         let mut unresolved = false;
-        let from_text = &branch[from + 4..end];
+        let from_text = from.map_or("", |from| &branch[from + 4..end]);
         let from_upper = from_text.to_ascii_uppercase();
         let mut cuts = vec![0usize];
         let mut at = 0;
@@ -1548,12 +1640,21 @@ pub fn set_op_collations(
                 .min()
                 .unwrap_or(piece.len());
             for rel in crate::core::sql_scan::split_top_level(&piece[..piece_end], b',') {
-                let words: Vec<&str> = rel.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
-                let Some(first) = words.first() else { continue };
-                if first.starts_with('(') {
-                    unresolved = true;
+                let rel = rel.trim();
+                if rel.starts_with('(') {
+                    let close = crate::core::sql_scan::matching_close(rel, 0);
+                    let named = close.map_or("", |close| rel[close + 1..].trim());
+                    let alias = named.split_whitespace().find(|w| !w.eq_ignore_ascii_case("AS"));
+                    // (One whose columns are given other names is not read.)
+                    let alias = alias.filter(|_| !named.contains('(')).map(crate::core::sql_scan::bare_name);
+                    match close.zip(alias).and_then(|(close, alias)| Some((alias, table_fields(&rel[..=close])?))) {
+                        Some((alias, fields)) => relations.push((String::new(), alias, fields)),
+                        None => unresolved = true,
+                    }
                     continue;
                 }
+                let words: Vec<&str> = rel.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
+                let Some(first) = words.first() else { continue };
                 let table = crate::core::sql_scan::bare_name(first);
                 let alias = words.get(1).map(|a| crate::core::sql_scan::bare_name(a)).unwrap_or_else(|| table.clone());
                 match table_fields(&table) {
@@ -1562,7 +1663,7 @@ pub fn set_op_collations(
                 }
             }
         }
-        let mut list = branch[select + 6..from].trim();
+        let mut list = branch[select + 6..from.unwrap_or(end)].trim();
         for kw in ["DISTINCT", "ALL"] {
             if let Some(rest) = crate::core::rql::lexer_query::leading_word(list, kw) {
                 list = rest;
@@ -1571,16 +1672,29 @@ pub fn set_op_collations(
         let mut position = 0usize;
         for item in crate::core::sql_scan::split_top_level(list, b',').iter() {
             let item = item.trim();
-            let expr = match crate::core::rql::join::find_keyword(&item.to_ascii_uppercase(), "AS", 0) {
+            let whole = match crate::core::rql::join::find_keyword(&item.to_ascii_uppercase(), "AS", 0) {
                 Some(a) => item[..a].trim(),
                 None => item,
             };
-            let expr = expr.split_whitespace().next().unwrap_or(expr);
+            let expr = whole.split_whitespace().next().unwrap_or(whole);
+            // A text made of a column, or given a collation by the statement.
+            let is_made = whole.contains(['(', '|']) || crate::core::sql_scan::starts_with_keyword(whole, "CASE");
+            let made = || match relations.as_slice() {
+                [(_, alias, fields)] if is_made => {
+                    crate::core::rql::collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(whole, &[alias.as_str()]), fields)
+                }
+                [_, _, ..] if !unresolved && is_made => {
+                    let labelled: Vec<(&str, &[SchemaField])> =
+                        relations.iter().map(|(_, alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+                    crate::core::rql::join::strength_over(whole, &labelled)
+                }
+                _ => crate::core::rql::collated::strength_given(whole),
+            };
             // A `*` is its relations' columns, each at its own position, as
             // the star expands: refused before ("UNION, INTERSECT or EXCEPT
             // of * over a column with a case-insensitive collation is not
             // supported yet"), which protocheck's TDS branches hit 14 times.
-            let strengths: Vec<Option<Strength>> = if expr == "*" || expr.ends_with(".*") {
+            let strengths: Vec<(String, Option<Strength>)> = if expr == "*" || expr.ends_with(".*") {
                 // Over a relation whose columns are unknown the positions
                 // from here on are too: refused when a known one is
                 // case-insensitive, as before; otherwise nothing more is
@@ -1607,11 +1721,15 @@ pub fn set_op_collations(
                         fields
                             .iter()
                             .filter(|f| !f.is_deleted && !is_companion(&f.name) && !crate::core::rql::nullable::is_hidden(&f.name))
-                            .map(|f| Some(of(&f.name, fields)).filter(|s| !s.is_binary()))
+                            .map(|f| (f.name.clone(), Some(of(&f.name, fields)).filter(|s| !s.is_binary())))
                     })
                     .collect()
             } else {
-                vec![{
+                let name = match crate::core::rql::join::split_expr_alias(item) {
+                    (_, Some(alias)) => alias.trim_matches('"').to_string(),
+                    (expr, None) => crate::core::rql::join::pg_column_name(expr),
+                };
+                vec![(name, {
                 let (qualifier, column) = match crate::core::sql_scan::last_name_segment(expr).len() < expr.len() {
                     true => {
                         let col = crate::core::sql_scan::bare_name(expr);
@@ -1630,17 +1748,18 @@ pub fn set_op_collations(
                             .map(|f| of(&f.name, fields))
                     })
                     .filter(|s| !s.is_binary())
-                }]
+                    .or_else(made)
+                })]
             };
-            for strength in strengths {
+            for (name, strength) in strengths {
                 if out.len() <= position {
-                    out.resize(position + 1, None);
+                    out.push((name, None));
                 }
-                match (out[position], strength) {
+                match (out[position].1, strength) {
                     (Some(a), Some(b)) if a != b => {
                         return Err("could not determine which collation to use for string comparison".to_string());
                     }
-                    (None, Some(b)) => out[position] = Some(b),
+                    (None, Some(b)) => out[position].1 = Some(b),
                     _ => {}
                 }
                 position += 1;

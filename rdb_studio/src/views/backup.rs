@@ -32,9 +32,10 @@
 //! catalogue lists them, and a press on one aims the restore at it. It is
 //! there when `SHOW CLUSTER MARKS` answers.
 //!
-//! `SHOW BACKUPS` has no columns for what a snapshot reuses of earlier ones or
-//! whether it is encrypted: both are read out of its `detail` and the object's
-//! name ([`BackupEntry::reuses`], [`BackupEntry::sealed_under`]). The columns
+//! How many earlier snapshots one rests on, and which key it is sealed under,
+//! are read out of the `detail` of `SHOW BACKUPS` and the object's name
+//! ([`BackupEntry::reuses`], [`BackupEntry::sealed_under`]): its columns say
+//! only that it is incremental, or sealed. The columns
 //! appear when the status query has an `encryption` row.
 
 use iced::widget::{Space, column, container, pick_list, row, rule, scrollable, text};

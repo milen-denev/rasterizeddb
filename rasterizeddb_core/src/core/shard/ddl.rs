@@ -63,6 +63,18 @@ pub fn fingerprint(schema: &TableSchema) -> u128 {
         b.push(k.is_deleted as u8);
         b.push(k.from_index as u8);
         b.push(k.primary as u8);
+        // (Only where it is so: a digest without one is what 1.2.9 makes.)
+        if k.nulls_equal {
+            b.push(b'N');
+        }
+        if let Some(exclusion) = &k.exclusion {
+            b.push(b'X');
+            put_str(&mut b, exclusion.method.name());
+            for operator in &exclusion.operators {
+                put_str(&mut b, operator.text());
+            }
+        }
+        b.extend_from_slice(k.deferral.sql().as_bytes());
         match &k.predicate {
             Some(p) => {
                 b.push(1);

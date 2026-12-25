@@ -1646,20 +1646,7 @@ impl Wal {
         // no concurrent writer can interleave between them.
         let (seq, payload_at) = {
             let mut file = self.writer.lock();
-            // Under the writer lock, as the fence is taken: either this record
-            // precedes the barrier and is voided by it, or it is refused.
-            if self
-                .fences
-                .read()
-                .get(&file_id)
-                .is_some_and(|fence| fence.refuses_record(born))
-            {
-                return Err(io::Error::other(format!(
-                    "refusing a log record for file id {file_id}: its file was deleted after \
-                     this writer opened it, and the record would replay into the next file \
-                     of that name"
-                )));
-            }
+            self.refuse_if_fenced_locked(file_id, born)?;
             let record_at = self.write_pos.load(Ordering::Relaxed);
             self.append_locked(&mut file, &mut [io::IoSlice::new(&header), io::IoSlice::new(bytes)])?;
             self.mark_dirty_locked(file_id);
@@ -1690,6 +1677,10 @@ impl Wal {
                 if entry.is_empty() {
                     self.pending_count.fetch_add(1, Ordering::AcqRel);
                 }
+                let path = match entry.last() {
+                    Some(last) if *last.path == *path => last.path.clone(),
+                    _ => path.into(),
+                };
                 entry.push(PendingWrite {
                     path,
                     file_id,
@@ -1710,6 +1701,56 @@ impl Wal {
             .fetch_add((HEADER_LEN + bytes.len()) as u64, Ordering::Relaxed);
 
         Ok((seq, payload_at))
+    }
+
+    /// Refuses a record of a file deleted since its writer opened it. Under the
+    /// writer lock, as the fence is taken: either the record precedes the
+    /// barrier and is voided by it, or it is refused.
+    fn refuse_if_fenced_locked(&self, file_id: u64, born: Incarnation) -> io::Result<()> {
+        if self.fences.read().get(&file_id).is_some_and(|fence| fence.refuses_record(born)) {
+            return Err(io::Error::other(format!(
+                "refusing a log record for file id {file_id}: its file was deleted after \
+                 this writer opened it, and the record would replay into the next file \
+                 of that name"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Logs several writes to one file, each an offset and a length, whose
+    /// bytes follow one another in `bytes`: the records [`Wal::log_from`] would
+    /// log of them in turn, by one system call. On an error none is logged.
+    /// Each is far below a record's size.
+    pub(crate) fn log_run_from(
+        &self,
+        txn: u64,
+        file_id: u64,
+        writes: &[(u64, u32)],
+        bytes: &[u8],
+        born: Incarnation,
+    ) -> io::Result<()> {
+        self.refuse_if_contested(file_id)?;
+        let mut framed = Vec::with_capacity(HEADER_LEN * writes.len() + bytes.len());
+        let mut rest = bytes;
+        for (offset, len) in writes {
+            let Some((part, after)) = rest.split_at_checked(*len as usize).filter(|(part, _)| part.len() <= MAX_RECORD_PAYLOAD) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "WAL records do not fit their bytes"));
+            };
+            framed.extend_from_slice(&record_header(txn, file_id, *offset, part));
+            framed.extend_from_slice(part);
+            rest = after;
+        }
+        {
+            let mut file = self.writer.lock();
+            self.refuse_if_fenced_locked(file_id, born)?;
+            let record_at = self.write_pos.load(Ordering::Relaxed);
+            self.append_locked(&mut file, &mut [io::IoSlice::new(&framed)])?;
+            self.mark_dirty_locked(file_id);
+            self.write_pos.store(record_at + framed.len() as u64, Ordering::Relaxed);
+            self.issued.fetch_add(writes.len() as u64, Ordering::AcqRel);
+        }
+        self.bytes_since_checkpoint.fetch_add(framed.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Logs an in-place overwrite, holding the data-file write until commit.
@@ -2177,7 +2218,7 @@ impl Wal {
         let warn_ms = SLOW_SYNC_WARN_MS.load(Ordering::Relaxed);
         let started = (warn_ms != 0).then(std::time::Instant::now);
         #[cfg(test)]
-        let synced = match test_hooks::FAIL_LOG_SYNC.with(|f| f.take()) {
+        let synced = match test_hooks::take_log_sync_failure(&self.path) {
             Some(errno) => Err(io::Error::from_raw_os_error(errno)),
             None => handle.sync_data(),
         };
@@ -3910,7 +3951,9 @@ impl LogScanner {
 /// statement is allowed to be. This keeps the footprint of a pending write at a
 /// few dozen bytes regardless of row size.
 struct PendingWrite {
-    path: PathBuf,
+    /// Shared by a transaction's writes to one file: a statement may hold a
+    /// million of these.
+    path: Arc<Path>,
     /// The file it was logged for, and when that file's writer came to be:
     /// a fence [`Wal::forget_files`] took for the id since means the file was
     /// deleted after this was logged, and the apply must not open the path,
@@ -4110,10 +4153,14 @@ pub(crate) mod test_hooks {
         pub static FORCED_FILE_IDS: std::cell::RefCell<std::collections::HashMap<String, u64>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
 
-        /// Makes the next log `fdatasync` on this thread fail with this OS
-        /// error, as a writeback error (`EIO`) or a delayed allocation that
-        /// finds the disk full (`ENOSPC`) does.
-        pub static FAIL_LOG_SYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        /// Makes the next `fdatasync` on this thread of the log in this
+        /// directory fail with this OS error, as a writeback error (`EIO`) or
+        /// a delayed allocation that finds the disk full (`ENOSPC`) does. Of
+        /// that log alone: a vacuum's barrier syncs every log of the process
+        /// (`vacuum::outcome_barrier`), and would have poisoned another
+        /// test's, for good.
+        pub static FAIL_LOG_SYNC: std::cell::RefCell<Option<(std::path::PathBuf, i32)>> =
+            const { std::cell::RefCell::new(None) };
 
         /// Makes the named step of the next keep-tail checkpoint or
         /// truncation on this thread fail: `rename_dir_sync`, `rename_open`,
@@ -4158,6 +4205,21 @@ pub(crate) mod test_hooks {
         /// install the handle, so a sync opens one only after a test clears
         /// `sync_handle`; this fails that lazy open.
         pub static FAIL_SYNC_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// See [`FAIL_LOG_SYNC`].
+    pub fn fail_log_sync(dir: &std::path::Path, errno: i32) {
+        FAIL_LOG_SYNC.with(|f| *f.borrow_mut() = Some((dir.to_path_buf(), errno)));
+    }
+
+    /// Takes a failure that has not fired back; whether there was one.
+    pub fn disarm_log_sync() -> bool {
+        FAIL_LOG_SYNC.with(|f| f.borrow_mut().take().is_some())
+    }
+
+    /// The error the sync of the log at `path` is to fail with.
+    pub(super) fn take_log_sync_failure(path: &std::path::Path) -> Option<i32> {
+        FAIL_LOG_SYNC.with(|f| f.borrow_mut().take_if(|(dir, _)| path.parent() == Some(dir.as_path())).map(|(_, errno)| errno))
     }
 
     /// Directories whose log `open_and_recover` refuses, as it refuses one it
@@ -5027,6 +5089,13 @@ pub fn should_break_transaction<S: crate::core::storage_providers::traits::Stora
     }
 }
 
+/// Whether a statement's storage transaction on `io` may be committed in
+/// parts at all ([`should_break_transaction`] says when the log asks for it):
+/// for a statement that is to let go of what waits for the commit.
+pub(crate) fn may_break_transaction<S: crate::core::storage_providers::traits::StorageIO>(io: &S) -> bool {
+    io.get_location().is_some_and(|loc| wal_for(&loc).is_some())
+}
+
 impl Wal {
     /// Whether a long transaction should commit now so the log can be
     /// checkpointed: past the threshold, at most once per eighth of it.
@@ -5202,6 +5271,46 @@ mod tests {
         assert_eq!(stats.applied, 2);
         assert_eq!(stats.rolled_back, 0);
         assert_eq!(read_file(&data), b"hello world");
+    }
+
+    /// Writes logged together (`log_run_from`) are the records each alone
+    /// would be: replayed the same, in their order, and counted the same; and
+    /// one that does not fit its bytes logs none of them.
+    #[test]
+    fn a_run_of_writes_replays_as_its_records_one_by_one() {
+        let writes: [(u64, u32); 4] = [(8, 4), (0, 8), (12, 2), (9, 1)];
+        let bytes = b"AAAAbbbbbbbbCCd";
+        let mut replayed = Vec::new();
+        for together in [false, true] {
+            let dir = temp_dir();
+            let wal_path = dir.path().join(DEFAULT_WAL_NAME);
+            let data = dir.path().join("table.db");
+            let wal = Wal::open(&wal_path).unwrap();
+            let txn = wal.begin();
+            if together {
+                wal.log_run_from(txn, 1, &writes, bytes, Incarnation::UNFENCED).unwrap();
+            } else {
+                let mut rest = &bytes[..];
+                for (offset, len) in writes {
+                    let (part, after) = rest.split_at(len as usize);
+                    wal.log(txn, 1, offset, part).unwrap();
+                    rest = after;
+                }
+            }
+            let logged = (
+                wal.write_pos.load(Ordering::Relaxed),
+                wal.issued.load(Ordering::Relaxed),
+                wal.bytes_since_checkpoint.load(Ordering::Relaxed),
+            );
+            assert!(wal.log_run_from(txn, 1, &[(0, 1), (1, 9)], b"xx", Incarnation::UNFENCED).is_err());
+            assert_eq!(wal.write_pos.load(Ordering::Relaxed), logged.0, "a refused run was logged");
+            wal.commit_txn(txn).unwrap();
+            drop(wal);
+            let stats = Wal::recover(&wal_path, resolver(data.clone())).unwrap();
+            replayed.push((logged, stats.applied, read_file(&data)));
+        }
+        assert_eq!(replayed[0].2, b"bbbbbbbbAdAACC");
+        assert_eq!(replayed[0], replayed[1]);
     }
 
     /// The atomicity guarantee: a transaction that never reached its commit
@@ -7632,9 +7741,9 @@ mod tests {
         for errno in [libc::EIO, libc::ENOSPC] {
             let dir = temp_dir();
             let (wal, wal_path, _data, id) = log_with_data(&dir);
-            test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(errno)));
+            test_hooks::fail_log_sync(dir.path(), errno);
             let failed = wal.log_and_commit(id, 8, b"LOST");
-            test_hooks::FAIL_LOG_SYNC.with(|f| f.set(None));
+            assert!(!test_hooks::disarm_log_sync(), "errno {errno}: the injected failure never fired");
             assert!(failed.is_err(), "errno {errno}: the injected failure was swallowed");
             assert!(
                 wal.poison_reason().is_some_and(|r| r.contains("fdatasync")),

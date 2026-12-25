@@ -29,8 +29,18 @@ use crate::core::storage_providers::traits::StorageIO;
 /// and a tombstone. Fixed-stride, so the file reads as an array.
 pub const CHECK_SIZE: u64 = 129 + 513 + 1;
 
-/// Longest check expression that can be stored.
-pub const MAX_EXPRESSION_LEN: usize = 512;
+/// Longest check expression that can be stored. One past [`FIELD_LEN`], as
+/// that of an enum type of many labels, takes several records ([`Pieces`]).
+pub const MAX_EXPRESSION_LEN: usize = 16 * 1024;
+
+/// The bytes of an expression one record holds, and one more that stays NUL.
+const FIELD_LEN: usize = 512;
+/// In that last byte: this record is a piece of the expression of the next
+/// one that is none.
+const PIECE: u8 = b'P';
+/// One past the NUL of an empty expression: the expression is in the pieces
+/// before this record, its length in the four bytes that follow.
+const IN_PIECES: u8 = b'L';
 
 /// A table's check constraint, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +52,15 @@ pub struct CheckConstraint {
     /// The client's own text, where a call of a `CREATE FUNCTION` function was
     /// put in to make `expression` (`stored_calls`).
     pub written: Option<String>,
+    /// Added `NOT VALID` and not validated since: a row written is held to
+    /// it, those stored before it were not.
+    pub not_valid: bool,
     pub is_deleted: bool,
 }
+
+/// In the last byte of the name, which no name reaches: the rows were not
+/// tested. A release that does not know it reads the check all the same.
+const NOT_VALID: u8 = b'N';
 
 impl CheckConstraint {
     pub fn into_vec(&self) -> Vec<u8> {
@@ -59,8 +76,16 @@ impl CheckConstraint {
             name_len -= 1;
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
+        if self.not_valid && name_len < 128 {
+            out[128] = NOT_VALID;
+        }
 
-        out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
+        if !self.is_long() {
+            out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
+        } else if !self.is_deleted {
+            out[130] = IN_PIECES;
+            out[131..135].copy_from_slice(&(self.long_text().len() as u32).to_le_bytes());
+        }
 
         out[129 + 513] = u8::from(self.is_deleted);
         out
@@ -75,6 +100,47 @@ impl CheckConstraint {
             ));
         }
 
+        if is_piece(raw) || is_in_pieces(raw) {
+            return Err("a check-constraint record without the others its expression is in".to_string());
+        }
+        Self::read(raw, &raw[129..129 + 513])
+    }
+
+    /// Whether the expression is too long for one record.
+    fn is_long(&self) -> bool {
+        super::stored_calls::stored_len(&self.expression, self.written.as_deref()) > FIELD_LEN
+    }
+
+    /// What the pieces of a long expression hold, one after another.
+    fn long_text(&self) -> Vec<u8> {
+        let mut text = super::stored_calls::encode(&self.expression, self.written.as_deref(), MAX_EXPRESSION_LEN + 1);
+        text.truncate(text.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1));
+        text
+    }
+
+    /// The records that stand before this one's own in the file: none, but
+    /// for an expression too long for one record. A dropped constraint needs
+    /// no expression.
+    pub(crate) fn pieces(&self) -> Vec<Vec<u8>> {
+        if self.is_deleted || !self.is_long() {
+            return Vec::new();
+        }
+        self.long_text()
+            .chunks(FIELD_LEN)
+            .map(|chunk| {
+                let mut out = vec![0u8; CHECK_SIZE as usize];
+                // No constraint is without a name, so a record that lost its
+                // mark is still none.
+                out[0] = 1;
+                out[129..129 + chunk.len()].copy_from_slice(chunk);
+                out[129 + FIELD_LEN] = PIECE;
+                out
+            })
+            .collect()
+    }
+
+    /// The record `raw`, whose expression's field is `field`.
+    fn read(raw: &[u8], field: &[u8]) -> Result<Self, String> {
         let read = |at: usize, len: usize| -> Result<String, String> {
             let end = raw[at..at + len]
                 .iter()
@@ -85,14 +151,56 @@ impl CheckConstraint {
                 .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))
         };
 
-        let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
+        let (expression, written) = super::stored_calls::decode(field)
             .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
+        if raw[129 + 513] == 0 && written.is_some() {
+            super::table_defaults::may_ask_from_now_on();
+            super::asked::note(&written);
+        }
         Ok(CheckConstraint {
             name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,
             written,
+            not_valid: raw[127] == 0 && raw[128] == NOT_VALID,
             is_deleted: raw[129 + 513] != 0,
         })
+    }
+}
+
+fn is_piece(raw: &[u8]) -> bool {
+    raw[0] == 1 && raw[1] == 0 && raw[129 + FIELD_LEN] == PIECE
+}
+
+fn is_in_pieces(raw: &[u8]) -> bool {
+    raw[129] == 0 && raw[130] == IN_PIECES
+}
+
+/// Reads the records of the file one after another, and puts together an
+/// expression that takes several.
+#[derive(Default)]
+pub(crate) struct Pieces(Vec<u8>);
+
+impl Pieces {
+    /// The constraint of the next record; `None` for a piece of a later one.
+    pub(crate) fn read(&mut self, raw: &[u8]) -> Option<Result<CheckConstraint, String>> {
+        if raw.len() != CHECK_SIZE as usize {
+            return Some(CheckConstraint::from_vec(raw));
+        }
+        if is_piece(raw) {
+            self.0.extend_from_slice(&raw[129..129 + FIELD_LEN]);
+            return None;
+        }
+        let before = std::mem::take(&mut self.0);
+        if !is_in_pieces(raw) {
+            return Some(CheckConstraint::from_vec(raw));
+        }
+        let len = u32::from_le_bytes([raw[131], raw[132], raw[133], raw[134]]) as usize;
+        let Some(from) = before.len().checked_sub(len.div_ceil(FIELD_LEN) * FIELD_LEN) else {
+            return Some(Err("a part of a long check expression is missing".to_string()));
+        };
+        let mut field = before[from..from + len].to_vec();
+        field.push(0);
+        Some(CheckConstraint::read(raw, &field))
     }
 }
 
@@ -157,23 +265,20 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's check constraints.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<CheckConstraint> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<CheckConstraint>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<CheckConstraint> = Vec::new();
     if len < CHECK_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; CHECK_SIZE as usize];
+    let mut pieces = Pieces::default();
     for i in 0..(len / CHECK_SIZE) {
         let mut position = i * CHECK_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -181,7 +286,8 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<CheckConstraint> {
         if crate::core::torn_tail::is_unwritten(&buffer) {
             continue;
         }
-        match CheckConstraint::from_vec(&buffer) {
+        let Some(entry) = pieces.read(&buffer) else { continue };
+        match entry {
             Ok(entry) => {
                 out.retain(|e| !e.name.eq_ignore_ascii_case(&entry.name));
                 if !entry.is_deleted {
@@ -192,7 +298,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<CheckConstraint> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a constraint, superseding any earlier one of the same name.
@@ -220,7 +326,11 @@ pub fn stage<S: StorageIO>(
         ));
     }
 
-    writes.add(crate::core::torn_tail::sidecar_name(schema_io, "CHK.db"), &entry.into_vec());
+    let file = crate::core::torn_tail::sidecar_name(schema_io, "CHK.db");
+    for piece in entry.pieces() {
+        writes.add(file.clone(), &piece);
+    }
+    writes.add(file, &entry.into_vec());
     Ok(())
 }
 
@@ -236,6 +346,15 @@ pub fn split_clause(definition: &str) -> (String, Option<String>) {
     };
     let remainder = format!("{} {}", definition[..at].trim_end(), definition[end..].trim_start());
     (remainder.trim().to_string(), Some(expression))
+}
+
+/// Refuses a `CHECK` whose definition without its clause, `beside`, says it
+/// may be put off, as PostgreSQL does.
+pub(crate) fn not_deferrable(beside: &str) -> Result<(), String> {
+    match crate::core::rql::foreign_key::parse_deferral(beside)?.deferrable() {
+        true => Err("0A000: CHECK constraints cannot be marked DEFERRABLE".to_string()),
+        false => Ok(()),
+    }
 }
 
 /// The first `CHECK (…)` of `definition`: where its keyword starts, where
@@ -606,6 +725,10 @@ pub fn regex_uncertainty_predicate(normalized: &str) -> Option<String> {
 /// unjudged for that row (`expr::TextFunc::CheckRegexpLike`).
 pub const CHECK_REGEXP_LIKE: &str = "__check_regexp_like";
 
+/// What `a ~ b` outside a check is evaluated by: `regexp_like`, but that a
+/// `character(n)` is matched with its blanks, which the function is not given.
+pub(crate) const REGEXP_OPERATOR: &str = "__rdb_regexp";
+
 /// `COLLATE <name>` dropped: the engine compares text by its bytes whatever
 /// the collation, and a regular expression's locale-dependent classes are
 /// judged for ASCII values only (`pg_regex`), where collations agree.
@@ -838,6 +961,327 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
         );
     }
     out
+}
+
+/// [`lower_regex_operators`] for a `WHERE`. A constant that is no pattern
+/// fails the statement whichever rows it has, as PostgreSQL's planner reads
+/// it: left to the rows, `s ~ '(' OR s ~ 'a'` was answered where another
+/// term decided each. The planner reads only a match that is itself a condition
+/// ([`is_a_condition`]). (A `CASE` may keep a match from being read, and so may
+/// a term that is constant: the planner has decided `'*' = '*' OR s ~ '*'`
+/// before it comes to the pattern.)
+pub(crate) fn matches_of_a_where(text: &str) -> Result<String, String> {
+    let similar = computed_similar_patterns(text);
+    let text = similar.as_deref().unwrap_or(text);
+    let lowered = lower_regex_operators(text, REGEXP_OPERATOR);
+    if lowered == text || crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
+        return Ok(lowered);
+    }
+    let mut from = 0;
+    while let Some(at) = lowered[from..].find(REGEXP_OPERATOR).map(|a| a + from) {
+        from = at + REGEXP_OPERATOR.len();
+        if lowered.as_bytes().get(from) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(&lowered, from) else { continue };
+        if !is_a_condition(&lowered, at, close + 1) {
+            continue;
+        }
+        let args = crate::core::sql_scan::split_top_level(&lowered[from + 1..close], b',');
+        let constant = args.get(1).and_then(|pattern| crate::core::rql::expr::parse(pattern.trim(), &[]).ok());
+        let Some(constant) = constant else { continue };
+        let Ok(crate::core::rql::expr::Value::Data { bytes, .. }) =
+            crate::core::rql::expr::eval(&constant, &crate::core::row::row::Row::default(), &[])
+        else {
+            continue;
+        };
+        let Ok(pattern) = String::from_utf8(bytes) else { continue };
+        let flags = if args.len() > 2 { "i" } else { "" };
+        if let Err(e @ crate::core::rql::pg_regex::PgRegexError::Invalid(_)) =
+            crate::core::rql::pg_regex::compile_cached(&pattern, flags)
+        {
+            if a_constant_decides(&lowered, at) {
+                break;
+            }
+            return Err(e.message());
+        }
+    }
+    Ok(lowered)
+}
+
+/// `s SIMILAR TO ('a' || s)`, a pattern that is no plain literal, as the match
+/// it means (`s ~ similar_to_escape(…)`); a literal in parentheses is put
+/// without them. `None` where there is none.
+fn computed_similar_patterns(text: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::{matching_close, quoted_end, starts_with_keyword};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"similar") {
+        return None;
+    }
+    let literal = |t: &str| t.starts_with('\'') && quoted_end(t.as_bytes(), 0, b'\'') == t.len();
+    let mut out = text.to_string();
+    let mut changed = false;
+    let mut from = 0;
+    // (At any depth: `find_keyword` reads one level.)
+    while let Some(at) = word_from(&out, "SIMILAR", from) {
+        from = at + "SIMILAR".len();
+        let Some(to) = find_keyword(&out[from..], "TO", 0).filter(|to| out[from..from + to].trim().is_empty()) else { continue };
+        let start = from + to + "TO".len();
+        let end = start + pattern_end(&out[start..]);
+        let written = out[start..end].trim();
+        if written.is_empty() || literal(written) {
+            continue;
+        }
+        let mut pattern = written;
+        while pattern.starts_with('(') && matching_close(pattern, 0) == Some(pattern.len() - 1) {
+            pattern = pattern[1..pattern.len() - 1].trim();
+        }
+        if literal(pattern) {
+            let put = format!(" {pattern}{}", if end < out.len() { " " } else { "" });
+            out.replace_range(start..end, &put);
+            changed = true;
+            continue;
+        }
+        // Its `ESCAPE`, the call's second argument.
+        let rest = out[end..].trim_start();
+        let escape = match starts_with_keyword(rest, "ESCAPE") {
+            true => {
+                let word = out.len() - rest.len() + "ESCAPE".len();
+                let Some(close) = operand_after(&out, word) else { continue };
+                Some((close, out[word..close].trim().to_string()))
+            }
+            false => None,
+        };
+        let before = out[..at].trim_end();
+        let not = before.len().checked_sub(3).filter(|not| {
+            before.get(*not..).is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+                && before[..*not].ends_with(|c: char| c.is_whitespace() || c == ')')
+        });
+        let (stop, escape) = escape.map_or((end, String::new()), |(close, escape)| (close, format!(", {escape}")));
+        let matched = format!("{} similar_to_escape({pattern}{escape}) ", if not.is_some() { "!~" } else { "~" });
+        out.replace_range(not.unwrap_or(at)..stop, &matched);
+        from = not.unwrap_or(at);
+        changed = true;
+    }
+    changed.then_some(out)
+}
+
+/// Where `word` stands on its own in `text`, outside quotes, at or after
+/// `from`.
+fn word_from(text: &str, word: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let own = |b: Option<&u8>| !b.is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b));
+    let mut i = 0;
+    while i + word.len() <= bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if i >= from
+            && bytes[i..i + word.len()].eq_ignore_ascii_case(word.as_bytes())
+            && own(i.checked_sub(1).and_then(|p| bytes.get(p)))
+            && own(bytes.get(i + word.len()))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the pattern at the start of `text` ends: `SIMILAR TO` binds less
+/// than any operator but a comparison.
+fn pattern_end(text: &str) -> usize {
+    const ENDS: [&str; 12] = ["ESCAPE", "AND", "OR", "IS", "THEN", "ELSE", "END", "ORDER", "GROUP", "LIMIT", "IN", "BETWEEN"];
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => return i,
+            b')' | b']' => depth -= 1,
+            b'=' | b'<' | b'>' | b'!' | b',' | b';' if depth == 0 => return i,
+            b if depth == 0 && b.is_ascii_alphabetic() && (i == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[i - 1])) => {
+                if ENDS.iter().any(|w| crate::core::sql_scan::starts_with_keyword(&text[i..], w)) {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// Whether the match at `start..end` of `text` is itself a condition, or part
+/// of one by `AND`, `OR`, `NOT` and tests of its truth, and no operand: the
+/// planner estimates how many rows it leaves, and reads its pattern for that,
+/// also where no row is read. That of `(s ~ '*') IS NULL` waits for a row.
+fn is_a_condition(text: &str, mut start: usize, mut end: usize) -> bool {
+    use crate::core::rql::lexer_query::leading_word;
+    use crate::core::sql_scan::{is_identifier_byte, starts_with_keyword};
+    let truth = |t: &str| ["TRUE", "FALSE"].iter().find(|w| starts_with_keyword(t, w)).map(|w| w.len());
+    loop {
+        // `= TRUE`, `IS NOT FALSE`.
+        let mut after = text[end..].trim_start();
+        loop {
+            let tested = match leading_word(after, "IS") {
+                Some(rest) => Some(leading_word(rest, "NOT").unwrap_or(rest)),
+                None => ["=", "<>", "!="].iter().find_map(|op| after.strip_prefix(op)),
+            };
+            let Some(tested) = tested.map(str::trim_start) else { break };
+            let Some(len) = truth(tested) else { return false };
+            after = tested[len..].trim_start();
+        }
+        if !(after.is_empty() || after.starts_with([')', ';']) || starts_with_keyword(after, "AND") || starts_with_keyword(after, "OR")) {
+            return false;
+        }
+        let word_before = |at: usize| {
+            let before = text[..at].trim_end();
+            let from = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+            (before, before.get(from..).unwrap_or_default())
+        };
+        let joins = |word: &str| ["AND", "OR", "NOT"].iter().any(|w| word.eq_ignore_ascii_case(w));
+        let (before, word) = word_before(start);
+        if !(before.is_empty() || before.ends_with('(') || joins(word)) {
+            return false;
+        }
+        // The group around it, which is no call's.
+        let bytes = text.as_bytes();
+        let mut open = Vec::new();
+        let mut i = 0;
+        while i < start {
+            if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => open.push(i),
+                b')' => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(group) = open.pop() else { return true };
+        let (_, word) = word_before(group);
+        if !(word.is_empty() || joins(word)) {
+            return false;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(text, group) else { return true };
+        (start, end) = (group, close + 1);
+    }
+}
+
+/// The parts of `text` that `word`, `AND` or `OR`, joins outside its
+/// parentheses, by their bytes.
+fn joined_by(text: &str, word: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::core::rql::join::find_keyword;
+    let mut out = Vec::new();
+    let (mut start, mut read) = (0, 0);
+    while let Some(at) = find_keyword(text, word, read) {
+        // The `AND` of a `BETWEEN` is its own.
+        let between = word == "AND" && find_keyword(&text[read..at], "BETWEEN", 0).is_some();
+        read = at + word.len();
+        if !between {
+            out.push(start..at);
+            start = read;
+        }
+    }
+    out.push(start..text.len());
+    out
+}
+
+/// The value of a condition that constants decide, NULL as `Some(None)`;
+/// `None` where a column does.
+fn constant_value(condition: &str) -> Option<Option<bool>> {
+    crate::core::stack_limit::check().ok()?;
+    let mut term = condition.trim();
+    let mut negated = false;
+    loop {
+        for (word, decides) in [("OR", true), ("AND", false)] {
+            let parts = joined_by(term, word);
+            if parts.len() == 1 {
+                continue;
+            }
+            let values: Vec<_> = parts.into_iter().map(|part| constant_value(&term[part])).collect();
+            let value = match () {
+                _ if values.contains(&Some(Some(decides))) => Some(decides),
+                _ if values.contains(&None) => return None,
+                _ if values.contains(&Some(None)) => None,
+                _ => Some(!decides),
+            };
+            return Some(value.map(|value| value != negated));
+        }
+        if crate::core::sql_scan::starts_with_keyword(term, "NOT") {
+            term = term["NOT".len()..].trim_start();
+            negated = !negated;
+        } else if term.starts_with('(') && crate::core::sql_scan::matching_close(term, 0) == Some(term.len() - 1) {
+            term = term[1..term.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    let read = crate::core::rql::expr::parse_cond(term, &[]).ok()?;
+    let value = crate::core::rql::expr::eval_cond_3vl(&read, &crate::core::row::row::Row::default(), &[]).ok()?;
+    Some(value.map(|value| value != negated))
+}
+
+/// Whether a constant decides an `AND` or `OR` of `text` that the match at
+/// the byte `at` is in: the planner drops the match then, its pattern unread.
+fn a_constant_decides(text: &str, at: usize) -> bool {
+    let (mut term, mut at) = (text.trim_end().trim_end_matches(';'), at);
+    let mut negated = false;
+    // Inside a test of a truth (`IS TRUE`), where a NULL stays one.
+    let mut tested = false;
+    'inward: loop {
+        let trimmed = term.trim_start();
+        at -= term.len() - trimmed.len();
+        term = trimmed.trim_end();
+        for (word, decides) in [("OR", true), ("AND", false)] {
+            let parts = joined_by(term, word);
+            if parts.len() == 1 {
+                continue;
+            }
+            let Some(own) = parts.iter().find(|part| part.contains(&at)).cloned() else { return false };
+            // A NULL is as good as FALSE where a row is chosen. (Of a NOT, the
+            // parts are read negated: its AND is an OR.)
+            let decided = parts.into_iter().filter(|part| *part != own).any(|part| match constant_value(&term[part]) {
+                Some(Some(value)) => value == decides,
+                Some(None) => !tested && (word == "AND") != negated,
+                None => false,
+            });
+            if decided {
+                return true;
+            }
+            at -= own.start;
+            term = &term[own];
+            continue 'inward;
+        }
+        let cut = if crate::core::sql_scan::starts_with_keyword(term, "NOT") {
+            negated = !negated;
+            "NOT".len()..term.len()
+        } else if term.starts_with('(') {
+            // What is after it tests its truth.
+            match crate::core::sql_scan::matching_close(term, 0) {
+                Some(close) if at < close => {
+                    tested |= crate::core::sql_scan::starts_with_keyword(term[close + 1..].trim_start(), "IS");
+                    1..close
+                }
+                _ => return false,
+            }
+        } else {
+            return false;
+        };
+        at -= cut.start;
+        term = &term[cut];
+    }
 }
 
 /// `a @@ b` (outside quotes) as the comparison `(ts_match_xx(a, b) =
@@ -1102,10 +1546,16 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
             return None;
         }
     }
-    // A cast on it.
-    if bytes[i..].starts_with(b"::") {
+    // The casts on it, each with its type's length (`'ab'::char(5)`).
+    while bytes[i..].starts_with(b"::") {
         i += 2;
-        while i < bytes.len() && (word(bytes[i]) || bytes[i] == b'[' || bytes[i] == b']') {
+        while i < bytes.len() && word(bytes[i]) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'(') {
+            i = crate::core::sql_scan::matching_close(text, i)? + 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'[' | b']') {
             i += 1;
         }
     }
@@ -1178,10 +1628,112 @@ fn replace_outside_quotes(haystack: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// [`normalize_expression`] of a check or predicate over `fields`. A cast to
+/// text of what is no text is no no-op: without it `(n + 1)::text = u`
+/// compares a number with a text.
+pub(crate) fn normalize_over(expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> String {
+    match casts_kept(expression, fields) {
+        Some(kept) => normalize_expression(&kept),
+        None => normalize_expression(expression),
+    }
+}
+
+/// `text` with each `x::text` that gives another value than `x` written
+/// `CAST(x AS text)`, which [`drop_text_casts`] leaves; `None` without one.
+fn casts_kept(text: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<String> {
+    let text_column = |name: &str| {
+        // A name that is no column keeps the reading it had.
+        !fields.iter().any(|f| {
+            !f.is_deleted && f.db_type != crate::core::db_type::DbType::STRING && f.name.eq_ignore_ascii_case(name)
+        })
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut kept = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b':'
+            && bytes.get(i + 1) == Some(&b':')
+            && let Some(name) = textual_type(&text[i + 2..])
+            && !text[i + 2 + name.len()..].trim_start().starts_with(['(', '['])
+            && let Some(start) = cast_operand(&out)
+            && !text_already(&out[start..], &text_column)
+        {
+            let operand = out.split_off(start);
+            out.push_str(&format!("CAST({} AS {name})", operand.trim_end()));
+            kept = true;
+            i += 2 + name.len();
+            continue;
+        }
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    kept.then_some(out)
+}
+
+/// Where what a cast written after `text` applies to starts: `::` binds more
+/// tightly than the `||` that [`operand_before`] reads back over.
+fn cast_operand(text: &str) -> Option<usize> {
+    let end = text.trim_end().len();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let block = text.get(end.saturating_sub(3)..end).is_some_and(|w| w.eq_ignore_ascii_case("END"))
+        && !(end > 3 && part(text.as_bytes()[end - 4]));
+    if block {
+        return case_before(text, end);
+    }
+    let start = operand_before(text, end)?;
+    let last = crate::core::sql_scan::split_top_level(&text[start..end], b'|').pop()?;
+    Some(end - last.len())
+}
+
+/// Whether `operand` is a text as it stands: a literal, an array, a text
+/// column or a value read from a document as text, in any parentheses.
+fn text_already(operand: &str, text_column: &dyn Fn(&str) -> bool) -> bool {
+    let mut bare = operand.trim();
+    while bare.starts_with('(') && crate::core::sql_scan::matching_close(bare, 0) == Some(bare.len() - 1) {
+        bare = bare[1..bare.len() - 1].trim();
+    }
+    if bare.starts_with('\'') {
+        return crate::core::sql_scan::quoted_end(bare.as_bytes(), 0, b'\'') == bare.len();
+    }
+    if bare.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ARRAY")) {
+        return true;
+    }
+    if let Some(at) = bare.rfind("->>").max(bare.rfind("#>>")) {
+        // (`length(j ->> 'k')` is none: the key ends it.)
+        let key = bare[at + 3..].trim();
+        return match key.starts_with('\'') {
+            true => crate::core::sql_scan::quoted_end(key.as_bytes(), 0, b'\'') == key.len(),
+            false => !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()),
+        };
+    }
+    let name = bare.rsplit('.').next().unwrap_or(bare).trim_matches('"');
+    let one_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && bare.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'));
+    one_name && text_column(name)
+}
+
+const TEXTUAL: [&str; 5] = ["character varying", "varchar", "text", "bpchar", "character"];
+
+/// The name of a text type `rest` begins with.
+fn textual_type(rest: &str) -> Option<&'static str> {
+    TEXTUAL.into_iter().find(|name| {
+        rest.get(..name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name))
+            && !rest[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// Drops `::text`-like casts (and an array's `::text[]`) after a string
 /// literal, a bare or parenthesised column, or a parenthesised `ARRAY[…]`.
 fn drop_text_casts(text: &str) -> String {
-    const TEXTUAL: [&str; 5] = ["character varying", "varchar", "text", "bpchar", "character"];
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1193,12 +1745,7 @@ fn drop_text_casts(text: &str) -> String {
             continue;
         }
         if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
-            let rest = &text[i + 2..];
-            let lower = rest.to_ascii_lowercase();
-            if let Some(name) = TEXTUAL.iter().find(|name| {
-                lower.starts_with(*name)
-                    && !lower[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            }) {
+            if let Some(name) = textual_type(&text[i + 2..]) {
                 // What the cast applies to must be text already: a literal,
                 // a name, or a parenthesised one of those or an ARRAY.
                 let before = out.trim_end();
@@ -1306,6 +1853,82 @@ fn find_keyword(upper: &str, keyword: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A constant that is no pattern is refused, but where the planner has
+    /// decided the condition by another constant.
+    #[test]
+    fn a_wrong_pattern_beside_a_constant_term_is_left_to_the_rows() {
+        for refused in ["s ~ '('", "id < 0 AND s ~ '('", "s ~ 'a' OR (id = 1 AND NOT s !~* '(')", "t = ' OR 1=1 OR ' OR s ~ '('", "s ~ '(' OR (1 = 0)", "s ~ '(' OR NOT (lower('A') = 'a')", "id = 9 AND 1 = 1 AND s ~ '('", "(1 = 0 AND id = 1) OR s ~ '('", "s ~ '(' OR NULL", "(s ~ '(' OR 1 = 0) IS TRUE", "NOT (NULL AND s ~ '(')", "NOT (id = 1 OR (NULL AND s ~ '('))", "(NULL AND s ~ '(') IS TRUE", "NOT ((NULL OR s ~ '(') IS TRUE)"] {
+            let e = matches_of_a_where(refused).expect_err(refused);
+            assert_eq!(e, "invalid regular expression: parentheses () not balanced", "{refused}");
+        }
+        for left in ["'(' = '(' OR s ~ '('", "id < 5 AND (1 = 0 AND s ~ '(')", "id < 5 AND (s ~ '(' OR NOT (lower('A') = 'b'))", "id < 5 AND (s ~ '(' OR ((1 = 1)))", "TRUE OR s ~ '('", "(1 = 1 AND 2 = 2) OR s ~ '('", "(1 = 1 OR id = 1) OR s ~ '('", "s ~ '(' AND (NULL)", "id = 1 OR ((1 = 0 OR s ~ '(') AND 1 = 0)", "1 BETWEEN 0 AND 2 OR s ~ '('", "(s ~ '(' OR 1 = 1) IS TRUE", "NOT (NULL OR s ~ '(')", "NOT (id = 1 AND (NULL OR s ~ '('))", "NOT NOT (NULL AND s ~ '(')", "(NULL AND s ~ '(') = TRUE"] {
+            assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
+        }
+    }
+
+    /// A match whose value is an operand waits for a row to be read.
+    #[test]
+    fn a_wrong_pattern_in_an_operand_is_left_to_the_rows() {
+        for left in ["(s ~ '(') IS NULL", "s ~ '(' IS NULL", "(s ~ '(' AND id = 1) IS UNKNOWN", "(s ~ '(') = (id > 3)", "coalesce(s ~ '(', true)", "f = (s ~ '(')"] {
+            assert_eq!(matches_of_a_where(left).unwrap(), lower_regex_operators(left, REGEXP_OPERATOR), "{left}");
+        }
+        for refused in ["(s ~ '(') IS TRUE", "(s ~ '(') IS NOT TRUE", "(s ~ '(') = false", "NOT (s ~ '(' AND id = 1)", "((s ~ '(') <> true) OR id = 1"] {
+            matches_of_a_where(refused).expect_err(refused);
+        }
+    }
+
+    #[test]
+    fn a_cast_in_a_match_is_taken_with_its_length() {
+        assert_eq!(lower_regex_operators("v ~ 'ab'::char(5) AND id = 1", "f"), "(f(v, 'ab'::char(5)) = TRUE) AND id = 1");
+        assert_eq!(lower_regex_operators("v !~ 'ab'::text::varchar(5)", "f"), "(f(v, 'ab'::text::varchar(5)) = FALSE)");
+        assert_eq!(lower_regex_operators("v ~ (x)::numeric(9, 2)::text", "f"), "(f(v, (x)::numeric(9, 2)::text) = TRUE)");
+    }
+
+    #[test]
+    fn a_similar_pattern_that_is_no_literal_is_the_match_it_means() {
+        let shown = |t: &str| computed_similar_patterns(t);
+        assert_eq!(shown("s SIMILAR TO 'a%' AND id = 1"), None);
+        assert_eq!(shown("'x SIMILAR TO (y)' = s"), None);
+        assert_eq!(shown("s SIMILAR TO ('a%') AND id = 1").as_deref(), Some("s SIMILAR TO 'a%' AND id = 1"));
+        assert_eq!(shown("(s similar to (('a%')))").as_deref(), Some("(s similar to 'a%' )"));
+        assert_eq!(shown("s SIMILAR TO ('a#%') ESCAPE '#'").as_deref(), Some("s SIMILAR TO 'a#%' ESCAPE '#'"));
+        assert_eq!(shown("s NOT SIMILAR TO t AND id = 1").as_deref(), Some("s !~ similar_to_escape(t) AND id = 1"));
+        assert_eq!(shown("s SIMILAR TO t || '%' ESCAPE '#' OR s = t").as_deref(), Some("s ~ similar_to_escape(t || '%', '#')  OR s = t"));
+    }
+
+    /// An expression longer than a record's field stands in several records,
+    /// and one whose first piece is gone is no constraint.
+    #[test]
+    fn a_long_expression_takes_several_records() {
+        let made = |name: &str, n: usize, written: Option<&str>| CheckConstraint {
+            name: name.to_string(),
+            expression: format!("m IN ('{}')", "\u{e9}".repeat(n)),
+            written: written.map(str::to_string),
+            not_valid: false,
+            is_deleted: false,
+        };
+        let call = format!("f(m, '{}')", "x".repeat(700));
+        let all = [made("a", 3, Some("f(m)")), made("b", 600, None), made("d", 5000, Some(&call)), made("e", 253, None)];
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for c in &all {
+            records.extend(c.pieces());
+            records.push(c.into_vec());
+        }
+        assert!(records.iter().all(|r| r.len() == CHECK_SIZE as usize));
+        let read = |records: &[Vec<u8>]| -> Vec<Result<CheckConstraint, String>> {
+            let mut pieces = Pieces::default();
+            records.iter().filter_map(|r| pieces.read(r)).collect()
+        };
+        let kept: Vec<CheckConstraint> = read(&records).into_iter().map(Result::unwrap).collect();
+        assert_eq!(kept, all);
+        assert!(read(&records[2..])[0].is_err());
+        // A dropped one needs no pieces.
+        let dropped = CheckConstraint { is_deleted: true, ..all[1].clone() };
+        assert!(dropped.pieces().is_empty());
+        let dropped = CheckConstraint::from_vec(&dropped.into_vec()).unwrap();
+        assert!(dropped.is_deleted && dropped.name == "b");
+    }
+
     /// The scanners walk bytes: a multi-byte character before the word they
     /// look for (the SQL Server front end's `․` in a dotted table name, an
     /// accented name) must not panic, which closed the client's connection.
@@ -1353,6 +1976,24 @@ mod tests {
         assert_eq!(c("\"tag\" <> ''"), "\"tag\"::bpchar <> ''");
     }
 
+    /// PostgreSQL 18 compares the text of each of these; a text's own cast
+    /// is still dropped.
+    #[test]
+    fn a_cast_that_makes_a_text_is_kept() {
+        use crate::core::db_type::DbType;
+        let field = |name: &str, ty: DbType| crate::core::row::schema::SchemaField::new(name.to_string(), ty, 0, 0, 0, false);
+        let fields = [field("n", DbType::I32), field("u", DbType::STRING), field("j", DbType::JSONB)];
+        let c = |text: &str| normalize_over(text, &fields);
+        assert_eq!(c("(n + 1)::text = u"), "CAST((n + 1) AS text) = u");
+        assert_eq!(c("u || n::text = u::text"), "u || CAST(n AS text) = u");
+        assert_eq!(c("length(j ->> 'k')::text = u"), "CAST(length(j ->> 'k') AS text) = u");
+        assert_eq!(c("n::bigint::text <> '5'"), "CAST(n::bigint AS text) <> '5'");
+        assert_eq!(c("(length(u))::character varying = 'n::text'"), "CAST((length(u)) AS character varying) = 'n::text'");
+        for text in ["(u)::text = 'a'::text", "u::text = ANY ((ARRAY['a'::varchar, 'b'::varchar])::text[])", "(j ->> 'k')::text = 'a'", "n::varchar(2) = u"] {
+            assert_eq!(c(text), normalize_expression(text), "{text}");
+        }
+    }
+
     #[test]
     fn a_regex_compared_with_a_boolean_folds_into_one_call() {
         let cases = [
@@ -1378,8 +2019,11 @@ mod tests {
             name: "orders_status_check".to_string(),
             expression: "order_status BETWEEN 1 AND 10".to_string(),
             written: None,
+            not_valid: false,
             is_deleted: false,
         };
+        assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
+        let entry = CheckConstraint { not_valid: true, ..entry };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
     }
 
@@ -1392,6 +2036,7 @@ mod tests {
                 name: name.to_string(),
                 expression: expression.to_string(),
                 written: None,
+                not_valid: false,
                 is_deleted: false,
             };
             CheckConstraint::from_vec(&entry.into_vec()).unwrap().name

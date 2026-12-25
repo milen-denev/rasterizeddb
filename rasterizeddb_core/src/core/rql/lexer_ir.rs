@@ -138,8 +138,51 @@ pub fn take_refusal() -> Option<String> {
     REFUSAL.with(|r| r.borrow_mut().take())
 }
 
+/// PostgreSQL's 42804 for `value`, a constant no string, where its own type
+/// has no assignment to the column's: `true` for an integer, `5` for a date.
+/// (`None` for a MySQL or SQL Server client, whose servers convert.)
+fn constant_mismatch(field: &SchemaField, value: &str) -> Option<String> {
+    let value = value.trim();
+    let number = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let from = if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
+        "boolean"
+    } else if !number.starts_with(|c: char| c.is_ascii_digit()) || number.parse::<f64>().is_err() {
+        return None;
+    } else {
+        match number.parse::<i64>() {
+            Ok(n) if n <= i64::from(i32::MAX) => "integer",
+            Ok(_) => "bigint",
+            Err(_) => "numeric",
+        }
+    };
+    let takes = match field.db_type {
+        DbType::BOOL => from == "boolean",
+        DbType::DATE | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL | DbType::UUID | DbType::BYTEA => false,
+        _ => !is_number(&field.db_type) || from != "boolean",
+    };
+    (!takes && !crate::core::statement_clock::front_end()).then(|| of_type(field, from))
+}
+
+fn of_type(field: &SchemaField, from: &str) -> String {
+    let to = match field.literal_type() {
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::TIME => "time without time zone",
+        other => crate::core::value_codec::pg_input_type_name(&other),
+    };
+    format!("column \"{}\" is of type {to} but expression is of type {from}", field.name)
+}
+
+fn is_number(db_type: &DbType) -> bool {
+    matches!(
+        db_type,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+            | DbType::U64 | DbType::U128 | DbType::F32 | DbType::F64 | DbType::DECIMAL
+    )
+}
+
 fn note_refusal(field: &SchemaField, value: &str) {
-    let message = crate::core::value_codec::refusal_for_column(field, value);
+    let message = constant_mismatch(field, value).unwrap_or_else(|| crate::core::value_codec::refusal_for_column(field, value));
     REFUSAL.with(|r| *r.borrow_mut() = Some(message));
 }
 
@@ -198,14 +241,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
 
     #[inline(always)]
     fn parse_postgres_bool(s: &str) -> Option<u8> {
-        // PostgreSQL accepts many inputs for bool:
-        // https://www.postgresql.org/docs/current/datatype-boolean.html
-        let lower = s.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "true" | "t" | "yes" | "y" | "on" | "1" => Some(1),
-            "false" | "f" | "no" | "n" | "off" | "0" => Some(0),
-            _ => None,
-        }
+        crate::core::value_codec::parse_bool(s).map(u8::from)
     }
 
     // An unquoted NULL is the keyword; `'NULL'` is a four-character string.
@@ -432,6 +468,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::HALFVEC
         | DbType::SPARSEVEC
         | DbType::TSVECTOR
+        | DbType::RECORD
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -1262,7 +1299,8 @@ pub fn returning_items(
     // write (`UPDATE … FROM`, `DELETE … USING`) checks its own, across its
     // relations.
     let mut star = false;
-    if let Some(allowed) = write_target_qualifiers(head) {
+    let qualifiers = write_target_qualifiers(head);
+    if let Some(allowed) = &qualifiers {
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
         if let Some(q) = crate::core::sql_scan::unknown_qualifier(list, &allowed) {
             return Some(Err(crate::core::sql_scan::missing_from_entry(&q)));
@@ -1270,15 +1308,20 @@ pub fn returning_items(
         star = crate::core::sql_scan::is_qualified_star(list, &allowed);
     }
     if list == "*" || star {
-        let mut fields: Vec<SchemaField> = schema
-            .iter()
-            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-            .cloned()
-            .collect();
-        fields.sort_by_key(|f| f.write_order);
-        return Some(Ok(fields.into_iter().map(ReturningItem::Column).collect()));
+        return Some(Ok(every_column(schema).collect()));
     }
-    Some(parse_items(list, schema))
+    Some(parse_items(list, schema, qualifiers.as_deref()))
+}
+
+/// The columns `*` gives, in their order.
+fn every_column(schema: &[SchemaField]) -> impl Iterator<Item = ReturningItem> {
+    let mut fields: Vec<SchemaField> = schema
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+        .cloned()
+        .collect();
+    fields.sort_by_key(|f| f.write_order);
+    fields.into_iter().map(ReturningItem::Column)
 }
 
 /// The qualifiers the target of a one-relation `INSERT`, `UPDATE` or
@@ -1311,12 +1354,22 @@ fn write_target_qualifiers(head: &str) -> Option<Vec<String>> {
     Some(crate::core::sql_scan::relation_qualifiers(name, alias))
 }
 
-fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>, String> {
+/// `of` is what the one relation written is known by; `None` for a write that
+/// joins others.
+fn parse_items(list: &str, schema: &[SchemaField], of: Option<&[String]>) -> Result<Vec<ReturningItem>, String> {
     let mut out = Vec::new();
     // Top-level commas only: `(a - 1) AS x, COALESCE(b, 0)` holds commas of
     // its own.
     for item in crate::core::rql::join::split_top_level_commas(list) {
         let item = item.trim();
+        // `RETURNING t.*, id + 1`.
+        if item.ends_with('*')
+            && let Some(of) = of
+            && (item == "*" || crate::core::sql_scan::is_qualified_star(item, &of.iter().map(String::as_str).collect::<Vec<_>>()))
+        {
+            out.extend(every_column(schema));
+            continue;
+        }
         let (expr_text, alias) = crate::core::rql::lexer_query::split_alias(item);
         let expr_text = expr_text.trim();
 
@@ -1368,7 +1421,7 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
                 out.push(ReturningItem::Computed {
                     expr,
                     db_type,
-                    alias: alias.unwrap_or_else(|| "?column?".to_string()),
+                    alias: alias.unwrap_or_else(|| unaliased_name(expr_text)),
                 });
             }
             Err(_) => {
@@ -1377,6 +1430,17 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
         }
     }
     Ok(out)
+}
+
+/// The name of a computed item written without one: PostgreSQL's, which the
+/// other front ends do not give.
+fn unaliased_name(expr_text: &str) -> String {
+    if crate::core::statement_clock::front_end() {
+        return "?column?".to_string();
+    }
+    let name = crate::core::rql::join::pg_column_name(expr_text);
+    // A call this engine wrote for the item.
+    if name.starts_with("__") { "?column?".to_string() } else { name }
 }
 
 /// Splits a `VALUES` tuple's contents into its values, each trimmed and
@@ -1523,6 +1587,15 @@ pub(crate) fn encode_column_value(
             REFUSAL.with(|r| *r.borrow_mut() = Some(e));
         };
         let expr = crate::core::rql::expr::parse(value, &[]).map_err(refuse).ok()?;
+        // `(true)`, `(a > b)`: no number takes a boolean, which was counted
+        // as 1. (A MySQL client's is.)
+        if is_number(&schema_field.db_type)
+            && crate::core::rql::expr::static_type(&expr) == DbType::BOOL
+            && !crate::core::statement_clock::front_end()
+        {
+            refuse(of_type(schema_field, "boolean"));
+            return None;
+        }
         let empty = crate::core::row::row::Row {
             position: 0,
             length: 0,
@@ -1600,6 +1673,8 @@ pub(crate) fn encode_column_value(
         value
     };
 
+    let in_fields = crate::core::rql::type_modifier::in_declared_fields(value, schema_field);
+    let value = in_fields.as_ref();
     let encoded = value_to_mb_scaled(
         value,
         // A `timestamp` column's literal keeps its wall-clock time.
@@ -2035,7 +2110,7 @@ pub(crate) fn insert_row_parts(
                 // filler below: `INT DEFAULT 1.5` stored 0, reported as an
                 // insert.
                 Some(literal) => match value_to_mb_scaled(
-                    &literal,
+                    &crate::core::rql::type_modifier::in_declared_fields(&literal, field),
                     &literal_type_for(&literal, field),
                     declared_scale(&field.name, modifiers),
                     crate::core::rql::type_modifier::precision_of(&field.name, modifiers),

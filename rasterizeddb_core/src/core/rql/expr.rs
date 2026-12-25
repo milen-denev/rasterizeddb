@@ -223,6 +223,9 @@ pub enum CastTypmod {
     Bits(u32),
     /// `bit(n)` of an integer, which the cast's value still is: its low bits.
     IntegerBits(u32),
+    /// A `character` of no length with the blanks of the value it was made of
+    /// (`rql::char_blanks`), which the cast's value already has.
+    Shown,
 }
 
 /// The modifier of the cast `target` names, when it has one this evaluator
@@ -237,6 +240,11 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
         });
     }
     if matches!(db_type, DbType::BIT | DbType::VARBIT) {
+        // A bare `bit` is `bit(1)`; quoted, `"bit"` is the type with no
+        // length, as the engine writes it where it keeps every bit.
+        if *db_type == DbType::BIT && target.trim().eq_ignore_ascii_case("bit") {
+            return Ok(Some(CastTypmod::Bits(1)));
+        }
         return match crate::core::rql::type_modifier::parse_bit_typmod(target) {
             Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bits(n))) => Ok(Some(CastTypmod::Bits(n))),
             Some(Err(e)) => Err(e),
@@ -298,7 +306,7 @@ fn apply_cast_typmod(value: Value, typmod: CastTypmod) -> Result<Value, String> 
         CastTypmod::Bits(n) => {
             crate::core::pg_types::resize_bits(&bytes, n, db_type == DbType::BIT).unwrap_or(bytes)
         }
-        CastTypmod::IntegerBits(_) => bytes,
+        CastTypmod::IntegerBits(_) | CastTypmod::Shown => bytes,
         CastTypmod::Text(t) => match std::str::from_utf8(&bytes) {
             Ok(text) => t.cast(text).as_bytes().to_vec(),
             Err(_) => bytes,
@@ -331,12 +339,96 @@ fn integer_argument(bytes: &[u8], db_type: &DbType) -> Option<i64> {
 /// spaces not part of it (`rtrim`). A join's condition, evaluated over the
 /// joined row, compares two columns this way.
 fn blank_pad_varying(expr: &mut Expr) {
+    if yields_varchar(expr) {
+        let value = std::mem::replace(expr, Expr::Null);
+        *expr = Expr::Call(TextFunc::Rtrim, vec![value]);
+    }
+}
+
+/// Whether `expr` yields a `character varying`: a column declared so, a cast
+/// to the type, or a `COALESCE`, `GREATEST`, `LEAST` or `CASE` of one, which
+/// is of its first typed branch's type, a `CASE` of its `ELSE`'s before the
+/// others'.
+pub(crate) fn yields_varchar(expr: &Expr) -> bool {
     use crate::core::rql::type_modifier::TextTypmod;
-    if let Expr::Column(f) = expr {
-        if f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))) {
-            let column = std::mem::replace(expr, Expr::Null);
-            *expr = Expr::Call(TextFunc::Rtrim, vec![column]);
+    crate::core::stack_limit::must();
+    let typed = |b: &&Expr| !matches!(b, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    match expr {
+        Expr::Column(f) => f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_))),
+        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Varchar(_)), .. } => true,
+        Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => args.iter().find(typed).is_some_and(yields_varchar),
+        Expr::Case { whens, otherwise } => {
+            otherwise.as_deref().into_iter().chain(whens.iter().map(|(_, e)| e)).find(typed).is_some_and(yields_varchar)
         }
+        _ => false,
+    }
+}
+
+/// `NULLIF(value, other)` where one of the two is a `character(n)`: compared
+/// as `=` compares them, and giving the value as it is written.
+fn null_if_padded(value: Expr, mut other: Expr) -> Expr {
+    if yields_bpchar(&value) {
+        strip_trailing_spaces(&mut other);
+        blank_pad_varying(&mut other);
+        return Expr::NullIf(Box::new(value), Box::new(other));
+    }
+    let mut read = value.clone();
+    strip_trailing_spaces(&mut read);
+    blank_pad_varying(&mut read);
+    let equal = Condition { left: Box::new(read), cmp: Cmp::Eq, right: Some(Box::new(other)), wide: Default::default() };
+    Expr::Case { whens: vec![(Cond::Cmp(equal), Expr::Null)], otherwise: Some(Box::new(value)) }
+}
+
+/// What each item of `items`, a list beside `left` in an `IN`, is cast to so
+/// that it is compared as the one type PostgreSQL gives the list: of a
+/// `character varying` and `character(n)` constants that is the first, whose
+/// blanks count; of a `character(n)` it is that. Only the items that read no
+/// column are of the list, and only of two or more. `None` for an item read
+/// as it is.
+fn listed_texts(left: &str, items: &[String], schema: &[SchemaField]) -> Vec<Option<&'static str>> {
+    let as_written = vec![None; items.len()];
+    if items.len() < 2 || !items.iter().any(|i| i.contains("::") || crate::core::sql_scan::contains_ignore_ascii_case(i, b"cast")) {
+        return as_written;
+    }
+    let Ok(left) = parse(left, schema) else { return as_written };
+    let (padded, varying) = (yields_bpchar(&left), yields_varchar(&left));
+    if !(padded || varying) {
+        return as_written;
+    }
+    let read: Vec<Option<Expr>> =
+        items.iter().map(|i| parse(i.trim(), schema).ok().filter(|e| columns_of(e).is_empty())).collect();
+    if read.iter().flatten().count() < 2 {
+        return as_written;
+    }
+    read.iter()
+        .map(|item| match item {
+            Some(e) if varying && yields_bpchar(e) => Some("text"),
+            Some(Expr::Literal { .. } | Expr::Null) | None => None,
+            Some(e) if padded && static_type(e) == DbType::STRING && !yields_bpchar(e) => Some("bpchar"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The string type the elements of `ARRAY[…]` have in common, that of the
+/// first with a type and `text` where none has, when `left` or one of them is
+/// a `character(n)`; `None` where it makes no difference to a comparison.
+fn elements_text(left: &str, elements: &[String], schema: &[SchemaField]) -> Option<&'static str> {
+    let left = parse(left, schema).ok().filter(|e| !matches!(e, Expr::Literal { .. } | Expr::Null))?;
+    if static_type(&left) != DbType::STRING {
+        return None;
+    }
+    let read: Vec<Expr> = elements.iter().map(|e| parse(e, schema).ok()).collect::<Option<_>>()?;
+    if !yields_bpchar(&left) && !read.iter().any(yields_bpchar) {
+        return None;
+    }
+    let untyped = |e: &&Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    match read.iter().find(|e| !untyped(e)) {
+        None => Some("text"),
+        Some(e) if static_type(e) != DbType::STRING => None,
+        Some(e) if yields_bpchar(e) => Some("bpchar"),
+        Some(e) if yields_varchar(e) => Some("varchar"),
+        Some(_) => Some("text"),
     }
 }
 
@@ -363,7 +455,7 @@ pub fn yields_bpchar(expr: &Expr) -> bool {
             (matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))) && f.db_type == DbType::STRING)
                 || f.db_type == DbType::CHAR
         }
-        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)), .. } => true,
+        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) | CastTypmod::Shown, .. } => true,
         // `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` over
         // `character(n)` values and untyped strings are `bpchar`, as
         // PostgreSQL's common type of them is.
@@ -438,6 +530,7 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             _ => None,
         },
         Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(n)), .. } => Some(*n),
+        Expr::TypmodCast { typmod: CastTypmod::Shown, .. } => Some(0),
         // A common `bpchar` of branches of one length keeps it; with another
         // length or an untyped string among them it has none, as in
         // PostgreSQL, and is shown as stored.
@@ -447,6 +540,58 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             let first = widths.next().flatten()?;
             Some(if !literal && widths.all(|w| w == Some(first)) { first } else { 0 })
         }
+    }
+}
+
+/// What `pg_typeof` names the text `expr`: the type of a column or a cast that
+/// is declared as another than `text`.
+fn declared_text_name(expr: &Expr) -> &'static str {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if bpchar_width(expr).is_some() {
+        return "character";
+    }
+    let typmod = match expr {
+        Expr::Column(f) => f.text_typmod(),
+        Expr::TypmodCast { typmod: CastTypmod::Text(typmod), .. } => Some(*typmod),
+        _ => None,
+    };
+    match typmod {
+        Some(TextTypmod::Varchar(_)) => "character varying",
+        _ => match expr {
+            Expr::Column(f) => match crate::core::rql::type_modifier::catalogue_type_of(f) {
+                Some(19) => "name",
+                Some(18) => "\"char\"",
+                _ => "text",
+            },
+            _ => "text",
+        },
+    }
+}
+
+/// `expr`, which yields `character(n)`, as the value PostgreSQL has: each
+/// branch it may come from filled with the blanks of its own length. A value
+/// here is held without them, and only a length of the whole fills it.
+fn with_blanks(expr: &Expr) -> Expr {
+    crate::core::stack_limit::must();
+    use crate::core::rql::type_modifier::TextTypmod;
+    match (bpchar_width(expr), expr) {
+        (Some(n @ 1..), _) => Expr::Call(
+            TextFunc::Rpad,
+            vec![expr.clone(), Expr::Literal { bytes: (n as i32).to_le_bytes().to_vec(), db_type: DbType::I32 }],
+        ),
+        (Some(0), Expr::Coalesce(args)) => Expr::Coalesce(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Least(args)) => Expr::Least(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Greatest(args)) => Expr::Greatest(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Case { whens, otherwise }) => Expr::Case {
+            whens: whens.iter().map(|(when, then)| (when.clone(), with_blanks(then))).collect(),
+            otherwise: otherwise.as_deref().map(|e| Box::new(with_blanks(e))),
+        },
+        // `x::bpchar`: `x` as it is, its own blanks kept.
+        (Some(0), Expr::TypmodCast { value, typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) }) => match value.as_ref() {
+            Expr::Cast(inner, DbType::STRING) if static_type(inner) == DbType::STRING => with_blanks(inner),
+            _ => expr.clone(),
+        },
+        _ => expr.clone(),
     }
 }
 
@@ -805,6 +950,8 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "UINT" | "UINT32" | "UINT4" => DbType::U32,
             "UBIGINT" | "UINT64" | "UINT8" => DbType::U64,
             "TEXT" | "VARCHAR" | "CHARACTER VARYING" => DbType::STRING,
+            // The name of an open cursor.
+            "REFCURSOR" => DbType::STRING,
             // `character(n)`: text, held to its length by the cast's
             // modifier (`Expr::TypmodCast`).
             "CHAR" | "CHARACTER" | "BPCHAR" | "NCHAR" => DbType::STRING,
@@ -840,6 +987,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "HALFVEC" => DbType::HALFVEC,
             "SPARSEVEC" => DbType::SPARSEVEC,
             "TSVECTOR" => DbType::TSVECTOR,
+            crate::core::rql::records::TYPE_NAME => DbType::RECORD,
             "POLYGON" => DbType::POLYGON,
             "CIRCLE" => DbType::CIRCLE,
             "INT4RANGE" => DbType::INT4RANGE,
@@ -874,6 +1022,66 @@ fn timestamp_cast_zone(name: &str) -> Option<bool> {
         "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => Some(false),
         _ => None,
     }
+}
+
+/// Why nothing casts to `target`: PostgreSQL's 42704 where there is no such
+/// type, else that the cast is not here yet.
+fn no_such_cast(target: &str) -> String {
+    no_such_type(target).unwrap_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))
+}
+
+/// PostgreSQL's 42704 where `target` is no type of PostgreSQL's nor of this
+/// engine's: a dropped enum or domain, a misspelling. A client's own types
+/// are not looked for.
+pub(crate) fn no_such_type(target: &str) -> Option<String> {
+    let target = target.trim();
+    let name = target.split('(').next().unwrap_or(target).trim_end();
+    let bare = match name.split_once('.') {
+        Some((schema, bare)) if schema.eq_ignore_ascii_case("public") => bare,
+        _ => name,
+    };
+    let quoted = bare.strip_prefix('"').and_then(|b| b.strip_suffix('"')).filter(|b| !b.is_empty() && !b.contains('"'));
+    let folded = quoted.map_or_else(|| bare.to_ascii_lowercase(), str::to_string);
+    let one_name = quoted.is_some()
+        || bare.bytes().next().is_some_and(|b| !b.is_ascii_digit()) && bare.bytes().all(crate::core::sql_scan::is_identifier_byte);
+    // (`regconfig`, `anyelement`, `pg_snapshot`: PostgreSQL's, not in the
+    // engine's list.)
+    let known = ["any", "pg_", "reg"].iter().any(|head| folded.starts_with(head))
+        || matches!(folded.as_str(), "event_trigger" | "internal" | "language_handler" | "txid_snapshot")
+        || crate::core::rql::catalog_model::type_oid_by_name(&folded) != 0
+        || crate::core::rql::lexer_alter::parse_column_type(&[bare]).is_ok();
+    if !one_name || known {
+        return None;
+    }
+    let schema = if bare.len() < name.len() { "public." } else { "" };
+    Some(format!("type \"{schema}{folded}\" does not exist"))
+}
+
+fn is_text_constant(e: &Expr) -> bool {
+    matches!(e, Expr::Literal { db_type: DbType::STRING, .. })
+}
+
+/// The constant `e` as an array of elements of the type `of`, text for none;
+/// anything else as it is.
+pub(super) fn array_constant(e: Expr, of: Option<u8>) -> Result<Expr, String> {
+    if !is_text_constant(&e) {
+        return Ok(e);
+    }
+    let tag = Expr::Literal { bytes: of.into_iter().collect(), db_type: DbType::STRING };
+    Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), vec![e, tag]))
+}
+
+/// `lhs || rhs`. A constant that reads as an array beside one of numbers or
+/// dates is an array of those: `a || '{x}'` over an `int[]` is refused.
+fn joined(lhs: Expr, rhs: Expr) -> Result<Expr, String> {
+    let braced = |e: &Expr| matches!(e, Expr::Literal { bytes, db_type: DbType::STRING } if bytes.trim_ascii_start().starts_with(b"{"));
+    let of = match (braced(&lhs), braced(&rhs)) {
+        (true, false) if static_type(&rhs) == DbType::ARRAY => typed_array_element(&rhs),
+        (false, true) if static_type(&lhs) == DbType::ARRAY => typed_array_element(&lhs),
+        _ => None,
+    };
+    let (lhs, rhs) = if of.is_some() { (array_constant(lhs, of)?, array_constant(rhs, of)?) } else { (lhs, rhs) };
+    Ok(Expr::Concat(Box::new(lhs), Box::new(rhs)))
 }
 
 fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
@@ -913,6 +1121,8 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
         if base.trim().eq_ignore_ascii_case("double") || cast_target(base).is_none() {
             return Err(format!("type \"{}[]\" does not exist", base.trim().to_ascii_lowercase()));
         }
+        // `bit[]` is `bit(1)[]`, as a bare `bit` is `bit(1)`.
+        let target = if base.trim().eq_ignore_ascii_case("bit") { "bit(1)[]" } else { target };
         // The tag: the element type's code, then the whole element value
         // when it holds a modifier (`'{1.234}'::numeric(5,2)[]` is {1.23},
         // `'{abcdef}'::varchar(3)[]` is {abc}); empty for text.
@@ -942,7 +1152,7 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // only tries an item as a comparison once it is not an expression.
     if let Some(open) = target.find('(') {
         let close = matching_paren(target, open)
-            .ok_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))?;
+            .ok_or_else(|| no_such_cast(target))?;
         let mut rest = target[close + 1..].trim();
         while let Some(r) = rest.strip_suffix("[]") {
             rest = r.trim_end();
@@ -952,8 +1162,7 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
             return Err(format!("cast to '{}' is not supported yet", target.trim()));
         }
     }
-    let db_type = cast_target(target)
-        .ok_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))?;
+    let db_type = cast_target(target).ok_or_else(|| no_such_cast(target))?;
     // `5::bit(8)` is 00000101, an integer's low bits; read as the text of a
     // bit string, `1::bit(8)` was `1`. A bare `bit` is one bit here.
     if db_type == DbType::BIT && matches!(static_type(&inner), DbType::I16 | DbType::I32 | DbType::I64) {
@@ -1029,8 +1238,8 @@ fn arith_of(l: Expr, lt: &mut Option<DbType>, op: ArithOp, r: Expr, text: &str) 
         return exact;
     }
     let made = fold_float_literal_into_decimal(Expr::Arith(Box::new(l), op, Box::new(r)));
-    if let (Some(t), Expr::Arith(_, _, r)) = (known, &made) {
-        *lt = Some(arith_type(t, op, static_type(r)));
+    if let (Some(t), Expr::Arith(l, _, r)) = (known, &made) {
+        *lt = Some(arith_type_of(l, t, op, r, static_type(r)));
     }
     Ok(made)
 }
@@ -1298,6 +1507,43 @@ pub(crate) fn case_block_end(text: &str) -> Option<usize> {
         .map(|(_, e, _)| *e)
 }
 
+/// `text` with each `CASE … END` that is part of a longer condition in
+/// parentheses, `(CASE … END) = 0`; `None` when there is none. A reader of a
+/// condition looks for its operator by words, and took an `IS`, a `BETWEEN`
+/// or a `LIKE` inside the block for the condition's own.
+pub(crate) fn case_blocks_in_parentheses(text: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
+        return None;
+    }
+    let nesting = Nesting::of(text);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut open = None;
+    for &(start, end, depth) in &nesting.keywords {
+        let word = &text[start..end];
+        if depth > 0 || !nesting.top_level(start) {
+            continue;
+        }
+        if word.eq_ignore_ascii_case("CASE") {
+            open = Some(start);
+        } else if word.eq_ignore_ascii_case("END")
+            && let Some(from) = open.take()
+            && !(text[..from].trim().is_empty() && text[end..].trim().is_empty())
+        {
+            out.push_str(&text[copied..from]);
+            out.push('(');
+            out.push_str(&text[from..end]);
+            out.push(')');
+            copied = end;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 /// Every function [`parse`] evaluates from arguments: the names its call
 /// dispatch matches on. A `WHERE` hands an operand calling one of them to this
 /// evaluator (`predicate_rewrite::lift_evaluated_operands`), as it does a
@@ -1308,7 +1554,7 @@ pub const FUNCTIONS: &[&str] = &[
     "COALESCE", "NULLIF", "LEAST", "GREATEST", "QUOTE_IDENT", "LOWER", "UPPER", "LENGTH", "CHAR_LENGTH",
     "CHARACTER_LENGTH", "OCTET_LENGTH", "DATE_TRUNC", "REPLACE", "ARRAY_LENGTH", "ARRAY_NDIMS",
     "UUID_EXTRACT_TIMESTAMP", "UUID_EXTRACT_VERSION", "ABS", "ROUND", "TRUNC", "__RDB_ROUND_KEPT", "__RDB_TRUNC_KEPT", "__RDB_BUCKET", "DATE_PART", "MOD", "BTRIM", "LTRIM", "RTRIM", "RPAD", "LPAD", "JSONB_TYPEOF",
-    "REGEXP_LIKE", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
+    "REGEXP_LIKE", "__RDB_REGEXP", "SIMILAR_TO_ESCAPE", "__CHECK_REGEXP_LIKE", "__CHECK_REGEXP_UNCERTAIN",
     "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY", "TS_MATCH_VQ",
     "TS_MATCH_TQ", "TS_MATCH_TT", "TS_RANK",
     "JSONB_EXTRACT_PATH", "JSONB_EXTRACT_PATH_TEXT", "JSON_EXTRACT_PATH", "JSON_EXTRACT_PATH_TEXT",
@@ -1393,13 +1639,32 @@ fn path_over_expression(text: &str) -> Option<(&str, (crate::core::jsonb::PathEx
         i += 1;
     };
     let base = text[..at].trim_end();
-    if base.is_empty() || !is_path_operand(base) {
+    // `doc['k'] ->> 0`: what is subscripted may be a bare column.
+    let subscripted = subscripts_cut(base);
+    if base.is_empty() || !(is_path_operand(base) || subscripted.is_some_and(|b| is_lone_column(b) || is_path_operand(b))) {
         return None;
     }
     let operator = ["#>>", "#>", "->>", "->"].into_iter().find(|op| text[at..].starts_with(op))?;
     // The steps read by the one path parser, over a stand-in column.
     let path = crate::core::jsonb::parse_path_expression_any(&format!("x{}", &text[at..]))?;
     Some((base, (path, operator)))
+}
+
+/// `text` without the `[…]` groups it ends in; `None` when there is none.
+fn subscripts_cut(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while rest.ends_with(']') {
+        let open = (1..rest.len())
+            .find(|&i| rest.as_bytes()[i] == b'[' && crate::core::sql_scan::matching_close(rest, i) == Some(rest.len() - 1))?;
+        rest = rest[..open].trim_end();
+    }
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// Whether `text` is a column's name, `doc`, `t.doc`, `"Doc"`.
+fn is_lone_column(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '"')
+        && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"'))
 }
 
 /// Whether `text` is an operand a path may follow without parentheses being
@@ -1505,6 +1770,19 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         return Err("syntax error at or near \"[\"".to_string());
     }
     let base = parse(base_text, schema)?;
+    // `doc['k'][0]`: the document at that path, as `doc #> '{k,0}'`.
+    if static_type(&base) == DbType::JSONB && !yields_json_text(&base) {
+        let mut keys = Vec::with_capacity(groups.len());
+        for g in groups {
+            let nesting = Nesting::of(g);
+            let gb = g.as_bytes();
+            if (0..gb.len()).any(|i| gb[i] == b':' && nesting.top_level(i) && gb.get(i + 1) != Some(&b':') && (i == 0 || gb[i - 1] != b':')) {
+                return Err("jsonb subscript does not support slices".to_string());
+            }
+            keys.push(parse(g, schema)?);
+        }
+        return Ok(Some(Expr::DynamicPath { base: Box::new(base), keys, as_text: false }));
+    }
     // `ARRAYOF(code)`: an array whose element type is known, as a catalogue
     // column (`pg_index.indoption`) or a described derived table's column
     // has it. Refused, `SELECT a.v[1] FROM (SELECT t.k AS v …) a` was
@@ -1521,34 +1799,43 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         })
     };
     if groups.iter().any(|g| colon_of(g).is_some()) {
-        if groups.len() > 1 {
-            return Err("slicing a multidimensional array is not supported yet".to_string());
+        // A NULL bound is a NULL slice; an omitted one is open.
+        let open = || Expr::Literal { bytes: crate::core::rql::pg_functions::OPEN_BOUND.to_vec(), db_type: DbType::STRING };
+        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(open()) } else { parse(t.trim(), schema) } };
+        let mut args = vec![base];
+        for inside in groups {
+            match colon_of(inside) {
+                Some(at) => {
+                    args.push(bound(&inside[..at])?);
+                    args.push(bound(&inside[at + 1..])?);
+                }
+                // Beside a slice, `[n]` is `[1:n]`.
+                None => {
+                    args.push(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                    args.push(parse(inside, schema)?);
+                }
+            }
         }
-        let inside = groups[0];
-        let at = colon_of(inside).expect("found");
-        let bound = |t: &str| -> Result<Expr, String> { if t.trim().is_empty() { Ok(Expr::Null) } else { parse(t.trim(), schema) } };
-        let (lo, hi) = (bound(&inside[..at])?, bound(&inside[at + 1..])?);
-        // A written NULL bound is a NULL slice; an omitted one is open.
-        let written_null = |t: &str| t.trim().eq_ignore_ascii_case("NULL");
-        if written_null(&inside[..at]) || written_null(&inside[at + 1..]) {
-            return Ok(Some(Expr::Null));
-        }
-        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), vec![base, lo, hi])));
+        return Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySlice), args)));
     }
     let tag = match subscript_element(&base) {
         Some(t) => vec![t.to_byte()],
         None => Vec::new(),
     };
+    // An element of a `timestamp[]` is a `timestamp` as any other expression
+    // of one is (`yields_timestamp`): `tss[1] + interval '1 day'`.
+    let stamp = tag.first() == Some(&DbType::TIMESTAMP.to_byte());
     let mut args = vec![base, Expr::Literal { bytes: tag, db_type: DbType::STRING }];
     for g in groups {
         args.push(parse(g, schema)?);
     }
-    Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args)))
+    let element = Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args);
+    Ok(Some(if stamp { Expr::Cast(Box::new(element), DbType::TIMESTAMP) } else { element }))
 }
 
 /// The type an element of the array `base` evaluates to is read back as:
-/// a typed array column's element type, or `ARRAY[…]`'s elements' shared
-/// one; `None` (text) for anything else, whose elements are text.
+/// a typed array column's element type, `ARRAY[…]`'s elements' shared
+/// one, or that of a call that keeps one; `None` (text) for anything else, whose elements are text.
 fn subscript_element(base: &Expr) -> Option<DbType> {
     use crate::core::rql::type_modifier::TextTypmod;
     match base {
@@ -1577,17 +1864,24 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
             {
                 return Some(DbType::TIMESTAMP);
             }
-            if types.all(|t| t == first) { crate::core::value_codec::element_read_type(&first) } else { None }
+            if !types.all(|t| t == first) {
+                return None;
+            }
+            // (The widest of the integers.)
+            let widest = if first == DbType::I64 { constructed_element(elements.iter()).map(DbType::from_byte) } else { None };
+            crate::core::value_codec::element_read_type(&widest.unwrap_or(first))
         }
-        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), _) => typed_array_element(base)
+        // A cast, arrays joined (`a || b`, as the arrays of a table's partitions
+        // are), a choice: described by that type, and so read as it.
+        _ => typed_array_element(base)
             .map(DbType::from_byte)
             .and_then(|t| crate::core::value_codec::element_read_type(&t)),
-        _ => None,
     }
 }
 
 /// The element type code of an array expression that keeps one: a typed
-/// array column, or a slice of one (`a[2:3]`). `None` for any other.
+/// array column, a slice of one (`a[2:3]`), a call or a choice over them.
+/// `None` for any other, a `text[]` among them.
 pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
     crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
@@ -1596,6 +1890,9 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::described_element(code),
             _ => None,
         },
+        Expr::Column(SchemaField { db_type: DbType::ARRAYOF(code), .. }) => {
+            crate::core::rql::type_modifier::described_element(u32::from(*code))
+        }
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArraySlice), args) => {
             args.first().and_then(typed_array_element)
         }
@@ -1605,8 +1902,96 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             }
             _ => None,
         },
-        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args) => constructed_element(args),
+        Expr::Call(TextFunc::Pg(func), args) => {
+            use crate::core::rql::pg_functions::PgFunc;
+            match func {
+                PgFunc::ArrayCtor => constructed_element(args.iter()),
+                PgFunc::ArrayRemove | PgFunc::ArrayReplace | PgFunc::TrimArray => args.first().and_then(typed_array_element),
+                PgFunc::ArrayAppend | PgFunc::ArrayPrepend | PgFunc::ArrayCat => joined_element(args.iter()),
+                PgFunc::ArrayFill => constructed_element(args.iter().take(1)),
+                func if crate::core::rql::pg_functions::yields_integers(*func) => Some(DbType::I32.to_byte()),
+                PgFunc::More(index) if crate::core::rql::pg_functions::more::name(*index) == "__RDB_CI_SPELL_ARRAY" => {
+                    args.first().and_then(typed_array_element)
+                }
+                _ => None,
+            }
+        }
+        Expr::Concat(lhs, rhs) if static_type(expr) == DbType::ARRAY => joined_element([&**lhs, &**rhs].into_iter()),
+        Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => shared_array_element(args.iter()),
+        Expr::NullIf(lhs, _) => typed_array_element(lhs),
+        Expr::Case { whens, otherwise } => {
+            shared_array_element(whens.iter().map(|(_, e)| e).chain(otherwise.iter().map(|b| b.as_ref())))
+        }
         _ => None,
+    }
+}
+
+/// The element type the arrays of `branches` have in common, a constant or a
+/// NULL taking the others' (`coalesce(a, '{}')`). `None` when they differ.
+fn shared_array_element<'a>(branches: impl Iterator<Item = &'a Expr>) -> Option<u8> {
+    let mut common = None;
+    for branch in branches.filter(|b| !matches!(b, Expr::Null | Expr::Literal { .. }) && !is_no_elements(b)) {
+        let element = typed_array_element(branch)?;
+        if common.is_some_and(|c| c != element) {
+            return None;
+        }
+        common = Some(element);
+    }
+    common
+}
+
+/// The type of an array expression with its elements', when both are certain:
+/// a column with no element type recorded holds text, as `ARRAY['a']` and a
+/// cast to `text[]` do. `None` for another call's, which may be described as
+/// a `text[]` for want of better, and for what is no array.
+fn certain_array(expr: &Expr) -> Option<DbType> {
+    use crate::core::rql::pg_functions::PgFunc;
+    if !matches!(static_type(expr), DbType::ARRAY | DbType::ARRAYOF(_)) || is_no_elements(expr) {
+        return None;
+    }
+    if let Some(code) = typed_array_element(expr) {
+        return Some(DbType::ARRAYOF(code));
+    }
+    let of_text = match expr {
+        Expr::Column(_) | Expr::Cast(_, DbType::ARRAY) => true,
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), args) => {
+            matches!(args.get(1), None | Some(Expr::Literal { .. }))
+        }
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCtor), args) => {
+            !args.is_empty() && args.iter().all(|a| !matches!(a, Expr::Null) && static_type(a) == DbType::STRING && !yields_json_text(a))
+        }
+        _ => false,
+    };
+    of_text.then(|| DbType::ARRAYOF(DbType::STRING.to_byte()))
+}
+
+/// Whether `expr` is `'{}'::text[]`, what `ARRAY(SELECT …)` gives for no rows
+/// (`sql_scan::array_subqueries`): an array of whatever is beside it.
+fn is_no_elements(expr: &Expr) -> bool {
+    use crate::core::rql::pg_functions::PgFunc;
+    match expr {
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), args) => {
+            matches!(args.first(), Some(Expr::Literal { bytes, .. }) if &bytes[..] == b"{}") && typed_array_element(expr).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// The element type of two arrays, or an array and an element, joined:
+/// `a || 5`, `array_append(a, 5)`. A constant's text takes the other's.
+fn joined_element<'a>(sides: impl Iterator<Item = &'a Expr>) -> Option<u8> {
+    let mut typed = sides.filter(|s| !matches!(s, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. }));
+    let (first, second) = (typed.next()?, typed.next());
+    let Some(second) = second else { return typed_array_element(first) };
+    // Of one type: any an array column has, not only those told below.
+    let element = |e: &Expr| match static_type(e) {
+        DbType::ARRAY | DbType::ARRAYOF(_) => typed_array_element(e),
+        DbType::DATETIME if yields_timestamp(e) => Some(DbType::TIMESTAMP.to_byte()),
+        ty => Some(ty.to_byte()),
+    };
+    match (element(first)?, element(second)?) {
+        (a, b) if a == b => Some(a),
+        _ => constructed_element([first, second].into_iter()),
     }
 }
 
@@ -1614,11 +1999,11 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
 /// widest of a mix of numbers (a float over any integer or numeric), and an
 /// inner array's own. `None` for text, which `text[]` already is, and for a mix
 /// this cannot name: described as `text[]`, as every one was.
-fn constructed_element(args: &[Expr]) -> Option<u8> {
+fn constructed_element<'a>(args: impl Iterator<Item = &'a Expr>) -> Option<u8> {
     let mut common: Option<DbType> = None;
-    for arg in args.iter().filter(|a| !matches!(a, Expr::Null)) {
+    for arg in args.filter(|a| !matches!(a, Expr::Null)) {
         let ty = match static_type(arg) {
-            DbType::ARRAY => DbType::from_byte(typed_array_element(arg)?),
+            DbType::ARRAY | DbType::ARRAYOF(_) => DbType::from_byte(typed_array_element(arg)?),
             ty @ (DbType::I16
             | DbType::I32
             | DbType::I64
@@ -1627,7 +2012,17 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
             | DbType::DECIMAL
             | DbType::BOOL
             | DbType::UUID
-            | DbType::DATE) => ty,
+            | DbType::JSONB
+            | DbType::JSONTEXT
+            | DbType::DATE
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::INET
+            | DbType::MACADDR
+            | DbType::MACADDR8
+            | DbType::RECORD) => ty,
+            DbType::DATETIME if yields_timestamp(arg) => DbType::TIMESTAMP,
             _ => return None,
         };
         let rank = |t: &DbType| match t {
@@ -1647,6 +2042,83 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
         });
     }
     common.map(|t| t.to_byte())
+}
+
+/// `ARRAY[args…]`. An untyped constant among typed elements takes their type
+/// (`ARRAY[tm, '10:15']` holds 10:15:00), a date beside timestamps is one, and
+/// an array of times, addresses, intervals, bit strings, documents or
+/// timestamps is held as an array of that type, as a cast to it is.
+fn array_constructor(mut args: Vec<Expr>) -> Expr {
+    use crate::core::rql::pg_functions::PgFunc;
+    let untyped = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
+    let plain = |args: Vec<Expr>| Expr::Call(TextFunc::Pg(PgFunc::ArrayCtor), args);
+    // A `json` travels as its text: its value does not say what it is.
+    let mut typed = args.iter().filter(|a| !matches!(a, Expr::Null)).peekable();
+    if typed.peek().is_some() && typed.all(yields_json_text) {
+        let tag = Expr::Literal { bytes: vec![DbType::JSONTEXT.to_byte()], db_type: DbType::STRING };
+        return Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), vec![plain(args), tag]);
+    }
+    // `date`, `timestamp`, `timestamptz`: the later takes the earlier in.
+    let stamp = |t: &DbType| match t {
+        DbType::DATE => 1,
+        DbType::TIMESTAMP => 2,
+        DbType::DATETIME => 3,
+        _ => 0,
+    };
+    let own_type = |e: &Expr| match static_type(e) {
+        _ if matches!(e, Expr::Scalar(crate::core::rql::aggregate::ScalarFunc::CurrentDate)) => DbType::DATE,
+        DbType::DATETIME if yields_timestamp(e) => DbType::TIMESTAMP,
+        t => t,
+    };
+    let mut common: Option<DbType> = None;
+    let (mut constants, mut mixed) = (false, false);
+    for arg in &args {
+        if matches!(arg, Expr::Null) {
+            continue;
+        }
+        if untyped(arg) {
+            constants = true;
+            continue;
+        }
+        let ty = own_type(arg);
+        common = Some(match common {
+            None => ty,
+            Some(have) if have == ty => have,
+            Some(have) if stamp(&have) > 0 && stamp(&ty) > 0 => {
+                mixed = true;
+                if stamp(&have) > stamp(&ty) { have } else { ty }
+            }
+            // Numbers of two types, and what this cannot name.
+            Some(_) => return plain(args),
+        });
+    }
+    let Some(ty) = common else { return plain(args) };
+    let held = match ty {
+        DbType::TIME
+        | DbType::TIMETZ
+        | DbType::INTERVAL
+        | DbType::INET
+        | DbType::BIT
+        | DbType::VARBIT
+        | DbType::BYTEA
+        | DbType::JSONB
+        | DbType::TIMESTAMP
+        | DbType::DATETIME => true,
+        DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::UUID | DbType::DATE => false,
+        _ => return plain(args),
+    };
+    if constants || mixed {
+        for arg in args.iter_mut() {
+            if untyped(arg) || (mixed && !matches!(arg, Expr::Null) && own_type(arg) != ty) {
+                *arg = Expr::Cast(Box::new(std::mem::replace(arg, Expr::Null)), ty.clone());
+            }
+        }
+    }
+    if !held {
+        return plain(args);
+    }
+    let tag = Expr::Literal { bytes: vec![ty.to_byte()], db_type: DbType::STRING };
+    Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), vec![plain(args), tag])
 }
 
 /// The inside of `ARRAY[…]` when `text` is exactly one, else `None`.
@@ -1745,7 +2217,9 @@ pub(crate) fn is_predicate(text: &str) -> bool {
                 }
                 let start_ok = i == 0 || !operator_byte(bytes[i - 1]);
                 let op = &text[i..end];
-                if start_ok && i > 0 && matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*") {
+                // After another operator a `~` turns the bits round: `6 & ~4`.
+                let prefix = op == "~" && text[..i].trim_end().bytes().next_back().is_some_and(operator_byte);
+                if start_ok && !prefix && i > 0 && matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*") {
                     return true;
                 }
                 i = end;
@@ -1851,7 +2325,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             return Err("ARRAY[[…]] is not supported yet; write the inner arrays as ARRAY[…]".to_string());
         }
         let args = elements.iter().map(|e| parse(e, schema)).collect::<Result<Vec<_>, _>>()?;
-        return Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args));
+        return Ok(array_constructor(args));
     }
 
     // Many operators of one kind in a row are split at once: each step below
@@ -1880,11 +2354,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         if rhs.is_empty() {
             return Err(format!("'{op}' has no right operand"));
         }
+        let (mut lhs, mut rhs) = (parse(lhs, schema)?, parse(rhs, schema)?);
+        if matches!(op, "@>" | "<@" | "&&") {
+            crate::core::rql::collated::arrays_on_keys(&mut lhs, &mut rhs, schema)?;
+        }
         return Ok(Expr::Call(
             TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::StructOp),
             vec![
-                parse(lhs, schema)?,
-                parse(rhs, schema)?,
+                lhs,
+                rhs,
                 Expr::Literal { bytes: op.as_bytes().to_vec(), db_type: DbType::STRING },
             ],
         ));
@@ -1920,6 +2398,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 t @ (DbType::I16 | DbType::I32 | DbType::I64 | DbType::BIT | DbType::VARBIT) => t,
                 // `'[1,2)' << r`, left of a range.
                 t if crate::core::rql::pg_functions::is_range(&t) => t,
+                // `ip << '10.0.0.0/8'`, contained by a network, and `ip &
+                // '255.0.0.0'`.
+                DbType::INET | DbType::CIDR => DbType::INET,
                 _ => return,
             };
             *literal = Expr::Cast(Box::new(std::mem::replace(literal, Expr::Null)), target);
@@ -1965,7 +2446,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 let lhs = text[..concat_at].trim();
                 let rhs = text[concat_at + 2..].trim();
                 if !lhs.is_empty() && !rhs.is_empty() {
-                    return Ok(Expr::Concat(Box::new(parse(lhs, schema)?), Box::new(parse(rhs, schema)?)));
+                    return joined(parse(lhs, schema)?, parse(rhs, schema)?);
                 }
             }
         }
@@ -2039,10 +2520,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         let lhs = text[..at].trim();
         let rhs = text[at + 2..].trim();
         if !lhs.is_empty() && !rhs.is_empty() {
-            return Ok(Expr::Concat(
-                Box::new(parse(lhs, schema)?),
-                Box::new(parse(rhs, schema)?),
-            ));
+            return joined(parse(lhs, schema)?, parse(rhs, schema)?);
         }
     }
 
@@ -2494,13 +2972,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             let args: Vec<Expr> = if args_text.trim().is_empty() {
                 Vec::new()
             } else {
-                // A comparison is the boolean it yields, as a CASE arm's is
-                // (`json_build_object('big', n > 300)`): read so only where
-                // it is no expression.
+                // A condition is the boolean it yields, as a CASE arm's is
+                // (`json_build_object('big', n > 300)`, `coalesce(n IN (1,
+                // 2), false)`): read so only where it is no expression.
                 split_args(args_text)
                     .iter()
                     .map(|a| {
-                        parse(a, schema).or_else(|e| if top_level_comparison(a.trim()) { arm_value(a, schema) } else { Err(e) })
+                        parse(a, schema).or_else(|e| if top_level_comparison(a.trim()) || is_predicate(a) { arm_value(a, schema) } else { Err(e) })
                     })
                     .collect::<Result<_, _>>()?
             };
@@ -2544,6 +3022,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
+                "__RDB_SHOWN" if args.len() == 1 => {
+                    let value = args.remove(0);
+                    Ok(match bpchar_width(&value) {
+                        Some(_) => Expr::TypmodCast { value: Box::new(with_blanks(&value)), typmod: CastTypmod::Shown },
+                        None => value,
+                    })
+                }
                 "COALESCE" => {
                     if args.is_empty() {
                         return Err("COALESCE needs at least one argument".to_string());
@@ -2563,17 +3048,24 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     {
                         return Err(refusal);
                     }
+                    if let Some(by_key) = crate::core::rql::collated::null_if(&args[0], &args[1], schema)? {
+                        return Ok(by_key);
+                    }
                     let mut it = args.into_iter();
-                    Ok(Expr::NullIf(
-                        Box::new(it.next().expect("checked")),
-                        Box::new(it.next().expect("checked")),
-                    ))
+                    let (value, other) = (it.next().expect("checked"), it.next().expect("checked"));
+                    if yields_bpchar(&value) != yields_bpchar(&other) {
+                        return Ok(null_if_padded(value, other));
+                    }
+                    Ok(Expr::NullIf(Box::new(value), Box::new(other)))
                 }
                 "LEAST" => {
                     if args.is_empty() {
                         return Err("LEAST needs at least one argument".to_string());
                     }
                     check_branch_types("LEAST", args.iter())?;
+                    if let Some(by_key) = crate::core::rql::collated::extreme(&args, false, schema)? {
+                        return Ok(by_key);
+                    }
                     blank_pad_text_branches(args.iter_mut());
                     Ok(Expr::Least(args))
                 }
@@ -2582,6 +3074,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Err("GREATEST needs at least one argument".to_string());
                     }
                     check_branch_types("GREATEST", args.iter())?;
+                    if let Some(by_key) = crate::core::rql::collated::extreme(&args, true, schema)? {
+                        return Ok(by_key);
+                    }
                     blank_pad_text_branches(args.iter_mut());
                     Ok(Expr::Greatest(args))
                 }
@@ -2650,6 +3145,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     } else {
                         TextFunc::Length
                     };
+                    // Of a `character` with no length of its own, the blanks
+                    // of the value it is.
+                    if func == TextFunc::OctetLength && bpchar_width(&args[0]) == Some(0) {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     Ok(Expr::Call(func, args))
                 }
                 "CURRENT_SCHEMA" => {
@@ -2659,6 +3159,30 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     Ok(Expr::Call(TextFunc::CurrentSchema, Vec::new()))
                 }
                 "DATE_TRUNC" => {
+                    let mut args = args;
+                    if let [_, at, _] = args.as_slice() {
+                        // On the wall clock of a zone: of an instant, which a
+                        // timestamp and a date are cast to.
+                        let source = static_type(at);
+                        if matches!(source, DbType::TIMETZ | DbType::TIME | DbType::INTERVAL)
+                            || (integer_typed(at) && certain_type(at))
+                        {
+                            return Err(format!(
+                                "function date_trunc(unknown, {}, unknown) does not exist",
+                                match source {
+                                    DbType::TIMETZ => "time with time zone",
+                                    ref other => crate::core::value_codec::pg_input_type_name(other),
+                                }
+                            ));
+                        }
+                        if source == DbType::DATE || source == DbType::STRING || yields_timestamp(at) {
+                            args[1] = cast_to(args[1].clone(), "timestamptz")?;
+                        }
+                        return match crate::core::rql::pg_functions::lookup("__RDB_DATE_TRUNC_ZONE", 3) {
+                            Some(found) => Ok(Expr::Call(TextFunc::Pg(found?), args)),
+                            None => Err("date_trunc takes a unit and a timestamp".to_string()),
+                        };
+                    }
                     if args.len() != 2 {
                         return Err("date_trunc takes a unit and a timestamp".to_string());
                     }
@@ -2695,6 +3219,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if args.len() != 3 {
                         return Err("replace takes three arguments".to_string());
                     }
+                    let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                     Ok(Expr::Call(TextFunc::Replace, args))
                 }
                 // Full-text search. The configuration argument is required
@@ -2921,12 +3446,17 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::JsonbTypeof, args))
                 }
-                "REGEXP_LIKE" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
+                "REGEXP_LIKE" | "__RDB_REGEXP" | "__CHECK_REGEXP_LIKE" | "__CHECK_REGEXP_UNCERTAIN" => {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
+                    let operator = upper_name == "__RDB_REGEXP";
+                    let mut args = crate::core::rql::collated::searched(if operator { "REGEXP_LIKE" } else { &upper_name }, args, schema)?;
+                    if operator && bpchar_width(&args[0]).is_some() && !crate::core::statement_clock::front_end() {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     let func = match upper_name.as_str() {
-                        "REGEXP_LIKE" => TextFunc::RegexpLike,
+                        "REGEXP_LIKE" | "__RDB_REGEXP" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
                         _ => TextFunc::CheckRegexpUncertain,
                     };
@@ -2957,6 +3487,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         Ok(Expr::Arith(Box::new(a), ArithOp::Rem, Box::new(b)))
                     }
                 }
+                // The name of an enum or a domain, which the engine's types
+                // do not say (`rql::output_types`).
+                "PG_TYPEOF" if matches!(args.as_slice(), [_, Expr::Literal { bytes, .. }] if bytes.starts_with(crate::core::rql::output_types::NAMED.as_bytes())) => {
+                    let Some(Expr::Literal { bytes, .. }) = args.last() else { return Err("pg_typeof takes one argument".to_string()) };
+                    Ok(Expr::Literal { bytes: bytes[crate::core::rql::output_types::NAMED.len()..].to_vec(), db_type: DbType::STRING })
+                }
                 // `pg_typeof(x)`: the type `x` is, as PostgreSQL names it.
                 "PG_TYPEOF" if args.len() == 1 => {
                     let name = match static_type(&args[0]) {
@@ -2967,16 +3503,38 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         // PostgreSQL's full names, as `format_type` gives them.
                         DbType::TIME => "time without time zone",
                         DbType::TIMETZ => "time with time zone",
-                        DbType::STRING => "text",
-                        DbType::ARRAY => "text[]",
+                        DbType::STRING => declared_text_name(&args[0]),
+                        DbType::ARRAY => {
+                            let element = match typed_array_element(&args[0]).map(DbType::from_byte) {
+                                None => "text",
+                                Some(DbType::DATETIME) => "timestamp with time zone",
+                                Some(DbType::TIMESTAMP) => "timestamp without time zone",
+                                Some(DbType::TIME) => "time without time zone",
+                                Some(DbType::TIMETZ) => "time with time zone",
+                                Some(DbType::JSONB) => "jsonb",
+                                Some(other) => crate::core::value_codec::pg_input_type_name(&other),
+                            };
+                            return Ok(Expr::Literal { bytes: format!("{element}[]").into_bytes(), db_type: DbType::STRING });
+                        }
                         DbType::JSONB => "jsonb",
                         DbType::NULL => "unknown",
                         other => crate::core::value_codec::pg_input_type_name(&other),
                     };
                     Ok(Expr::Literal { bytes: name.as_bytes().to_vec(), db_type: DbType::STRING })
                 }
+                // `array_cat(a, '{9}')`: the constant is an array of the
+                // other's type, and two of them are arrays of text.
+                "ARRAY_CAT" if args.len() == 2 && args.iter().any(is_text_constant) => {
+                    let mut it = args.into_iter();
+                    let (a, b) = (it.next().expect("checked"), it.next().expect("checked"));
+                    let of = [&a, &b].into_iter().find_map(typed_array_element);
+                    let args = vec![array_constant(a, of)?, array_constant(b, of)?];
+                    Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCat), args))
+                }
+                "__RDB_MATCHES" if args.len() == 3 => matches_over_array(args, schema),
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
+                        let args = crate::core::rql::collated::searched(&upper_name, args, schema)?;
                         return Ok(Expr::Call(TextFunc::Pg(found?), args));
                     }
                     if let Some((func, _)) = crate::core::rql::aggregate::ScalarFunc::parse(name) {
@@ -3124,12 +3682,13 @@ fn keyword_constant(text: &str) -> Option<Expr> {
 }
 
 /// `CASE WHEN <cond> THEN <expr> [WHEN …] [ELSE <expr>] END`
-/// A CASE arm's value: a comparison there is the boolean it yields
-/// (Directus's schema reader: `THEN pg_get_serial_sequence(…) != ''`), read
-/// as the CASE it means; anything else, an expression.
+/// A CASE arm's value: a condition there (`n > 1`, `n IN (1, 2)`, `a IS
+/// NULL`) is the boolean it yields (Directus's schema reader: `THEN
+/// pg_get_serial_sequence(…) != ''`), read as the CASE it means; anything
+/// else, an expression.
 fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let t = text.trim();
-    if top_level_comparison(t) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
+    if (top_level_comparison(t) || is_predicate(t)) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
         return parse(&format!("CASE WHEN {t} THEN TRUE WHEN NOT ({t}) THEN FALSE END"), schema);
     }
     parse(text, schema)
@@ -3212,13 +3771,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     numeric_literals(
         &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
     );
-    check_branch_types(
-        "CASE",
-        whens
-            .iter()
-            .map(|(_, e)| e)
-            .chain(otherwise.iter().map(|b| b.as_ref())),
-    )?;
+    check_branch_types("CASE", otherwise.iter().map(|b| b.as_ref()).chain(whens.iter().map(|(_, e)| e)))?;
     // The `ELSE` first: PostgreSQL resolves a `CASE`'s type with its default
     // result ahead of the `THEN`s, so `CASE … THEN a ELSE t END` is text.
     blank_pad_text_branches(otherwise.iter_mut().map(|b| b.as_mut()).chain(whens.iter_mut().map(|(_, e)| e)));
@@ -3252,7 +3805,7 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     // WHERE lowers them; the condition grammar reads no `~`.
     let lowered;
     let text = if text.contains('~') {
-        lowered = crate::core::rql::check::lower_regex_operators(text, "regexp_like");
+        lowered = crate::core::rql::check::lower_regex_operators(text, crate::core::rql::check::REGEXP_OPERATOR);
         lowered.as_str()
     } else {
         text
@@ -3264,6 +3817,9 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
                 return parse_cond(&text[1..close], schema);
             }
         }
+    }
+    if let Some(bracketed) = case_blocks_in_parentheses(text) {
+        return parse_cond(&bracketed, schema);
     }
     if let Some(parts) = split_on_keyword(text, "OR") {
         let mut out = Vec::with_capacity(parts.len());
@@ -3413,8 +3969,13 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 }
             }
             let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                parts.push(Cond::Cmp(parse_condition(&format!("{} = {}", left, item.trim()), schema)?));
+            let texts = listed_texts(&left, &items, schema);
+            for (item, text) in items.iter().zip(texts) {
+                let compared = match text {
+                    Some(text) => format!("{} = ({})::{text}", left, item.trim()),
+                    None => format!("{} = {}", left, item.trim()),
+                };
+                parts.push(Cond::Cmp(parse_condition(&compared, schema)?));
             }
             let any = if parts.len() == 1 { parts.pop().expect("one") } else { Cond::Or(parts) };
             return Ok(Some(wrap(any, negated)));
@@ -3518,6 +4079,8 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         return Ok(None);
     }
     let inner = arg[1..close].trim();
+    // What each element is cast to, where the comparison would not read it so.
+    let mut element_type: Option<String> = None;
     let elements: Vec<String> = if inner.len() > 5 && inner.as_bytes()[..5].eq_ignore_ascii_case(b"ARRAY") && inner[5..].trim_start().starts_with('[') {
         let list = inner[5..].trim_start();
         if !list.ends_with(']') {
@@ -3527,7 +4090,9 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         if body.trim().is_empty() {
             Vec::new()
         } else {
-            split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect()
+            let elements: Vec<String> = split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect();
+            element_type = elements_text(left, &elements, schema).map(str::to_string);
+            elements
         }
     } else if inner.starts_with('\'') {
         // Its array cast says what the elements are read as beside the left
@@ -3535,6 +4100,16 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         let end = crate::core::sql_scan::quoted_end(inner.as_bytes(), 0, b'\'');
         let cast = inner[end..].trim();
         let literal = if cast.starts_with("::") && cast.ends_with("[]") { &inner[..end] } else { inner };
+        // Of a string type: a `character(n)` beside a `character varying` is
+        // compared without either's blanks, a `text` with its own.
+        let named = cast.strip_prefix("::").and_then(|c| c.strip_suffix("[]")).map(str::trim).unwrap_or("");
+        element_type = match crate::core::rql::type_modifier::parse_text_typmod(named) {
+            Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))) => Some(named.to_string()),
+            _ if named.eq_ignore_ascii_case("text") && parse(left, schema).is_ok_and(|e| yields_bpchar(&e)) => {
+                Some("text".to_string())
+            }
+            _ => None,
+        };
         match crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal) {
             Some(elements) => elements,
             None => return Ok(None),
@@ -3543,11 +4118,13 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         // An array the row computes (`5 = ANY(tags)`): compared element by
         // element as each row is read (`PgFunc::QuantifiedCmp`). Refused as
         // "unsupported keyword 'ANY'" before.
-        let array = parse(inner, schema)?;
+        let mut array = parse(inner, schema)?;
         if static_type(&array) != DbType::ARRAY {
             return Ok(None);
         }
-        return Ok(Some(compared_with_array(parse(left, schema)?, op, array, kw == "ALL")));
+        let mut left = parse(left, schema)?;
+        crate::core::rql::collated::on_keys_of_array(&mut left, &mut array, schema)?;
+        return Ok(Some(compared_with_array(left, op, array, kw == "ALL")));
     };
     let any = kw != "ALL";
     if elements.is_empty() {
@@ -3561,7 +4138,11 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
     }
     let mut parts = Vec::with_capacity(elements.len());
     for element in &elements {
-        parts.push(Cond::Cmp(parse_condition(&format!("({left}) {op} ({element})"), schema)?));
+        let compared = match &element_type {
+            Some(ty) => format!("({left}) {op} (({element})::{ty})"),
+            None => format!("({left}) {op} ({element})"),
+        };
+        parts.push(Cond::Cmp(parse_condition(&compared, schema)?));
     }
     Ok(Some(if any { Cond::Or(parts) } else { Cond::And(parts) }))
 }
@@ -3777,7 +4358,16 @@ fn similar_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>,
     if let Some(escape) = escape {
         args.push(parse(escape, schema)?);
     }
-    let left = parse(left, schema)?;
+    let mut left = parse(left, schema)?;
+    if crate::core::rql::collated::strength_of(&left, schema).is_some() {
+        // A constant pattern is matched as LIKE matches one, both sides on
+        // their keys, as in a WHERE; one with an escape in it may mean
+        // another thing in lower case.
+        if !matches!(&args[0], Expr::Literal { bytes, db_type: DbType::STRING } if !bytes.contains(&b'\\')) {
+            return Err("nondeterministic collations are not supported for regular expressions".to_string());
+        }
+        crate::core::rql::collated::on_keys(&mut left, &mut args[0], schema)?;
+    }
     let call = Expr::Call(TextFunc::RegexpLike, vec![left, Expr::Call(TextFunc::SimilarToEscape, args)]);
     let cond = Cond::Cmp(Condition {
         left: Box::new(call),
@@ -3866,6 +4456,9 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
             if func == TextFunc::ILike { "~~*" } else { "~~" }
         ));
     }
+    // A `character(n)` is matched with its blanks, as a `WHERE` does.
+    let mut left = if bpchar_width(&left).is_some() { with_blanks(&left) } else { left };
+    crate::core::rql::collated::on_keys(&mut left, &mut pattern, schema)?;
     let call = Expr::Call(func, vec![left, pattern]);
     let cond = Cond::Cmp(Condition {
         left: Box::new(call),
@@ -3874,6 +4467,55 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
         wide: Default::default(),
     });
     Ok(Some(if negated { Cond::Not(Box::new(cond)) } else { cond }))
+}
+
+/// `__rdb_matches(value, array, operator)`, which `pattern_arrays` writes for
+/// `value LIKE ANY (array)` and its kin: the types PostgreSQL has a match for,
+/// and the value with the blanks of its `character(n)`.
+fn matches_over_array(mut args: Vec<Expr>, schema: &[SchemaField]) -> Result<Expr, String> {
+    let tag = match &args[2] {
+        Expr::Literal { bytes, db_type: DbType::STRING } => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::new(),
+    };
+    let sign = match tag.rsplit_once(' ').map_or("", |(sign, _)| sign) {
+        "LIKE" => "~~",
+        "ILIKE" => "~~*",
+        "NOT LIKE" => "!~~",
+        "NOT ILIKE" => "!~~*",
+        sign => sign,
+    };
+    if is_text_constant(&args[1]) {
+        let array = std::mem::replace(&mut args[1], Expr::Null);
+        args[1] = array_constant(array, None)?;
+    }
+    if !matches!(args[1], Expr::Null) && static_type(&args[1]) != DbType::ARRAY {
+        return Err("op ANY/ALL (array) requires array on right side".to_string());
+    }
+    let text = |e: &Expr| {
+        matches!(e, Expr::Null)
+            || !yields_json_text(e) && matches!(static_type(e), DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::NULL)
+    };
+    let element = typed_array_element(&args[1])
+        .map(DbType::from_byte)
+        .filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)));
+    if !text(&args[0]) || element.is_some() {
+        let element = element.map_or("text", |t| crate::core::value_codec::pg_input_type_name(&t));
+        return Err(format!("operator does not exist: {} {sign} {element}", pg_operand_type_name(&args[0])));
+    }
+    // As the operators over one pattern: `LIKE` by the collation's keys, the
+    // others not at all.
+    if sign.ends_with("~~") {
+        let (value, array) = args.split_at_mut(1);
+        crate::core::rql::collated::on_keys_of_array(&mut value[0], &mut array[0], schema)?;
+    } else if crate::core::rql::collated::strength_of(&args[0], schema).is_some() {
+        let of = if sign.contains("~~") { "ILIKE" } else { "regular expressions" };
+        return Err(format!("nondeterministic collations are not supported for {of}"));
+    }
+    if bpchar_width(&args[0]).is_some() {
+        args[0] = with_blanks(&args[0]);
+    }
+    let func = crate::core::rql::pg_functions::lookup("__RDB_MATCHES", 3).expect("a known function")?;
+    Ok(Expr::Call(TextFunc::Pg(func), args))
 }
 
 /// `a IS [NOT] DISTINCT FROM b`: the comparison that treats two NULLs as
@@ -4039,6 +4681,9 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
     use crate::core::rql::join::find_keyword;
 
     let text = text.trim();
+    if let Some(bracketed) = case_blocks_in_parentheses(text) {
+        return parse_condition(&bracketed, schema);
+    }
     if let Some(at) = find_keyword(text, "IS", 0) {
         let tail = text[at + 2..].trim().to_ascii_uppercase();
         // `a = 1 AND b IS NULL` is two conditions (`parse_cond`): the test is
@@ -4123,6 +4768,8 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
             marked_instant(&mut right);
             local_timestamp_literal(&left, &mut right);
             local_timestamp_literal(&right, &mut left);
+            // Text of a case-insensitive column compares by its key.
+            crate::core::rql::collated::on_keys(&mut left, &mut right, schema)?;
             return Ok(Condition {
                 left,
                 cmp,
@@ -4210,6 +4857,7 @@ pub(crate) fn is_input_error(message: &str) -> bool {
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
         || message.starts_with("date/time field value out of range")
+        || message.starts_with("interval field value out of range")
 }
 
 /// Why the quoted literal `bytes` is no value of `target`, a date, a time, a
@@ -4227,6 +4875,7 @@ fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let readable = match target {
         DbType::JSONB => crate::core::jsonb::encode_text(&text).is_ok(),
+        DbType::JSONTEXT => crate::core::value_codec::check_json_text(&text).is_ok(),
         DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::DATETIME | DbType::TIMESTAMP | DbType::INTERVAL | DbType::UUID => {
             crate::core::value_codec::encode_literal(target, text.trim_matches('\'')).is_some()
         }
@@ -4246,10 +4895,8 @@ fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
 
 /// `infinity` and `-infinity` among the branches of a `CASE`, `COALESCE`,
 /// `NULLIF`, `GREATEST` or `LEAST` over dates or timestamps, as the values
-/// they are. No reader takes them, no column storing one, and as text
-/// `coalesce(d, 'infinity')` showed the day its first bytes spell. The
-/// result is only shown or compared: an assignment refuses it
-/// ([`from_engine_scale`]).
+/// they are: as text `coalesce(d, 'infinity')` showed the day its first bytes
+/// spell.
 fn infinite_literals(branches: &mut [&mut Expr]) {
     let typed = branches.iter().map(|e| static_type(e));
     let Some(target) = typed.filter(|t| matches!(t, DbType::DATE | DbType::DATETIME)).max_by_key(|t| *t == DbType::DATETIME) else {
@@ -4405,29 +5052,17 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             }
         }
         DbType::BOOL => {
-            let lower = t.to_ascii_lowercase();
-            // PostgreSQL's `boolin`: a prefix of true/yes/false/no, on, off
-            // (or `of`), 1 or 0, any case; a lone `o` is ambiguous.
-            let prefix = |word: &str| !lower.is_empty() && word.starts_with(lower.as_str());
-            let truthy = lower == "1" || lower == "on" || prefix("true") || prefix("yes");
-            let falsy = lower == "0" || (lower.len() >= 2 && prefix("off")) || prefix("false") || prefix("no");
-            match (truthy, falsy) {
-                (true, false) => Expr::Literal { bytes: vec![1], db_type: DbType::BOOL },
-                (false, true) => Expr::Literal { bytes: vec![0], db_type: DbType::BOOL },
-                _ => return Err(refuse()),
-            }
+            let value = crate::core::value_codec::parse_bool(t).ok_or_else(refuse)?;
+            Expr::Literal { bytes: vec![u8::from(value)], db_type: DbType::BOOL }
         }
         // Read when it is compared; here only refused when it cannot be.
-        // An infinity is the end of a date's or a timestamp's range; an
-        // interval has none here, and is compared with it as before.
+        // An infinity is the end of a date's or a timestamp's range.
         _ => match crate::core::date_input::infinite(&target, t) {
             Some(value) => Expr::Literal { bytes: value, db_type: target.clone() },
             None => {
-                let infinite = target == DbType::INTERVAL
-                    && matches!(t.trim_start_matches(['-', '+']).to_ascii_lowercase().as_str(), "infinity" | "inf");
                 return match unreadable_literal(&literal_target(other), bytes) {
-                    Some(refusal) if !infinite => Err(refusal),
-                    _ => Ok(()),
+                    Some(refusal) => Err(refusal),
+                    None => Ok(()),
                 };
             }
         },
@@ -4546,8 +5181,8 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
         Expr::Arith(lhs, op, rhs) => {
             let (l, r) = (static_type(lhs), static_type(rhs));
             match (l, r) {
-                (DbType::DATETIME, DbType::INTERVAL) => yields_timestamp(lhs),
-                (DbType::INTERVAL, DbType::DATETIME) if matches!(op, ArithOp::Add) => yields_timestamp(rhs),
+                (DbType::DATETIME, DbType::INTERVAL | DbType::TIME) => yields_timestamp(lhs),
+                (DbType::INTERVAL | DbType::TIME, DbType::DATETIME) if matches!(op, ArithOp::Add) => yields_timestamp(rhs),
                 // `date + interval`, `date + time`: a `timestamp`.
                 (DbType::DATE, DbType::INTERVAL | DbType::TIME) | (DbType::INTERVAL | DbType::TIME, DbType::DATE) => true,
                 _ => false,
@@ -4606,6 +5241,44 @@ fn zoned_timestamp_text(value: Value) -> Value {
     }
 }
 
+/// The values a record is made of, each as the type its field is said to have:
+/// a value alone does not say which kind of timestamp it is, a `character(n)`
+/// value is stored without its blanks, and `1 + 1` is worked out as a `bigint`.
+/// A NULL's type goes with its field's name (`records::make`).
+fn as_record_fields(args: &[Expr], values: &mut [Value]) {
+    let number = |t: &DbType| matches!(t, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64);
+    for (args, values) in args.chunks_exact(2).zip(values.chunks_exact_mut(2)) {
+        let ([_, arg], [name, value]) = (args, values) else { continue };
+        let Value::Data { bytes, db_type } = &mut *value else {
+            if let Value::Data { db_type, .. } = name {
+                *db_type = if yields_json_text(arg) { DbType::JSONTEXT } else { static_type(arg) };
+            }
+            continue;
+        };
+        match db_type {
+            DbType::DATETIME if crate::core::rql::zoned::is_wall(arg) => *db_type = DbType::TIMESTAMP,
+            DbType::STRING => {
+                if let Some(n) = bpchar_width(arg)
+                    && !crate::core::statement_clock::front_end()
+                    && let Ok(text) = std::str::from_utf8(bytes)
+                {
+                    let padded = crate::core::rql::type_modifier::pad_to(text, n).into_owned();
+                    *bytes = padded.into_bytes();
+                    *db_type = DbType::BPCHAR(0);
+                }
+            }
+            held if number(held) && !matches!(arg, Expr::Column(_) | Expr::Literal { .. }) => {
+                let said = static_type(arg);
+                if said != *held && number(&said) {
+                    let taken = std::mem::replace(value, Value::Null);
+                    *value = coerce_to(taken, &said);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Each `timestamptz` a JSON builder is given, as the JSON it is there: with
 /// its offset (`"2026-01-02T03:04:05+00:00"`), which its value alone, stored
 /// as a `timestamp`'s is, cannot tell the function to write. Not the keys of
@@ -4613,6 +5286,14 @@ fn zoned_timestamp_text(value: Value) -> Value {
 /// its padding, which it is stored without.
 fn instants_as_json(func: crate::core::rql::pg_functions::PgFunc, args: &[Expr], values: &mut [Value]) {
     use crate::core::rql::pg_functions::PgFunc;
+    if let PgFunc::More(index) = func
+        && let Some(skipped) = crate::core::rql::pg_functions::more::record_value_fields(index)
+    {
+        if let (Some(args), Some(values)) = (args.get(skipped..), values.get_mut(skipped..)) {
+            as_record_fields(args, values);
+        }
+        return;
+    }
     // How many arguments come before the first, and whether they are pairs.
     let (skipped, keyed) = match func {
         PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText => (0, true),
@@ -5115,7 +5796,7 @@ pub fn static_type(expr: &Expr) -> DbType {
             // type up to fifteen times, and asking recursed: a product nested
             // three deep (TPC-H Q1's `price * (1 - discount) * (1 + tax)`) was
             // typed thousands of times a value, 68% of the query.
-            arith_type(static_type(lhs), *op, static_type(rhs))
+            arith_type_of(lhs, static_type(lhs), *op, rhs, static_type(rhs))
         }
     }
 }
@@ -5140,8 +5821,19 @@ fn concat_type(lhs: &Expr, lt: &DbType, rhs: &Expr, rt: &DbType) -> DbType {
     }
 }
 
-/// The [`static_type`] of `l op r`, whose sides are of the types `lt` and
+/// The [`static_type`] of `lhs op rhs`, whose sides are of the types `lt` and
 /// `rt`.
+fn arith_type_of(lhs: &Expr, lt: DbType, op: ArithOp, rhs: &Expr, rt: DbType) -> DbType {
+    // `v + NULL`: the constant has no type of its own, PostgreSQL gives it
+    // the other operand's. As text it made an `integer` a `bigint`.
+    match (lhs, rhs) {
+        (Expr::Null, _) if matches!(rt, DbType::I16 | DbType::I32 | DbType::F32) => rt,
+        (_, Expr::Null) if matches!(lt, DbType::I16 | DbType::I32 | DbType::F32) => lt,
+        _ => arith_type(lt, op, rt),
+    }
+}
+
+/// [`arith_type_of`] by the types of the sides alone.
 fn arith_type(lt: DbType, op: ArithOp, rt: DbType) -> DbType {
     if crate::core::rql::pg_functions::is_range(&lt) {
         return lt;
@@ -5194,8 +5886,9 @@ fn arith_type(lt: DbType, op: ArithOp, rt: DbType) -> DbType {
     }
     // A time of day moved by an interval is a time of day; two of them differ
     // by an interval (`time_pl_interval`, `time_mi_time`).
+    // A timestamp moved by either stays one.
     let time = |t: &DbType| matches!(t, DbType::TIME);
-    if time(&lt) || time(&rt) {
+    if (time(&lt) || time(&rt)) && !timestamp(&lt) && !timestamp(&rt) {
         return if time(&lt) && time(&rt) { DbType::INTERVAL } else { DbType::TIME };
     }
     if timestamp(&lt) && timestamp(&rt) && matches!(op, ArithOp::Sub) {
@@ -5446,12 +6139,34 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
         Value::Data { bytes, db_type: DbType::TIME } => bytes.get(..8).and_then(|b| b.try_into().ok()).map(i64::from_be_bytes),
         _ => None,
     };
+    // Beside a timestamp a time is the interval PostgreSQL casts it to.
+    let as_span = |v: &Value| {
+        time_of(v).map(|micros| Value::Data {
+            bytes: crate::core::pg_types::encode_interval(crate::core::pg_types::Interval { months: 0, days: 0, micros }),
+            db_type: DbType::INTERVAL,
+        })
+    };
+    if is_timestamp(a) && let Some(span) = as_span(b) {
+        return arith(a, op, &span);
+    }
+    if is_timestamp(b) && matches!(op, ArithOp::Add) && let Some(span) = as_span(a) {
+        return arith(b, op, &span);
+    }
     if time_of(a).is_some() || time_of(b).is_some() {
         const DAY: i64 = 86_400_000_000;
         let span = |v: &Value| match v {
             Value::Data { bytes, db_type: DbType::INTERVAL } => crate::core::pg_types::decode_interval(bytes).map(|i| i.micros),
             other => as_i64(other),
         };
+        for v in [a, b] {
+            if matches!(v, Value::Data { bytes, db_type: DbType::INTERVAL } if endless_interval(bytes).is_some()) {
+                return Err(match op {
+                    ArithOp::Sub => "cannot subtract infinite interval from time",
+                    _ => "cannot add infinite interval to time",
+                }
+                .to_string());
+            }
+        }
         let clock = |micros: i64| Value::Data { bytes: micros.rem_euclid(DAY).to_be_bytes().to_vec(), db_type: DbType::TIME };
         return match (time_of(a), time_of(b), op) {
             (Some(x), Some(y), ArithOp::Sub) => Ok(Value::Data {
@@ -5493,20 +6208,7 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
         };
         // Checked, as PostgreSQL's `interval_pl`: past a field's range is
         // "interval out of range", never a wrapped value.
-        let out = || "interval out of range".to_string();
-        let sum = if matches!(op, ArithOp::Add) {
-            crate::core::pg_types::Interval {
-                months: x.months.checked_add(y.months).ok_or_else(out)?,
-                days: x.days.checked_add(y.days).ok_or_else(out)?,
-                micros: x.micros.checked_add(y.micros).ok_or_else(out)?,
-            }
-        } else {
-            crate::core::pg_types::Interval {
-                months: x.months.checked_sub(y.months).ok_or_else(out)?,
-                days: x.days.checked_sub(y.days).ok_or_else(out)?,
-                micros: x.micros.checked_sub(y.micros).ok_or_else(out)?,
-            }
-        };
+        let sum = if matches!(op, ArithOp::Add) { x.plus(y) } else { x.minus(y) }.ok_or("interval out of range")?;
         return Ok(Value::Data {
             bytes: crate::core::pg_types::encode_interval(sum),
             db_type: DbType::INTERVAL,
@@ -5564,14 +6266,9 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
                 return Err("an interval could not be read".to_string());
             };
             if matches!(op, ArithOp::Sub) {
-                span = crate::core::pg_types::Interval {
-                    months: -span.months,
-                    days: -span.days,
-                    micros: -span.micros,
-                };
+                span = span.negated().ok_or("interval out of range")?;
             }
-            let shifted = crate::core::pg_types::shift_timestamp(instant, span)
-                .and_then(crate::core::pg_types::timestamp_in_range)
+            let shifted = crate::core::pg_types::moved_timestamp(instant, span)
                 .ok_or_else(|| "timestamp out of range".to_string())?;
             return Ok(Value::Data {
                 bytes: shifted.to_le_bytes().to_vec(),
@@ -5579,6 +6276,18 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
             });
         }
 
+        // Beside a number there is no such operator: the number was taken
+        // for microseconds.
+        let number = |v: &Value| match v {
+            Value::Data { db_type: t @ (DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL), .. } => {
+                Some(crate::core::value_codec::pg_input_type_name(t))
+            }
+            _ => None,
+        };
+        if (number(a).is_some() || number(b).is_some()) && !crate::core::statement_clock::front_end() {
+            const OF: &str = "timestamp without time zone";
+            return Err(format!("operator does not exist: {} {} {}", number(a).unwrap_or(OF), op.symbol(), number(b).unwrap_or(OF)));
+        }
         let (Some(x), Some(y)) = (as_i64(a), as_i64(b)) else {
             return Err("a timestamp can only be offset by an interval".to_string());
         };
@@ -5743,7 +6452,18 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
                 .map(Some)
                 .ok_or_else(|| format!("malformed array literal: \"{text}\""));
         }
-        match crate::core::rql::pg_functions::call(crate::core::rql::pg_functions::PgFunc::ArrayCtor, &[v])? {
+        // (A timestamp's value counts from UTC's epoch.)
+        let one = [v];
+        let array_of_it = || crate::core::rql::pg_functions::call(crate::core::rql::pg_functions::PgFunc::ArrayCtor, &one);
+        let stamp = static_type(e) == DbType::DATETIME;
+        match (if stamp { crate::core::session_zone::in_utc(array_of_it) } else { array_of_it() })? {
+            // A timestamp as an array of its kind holds it: a `timestamptz`
+            // with its offset, a `timestamp` under that type.
+            Value::Data { bytes, db_type: DbType::ARRAY } if stamp => {
+                let kind = if yields_timestamp(e) { DbType::TIMESTAMP } else { DbType::DATETIME };
+                let held = crate::core::session_zone::in_utc(|| crate::core::value_codec::hold_array_elements(&bytes, &kind))?;
+                Ok(Some(held.unwrap_or(bytes)))
+            }
             Value::Data { bytes, db_type: DbType::ARRAY } => Ok(Some(bytes)),
             _ => Err("could not make an array of the element beside ||".to_string()),
         }
@@ -5760,10 +6480,18 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
     if adds_left {
         b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?;
     }
+    // An array an element is put before starts where it did.
+    let lower = match &b {
+        Some(b) if adds_left => crate::core::value_codec::array_lower(b),
+        _ => Vec::new(),
+    };
     Ok(match (a, b) {
         (None, None) => Value::Null,
         (Some(only), None) | (None, Some(only)) => Value::Data { bytes: only, db_type: DbType::ARRAY },
-        (Some(a), Some(b)) => Value::Data { bytes: crate::core::value_codec::array_cat(&a, &b)?, db_type: DbType::ARRAY },
+        (Some(a), Some(b)) => Value::Data {
+            bytes: crate::core::value_codec::with_array_lower(crate::core::value_codec::array_cat(&a, &b)?, &lower),
+            db_type: DbType::ARRAY,
+        },
     })
 }
 
@@ -5876,6 +6604,7 @@ pub(crate) fn as_text(value: &Value) -> String {
         Value::Data { bytes, db_type } => match db_type {
             // A `tsvector` is stored as its canonical text.
             DbType::STRING | DbType::TSVECTOR => String::from_utf8_lossy(bytes).to_string(),
+            DbType::RECORD => crate::core::rql::records::text(bytes).unwrap_or_default(),
             DbType::CHAR => crate::core::value_codec::legacy_char_text(bytes).to_string(),
             // A document's text is its JSON, not its encoding.
             DbType::JSONB => {
@@ -6172,7 +6901,8 @@ fn answer_call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, Strin
                     .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                 && raw
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                && !crate::core::rql::catalog_views::is_quoted_word(&raw);
             string(if plain {
                 raw
             } else {
@@ -6230,7 +6960,8 @@ fn answer_call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, Strin
             let Some(truncated) = truncated else {
                 return Err(format!(
                     "date_trunc does not know the unit '{}'; it takes microseconds, \
-                     milliseconds, second, minute, hour, day, week, month, quarter or year",
+                     milliseconds, second, minute, hour, day, week, month, quarter, year, \
+                     decade, century or millennium",
                     unit
                 ));
             };
@@ -6491,6 +7222,12 @@ fn answer_call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, Strin
             // as a constant one is when the call is parsed.
             if let Value::Data { db_type: db_type @ (DbType::DATE | DbType::INTERVAL | DbType::TIME | DbType::TIMETZ), .. } = &args[1] {
                 date_field_applies(field, db_type, func == TextFunc::ExtractField)?;
+            }
+            // A float has the infinities a NUMERIC lacks here.
+            if func == TextFunc::DatePart
+                && let Some(answer) = endless_field(field, &args[1])
+            {
+                return Ok(answer.map_or(Value::Null, |v| Value::Data { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }));
             }
             match date_field_value(field, &args[1])? {
                 None => Value::Null,
@@ -8025,6 +8762,38 @@ pub(crate) fn pg_numeric(
     })
 }
 
+/// An argument of a function, a NUMERIC one at the places PostgreSQL shows it
+/// with. A computed one is [`pg_numeric`]'s: at the engine's places
+/// `to_jsonb('1.50'::numeric)` was 1.5, `concat(1.0 / 3)` had nine digits and
+/// `array_position(a, '1.50'::numeric)` found nothing.
+#[inline(never)]
+fn shown_argument(arg: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    // (Only what may compute a NUMERIC is asked for its type, on every row.)
+    let computed = match arg {
+        Expr::Cast(_, t) => *t == DbType::DECIMAL,
+        Expr::NumericCast { .. } => true,
+        Expr::Arith(..) | Expr::Mod(..) | Expr::Coalesce(_) | Expr::Case { .. } | Expr::Least(_) | Expr::Greatest(_) | Expr::NullIf(..) | Expr::Call(..) => {
+            static_type(arg) == DbType::DECIMAL
+        }
+        // `concat(avg(a))`: the aggregate's own places, which are more than
+        // the engine's.
+        Expr::Column(f) => {
+            f.db_type == DbType::DECIMAL
+                && f.scale.is_some_and(|s| s > crate::core::value_codec::DECIMAL_SCALE)
+                && f.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX)
+        }
+        _ => false,
+    };
+    if computed && let Some(value) = pg_numeric(arg, row, schema)? {
+        return Ok(value.map_or(Value::Null, |v| Value::Data { bytes: v.to_cell(), db_type: DbType::DECIMAL }));
+    }
+    let value = eval(arg, row, schema)?;
+    Ok(match display_scale(arg) {
+        Some(scale) => crate::core::rql::pg_functions::shown_at(value, scale),
+        None => value,
+    })
+}
+
 /// [`pg_numeric`] of arithmetic over arithmetic, `a op b op c …`, from the
 /// left. Its beginning is the engine's integer arithmetic for as far as every
 /// operand is an integer: found once here, where asking it at each operator
@@ -8475,13 +9244,6 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
 /// from zero, as its `numeric → int` cast does.
 pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
-    // No column stores an infinity: refused as its literal is.
-    if let Value::Data { bytes, db_type } = &value
-        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
-        && matches!(field.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
-    {
-        return Err(crate::core::value_codec::refusal_message(&field.db_type, if last { "infinity" } else { "-infinity" }));
-    }
     // A NUMERIC past 38 digits: stored whole where the column keeps each
     // value's own scale, rounded where it declares one, and as an integer or
     // a float what PostgreSQL's assignment cast makes of it.
@@ -9124,8 +9886,7 @@ fn untyped_as(expr: Expr, op: ArithOp, other: &Expr, its_type: &DbType) -> Resul
 
 /// Arithmetic with an infinite date or timestamp, as PostgreSQL's operators:
 /// moved by days or an interval it stays infinite, and its distance to
-/// another time is refused (an `interval` has no infinity here). `None` when
-/// neither side is one.
+/// another time is an infinite interval. `None` when neither side is one.
 fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, String>> {
     let time = |v: &Value| matches!(v.db_type(), Some(DbType::DATE | DbType::DATETIME));
     let infinity = |v: &Value| match v {
@@ -9145,7 +9906,21 @@ fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, Str
             return None;
         }
         let dates = a.db_type() == Some(&DbType::DATE) && b.db_type() == Some(&DbType::DATE);
-        return Some(Err(if dates { "cannot subtract infinite dates" } else { "interval out of range" }.to_string()));
+        if dates {
+            return Some(Err("cannot subtract infinite dates".to_string()));
+        }
+        let instant = |v: &Value| match v {
+            Value::Data { bytes, db_type } => instant_of(db_type, bytes),
+            Value::Null => None,
+        };
+        let (Some(later), Some(earlier)) = (instant(a), instant(b)) else {
+            return Some(Err("a timestamp could not be read".to_string()));
+        };
+        return Some(
+            crate::core::pg_types::interval_of_instants(later, earlier)
+                .map(|span| Value::Data { bytes: crate::core::pg_types::encode_interval(span), db_type: DbType::INTERVAL })
+                .ok_or_else(|| "interval out of range".to_string()),
+        );
     }
     let moved = match op {
         ArithOp::Add => true,
@@ -9161,6 +9936,12 @@ fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, Str
     };
     if !moved {
         return None;
+    }
+    // Moved the other way without end, it is nowhere.
+    if let Value::Data { bytes, db_type: DbType::INTERVAL } = other
+        && endless_interval(bytes).is_some_and(|longer| (longer == matches!(op, ArithOp::Add)) != last)
+    {
+        return Some(Err("timestamp out of range".to_string()));
     }
     let bytes = crate::core::date_input::infinite_value(&target, last)?;
     Some(Ok(Value::Data { bytes, db_type: target }))
@@ -9357,7 +10138,7 @@ fn negate(inner: Expr) -> Result<Expr, String> {
             }),
             DbType::INTERVAL,
         ),
-        other => return Err(format!("operator does not exist: - {}", other)),
+        other => return Err(format!("operator does not exist: - {}", crate::core::value_codec::pg_input_type_name(&other))),
     };
     Ok(Expr::Arith(
         Box::new(Expr::Literal {
@@ -9656,6 +10437,22 @@ pub(crate) fn yields_json_text(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is a `json`, or a row with one among its fields: no two of
+/// either are told alike.
+pub(crate) fn lacks_equality(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
+    if yields_json_text(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) => {
+            crate::core::rql::pg_functions::more::record_value_fields(*index)
+                .is_some_and(|skipped| args.iter().skip(skipped + 1).step_by(2).any(lacks_equality))
+        }
+        _ => false,
+    }
+}
+
 /// Whether the common type of `branches` is `json`.
 fn json_text_of_all<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
     let mut any = false;
@@ -9846,6 +10643,7 @@ fn truncate_interval(unit: &str, db_type: &DbType, bytes: &[u8]) -> Result<Value
         "MICROSECONDS" => span,
         _ => return Err(format!("unit \"{unit}\" not supported for type interval")),
     };
+    let kept = if *db_type == DbType::INTERVAL && span.infinity().is_some() { span } else { kept };
     Ok(Value::Data { bytes: encode_interval(kept), db_type: DbType::INTERVAL })
 }
 
@@ -9882,6 +10680,31 @@ fn field_scale(field: &str) -> u32 {
     }
 }
 
+/// Which infinity an interval's bytes are, if one.
+fn endless_interval(bytes: &[u8]) -> Option<bool> {
+    crate::core::pg_types::decode_interval(bytes)?.infinity()
+}
+
+/// `field` of an infinite date, timestamp or interval, as PostgreSQL answers
+/// it: an infinity for what grows without end with the value, NULL for what
+/// comes round again. `None` for a finite value.
+fn endless_field(field: &str, value: &Value) -> Option<Option<f64>> {
+    let Value::Data { bytes, db_type } = value else {
+        return None;
+    };
+    let (last, grows) = match db_type {
+        DbType::INTERVAL => (
+            endless_interval(bytes)?,
+            matches!(field, "HOUR" | "DAY" | "YEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH"),
+        ),
+        _ => (
+            crate::core::date_input::infinity_of(db_type, bytes)?,
+            matches!(field, "YEAR" | "ISOYEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH"),
+        ),
+    };
+    Some(grows.then_some(if last { f64::INFINITY } else { f64::NEG_INFINITY }))
+}
+
 /// `field` of a timestamp, date (its midnight) or interval, exactly, at
 /// [`field_scale`]'s places; `None` for NULL. Timestamps are read in UTC,
 /// this engine's only time zone.
@@ -9890,6 +10713,16 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
     let Value::Data { bytes, db_type } = value else {
         return Ok(None);
     };
+    // Of an infinity PostgreSQL gives `Infinity` for what grows with time; a
+    // NUMERIC has no `Infinity` here (`date_part`'s float has).
+    match endless_field(field, value) {
+        None => {}
+        Some(None) => return Ok(None),
+        Some(Some(_)) => {
+            let of = if *db_type == DbType::INTERVAL { "interval" } else { "date or timestamp" };
+            return Err(format!("the {} of an infinite {of} is not supported", field.to_lowercase()));
+        }
+    }
     let at = |m: i128| PgNum::new(m, field_scale(field)).ok_or_else(|| "a date field could not be read".to_string());
     if *db_type == DbType::INTERVAL {
         let span = crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?;
@@ -9945,16 +10778,6 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
         _ => None,
     }
     .ok_or("a timestamp could not be read")?;
-    // Of an infinity PostgreSQL gives `Infinity` for what grows with time and
-    // NULL for the rest; a NUMERIC has no `Infinity` here.
-    if us == i64::MAX || us == i64::MIN {
-        return match field {
-            "YEAR" | "ISOYEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH" => {
-                Err(format!("the {} of an infinite date or timestamp is not supported", field.to_lowercase()))
-            }
-            _ => Ok(None),
-        };
-    }
     let days = us.div_euclid(DAY_US);
     let tod = us.rem_euclid(DAY_US) as i128;
     let (y, m, d) = crate::core::value_codec::civil_from_days(days);
@@ -10777,7 +11600,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
-                values.push(eval(arg, row, schema)?);
+                values.push(if matches!(func, TextFunc::Pg(_)) { shown_argument(arg, row, schema)? } else { eval(arg, row, schema)? });
             }
             // `octet_length` counts a `character(n)` value's padding, as
             // PostgreSQL's does; every other function reads it as text,
@@ -10791,12 +11614,8 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                     }
                 }
             }
-            // Each NUMERIC argument at the places its expression shows.
             if let TextFunc::Pg(_) = func {
                 for (value, arg) in values.iter_mut().zip(args) {
-                    if let Some(scale) = display_scale(arg) {
-                        *value = crate::core::rql::pg_functions::shown_at(std::mem::replace(value, Value::Null), scale);
-                    }
                     // A `json` argument is a document to a JSON builder, not
                     // a string: its text, marked so for this call only (it
                     // travels as text everywhere else, `yields_json_text`).
@@ -11041,7 +11860,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         db_type: DbType::STRING,
                     }
                 }
-                _ => cast(value, target)?,
+                _ => match cast(value, target)? {
+                    // An array's element is tagged `TIMESTAMP`; what is
+                    // computed from it reads a `DATETIME`.
+                    Value::Data { bytes, db_type: DbType::TIMESTAMP } => Value::Data { bytes, db_type: DbType::DATETIME },
+                    value => value,
+                },
             }
         }
         Expr::TypmodCast { value, typmod } => apply_cast_typmod(eval(value, row, schema)?, *typmod)?,
@@ -11196,8 +12020,15 @@ pub fn common_type<'a>(branches: impl Iterator<Item = &'a Expr>) -> (DbType, boo
             .expect("non-empty");
         return (widest, true);
     }
-    if known.iter().all(|t| *t == first) {
-        return (first, false);
+    // A `time[]` beside an `interval[]` is one: its times are written alike.
+    let intervals = DbType::ARRAYOF(DbType::INTERVAL.to_byte());
+    if first == DbType::ARRAYOF(DbType::TIME.to_byte()) && known.contains(&intervals) {
+        return (intervals, false);
+    }
+    // A `json` column is typed as the text it is kept as; beside a call that
+    // makes one, both are `json`.
+    if first == DbType::STRING && known.contains(&DbType::JSONTEXT) {
+        return (DbType::JSONTEXT, false);
     }
     (first, false)
 }
@@ -11236,7 +12067,17 @@ pub fn check_branch_types<'a>(
             other => other.clone(),
         }
     }
-    let mut first: Option<DbType> = None;
+    // The first typed branch: its type, whether it is `json`, and whether it
+    // was written as text.
+    let mut first: Option<(DbType, bool, bool)> = None;
+    // The first array whose elements are certain: its type, and theirs, and
+    // the name of one of a `varchar` or a `character`.
+    let mut array: Option<(DbType, u8, Option<&'static str>)> = None;
+    let own_name = |e: &Expr| match e {
+        Expr::Column(f) => crate::core::rql::type_modifier::text_array_name(f.text_typmod()),
+        _ => None,
+    };
+    let is_array = |t: &DbType| matches!(t, DbType::ARRAY | DbType::ARRAYOF(_));
     // The untyped literals, and the type they are read as once it is known.
     let mut literals: Vec<&[u8]> = Vec::new();
     let mut read_as: Option<DbType> = None;
@@ -11249,20 +12090,60 @@ pub fn check_branch_types<'a>(
             }
             other => static_type(other),
         };
-        if read_as.is_none() && certain_type(e) {
-            read_as = Some(literal_target(e));
+        let json = ty == DbType::JSONTEXT || (ty == DbType::STRING && yields_json_text(e));
+        if read_as.is_none() && (json || certain_type(e)) {
+            read_as = Some(if json { DbType::JSONTEXT } else { literal_target(e) });
         }
+        let text = ty == DbType::STRING && matches!(e, Expr::Cast(..) | Expr::TypmodCast { .. }) && !json;
         match &first {
-            None => first = Some(ty),
-            Some(f) if category(f) == category(&ty) => {}
-            Some(f) => {
-                return Err(format!(
-                    "{} types {} and {} cannot be matched",
+            None => first = Some((ty, json, text)),
+            Some((_, true, _)) if json => {}
+            // Arrays of two kinds of element (the types of a pair of arrays
+            // are told by their elements, below).
+            Some((f, ..)) if is_array(f) && is_array(&ty) => {
+                if let (Some((one, a, name)), Some(DbType::ARRAYOF(b))) = (&array, certain_array(e)) {
+                    use crate::core::rql::set_ops::{element_family, type_display};
+                    if let (Some(x), Some(y)) = (element_family(*a), element_family(b))
+                        && x != y
+                        && !crate::core::rql::set_ops::times_and_intervals(*a, b)
+                    {
+                        let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
+                        let given = own_name(e).map_or_else(|| type_display(&DbType::ARRAYOF(b)), str::to_string);
+                        let wanted = name.map_or_else(|| type_display(one), str::to_string);
+                        return Err(format!("{construct} could not convert type {given} to {wanted}"));
+                    }
+                }
+            }
+            Some((f, was_json, was_text)) if category(f) == category(&ty) => {
+                if (*was_json && text) || (json && *was_text) {
+                    let (one, other) = if json { ("text", "json") } else { ("json", "text") };
+                    if !crate::core::statement_clock::front_end() {
+                        return Err(format!("{construct} types {one} and {other} cannot be matched"));
+                    }
+                }
+            }
+            Some((DbType::JSONB, ..)) if json => return Err(format!("{construct} could not convert type json to jsonb")),
+            Some((_, true, _)) if ty == DbType::JSONB => return Err(format!("{construct} could not convert type jsonb to json")),
+            Some((f, ..)) => {
+                use crate::core::rql::set_ops::{no_common_type, type_display, type_family};
+                let named = |t: &DbType, array: Option<DbType>, name: Option<&'static str>| match (is_array(t), t) {
+                    (true, _) => name.map_or_else(|| type_display(array.as_ref().unwrap_or(t)), str::to_string),
+                    (_, DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::TIMESTAMP | DbType::DATETIME) => type_display(t),
+                    _ => crate::core::value_codec::pg_input_type_name(t).to_string(),
+                };
+                return Err(no_common_type(
                     construct,
-                    crate::core::value_codec::pg_input_type_name(f),
-                    crate::core::value_codec::pg_input_type_name(&ty)
+                    &named(f, array.as_ref().map(|(t, ..)| t.clone()), array.as_ref().and_then(|a| a.2)),
+                    &named(&ty, certain_array(e), own_name(e)),
+                    (type_family(f, false), type_family(&ty, false)),
                 ));
             }
+        }
+        if array.is_none()
+            && let Some(t) = certain_array(e)
+            && let DbType::ARRAYOF(code) = t
+        {
+            array = Some((t, code, own_name(e)));
         }
     }
     if let Some(target) = read_as {
@@ -11300,6 +12181,11 @@ fn to_common_type(expr: &Expr, value: Value) -> Result<Value, String> {
         ),
         _ => return Ok(value),
     };
+    if target == DbType::JSONTEXT
+        && let Value::Data { bytes, db_type: DbType::STRING } = value
+    {
+        return Ok(Value::Data { bytes, db_type: DbType::JSONTEXT });
+    }
     if !numeric || value.db_type() == Some(&target) {
         return Ok(value);
     }
@@ -11595,6 +12481,14 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
         let db_type = if *target == DbType::DATE { DbType::DATE } else { DbType::DATETIME };
         return Ok(Value::Data { bytes: value, db_type });
     }
+    // An interval as a time of day: its clock, whole days dropped.
+    if *target == DbType::TIME && db_type == DbType::INTERVAL {
+        let span = crate::core::pg_types::decode_interval(&bytes).ok_or("an interval could not be read")?;
+        if span.infinity().is_some() {
+            return Err("cannot convert infinite interval to time".to_string());
+        }
+        return Ok(Value::Data { bytes: span.micros.rem_euclid(DAY_US).to_be_bytes().to_vec(), db_type: DbType::TIME });
+    }
     // Between `vector`, `halfvec` and `real[]`: the numbers, re-stored at
     // the target's width (a value past a half's range is that error).
     let vectors = |t: &DbType| matches!(t, DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC);
@@ -11635,6 +12529,22 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
                 "cannot cast type tsvector to {}",
                 crate::core::value_codec::pg_input_type_name(other)
             )),
+        };
+    }
+    // A record: its text, or read back from the text the engine holds one as
+    // (`records::held`). Any other type is none of its fields'.
+    if *target == DbType::RECORD {
+        return match db_type {
+            DbType::STRING | DbType::UNKNOWN => crate::core::rql::records::read_held(&String::from_utf8_lossy(&bytes))
+                .map(|bytes| Value::Data { bytes, db_type: DbType::RECORD })
+                .ok_or_else(|| "input of anonymous composite types is not implemented".to_string()),
+            other => Err(format!("cannot cast type {} to record", crate::core::value_codec::pg_input_type_name(&other))),
+        };
+    }
+    if db_type == DbType::RECORD {
+        return match target {
+            DbType::STRING => Ok(Value::Data { bytes: crate::core::rql::records::text(&bytes)?.into_bytes(), db_type: DbType::STRING }),
+            other => Err(format!("cannot cast type record to {}", crate::core::value_codec::pg_input_type_name(other))),
         };
     }
     // To `json`: text checked to be one document and kept as written; a
@@ -11719,11 +12629,7 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             DbType::U64 => int_bytes(trimmed, 0, u64::MAX as i128, |v| (v as u64).to_le_bytes()),
             DbType::F32 => crate::core::value_codec::parse_float4(trimmed).map(|v| v.to_le_bytes().to_vec()),
             DbType::F64 => crate::core::value_codec::parse_float8(trimmed).map(|v| v.to_le_bytes().to_vec()),
-            DbType::BOOL => match trimmed.to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" | "yes" | "on" => Some(vec![1u8]),
-                "f" | "false" | "0" | "no" | "off" => Some(vec![0u8]),
-                _ => None,
-            },
+            DbType::BOOL => crate::core::value_codec::parse_bool(trimmed).map(|b| vec![u8::from(b)]),
             _ => crate::core::value_codec::encode_literal(target, &text),
         };
         return match parsed {
@@ -12795,7 +13701,12 @@ mod tests {
         assert_eq!(bytes.len(), 2);
         assert_eq!(i16::from_le_bytes(bytes[..].try_into().unwrap()), 300);
 
-        assert!(parse("v::nosuchtype", &s).is_err());
+        for (target, name) in [("nosuchtype", "nosuchtype"), ("NoSuch(3)", "nosuch"), ("\"No Such\"", "No Such"), ("public.nosuch", "public.nosuch")] {
+            assert_eq!(parse(&format!("v::{target}"), &s).unwrap_err(), format!("type \"{name}\" does not exist"));
+        }
+        for there in ["xid", "trigger", "internal"] {
+            assert_eq!(parse(&format!("v::{there}"), &s).unwrap_err(), format!("cast to '{there}' is not supported yet"));
+        }
     }
 
     /// A cast keeps its type modifier, as PostgreSQL 17's explicit cast

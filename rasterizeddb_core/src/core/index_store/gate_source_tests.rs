@@ -124,7 +124,7 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 89] = [
+const READ_ONLY: [(&str, &str); 90] = [
     ("GinIndex", "is_paged"),
     ("GinIndex", "metric"),
     // A `search_text` index's lexicon, and whether its file was read.
@@ -208,6 +208,8 @@ const READ_ONLY: [(&str, &str); 89] = [
     // Whether a clear would change a plane: vacuum asks before it takes a
     // ticket (RV2).
     ("TableFilters", "any_codes_in_runs"),
+    // The columns a write must have read for `on_insert`.
+    ("TableFilters", "columns_read"),
     // A seal's FILTER section and its identity's configuration hash (B13).
     ("TableFilters", "sealed_image"),
     ("TableFilters", "config_hash"),

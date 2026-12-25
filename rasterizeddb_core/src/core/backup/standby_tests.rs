@@ -1371,3 +1371,58 @@ async fn the_final_flush_gives_up_at_its_limit() {
     drop(held);
     pair.close();
 }
+
+/// The rows of a column-only table, by id.
+#[cfg(feature = "columnar")]
+async fn left_in(db: &Arc<Database>) -> Vec<(i32, i32)> {
+    let out = run(db, "SELECT id, v FROM cm").await;
+    assert_eq!(out.first(), Some(&2), "{}", String::from_utf8_lossy(&out[1..]));
+    let rows = vec_into_rows(&out[1..]).expect("rows decode");
+    let int = |c: &crate::core::row::row::Column| i32::from_le_bytes(c.data.into_slice().try_into().unwrap());
+    let mut left: Vec<(i32, i32)> = rows.iter().map(|r| (int(&r.columns[0]), int(&r.columns[1]))).collect();
+    left.sort();
+    left
+}
+
+/// Rows deleted from the row groups of a column-only table, and those an
+/// `UPDATE` wrote anew, are so in a copy that follows the log: the ones
+/// deleted before its seed, after it, and beside groups written again.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_copy_reads_the_rows_that_are_left_in_row_groups() {
+    use crate::pgwire::declared_partition_statements::analytics::move_waiting;
+    let pair = Pair::new("column_marks").await;
+    ok(&pair.shop, "CREATE TABLE cm (id INT, v INT) USING column_only").await;
+    ok(&pair.shop, "INSERT INTO cm (id, v) SELECT g, g FROM generate_series(1, 1000) g").await;
+    move_waiting(&pair.shop, "cm").await.unwrap_or_else(|(_, e)| panic!("{e}"));
+    ok(&pair.shop, "DELETE FROM cm WHERE id % 10 = 0").await;
+    pair.backup.snapshot_now().await.expect("snapshot");
+    pair.ship().await;
+    let standby = pair.standby().await;
+    let seeded = standby.follow("shop", &pair.primary_prefix).await.expect("follow");
+    assert_eq!(seeded.state, "following", "{seeded:?}");
+
+    ok(&pair.shop, "UPDATE cm SET v = 0 WHERE id = 1").await;
+    ok(&pair.shop, "DELETE FROM cm WHERE id > 900").await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round");
+    ok(&pair.shop, "VACUUM FULL cm").await;
+    ok(&pair.shop, "DELETE FROM cm WHERE id = 7").await;
+    pair.ship().await;
+    standby.round_now("shop").await.expect("round");
+    let shipped = left_in(&pair.shop).await;
+    let want: Vec<(i32, i32)> = (1..=900).filter(|i| i % 10 != 0 && *i != 7).map(|i| (i, if i == 1 { 0 } else { i })).collect();
+    assert_eq!(shipped, want);
+
+    // Not shipped, and so not in the copy.
+    ok(&pair.shop, "DELETE FROM cm WHERE id < 500").await;
+    standby.promote("shop").await.expect("promote");
+    let promoted = pair.follower().get("shop").expect("served");
+    assert_eq!(left_in(&promoted).await, want);
+    ok(&promoted, "DELETE FROM cm WHERE id > 10").await;
+    let few: Vec<(i32, i32)> = want.iter().copied().filter(|(id, _)| *id <= 10).collect();
+    assert_eq!(left_in(&promoted).await, few);
+    drop(promoted);
+    drop(standby);
+    pair.close();
+}

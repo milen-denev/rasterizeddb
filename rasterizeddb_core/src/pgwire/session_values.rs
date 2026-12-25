@@ -1,7 +1,8 @@
 //! What a statement reads of its session, as the literals they are for it:
 //! `current_user`, `session_user`, `current_role`, `current_catalog`,
 //! `current_database()`, `current_schemas(…)`, `pg_backend_pid()`,
-//! `pg_is_in_recovery()` and `current_setting(…)`.
+//! `pg_is_in_recovery()`, `inet_client_addr()`, `inet_client_port()` and
+//! `current_setting(…)`.
 //!
 //! Each was "column \"current_user\" does not exist" or "function … is not
 //! supported yet": the row evaluator has no session to read. An ORM and a
@@ -31,6 +32,11 @@ pub(crate) struct Session<'a> {
     /// them as written (the caller loads it only for a statement naming
     /// one, [`names_privilege_function`]).
     pub acl: Option<&'a [crate::core::rql::privileges::AclRow]>,
+    /// Every role, and whether it is a superuser: read only where one is
+    /// named that the ACL does not tell of ([`asks_of_a_named_role`]).
+    pub roles: Option<&'a std::collections::HashMap<String, bool>>,
+    /// What there is by a relation's name.
+    pub relation: &'a dyn Fn(&str) -> Named,
     pub database: &'a str,
     pub backend_pid: i32,
     /// `txid_current()`: the session's transaction, or (outside one) the id
@@ -41,6 +47,41 @@ pub(crate) struct Session<'a> {
     pub setting: &'a dyn Fn(&str) -> Option<String>,
     /// The session's cursors, asked for only by a statement on `pg_cursors`.
     pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
+}
+
+/// What a privilege function is answered from.
+#[derive(Clone, Default)]
+pub(crate) struct Rights {
+    pub acl: std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>,
+    /// [`Session::roles`].
+    pub roles: Option<std::sync::Arc<std::collections::HashMap<String, bool>>>,
+}
+
+/// What a relation's name stands for, to a privilege function.
+pub(crate) enum Named {
+    Missing,
+    /// A table, with its columns.
+    Table(Vec<String>),
+    /// A view or a sequence.
+    Other,
+}
+
+impl Session<'_> {
+    /// Whether `user` may see what the sessions of a role do, as PostgreSQL
+    /// asks: of its own, and of those whose rights it has.
+    fn sees(&self) -> impl Fn(&str) -> bool + use<> {
+        let mine = (!self.superuser).then(|| match self.acl {
+            Some(acl) => crate::core::rql::privileges::roles_of(acl, self.user),
+            None => vec![self.user.to_string()],
+        });
+        move |of| mine.as_ref().is_none_or(|mine| mine.iter().any(|r| r == of || r == "pg_read_all_stats" || r == "pg_monitor"))
+    }
+}
+
+/// Whether `sql` may name a relation of the sessions, where whose rights the
+/// role has decides what is shown ([`Session::sees`]).
+pub(crate) fn names_sessions(sql: &str) -> bool {
+    ["pg_stat_activity", "pg_stat_gssapi", "sessions"].iter().any(|name| contains_ignore_ascii_case(sql, name.as_bytes()))
 }
 
 /// Whether `sql` names a session value that [`rewrite`] would put in it, or
@@ -55,6 +96,8 @@ pub(crate) fn names_any(sql: &str) -> bool {
         session_user: "",
         superuser: false,
         acl: None,
+        roles: None,
+        relation: &|_| Named::Other,
         database: "",
         backend_pid: 0,
         xact: 0,
@@ -75,6 +118,8 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         session_user: "",
         superuser: true,
         acl: Some(&[]),
+        roles: None,
+        relation: &|_| Named::Other,
         database: "",
         backend_pid: 0,
         xact: 0,
@@ -105,11 +150,187 @@ pub(crate) fn names_privilege_function(sql: &str) -> bool {
         && PRIVILEGE_FUNCTIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes()))
 }
 
+/// The calls of [`PRIVILEGE_FUNCTIONS`] in `sql`: each function, lowercased,
+/// and its arguments.
+fn privilege_calls(sql: &str) -> Vec<(String, Vec<&str>)> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = sql[start..i].to_ascii_lowercase();
+        if !PRIVILEGE_FUNCTIONS.contains(&word.as_str()) {
+            continue;
+        }
+        let open = sql.len() - sql[i..].trim_start().len();
+        if let Some(close) = (bytes.get(open) == Some(&b'(')).then(|| matching_close(sql, open)).flatten() {
+            let args = crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').into_iter().map(str::trim).collect();
+            out.push((word, args));
+        }
+    }
+    out
+}
+
+/// How many arguments `function` takes without the optional role before them.
+fn arguments_without_role(function: &str) -> usize {
+    if function == "has_column_privilege" { 3 } else { 2 }
+}
+
+/// Whether a privilege function of `sql` names a role in a constant, about
+/// which `acl` may not say whether it is there or a superuser: every role is
+/// read only then.
+pub(crate) fn asks_of_a_named_role(sql: &str, acl: &[crate::core::rql::privileges::AclRow]) -> bool {
+    let constant = |argument: &str| argument.starts_with('\'');
+    privilege_calls(sql).iter().any(|(function, args)| {
+        let with_role = args.len() == arguments_without_role(function) + 1;
+        // The role a membership is asked of only has to be there.
+        let of = args.get(usize::from(with_role)).filter(|_| function == "pg_has_role").and_then(|of| constant_text(of));
+        with_role && constant(args[0])
+            || of.is_some_and(|of| {
+                !acl.iter().any(|r| r.grantee == of && of != "public" || r.relation.strip_prefix("@role:").is_some_and(|role| role == of))
+            })
+    })
+}
+
+/// The privileges `function` knows, as PostgreSQL has them.
+fn known_privileges(function: &str) -> &'static [&'static str] {
+    use crate::core::rql::privileges as p;
+    match function {
+        "has_table_privilege" => p::TABLE_PRIVILEGES,
+        "has_sequence_privilege" => p::SEQUENCE_PRIVILEGES,
+        "has_column_privilege" | "has_any_column_privilege" => &["SELECT", "INSERT", "UPDATE", "REFERENCES"],
+        "has_database_privilege" => &["CREATE", "TEMPORARY", "TEMP", "CONNECT"],
+        "has_schema_privilege" => p::SCHEMA_PRIVILEGES,
+        "has_function_privilege" => p::ROUTINE_PRIVILEGES,
+        _ => &["USAGE", "MEMBER", "SET"],
+    }
+}
+
+/// The word of the list `privileges` that `function` does not know.
+fn unknown_privilege<'p>(function: &str, privileges: &'p str) -> Option<&'p str> {
+    privileges.split(',').map(str::trim).find(|word| {
+        let word = word.to_ascii_uppercase();
+        let base = word.strip_suffix(" WITH GRANT OPTION").or_else(|| {
+            let of_a_role = function == "pg_has_role";
+            word.strip_suffix(" WITH ADMIN OPTION").filter(|_| of_a_role)
+        });
+        !known_privileges(function).contains(&base.unwrap_or(&word))
+    })
+}
+
+/// What fails with `message` where it is asked: beside a `CASE` that does not
+/// come to it, PostgreSQL's function is not called either.
+fn refused(code: &str, message: String) -> Option<String> {
+    Some(format!("__rdb_refused('{code}', {})", literal(&message)))
+}
+
+/// What is wrong with the names a privilege function is given in constants,
+/// in the order PostgreSQL looks at them; `None` for one that has none wrong.
+fn misnamed(function: &str, args: &str, session: &Session) -> Option<String> {
+    let parts: Vec<&str> = crate::core::sql_scan::split_top_level(args, b',').into_iter().map(str::trim).collect();
+    let base = arguments_without_role(function);
+    let with_role = parts.len() == base + 1;
+    if !with_role && parts.len() != base {
+        return None;
+    }
+    let of_a_role = function == "pg_has_role";
+    let rest = &parts[usize::from(with_role)..];
+    let missing = |argument: &str, or_public: bool| {
+        let name = constant_text(argument)?;
+        let there = or_public && name == "public"
+            || PREDEFINED_ROLES.contains(&name.as_str())
+            || session.roles.is_none_or(|roles| roles.contains_key(&name));
+        (!there).then_some(name)
+    };
+    let role = parts.first().filter(|_| with_role).and_then(|role| missing(role, !of_a_role));
+    if let Some(name) = role.or_else(|| rest.first().filter(|_| of_a_role).and_then(|of| missing(of, false))) {
+        return refused("42704", format!("role \"{name}\" does not exist"));
+    }
+    if matches!(function, "has_table_privilege" | "has_column_privilege" | "has_any_column_privilege")
+        && let Some(written) = constant_text(rest[0])
+        && !is_system_relation(&written, session)
+    {
+        let name = crate::core::rql::sequence::sequence_name_of(&written);
+        // (A table of that name is in `public`.)
+        let of_the_schema = written.trim().to_ascii_lowercase().starts_with("information_schema.");
+        let named = if of_the_schema { Named::Missing } else { (session.relation)(&name) };
+        match named {
+            Named::Missing => return refused("42P01", format!("relation \"{written}\" does not exist")),
+            Named::Table(columns) if base == 3 => {
+                if let Some(column) = constant_text(rest[1]).filter(|c| !columns.contains(c) && !SYSTEM_COLUMNS.contains(&c.as_str())) {
+                    return refused("42703", format!("column \"{column}\" of relation \"{name}\" does not exist"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let privileges = constant_text(rest[rest.len() - 1])?;
+    unknown_privilege(function, &privileges).map(|word| format!("unrecognized privilege type: \"{word}\"")).and_then(|m| refused("22023", m))
+}
+
+/// The roles PostgreSQL has from the start. None is kept here, and a tool that
+/// asks whether it is a member of one is told that it is not.
+const PREDEFINED_ROLES: [&str; 16] = [
+    "pg_checkpoint",
+    "pg_create_subscription",
+    "pg_database_owner",
+    "pg_execute_server_program",
+    "pg_maintain",
+    "pg_monitor",
+    "pg_read_all_data",
+    "pg_read_all_settings",
+    "pg_read_all_stats",
+    "pg_read_server_files",
+    "pg_signal_autovacuum_worker",
+    "pg_signal_backend",
+    "pg_stat_scan_tables",
+    "pg_use_reserved_connections",
+    "pg_write_all_data",
+    "pg_write_server_files",
+];
+
+const SYSTEM_COLUMNS: [&str; 6] = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+
+/// Whether `written` names a relation of the catalogue, which every role may
+/// read, and no more than read.
+fn is_system_relation(written: &str, session: &Session) -> bool {
+    use crate::core::rql::catalog_views::is_catalog_view;
+    let lower = written.trim().to_ascii_lowercase();
+    if lower.starts_with("information_schema.") {
+        return is_catalog_view(&lower);
+    }
+    let name = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+    // (A name no catalogue here has is a relation that is not there.)
+    name.starts_with("pg_")
+        && (is_catalog_view(name) || UNREAD_BY_ALL.contains(&name))
+        && !session.acl.is_some_and(|acl| crate::core::rql::privileges::owner_of(acl, name).is_some())
+}
+
+/// The relations of the catalogue only a superuser reads.
+const UNREAD_BY_ALL: [&str; 5] = ["pg_authid", "pg_shadow", "pg_statistic", "pg_subscription", "pg_user_mapping"];
+
+/// The text of a quoted constant, under a cast or not.
+fn constant_text(argument: &str) -> Option<String> {
+    let a = argument.split("::").next().unwrap_or(argument).trim();
+    a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+}
+
 /// A name argument: a quoted constant (under a cast or not), or one of the
 /// session's own names (`current_user`, `session_user`, `current_database()`).
 /// `None` for anything else, such as an oid column of a catalogue query.
 fn name_argument(argument: &str, session: &Session) -> Option<String> {
-    let a = argument.split("::").next().unwrap_or(argument).trim();
+    let a = uncast(argument);
     match a.to_ascii_lowercase().as_str() {
         "current_user" | "current_role" | "user" => return Some(session.user.to_string()),
         "session_user" => return Some(session.session_user.to_string()),
@@ -119,7 +340,67 @@ fn name_argument(argument: &str, session: &Session) -> Option<String> {
         }
         _ => {}
     }
+    // One constant, not `'a' || 'b'`.
+    if !a.starts_with('\'') || crate::core::sql_scan::string_literal_end(a.as_bytes(), 0, false) != a.len() {
+        return None;
+    }
     a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+}
+
+/// `argument` without the parentheses and the casts around it: a function's
+/// body has its arguments as `CAST(('t') AS text)`.
+fn uncast(argument: &str) -> &str {
+    use crate::core::rql::column_default::peel_enclosing_parens;
+    let mut a = peel_enclosing_parens(argument);
+    loop {
+        // (Types alone follow a cast of the whole: not `'a'::text || b`.)
+        let of_type = |b: u8| is_identifier_byte(b) || b.is_ascii_whitespace() || b".:\"(),[]".contains(&b);
+        let cast = a.split_once("::").filter(|(_, ty)| ty.bytes().all(of_type)).map(|(x, _)| x);
+        let inner = text_cast(a).or(cast).map_or(a, peel_enclosing_parens);
+        if inner.len() == a.len() {
+            return a;
+        }
+        a = inner;
+    }
+}
+
+/// What is cast in `CAST(x AS text)`, `None` for any other expression.
+fn text_cast(a: &str) -> Option<&str> {
+    if !crate::core::sql_scan::starts_with_keyword(a, "CAST") {
+        return None;
+    }
+    let open = a.len() - a["CAST".len()..].trim_start().len();
+    if !a[open..].starts_with('(') || matching_close(a, open)? + 1 != a.len() {
+        return None;
+    }
+    let inner = &a[open + 1..a.len() - 1];
+    let at = find_keyword(inner, "AS", 0)?;
+    is_text_type(&inner[at + "AS".len()..]).then(|| inner[..at].trim())
+}
+
+fn is_text_type(ty: &str) -> bool {
+    ["text", "varchar", "character varying", "name"].iter().any(|t| ty.trim().eq_ignore_ascii_case(t))
+}
+
+/// Whether an expression gives a relation's name and not its oid: one cast to
+/// text, one put together (`schemaname || '.' || tablename`), or a column
+/// called so (`relname`, `tablename`).
+fn gives_a_name(expression: &str) -> bool {
+    let e = crate::core::rql::column_default::peel_enclosing_parens(expression);
+    let last = e.rsplit('.').next().unwrap_or(e).trim_matches('"');
+    text_cast(e).is_some()
+        || e.rsplit_once("::").is_some_and(|(_, ty)| is_text_type(ty))
+        || crate::core::sql_scan::split_top_level(e, b'|').len() > 1
+        || (last.bytes().all(is_identifier_byte) && last.to_ascii_lowercase().ends_with("name"))
+}
+
+/// `SELECT WITH GRANT OPTION` as the privilege, and whether the option to
+/// grant it is asked for.
+fn grant_option_of(privilege: &str) -> (&str, bool) {
+    match privilege.strip_suffix(" WITH GRANT OPTION") {
+        Some(base) => (base.trim(), true),
+        None => (privilege, false),
+    }
 }
 
 /// A privilege function's answer: `TRUE` or `FALSE` when its object is
@@ -128,6 +409,12 @@ fn name_argument(argument: &str, session: &Session) -> Option<String> {
 /// 'SELECT')` over `pg_class`), or `None` (left as written) for a form this
 /// does not read.
 fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<String> {
+    session.acl?;
+    misnamed(function, args, session).or_else(|| answer_of(function, args, session))
+}
+
+/// [`privilege_answer`] of names there is something by.
+fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
     use crate::core::rql::privileges as p;
     let acl = session.acl?;
     if function == "pg_has_role"
@@ -137,7 +424,7 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     }
     let raw: Vec<&str> = crate::core::sql_scan::split_top_level(args, b',').into_iter().map(str::trim).collect();
     // An optional role first: two arguments (three for a column) without.
-    let base = if function == "has_column_privilege" { 3 } else { 2 };
+    let base = arguments_without_role(function);
     let (role, rest) = match raw.len() {
         n if n == base => (session.user.to_string(), &raw[..]),
         n if n == base + 1 => match name_argument(raw[0], session) {
@@ -154,12 +441,12 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     if wanted.is_empty() {
         return None;
     }
-    let superuser = session.superuser && role == session.user;
+    let superuser =
+        session.superuser && role == session.user || session.roles.is_some_and(|roles| roles.get(&role) == Some(&true));
+    // The column, which may have a grant of its own.
+    let column = if base == 3 { name_argument(rest[1], session) } else { None };
     let holds = |object: &str, privilege: &str| -> bool {
-        let (privilege, with_grant) = match privilege.strip_suffix(" WITH GRANT OPTION") {
-            Some(base) => (base.trim(), true),
-            None => (privilege, false),
-        };
+        let (privilege, with_grant) = grant_option_of(privilege);
         if superuser {
             return true;
         }
@@ -167,34 +454,58 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
             "has_table_privilege" | "has_sequence_privilege" | "has_column_privilege" => {
                 if with_grant {
                     p::may_grant(acl, &role, object, privilege)
+                        || column.as_ref().is_some_and(|c| p::may_grant_column(acl, &role, object, privilege, |name| name == c))
                 } else {
                     p::allows(acl, &role, object, privilege)
+                        || column.as_ref().is_some_and(|c| p::granted_columns(acl, &role, object, privilege).contains(c))
                 }
+            }
+            "has_any_column_privilege" if with_grant => {
+                p::may_grant(acl, &role, object, privilege) || p::may_grant_column(acl, &role, object, privilege, |_| true)
             }
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
+            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &format!("@function:{object}"), privilege),
             "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
+            "has_database_privilege" if with_grant => {
+                let privilege = if privilege == "TEMP" { "TEMPORARY" } else { privilege };
+                object == session.database && p::may_grant(acl, &role, p::DATABASE_KEY, privilege)
+            }
             "has_database_privilege" => object == session.database && p::may_use_database(acl, &role, privilege),
             // Schemas are one namespace: every role may name its objects,
             // and may create one unless CREATE was revoked from PUBLIC.
+            "has_schema_privilege" if with_grant => p::may_grant(acl, &role, p::SCHEMA_KEY, privilege),
             "has_schema_privilege" => match privilege {
                 "USAGE" => true,
                 "CREATE" => p::may_create(acl, &role),
                 _ => false,
             },
+            // Either option asks who may make others members of it.
+            "pg_has_role" if with_grant || privilege.ends_with(" WITH ADMIN OPTION") => p::has_admin_option(acl, &role, object),
             "pg_has_role" => p::has_role(acl, &role, privilege).iter().any(|r| r == object),
             _ => false,
         }
     };
     let answer = |yes: bool| Some(if yes { "TRUE" } else { "FALSE" }.to_string());
     if let Some(named) = name_argument(rest[0], session) {
+        if matches!(function, "has_table_privilege" | "has_column_privilege" | "has_any_column_privilege")
+            && is_system_relation(&named, session)
+        {
+            let name = crate::core::rql::sequence::sequence_name_of(&named);
+            return answer(superuser || wanted.iter().any(|w| w == "SELECT") && !UNREAD_BY_ALL.contains(&name.as_str()));
+        }
         let object = crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim());
         let yes = wanted.iter().any(|w| holds(&object, w));
+        // Which column is not known here (its number, an expression), and
+        // some have grants of their own.
+        if !yes && base == 3 && column.is_none() && wanted.iter().any(|w| !p::granted_columns(acl, &role, &object, grant_option_of(w).0).is_empty()) {
+            return None;
+        }
         // Another role may be a superuser, which its memberships do not say.
-        if !yes && function == "pg_has_role" && role != session.user {
+        if !yes && function == "pg_has_role" && role != session.user && session.roles.is_none() {
             return Some(is_superuser(&role));
         }
         return answer(yes);
@@ -213,13 +524,22 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
                 return answer(true);
             }
             // Every owned relation the role holds one of the privileges on,
-            // by the oid the catalogue gives its name.
-            let mut oids: Vec<i64> = acl
+            // by its name or by the oid the catalogue gives that.
+            let held = acl
                 .iter()
                 .filter(|r| r.privilege == "OWNER" && !r.relation.starts_with('@'))
-                .filter(|r| wanted.iter().any(|w| holds(&r.relation, w)))
-                .map(|r| crate::core::rql::catalog_model::oid_of(&r.relation))
-                .collect();
+                .filter(|r| wanted.iter().any(|w| holds(&r.relation, w)));
+            if gives_a_name(expression) {
+                let mut names: Vec<String> =
+                    held.flat_map(|r| [literal(&r.relation), literal(&format!("public.{}", r.relation))]).collect();
+                names.sort();
+                names.dedup();
+                return match names.is_empty() {
+                    true => answer(false),
+                    false => Some(format!("(({expression}) IN ({}))", names.join(", "))),
+                };
+            }
+            let mut oids: Vec<i64> = held.map(|r| crate::core::rql::catalog_model::oid_of(&r.relation)).collect();
             oids.sort_unstable();
             oids.dedup();
             if oids.is_empty() {
@@ -263,7 +583,7 @@ fn privilege_over_role_column(
         a.join(", ")
     };
     // A name no role has: what PUBLIC alone gives.
-    let other = privilege_answer(function, &args_for("\u{1}rdb no role"), session)?;
+    let other = answer_of(function, &args_for("\u{1}rdb no role"), session)?;
     // `(role = 'r' AND answer) OR …`, an answer of TRUE or FALSE folded
     // away, so the whole stays a condition the WHERE reader takes.
     let arm = |test: String, answer: &str| -> Option<String> {
@@ -277,7 +597,7 @@ fn privilege_over_role_column(
     // A superuser holds every privilege.
     let mut arms: Vec<String> = vec![format!("({role_expr}) IN (SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper)")];
     for role in &roles {
-        let answer = privilege_answer(function, &args_for(role), session)?;
+        let answer = answer_of(function, &args_for(role), session)?;
         if answer != other {
             differing.push(literal(role));
             arms.extend(arm(format!("({role_expr}) = {}", literal(role)), &answer));
@@ -385,6 +705,78 @@ fn has_role_over_column(args: &str, session: &Session, acl: &[crate::core::rql::
             Some(format!("({})", arms.join(" OR ")))
         }
     }
+}
+
+/// The values a statement's `DEFAULT`s may ask of its session, kept where the
+/// statement runs: a row is made up far from the session.
+pub(crate) struct Kept {
+    user: String,
+    session_user: String,
+    superuser: bool,
+    database: String,
+    backend_pid: i32,
+    settings: std::collections::HashMap<String, String>,
+}
+
+tokio::task_local! {
+    static KEPT: std::sync::Arc<Kept>;
+}
+
+/// What `stmt` may ask by a `DEFAULT`, where a table of this process has such
+/// a one, or `stmt` may give one to the rows a table has.
+pub(super) fn kept_for(state: &super::SessionState, stmt: &str) -> Option<std::sync::Arc<Kept>> {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let head = after_leading_comments(stmt).trim_start();
+    let declares = || ["ALTER", "CREATE"].iter().any(|verb| starts_with_keyword(head, verb));
+    if starts_with_keyword(head, "SELECT") || !(crate::core::rql::table_defaults::may_ask_the_session() || declares()) {
+        return None;
+    }
+    let mut settings = state.settings.clone();
+    for name in SETTINGS {
+        if !settings.contains_key(*name)
+            && let Some(value) = super::show_parameter(state, name)
+        {
+            settings.insert(name.to_string(), value);
+        }
+    }
+    Some(std::sync::Arc::new(Kept {
+        user: state.principal.name.clone(),
+        session_user: state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone(),
+        superuser: state.principal.may_administer(),
+        database: state.database_name.to_string(),
+        backend_pid: state.backend_pid,
+        settings,
+    }))
+}
+
+/// Runs `f` with `kept` in reach of [`put_in`].
+pub(super) async fn keeping<F: std::future::Future>(kept: Option<std::sync::Arc<Kept>>, f: F) -> F::Output {
+    match kept {
+        Some(kept) => KEPT.scope(kept, f).await,
+        None => f.await,
+    }
+}
+
+/// `sql` with the running statement's session values in it, `xact` its
+/// transaction; `None` outside a statement of a session.
+pub(crate) fn put_in(sql: &str, xact: u64) -> Option<Result<String, (&'static str, String)>> {
+    let kept = KEPT.try_with(|kept| kept.clone()).ok()?;
+    let setting = |key: &str| kept.settings.get(key).cloned().or_else(|| super::known_settings::value(key).map(str::to_string));
+    let no_cursors = || Vec::new();
+    let session = Session {
+        user: &kept.user,
+        session_user: &kept.session_user,
+        superuser: kept.superuser,
+        acl: None,
+        roles: None,
+        relation: &|_| Named::Other,
+        database: &kept.database,
+        backend_pid: kept.backend_pid,
+        xact,
+        setting: &setting,
+        cursors: &no_cursors,
+    };
+    Some(rewrite(sql, &session).map(|text| text.unwrap_or_else(|| sql.to_string())))
 }
 
 /// `sql` with each session value replaced; `None` when it names none, an
@@ -522,6 +914,8 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "now",
             "pg_backend_pid",
             // rewrite_values
+            "pg_blocking_pids",
+            "inet_client_",
             "pg_is_in_recovery",
             "_wal_",
             "txid_current",
@@ -537,6 +931,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
 /// What [`rewrite_values`] looks for before it reads a statement.
 const VALUE_WORDS: &[&str] = &[
     "current_", "session_user", "pg_backend_pid", "pg_is_in_recovery", "_privilege", "pg_has_role", "_wal_", "txid_current",
+    "inet_client_", "pg_blocking_pids",
 ];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
@@ -767,12 +1162,13 @@ fn sessions_relation(session: &Session) -> String {
     let now = std::time::SystemTime::now();
     let ms = |t: std::time::SystemTime| format!("{:.3}", now.duration_since(t).unwrap_or_default().as_secs_f64() * 1000.0);
     let null = || "NULL".to_string();
+    let sees = session.sees();
     let rows = crate::core::cancel::activities()
         .into_iter()
         .filter(|(_, a)| a.state != "starting")
         .filter(|(_, a)| session.superuser || a.database == session.database)
         .map(|(pid, a)| {
-            let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+            let shown = sees(&a.user);
             let active = a.state == "active";
             let client = match (a.client_addr, a.client_port) {
                 (Some(ip), Some(port)) => format!("{ip}:{port}"),
@@ -914,12 +1310,13 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 ("backend_xmin", "bigint"), ("query_id", "bigint"), ("query", "text"), ("backend_type", "text"),
             ];
             let null = || "NULL".to_string();
+            let sees = session.sees();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
                 .filter(|(_, a)| session.superuser || a.database == session.database)
                 .map(|(pid, a)| {
-                    let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+                    let shown = sees(&a.user);
                     let at = |t: Option<std::time::SystemTime>| if shown { t.map_or_else(null, timestamp_sql) } else { null() };
                     vec![
                         crate::core::rql::catalog_model::oid_of(&a.database).to_string(),
@@ -957,12 +1354,13 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
             typed_relation(&columns, rows)
         }
         "pg_stat_gssapi" => {
+            let sees = session.sees();
             let rows = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(_, a)| a.state != "starting")
                 .filter(|(_, a)| session.superuser || a.database == session.database)
                 .map(|(pid, a)| {
-                    let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+                    let shown = sees(&a.user);
                     let no = if shown { "false" } else { "NULL" }.to_string();
                     vec![pid.to_string(), no.clone(), "NULL".to_string(), no.clone(), no]
                 })
@@ -1235,7 +1633,7 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
             (
                 "current_database" | "pg_backend_pid" | "pg_is_in_recovery" | "current_schemas" | "current_setting" | "pg_current_wal_lsn"
                 | "pg_current_wal_flush_lsn" | "pg_current_wal_insert_lsn" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "txid_current" | "pg_current_xact_id",
+                | "txid_current" | "pg_current_xact_id" | "inet_client_addr" | "inet_client_port" | "pg_blocking_pids",
                 true,
             ) => {
                 let open = j + gap;
@@ -1247,6 +1645,21 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
                 let value = match word.as_str() {
                     "current_database" if args.is_empty() => Some(literal(session.database)),
                     "pg_backend_pid" if args.is_empty() => Some(session.backend_pid.to_string()),
+                    "pg_blocking_pids" if !args.is_empty() => {
+                        // (What it asks about may be `pg_backend_pid()`.)
+                        let asked = format!("SELECT 0 + ({args})");
+                        let asked = rewrite_values(&asked, session)?.unwrap_or(asked);
+                        Some(blocking_pids(asked.trim_start_matches("SELECT "), session))
+                    }
+                    "inet_client_addr" if args.is_empty() => Some(match crate::core::cancel::client_of(session.backend_pid) {
+                        // (Not `::inet`, which a text column's default drops.)
+                        Some((ip, _)) => format!("CAST('{ip}' AS inet)"),
+                        None => "NULL::inet".to_string(),
+                    }),
+                    "inet_client_port" if args.is_empty() => Some(match crate::core::cancel::client_of(session.backend_pid) {
+                        Some((_, port)) => port.to_string(),
+                        None => "NULL::integer".to_string(),
+                    }),
                     // No server here replays another's log as a hot
                     // standby: a replica applies its peer's commits as
                     // ordinary transactions. `pg_dump` asks this first.
@@ -1296,6 +1709,127 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
+}
+
+/// `sql`, which runs as `user` inside another role's statement (the body of
+/// a `SECURITY DEFINER` function, the policies of what it reads), with that
+/// role for `current_user`, and as the role a privilege function that names
+/// none asks about. `None` when it names neither. The session's other values
+/// are left for [`rewrite`].
+pub(crate) fn with_user(sql: &str, user: &str) -> Option<String> {
+    let names_the_user = ["current_user", "current_role", "user"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !names_the_user && !names_privilege_function(sql) {
+        return None;
+    }
+    let bare_user = asks_for_user(sql);
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    let mut opens: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            opens.push(i);
+        } else if bytes[i] == b')' {
+            opens.pop();
+        }
+        let starts_word = is_identifier_byte(bytes[i])
+            && !bytes[i].is_ascii_digit()
+            && (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.' || bytes[i - 1] == b'"' || bytes[i - 1] == b'$'));
+        if !starts_word {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && is_identifier_byte(bytes[j]) {
+            j += 1;
+        }
+        let word = sql[i..j].to_ascii_lowercase();
+        let next = sql[j..].trim_start();
+        let before = previous_word(sql, i);
+        if next.starts_with('(') && PRIVILEGE_FUNCTIONS.contains(&word.as_str()) {
+            let open = sql.len() - next.len();
+            let named = if word == "has_column_privilege" { 4 } else { 3 };
+            let args = matching_close(sql, open).map(|close| crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').len());
+            if args == Some(named - 1) {
+                out.push_str(&sql[copied..=open]);
+                out.push_str(&format!("{}, ", literal(user)));
+                copied = open + 1;
+            }
+            i = j;
+            continue;
+        }
+        let is_the_user = match word.as_str() {
+            "current_user" | "current_role" => true,
+            // As [`rewrite_values`] tells it from a column.
+            "user" => {
+                bare_user
+                    && (sql[..i].trim_end().ends_with(|c: char| "(,=<>|".contains(c))
+                        || before.is_some_and(|w| w.eq_ignore_ascii_case("SELECT")))
+            }
+            _ => false,
+        };
+        if is_the_user && !next.starts_with(['.', '(']) && !before.is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+            out.push_str(&sql[copied..i]);
+            out.push_str(&literal(user));
+            if stands_alone_as_select_item(sql, opens.last().map_or(0, |p| p + 1), i, j, !opens.is_empty()) {
+                out.push_str(&format!(" AS \"{word}\""));
+            }
+            copied = j;
+        }
+        i = j;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `pg_blocking_pids(asked)` as things stand: whom each waiting session waits
+/// for, for a table, a row or an advisory lock. As in `pg_locks`, a superuser
+/// is told of every database's.
+fn blocking_pids(asked: &str, session: &Session) -> String {
+    let mut waits: std::collections::BTreeMap<i32, std::collections::BTreeSet<i32>> = Default::default();
+    let sessions = crate::core::cancel::lock_owners();
+    let databases = crate::core::database::catalog::served().map(|c| c.all()).unwrap_or_default();
+    let here = |name: &str| session.superuser || name == session.database;
+    for db in databases.iter().filter(|d| here(&d.name)) {
+        let pid = |tx: u64| sessions.iter().find(|(_, name, acts_for)| *name == db.name && acts_for.contains(&tx)).map(|s| s.0);
+        let locks = db.row_locks.table_locks();
+        let tables = locks.listed().into_iter().filter(|l| !l.granted).flat_map(|l| {
+            let blockers = locks.blockers(l.owner);
+            blockers.into_iter().map(move |by| (l.owner.id(), by.id()))
+        });
+        let rows = db.row_locks.listed_waits().into_iter().flat_map(|(waiter, by)| by.into_iter().map(move |by| (waiter, by)));
+        for (waiter, by) in tables.chain(rows) {
+            if let (Some(waiter), Some(by)) = (pid(waiter), pid(by))
+                && waiter != by
+            {
+                waits.entry(waiter).or_default().insert(by);
+            }
+        }
+    }
+    let advisory = crate::pgwire::advisory::listed();
+    for waiter in advisory.iter().filter(|l| !l.granted) {
+        let known = session.superuser || databases.iter().any(|d| d.id == waiter.database && here(&d.name));
+        let same = |l: &&crate::pgwire::advisory::Listed| l.granted && (l.database, l.pair, l.key) == (waiter.database, waiter.pair, waiter.key);
+        if known {
+            waits.entry(waiter.pid).or_default().extend(advisory.iter().filter(same).map(|l| l.pid).filter(|pid| *pid != waiter.pid));
+        }
+    }
+    if waits.is_empty() {
+        return "'{}'::integer[]".to_string();
+    }
+    let when = |(waiter, by): (&i32, &std::collections::BTreeSet<i32>)| {
+        let by: Vec<String> = by.iter().map(i32::to_string).collect();
+        format!(" WHEN {waiter} THEN '{{{}}}'::integer[]", by.join(","))
+    };
+    format!("(CASE {asked}{} ELSE '{{}}'::integer[] END)", waits.iter().map(when).collect::<String>())
 }
 
 /// Where the change stream stands, as `X/Y`: where customers share the
@@ -1408,6 +1942,84 @@ mod tests {
         assert_eq!(run("SELECT * FROM sessions").unwrap(), None);
     }
 
+    /// PostgreSQL's: a role sees what its own sessions do and those of a role
+    /// whose rights it has, and after a `SET ROLE` not what it logged in as.
+    #[test]
+    fn whose_sessions_a_role_sees() {
+        use crate::core::rql::privileges::AclRow;
+        let acl: Vec<AclRow> = [("team", "alice"), ("pg_read_all_stats", "eve")]
+            .iter()
+            .map(|(of, member)| AclRow {
+                relation: format!("@role:{of}"),
+                grantee: member.to_string(),
+                privilege: "MEMBER".into(),
+                grantor: String::new(),
+                grantable: false,
+            })
+            .collect();
+        let sees = |user: &str, superuser: bool, of: &str| {
+            let session = Session {
+                user,
+                session_user: "login",
+                superuser,
+                acl: Some(&acl),
+                roles: None,
+                relation: &|_| Named::Other,
+                database: "shop",
+                backend_pid: 42,
+                xact: 7,
+                setting: &|_| None,
+                cursors: &|| Vec::new(),
+            };
+            session.sees()(of)
+        };
+        assert!(sees("alice", false, "alice") && sees("alice", false, "team"));
+        assert!(!sees("alice", false, "login") && !sees("team", false, "alice"));
+        assert!(sees("eve", false, "login") && sees("root", true, "login"));
+        assert!(names_sessions("SHOW SESSIONS") && names_sessions("select * from PG_STAT_ACTIVITY"));
+    }
+
+    /// An argument out of a function's body is under a cast; a name is asked
+    /// for among names, an oid among oids.
+    #[test]
+    fn a_relation_is_asked_for_by_name_or_by_oid() {
+        use crate::core::rql::privileges::AclRow;
+        let row = |grantee: &str, privilege: &str| AclRow {
+            relation: "cu".into(),
+            grantee: grantee.into(),
+            privilege: privilege.into(),
+            grantor: String::new(),
+            grantable: false,
+        };
+        let acl = [row("root", "OWNER"), row("alice", "SELECT")];
+        let session = Session {
+            user: "alice",
+            session_user: "alice",
+            superuser: false,
+            acl: Some(&acl),
+            roles: None,
+            relation: &|_| Named::Other,
+            database: "shop",
+            backend_pid: 42,
+            xact: 7,
+            setting: &|_| None,
+            cursors: &|| Vec::new(),
+        };
+        let asked = |args: &str| privilege_answer("has_table_privilege", args, &session);
+        for named in ["'cu'", "('cu')", "'cu'::text", "CAST(('cu') AS text)", "cast('cu'::name as varchar)", "'cu'::regclass"] {
+            assert_eq!(asked(&format!("{named}, 'SELECT'")).as_deref(), Some("TRUE"), "{named}");
+            assert_eq!(asked(&format!("{named}, CAST(('INSERT') AS text)")).as_deref(), Some("FALSE"), "{named}");
+        }
+        let put_together = ["'c' || 'u'", "CAST(('c' || 'u') AS text)", "'public.'::text || relname", "s.nspname || '.' || c.relname"];
+        for name in ["CAST((x) AS text)", "x::text", "c.relname", "\"tablename\""].into_iter().chain(put_together) {
+            assert_eq!(asked(&format!("{name}, 'SELECT'")), Some(format!("(({name}) IN ('cu', 'public.cu'))")));
+        }
+        let oid = crate::core::rql::catalog_model::oid_of("cu");
+        for by_oid in ["c.oid", "CAST(x AS oid)", "x::text::oid"] {
+            assert_eq!(asked(&format!("{by_oid}, 'SELECT'")), Some(format!("(({by_oid}) IN ({oid}))")));
+        }
+    }
+
     fn run(sql: &str) -> Result<Option<String>, (&'static str, String)> {
         let setting = |key: &str| match key {
             "server_version_num" => Some("170000".to_string()),
@@ -1421,6 +2033,8 @@ mod tests {
                 session_user: "alice",
                 superuser: false,
                 acl: None,
+                roles: None,
+                relation: &|_| Named::Other,
                 database: "shop",
                 backend_pid: 42,
                 xact: 7,
@@ -1538,6 +2152,37 @@ mod tests {
             "CREATE VIEW v AS SELECT current_user",
         ] {
             assert_eq!(run(sql).unwrap(), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_words_a_privilege_function_knows() {
+        for (function, words, unknown) in [
+            ("has_table_privilege", "select, INSERT with grant option", None),
+            ("has_table_privilege", "select, usage", Some("usage")),
+            ("has_table_privilege", "", Some("")),
+            ("has_table_privilege", "select with admin option", Some("select with admin option")),
+            ("has_column_privilege", "delete", Some("delete")),
+            ("has_database_privilege", "temp, connect", None),
+            ("pg_has_role", " member , usage with admin option", None),
+            ("pg_has_role", "foo", Some("foo")),
+        ] {
+            assert_eq!(unknown_privilege(function, words), unknown, "{function} {words}");
+        }
+    }
+
+    /// Every role is read only where one is named.
+    #[test]
+    fn a_role_is_looked_for_where_one_is_named() {
+        for (sql, asks) in [
+            ("SELECT has_table_privilege('t', 'select')", false),
+            ("SELECT has_table_privilege(current_user, 't', 'select')", false),
+            ("SELECT has_table_privilege('ra', 't', 'select')", true),
+            ("SELECT pg_has_role('ra', 'member')", true),
+            ("SELECT 'has_table_privilege(''ra'', 1, 2)'", false),
+            ("SELECT 1 -- pg_has_role('ra', 'member')", false),
+        ] {
+            assert_eq!(asks_of_a_named_role(sql, &[]), asks, "{sql}");
         }
     }
 

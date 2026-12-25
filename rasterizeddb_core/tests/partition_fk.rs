@@ -176,9 +176,10 @@ fn inserts_updates_and_every_delete_action_answer_like_the_plain_twin() {
         // A parent with no child goes whatever the action.
         q.ok("DELETE FROM {p} WHERE id = 24");
         let blocking = matches!(action, "NO ACTION" | "RESTRICT");
+        let code = if action == "RESTRICT" { "23001" } else { "23503" };
         for delete in ["DELETE FROM {p} WHERE id = 2", "DELETE FROM {p} WHERE id IN (5, 6)", "DELETE FROM {p} WHERE id >= 20"] {
             if blocking {
-                q.err(delete, "23503");
+                q.err(delete, code);
             } else {
                 q.ok(delete);
             }
@@ -193,7 +194,7 @@ fn inserts_updates_and_every_delete_action_answer_like_the_plain_twin() {
         q.same_rows();
         q.err("INSERT INTO {c} (cid, pid, v) VALUES (200, 999, 0)", "23503");
         if blocking {
-            q.err("DELETE FROM {p} WHERE id = 3", "23503");
+            q.err("DELETE FROM {p} WHERE id = 3", code);
         } else {
             q.ok("DELETE FROM {p} WHERE id = 3");
         }
@@ -244,7 +245,8 @@ fn on_update_actions_from_a_plain_parent_answer_like_the_twin() {
         for (i, (suffix, _, _)) in CONFIGS.iter().enumerate() {
             let moved = q.on(i, "UPDATE {p} SET id = 50 WHERE id = 2");
             if matches!(action, "NO ACTION" | "RESTRICT") {
-                assert_eq!(moved.expect_err(action).code, "23503", "{suffix}");
+                let code = if action == "RESTRICT" { "23001" } else { "23503" };
+                assert_eq!(moved.expect_err(action).code, code, "{suffix}");
             } else {
                 moved.unwrap_or_else(|e| panic!("{suffix} {action}: {e}"));
             }
@@ -808,7 +810,7 @@ fn cross_type_keys_compare_as_postgres_compares_them() {
                         match (out, action, referenced) {
                             (Ok(_), _, 0) | (Ok(_), "CASCADE", _) => {}
                             (Err(e), "RESTRICT", r) if *r > 0 => {
-                                assert_eq!(e.code, "23503", "{label}: deleting {v}: {e}");
+                                assert_eq!(e.code, "23001", "{label}: deleting {v}: {e}");
                                 continue;
                             }
                             (other, _, _) => panic!("{label}: deleting {v}: {other:?}"),

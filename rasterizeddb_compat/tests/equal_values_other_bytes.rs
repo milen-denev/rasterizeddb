@@ -724,7 +724,7 @@ async fn a_referenced_key_respelled_is_still_referenced() {
     run(&c, "CREATE TABLE c (id INT, k NUMERIC REFERENCES p (k) ON UPDATE RESTRICT)").await;
     run(&c, "INSERT INTO c VALUES (1, 1.0)").await;
     // (PostgreSQL 18 gives this one 23001, 17 and before 23503.)
-    refused(&c, "UPDATE p SET k = 1.0 WHERE k = 1", "23503").await;
+    refused(&c, "UPDATE p SET k = 1.0 WHERE k = 1", "23001").await;
 
     run(&c, "CREATE TABLE pp (a INT, k NUMERIC, PRIMARY KEY (a, k))").await;
     run(&c, "CREATE TABLE cc (id INT, a INT, k NUMERIC, FOREIGN KEY (a, k) REFERENCES pp (a, k))").await;

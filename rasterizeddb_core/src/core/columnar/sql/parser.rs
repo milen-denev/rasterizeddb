@@ -770,7 +770,7 @@ impl Parser {
                 esc.push(self.concat()?);
             }
             let regex = Expr::Function { name: "SIMILAR_TO_ESCAPE".into(), args: esc, distinct: false, star: false };
-            let call = Expr::Function { name: "REGEXP_LIKE".into(), args: vec![l, regex], distinct: false, star: false };
+            let call = Expr::Function { name: "__RDB_REGEXP".into(), args: vec![l, regex], distinct: false, star: false };
             return Ok(if negated { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
         }
         if negated {
@@ -784,7 +784,8 @@ impl Parser {
                 return Ok(Expr::Function { name: name.into(), args: vec![l, r], distinct: false, star: false });
             }
         }
-        // POSIX regular expressions: the row executor's `regexp_like`.
+        // POSIX regular expressions: the row executor's `regexp_like`,
+        // over a `character(n)` with its blanks.
         for (sym, flags, not) in [("~", false, false), ("~*", true, false), ("!~", false, true), ("!~*", true, true)] {
             if self.peek().is_some_and(|t| t.is_sym(sym)) {
                 self.at += 1;
@@ -793,7 +794,7 @@ impl Parser {
                 if flags {
                     args.push(Expr::Literal(Literal::Str("i".into())));
                 }
-                let call = Expr::Function { name: "REGEXP_LIKE".into(), args, distinct: false, star: false };
+                let call = Expr::Function { name: "__RDB_REGEXP".into(), args, distinct: false, star: false };
                 return Ok(if not { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
             }
         }
@@ -836,6 +837,14 @@ impl Parser {
             if list.is_empty() {
                 return Err("an empty array".into());
             }
+            // Constants alone are an array of text, whose blanks count beside
+            // a `character(n)`, where those of a list's do not.
+            let texts = list.iter().all(|x| matches!(x, Expr::Literal(Literal::Str(_) | Literal::Null)));
+            let blanks = list.iter().any(|x| matches!(x, Expr::Literal(Literal::Str(s)) if s.ends_with(' ')));
+            let l = match texts && blanks {
+                true => Expr::Cast { expr: l.boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } },
+                false => l,
+            };
             return Ok(Expr::InList { expr: l.boxed(), list, negated });
         }
         let r = self.concat()?;
@@ -1377,7 +1386,8 @@ impl Parser {
 /// The text of an interval, however PostgreSQL lets it be written.
 pub(crate) fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
     interval_pairs(text).or_else(|e| {
-        let iv = crate::core::pg_types::parse_interval(text).ok_or(e)?;
+        // (An infinity is the row executor's.)
+        let iv = crate::core::pg_types::parse_interval(text).filter(|iv| iv.infinity().is_none()).ok_or(e)?;
         Ok((i64::from(iv.months), i64::from(iv.days), iv.micros))
     })
 }

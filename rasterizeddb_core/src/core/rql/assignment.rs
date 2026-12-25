@@ -13,10 +13,11 @@
 //! always the type PostgreSQL gives it, and a statement that is right must
 //! not be refused for that.
 //!
-//! A string, a number or TRUE written in the statement decides nothing: a
-//! bound parameter, a function's argument and a PL/pgSQL variable are in the
-//! text as such a constant, and their type is not. `CASE id WHEN $1 THEN
-//! $2::date … END` reads as a `CASE` of strings here and is a date.
+//! A string or a number written in the statement decides nothing: a bound
+//! parameter, a function's argument and a PL/pgSQL variable are in the text
+//! as such a constant, and their type is not. `CASE id WHEN $1 THEN $2::date
+//! … END` reads as a `CASE` of strings here and is a date. TRUE and a
+//! condition are booleans, whoever wrote them.
 //!
 //! The MySQL and SQL Server front ends convert text and numbers into each
 //! other on assignment, as those servers do, and are not asked.
@@ -40,8 +41,8 @@ enum Family {
     Text,
     Number,
     Boolean,
-    /// Dates, times and intervals: assignable to one another often enough
-    /// that only the value's own path decides.
+    /// Dates, times and intervals, some of which become another
+    /// ([`moment_becomes`]).
     Moment,
     Uuid,
     Document,
@@ -58,7 +59,7 @@ fn family(oid: i64) -> Option<Family> {
         2950 => Family::Uuid,
         114 | 3802 => Family::Document,
         17 => Family::Bytes,
-        1000 | 1001 | 1005 | 1007 | 1009 | 1014 | 1015 | 1016 | 1021 | 1022 | 1115 | 1182 | 1185 | 1231 | 2951 => Family::Array,
+        199 | 1000 | 1001 | 1005 | 1007 | 1009 | 1014 | 1015 | 1016 | 1021 | 1022 | 1115 | 1182 | 1185 | 1231 | 2951 | 3807 => Family::Array,
         _ => return None,
     })
 }
@@ -68,15 +69,37 @@ fn family(oid: i64) -> Option<Family> {
 fn assignable(from: i64, to: i64) -> bool {
     match (family(from), family(to)) {
         (_, Some(Family::Text)) => true,
+        (Some(Family::Moment), Some(Family::Moment)) => moment_becomes(from, to),
         (Some(from), Some(to)) => from == to,
         _ => true,
     }
 }
 
+/// The casts among dates, times and intervals that PostgreSQL makes in an
+/// assignment.
+fn moment_becomes(from: i64, to: i64) -> bool {
+    const DATE: i64 = 1082;
+    const TIME: i64 = 1083;
+    const TIMESTAMP: i64 = 1114;
+    const TIMESTAMPTZ: i64 = 1184;
+    const INTERVAL: i64 = 1186;
+    const TIMETZ: i64 = 1266;
+    from == to
+        || match to {
+            DATE => matches!(from, TIMESTAMP | TIMESTAMPTZ),
+            TIME => matches!(from, TIMESTAMP | TIMESTAMPTZ | INTERVAL | TIMETZ),
+            TIMESTAMP => matches!(from, DATE | TIMESTAMPTZ),
+            TIMESTAMPTZ => matches!(from, DATE | TIMESTAMP),
+            INTERVAL => from == TIME,
+            TIMETZ => matches!(from, TIME | TIMESTAMPTZ),
+            _ => true,
+        }
+}
+
 /// PostgreSQL's 42804 for `stmt`, an `INSERT … SELECT` one of whose items is
 /// a column of a type its target column does not take, or an `UPDATE` that
-/// assigns such a column. `None` for every other
-/// statement.
+/// assigns such a column, or an `ALTER TABLE` that gives a column a type its
+/// default does not have. `None` for every other statement.
 pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let head = stmt.trim_start();
     if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
@@ -85,11 +108,19 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     if crate::core::sql_scan::starts_with_keyword(head, "UPDATE") {
         return update_refusal(database, head);
     }
+    if crate::core::sql_scan::starts_with_keyword(head, "ALTER") {
+        return super::default_types::retyped(database, head);
+    }
     if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") {
         return None;
     }
     let without_returning = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
-    let (prefix, source) = crate::core::rql::lexer_ir::insert_select_source(without_returning)?;
+    selected_refusal(database, without_returning).or_else(|| conflict_refusal(database, without_returning))
+}
+
+/// [`refusal`] of the values an `INSERT … SELECT` gives.
+fn selected_refusal(database: &Database, insert: &str) -> Option<String> {
+    let (prefix, source) = crate::core::rql::lexer_ir::insert_select_source(insert)?;
     let source = match crate::core::rql::join::find_phrase(source, &["ON", "CONFLICT"], 0) {
         Some(at) => &source[..at],
         None => source,
@@ -98,8 +129,127 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let kinds = select_kinds(database, source)?;
     kinds.iter().zip(&targets).find_map(|(from, (name, to))| {
         let Typed::Known(from) = *from else { return None };
-        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
+        (!takes(from, *to)).then(|| mismatch(name, *to, from))
     })
+}
+
+/// [`refusal`] of what `ON CONFLICT … DO UPDATE SET` assigns: values of the
+/// row that stands and of the one that was to be inserted.
+fn conflict_refusal(database: &Database, insert: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, find_phrase};
+    if !insert.contains('=') {
+        return None;
+    }
+    let conflict = find_phrase(insert, &["ON", "CONFLICT"], 0)?;
+    let update = find_phrase(insert, &["DO", "UPDATE"], conflict)?;
+    let set = find_keyword(insert, "SET", update)? + 3;
+    let end = find_keyword(insert, "WHERE", set).unwrap_or(insert.len());
+    // `t`, `t AS x`: what stands before the columns or the rows.
+    let named = insert.get("INSERT INTO".len()..conflict)?.trim_start();
+    let stop = ["VALUES", "SELECT", "WITH", "OVERRIDING", "DEFAULT", "TABLE"].iter().filter_map(|k| find_keyword(named, k, 0)).chain(named.find('(')).min()?;
+    let target = named[..stop].trim();
+    let table = target.split_whitespace().next()?;
+    assigned_refusal(database, table.trim_matches('"'), &format!("{target}, {table} AS excluded"), &insert[set..end])
+}
+
+/// PostgreSQL's 42804 for a number a client writes for a boolean column, in
+/// an `INSERT`, an `UPDATE` or a `MERGE`. Of a client's own text alone: a
+/// bound boolean stands in a statement as such a number. `real` gives the
+/// name a session's temporary table is kept under.
+pub(crate) fn number_for_boolean(database: &Database, stmt: &str, real: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    let is = |word: &str| crate::core::sql_scan::starts_with_keyword(head, word);
+    let (insert, update) = (is("INSERT"), is("UPDATE"));
+    if !(insert || update || is("MERGE")) || crate::core::statement_clock::front_end() || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    let mut words = head.split(|c: char| c.is_whitespace() || c == '(').filter(|w| !w.is_empty()).skip(if update { 1 } else { 2 });
+    let table = words.next().map(|w| if update && w.eq_ignore_ascii_case("ONLY") { words.next().unwrap_or(w) } else { w })?;
+    let table = crate::core::sql_scan::last_name_segment(table).trim_matches('"');
+    let kept = real(table);
+    let kept = kept.as_deref().unwrap_or(table);
+    // The one look most statements pay.
+    if !database.relation(kept)?.schema().fields.iter().any(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::BOOL) {
+        return None;
+    }
+    let columns = crate::core::rql::catalog_model::column_types(database, kept)?;
+    let found = |name: &str| {
+        let name = crate::core::sql_scan::last_name_segment(name.trim()).trim();
+        let bare = name.trim_matches('"');
+        columns.iter().find(|(n, _)| if name.starts_with('"') { n == bare } else { n.eq_ignore_ascii_case(bare) })
+    };
+    let judged = |column: Option<&(String, i64)>, value: &str| {
+        let (name, to) = column.filter(|(_, to)| *to == 16)?;
+        written_number(value).map(|from| mismatch(name, *to, from))
+    };
+    let assigned = |list: &str| crate::core::sql_scan::split_top_level(list, b',').into_iter().find_map(|one| {
+        let (name, value) = one.split_once('=')?;
+        judged(found(name), value)
+    });
+    let row = |names: Option<&[&str]>, values: &[&str]| {
+        values.iter().enumerate().find_map(|(at, value)| {
+            let column = match names {
+                Some(names) => names.get(at).and_then(|name| found(name)),
+                None => columns.get(at),
+            };
+            judged(column, value)
+        })
+    };
+    let head = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h).trim_end().trim_end_matches(';');
+    if update {
+        let set = find_keyword(head, "SET", 0)? + 3;
+        let end = ["FROM", "WHERE"].iter().filter_map(|k| find_keyword(head, k, set)).min().unwrap_or(head.len());
+        return assigned(&head[set..end]);
+    }
+    if !insert {
+        let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(head) else { return None };
+        return merge.clauses.iter().find_map(|clause| match &clause.action {
+            crate::core::rql::merge::Action::Update(list) => list.iter().find_map(|(name, value)| {
+                judged(columns.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)), value)
+            }),
+            crate::core::rql::merge::Action::Insert { columns: names, values: Some(values) } => {
+                let names: Option<Vec<&str>> = names.as_ref().map(|names| names.iter().map(String::as_str).collect());
+                row(names.as_deref(), &values.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            _ => None,
+        });
+    }
+    let conflict = crate::core::rql::join::find_phrase(head, &["ON", "CONFLICT"], 0);
+    let rows = &head[..conflict.unwrap_or(head.len())];
+    let of_rows = match find_keyword(rows, "VALUES", 0) {
+        Some(at) => {
+            let names = rows[..at].find('(').and_then(|open| Some(&rows[open + 1..crate::core::rql::expr::matching_paren(rows, open)?]));
+            let names: Option<Vec<&str>> = names.map(|names| crate::core::sql_scan::split_top_level(names, b','));
+            crate::core::sql_scan::split_top_level(&rows[at + 6..], b',').into_iter().find_map(|one| {
+                let inner = one.trim().strip_prefix('(')?.strip_suffix(')')?;
+                row(names.as_deref(), &crate::core::sql_scan::split_top_level(inner, b','))
+            })
+        }
+        None => crate::core::rql::lexer_ir::insert_select_source(rows).and_then(|(prefix, source)| {
+            let names = prefix.find('(').and_then(|open| Some(&prefix[open + 1..crate::core::rql::expr::matching_paren(prefix, open)?]));
+            let names: Option<Vec<&str>> = names.map(|names| crate::core::sql_scan::split_top_level(names, b','));
+            row(names.as_deref(), &select_items(source)?.0)
+        }),
+    };
+    of_rows.or_else(|| {
+        let update = crate::core::rql::join::find_phrase(head, &["DO", "UPDATE"], conflict?)?;
+        let set = find_keyword(head, "SET", update)? + 3;
+        assigned(&head[set..find_keyword(head, "WHERE", set).unwrap_or(head.len())])
+    })
+}
+
+/// The type of `value` where it is a number and nothing more, in parentheses
+/// or not.
+fn written_number(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if !value.starts_with(|c: char| c.is_ascii_digit() || "(-+.".contains(c)) {
+        return None;
+    }
+    match in_parentheses(value) {
+        Some(inner) => written_number(inner),
+        None => number_type(value),
+    }
 }
 
 /// What is known of a value's type before a row is read.
@@ -185,6 +335,119 @@ fn branch_kinds(database: &Database, source: &str) -> Option<(Vec<Typed>, bool)>
     Some((kinds, distinct))
 }
 
+/// Whether an element, or a slice, of type `to` takes a value of type `from`:
+/// [`assignable`], and of two arrays by their elements.
+pub(crate) fn takes(from: i64, to: i64) -> bool {
+    if from == STRINGS_JOINED {
+        return !takes_no_joined(to);
+    }
+    let element = |oid: i64| i32::try_from(oid).ok().and_then(crate::pg_params::array_element_oid).map(i64::from);
+    match (element(from), element(to)) {
+        (Some(from), Some(to)) => assignable(from, to),
+        // (A value of no known family is not judged.)
+        (None, Some(_)) => family(from).is_none(),
+        (Some(_), None) => matches!(family(to), Some(Family::Text) | None),
+        (None, None) => assignable(from, to),
+    }
+}
+
+/// What two strings and nothing else joined are where their type matters
+/// ([`joins_strings`]).
+pub(crate) const STRINGS_JOINED: i64 = -25;
+
+/// Whether `value` is strings alone, joined: a text, unless they stand for
+/// parameters that are arrays, documents or byte strings.
+fn joins_strings(value: &str) -> bool {
+    concatenated(value).is_some_and(|parts| parts.iter().all(|p| is_string(p)))
+}
+
+/// Whether nothing that `||` gives can be assigned to a `to`.
+fn takes_no_joined(to: i64) -> bool {
+    matches!(family(to), Some(Family::Number | Family::Boolean | Family::Moment | Family::Uuid))
+}
+
+/// The type of `value` among the columns of the `FROM` list `sources`, where
+/// its spelling fixes one.
+pub(crate) fn known_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
+    if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    match (Scope { database, sources, seen: Default::default() }).kind(value) {
+        Typed::Known(oid) => Some(oid),
+        _ if joins_strings(value.trim()) => Some(STRINGS_JOINED),
+        _ => None,
+    }
+}
+
+/// [`known_type`] of an expression a column keeps, a `DEFAULT` or a
+/// generated column's: no parameter stands in it as a constant, so TRUE is a
+/// boolean, as a condition is.
+pub(crate) fn declared_type(database: &Database, sources: Option<&str>, value: &str) -> Option<i64> {
+    let value = crate::core::sql_scan::without_outer_parentheses(value).trim();
+    let implicit = IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false);
+    known_type(database, sources, value).or_else(|| if implicit { None } else { number_type(value).or_else(|| clock_type(value)) })
+}
+
+/// The type of `value`, one of SQL's words for the time that take no
+/// parentheses but a precision's.
+fn clock_type(value: &str) -> Option<i64> {
+    let (word, precision) = match value.split_once('(') {
+        Some((word, rest)) => (word.trim_end(), Some(rest.trim_end().strip_suffix(')')?.trim())),
+        None => (value, None),
+    };
+    if precision.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    Some(match word.to_ascii_uppercase().as_str() {
+        "CURRENT_DATE" if precision.is_none() => 1082,
+        "CURRENT_TIME" => 1266,
+        "CURRENT_TIMESTAMP" => 1184,
+        "LOCALTIME" => 1083,
+        "LOCALTIMESTAMP" => 1114,
+        _ => return None,
+    })
+}
+
+/// The type of `value`, a number as PostgreSQL reads one written: the
+/// narrowest of integer, bigint and numeric that holds it.
+fn number_type(value: &str) -> Option<i64> {
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value).trim_start();
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') || digits.parse::<f64>().is_err() {
+        return None;
+    }
+    Some(match digits.parse::<i64>() {
+        Ok(n) if n <= i64::from(i32::MAX) => 23,
+        Ok(_) => 20,
+        Err(_) => 1700,
+    })
+}
+
+/// Whether `value` is TRUE, FALSE or a condition.
+fn is_truth(value: &str) -> bool {
+    ["TRUE", "FALSE"].iter().any(|w| value.eq_ignore_ascii_case(w)) || crate::core::rql::expr::is_predicate(value)
+}
+
+/// What stands in the parentheses around the whole of `value`, when it is one
+/// value and no query.
+fn in_parentheses(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('(')?;
+    if crate::core::rql::expr::matching_paren(value, 0) != Some(value.len() - 1) {
+        return None;
+    }
+    let inner = inner[..inner.len() - 1].trim();
+    let query = ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w));
+    (!query && !inner.is_empty() && crate::core::sql_scan::split_top_level(inner, b',').len() == 1).then_some(inner)
+}
+
+/// The type of each result column of `query`, where it is certain.
+pub(crate) fn known_types(database: &Database, query: &str) -> Option<Vec<Option<i64>>> {
+    if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    let kinds = select_kinds(database, query)?;
+    Some(kinds.into_iter().map(|k| if let Typed::Known(oid) = k { Some(oid) } else { None }).collect())
+}
+
 /// The items of one `SELECT`, without their aliases, and what follows its
 /// `FROM`; `None` for `DISTINCT ON`, a `*` item, or what is no SELECT.
 fn select_items(source: &str) -> Option<(Vec<&str>, Option<&str>)> {
@@ -258,6 +521,12 @@ impl Scope<'_> {
         }
         if let Some(oid) = spelled_type(value) {
             return Typed::Known(oid);
+        }
+        if let Some(inner) = in_parentheses(value) {
+            return self.kind(inner);
+        }
+        if is_truth(value) {
+            return Typed::Known(16);
         }
         if let Some(parts) = concatenated(value) {
             // Each a string, a text column or a value cast to text, and not
@@ -397,6 +666,11 @@ fn is_one_term(text: &str) -> bool {
     if is_string(text) || is_column_name(text) || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
         return true;
     }
+    // `ARRAY['1']`
+    if text.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("ARRAY")) && text[5..].trim_start().starts_with('[') {
+        let open = text.len() - text[5..].trim_start().len();
+        return crate::core::sql_scan::matching_close(text, open) == Some(text.len() - 1);
+    }
     let Some(open) = text.find('(') else { return false };
     let name = text[..open].trim();
     (name.is_empty() || (is_column_name(name) && !name.eq_ignore_ascii_case("not")))
@@ -432,9 +706,15 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
         _ => target.to_string(),
     };
     let table = target.split_whitespace().next()?.trim_matches('"');
+    assigned_refusal(database, table, &sources, &rest[..end])
+}
+
+/// The first of `list`, the assignments to columns of `table`, whose value,
+/// read among the columns of `sources`, its column does not take.
+fn assigned_refusal(database: &Database, table: &str, sources: &str, list: &str) -> Option<String> {
     let columns = crate::core::rql::catalog_model::column_types(database, table)?;
     let mut judged: Vec<(&(String, i64), String)> = Vec::new();
-    for assignment in crate::core::rql::lexer_ct::split_definitions(&rest[..end]) {
+    for assignment in crate::core::rql::lexer_ct::split_definitions(list) {
         let Some((left, value)) = assignment.split_once('=') else { continue };
         let (left, value) = (left.trim(), value.trim());
         let exact = left.starts_with('"');
@@ -443,10 +723,14 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
             judged.push((column, value.to_string()));
         }
     }
-    let scope = Scope { database, sources: Some(&sources), seen: Default::default() };
+    let scope = Scope { database, sources: Some(sources), seen: Default::default() };
     judged.iter().find_map(|((name, to), value)| {
-        let Typed::Known(from) = scope.kind(value) else { return None };
-        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
+        let from = match scope.kind(value) {
+            Typed::Known(from) => from,
+            _ if joins_strings(value) && takes_no_joined(*to) => 25,
+            _ => return None,
+        };
+        (!takes(from, *to)).then(|| mismatch(name, *to, from))
     })
 }
 
@@ -502,13 +786,13 @@ mod tests {
 
     #[test]
     fn the_type_a_spelling_fixes() {
-        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("replace(s, 'a', 'b')", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184), ("f(x)::int", 23), ("(a - b)::int", 23), ("s::text::int", 23), ("'5'::int", 23), ("t.\"S\"::date", 1082)] {
+        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("replace(s, 'a', 'b')", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184), ("f(x)::int", 23), ("(a - b)::int", 23), ("s::text::int", 23), ("'5'::int", 23), ("t.\"S\"::date", 1082), ("ARRAY['1']::text[]", 1009)] {
             assert_eq!(spelled_type(v), Some(oid), "{v}");
         }
         // A cast of the last operand is not the whole value's.
         for v in [
             "a - b::date", "s = 'x'::text", "d + 1::int", "j -> 'k'::text", "x = 1 and id = 1::int", "'1 day'::interval * 2::int",
-            "not (a)::text", "not a::text", "-b::text", "f(a) - (b)::date", "a::date - b::date", "lower(r)", "substr(b, 1, 2)",
+            "ARRAY[1] || ARRAY[2]::bigint[]", "not (a)::text", "not a::text", "-b::text", "f(a) - (b)::date", "a::date - b::date", "lower(r)", "substr(b, 1, 2)",
         ] {
             assert_eq!(spelled_type(v), None, "{v}");
         }
@@ -516,6 +800,10 @@ mod tests {
             assert_eq!(spelled_type(v), None, "{v}");
         }
         assert_eq!(concatenated("a || 'b|c' || f(x, y)"), Some(vec!["a", "'b|c'", "f(x, y)"]));
+        assert!(joins_strings("'5' || '6'") && !joins_strings("'5'") && !joins_strings("a || '6'"));
+        // (Strings may stand for arrays, documents or byte strings.)
+        assert!(!takes(STRINGS_JOINED, 23) && !takes(STRINGS_JOINED, 2950) && takes(STRINGS_JOINED, 1007) && takes(STRINGS_JOINED, 3802));
+        assert!(takes(STRINGS_JOINED, 25) && takes(STRINGS_JOINED, 17) && takes(STRINGS_JOINED, 99_999));
         assert_eq!(concatenated("a | b"), None);
         assert_eq!(concatenated("a"), None);
         assert!(is_string("'it''s'") && !is_string("'a' + 'b'") && !is_string("a"));
@@ -526,6 +814,20 @@ mod tests {
         assert_eq!(case_results("CASE WHEN a THEN 'x' WHEN b THEN f(c, d) ELSE NULL END"), Some(vec!["'x'", "f(c, d)", "NULL"]));
         assert_eq!(case_results("CASE WHEN a THEN CASE WHEN b THEN 1 END END"), None);
         assert_eq!(settled(&[Typed::Literal, Typed::Literal]), Typed::Uncertain);
+        for v in ["true", "FALSE", "a > 1", "a IS NULL", "NOT b", "x IN (1, 2)"] {
+            assert!(is_truth(v), "{v}");
+        }
+        for v in ["'true'", "a", "CASE WHEN a > 1 THEN 2 END", "f(a > 1)", "a + 1", "d -> 'k'"] {
+            assert!(!is_truth(v), "{v}");
+        }
+        assert_eq!(in_parentheses("( true )"), Some("true"));
+        for v in ["(a) + (b)", "(1, 2)", "(SELECT 1)", "f(a)", "()"] {
+            assert_eq!(in_parentheses(v), None, "{v}");
+        }
+        assert_eq!(["1", "-1", "3000000000", "1.5", "1e3"].map(number_type), [Some(23), Some(23), Some(20), Some(1700), Some(1700)]);
+        assert_eq!(["a1", "'1'", "", "1 + 1", "infinity"].map(number_type), [None; 5]);
+        assert_eq!(["current_date", "LOCALTIME", "current_timestamp (3)"].map(clock_type), [Some(1082), Some(1083), Some(1184)]);
+        assert_eq!(["current_date - 1", "current_user", "current_time()"].map(clock_type), [None; 3]);
         assert_eq!(settled(&[Typed::Literal, Typed::Known(23)]), Typed::Known(23));
         assert_eq!(settled(&[Typed::Known(20), Typed::Known(23)]), Typed::Known(20));
         assert_eq!(settled(&[Typed::Known(25), Typed::Known(23)]), Typed::Uncertain);
@@ -553,6 +855,8 @@ mod tests {
         assert!(assignable(20, 23) && assignable(1700, 23) && assignable(701, 1700));
         assert!(!assignable(16, 23) && !assignable(23, 16) && !assignable(23, 1082) && !assignable(3802, 23));
         assert!(assignable(1082, 1184) && assignable(1184, 1082) && assignable(114, 3802));
+        assert!(!assignable(1082, 1083) && !assignable(1083, 1082) && !assignable(1186, 1082) && !assignable(1114, 1266));
+        assert!(assignable(1083, 1186) && assignable(1186, 1083) && assignable(1184, 1266) && assignable(1266, 1083));
         // A type not known here is not judged.
         assert!(assignable(25, 99_999) && assignable(99_999, 23));
     }

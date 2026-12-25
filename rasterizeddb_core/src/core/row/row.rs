@@ -602,6 +602,9 @@ fn push_cells_by_value(
         {
             out.push(u8::MAX);
             crate::core::jsonb::push_group_key(cell.data, out);
+        } else if cell.column_type == DbType::NULL {
+            // Whatever bytes it holds: a stored NULL has its column's zeroes.
+            out.push(cell.column_type.to_byte());
         } else if one_form(position) {
             out.push(cell.column_type.to_byte());
             out.extend_from_slice(&(cell.data.len() as u32).to_le_bytes());

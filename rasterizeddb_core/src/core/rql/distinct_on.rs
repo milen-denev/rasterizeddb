@@ -93,6 +93,12 @@ pub(crate) fn rewrite_grouped_order(sql: &str) -> Option<String> {
 /// ORDER BY sum(n)` of a column that may hold a fraction is sorted by the
 /// sum, which the cast rounds.
 pub(crate) fn rewrite_grouped_order_in(sql: &str, database: &crate::core::database::Database) -> Option<String> {
+    // An expression over a key that is one itself (`grouped_select`).
+    if crate::core::sql_scan::contains_ignore_ascii_case(sql, b"group")
+        && let Some(text) = of_main_query(sql, &super::grouped_select::over_keys)
+    {
+        return Some(text);
+    }
     grouped_order(sql, &|from, argument| is_whole_column(from, argument, database))
 }
 
@@ -140,6 +146,11 @@ fn grouped_order(sql: &str, is_whole: IsWhole<'_>) -> Option<String> {
     if !has(b"GROUP") || !has(b"ORDER") {
         return None;
     }
+    of_main_query(sql, &|query| grouped_order_select(query, is_whole))
+}
+
+/// `rewrite` of the query `sql` is, or has after its `WITH` clause.
+fn of_main_query(sql: &str, rewrite: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
     if crate::core::rql::cte::has_with_clause(trimmed) {
         let (_, outer) = crate::core::rql::cte::split_with(trimmed).ok()??;
@@ -148,9 +159,9 @@ fn grouped_order(sql: &str, is_whole: IsWhole<'_>) -> Option<String> {
             return None;
         }
         let prefix = &trimmed[..trimmed.len() - outer.len()];
-        return Some(format!("{prefix}{}", grouped_order_select(outer, is_whole)?));
+        return Some(format!("{prefix}{}", rewrite(outer)?));
     }
-    grouped_order_select(trimmed, is_whole)
+    rewrite(trimmed)
 }
 
 fn grouped_order_select(sql: &str, is_whole: IsWhole<'_>) -> Option<String> {
@@ -195,6 +206,30 @@ fn grouped_order_select(sql: &str, is_whole: IsWhole<'_>) -> Option<String> {
         return None;
     }
     Some(assemble("SELECT", "SELECT", &columns, body, &order, tail))
+}
+
+/// PostgreSQL's refusal (42601) of a `DISTINCT ON` key that is a constant
+/// and no position: `DISTINCT ON (2.25) … ORDER BY 2.25`. `None` for any
+/// other statement.
+pub(crate) fn constant_key(sql: &str) -> Option<String> {
+    let keys = strip_word(strip_word(strip_word(sql, "SELECT")?, "DISTINCT")?, "ON")?;
+    if !keys.starts_with('(') {
+        return None;
+    }
+    let close = crate::core::rql::expr::matching_paren(keys, 0)?;
+    let constant = |text: &str| {
+        let t = text.trim();
+        let text = t.starts_with('\'') && crate::core::sql_scan::skip_quoted(t.as_bytes(), 0) == Some(t.len());
+        let number = t.contains('.') && t.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        text || number
+    };
+    if !crate::core::rql::lexer_ct::split_definitions(&keys[1..close]).iter().any(|key| constant(key)) {
+        return None;
+    }
+    let sorted = find_phrase(keys, &["ORDER", "BY"], close)
+        .and_then(|at| crate::core::rql::lexer_ct::split_definitions(&keys[phrase_end(keys, at, &["ORDER", "BY"])..]).into_iter().next())
+        .is_some_and(|term| sort_term(&term).is_some_and(|(expr, _)| constant(expr)));
+    Some(format!("non-integer constant in {}", if sorted { "ORDER BY" } else { "DISTINCT ON" }))
 }
 
 /// The select list with an `AS` before each alias written without one. `None`
@@ -277,7 +312,7 @@ pub(super) fn has_word(text: &str, word: &str) -> bool {
     word_positions(text, word).next().is_some()
 }
 
-fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(super) fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
@@ -322,6 +357,30 @@ pub(crate) const AGGREGATES: &[&str] = &[
 pub(crate) fn calls_an_aggregate(text: &str) -> bool {
     AGGREGATES.iter().any(|name| {
         word_positions(text, name).any(|at| text[at + name.len()..].trim_start().starts_with('('))
+    })
+}
+
+/// [`calls_an_aggregate`], or a call of one of those it does not name, which
+/// other passes read (`corr`, `regr_slope`, `json_arrayagg`, `median`): for
+/// who must know that no call in `text` folds rows.
+pub(crate) fn may_call_an_aggregate(text: &str) -> bool {
+    use super::lock_set::{Tok, tokens_spanned};
+    const OTHERS: [&str; 12] = [
+        "corr", "median", "first", "last", "count_if", "arg_min", "arg_max", "min_by", "max_by", "histogram", "grouping", "product",
+    ];
+    if calls_an_aggregate(text) {
+        return true;
+    }
+    let toks = tokens_spanned(text).0;
+    toks.iter().zip(toks.iter().skip(1)).any(|(name, next)| match name {
+        Tok::Word { text, .. } if *next == Tok::Punct('(') => {
+            let name = text.to_ascii_lowercase();
+            OTHERS.contains(&name.as_str())
+                || name.ends_with("agg")
+                || name.contains("_agg_")
+                || ["regr_", "covar_", "quantile", "approx_"].iter().any(|of| name.starts_with(of))
+        }
+        _ => false,
     })
 }
 
@@ -382,7 +441,7 @@ fn may_have_bare_alias(item: &str) -> bool {
 /// the name is figured from the text without its top-level `OVER` and
 /// `FILTER` clauses: `sum(x) OVER ()::text` is `sum`, and `sum(x) OVER () + 1`
 /// has no name.
-pub(super) fn figure_name(expr: &str) -> String {
+pub(crate) fn figure_name(expr: &str) -> String {
     // A window in a `CASE` is not what names it.
     if crate::core::sql_scan::starts_with_keyword(expr.trim_start(), "CASE") {
         return pg_column_name(expr);
@@ -803,6 +862,16 @@ fn assemble(inner_head: &str, outer_head: &str, columns: &Columns, body: &str, o
 #[cfg(test)]
 mod tests {
     use super::rewrite_statement as rw;
+
+    #[test]
+    fn a_constant_key_is_refused() {
+        let of = super::constant_key;
+        assert_eq!(of("SELECT DISTINCT ON (2.25) id FROM t ORDER BY 2.25, id").as_deref(), Some("non-integer constant in ORDER BY"));
+        assert_eq!(of("select distinct on (a, 'x') id from t order by a").as_deref(), Some("non-integer constant in DISTINCT ON"));
+        for fine in ["SELECT DISTINCT ON (1) id FROM t", "SELECT DISTINCT ON (a || 'x') id FROM t", "SELECT DISTINCT 2.5 FROM t", "SELECT 2.5"] {
+            assert_eq!(of(fine), None, "{fine}");
+        }
+    }
 
     #[test]
     fn a_single_table_distinct_on_is_left_to_the_scan() {

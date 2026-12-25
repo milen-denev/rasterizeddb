@@ -28,6 +28,8 @@
 
 use super::distinct_on::{as_identifier, depth_at, figure_name, has_word, norm, phrase_end, sort_term, strip_word, AGGREGATES};
 use super::window_join::{slot, window_terms};
+use crate::core::database::Database;
+use crate::core::row::schema::SchemaField;
 use crate::core::rql::expr::matching_paren;
 use crate::core::rql::join::{find_keyword, find_phrase};
 use crate::core::rql::lexer_ct::split_definitions;
@@ -44,6 +46,19 @@ const WORDS: &[&str] = &[
 /// The rewritten statement, or `None` when `sql` is not a grouped query that
 /// needs it or cannot be rewritten faithfully.
 pub(crate) fn rewrite(sql: &str) -> Option<String> {
+    over_derived(sql, false)
+}
+
+/// `SELECT (k + 1) * 2, count(*) FROM t GROUP BY k + 1`: an expression over a
+/// key that is one itself, computed from the groups' derived table. The fold
+/// reads the key where it stands alone only, and refused the rest for its
+/// column (42803). `None` for any other query.
+pub(crate) fn over_keys(sql: &str) -> Option<String> {
+    over_derived(sql, true)
+}
+
+/// [`rewrite`], or with `keys_only` [`over_keys`].
+fn over_derived(sql: &str, keys_only: bool) -> Option<String> {
     let after_select = strip_word(sql, "SELECT")?;
     let (distinct, list_text) = match strip_word(after_select, "DISTINCT") {
         Some(rest) if strip_word(rest, "ON").is_some() => return None,
@@ -71,14 +86,29 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         || find_keyword(body, "HAVING", 0).is_some()
         || folds(list)
         || folds(order_text);
-    if !grouped && over_at_top(order_text) {
+    if !grouped && !keys_only && over_at_top(order_text) {
         return sorted_by_windows(list, body, order_text, tail, distinct);
     }
-    if !grouped || !(windows || sets) {
+    if !grouped || !(windows || sets || keys_only) || keys_only && (windows || sets || group_at.is_none()) {
         return None;
     }
 
     let items = read_items(list)?;
+    let body = match group_at {
+        Some(_) => with_resolved_keys(body, &items)?,
+        None => body.to_string(),
+    };
+    let keys = grouping_keys(&body);
+    let keyed = {
+        // An expression over a key the fold reads is one it computes too.
+        let computed: Vec<String> = keys.iter().filter(|key| sets || !made_of_keys(key, &body)).cloned().collect();
+        let read = |text: &str| reads_a_key(text, &computed);
+        !computed.is_empty()
+            && (items.iter().any(|i| read(&i.expr)) || split_definitions(order_text).iter().any(|term| sort_term(term).is_some_and(|(expr, _)| read(expr))))
+    };
+    if keys_only && !keyed {
+        return None;
+    }
     // Each sort term as what the outer query sorts by: an item's position,
     // or an expression computed below.
     let mut order: Vec<(Sort, String)> = Vec::new();
@@ -95,7 +125,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     let repeated = order.iter().any(|(s, _)| matches!(s, Sort::Repeated(_)));
     // Grouping sets alone: their `UNION ALL` sorts by an output column, and
     // nothing else of it needs the rows of every set together.
-    if !windows && !distinct && !computed && !repeated {
+    if !windows && !distinct && !computed && !repeated && !keyed {
         return None;
     }
     // PostgreSQL's rule: what a DISTINCT is sorted by is in its select list.
@@ -103,11 +133,6 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         return None;
     }
 
-    let body = match group_at {
-        Some(_) => with_resolved_keys(body, &items)?,
-        None => body.to_string(),
-    };
-    let keys = grouping_keys(&body);
     let mut refs: Vec<String> = Vec::new();
     let mut outer: Vec<String> = Vec::with_capacity(items.len());
     for item in &items {
@@ -160,6 +185,288 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         out.push_str(" ORDER BY ");
         out.push_str(&terms.join(", "));
     }
+    if !tail.is_empty() {
+        out.push(' ');
+        out.push_str(tail);
+    }
+    Some(out)
+}
+
+/// Every `SELECT` in `sql` whose `HAVING` the fold does not read, as a filter
+/// over the derived table of its groups: one with a `CASE`, and one with no
+/// `GROUP BY` beside a list that has no aggregate; and one over the `min` of a
+/// text with a nondeterministic collation, which the fold compares by its bytes.
+///
+/// ```sql
+/// SELECT g FROM t GROUP BY g HAVING CASE WHEN g > 0 AND g < 9 THEN sum(v) END > 5
+/// SELECT __w0 AS "g" FROM (SELECT g AS __w0, sum(v) AS __w1 FROM t GROUP BY g) __g
+///  WHERE CASE WHEN __w0 > 0 AND __w0 < 9 THEN __w1 END > 5
+/// ```
+pub(crate) fn having_as_filter(sql: &str, database: &Database) -> Option<String> {
+    use super::whole_rows::Text;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"having") {
+        return None;
+    }
+    const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+    let mut text: Option<String> = None;
+    // Innermost first; each rewritten leaves one `HAVING` less.
+    for _ in 0..32 {
+        let current = text.as_deref().unwrap_or(sql);
+        let t = Text::new(current)?;
+        let next = (0..t.t.len()).rev().filter(|&i| t.is(i, "HAVING")).find_map(|having| {
+            let beside = |i: &usize| t.t[*i].up == t.t[having].up;
+            let start = (0..having).rev().filter(beside).find(|&i| t.is(i, "SELECT"))?;
+            let after = |words: &[&str]| (having..t.t.len()).filter(beside).find(|&i| t.is_any(i, words)).map(|i| t.t[i].start);
+            // Past a set operator, the sort and the limit are the whole's.
+            let a_branch = (0..start).rev().filter(beside).any(|i| t.is_any(i, SETS));
+            let last = if a_branch { after(&["ORDER", "LIMIT", "OFFSET", "FETCH"]) } else { None };
+            let closed = (having..t.t.len()).find(|&i| t.kind(i) == Some(super::whole_rows::Kind::Close) && t.t[i].mate < start);
+            let end = [after(SETS), last, after(&["RETURNING", "ON"]), closed.map(|i| t.t[i].start)].into_iter().flatten().min();
+            let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
+            let start = t.t[start].start;
+            let query = having_over_groups(current.get(start..end)?.trim_end(), database)?;
+            Some(format!("{}{query} {}", &current[..start], &current[end..]))
+        });
+        match next {
+            Some(next) => text = Some(next),
+            None => break,
+        }
+    }
+    text
+}
+
+/// Every `SELECT DISTINCT` in `sql` over groups that its list does not tell
+/// apart, over the derived table of its groups, and one sorted by an
+/// expression of its list, sorted by that item's position.
+///
+/// ```sql
+/// SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY count(*)
+/// SELECT DISTINCT __d0 AS "count" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct ORDER BY 1
+/// SELECT DISTINCT a + 1 AS v FROM t ORDER BY a + 1
+/// SELECT DISTINCT a + 1 AS v FROM t ORDER BY 1
+/// ```
+///
+/// The fold answered a row for each group, equal ones too, and the scan sorts
+/// by a column. The text of PostgreSQL's 42P10 where the groups are sorted by
+/// what is not in the list.
+pub(crate) fn distinct_queries(sql: &str) -> Result<Option<String>, String> {
+    use super::whole_rows::{Kind, Text};
+    let has = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, word);
+    if !has(b"distinct") || !(has(b"group") || has(b"order")) {
+        return Ok(None);
+    }
+    const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
+    let mut text: Option<String> = None;
+    // Innermost first; each is left as it is once it is rewritten.
+    for _ in 0..32 {
+        let current = text.as_deref().unwrap_or(sql);
+        let Some(t) = Text::new(current) else { break };
+        // (A view keeps its query as it was written, and has it read here
+        // when it is.)
+        if t.is(0, "CREATE") && (1..6).any(|i| t.is(i, "VIEW")) {
+            return Ok(None);
+        }
+        let mut next = None;
+        for at in (0..t.t.len()).rev().filter(|&i| t.is(i, "SELECT") && t.is(i + 1, "DISTINCT") && !t.is(i + 2, "ON")) {
+            let beside = |i: &usize| t.t[*i].up == t.t[at].up;
+            let after = |words: &[&str]| (at + 1..t.t.len()).filter(beside).find(|&i| t.is_any(i, words));
+            let a_branch = (0..at).rev().filter(beside).any(|i| t.is_any(i, SETS));
+            let last = if a_branch { after(&["ORDER", "LIMIT", "OFFSET", "FETCH"]) } else { None };
+            let closed = (at..t.t.len()).find(|&i| t.kind(i) == Some(Kind::Close) && t.t[i].mate < at);
+            let conflict = after(&["CONFLICT"]).filter(|&i| t.is(i - 1, "ON")).map(|i| i - 1);
+            // `CREATE TABLE … AS … WITH [NO] DATA`.
+            let data = after(&["WITH"]).filter(|&i| t.is_any(i + 1, &["NO", "DATA"]));
+            let end = [after(SETS), last, after(&["RETURNING"]), conflict, data, closed].into_iter().flatten().map(|i| t.t[i].start).min();
+            let end = end.unwrap_or_else(|| current.trim_end().trim_end_matches(';').len());
+            let start = t.t[at].start;
+            // Asked only whether a row is there, or a value among them.
+            let tested = at.checked_sub(2).is_some_and(|i| t.paren(i + 1) && t.is_any(i, &["EXISTS", "IN", "ANY", "ALL", "SOME"]))
+                && after(&["LIMIT", "OFFSET", "FETCH"]).is_none();
+            let Some(query) = current.get(start..end) else { continue };
+            if let Some(query) = distinct_query(query.trim_end(), tested)? {
+                next = Some(format!("{}{query} {}", &current[..start], &current[end..]).trim_end().to_string());
+                break;
+            }
+        }
+        match next {
+            Some(next) => text = Some(next),
+            None => break,
+        }
+    }
+    Ok(text)
+}
+
+/// [`distinct_queries`] of the one query `sql`. `tested`: equal rows of it
+/// make no difference.
+fn distinct_query(sql: &str, tested: bool) -> Result<Option<String>, String> {
+    let Some(list_text) = strip_word(sql, "SELECT").and_then(|rest| strip_word(rest, "DISTINCT")) else { return Ok(None) };
+    let list_at = sql.len() - list_text.len();
+    let Some(from_at) = find_keyword(sql, "FROM", list_at) else { return Ok(None) };
+    if ["FOR", "WINDOW", "INTO"].iter().any(|w| find_keyword(sql, w, list_at).is_some()) {
+        return Ok(None);
+    }
+    let list = sql[list_at..from_at].trim();
+    let group_at = find_phrase(sql, &["GROUP", "BY"], from_at);
+    let order_at = find_phrase(sql, &["ORDER", "BY"], from_at);
+    if group_at.is_none() && order_at.is_none() {
+        return Ok(None);
+    }
+    let after_order = order_at.map_or(from_at, |at| phrase_end(sql, at, &["ORDER", "BY"]));
+    let tail_at =
+        ["LIMIT", "OFFSET", "FETCH"].iter().filter_map(|w| find_keyword(sql, w, after_order)).min().unwrap_or(sql.len());
+    let body = sql[from_at..order_at.unwrap_or(tail_at).min(tail_at)].trim();
+    let order_text = order_at.map(|_| &sql[after_order..tail_at]).unwrap_or("");
+    let tail = sql[tail_at..].trim();
+    let Some(items) = read_items(list) else { return Ok(None) };
+    // Windows and grouping sets have their own form (`rewrite`).
+    if over_at_top(list) || over_at_top(order_text) || group_at.is_some_and(|at| names_grouping_sets(&sql[at..])) {
+        return Ok(None);
+    }
+    let groups = match group_at {
+        Some(_) if !tested => match with_resolved_keys(body, &items) {
+            Some(body) if !lists_the_keys(&body, &items) => Some(body),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut repeats = false;
+    let mut terms = Vec::new();
+    for raw in split_definitions(order_text).iter().filter(|raw| !raw.trim().is_empty()) {
+        let Some((expr, modifiers)) = sort_term(raw) else { return Ok(None) };
+        let column = super::window_join::is_bare_reference(expr);
+        // (`t.g` where the list says `g`.)
+        let last = |text: &str| norm(text.rsplit('.').next().unwrap_or(text));
+        let named = || items.iter().position(|i| column && super::window_join::is_bare_reference(&i.expr) && last(&i.expr) == last(expr));
+        terms.push(match resolve_sort(expr, &items) {
+            Some(Sort::Repeated(at)) => {
+                repeats |= !column;
+                if column && groups.is_none() { raw.trim().to_string() } else { format!("{}{modifiers}", at + 1) }
+            }
+            Some(Sort::Item(at)) if groups.is_some() => format!("{}{modifiers}", at + 1),
+            Some(Sort::Expr(_)) if groups.is_some() => match named() {
+                Some(at) => format!("{}{modifiers}", at + 1),
+                None => return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string()),
+            },
+            None if groups.is_some() => return Ok(None),
+            _ => raw.trim().to_string(),
+        });
+    }
+    let mut out = match groups {
+        Some(body) => {
+            let inner: Vec<String> = items.iter().enumerate().map(|(i, item)| format!("{} AS __d{i}", item.expr)).collect();
+            let shown: Vec<String> =
+                items.iter().enumerate().map(|(i, item)| format!("__d{i} AS {}", super::views::quote_ident(&item.name))).collect();
+            format!("SELECT DISTINCT {} FROM (SELECT {} {body}) __distinct", shown.join(", "), inner.join(", "))
+        }
+        None if repeats => format!("SELECT DISTINCT {list} {body}"),
+        None => return Ok(None),
+    };
+    if !terms.is_empty() {
+        out.push_str(" ORDER BY ");
+        out.push_str(&terms.join(", "));
+    }
+    if !tail.is_empty() {
+        out.push(' ');
+        out.push_str(tail);
+    }
+    Ok(Some(out))
+}
+
+/// Whether each key of `body`'s `GROUP BY` is one of `items`: no two groups
+/// are one row then.
+fn lists_the_keys(body: &str, items: &[Item]) -> bool {
+    let Some((start, end)) = group_list(body) else { return false };
+    let listed: Vec<String> = items.iter().map(|i| norm(&i.expr)).collect();
+    split_definitions(&body[start..end]).iter().all(|key| listed.contains(&norm(key)))
+}
+
+/// Whether the `HAVING` `condition` of `query` has an aggregate whose result
+/// has a nondeterministic collation, or, over a join, names a column that has
+/// one. As a column of the groups' table it is compared under it.
+fn aggregates_a_collated_text(query: &str, condition: &str, database: &Database) -> bool {
+    let texts: Vec<&str> = super::lexer_query::find_aggregate_calls(condition)
+        .into_iter()
+        .filter_map(|(start, end)| super::cte::aggregated_text(&condition[start..end]))
+        .collect();
+    // (The words of a `FROM` list with one item.)
+    let from = find_keyword(query, "FROM", 0).map_or("", |at| &query[at..]);
+    let joins = from.contains(',') || find_keyword(from, "JOIN", 0).is_some();
+    if texts.is_empty() && !joins {
+        return false;
+    }
+    let read = super::collation_given::fields_read(query, database);
+    let relations: Vec<(&str, &[SchemaField])> = read.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+    let collated = |text: &str| super::join::strength_over(text, &relations).is_some();
+    texts.iter().any(|text| collated(text)) || read.len() > 1 && super::join::column_references(condition).iter().any(|name| collated(name))
+}
+
+/// [`having_as_filter`] of the one query `sql`.
+fn having_over_groups(sql: &str, database: &Database) -> Option<String> {
+    let after_select = strip_word(sql, "SELECT")?;
+    let (distinct, list_text) = match strip_word(after_select, "DISTINCT") {
+        Some(rest) if strip_word(rest, "ON").is_some() => return None,
+        Some(rest) => (true, rest),
+        None => (false, strip_word(after_select, "ALL").unwrap_or(after_select)),
+    };
+    let list_at = sql.len() - list_text.len();
+    let having_at = find_keyword(sql, "HAVING", list_at)?;
+    if ["FOR", "WINDOW", "INTO"].iter().any(|w| find_keyword(sql, w, list_at).is_some()) {
+        return None;
+    }
+    let from_at = find_keyword(&sql[..having_at], "FROM", list_at);
+    let list = sql[list_at..from_at.unwrap_or(having_at)].trim();
+    let order_at = find_phrase(sql, &["ORDER", "BY"], having_at);
+    let after_order = order_at.map_or(having_at, |at| phrase_end(sql, at, &["ORDER", "BY"]));
+    let tail_at =
+        ["LIMIT", "OFFSET", "FETCH"].iter().filter_map(|w| find_keyword(sql, w, after_order)).min().unwrap_or(sql.len());
+    let condition = sql[having_at + "HAVING".len()..order_at.unwrap_or(tail_at)].trim();
+    let order_text = order_at.map(|_| &sql[after_order..tail_at]).unwrap_or("");
+    // With no `FROM` there is one row, and so one group.
+    let body = match from_at {
+        Some(from) => sql[from..having_at].trim(),
+        None => "FROM (SELECT 1 AS __rdb_none) AS __rdb_rows",
+    };
+    let grouped = find_phrase(body, &["GROUP", "BY"], 0);
+    if !(has_word(condition, "CASE")
+        || grouped.is_none() && (from_at.is_none() || !folds(list))
+        || aggregates_a_collated_text(sql, condition, database))
+        || grouped.is_some_and(|at| names_grouping_sets(&body[at..]))
+        || [list, order_text, condition].iter().any(|text| over_at_top(text))
+    {
+        return None;
+    }
+    let items = read_items(list)?;
+    let body = match grouped {
+        Some(_) => with_resolved_keys(body, &items)?,
+        None => body.to_string(),
+    };
+    let keys = grouping_keys(&body);
+    let mut refs: Vec<String> = Vec::new();
+    let mut outer = Vec::with_capacity(items.len());
+    for item in &items {
+        outer.push(format!("{} AS {}", parts_over_groups(&item.expr, &keys, &mut refs)?, super::views::quote_ident(&item.name)));
+    }
+    let condition = parts_over_groups(condition, &keys, &mut refs)?;
+    let mut terms = Vec::new();
+    for raw in split_definitions(order_text).iter().filter(|raw| !raw.trim().is_empty()) {
+        let (expr, modifiers) = sort_term(raw)?;
+        terms.push(match resolve_sort(expr, &items)? {
+            Sort::Item(at) | Sort::Repeated(at) => format!("{}{modifiers}", at + 1),
+            Sort::Expr(_) if distinct => return None,
+            Sort::Expr(expr) => format!("{}{modifiers}", parts_over_groups(&expr, &keys, &mut refs)?),
+        });
+    }
+    // One group, whatever is read of it: an aggregate makes it so.
+    if refs.is_empty() || grouped.is_none() && !refs.iter().any(|r| folds(r)) {
+        refs.push("count(*)".to_string());
+    }
+    let inner: Vec<String> = refs.iter().enumerate().map(|(i, r)| format!("{r} AS __w{i}")).collect();
+    let head = if distinct { "SELECT DISTINCT" } else { "SELECT" };
+    let mut out = format!("{head} {} FROM (SELECT {} {body}) __g WHERE {condition}", outer.join(", "), inner.join(", "));
+    if !terms.is_empty() {
+        out.push_str(&format!(" ORDER BY {}", terms.join(", ")));
+    }
+    let tail = sql[tail_at..].trim();
     if !tail.is_empty() {
         out.push(' ');
         out.push_str(tail);
@@ -271,6 +578,21 @@ fn folds(text: &str) -> bool {
     !calls(text, &|name| AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a)), false).is_empty()
 }
 
+/// PostgreSQL's refusal of an aggregate that reads a window, `sum(lag(v) OVER
+/// ())`. ([`rewrite`] wrote it into the groups' derived table as it stands,
+/// and so again into that one's, without an end.)
+pub(super) fn aggregate_of_a_window(sql: &str) -> Option<(&'static str, String)> {
+    let aggregate = |name: &str| AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a));
+    calls(sql, &aggregate, false).into_iter().find_map(|at| {
+        let call = Call::at(sql, at, name_end(sql.as_bytes(), at))?;
+        let arguments = matching_paren(sql, call.open)? + 1;
+        if over_at_top(&sql[call.open..arguments]) {
+            return Some(("42803", "aggregate function calls cannot contain window function calls".to_string()));
+        }
+        over_at_top(&sql[arguments..call.end]).then(|| ("42P20", "window functions are not allowed in FILTER".to_string()))
+    })
+}
+
 /// The function calls in `text`, outside quotes and subqueries, whose name
 /// `wanted` takes and which are (`over`) or are not followed by `OVER (…)`.
 fn calls(text: &str, wanted: &dyn Fn(&str) -> bool, over: bool) -> Vec<usize> {
@@ -357,9 +679,19 @@ fn name_end(bytes: &[u8], mut i: usize) -> usize {
 fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<String> {
     crate::core::stack_limit::must();
     crate::core::cancel::text_read(refs.len() * 16);
-    if !over_at_top(expr) {
+    if !over_at_top(expr) && !reads_a_key(expr, keys) {
         return Some(format!("__w{}", slot(refs, expr.trim().to_string())));
     }
+    over_parts(expr, keys, refs, false)
+}
+
+/// [`over_groups`], with nothing but the aggregates, the keys and the columns
+/// computed below: what a `CASE` tests first is not computed ahead of it.
+fn parts_over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<String> {
+    over_parts(expr, keys, refs, true)
+}
+
+fn over_parts(expr: &str, keys: &[String], refs: &mut Vec<String>, apart: bool) -> Option<String> {
     let text = window_terms(expr, refs)?;
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -390,25 +722,32 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
         // `k + 1` grouped does not make `k` so.
         let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$' | b'.' | b'"'));
         if boundary {
-            let key = keys.iter().find(|k| {
-                text.get(i..i + k.len()).is_some_and(|t| t.eq_ignore_ascii_case(k))
-                    && !bytes.get(i + k.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-            });
-            if let Some(key) = key {
+            let key = keys.iter().find_map(|key| Some((key, key_at(&text, i, key)?)));
+            if let Some((key, end)) = key {
                 out.push_str(&text[copied..i]);
                 out.push_str(&format!("__w{}", slot(refs, key.clone())));
-                i += key.len();
+                i = end;
                 copied = i;
                 continue;
             }
         }
-        // A cast's type.
+        // A cast's type, of one word or more (`double precision`,
+        // `timestamp with time zone`).
         if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
             i += 2;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
             i = name_end(bytes, i);
+            loop {
+                let gap = text[i..].len() - text[i..].trim_start().len();
+                let end = name_end(bytes, i + gap);
+                let more = ["PRECISION", "VARYING", "WITH", "WITHOUT", "TIME", "ZONE"];
+                if gap == 0 || !more.iter().any(|w| text[i + gap..end].eq_ignore_ascii_case(w)) {
+                    break;
+                }
+                i = end;
+            }
             continue;
         }
         let quoted = bytes[i] == b'"' && boundary;
@@ -421,9 +760,15 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
         if !quoted {
             if let Some(call) = Call::at(&text, i, first_end) {
                 let whole = &text[i..call.end];
-                if call.over || over_at_top(whole) {
-                    // The window itself, or a function of one: its parts.
+                if call.over || over_at_top(whole) || (!of_the_group(word) && (apart || reads_a_key(whole, keys))) {
+                    // The window itself, or a function of one or of a key:
+                    // its parts. (`extract(year FROM …)`: a field first.)
                     i = call.open;
+                    if word.eq_ignore_ascii_case("extract") {
+                        i += 1;
+                        i += text[i..].len() - text[i..].trim_start().len();
+                        i = name_end(bytes, i).max(call.open + 1);
+                    }
                     continue;
                 }
                 out.push_str(&text[copied..i]);
@@ -442,7 +787,20 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
                         i += 1;
                     }
                     i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or_else(|| name_end(bytes, i)).max(i);
+                    if word.eq_ignore_ascii_case("AS") {
+                        // The rest of the type, up to the `)` of the `CAST`.
+                        let mut depth = 0i32;
+                        while i < bytes.len() && (depth > 0 || bytes[i] != b')') {
+                            depth += i32::from(bytes[i] == b'(') - i32::from(bytes[i] == b')');
+                            i += 1;
+                        }
+                    }
                 }
+                continue;
+            }
+            // `date '2024-01-01'`: a constant's type.
+            if text[first_end..].trim_start().starts_with('\'') {
+                i = first_end;
                 continue;
             }
         }
@@ -454,6 +812,10 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
                 None => name_end(bytes, end + 1),
             };
         }
+        // A function by its schema's name.
+        if apart && text[end..].trim_start().starts_with('(') {
+            return None;
+        }
         out.push_str(&text[copied..i]);
         out.push_str(&format!("__w{}", slot(refs, text[i..end].to_string())));
         i = end;
@@ -461,6 +823,252 @@ fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<St
     }
     out.push_str(&text[copied..]);
     Some(out)
+}
+
+/// Whether `name` is a function of the group's rows, or of its keys as they
+/// are written (`GROUPING`), whose arguments stay with it.
+fn of_the_group(name: &str) -> bool {
+    let starts = |with: &str| name.get(..with.len()).is_some_and(|n| n.eq_ignore_ascii_case(with));
+    name.eq_ignore_ascii_case("grouping")
+        || AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a))
+        || name.eq_ignore_ascii_case("corr")
+        || ["covar_", "regr_", "json_arrayagg", "json_objectagg"].iter().any(|w| starts(w))
+}
+
+/// Whether `expr` has one of `keys` in it as an operand, outside aggregates
+/// and subqueries, and is not that key itself.
+fn reads_a_key(expr: &str, keys: &[String]) -> bool {
+    let whole = expr.trim();
+    if keys.is_empty() || keys.iter().any(|key| key_at(whole, 0, key) == Some(whole.len()) || norm(key) == norm(whole)) {
+        return false;
+    }
+    let bytes = whole.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'$' | b'.' | b'"') || bytes[i - 1] >= 0x80);
+        if boundary && whole.is_char_boundary(i) && keys.iter().any(|key| key_at(whole, i, key).is_some()) {
+            // `… WITHIN GROUP (…)` is not read here.
+            return !has_word(whole, "WITHIN");
+        }
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' && opens_subquery(whole, i) {
+            i = matching_paren(whole, i).map_or(bytes.len(), |c| c + 1);
+            continue;
+        }
+        if !starts_name(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let end = name_end(bytes, i);
+        i = match Call::at(whole, i, end) {
+            Some(call) if of_the_group(&whole[i..end]) => call.end,
+            _ => end,
+        };
+    }
+    false
+}
+
+/// Whether each column of the key `key` is one of the keys of `body`: an
+/// expression over the key is one over them then, which the fold reads.
+fn made_of_keys(key: &str, body: &str) -> bool {
+    let Some((start, end)) = group_list(body) else { return false };
+    let plain: Vec<String> = split_definitions(&body[start..end]);
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+    let bytes = key.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        if !starts_name(bytes, i) && bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end < bytes.len() {
+            end = match crate::core::sql_scan::skip_quoted(bytes, end) {
+                Some(e) => e.max(end + 1),
+                None => name_end(bytes, end),
+            };
+            if bytes.get(end) != Some(&b'.') {
+                break;
+            }
+            end += 1;
+        }
+        let end = end.max(i + 1);
+        if Call::at(key, i, end).is_none() {
+            keys.push(&key[i..end]);
+        }
+        i = end;
+    }
+    keys.iter().all(|name| plain.iter().any(|p| p.trim().eq_ignore_ascii_case(name)))
+}
+
+/// Where `key` ends in `text`, when it stands at `at` as an operand of its
+/// own: the same text but for its spaces and the case of its words, with no
+/// operator beside it that binds a part of it closer (`k + 1` is no operand
+/// of `k + 1 * 2`).
+pub(super) fn key_at(text: &str, at: usize, key: &str) -> Option<usize> {
+    let (t, k) = (text.as_bytes(), key.trim().as_bytes());
+    let part = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80;
+    let (mut i, mut j) = (at, 0usize);
+    let mut quote: Option<u8> = None;
+    if !t.get(at)?.eq_ignore_ascii_case(k.first()?) {
+        return None;
+    }
+    while j < k.len() {
+        let (from_i, from_j) = (i, j);
+        if quote.is_none() {
+            while k[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            while t.get(i)?.is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        let (a, b) = (*t.get(i)?, k[j]);
+        let apart = (i > from_i) != (j > from_j);
+        if apart && j > 0 && part(b) && part(k[from_j - 1]) {
+            return None;
+        }
+        let quoted = quote.is_some() || matches!(b, b'\'' | b'"');
+        if a != b && (quoted || !a.eq_ignore_ascii_case(&b)) {
+            return None;
+        }
+        match quote {
+            Some(q) if q == b => quote = None,
+            None if quoted => quote = Some(b),
+            _ => {}
+        }
+        i += 1;
+        j += 1;
+    }
+    if part(k[k.len() - 1]) && t.get(i).is_some_and(|b| part(*b)) || matches!(t.get(i), Some(b'(' | b'.')) {
+        return None;
+    }
+    let own = binding(key.trim());
+    (own > neighbour(&text[..at], false) && own >= neighbour(&text[i..], true)).then_some(i)
+}
+
+/// How close an operator binds, by its place in PostgreSQL's table; a word
+/// that is no operator of an expression binds nothing (0).
+fn operator_binding(text: &str) -> u8 {
+    let word = |words: &[&str]| words.iter().any(|w| text.eq_ignore_ascii_case(w));
+    match text.as_bytes().first() {
+        None | Some(b'(' | b')' | b',' | b'[' | b']') => 0,
+        Some(c) if c.is_ascii_alphabetic() => {
+            if word(&["OR", "CASE", "WHEN", "THEN", "ELSE", "END", "AS", "FROM", "FOR", "ASC", "DESC", "NULLS"]) {
+                0
+            } else if word(&["AND"]) {
+                1
+            } else if word(&["NOT"]) {
+                2
+            } else if word(&["IS", "ISNULL", "NOTNULL"]) {
+                3
+            } else if word(&["LIKE", "ILIKE", "IN", "BETWEEN", "SIMILAR"]) {
+                5
+            } else if word(&["AT"]) {
+                10
+            } else {
+                // `COLLATE`, a type before its constant, anything else.
+                99
+            }
+        }
+        _ => match text {
+            "<" | ">" | "=" | "<=" | ">=" | "<>" | "!=" => 4,
+            "+" | "-" => 7,
+            "*" | "/" | "%" => 8,
+            "^" => 9,
+            "::" => 13,
+            _ if text.bytes().all(|b| OPERATOR.contains(&b)) => 6,
+            _ => 99,
+        },
+    }
+}
+
+/// The bytes an operator is written with.
+const OPERATOR: &[u8] = b"+-*/<>=~!@#%^&|`?:";
+
+/// How close the operator beside a key binds: the first of `text` when it is
+/// `after` the key, else the last.
+fn neighbour(text: &str, after: bool) -> u8 {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let edge = |i: usize| if after { bytes[i] } else { bytes[bytes.len() - 1 - i] };
+    if bytes.is_empty() {
+        return 0;
+    }
+    let same: fn(u8) -> bool = match edge(0) {
+        c if OPERATOR.contains(&c) => |c: u8| OPERATOR.contains(&c),
+        c if c.is_ascii_alphabetic() => |c: u8| c.is_ascii_alphanumeric() || c == b'_',
+        c if matches!(c, b'(' | b')' | b',' | b'[' | b']') => return if c == b'[' && after { 99 } else { 0 },
+        _ => return 99,
+    };
+    let len = (0..bytes.len()).take_while(|&i| same(edge(i))).count();
+    if !OPERATOR.contains(&edge(0)) {
+        return operator_binding(if after { &text[..len] } else { &text[text.len() - len..] });
+    }
+    // A sign is an operator of its own: `* -2`, `*-2`, `(-k`.
+    let signed = |run: &str| run.len() > 1 && run.ends_with(['-', '+']) && run.bytes().all(|b| b"+-*/<>=".contains(&b));
+    if after {
+        let mut run = &text[..len];
+        while signed(run) {
+            run = &run[..run.len() - 1];
+        }
+        return operator_binding(run);
+    }
+    let (before, run) = text.split_at(text.len() - len);
+    let before = before.trim_end();
+    let word = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    let opens = before.is_empty() || before.ends_with(['(', ',', '[']) || WORDS.iter().any(|w| word.eq_ignore_ascii_case(w));
+    match signed(run) || opens {
+        true => 12,
+        false => operator_binding(run),
+    }
+}
+
+/// How close the loosest operator of `key` outside its brackets binds.
+fn binding(key: &str) -> u8 {
+    let bytes = key.as_bytes();
+    let mut loosest = 100u8;
+    let mut i = 0usize;
+    // `CASE … END` is an operand whole.
+    if crate::core::sql_scan::starts_with_keyword(key, "CASE") && key.len() > 3 && key.get(key.len() - 3..).is_some_and(|w| w.eq_ignore_ascii_case("END")) {
+        return loosest;
+    }
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i = matching_paren(key, i).map_or(bytes.len(), |c| c + 1);
+            continue;
+        }
+        if OPERATOR.contains(&bytes[i]) {
+            let len = bytes[i..].iter().take_while(|b| OPERATOR.contains(b)).count();
+            loosest = loosest.min(operator_binding(&key[i..i + len]));
+            i += len;
+            continue;
+        }
+        if starts_name(bytes, i) {
+            let end = name_end(bytes, i);
+            let word = &key[i..end];
+            if ["OR", "AND", "NOT", "IS", "ISNULL", "NOTNULL", "LIKE", "ILIKE", "IN", "BETWEEN", "SIMILAR", "AT"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                loosest = loosest.min(operator_binding(word));
+            } else if word.eq_ignore_ascii_case("COLLATE") {
+                loosest = loosest.min(11);
+            }
+            i = end.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    loosest
 }
 
 /// Whether the text after `GROUP BY` has `ROLLUP (`, `CUBE (` or `GROUPING
@@ -602,6 +1210,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distinct_over_groups_reads_them_from_a_derived_table() {
+        for (sql, there) in [
+            (
+                "SELECT DISTINCT count(*) FROM t GROUP BY g",
+                r#"SELECT DISTINCT __d0 AS "count" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct"#,
+            ),
+            (
+                "SELECT DISTINCT g % 2 AS v, count(*) FROM t GROUP BY g HAVING count(*) > 1 ORDER BY count(*) DESC, v LIMIT 2",
+                r#"SELECT DISTINCT __d0 AS "v", __d1 AS "count" FROM (SELECT g % 2 AS __d0, count(*) AS __d1 FROM t GROUP BY g HAVING count(*) > 1) __distinct ORDER BY 2 DESC, 1 LIMIT 2"#,
+            ),
+            (
+                "SELECT x.v FROM (SELECT DISTINCT max(a) AS v FROM t GROUP BY g) x JOIN u ON u.id = x.v",
+                r#"SELECT x.v FROM (SELECT DISTINCT __d0 AS "v" FROM (SELECT max(a) AS __d0 FROM t GROUP BY g) __distinct ) x JOIN u ON u.id = x.v"#,
+            ),
+            (
+                "CREATE TABLE c AS SELECT DISTINCT count(*) AS n FROM t GROUP BY g WITH NO DATA",
+                r#"CREATE TABLE c AS SELECT DISTINCT __d0 AS "n" FROM (SELECT count(*) AS __d0 FROM t GROUP BY g) __distinct WITH NO DATA"#,
+            ),
+            // Sorted by an item's expression.
+            ("SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY a + 1 DESC LIMIT 3", "SELECT DISTINCT a+1 AS v FROM t WHERE a > 1 ORDER BY 1 DESC LIMIT 3"),
+            ("SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY count(*)", "SELECT DISTINCT g, count(*) FROM t GROUP BY g ORDER BY 2"),
+            ("SELECT DISTINCT b, lower(s) FROM t ORDER BY lower(s), b", "SELECT DISTINCT b, lower(s) FROM t ORDER BY 2, b"),
+            (
+                "SELECT id FROM t WHERE a IN (SELECT DISTINCT b+2 FROM u ORDER BY b+2 LIMIT 5) ORDER BY a+1",
+                "SELECT id FROM t WHERE a IN (SELECT DISTINCT b+2 FROM u ORDER BY 1 LIMIT 5 ) ORDER BY a+1",
+            ),
+        ] {
+            assert_eq!(distinct_queries(sql).unwrap().as_deref(), Some(there), "{sql}");
+        }
+        for kept in [
+            "SELECT DISTINCT a FROM t ORDER BY a",
+            "CREATE TABLE c AS SELECT DISTINCT g FROM t GROUP BY g WITH NO DATA",
+            "SELECT DISTINCT t.a AS v FROM t ORDER BY a",
+            "SELECT DISTINCT a+1 AS v FROM t ORDER BY v",
+            "SELECT DISTINCT * FROM t ORDER BY a+1",
+            "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b+1",
+            "SELECT id FROM t WHERE EXISTS (SELECT DISTINCT count(*) FROM u GROUP BY k)",
+            "SELECT DISTINCT count(*) FROM t",
+            "CREATE VIEW v AS SELECT DISTINCT count(*) FROM t GROUP BY g",
+        ] {
+            assert_eq!(distinct_queries(kept).unwrap(), None, "{kept}");
+        }
+        assert!(distinct_queries("SELECT DISTINCT count(*) FROM t GROUP BY g ORDER BY g").is_err());
+        assert!(distinct_queries("SELECT DISTINCT t.g AS x FROM t GROUP BY g, h ORDER BY t.g").is_ok());
+    }
+
+    #[test]
     fn a_window_over_groups_reads_a_derived_table() {
         assert_eq!(
             rewrite("SELECT g, sum(v), rank() OVER (PARTITION BY length(g) ORDER BY sum(v)) FROM t GROUP BY g ORDER BY 1").unwrap(),
@@ -619,6 +1274,20 @@ mod tests {
         assert!(x.contains("(SELECT sum(v) AS __w0, k + 1 AS __w1 FROM t GROUP BY k + 1) __g"), "{x}");
         let f = rewrite("SELECT g, rank() OVER (ORDER BY count(*) FILTER (WHERE v > 5)) FROM t GROUP BY g").unwrap();
         assert!(f.contains("count(*) FILTER (WHERE v > 5) AS __w1"), "{f}");
+    }
+
+    #[test]
+    fn an_aggregate_of_a_window_is_refused() {
+        for (sql, code) in [
+            ("SELECT sum(v - lag(v) OVER (ORDER BY id)) FROM t", Some("42803")),
+            ("SELECT g, max(CASE WHEN v > 0 THEN rank() OVER () END) FROM t GROUP BY g", Some("42803")),
+            ("SELECT sum(v) FILTER (WHERE row_number() OVER () > 1) FROM t", Some("42P20")),
+            ("SELECT sum(sum(v)) OVER (ORDER BY max(g)), sum(v) FROM t GROUP BY g", None),
+            ("SELECT max((SELECT lag(v) OVER () FROM u LIMIT 1)), count(*) OVER () FROM t", None),
+            ("SELECT sum(over), 'sum(lag(v) OVER ())' FROM t", None),
+        ] {
+            assert_eq!(aggregate_of_a_window(sql).map(|e| e.0), code, "{sql}");
+        }
     }
 
     #[test]
@@ -646,6 +1315,46 @@ mod tests {
         // UNION ALL answers it.
         assert!(rewrite("SELECT g, sum(v) FROM t GROUP BY ROLLUP (g) ORDER BY g, 2").is_none());
         assert!(rewrite("SELECT DISTINCT g FROM t GROUP BY ROLLUP (g) ORDER BY 1").is_some());
+    }
+
+    #[test]
+    fn an_expression_over_a_computed_key_reads_the_groups() {
+        assert_eq!(
+            over_keys("SELECT (k+1)*2, count(*) FROM a GROUP BY k + 1 ORDER BY 1").unwrap(),
+            "SELECT (__w0)*2 AS \"?column?\", __w1 AS \"count\" FROM (SELECT k + 1 AS __w0, count(*) AS __w1 FROM a GROUP BY k + 1) __g ORDER BY 1"
+        );
+        for (item, read) in [
+            ("coalesce(upper(t), 'all')", "coalesce(__w0, 'all')"),
+            ("CASE WHEN upper(t) = 'X' THEN sum(k) ELSE 0 END", "CASE WHEN __w0 = 'X' THEN __w1 ELSE 0 END"),
+            ("CAST(upper(t) AS double precision) + 1", "CAST(__w0 AS double precision) + 1"),
+            ("upper(t)::character varying(20) || 'é'", "__w0::character varying(20) || 'é'"),
+        ] {
+            let x = over_keys(&format!("SELECT {item} AS c FROM a GROUP BY upper(t)")).unwrap();
+            assert!(x.starts_with(&format!("SELECT {read} AS \"c\" FROM (SELECT upper(t) AS __w0")), "{x}");
+        }
+        let x = over_keys("SELECT extract(year FROM date_trunc('month', d)) y FROM a GROUP BY date_trunc('month', d)").unwrap();
+        assert!(x.starts_with("SELECT extract(year FROM __w0) AS \"y\""), "{x}");
+        assert!(rewrite("SELECT coalesce(upper(t), 'all'), count(*) FROM a GROUP BY ROLLUP (upper(t)) ORDER BY 1").is_some());
+        for same in [
+            "SELECT k + 1, count(*) FROM a GROUP BY k + 1",
+            "SELECT (k + 1), sum(k + 1) FROM a GROUP BY 1",
+            "SELECT k * 2 FROM a GROUP BY k",
+            // Its column is a key too.
+            "SELECT (k + 1) * 2 FROM a GROUP BY k, k + 1",
+            // The computed key stands alone, the other is a column.
+            "SELECT upper(t), k * 2 FROM a GROUP BY upper(t), k",
+            // Not the key: `k` and `1 * 2`, `2 * k` and `1`.
+            "SELECT k + 1 * 2 FROM a GROUP BY k + 1",
+            "SELECT 2 * k + 1 FROM a GROUP BY k + 1",
+            "SELECT k + 1 *-2 FROM a GROUP BY k + 1",
+            "SELECT 5 - k ^ 2 FROM a GROUP BY 5 - k",
+            "SELECT upper(t || 'A') || 'x' FROM a GROUP BY upper(t || 'a')",
+        ] {
+            assert_eq!(over_keys(same), None, "{same}");
+        }
+        // Read from the left, it is.
+        assert!(over_keys("SELECT k + 1 + 5 FROM a GROUP BY k + 1").is_some());
+        assert!(over_keys("SELECT 5 + k + 1 FROM a GROUP BY k + 1").is_none());
     }
 
     #[test]

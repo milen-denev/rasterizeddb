@@ -55,27 +55,46 @@ pub(super) fn read<'a>(
         let clause = before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("ON"));
         return if clause { Err(("42601".into(), "this INSERT's ON CONFLICT clause could not be read".into())) } else { Ok(None) };
     }
-    let (columns, constraint) = match &update {
-        Some(update) => (&update.arbiter, &update.constraint),
-        None => (&target.columns, &target.constraint),
+    let (columns, constraint, predicate) = match &update {
+        Some(update) => (&update.arbiter, &update.constraint, &update.predicate),
+        None => (&target.columns, &target.constraint, &target.predicate),
     };
+    // Which partial index is meant (`rql::conflict_arbiter`).
+    let predicate = predicate.as_ref().map_or_else(String::new, |p| format!(" WHERE {p}"));
     let kept = |c: &String| field(fields, c).map_or_else(|| quote_ident(c), |f| quote_ident(&f.name));
     let named = match constraint {
         Some(name) => format!(" ON CONSTRAINT {}", quote_ident(name)),
         None if columns.is_empty() => String::new(),
-        None => format!(" ({})", columns.iter().map(kept).collect::<Vec<_>>().join(", ")),
+        None => format!(" ({}){predicate}", columns.iter().map(kept).collect::<Vec<_>>().join(", ")),
     };
     let clause = format!(" ON CONFLICT{named} DO NOTHING");
     let update = match update {
         None => None,
         Some(update) => {
+            // The rows are inserted with `DO NOTHING`, which any index of
+            // several may stop; the row to update is looked up by one.
+            use crate::core::rql::conflict_arbiter::{full_key, partial_keys};
+            if !full_key(schema, &update.arbiter)
+                && partial_keys(schema, &update.arbiter, update.predicate.as_deref()).map_err(failure)?.len() > 1
+            {
+                let refused = "ON CONFLICT DO UPDATE with a WHERE that names several partial indexes is not supported";
+                return Err(("0A000".into(), refused.into()));
+            }
+            if update.constraint.as_deref().is_some_and(|name| crate::core::rql::exclusion::named(schema, name).is_some()) {
+                return Err(("42809".into(), crate::core::rql::exclusion::NO_UPDATE.into()));
+            }
             // `SET (a, b) = (…)` as one assignment for each column.
             let whole = format!("UPDATE t SET {}", update.assignments);
             let whole = crate::core::sql_scan::row_assignments(&whole).map_err(failure)?.unwrap_or(whole);
             let list = read_set(schema, fields, table, &whole)?;
             let text = format!("{} {}", update.assignments, update.where_clause.as_deref().unwrap_or(""));
-            let arbiters =
-                crate::core::rql::executor::conflict_arbiters(schema, table, &update.arbiter, update.constraint.as_deref());
+            let arbiters = crate::core::rql::executor::conflict_arbiters(
+                schema,
+                table,
+                &update.arbiter,
+                update.constraint.as_deref(),
+                update.predicate.as_deref(),
+            );
             Some(DoUpdate { list, arbiters, condition: update.where_clause, text })
         }
     };
@@ -84,7 +103,7 @@ pub(super) fn read<'a>(
 
 /// A cell as the column `f` stores it, for an expression to read: a NUMERIC
 /// at its scale, as `1.254` conflicts as 1.25 in a `NUMERIC(10,2)`.
-fn stored(f: &SchemaField, value: &Option<String>) -> String {
+pub(super) fn stored(f: &SchemaField, value: &Option<String>) -> String {
     let numeric = match value {
         Some(_) if f.db_type == crate::core::db_type::DbType::DECIMAL => {
             crate::core::rql::executor::stored_numeric_literal(&literal(value, None), f)
@@ -127,6 +146,71 @@ fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>, most: usize, w
     Ok(out)
 }
 
+/// The row `row`, proposed for insertion, with each generated column that
+/// `read` names: the row was not stored, so it has no value of one.
+pub(super) async fn with_generated(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    schema: &TableSchema,
+    fields: &[SchemaField],
+    mut row: Values,
+    read: &str,
+) -> io::Result<Result<Values, Failure>> {
+    for g in schema.generated.iter().filter(|g| !g.is_deleted) {
+        let Some(f) = field(fields, &g.column) else { continue };
+        if !crate::core::sql_scan::contains_ignore_ascii_case(read, g.column.to_ascii_lowercase().as_bytes()) {
+            continue;
+        }
+        let value = match generated_value(database, state, g, f, fields, &row).await? {
+            Ok(value) => value,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
+            cell.1 = value;
+        }
+    }
+    Ok(Ok(row))
+}
+
+/// What the generated column `g`, declared as `f`, is of `row`.
+async fn generated_value(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    g: &crate::core::rql::generated::GeneratedColumn,
+    f: &SchemaField,
+    fields: &[SchemaField],
+    row: &Values,
+) -> io::Result<Result<Option<String>, Failure>> {
+    let expression = match g.current(Some(database.id)) {
+        Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
+        // The engine computes the column under UTC; this query runs
+        // in the session's zone, so its bare constants say theirs.
+        Ok(expression) => crate::core::session_zone::in_utc(|| {
+            let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
+            crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
+        }),
+        Err(e) => return Ok(Err(failure(e))),
+    };
+    let expression = match cast_of(f) {
+        Some(cast) => format!("CAST(({expression}) AS {cast})"),
+        None => expression,
+    };
+    let expression = if crate::core::session_zone::current().is_utc() {
+        expression
+    } else {
+        format!("__rdb_in_zone({expression}, 'UTC')")
+    };
+    let cells: Vec<String> = row
+        .iter()
+        .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
+        .collect();
+    let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
+    Ok(match query_resolved(database, state, &sql).await? {
+        Ok(rows) => Ok(rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten()),
+        Err(e) => Err(failure(e)),
+    })
+}
+
 impl DoUpdate<'_> {
     /// The row proposed for insertion with its generated columns, which the
     /// row not stored has no value of, computed where the clause reads one.
@@ -136,51 +220,17 @@ impl DoUpdate<'_> {
         state: &mut SessionState,
         schema: &TableSchema,
         fields: &[SchemaField],
-        mut row: Values,
+        row: Values,
     ) -> io::Result<Result<Values, Failure>> {
-        for g in schema.generated.iter().filter(|g| !g.is_deleted) {
-            let Some(f) = field(fields, &g.column) else { continue };
-            let read = crate::core::sql_scan::contains_ignore_ascii_case(&self.text, g.column.to_ascii_lowercase().as_bytes())
-                || self.arbiters.iter().any(|(key, _)| key.iter().any(|c| c.eq_ignore_ascii_case(&g.column)));
-            if !read {
-                continue;
-            }
-            let expression = match g.current(Some(database.id)) {
-                Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
-                // The engine computes the column under UTC; this query runs
-                // in the session's zone, so its bare constants say theirs.
-                Ok(expression) => crate::core::session_zone::in_utc(|| {
-                    let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
-                    crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
-                }),
-                Err(e) => return Ok(Err(failure(e))),
-            };
-            let expression = match cast_of(f) {
-                Some(cast) => format!("CAST(({expression}) AS {cast})"),
-                None => expression,
-            };
-            let expression = if crate::core::session_zone::current().is_utc() {
-                expression
-            } else {
-                format!("__rdb_in_zone({expression}, 'UTC')")
-            };
-            let cells: Vec<String> = row
-                .iter()
-                .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
-                .collect();
-            let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
-            let value = match query_resolved(database, state, &sql).await? {
-                Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-                Err(e) => return Ok(Err(failure(e))),
-            };
-            if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
-                cell.1 = value;
-            }
+        let mut read = self.text.clone();
+        for column in self.arbiters.iter().flat_map(|(key, _)| key) {
+            read.push(' ');
+            read.push_str(column);
         }
-        Ok(Ok(row))
+        with_generated(database, state, schema, fields, row, &read).await
     }
 
-    /// The row `proposed` conflicts with, locked where a key names it;
+    /// The row `proposed` conflicts with, locked where it can be;
     /// `None` when it is there no more.
     pub(super) async fn conflicting(
         &self,
@@ -191,16 +241,41 @@ impl DoUpdate<'_> {
         fields: &[SchemaField],
         proposed: &Values,
     ) -> io::Result<Result<Option<Values>, Failure>> {
-        let lock = if key_columns(schema).is_some() { " FOR UPDATE" } else { "" };
+        // (A column-only table's rows are locked by their values: the row
+        // read here is written by all of them.)
+        let lockable = key_columns(schema).is_some() || schema.special.is_column_only();
+        let lock = if lockable { " FOR UPDATE" } else { "" };
         let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
         for (key, predicate) in &self.arbiters {
-            // A NULL in a key conflicts with nothing.
+            // An index over an expression keeps it in a column no client
+            // sees: computed over the proposed row.
+            let mut kept: Vec<(&SchemaField, Option<String>)> = Vec::new();
+            for column in key.iter().filter(|c| field(fields, c).is_none()) {
+                let of = |name: &str| name.eq_ignore_ascii_case(column);
+                let declared = schema.generated.iter().find(|g| !g.is_deleted && of(&g.column));
+                let (Some(g), Some(f)) = (declared, schema.fields.iter().find(|f| !f.is_deleted && of(&f.name))) else { continue };
+                match generated_value(database, state, g, f, fields, proposed).await? {
+                    Ok(value) => kept.push((f, value)),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            // A NULL in a key conflicts with nothing, unless the key's NULLs
+            // are equal.
+            let nulls_meet = crate::core::rql::unique_key::nulls_meet(schema, key);
             let holds: Option<Vec<String>> = key
                 .iter()
                 .map(|column| {
+                    if let Some((f, value)) = kept.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(column)) {
+                        return match value {
+                            None => nulls_meet.then(|| format!("{} IS NULL", quote_ident(&f.name))),
+                            Some(_) => Some(format!("{} = {}", quote_ident(&f.name), stored(f, value))),
+                        };
+                    }
                     let f = field(fields, column)?;
-                    let value = proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v).filter(|v| v.is_some())?;
-                    Some(format!("{} = {}", quote_ident(&f.name), stored(f, value)))
+                    match proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v)? {
+                        None => nulls_meet.then(|| format!("{} IS NULL", quote_ident(&f.name))),
+                        value => Some(format!("{} = {}", quote_ident(&f.name), stored(f, value))),
+                    }
                 })
                 .collect();
             let Some(mut holds) = holds else { continue };
@@ -219,7 +294,9 @@ impl DoUpdate<'_> {
 
     /// What the `SET` list makes of the row `old`; `None` when the clause's
     /// `WHERE` is not true of it. `from` is the table as the statement knows
-    /// it, `with` the clause its queries read.
+    /// it, `with` the clause its queries read, and `began` the snapshot they
+    /// read under; `from` is then the row itself, as the table's is another
+    /// there.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn updated(
         &self,
@@ -231,6 +308,7 @@ impl DoUpdate<'_> {
         with: &str,
         proposed: &Values,
         old: &Values,
+        began: Option<crate::core::mvcc::Visibility>,
     ) -> io::Result<Result<Option<Values>, Failure>> {
         let sql = {
             let of = |column: &str| {
@@ -256,11 +334,18 @@ impl DoUpdate<'_> {
                 key_match(schema, fields, old)
             )
         };
-        let (types, row) = match read_fresh(database, state, &sql).await? {
+        let read = match began {
+            Some(began) => {
+                let read = Box::pin(query_resolved(database, state, &sql));
+                crate::core::rql::statement_snapshot::under(Some(began), read).await?
+            }
+            None => read_fresh(database, state, &sql).await?,
+        };
+        let (types, row) = match read {
             Ok(rows) => (rows.types, rows.rows.into_iter().next()),
             Err(e) => return Ok(Err(failure(e))),
         };
-        // Only a row no key names, and so not locked, can have changed.
+        // Only a row that was not locked can have changed.
         let Some(row) = row else {
             return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
         };

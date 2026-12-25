@@ -251,6 +251,44 @@ async fn a_client_that_does_not_ask_for_notices_gets_none() {
     .await
 }
 
+/// A client that names itself is listed under that name, on its shared
+/// connections and its transactions'; one that does not is `rastcp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_names_its_application() {
+    bounded(async {
+        const NAME: &str = "SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+        let h = Harness::start().await;
+        let named = |name: &str| Options {
+            timeout: Some(Duration::from_secs(20)),
+            application_name: Some(name.to_string()),
+            ..Options::default()
+        };
+        let client = Client::connect(&h.socket, named("billing")).await.unwrap();
+        assert_eq!(client.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "billing");
+        assert_eq!(client.fetch_scalar::<String>("SHOW application_name", &[]).await.unwrap(), "billing");
+        let tx = client.begin().await.unwrap();
+        assert_eq!(tx.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "billing");
+        // A SET on the transaction's connection wins, as in PostgreSQL.
+        tx.run("SET application_name = 'other'").await.unwrap();
+        assert_eq!(tx.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "other");
+        tx.rollback().await.unwrap();
+
+        // PostgreSQL keeps 63 bytes of a name; a character is not cut.
+        let long = Client::connect(&h.socket, named(&format!("{}\u{e9}", "a".repeat(62)))).await.unwrap();
+        assert_eq!(long.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "a".repeat(62));
+
+        let unnamed = h.client().await;
+        assert_eq!(unnamed.fetch_scalar::<String>(NAME, &[]).await.unwrap(), "rastcp");
+
+        // Once, before the first statement.
+        let mut raw = h.raw().await;
+        assert_eq!(raw.send(b"\x01APPLICATION;one".to_vec()).await.unwrap().first(), Some(&4));
+        let again = raw.send(b"\x01APPLICATION;two".to_vec()).await.unwrap();
+        assert!(again.windows(5).any(|w| w == b"08P01"), "{again:?}");
+    })
+    .await
+}
+
 /// `SHOW` of a session parameter answers outside a block as pgwire answers
 /// a new session; a `SET` outside a block is refused, since the client sends
 /// it on a multiplexed connection, which has no session to keep it in.

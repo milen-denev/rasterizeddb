@@ -175,7 +175,7 @@ database, which is what lets one database's credentials never open another.
 
 | Case | Rule (PostgreSQL's) |
 |---|---|
-| Views | Base tables are checked with the **view owner's** rights. `CREATE VIEW` requires the creator to hold SELECT on what it reads. `security_invoker` views use the caller's rights |
+| Views | Base tables are checked with the **view owner's** rights. `CREATE VIEW` requires the creator to hold SELECT on what it reads. `security_invoker` views use the caller's rights. Row-level security goes by the same role |
 | Data-modifying CTEs, `MERGE`, `INSERT … SELECT`, `UPDATE … FROM`, subqueries | Each relation is checked for the action done to it, wherever it appears |
 | `SELECT … FOR UPDATE/SHARE` | UPDATE (or DELETE, …) on the locked table, not only SELECT |
 | Triggers | `CREATE TRIGGER` needs TRIGGER on the table. A trigger body runs with the function's rights: definer if `SECURITY DEFINER`, else the caller's, as PostgreSQL |

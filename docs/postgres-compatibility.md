@@ -12,9 +12,6 @@ cargo test -p rasterizeddb_compat                     # regression guard + ORM t
 cargo run -p rasterizeddb_compat --example probe_one -- "<sql>"
 ```
 
-Out of scope by decision: `CREATE INDEX` — the engine has its own
-leaf-structure and bit-sliced filter indexing.
-
 ## Status
 
 **100 / 100 probes pass.** sea-orm performs find-by-id, filtered and ordered
@@ -93,7 +90,7 @@ the filter index entirely.
 | `TIMESTAMPTZ` | `i64` microseconds from the Unix epoch | little-endian, so it compares as a signed integer |
 | `TIMESTAMP` | the same eight bytes, flagged in the field record | a literal's zone is discarded, not applied (below) |
 | `BYTEA` | variable width, same mechanism as `TEXT` | distinguished only so the wire reports `bytea` |
-| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything. A `json[]` or `jsonb[]` column is stored as `text[]` (below) |
+| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything. A `json[]` or `jsonb[]` column holds its documents this way too (below) |
 
 ### `timestamp` and `timestamptz`
 
@@ -120,9 +117,8 @@ join, `MIN`/`MAX`, a CTE or derived table, `RETURNING`, a window,
 `information_schema.columns` (`timestamp without time zone`), and a parameter
 compared with or written into the column. A typed driver therefore decodes it as
 a naive date-time (sqlx `NaiveDateTime`, tokio-postgres `Type::TIMESTAMP`) and
-refuses to read it as an instant, as against PostgreSQL. Not yet: an expression
-yielding the column's value (`CASE … THEN ts`) is still described as
-`timestamptz`.
+refuses to read it as an instant, as against PostgreSQL. So is an
+expression that yields the column's value (`CASE … THEN ts`).
 
 A literal typed by a cast or a type name (`'… 10:00+02'::timestamptz`,
 `TIMESTAMP '…'`, `CAST('…' AS timestamp with time zone)`) is read at that type
@@ -174,10 +170,82 @@ wire layer, which reports the declared type, tells them apart. Neither is
 indexed: they share `STRING`'s storage but have no comparator, so indexing them
 would store values no query could match.
 
-**`json[]` and `jsonb[]` columns are stored as `text[]`.** The elements are kept
-as the text they were written with, so they are compared as text: `{"a": 1}`
-and `{"a": 1.0}` are one value in a `jsonb` column and two in a `jsonb[]` one.
-To compare documents by value, keep the list as one `jsonb` array.
+**`json[]` and `jsonb[]` columns.** Each element is a document: one that is not
+JSON is refused (22P02), and `to_json` of the array nests them. A `jsonb[]` is
+compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
+`{"a": 1.0}` are one. A column declared before 1.2.10 holds `text[]`, compares
+as that and still reads as that; `ALTER TABLE t ALTER COLUMN c TYPE jsonb[] USING
+c::jsonb[]` makes it one of documents.
+
+### The types a result is described with
+
+A `varchar(n)`, a `numeric(p,s)` and a `char(n)` are described with their
+length or precision, as in PostgreSQL, also when the column is read through a
+derived table, `LATERAL`, a `WITH`, a set operation, a view, a scalar subquery
+or a temporary table, or comes out of a cast, `coalesce`, `CASE` or an array.
+So are the digits of a `timestamp(p)` and a `time(p)`. `CREATE TABLE ... AS`
+declares its columns with them.
+
+The catalogues' columns are `oid`, `name`, `"char"` and arrays of these on the
+wire, those of `information_schema` `name` and `varchar`; `x::oid`, `x::name`
+and `current_user` are described so too. A binary `oid` is four bytes. A typed
+driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
+and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
+are `bigint` and `text`, so:
+
+- a column that a table declares `oid`, `name` or `"char"` is described as one,
+  and an `oid` takes what fits 32 bits (`-1` is 4294967295 there, a larger
+  number is 22003); one declared before 1.2.10 stays `bigint` or `text` until
+  `ALTER COLUMN ... TYPE oid`. A `name` is cut at 63 bytes and a `"char"` at
+  one where a column takes it. A cast to `name` counts 63 characters, and
+  `"char"` values past ASCII (`\303`) sort as that text;
+- a constant that is no `oid` is refused (22003, 22P02), as is a sign before
+  one (`-1::oid`, 42883; `(-1)::oid` is 4294967295), and a computed value past
+  32 bits where it is sent (22003). One that is only compared is not refused,
+  and a `bigint` below zero is taken as an `integer` is;
+- `xid`, `cid` and `xid8` are described so too, and `xmin` as an `xid`: a row's
+  version here has more than 32 bits, of which a client reads, and compares
+  with, the lower 32;
+- `regclass`, `regtype` and their kin are described so, four bytes in the
+  binary form. An array of a `reg` type is names where it is shown
+  and oids where it is compared; given to a function it is refused (0A000)
+  until it is cast on to `oid[]` or `text[]`;
+- a table's column may be of `regclass`, `regtype`, `regproc`, `regprocedure`,
+  `regrole` or `regnamespace`, in every storage, and `CREATE TABLE ... AS` keeps
+  the type. It holds the oid, by which it is compared and sorted, and shows the
+  name. Limits:
+  - an oid here is made of the object's name. The columns follow a rename of a
+    table, a view, an index, a type, a function or a role; an object that is
+    dropped and made again under the same name is the same one to them, and a
+    `DEFAULT` that holds one does not keep it from being dropped;
+  - a `DEFAULT 't'::regclass` holds the oid too and follows a rename, in a
+    column of these types, of `oid` or of `bigint`. In a text column it is the
+    text as it was written;
+  - `ALTER COLUMN ... TYPE text` gives the names. With a `DEFAULT` on the column
+    it is refused (0A000): drop that first. A CHECK, a generated column or a
+    `USING` that reads such a column as a text is refused too;
+  - a whole row of a derived table that has one (`SELECT q FROM (...) q`) is
+    refused (0A000), as is a set operation over one whose columns are not each
+    named once;
+  - logical replication and a trigger written in JavaScript have the number,
+    not the name;
+  - there are no columns of `regoper`, `regoperator`, `regcollation`,
+    `regconfig` or `regdictionary`, nor of an array of any of these types;
+  - a server before 1.2.10 reads such a column as a `bigint`;
+  - `CREATE TABLE ... AS` of an array of them makes a `text[]` of the names;
+  - a column of these types that a PL/pgSQL function gives (`RETURNS TABLE (c
+    regclass)`, `RETURNS SETOF regtype`) is the name as a `text`: compare it
+    with a text, not with an `oid`, which is refused, and `pg_typeof` of the
+    column says `text`;
+- an array beside one of another kind, and an enum's value or array beside a
+  text, have no operator and no common type (42883, 42804, 42846). The arrays
+  kept as `text[]` (of a `varchar`, a `name`, a range) are not told apart;
+- a session's temporary tables and views are listed by the catalogues and by
+  `information_schema` to that session alone, in the schema `pg_temp_3`;
+  `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
+  A sequence there is refused (0A000);
+- the results of a function made with `CREATE FUNCTION` are described as `bigint`
+  and `text`; an enum is `text`, below.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -225,12 +293,40 @@ read blank-padded. A `character(n)` value keeps its type through a CTE, a
 derived table, `CASE`, `COALESCE`, `NULLIF`, `GREATEST`/`LEAST`, and a
 `UNION` whose first branch is `character(n)` and another text (PostgreSQL
 resolves that column to `bpchar`, so `'ab'` and `'ab  '` are one row).
+Where such a column has no length of its own (`COALESCE(c, 'zz')`, a `CASE`
+over two lengths, a `UNION` of `char(4)` and `char(6)`), each value a client
+is sent has the blanks of its own length, also out of a group, a `ROLLUP`, an
+aggregate or window function that answers it, a derived table, a `WITH` query,
+a cursor, a prepared statement or a `COPY`. Its blanks are lost where it was
+stored in a `bpchar` column without a length (`CREATE TABLE … AS` makes one of
+it), and where it is read out of a set operation in a `FROM` clause, a view or
+a `WITH` query that is read more than once.
+
+An argument or a result of a function declared `character(n)` or `char` has no
+length, as in PostgreSQL: the value is kept whole, with its blanks. (A
+JavaScript function's is held to the length it declares.)
 
 A `timestamp(p)`, `timestamptz(p)`, `time(p)`, `timetz(p)` or `interval(p)`
 column rounds what is written to it to `p` fractional digits, on every write
 path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored
 values. A timestamp written with more than six fractional digits is rounded
 to the microsecond, ties to even, as PostgreSQL rounds it (it was cut).
+
+An interval is read in PostgreSQL's forms: units, the SQL standard's (`'1-2'`,
+`'3 4:05:06'`, `INTERVAL '1 2' DAY TO HOUR`) and ISO 8601's, with and without
+its letters. `interval <fields>` says what a number without a unit is, in a cast,
+a typed literal and a value written for such a column: `'5'` is five hours in an
+`interval hour` column, where before 1.2.10 it was stored as none.
+
+A `date`, a `timestamp` and a `timestamptz` hold `infinity` and `-infinity`,
+the ends of their range as in PostgreSQL, on the wire too, and an `interval`
+holds them as PostgreSQL 17 does: `age` and the difference of two timestamps are
+infinite where one of them is. A `numeric` has no infinity here, so `extract` of
+a field that only grows (`year`, `epoch`, `julian`) of an infinite value is
+refused; `date_part`, whose answer is a `double precision`, gives `Infinity`.
+Releases before 1.2.10 refused to store an infinity, and one of them shows an
+infinite interval as `178956970 years 7 mons …`. The MySQL and SQL Server front ends have none: they refuse the
+word, and show one stored by a PostgreSQL client as the word.
 
 A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
 varying(n)` one up to `n` (22001), on every write path; the length is in
@@ -244,12 +340,12 @@ is kept to, and is not shown, as with every array.
 
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
-`::bit(n)` fills with zeros at the right (and cuts),
+`::bit(n)` fills with zeros at the right (and cuts), a bare `::bit` is
+`::bit(1)` (it kept every bit before 1.2.10; `::"bit"` keeps them),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
-so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =
-…` and `WHERE iv::interval(0) = …` are refused (42601): a time or interval
-value an expression computes cannot be compared in a `WHERE` yet.
+so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). They work in a
+`WHERE` too.
 
 `ALTER COLUMN … TYPE` between text, `character(n)` and `character varying(n)`
 rewrites the stored values as PostgreSQL's rewrite does: past the length is
@@ -325,12 +421,19 @@ nothing at all, and point lookups improve ~18x.
 ## Supported
 
 - **Projection** — `*`, column lists, `AS` aliases, qualified (`u.name`,
-  `"users"."name"`) and quoted names, case-insensitive resolution, arithmetic.
+  `"users"."name"`) and quoted names, arithmetic. An unquoted name is found in
+  any case. A quoted one is the column it spells: `"A"` is no column of a table
+  that has `a` (42703), in `MERGE`, `CREATE INDEX`, `ALTER TABLE`, `COPY` and
+  `GRANT` and in the keys and checks of a `CREATE TABLE` too. A `MERGE` after
+  a `WITH` and a generated column's expression still find `a`.
 - **Filtering** — `=`, `!=`, `<`, `<=`, `>`, `>=` on every scalar type,
   including lexicographic ordering of strings;
   `AND`/`OR` with parentheses; `IN`, `NOT IN`, `BETWEEN`, `NOT BETWEEN`, `LIKE`,
   `NOT` before a boolean column; boolean literals. `ILIKE` matches
-  case-insensitively over ASCII.
+  case-insensitively over ASCII. A number is no condition (`WHERE 1`, 42804),
+  and a `0` or `1` written in a statement is no value for a boolean column
+  (42804): write `true`, `false`, `'0'` or `'1'`. A bound boolean is one. An
+  `INSERT`, `UPDATE` or `MERGE` after a `WITH` still takes the number.
 - **Ordering and paging** — `ORDER BY` with `ASC`/`DESC`, including a sort key
   that is not selected; `LIMIT`; `OFFSET`.
 - **Joins** — `INNER JOIN` and `LEFT JOIN`, any number of relations, with
@@ -344,7 +447,8 @@ nothing at all, and point lookups improve ~18x.
   down, so filter pruning and predicate evaluation still apply per relation.
   Ordering and paging run over the combined rows.
 - **`SELECT DISTINCT`** — deduplicated after the scan, with `LIMIT`/`OFFSET`
-  applied to what survives.
+  applied to what survives. It may be sorted by an expression of its list
+  (`SELECT DISTINCT a + 1 AS v … ORDER BY a + 1`) and stand over a `GROUP BY`.
 - **Uncorrelated `IN (SELECT …)`** — the inner query runs once and its results
   are folded into the outer statement as a literal list, which then follows the
   ordinary `IN` path, filter pruning included. A subquery returning nothing
@@ -355,7 +459,9 @@ nothing at all, and point lookups improve ~18x.
 - **Aggregates** — `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with `GROUP BY`,
   `HAVING`, and ordering or paging over the grouped output, over a single table
   or over a join. `SUM` and `AVG` over an exact type stay exact rather than
-  falling back to floating point, so a money column keeps its cents.
+  falling back to floating point, so a money column keeps its cents. A
+  `HAVING` with no `GROUP BY` tests the whole table as one group, and one may
+  be any condition, a `CASE` too.
 
   `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `count(DISTINCT …)` treat values
   that `=` calls equal as one: the intervals `1 day` and `24 hours`, the arrays
@@ -397,6 +503,9 @@ statement starts. A bare `user` is left as a column name: a table here may
 have a column created as `user`, and reading the session's user in its place
 would be a wrong answer. Statements that store an expression for later
 (`DEFAULT current_user`, a view's or a function's body) keep it unevaluated.
+`pg_blocking_pids(pid)` names the sessions that hold or are before `pid` in the
+queue for the table lock, the row or the advisory lock it waits for (a row's
+wait is told of once it has lasted `deadlock_timeout`).
 A native-protocol statement that names one runs through the same path, in its
 connection's session, so `SELECT current_database()` answers there too.
 
@@ -404,8 +513,17 @@ connection's session, so `SELECT current_database()` answers there too.
 `search_path`, a custom `myapp.x`) is kept per session, so `SHOW`,
 `current_setting` and `set_config(name, value, is_local)` read back what was
 set; `SET LOCAL` lasts its block, and `RESET` and `DISCARD ALL` clear it.
+The settings PostgreSQL has for its planner, logging and the like (`work_mem`,
+`enable_seqscan`, `jit`) read as they start there until they are set, and change
+nothing here; `jit` reads `off`.
+A `SET` or `RESET` of a name PostgreSQL has no parameter for is refused (42704),
+and so is one of a parameter that only the server's start sets (55P02: `fsync`,
+`shared_buffers`), one of a superuser's by another role (42501:
+`log_statement`), and a `SET` without a value or without `=` or `TO` (42601).
+`SET seed` is refused (0A000): use `setseed()`.
 `search_path` is reported, not followed: an unqualified name still resolves
-as it always does. A parameter whose value decides how values are read and
+as it always does. (A function's own `SET search_path = public, pg_temp` does
+one thing: temporary relations are read after the permanent ones there.) A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
 `extra_float_digits`, `bytea_output`) reports what this server does, whatever
 a `SET` asked for. `SHOW ALL` lists every setting. At login a client is told
@@ -422,10 +540,10 @@ from the rows it is refused (0A000).
 Rewritten to the statements they stand for before anything else reads them:
 `TABLE t`; a CTE's `AS [NOT] MATERIALIZED`; `INSERT … DEFAULT VALUES`;
 `SELECT … INTO [TEMP] t`; `CREATE UNLOGGED TABLE` (a table here is always
-logged, which an unlogged one is allowed to be); `ROW(a, b)`;
+logged, which an unlogged one is allowed to be); `ROW(a, b)` beside another row;
 `a [NOT] SIMILAR TO p`; `UPDATE … SET (a, b) = (x, y)` and `= (SELECT p, q
-…)` (one scalar subquery per column, so a volatile function in it runs once
-per column; a list mixing an aggregate with a plain value, `(SELECT
+…)` (the query runs once for a row; one that reads the row and calls
+`random()`, `nextval()` or the like needs a table with a key; a list mixing an aggregate with a plain value, `(SELECT
 max(n), 'z' FROM t)`, is read through a derived table so it stays one
 row), in `ON CONFLICT … DO UPDATE` too; `x = ANY('{1,2}'::int[])` (the cast dropped: the elements are
 read as the left side's type either way); a derived table's column list,
@@ -433,7 +551,9 @@ read as the left side's type either way); a derived table's column list,
 
 ### Enum types
 
-`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [RESTRICT]`,
+`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [CASCADE |
+RESTRICT]` (`CASCADE` drops the columns of the type and the views and domains
+that name it),
 `ALTER TYPE … ADD VALUE [IF NOT EXISTS] 'c' [BEFORE | AFTER 'b']`,
 `ALTER TYPE … RENAME VALUE 'a' TO 'z'` and `ALTER TYPE … RENAME TO`, in a
 transaction block as well (a type and a table using it in one migration).
@@ -442,32 +562,38 @@ otherwise, as a cast of a non-label does); `pg_type` and `pg_enum` list the
 type and its labels. Enum values order by the labels' declared order, as
 PostgreSQL orders them, wherever a statement orders them: `ORDER BY` at any
 depth, in a window and in an aggregate; `<`, `<=`, `>`, `>=` and `[NOT]
-BETWEEN` against a label, a parameter or another value of the type; `min`,
-`max`, `greatest`, `least`, `percentile_disc` and `mode`. A value keeps its
+BETWEEN` against a label, a parameter or another value of the type, `ANY` and
+`ALL` of a list of labels or of an array column, and rows (`(m, a) < (n, b)`);
+`min`, `max`, `greatest`, `least`, `percentile_disc` and `mode`;
+`array_agg(DISTINCT m ORDER BY m)`. An array of the type (`mood[]`) orders by
+its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
-the like. `enum_first`, `enum_last` and `enum_range` (one
-or two arguments) answer from the labels. A parameter that is no label matches nothing,
-where PostgreSQL refuses it (22P02). A column holds the label as `text`, kept to the labels by a hidden
+the like, `CREATE TABLE … AS` makes its columns of the type its query gives
+them, and `pg_typeof` names it. `ALTER COLUMN … TYPE mood USING c::mood`
+changes a column to the type, and `TYPE text` changes it back (of a table
+that is `USING column_only`, a text column by its own value alone). `enum_first`, `enum_last` and `enum_range` (one
+or two arguments) answer from the labels. A constant or a parameter compared
+with a value of the type that is no label is refused, as is one written to a
+column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden
 constraint the type's `ALTER`s replace.
 
 Where it differs from PostgreSQL:
 
 - The labels' text is compared, not their order, beside a text expression
-  (`m > note`, `m > $1::text`), inside an array (`m < ANY(array)`) or a row
-  (`(m, a) < (n, b)`), and by an aggregate with both `DISTINCT` and
-  `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
-- The 22P02 a column reports does not name the value (`invalid input value
-  for enum "Status"`); a cast's does.
-- A row's column is typed `text` on the wire and in `information_schema`.
-- `ALTER TABLE … ALTER COLUMN … TYPE <enum>` and `DROP TYPE … CASCADE` with
-  columns of the type are refused (0A000); type statements are refused over
-  the native protocol.
+  (`m > note`, `m > $1::text`). `SELECT unnest(labels) … ORDER BY 1, id` is
+  refused (0A000) where `id` is not in the select list.
+- A view made by 1.2.9 or earlier says `text` where its query named the type,
+  until it is dropped and created again.
+- A row's column is typed `text` on the wire.
+- The labels of a type a column has are kept in a constraint of at most 16 KiB,
+  as is every CHECK: a column of a type with more is refused. Releases before
+  1.2.10 do not read one of more than 512 bytes.
 
 ### Domains
 
 `CREATE DOMAIN name [AS] base [COLLATE c] [DEFAULT expr] [NOT NULL | NULL]
 [[CONSTRAINT n] CHECK (expr over VALUE)]…` and `DROP DOMAIN [IF EXISTS] …
-[RESTRICT]`, in a transaction block as well. A column of a domain is its base
+[CASCADE | RESTRICT]` (`CASCADE` drops the columns of the domain), in a transaction block as well. A column of a domain is its base
 type with the domain's `NOT NULL`, its checks (named as PostgreSQL names them:
 `<domain>_check`, `<domain>_check1`, …, or the `CONSTRAINT` name) and its
 default where the column has none. A violated check is PostgreSQL's 23514,
@@ -475,31 +601,32 @@ default where the column has none. A violated check is PostgreSQL's 23514,
 a domain (`x::posint`, `CAST(x AS posint)`) is a cast to its base type
 checked against the domain's constraints, as PostgreSQL's: 23514 for a
 check, 23502 `domain d does not allow null values` for a NULL cast to a
-`NOT NULL` domain.
+`NOT NULL` domain or stored in a column of one. `pg_typeof` and `CREATE
+TABLE … AS` keep the domain of a value as PostgreSQL does: a cast, a column,
+a `coalesce` or a `CASE` of nothing else. `ALTER COLUMN … TYPE <domain>`
+tests the rows stored.
 
 `ALTER DOMAIN name` changes the domain and every column of it, in one
 statement that a failure (or a block's `ROLLBACK`) takes back whole: `ADD
-[CONSTRAINT n] CHECK (…)` and `SET NOT NULL` test every column's rows first
+[CONSTRAINT n] CHECK (…) [NOT VALID]` and `SET NOT NULL` test every column's rows first
 (23514 `column "c" of table "t" contains values that violate the new
-constraint`, 23502 `… contains null values`); `DROP CONSTRAINT [IF EXISTS]`,
-`RENAME CONSTRAINT a TO b`, `VALIDATE CONSTRAINT`, `DROP NOT NULL` (a
+constraint`, 23502 `… contains null values`; with `NOT VALID`, `VALIDATE
+CONSTRAINT` does); `DROP CONSTRAINT [IF EXISTS]`,
+`RENAME CONSTRAINT a TO b`, `DROP NOT NULL` (a
 column's own `NOT NULL`, and a primary key's, stay), `SET DEFAULT` / `DROP
 DEFAULT` (a column's own default stays), `RENAME TO`; `OWNER TO` and `SET
 SCHEMA public`, which `pg_dump` writes, change nothing.
 
 Where it differs from PostgreSQL:
 
-- A cast to a domain is typed as its base (`pg_typeof(5::posint)` is
-  `integer`), and one of an expression calling a volatile function
-  (`random()::posint`) is refused (0A000).
-- `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` and `SET SCHEMA` another
-  schema are refused (0A000); `DROP DOMAIN … CASCADE` with columns of the
-  domain is refused (0A000), as is `ALTER COLUMN … TYPE <domain>`. A column
+- An array of a domain is one of its base type in a column, and a domain over
+  such an array is refused (0A000).
+- A domain over a domain asks what both ask, and `ALTER DOMAIN` of the inner
+  one changes the columns of the outer. The catalogues name the innermost base
+  type as `typbasetype`, and list the inner one's checks at the outer one too.
+- `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
-- A domain's `NOT NULL` reports the column's 23502 message, not `domain d
-  does not allow null values`.
-- Domain statements are refused over the native protocol.
 
 ### Cursors
 
@@ -507,34 +634,77 @@ Where it differs from PostgreSQL:
 [{WITH | WITHOUT} HOLD] FOR query`, `FETCH` and `MOVE` with every direction
 PostgreSQL has, `CLOSE name` and `CLOSE ALL`, over the simple and the extended
 protocol and over the native one. `pg_cursors` lists the session's cursors.
-`FETCH` can be described before it runs, and takes text or binary results.
+`FETCH` can be described before it runs, and takes text or binary results. In
+a block, a portal the extended protocol bound by a name (asyncpg's cursors) is
+moved, fetched from and closed by that name too, forward only; a `FETCH` of one
+gives its rows in the format it was bound with. `pg_cursors` does not list it.
 
 A cursor without `HOLD` needs a transaction block (`25P01`) and ends with it.
 One made `WITH HOLD` lasts until `CLOSE`, `DISCARD ALL` or the end of the
 session, if its block commits. `ROLLBACK TO` closes the cursors made after the
 savepoint.
 
+While its block is open, a table its query reads, itself or through a view, is
+not dropped, truncated or altered, and gets no new index (`55006`); a table
+reached only by the `CASCADE` of another is not checked.
+
 What differs from PostgreSQL:
 
 - **The query runs whole at the `DECLARE`**, and its rows are kept. So the
-  `DECLARE` takes the time the query takes and `statement_timeout` counts it, an
-  error in a late row is the `DECLARE`'s, not a `FETCH`'s, and `FOR UPDATE`
-  locks every row at once. The first row does not come sooner than without a
-  cursor, but the client reads the result in parts.
+  `DECLARE` takes the time the query takes and `statement_timeout` counts it, and
+  `FOR UPDATE` locks every row at once. The first row does not come sooner than
+  without a cursor, but the client reads the result in parts. A select-list
+  expression that fails at a late row (a division by zero) fails the `FETCH`, or
+  the `Execute` with a row limit, that reaches that row, as in PostgreSQL: in a
+  read of one table, a join or a `UNION ALL`, unsorted or, of one table, in the
+  order of a key. So does one in a `WITH` item or a derived table, where the
+  query reads that alone and is not sorted, grouped, limited or made distinct.
+  A column of a `WITH` item, a derived table or a view that nothing reads is not
+  computed, so it cannot fail. It still is where the item is a set operation, `DISTINCT`
+  or grouped, or calls a function not known to be harmless.
+  An error at a row in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window is
+  the first `FETCH`'s that asks for a row (or the first `Execute`'s), where
+  PostgreSQL gives the rows a `WHERE` passed before it. It is the `DECLARE`'s
+  for a `WITH HOLD` cursor, which PostgreSQL fails at the `COMMIT`, and for a
+  query that calls a function made with `CREATE FUNCTION`, or that reads a
+  view in a database that has such functions.
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
   (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
-  `53400`). A plain read of one table goes there while it is scanned. A query
+  `53400`). A plain read of one table, or of its partitions, goes there while it
+  is scanned, and the rows of a join as they are made. The largest table of a
+  join is read and joined some MB at a time and the others are held in memory;
+  all are held where the largest is the side a `LEFT`, `RIGHT` or `FULL` join
+  fills with NULLs, and under an aggregate, a `LIMIT` or an `ORDER BY` that is
+  done in memory. `ORDER BY`, `SELECT DISTINCT` and `UNION` over
+  tables of 20,000 rows or 4 MB and more are done over that file, a few MB at a
+  time. They are done in memory where a column they compare is a `char(n)`, a
+  document, an array, an interval or of another rare type, where a table has an
+  enum or a case-insensitive column, and for a query with `LIMIT`, `FOR UPDATE`,
+  `GROUP BY`, a window, `INTERSECT` or `EXCEPT` without `ORDER BY`, or a function
+  made with `CREATE FUNCTION`. A query
   that is gathered whole before it is sent (see "Large results are sent while
   they are read") is gathered whole here too, and is held to
-  `statement_memory`. Over the native protocol, and for an `Execute` with a row
-  limit, one `FETCH` is built whole: fetch in parts.
+  `statement_memory`, as is what a join holds. What an `Execute`
+  with a row limit leaves for the next one (JDBC's `setFetchSize`) waits in a
+  temporary file too, past its first MB. Over the native protocol, and for a
+  `FETCH` run by an `Execute` with a row limit, one `FETCH` is built whole:
+  fetch in parts.
 - **A cursor can go backwards unless it is declared `NO SCROLL`** or its query
   locks rows. PostgreSQL also refuses it (`55000`) for some plans when `SCROLL`
   is not given.
-- **`UPDATE` and `DELETE … WHERE CURRENT OF`** are refused (`0A000`): select the
-  row's key and use it. `EXPLAIN DECLARE` is not supported.
+- **`UPDATE` and `DELETE … WHERE CURRENT OF`** find the cursor's row by its
+  table's key, which the `DECLARE` reads beside the columns asked for. The query
+  selects from one table, its columns and simple expressions of them, or joins
+  tables and locks them (`FOR UPDATE`); in any order, where PostgreSQL asks for
+  an index for it without the lock. Refused (`0A000`) where PostgreSQL takes it:
+  a cursor over a derived table, a `WITH` or a `UNION ALL`, one that calls a
+  function of the database's own, one of a role that may not read the whole
+  table, and a second write of a row whose key the first changed. In a table
+  without a key the row is found by its values, and refused where another row
+  holds the same.
+- `EXPLAIN DECLARE` is not supported.
 - **Through a gateway**, a `DECLARE` that reads a sharded table without its shard
   key is refused: it is not gathered from every shard. So `pg_dump --inserts`
   of sharded tables has to be run on each shard, or without `--inserts`.
@@ -557,11 +727,44 @@ columns are not all known, or two relations of one level with the column) the
 name is left as written and the statement fails as before, never with
 another relation's column.
 
+A subquery with no `FROM` that reads the row around it, `(SELECT cu.id)`, `x IN
+(SELECT id)` or `(SELECT cu.v WHERE cu.id > 1)`, is read as the value it
+selects, in every place a statement takes a value.
+
 `(a, b) [NOT] IN (SELECT x, y …)` with an uncorrelated subquery runs the
 subquery once and compares the row with each of its rows three-valued: a NULL
 on either side makes that comparison unknown, so `NOT IN` keeps only the rows
 that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
+
+A match over an array whose elements are written out (`s ~ ANY ('{^a,z$}')`,
+`s !~~ ALL ('{a%}')`, `s LIKE ANY (ARRAY[lower(x) || '%'])`) is one match an
+element, by any of the match operators or words, and an array may stand in
+parentheses of its own (`x = ANY ((ARRAY[1, 2])::int[])`). A match over an array
+column, a computed array or a subquery's rows (`s LIKE ANY (patterns)`) works too.
+
+`generate_series` has no most rows. With a `LIMIT` alone it is made as far as
+that reads, and `count`, `sum`, `avg`, `min` and `max` over it are computed
+500,000 rows at a time; in any other statement its rows are held in memory, and
+one the server has no room for fails with `53200`.
+
+A `LATERAL` subquery may be a set operation, name the outer columns without
+their table, and stand in the list of an `UPDATE … FROM` or a `DELETE … USING`.
+It may be the first item of a subquery's `FROM`.
+
+An aggregate in a subquery that reads outer columns alone (`(SELECT max(t.id)
+FROM u)`) is one of the outer query, and is computed over its rows. It is
+refused (`0A000`) where that query is itself a correlated subquery, or has
+`GROUPING SETS`. A view that holds one keeps it as a query over a derived
+table, and `pg_get_viewdef` shows it so.
+
+`x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
+one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
+group, limit its rows, be a set operation or start with a `WITH` that reads
+the outer row; one that does is run for each outer row. The left operand may
+be an aggregate or a window over one relation, or read a subquery in its
+arithmetic. In a grouped query a correlated subquery may read the plain
+columns of the `GROUP BY`. A window compared with one beside a `*` is refused.
 
 ### `LIKE` and `ILIKE`
 
@@ -589,7 +792,7 @@ match — returning *fewer* rows with no error.
 `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` add/rename/drop column all work,
 including quoted and schema-qualified names, `IF EXISTS`/`IF NOT EXISTS`, and
 types carrying a precision such as `NUMERIC(10,2)`. Table-level constraints in a
-`CREATE TABLE` body are skipped rather than parsed as columns.
+`CREATE TABLE` body are kept and checked.
 
 **`ADD COLUMN` on a populated table rewrites the rows.** A row is a fixed-width
 record, so a new column would otherwise be read at an offset the existing rows
@@ -599,6 +802,16 @@ back through the new one, filling the new column from its `DEFAULT` or with
 table**, for the reason PostgreSQL refuses it: there is nothing to put in the
 existing rows. On an empty table it succeeds, as it does in PostgreSQL — which
 matters, because early migrations add such columns before any data exists.
+
+**`ADD COLUMN … SERIAL` and `… GENERATED … AS IDENTITY` number the rows** that are
+there (`BIGSERIAL` and `SMALLSERIAL` too), on row, partitioned, columnar and
+column-only tables, also beside other actions of one `ALTER TABLE`. The column's
+sequence goes on after the largest number and goes with the column. A `START` or
+`INCREMENT` other than 1 is refused, as in `CREATE TABLE`. While a table has rows
+and is replicated, by statements or in a shard's Raft group, the statement is
+refused (`0A000`), because every node would number the rows in its own order: add
+an integer column, fill it with an `UPDATE`, then `SET NOT NULL` and
+`ADD GENERATED BY DEFAULT AS IDENTITY`.
 
 **`DROP COLUMN` keeps the column's slot** and marks it deleted, which is cheaper
 than the rewrite and invisible to queries.
@@ -614,6 +827,63 @@ second key's violation was reported as 0 rows. `DO UPDATE` follows the same
 rule, and finds the conflicting row by its arbiter key as the column stores it
 (`1.254` into a `NUMERIC(10,2)` key is `1.25`).
 
+`UNIQUE NULLS NOT DISTINCT` works in a table definition, `ALTER TABLE` and
+`CREATE UNIQUE INDEX`, where a `NULL` equals a `NULL`; `ON CONFLICT` finds the
+row by it. A server older than 1.2.10 does not open a data directory that has
+used it, and a Raft group takes it once every member runs 1.2.10.
+
+**Exclusion constraints** work in a table definition and with `ALTER TABLE …
+ADD`, named or not: `EXCLUDE USING gist (room WITH =, during WITH &&) WHERE (NOT
+cancelled)` lets no two bookings of a room overlap. A row that conflicts with
+another is refused with 23P01, in PostgreSQL's words (`Key (a)=(1) conflicts
+with existing key (a)=(1).`); a row with a NULL in the key, or outside the
+`WHERE`, conflicts with none. A conflicting row that another transaction has not
+finished is waited for, as under a unique key. `ON CONFLICT DO NOTHING` skips a
+conflicting row, also `ON CONSTRAINT n`; `DO UPDATE` over an exclusion constraint
+is refused (42809) and `ON CONFLICT (columns)` never means one (42P10), as in
+PostgreSQL.
+
+- The operators are `=` and, `USING gist`, also `<>`, `&&` and `-|-`, the last two
+  over range types. `btree_gist` need not be created for `=` and `<>`. Others are
+  refused: `&&` over arrays, networks and geometric types with `0A000`, an operator
+  that is not commutative with 42809.
+- The methods are `btree` (the default), `hash` and `gist`; `spgist` is refused with
+  `0A000`. Whichever is written, a new row is compared with the rows that have the
+  same values under the `=` columns, found by an index over those. A constraint with
+  no `=` compares it with every row of the table, one writer at a time: give a large
+  table one with `=`.
+- `DEFERRABLE` and `INITIALLY DEFERRED` are accepted, and the constraint is checked
+  at once. `INCLUDE (…)`, `WITH (…)` and `USING INDEX TABLESPACE` are accepted and
+  not shown again. `NOT VALID`, `NOT ENFORCED` and `NO INHERIT` are refused
+  (`0A000`), as in PostgreSQL.
+- An expression (`lower(name) WITH =`) is kept in a hidden stored column, as a unique
+  index's is ([indexes.md](indexes.md)). `DROP CONSTRAINT` leaves that column, which
+  the same expression's next constraint or index reuses.
+- On a partitioned table every partition key column has to be among the columns
+  `WITH =`. A column-only table takes no exclusion constraint (`0A000`).
+- `pg_constraint` (`contype` `x`), `pg_index`, `pg_get_constraintdef`, `\d` and
+  `pg_dump` show them.
+- A server older than 1.2.10 does not open a data directory that has had one, and a
+  Raft group takes one once every member runs 1.2.10. Up to 1.2.9 the clause was
+  accepted and nothing was kept of it: a table made then has no such constraint
+  until it is added.
+
+`[CONSTRAINT n] NOT NULL column` as a constraint of the table, PostgreSQL 18's
+form, makes the column `NOT NULL`. Its name is not kept: `ALTER COLUMN … DROP NOT
+NULL` takes it away. With `NOT VALID` it is refused (`0A000`).
+
+The arbiter may name the expressions of a unique index: `ON CONFLICT
+(lower(email))`, `ON CONFLICT (org, lower(name)) WHERE deleted_at IS NULL`. An
+expression is the index's when it reads as the same one, and one that is no
+index's is refused with 42P10, as is a partial index without its predicate.
+A partial index is the clause's when the clause's `WHERE` implies the index's
+own predicate, as in PostgreSQL: `WHERE n > 15` names an index `WHERE n > 10`,
+and `WHERE n > 5` names none (42P10). Of several partial indexes over the same
+columns, only those are the arbiter's; a clash on another is raised (23505). A
+`DO UPDATE` whose `WHERE` names more than one of them is refused with 0A000.
+
+An `ON CONFLICT DO UPDATE` that would give a row another partition's key is
+refused with `0A000`, `invalid ON UPDATE specification`, as in PostgreSQL.
 Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter key
 refuse the statement with 21000, as in PostgreSQL, the keys compared as each
 column stores them: `5.0` and `5.00`, `'A0EE…'` and `'a0ee…'`, `'2020-01-01'`
@@ -632,11 +902,24 @@ counter is passed over after a restart, and a `setval` is on disk with the next
 write to the table or the clean stop, so a crash straight after one forgets it.
 
 Statements accepted without acting, each for a stated reason rather than
-silently: index DDL (the engine maintains its own indexes), extensions, schemas,
-`ANALYZE`/`VACUUM`, and table storage tuning —
-`ALTER TABLE … SET COMPRESSION`, `SET`/`RESET (reloptions)`,
-`VALIDATE CONSTRAINT`, `CLUSTER`, `OWNER TO`. `CHECK` is enforced; see
-[CHECK constraints](#check-constraints).
+silently: extensions, schemas,
+`ANALYZE`/`VACUUM`, and storage tuning —
+`ALTER TABLE … SET`/`RESET (reloptions)`, `SET TABLESPACE pg_default`,
+`SET UNLOGGED` (a table here is always logged), `CLUSTER ON`, and of a column
+`SET STATISTICS`, `SET STORAGE` and its options, on an index and a materialized
+view too. What such a statement names is looked at all the same: an index, a
+tablespace, a column or an option that is not there is PostgreSQL's error.
+`CHECK` is enforced; see [CHECK constraints](#check-constraints). `NOT
+ENFORCED` constraints are refused (0A000).
+
+The sequence of a serial or identity column is a counter that starts at 1 and
+steps by 1. `ALTER SEQUENCE … RESTART [WITH n]` and `ALTER COLUMN … RESTART`
+move it, as a `setval` does: a `ROLLBACK` does not take it back. Options that
+leave it as it is (`AS bigint`, `INCREMENT BY 1`, `CACHE n`, `NO CYCLE`) are
+taken, and any other is refused (0A000): create a sequence with them, and give
+it to the column as its default.
+Its name follows the table's and the column's when they are renamed, where
+PostgreSQL keeps the old one.
 
 `COMMENT ON` is stored and read back (`obj_description`, `col_description`,
 `psql`'s `\d+`); a comment on an object that does not exist is an error. A
@@ -644,9 +927,63 @@ type's or a domain's comment needs a superuser. The comment of an index, a
 constraint, a sequence, a function, a type, a trigger, a policy or a role is
 lost when that object is renamed.
 
+**Writing through a view.** As in PostgreSQL 18, a view over one table, one
+partitioned table or one other view of this kind takes `INSERT`, `UPDATE`,
+`DELETE`, `MERGE` and `INSERT … ON CONFLICT`, and `UPDATE … FROM` and `DELETE …
+USING` with the view as their target. It has no `DISTINCT`, `GROUP BY`,
+`HAVING`, `LIMIT`, `OFFSET`, `WITH`, set operation, aggregate, window function
+or function that returns rows.
+
+- A column that is a plain column of the table can be written; a write of
+  another is refused (0A000). `UPDATE` and `DELETE` reach only the rows the
+  view shows, and an `ON CONFLICT DO UPDATE` of a row it does not show is
+  refused (55000).
+- `ALTER VIEW v ALTER COLUMN c SET DEFAULT …` gives a view a default of its
+  own, which goes before the table's.
+- `WITH [LOCAL | CASCADED] CHECK OPTION`, also as the option `check_option`,
+  refuses a new row that the view would not show (44000).
+- `WITH (security_barrier = true)` is kept and honoured, in reads and in writes
+  of the view.
+- The writer needs the privilege on the view, and the view's owner on the
+  table; with `security_invoker` the writer needs both. The policies of the
+  table are those of the same role.
+- `INSTEAD OF INSERT`, `UPDATE` and `DELETE` triggers `FOR EACH ROW` do the
+  write of any view, one that is not updatable by itself too. A row they
+  return `NULL` for is not counted, and `RETURNING` gives the row they
+  returned. `COPY v FROM` needs an `INSTEAD OF INSERT` trigger.
+- `RETURNING` may name the row as it was and as it is, `old.x` and `new.x`, or by
+  names given with `RETURNING WITH (OLD AS o, NEW AS n)`, and a row whole
+  (`RETURNING v`, `RETURNING old`), as for a table. A given name may not also be
+  the name of a relation in the list, nor may a relation be called `old` or
+  `new` beside it (0A000).
+- `information_schema.views`, `information_schema.columns`,
+  `pg_relation_is_updatable` and `pg_column_is_updatable` tell what can be
+  written.
+
+A write that a view's triggers do may be a part of a `WITH`, beside parts that
+read or write other tables and views. So may a write through a view with a check
+option, or of a table with row-level security, also where a part writes a
+partitioned table: each part is held to its own policies and check.
+
+Refused (0A000) where PostgreSQL does it: a `WITH` with a write by a view's
+triggers when a part writes a partitioned table, two parts change rows of one
+table, a part has a `WITH` that writes of its own, or one locks rows (`FOR
+UPDATE`). The same holds for a `WITH` that writes a partitioned table and has a
+write held to policies or to a check option; there a `MERGE` is refused too, and
+a part that reads or changes the partitioned table's rows after another part
+wrote them. (`WHERE CURRENT OF` on a
+view is refused by PostgreSQL as well.) A violated check option is told without the row's values. In an
+`INSTEAD OF` trigger `NEW` is fitted to the length and the precision that the
+view's column has from the table; one that only a cast in the view's query gives
+(`n::numeric(4,1)`), or that an array's elements have, is not applied. Version 1.2.9 opens a database
+with such views, reads them as before, refuses writes of them and does not fire
+their triggers.
+
 **Columns that a view reads.** This holds for views, materialized views and
 continuous views:
 
+- `ALTER VIEW v RENAME COLUMN a TO b`, also written `ALTER TABLE v …`, renames
+  a column of the view itself. A materialized view's is refused (0A000).
 - `RENAME COLUMN` rewrites the views that read the column. Each view keeps the
   names of its own columns. A view written as `SELECT *` is stored with its
   columns written out from then on.
@@ -676,9 +1013,21 @@ enum types, domains, row-level security and comments. It does not carry the
 inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;
 `PRIMARY KEY` counts because it is a `UNIQUE NOT NULL`. An `INSERT` or `UPDATE`
 that would duplicate a value fails and names the constraint, its columns and the
-row that already holds it, rather than reporting a generic failure an application
+key in PostgreSQL's words (`DETAIL: Key (id)=(1) already exists.`), rather than reporting a generic failure an application
 cannot branch on. Absent values are exempt, since SQL lets a unique column hold
-any number of `NULL`s.
+any number of `NULL`s. An index or constraint over rows that share a key already
+fails with `could not create unique index "k"` and `Key (a)=(1) is duplicated.`.
+Both carry the schema, table and constraint as fields of their own.
+
+**An error's DETAIL names values as PostgreSQL's does**: a key as above, a foreign
+key's (`Key (a)=(77) is not present in table "p".`), and the row that breaks a
+`CHECK` or a view's `WITH CHECK OPTION` (`Failing row contains (3, -1, null).`),
+each value cut at 64 bytes. A role reads there what it may read in the table: a
+key whose every column it may `SELECT`, of a row those columns and the ones its
+statement wrote (`Failing row contains (id, n) = (3, -1).`), and nothing where row
+security holds it. For a row with a document kept in a table of its own, or in a
+table with encrypted columns, there is no DETAIL. A `NOT NULL` violation names its row
+the same way.
 
 Single-column constraints declared inline live on `SchemaField.is_unique`;
 everything table-level lives in a per-table sidecar, because a schema flag
@@ -692,12 +1041,27 @@ PostgreSQL keeps `old_<column>_key`, and asking for that name here is 42704
 `_<column>_key`, which on a table with both `id` and `item_id` dropped the
 wrong column's constraint, and dropped one for a made-up name.
 
-Two limits remain. Uniqueness is checked against **committed** data, so two
-concurrent transactions can insert the same value and both commit — the probe was
-never an index and never locked. And `CREATE UNIQUE INDEX` is currently swallowed
-with the rest of index DDL, so it establishes **no** constraint: express
-uniqueness as a `UNIQUE` constraint instead. The access path genuinely is
-unnecessary here; the uniqueness is not, and conflating the two is a bug.
+Two transactions that write the same key wait for each other as in PostgreSQL:
+the second goes on when the first ends, with 23505 if it committed.
+`CREATE UNIQUE INDEX` enforces its key like a constraint.
+
+## `DEFERRABLE` keys
+
+`UNIQUE` and `PRIMARY KEY` constraints may be `DEFERRABLE [INITIALLY
+DEFERRED]`, and `SET CONSTRAINTS` moves them as it does a foreign key. Such a
+key is checked as the statement ends (`UPDATE t SET id = id + 1` works, and so
+does a `MERGE` that swaps two values), or at `COMMIT` where it is deferred. As in PostgreSQL it cannot be the target of an
+`ON CONFLICT` or of a foreign key (55000), and `ALTER TABLE` waits for the end
+of a transaction that has such a check to make (55006). Unlike PostgreSQL,
+`TRUNCATE` and `DROP TABLE` do not wait: the check is of the rows there are at
+`COMMIT`.
+
+Refused (0A000): a `DEFERRABLE` key of a hash-partitioned or a column-only
+table, of a table of a Raft group, and over a case-insensitive column. A key
+that was declared `DEFERRABLE` in 1.2.9 or earlier, where the word was ignored,
+stays checked row by row until it is declared again. An import from PostgreSQL
+keeps `DEFERRABLE` on `UNIQUE` constraints and foreign keys; a primary key
+becomes a plain one, and the import says so.
 
 ## Foreign keys
 
@@ -709,7 +1073,8 @@ sidecar so they survive a restart; and droppable by name.
   since a foreign key constrains what a value may be, not whether there is one.
 - **Delete** applies the declared `ON DELETE` action: `CASCADE` removes the
   referencing rows, `SET NULL` clears the reference, and `RESTRICT`/`NO ACTION`
-  refuse while a reference remains.
+  refuse while a reference remains: `NO ACTION` with 23503, `RESTRICT` with
+  PostgreSQL 18's 23001 ("violates RESTRICT setting of foreign key constraint").
 
 Every check is phrased as a query the engine already runs — a `SELECT` to test
 existence, a `DELETE` or `UPDATE` to propagate — so constraint enforcement is
@@ -723,6 +1088,8 @@ enforced on the tuple, never column by column: a row references the one
 parent row holding all of its key values at once.
 
 - `REFERENCES p` with no column list is `p`'s primary key, composite or not.
+- A role that is not a superuser needs `REFERENCES` on `p`, or on each column
+  the key names, unless it owns `p`; otherwise 42501.
 - The referenced columns must be exactly some `UNIQUE` or `PRIMARY KEY` of
   `p`, in any order (`REFERENCES p (y, x)` against `PRIMARY KEY (x, y)` is
   accepted, as PostgreSQL accepts it); otherwise 42830, "there is no unique
@@ -730,7 +1097,7 @@ parent row holding all of its key values at once.
   lengths are 42830 too ("number of referencing and referenced columns for
   foreign key disagree"), a referenced column listed twice 42830, a missing
   column 42703, and each pair's types are judged as a one-column key's are
-  (42804). This is stricter than the one-column rule below, on purpose.
+  (42804).
 - `MATCH SIMPLE` (the default): a row with any key column NULL is exempt.
   `MATCH FULL`: the key's columns are all NULL or none is, else 23503 with
   PostgreSQL's "MATCH FULL does not allow mixing of null and nonnull key
@@ -741,8 +1108,8 @@ parent row holding all of its key values at once.
   and by `VALIDATE CONSTRAINT`. A key onto the table itself is asked at the
   end of the statement, as a one-column one is.
 - The parent's `DELETE`, and an `UPDATE` that moves a referenced tuple, act
-  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503)
-  while a child still references the tuple; `CASCADE` deletes the children,
+  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503
+  and 23001) while a child still references the tuple; `CASCADE` deletes the children,
   or moves each to its parent's new tuple (pairs that chain in one statement
   are applied as the children were); `SET NULL` and `SET DEFAULT` set every
   key column, or, for `ON DELETE`, only the ones listed (PostgreSQL 15's
@@ -807,9 +1174,8 @@ as built") foreign keys also run to and from hash-partitioned tables, and:
   PostgreSQL's `<table>_<column>_fkey`, numbered on a collision; a column's own
   `CONSTRAINT n REFERENCES …` is named `n`.
 
-Still unlike PostgreSQL: a plain table may reference a column no unique key
-covers, and `CREATE TABLE` may reference a table that does not exist yet (each
-insert's check names it); identifiers are not case-folded.
+As in PostgreSQL the referenced columns need a unique or primary key (42830)
+and the referenced table must exist (42P01).
 
 ### Release note: foreign keys from older binaries
 
@@ -863,17 +1229,20 @@ What a database written by an older binary holds, read by this one:
   name makes it their parent again, and a later `DROP TABLE` of it is refused
   with 2BP01 naming them; drop them (`DROP CONSTRAINT`) or use `DROP TABLE …
   CASCADE`.
-- **A key added `NOT VALID` looks like any other key after a restart**:
-  validity is not recorded and `pg_constraint` is not emulated, so nothing
-  shows which keys still have unchecked rows; run `VALIDATE CONSTRAINT` on
-  each to find their orphans.
+- **A key added `NOT VALID` by a release before 1.2.10 looks like any other
+  key**: those kept no mark of it. A key added since says so
+  (`pg_constraint.convalidated`, `pg_get_constraintdef`) until `VALIDATE
+  CONSTRAINT` has checked its rows; that checks an older key's rows too, so
+  run it on each of them to find their orphans.
 
 ### CHECK constraints
 
 A check refuses a row only when it is FALSE, as in PostgreSQL: a NULL result
 passes, so `CHECK (x > 0)` and `CHECK (x IS NULL OR x > 0)` both take a NULL
 `x`. It is judged on `INSERT`, on `UPDATE` (against the row as it will be
-stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`,
+stored) and over the stored rows by `ALTER TABLE … ADD CONSTRAINT … CHECK`
+(with `NOT VALID` they are left for `VALIDATE CONSTRAINT`, and
+`pg_constraint.convalidated` is false until then),
 all three the same way: a row violates the check when `NOT (check)` holds,
 evaluated as a `WHERE` clause would be. An `UPDATE` is judged on the rows it
 writes, so one that matches no row breaks no check. A row that breaks several
@@ -894,6 +1263,38 @@ similar_to_escape('…')`), and `AND`/`OR`/`NOT` of them. A check no evaluator
 here can read is refused where it is declared, always with 0A000, rather than
 stored unenforced. Not yet supported: a `CASE` whose branches are themselves
 conditions (`CASE WHEN a THEN b > 0 ELSE true END`).
+
+#### Functions that read a table
+
+A `CHECK`, a `GENERATED ALWAYS AS (…) STORED` column and the expression of a
+unique index may call a function that reads a table, and a `CHECK` may name
+the session (`CHECK (owner = current_user)`). The function is run for each row
+that is written, with the rights and the row security of the role that writes,
+in the transaction of the write. In a generated column and an index it must be
+`IMMUTABLE` (42P17). An `UPDATE` asks such a check again whichever column it
+sets, as PostgreSQL does. `ALTER TABLE … ALTER COLUMN … TYPE … USING f(a)`
+may call one too; it is run once for each different set of arguments. A
+replica and the members of a Raft group get the values, not the call.
+
+What is refused with 0A000:
+- in a table whose partitions the engine keeps itself (`PARTITION BY` with a
+  number of partitions; a table with `PARTITION OF` partitions takes them);
+- a function that is `STABLE` or `IMMUTABLE` and reads the table being
+  written: declare it `VOLATILE`;
+- a function whose body has a `WITH`, or is PL/pgSQL that cannot be written as
+  one query;
+- while the table is replicated: such an `ALTER … USING` and `SET EXPRESSION`,
+  and `ADD COLUMN … GENERATED` once it has rows. Add a plain column and fill
+  it with an `UPDATE`;
+- more than 100,000 different sets of arguments in one `ALTER TABLE`;
+- the `WHERE` of a unique index;
+- an `UPDATE` of several rows by an embedded program that runs without a
+  session. Name one row by its key, or use a connection.
+
+A function that `AND`, `OR`, `CASE` or `COALESCE` passes over, as in the second
+half of `a IS NULL OR f(a) > 0`, is not called for a row being written. Where
+an `ALTER TABLE` asks for the rows that are there, it may be called; an error
+it raises counts only where a row comes to it.
 
 #### Regular expressions in a CHECK
 
@@ -964,33 +1365,58 @@ CONSTRAINT <name>`) and add it again once the data holds.
 
 ### Writes in a WITH
 
-The parts of a `WITH` that write run once each, in the order they are written,
-and a part sees the rows the parts before it wrote:
-`WITH u AS (UPDATE t SET n = 10 WHERE id = 1 RETURNING id) SELECT n FROM t
-WHERE id = 1` answers 10. PostgreSQL runs every part, and the statement after
-them, on the snapshot the statement began with: it answers the old `n`, a row
-two parts write is written by one of them only, and a row one part inserts is
-not found by the next. The rule here is the same whether or not a table has
-triggers. A statement that reads the other parts by their `RETURNING` alone,
-and writes no row twice, answers the same on both.
+Every part of a `WITH`, and the statement after it, reads what was there when
+the statement began, as in PostgreSQL: a part sees what another wrote by its
+`RETURNING` alone, and a row two parts change is changed by the first to run.
+The statement after the `WITH` runs first, a part when the first that reads it
+does, and the parts that write and are read by none at the end, the last of
+them first. Foreign keys are asked, and their actions done, after all of them.
+(Up to 1.2.9 the parts ran in the order they are written and each saw what
+those before it wrote.) What differs:
+
+- A part runs whole when it is read; PostgreSQL takes its rows as they are
+  asked for. Row triggers of two such parts fire part by part, not in turns.
+- Refused (0A000) where one part writes a table another reads or writes: `FOR
+  UPDATE` in a part that reads it, and a `MERGE` on it that is not the first to
+  run. A row of it that another transaction changes meanwhile, where the part
+  has a subquery or a join, fails the statement with 40001.
+- A `RETURNING *` of such a part, or of any `UPDATE … FROM` or `DELETE … USING`
+  of a table with triggers or policies, is refused where the relations beside
+  the table are joined by `USING` or `NATURAL`; their columns by name are not.
+- An `UPDATE` or `DELETE` of a table made with `PARTITION BY`, or an `INSERT`
+  into one, may be any part, unless it reads or changes what another part of
+  the same `WITH` writes (0A000).
+
+The embedded library's own statement interface runs a `WITH` the same way.
 
 ### Triggers of the tables a statement reaches
 
 A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
 triggers of the table it writes. A table's statement-level triggers fire once
 for a client's statement, whatever number of rows, keys and `WITH` parts reach
-it: `BEFORE` when the first does, `AFTER` at the end. With actions nested two
-levels deep PostgreSQL fires the innermost table's `BEFORE` after the first
-table's `AFTER`; here every `BEFORE` comes first. Actions nested more than 16
-levels deep are refused (54001), and a child's row that a `BEFORE` trigger
-keeps fails the parent's write (23503), where PostgreSQL leaves it without a
-parent.
+it: `BEFORE` when the first does, `AFTER` at the end. A `MERGE` fires those of
+each event its clauses may do, whether or not a row takes one. As in PostgreSQL a
+statement's actions and its `AFTER` triggers wait in one queue until its rows
+are written, and what an action writes joins the end of it: a chain of actions
+may be of any length, and a cycle ends where its rows do. A child's row that a
+`BEFORE` trigger keeps (`RETURN NULL`), or whose key it puts back, stays as it
+is, without a parent.
+
+A table without a primary key takes row triggers and policies too. Its rows are
+found by all their values, each with a read of the table, and cannot be locked:
+when another session writes one meanwhile the statement fails with `40001`, to be
+run again. The rows of a column-only table are locked by their values, so an
+`UPDATE`, `DELETE`, `MERGE` or `INSERT … ON CONFLICT … DO UPDATE` of one with row
+triggers or policies waits for the other session and goes on from what it left, as
+in PostgreSQL. Under `REPEATABLE READ` it gets `40001`, as there. It also gets
+`40001` where its rows were changed and reading them again might choose others: a
+function of the database's own in the statement, or a `LIMIT` or `random()` in a
+search that reads other tables too or in what a `MERGE` reads. So does a part of a `WITH` that writes a
+table another part writes.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
-changes. For any write, an `AFTER … FOR EACH ROW` trigger runs right after its
-row is written; PostgreSQL runs them after the last row. An `ON CONFLICT` by a
-role whose new rows a row-level security policy checks is refused (0A000).
+changes.
 
 A role that writes a row needs `EXECUTE` on the functions called by the
 `DEFAULT`s it leaves columns to, as in PostgreSQL. For the functions of a
@@ -1282,6 +1708,10 @@ hash is over the qualified name. The prefix keeps it out of the way of user
 tables, and the hash keeps two columns from colliding when their names truncate
 to the same thing.
 
+**Going back.** `ALTER TABLE t SET (json_storage = inline)` stores every such column of `t` in its rows
+again, as `JSONB`, and drops the shadow tables. The documents are what a query shows before it: what
+was widened to text stays text. It rewrites the table once.
+
 **Where documents may be assigned.** `INSERT`, `UPDATE` and `ALTER TABLE …
 ADD COLUMN … JSONB` all map documents the same way. The `UPDATE` path was added
 after it was found writing the document into the `UUID` column as raw text: the
@@ -1486,17 +1916,30 @@ after the scan, as before.
 
 A read is sent this way only when each of its rows can be finished by itself:
 
-- it reads one table, and that table has no partitions;
+- it reads one table, or is a `UNION ALL` of such reads, with nothing after its
+  last branch;
 - it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function or row
   lock. Computed columns are fine.
+
+A join reads its tables first, and sends its rows as it makes them, also where
+they are sorted.
+
+A table with partitions is read this way too, all of it under one snapshot. One
+partitioned by `RANGE` or `LIST` is read a partition after the other when the
+select list calls no function and row-level security does not hold the role;
+otherwise its rows are gathered first.
+
+`COPY … TO STDOUT` sends each row as its query gives it, and holds none of them
+itself. How much the query holds is as for a `SELECT`.
 
 A large answer that the columnar engine computes (preview), from a columnar or
 column-only table, is sent another way: it is written to a temporary file, and
 sent from it when the statement has ended. It does not take the server's
 memory, and an error comes before the first row.
 
-Every other result, and every result over the native, MySQL and SQL Server
-protocols, is gathered whole before it is sent.
+The MySQL and SQL Server protocols send a result as this one does. Over the
+native protocol every result is gathered whole before it is sent, and so is
+every other result over the others.
 
 Things to know:
 
@@ -1504,12 +1947,58 @@ Things to know:
   some rows were sent, as PostgreSQL does. A client must treat the rows of a
   statement that ended in an error as incomplete.
 - **A slow client does not hold the table.** When a chunk waits a second for
-  the client, or a writer waits for the table, the scan stops sending and
-  gathers the rest in memory. A client that reads slowly can therefore still
-  make the server hold most of a large result; read it with `LIMIT` and a key
-  range if that matters.
+  the client, or a writer waits for the table, the scan stops waiting and
+  writes the rest to a temporary file in the database's directory
+  (`RDB_SPILL_DIR` names another), which is sent when the scan is over. The
+  file may take half of the free disk space (`RDB_COLUMNAR_TEMP_BYTES` sets the
+  limit). What does not fit there is held in memory.
 - **To turn it off,** start the server with `RDB_RESULT_STREAMING=0` in its
   environment. This turns off both ways.
+
+## Statements that store many rows
+
+`INSERT … SELECT`, `CREATE TABLE … AS`, a `WITH` item and a derived table that
+is written to a table of its own read all of their rows before they store the
+first, because the query may read the table that is written. The rows of a plain
+read (the reads that are sent while they run, above) wait in a temporary file
+past their first 4 MiB. Those of a query that sorts, groups, joins or limits
+are held in memory. Into a table with triggers or row-level security, or into a
+columnar table, the rows of every query wait in a file.
+
+`COPY … FROM` into a table with triggers for an `INSERT` is one statement to
+them, as in PostgreSQL: its rows wait until the client has sent the last, the
+statement triggers fire once, and the `AFTER … FOR EACH ROW` triggers fire when
+all rows are stored. The rows that wait for their `AFTER` triggers do so in a
+file too. The same goes for a view with an `INSTEAD OF` trigger and for the
+triggers of a partitioned table's partitions, whose rows are written 500 at a
+time as they come.
+
+An error in the data of a `COPY … FROM STDIN` tells where it is in a CONTEXT
+line, as in PostgreSQL: `COPY t, line 2, column a: "x"`. The line is left out
+where it is not known: for a constraint that a partition's row breaks, and for
+what a trigger raises. Through the gateway, a `COPY` into a sharded table counts
+the lines each shard got. `HEADER MATCH` checks the names in the first line.
+`FORCE_NULL` and `FORCE_NOT_NULL` read the null string as PostgreSQL does; up to
+1.2.9 they were taken and not followed. `ON_ERROR ignore`, `DEFAULT` and a
+`WHERE` are refused (0A000).
+
+In the text format a line feed behind a backslash is one of the value, and a
+`\.` that is not alone on its line is refused (22P04). In a CSV file a line of
+`\.` is a value, as in PostgreSQL 18, unless it is the last line: older versions
+of `psql` end the data with it. A file may end its lines in more than one way,
+which PostgreSQL refuses, and one whose lines end with a CR alone is not read.
+
+`CREATE TRIGGER` waits for the transactions that have written the table, and
+writes that come meanwhile wait for it, as in PostgreSQL. Reads do not.
+
+An `AFTER` trigger may name the rows of its statement: `REFERENCING OLD TABLE AS o NEW TABLE AS n`, for one
+event, without a column list, on a table. The body and what it runs by
+`EXECUTE` read them as tables, with the columns and types of the trigger's; a
+function the body calls does not, as in PostgreSQL. They are kept from the
+write to the triggers (past 1 MiB in a file), are made into a relation when
+the first of these triggers fires, and count as the statement's memory then. A
+partition may have such a trigger `FOR EACH STATEMENT`, not `FOR EACH ROW`, and
+a table with one of these cannot be attached as a partition.
 
 ## Authentication and encrypted transport
 
@@ -1558,10 +2047,23 @@ the native protocol, and the MySQL and SQL Server front ends.
   - `CREATE/ALTER/DROP ROLE|USER` with `LOGIN`, `SUPERUSER`, `CREATEDB`,
     `CREATEROLE`, `BYPASSRLS`, `CONNECTION LIMIT` and `VALID UNTIL`;
     `ALTER ROLE … RENAME TO`.
-  - `ALTER ROLE … SET|RESET` for `statement_timeout`, `lock_timeout`,
-    `statement_memory` and `rdb.shape_change`, the settings a session reads
-    at its start. Other
-    parameters are refused.
+  - `ALTER ROLE … SET|RESET` and `ALTER DATABASE … SET|RESET` for the
+    settings a session applies at its start: `timezone` (`SET TIME ZONE`
+    too), `application_name`, `statement_timeout`, `lock_timeout`,
+    `idle_in_transaction_session_timeout`, `idle_session_timeout`,
+    `default_transaction_isolation`, `default_transaction_read_only`,
+    `synchronous_commit`, `statement_memory` and `rdb.shape_change`. What the
+    client sends wins over the role's value, and the role's over the
+    database's. `RESET` in a session returns to them, and the zone and the
+    application name are reported to the client at login. Other parameters
+    are refused.
+  - `ALTER DATABASE … SET` works in the database it names, for a superuser or
+    a `CREATEROLE` role. A role belongs to one database, so `ALTER ROLE ALL
+    SET` says the same, and `ALTER ROLE … IN DATABASE` is refused.
+    `pg_db_role_setting` lists both. `pg_dump` leaves the database's settings
+    out of a dump.
+  - A client of the native protocol names itself; `application_name` of a
+    role is for the other protocols.
   - A role may change its own password. A `CREATEROLE` role manages roles that
     are not superusers. Only a superuser gives `SUPERUSER` or `BYPASSRLS`.
   - A password given in verifier form (`SCRAM-SHA-256$…`, `md5…`) is stored
@@ -1586,10 +2088,17 @@ the native protocol, and the MySQL and SQL Server front ends.
     `PROCEDURE` and `ROUTINE`, with `WITH GRANT OPTION` and
     `REVOKE … CASCADE`. A REVOKE that would leave dependent grants is
     refused unless it says `CASCADE`.
-  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked
-    conservatively. Any word naming a column of the table counts as a use
-    of it, and `*` needs the table-wide grant. An alias spelled like a
-    column can therefore refuse what PostgreSQL allows.
+  - Column privileges (`GRANT SELECT (a, b) ON t`, a table or a view) are checked by the
+    columns a statement reads, in a query and in what an INSERT, UPDATE or
+    DELETE reads (`WHERE`, a `SET` value, `ON CONFLICT`, `RETURNING`). A
+    role that may write a table but not read it needs SELECT on those
+    columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
+    every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
+    `MERGE` needs SELECT on the columns of its target and source that it
+    names, and each right its clauses need whether or not a row comes to them;
+    one that calls a `CREATE FUNCTION` function needs SELECT on the whole
+    target. The same is asked over the MySQL and SQL Server protocols, but
+    for the id that a plain `INSERT` reports to its client.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it
@@ -1604,7 +2113,50 @@ the native protocol, and the MySQL and SQL Server front ends.
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.
   - Predicates go in before the scan, so indexes still serve them.
   - New rows are checked as stored, defaults filled.
-  - A write to an RLS table inside a CTE or `MERGE` is refused.
+  - `COPY … FROM` into a table whose policies hold the role is refused
+    (0A000), as in PostgreSQL. An `ALTER TABLE … ENABLE ROW LEVEL SECURITY`
+    waits for a COPY that is being sent.
+  - A statement is held to the policies, the grants and the views as they
+    are once it has its tables' locks, in a `REPEATABLE READ` block too. The
+    statements that change a table's policies take `ACCESS EXCLUSIVE` on it,
+    and those that change a view take it on the view, until their
+    transaction ends.
+  - `INSERT … ON CONFLICT` checks each proposed row by the `INSERT`
+    policies, whether or not it conflicts, and by the `SELECT` ones when
+    the clause names a key or a constraint. `DO UPDATE` holds the row there
+    to the `UPDATE` policies' `USING` and the changed one to their `WITH
+    CHECK`; a row that fails either is an error (42501), not left out.
+  - A write in a `WITH`, or after one, is held as the same statement by
+    itself. The rows it adds or changes are written a row at a time.
+  - `MERGE` matches the rows the `SELECT` policies show. An `UPDATE` or a
+    `DELETE` of one the role may read and not write is an error (42501).
+  - What a view reads is held to the policies of the view's owner, a
+    superuser's read of the view too; `current_user` in a policy is still the
+    reader. A view made `WITH (security_invoker = true)`, or changed with
+    `ALTER VIEW` or `ALTER TABLE … SET (security_invoker = true)`, reads with
+    its reader's policies and privileges, through another view as well. A
+    write through a view is held to the same role's.
+  - The tables a policy names are read as who it is held for, a view's owner
+    among them. A function it calls runs as the reader, and a `SECURITY
+    DEFINER` one as its owner, in a view and in a `FROM` list too, where
+    `current_user` is that owner. A view made `WITH (security_invoker =
+    true)` that a policy reads is read as the session's role there too.
+  - A view's owner needs its privileges on what the view reads when a
+    superuser reads it as well (42501). An owner that has no role, as on a
+    `trust` server before its first `CREATE ROLE`, is not asked.
+  - A column `DEFAULT` whose function reads a table is worked out with the
+    policies that hold the writer, or the owner of a view or a `SECURITY
+    DEFINER` function it goes through. One that a partitioned table's own
+    statements work out is refused (0A000). An index over `f()` when `f`
+    reads such a table is refused, and `ALTER TABLE … ALTER COLUMN … TYPE …
+    USING f(a)`; with constant arguments and a function declared `STABLE` or
+    `IMMUTABLE` the `ALTER` works. There a PL/pgSQL body of several statements
+    with constant arguments is run once for all rows, and refused (0A000) when
+    it writes or calls `random()`, `nextval()` or the like. So is a `VOLATILE`
+    one with such a body in the list, the condition or the `SET` of a query
+    over more than one row, which PostgreSQL runs for each: `(SELECT f(1))`
+    runs it once. A query or a branch of a `UNION` that gives no row, by its
+    condition or a `LIMIT 0`, does not run it.
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
@@ -1617,6 +2169,8 @@ the native protocol, and the MySQL and SQL Server front ends.
     `has_sequence_privilege`, `has_function_privilege`,
     `has_column_privilege` (answered at table level),
     `has_schema_privilege`, `has_database_privilege` and `pg_has_role`.
+    An unknown role (42704), table (42P01), column (42703) or privilege word
+    (22023) is an error, as in PostgreSQL.
     The role may be a constant or `current_user`; the object a name, or
     for a table, a schema or a role the oid column of a catalogue query
     (`has_table_privilege(current_user, c.oid, 'SELECT')` over `pg_class`).
@@ -1679,6 +2233,14 @@ serializable snapshot isolation: a transaction that would complete a write
 skew fails with 40001 (tracked by table, and by key for `column = constant`
 statements, so with more false conflicts than PostgreSQL; `docs/mvcc.md` §9). `READ UNCOMMITTED` behaves as `READ COMMITTED`.
 
+A `TRUNCATE` in a `REPEATABLE READ` block empties the whole table, also of rows
+committed after the block's snapshot, and the block sees none of them. After an
+`ALTER TABLE` that writes every row again (another type, a generated column, a
+`DEFAULT` that differs from row to row) the block reads all committed rows of
+that table. Both are as in PostgreSQL. When another session truncates a table or
+writes it again, the block goes on reading the rows of its snapshot; in
+PostgreSQL the table looks empty to it.
+
 A failure inside a block poisons it: later statements are refused with `25P02`
 until the block is closed, and committing a poisoned block rolls it back. A
 connection dropped mid-block rolls it back too.
@@ -1725,7 +2287,51 @@ change to the committed version if the row still qualifies (or skips it).
 (`55P03`), `statement_timeout`, a cancel, or a deadlock (`40P01`).
 
 
+### `tableoid`
+
+The oid of the table a row is in, as `pg_class` shows it; of a partitioned
+table's row, the partition's. It is an `oid` on the wire, and
+`tableoid::regclass` a `regclass`, shown as the table's name.
+Refused (0A000), of an analytics table, whose partitions are made as rows come:
+as the target of a `MERGE`, and returned from an `UPDATE` of its time column.
+Refused too: `*` beside it over a partitioned table joined by `USING` or
+`NATURAL` with a derived table, a view or a `WITH` query.
+
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
+
+Over a view, a derived table or a partitioned table the rows of the tables it
+reads are locked, at every depth, by their primary keys; inside another
+statement (`id IN (SELECT … FOR UPDATE SKIP LOCKED)`, a `WITH` query) that is
+done first. As in PostgreSQL a view that is a `UNION` leaving out equal rows
+gives its rows and locks none; one that is a `UNION ALL` locks the rows of its
+tables here, and none in PostgreSQL. A `UNION ALL` written in the statement is
+refused as in PostgreSQL. Row-level security holds such a lock as it does in
+PostgreSQL: the rows that are given and locked are those that the policies FOR
+SELECT and FOR UPDATE both show, the view's owner's for what a view reads.
+The clause may stand after a query in parentheses, with an `ORDER BY`, `LIMIT`
+or `OFFSET` there, and after a `WITH`: `(SELECT … LIMIT 5) ORDER BY id FOR
+UPDATE` sorts first and then takes five, as in PostgreSQL. Of two locks of one
+table (`FOR SHARE FOR UPDATE`) the stronger is taken, and each of several
+clauses is of the tables it names (`FOR UPDATE OF a FOR SHARE OF b`). A join
+with a `LIMIT` locks the rows it gives and no others, as in PostgreSQL. A clause
+over `DISTINCT`, groups, aggregates, window functions, a set of rows in the
+select list or the side of an outer join that may have no row is refused
+(0A000), as in PostgreSQL.
+A view whose own query has the clause over a join or a derived table locks all
+the rows of its query, also when the statement that reads it has a `LIMIT`. The
+view's owner needs UPDATE on those tables. Refused (0A000) here alone: reading
+such a view in a `CREATE TABLE … AS` or inside a subquery that reads the
+statement around it, or where row-level security holds what is read. Put the
+clause in the query that reads the view there.
+Also refused here alone: the clause over a view, a derived table or a join
+beside a `WITH` query that writes. Write first, then lock.
+
+A table without a key has nothing to name one row by, so it is locked whole:
+in EXCLUSIVE mode, or in SHARE mode for `FOR SHARE` and `FOR KEY SHARE`. No row
+that was read is left unlocked, but others are held too: a writer of any row of
+that table waits. `SKIP LOCKED` of such a table is refused, as is a row lock of
+it under `REPEATABLE READ` or `SERIALIZABLE`. Give the table a primary key to
+lock its rows one by one.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:
@@ -1829,14 +2435,15 @@ in-place-update path all have to agree about it:
 
 Checked against PostgreSQL 17 on 2026-11-19 with the differential harness
 (`.claude/reviews/pgdiff`). Correlated subqueries, `ON CONFLICT … DO UPDATE`,
-`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause),
+`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause; any
+aggregate may be one, `array_agg`, `json_agg` and `string_agg` included),
 sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING`, `NATURAL JOIN`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
-alias (`FROM t AS x(a, b)`), `^@`, `OVERLAPS`, a literal's `::regclass` /
+alias (`FROM t AS x(a, b)`), a `WITH` query's or a function's, `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
-enum's or a domain's name; 42704 for a name no type has), `to_regclass`,
-`CREATE TABLE … AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
+enum's or a domain's name; 42704 for a name no type has), `to_regclass`
+and `to_regtype`, `CREATE TABLE … [USING method] [WITH (…)] AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
 query, `pg_get_viewdef`, and a set operation whose branches are in
 parentheses (with correlated subqueries or `EXISTS` in them, as a group
 `(a UNION b) INTERSECT c`, as a CTE's body, a derived table or an `INSERT`'s
@@ -1844,23 +2451,58 @@ source) all run now and are no longer gaps. What is still missing:
 
 - **Types**: `CREATE TYPE` for composites and ranges (enums work, see
   "Enum types" above), multirange types (`int4multirange`),
-  NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
-  PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
-  name, and sorts and compares by its oid as in PostgreSQL, except as an
-  `ORDER BY` key of a grouped or `DISTINCT` query or a set operation, which
-  is refused
-  (0A000) rather than sorted by the name. The same over an expression, a
+  NUMERIC `NaN`. A `money` column is kept as a `NUMERIC`: it prints `12.5`, where
+  PostgreSQL prints `$12.50`, takes no `$1,234.50`, and `::money` is refused (0A000). `::regtype` over a column (`atttypid::regtype`) is the type's
+  name, and sorts and compares by its oid as in PostgreSQL, in a grouped or
+  `DISTINCT` query and in a set operation too. Under `DISTINCT ON`, and in a
+  list with a `*`, such an `ORDER BY` key is refused (0A000) rather than sorted
+  by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
-  `a::int::regtype`).
-- **DDL**: `UNIQUE NULLS NOT DISTINCT`, and `UPDATE … SET a[1] = …`.
+  `a::int::regtype`), and for `regoper`, `regoperator`, `regcollation` and
+  `regdictionary`. `proargtypes::regtype[]` is the names of the types;
+  compared, it is refused (0A000).
+- **Catalogue rows**: `pg_proc` and `pg_operator` list the functions and
+  operators that PostgreSQL 18 has built in, whether or not this server can run
+  each; `pg_get_functiondef` of one is NULL, and `information_schema.routines`
+  lists a database's own functions alone. `pg_type.typinput` and the other
+  `regproc` columns show the function's name and compare as its oid
+  (`p.oid = t.typinput`, `oprcode = 'int4eq'::regproc`, `typinput::oid`). A
+  query sorted by one is sorted by the name. A statement that names `pg_proc`
+  with no condition on its `oid`, `proname` or schema fills some 3400 rows,
+  which takes about a tenth of a second.
+- **DDL**:
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
-- **Queries**: a set operation of a `date` column and a `timestamp` column
-  is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
-  the date a timestamp; a string constant in the *first* branch beside a
-  typed column of a later one (`SELECT '5' UNION ALL SELECT i FROM t`) is
-  refused (0A000; write `'5'::integer`), where PostgreSQL reads it as that
-  type (in a later branch it is read so here too); values of different type
+- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …`,
+  `INSERT INTO t (id, a[1], a[2]) …`, slices of arrays of any number of
+  dimensions and arrays that do not start at 1 (`'[2:4]={1,2,3}'`) are
+  supported. An `INSERT` of elements from a `SELECT *` over a view or a
+  temporary table is refused (0A000): write the columns out. `FOREACH …
+  SLICE n` gives the parts of an array over its last `n` dimensions.
+- **Temporary views**: `CREATE [OR REPLACE] TEMP VIEW` makes a view for its
+  session alone. A `CREATE VIEW` over a temporary table or view makes one too,
+  with PostgreSQL's notice. It is kept in memory only, and goes when the
+  session ends. These are refused (`0A000`): a trigger on a temporary view, a
+  materialized view over a temporary relation, and `PREPARE TRANSACTION` after
+  a change to a temporary view.
+  - A `SECURITY DEFINER` function does not read a temporary view of its caller
+    (`0A000`), unless its owner or a superuser made the view. PostgreSQL reads
+    it. Give the function `SET search_path = public, pg_temp`, as PostgreSQL
+    advises (any schema of the database's own may stand for `public`), or name the permanent relation with its schema in it.
+  - A function that a policy calls reads the permanent relations, never a
+    temporary one, where PostgreSQL reads the session's: a role could choose
+    the rows it sees by a temporary table of its own. One that a `DEFAULT` or
+    a `CHECK` calls reads the temporary ones first, as in PostgreSQL. It is
+    refused (0A000) where that is a temporary view and the role is no
+    superuser, or where row security holds what it reads.
+  - `nextval`, `currval`, `setval`, `pg_get_serial_sequence` and `SELECT … FROM
+    t_id_seq` find the sequence of a temporary table's `SERIAL` or identity
+    column, before a permanent one of the name. The catalogues do not list it.
+    `ALTER SEQUENCE … RESTART` of it works outside a block; any other change,
+    and `CREATE TEMPORARY SEQUENCE`, is refused (0A000).
+  - `GRANT` and `REVOKE` on a temporary table, a trigger or a policy on one,
+    and `COMMENT` on one or on a constraint of it are refused (`0A000`).
+- **Queries**: values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over
   empty input such a statement answers); of two equal `NUMERIC` values
@@ -1872,24 +2514,74 @@ source) all run now and are no longer gaps. What is still missing:
   have it, `TABLESAMPLE … REPEATABLE` (0A000: the sample is drawn anew on
   every run; `TABLESAMPLE BERNOULLI|SYSTEM (p)` itself works, `SYSTEM`
   sampling rows rather than pages),
-  the `SEARCH`/`CYCLE` clauses of a recursive CTE, `FOR UPDATE`
-  on a table with no unique column, and a `WINDOW` clause inside a subquery
-  (the outermost one works).
+  the `SEARCH`/`CYCLE` clauses of a recursive CTE, and a `WINDOW` clause no
+  window function uses.
+- **`MERGE`** may stand after a `WITH` or be an item of one, and its target
+  needs no key. Rows without a key are named by all their values and, but in a
+  column-only table, cannot be locked: when another session writes one while the `MERGE` runs, the `MERGE`
+  fails with `40001`, to be run again, where PostgreSQL would wait and go on.
+  A view that can be written is a target too.
+  Its `RETURNING` takes a row whole: the target's, the source's, `old` or `new`.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
-  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`): `SELECT t FROM t`,
-  `t::text` and `array_agg(t)` are not. Missing: `range_agg`, the XML functions,
-  `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
+  column change nothing. A row, `ROW(a, b)`, `(a, b)` or a table's whole row
+  (`SELECT t FROM t`), is a value of type `record`: shown, sent and copied as
+  PostgreSQL's, compared, sorted, grouped, and taken by `array_agg`,
+  `json_agg` and `to_json`. A table's or a view's row is described with the
+  type of its name, which `pg_type` lists (`typtype` `c`) and
+  `pg_class.reltype` names; the row of a temporary table, of a catalogue and
+  what a function gives in a select list are described as `record`. No column
+  of a table may be of either (`CREATE TABLE … AS SELECT t FROM t` is refused,
+  42P16, where PostgreSQL makes it), and none of a view may be a record; a
+  view may have a table's row. A field of a row, `(r).a` or `(r).*`, is read
+  from a table's row, a derived table's, one that a `RETURNING` gives (a
+  `MERGE`'s too), and `ROW(…)` where each field asked for is a column, a
+  constant or a cast; of any other expression it is refused (0A000) until a
+  cast is written where the row is made. `NEW`, `OLD`
+  and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
+  the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
+  subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
+  `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
+  text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
+  DIAGNOSTICS` with every item but `PG_CONTEXT` and `PG_EXCEPTION_CONTEXT`
+  (`PG_EXCEPTION_DETAIL` and `PG_EXCEPTION_HINT` are empty where the server
+  sends neither with the error),
+  `RETURN NEXT` and `RETURN QUERY [EXECUTE]`, whose columns must have the
+  types the function returns.
+  PL/pgSQL's cursors work as in PostgreSQL: `DECLARE c [NO SCROLL] CURSOR
+  [(a int)] FOR …`, `OPEN` (`FOR EXECUTE … USING` too), `FETCH`, `MOVE`,
+  `CLOSE`, `FOR r IN c(1) LOOP`, `WHERE CURRENT OF c` and a function that
+  returns a `refcursor`. So do labels, `ALIAS FOR`, `#variable_conflict`,
+  parameters written `f.a`, and `WHEN query_canceled`, which takes a statement
+  stopped by its `statement_timeout`, not one stopped by a limit the server
+  holds the session to. Refused (0A000): a cursor over a write with
+  `RETURNING`, a cursor argument that is a row, and an `ALIAS FOR` in a nested
+  block. `CLOSE` of a cursor inside its own `FOR` loop is not refused.
+  `CREATE FUNCTION`, `CREATE PROCEDURE` and `ALTER FUNCTION` take `SET name TO
+  value`, `SET name FROM CURRENT` and `RESET`; the value holds for the call and
+  goes back after it, on an error too. `COST`, `ROWS`, `PARALLEL` and
+  `LEAKPROOF` are taken and change nothing, and are not kept. A function that
+  returns a set is called in a `FROM` list, or in a select list, as
+  `generate_series` and the engine's others are; one that returns `record`
+  needs its column definition list (`f(1) AS r(a int, b text)`). A PL/pgSQL
+  function's rows are made before the statement runs and are held in
+  memory, at most 64 MB for a call (4 MB where customers share the server).
+  Where its arguments read the items before it, it is run once for each
+  different set of them, at most 100000, and its body may not write and may
+  not call `random()`, `nextval()` or the like (0A000). In a view the
+  arguments are read with the rights and the policies of the view's owner, and
+  the body runs as the role that reads the view, as in PostgreSQL.
+  Refused (0A000) in one select list: several calls where one is of a
+  `CREATE FUNCTION` function and an argument reads a column; and
+  in a query with a `GROUP BY` or an aggregate, a set beside `*`, `DISTINCT
+  ON` or `FOR UPDATE`.
+  Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
   `min_by`, `arg_max`, `arg_min`, `time_bucket`, `date_diff`, `try_cast`,
   `approx_count_distinct` (exact), `log2` and `ends_with`.
-- **Operators**: the prefix `|/` and `@`. In a `WHERE`, a
-  `jsonb` operator over a function's result (`jsonb_set(doc, '{d}', '1') ? 'd'`)
-  is refused (0A000); over a column, and in a select list, it works.
 - **Table functions**: a `jsonb_array_elements` item's alias names the item,
   not its column, so `SELECT x FROM t, jsonb_array_elements_text(t.tags) x`
   fails (write `x.value`). A lateral `jsonb_each(t.j)` runs for every row of
@@ -1935,6 +2627,10 @@ source) all run now and are no longer gaps. What is still missing:
   with the statement, conflict or not: a name in its `SET` or `WHERE` that
   names nothing (a column, `excluded.x`, a qualifier) is refused before any
   row is written, where the first run used to insert and succeed.
+  In the extended protocol a missing relation (42P01), column or function is
+  reported when the statement is described, before it is bound (PostgreSQL
+  reports it at Parse, in the same exchange for most drivers); what a CTE, a
+  view or a temporary table is named in, and a syntax error, when it runs.
 
 ## Statements over the native protocol
 
@@ -1979,20 +2675,38 @@ Refused by name rather than run in part:
 ## Added surfaces
 
 - **Another session's statement or session**: `pg_cancel_backend(pid)` and
-  `pg_terminate_backend(pid [, timeout])`, alone or over `pg_stat_activity`,
-  for sessions of every protocol. A role may signal its own sessions and those
+  `pg_terminate_backend(pid [, timeout])`, in a select list, a `WHERE` or
+  alone in a `FROM`, over `pg_stat_activity` or any rows, for sessions of every
+  protocol. A role may signal its own sessions and those
   of a role it is a member of, a member of `pg_signal_backend` any session but
   a superuser's, and only the server's administrator a session of another
   database (42501 otherwise). An unknown pid answers `f` with a warning. An
   ended native session answers 57P01 from then on; its socket closes when the
-  client leaves, or by the idle limit. The calls are refused (0A000) inside
-  another expression or in a `WHERE`.
+  client leaves, or by the idle limit. A call is made for the rows the
+  statement reaches and no other, once for each session it names, in a `CASE`,
+  a `COALESCE`, a `FILTER`, beside an `OR`, in an `ORDER BY`, a `HAVING`, a
+  join's condition, a lateral item and a subquery too. The calls are refused
+  (0A000), and nobody is signalled, where the engine may read further than
+  PostgreSQL: in a subquery with a `FROM` of its own under a `CASE`, in a
+  `WHERE` or beside one (one that reads the row of the one relation around it
+  is sent for the rows that ask for it, under the first `THEN` of a `CASE` and
+  beside a `WHERE` whose conditions name their columns by the relation), in a
+  `WHERE` over a join or a partitioned table beside
+  a `LIMIT` without `ORDER BY`, in a lateral item beside a join, outside the
+  aggregates of a grouped `SELECT`, and with a timeout where it is not known
+  beforehand which rows they are made for. In a `WHERE` they reach only rows the other
+  conditions take, whatever the order they are written in.
+- **`EXPLAIN` of a view** gives the plan of the view's query under a `Subquery
+  Scan` on the view, and names the table that a write of a view goes to.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
   `Filter` and the like. A step is named by what this engine does (`Scan`), not
   as PostgreSQL's planner would name it, there are no costs, and `Plan Rows`
   is the table's row count, on scans only and only for a role that may read the
   table. JSON is of type `json`, XML of type `text`; `YAML` is refused (0A000).
+- **Rights to `EXPLAIN`**: a role needs the rights the statement itself needs
+  (42501 otherwise), on tables, columns, views and functions, also without
+  `ANALYZE`, for `EXPLAIN EXECUTE` and `EXPLAIN MERGE` too.
 - **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
   OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
   too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The
@@ -2000,6 +2714,13 @@ Refused by name rather than run in part:
   overloads. A function that a view or a policy calls is not renamed (0A000):
   they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
   there is one schema.
+- **Triggers switched off**: `ALTER TABLE t DISABLE TRIGGER a | ALL | USER`
+  and `ENABLE [ALWAYS] TRIGGER`, in a block too, by the table's owner; up to
+  1.2.9 they were accepted and did nothing. Foreign keys are no triggers here:
+  `ALL` leaves them checked. Written alone: beside other actions of an `ALTER
+  TABLE`, and as `ENABLE REPLICA TRIGGER`, they are refused (0A000). Version
+  1.2.9 fires a trigger that is switched off. `ALTER TABLE … INHERIT` is
+  refused (0A000).
 - **`REINDEX TABLE | INDEX | SCHEMA | DATABASE`** checks each index against
   its table's rows and rebuilds what does not agree, as `rdb_index_check` does.
 - **Text search languages (1.2.9)**: `pg_ts_config` lists PostgreSQL 17's 29
@@ -2040,7 +2761,7 @@ Refused by name rather than run in part:
   `n_tup_upd`, the vacuum columns and `pg_stat_database`'s `tup_*` are still
   NULL. `n_live_tup` leaves out rows of rolled-back inserts.
 - **Logical replication**: publications, logical replication slots and a
-  `pgoutput` / `test_decoding` walsender; slots live in memory
+  `pgoutput` / `test_decoding` walsender; slots are durable unless made `TEMPORARY`
   (`docs/logical-replication.md`).
 - **Vector search**: pgvector's type, operators and functions; `USING hnsw`
   / `ivfflat` build an in-memory HNSW graph whose shape is saved beside the

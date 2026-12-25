@@ -91,7 +91,7 @@ pub fn family_of(t: &DbType) -> Result<KeyFamily, String> {
         | DbType::MACADDR
         | DbType::MACADDR8 => "it is not supported as a partition key yet",
         DbType::BYTEA | DbType::ARRAY | DbType::BIT | DbType::VARBIT => "it is not on the partition-key allowlist",
-        DbType::UNKNOWN | DbType::NULL | DbType::START | DbType::END => "it is an internal type",
+        DbType::RECORD | DbType::UNKNOWN | DbType::NULL | DbType::START | DbType::END => "it is an internal type",
     };
     Err(format!("a partition key cannot be of type {t}: {reason}"))
 }

@@ -32,6 +32,64 @@ pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Strin
     }
 }
 
+/// The notices `sql` is answered with, before its tag.
+async fn said(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut said = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return said,
+            b'E' => panic!("{sql}: {}", String::from_utf8_lossy(&body)),
+            b'N' => said.push(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// A statement in a block of its own ran its COMMIT before it was answered,
+/// and that took what it had to say: a client heard it inside BEGIN only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_outside_a_block_says_what_it_has_to() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for block in [false, true] {
+        for sql in ["DROP TABLE IF EXISTS pieces", "DROP TABLE IF EXISTS taken", "DROP TABLE IF EXISTS src", "DROP SETTLING TABLE IF EXISTS st"] {
+            ok(&db, &mut s, sql).await;
+        }
+        for sql in [
+            "CREATE TABLE src (id INT PRIMARY KEY)",
+            "INSERT INTO src VALUES (1), (2)",
+            "CREATE TABLE taken (id INT)",
+            "EXPORT CRDB FROM src INTO pieces",
+            "IMPORT CRDB INTO taken FROM pieces ONCE",
+            "CREATE SETTLING TABLE st (id INT PRIMARY KEY, done BOOLEAN NOT NULL) SETTLE WHEN (done)",
+            "INSERT INTO st VALUES (1, true)",
+            "SETTLE TABLE st",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        for (sql, words) in [
+            ("IMPORT CRDB INTO taken FROM pieces ONCE", "was imported into \"taken\" before"),
+            ("UNSETTLE TABLE st WHERE (id = 1)", "1 rows of \"st\" meet its rule"),
+            ("DROP SETTLING TABLE IF EXISTS never_was", "does not exist, skipping"),
+        ] {
+            if block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            let heard = said(&db, &mut s, sql).await;
+            if block {
+                ok(&db, &mut s, "COMMIT").await;
+            }
+            assert!(heard.len() == 1 && heard[0].contains(words), "{sql}, in a block: {block}: {heard:?}");
+        }
+    }
+}
+
 /// The first column of `sql`'s rows.
 pub(super) async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     pg_rows(db, s, sql).await.into_iter().map(|mut row| row.remove(0).unwrap_or_default()).collect()
@@ -212,6 +270,33 @@ pub(super) async fn until(db: &Arc<Database>, s: &mut Session, sql: &str, want: 
     }
 }
 
+/// What a job failed with is for the table's owner and for a superuser, and
+/// that it ran for everyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jobs_error_is_told_to_the_tables_owner() {
+    use crate::core::cancel::{VIEWER, Viewer};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in ["CREATE ROLE ow", "CREATE ROLE other", "GRANT CREATE ON SCHEMA public TO ow"] {
+        ok(&db, &mut s, sql).await;
+    }
+    s.state.principal = Principal { name: "ow".to_string(), superuser: false, authenticated: true };
+    with_children(&db, &mut s).await;
+    pass_now(&db).await;
+    for (user, superuser, told) in [("ow", false, true), ("other", false, false), ("root", true, true)] {
+        s.state.principal = Principal { name: user.to_string(), superuser, authenticated: true };
+        for view in ["pg_rdb_analytics_jobs", "pg_rdb_settling_tables"] {
+            let sql = format!("SELECT last_error, last_run IS NOT NULL FROM {view} WHERE table_name = 'o'");
+            let viewer = Viewer { user: user.to_string(), superuser };
+            let rows = VIEWER.scope(viewer, Box::pin(pg_rows(&db, &mut s, &sql))).await;
+            assert_eq!(rows.len(), 1, "{user}: {view}: {rows:?}");
+            assert_eq!(rows[0][0].as_deref().is_some_and(|e| e.contains("rows of \"o\"")), told, "{user}: {view}: {rows:?}");
+            assert!(told || rows[0][0].is_none(), "{user}: {view}: {rows:?}");
+            assert_eq!(rows[0][1].as_deref(), Some("t"), "{user}: {view}");
+        }
+    }
+}
+
 /// Two nodes that settle the same rows doubled them. One settles, and its
 /// moves name the rows: a peer ran the rule against its own, and lost one
 /// that had come to meet it there.
@@ -364,10 +449,8 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
         ok(&db, &mut s, sql).await;
     }
     for sql in [
-        "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT",
-        "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7",
-        "ALTER TABLE carts ADD COLUMN n INT GENERATED ALWAYS AS (v + 1) STORED",
         "ALTER TABLE carts ADD COLUMN doc JSON",
+        "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7, ALTER COLUMN n TYPE BIGINT USING n + 1",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") && e.contains("settling table"), "{sql}: {e}");
@@ -387,6 +470,81 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
     }
     assert_eq!(column(&db, &mut s, "SELECT v FROM carts_all ORDER BY id").await, ["1", "2", "3"]);
     assert_eq!(column(&db, &mut s, "SELECT n FROM carts_all WHERE n IS NOT NULL").await, ["33"]);
+}
+
+/// What an ALTER gives the rows of the table it gives the settled ones, as
+/// though they had never moved. The rows are PostgreSQL 18's, of one table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_row_is_given_what_an_alter_gives() {
+    for grouped in [false, true] {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        for sql in [
+            "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT) SETTLE WHEN (done AND (v IS NULL OR v > 0))",
+            "INSERT INTO carts VALUES (1, true, 1), (2, false, 2), (4, true, NULL)",
+            "SETTLE TABLE carts",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts_settled").await, "2");
+        if grouped {
+            move_waiting(&db, "carts_settled").await.unwrap();
+        }
+        let v = "SELECT coalesce(v::text, '-') FROM carts_all ORDER BY id";
+        // Of both sides, or neither.
+        for sql in ["BEGIN", "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT USING v * 10", "ALTER TABLE carts ADD COLUMN a INT DEFAULT 7"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT a FROM carts_all").await, ["7", "7", "7"]);
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(column(&db, &mut s, v).await, ["1", "2", "-"]);
+        for (sql, code) in [
+            // (The row that breaks it is a settled one.)
+            ("ALTER TABLE carts ALTER COLUMN v TYPE SMALLINT USING CASE WHEN done THEN 40000 ELSE v END", "22003"),
+            ("ALTER TABLE carts ADD COLUMN z INT NOT NULL", "23502"),
+            ("ALTER TABLE carts ADD COLUMN z INT NOT NULL GENERATED ALWAYS AS (v + 1) STORED", "23502"),
+            ("ALTER TABLE carts ADD COLUMN z INT DEFAULT 1 / 0", "22012"),
+        ] {
+            let e = failed(&db, &mut s, sql).await;
+            assert!(e.contains(code), "{sql}: {e}");
+            assert_eq!(column(&db, &mut s, v).await, ["1", "2", "-"], "{sql}");
+            assert!(failed(&db, &mut s, "SELECT z FROM carts_settled").await.contains("42703"), "{sql}");
+        }
+
+        ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN a INT NOT NULL DEFAULT 7").await;
+        assert_eq!(tag(&db, &mut s, "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT USING v * 10").await, "ALTER TABLE");
+        ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN g BIGINT GENERATED ALWAYS AS (v + a) STORED").await;
+        // (The settled side keeps the values, not the expression.)
+        let e = failed(&db, &mut s, "ALTER TABLE carts ALTER COLUMN g SET EXPRESSION AS (v)").await;
+        assert!(e.contains("0A000") && e.contains("settling table"), "{e}");
+        ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN u UUID DEFAULT gen_random_uuid(), ADD COLUMN t TIMESTAMPTZ DEFAULT now()").await;
+        assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT u) || ':' || count(DISTINCT t) FROM carts_all").await, "3:1");
+        ok(&db, &mut s, "ALTER TABLE carts DROP COLUMN u, DROP COLUMN t").await;
+        let all = "SELECT concat_ws('|', id, v, a, g) FROM carts_all ORDER BY id";
+        assert_eq!(column(&db, &mut s, all).await, ["1|10|7|17", "2|20|7|27", "4|7"]);
+
+        // What settles after it: the columns of the settled side are plain.
+        ok(&db, &mut s, "INSERT INTO carts (id, done, v) VALUES (5, true, 5000000000)").await;
+        ok(&db, &mut s, "ALTER TABLE carts ALTER COLUMN a SET DEFAULT 8").await;
+        ok(&db, &mut s, "INSERT INTO carts (id, done, v) VALUES (6, true, 6)").await;
+        assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 2");
+        let after = ["1|10|7|17", "2|20|7|27", "4|7", "5|5000000000|7|5000000007", "6|6|8|14"];
+        assert_eq!(column(&db, &mut s, all).await, after);
+
+        // Several at once, and one that is there.
+        ok(&db, &mut s, "ALTER TABLE carts DROP COLUMN g").await;
+        ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN x INT DEFAULT 1, ADD COLUMN y INT GENERATED ALWAYS AS (x + 1) STORED, DROP COLUMN a").await;
+        ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN IF NOT EXISTS x INT DEFAULT 5").await;
+        assert_eq!(column(&db, &mut s, "SELECT DISTINCT x || ':' || y FROM carts_all").await, ["1:2"]);
+
+        // Not a type the rule cannot be asked over, nor one a view reads.
+        let e = failed(&db, &mut s, "ALTER TABLE carts ALTER COLUMN done TYPE TEXT USING CASE WHEN done THEN 'yes' ELSE 'no' END").await;
+        assert!(e.contains("SETTLE WHEN"), "{e}");
+        ok(&db, &mut s, "CREATE VIEW xs AS SELECT x FROM carts_all").await;
+        let e = failed(&db, &mut s, "ALTER TABLE carts ALTER COLUMN x TYPE BIGINT").await;
+        assert!(e.contains("0A000") && e.contains("used by a view or rule"), "{e}");
+        assert_eq!(column(&db, &mut s, "SELECT id FROM carts_all WHERE done ORDER BY id").await, ["1", "4", "5", "6"]);
+    }
 }
 
 /// An ALTER of a settling table is one of both sides and of the view of

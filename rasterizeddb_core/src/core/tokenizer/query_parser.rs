@@ -1072,6 +1072,13 @@ impl<'a, 'b> QueryParser<'a, 'b> {
                                 reason
                             ));
                         }
+                        // PostgreSQL reads the constant before a row, too.
+                        None if matches!(left_type, DbType::INET | DbType::CIDR) => {
+                            return Err(format!(
+                                "invalid input syntax for type inet: \"{}\"",
+                                String::from_utf8_lossy(literal.into_slice())
+                            ));
+                        }
                         None => (right_op, right_type),
                     }
                 }

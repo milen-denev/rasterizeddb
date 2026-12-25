@@ -182,7 +182,7 @@ fn at_once(text: &str) -> bool {
 }
 
 pub(crate) fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
-    let found = parse_interval(text).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
+    let found = parse_interval(text).filter(|iv| iv.infinity().is_none()).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
     if found.months < 0 || found.days < 0 || found.micros < 0 || found == Interval::default() {
         return Err(refusal("22023", format!("\"{name}\" must be longer than zero")));
     }
@@ -450,7 +450,7 @@ fn columns_of_type(list: &str, types: &[&str]) -> Vec<String> {
         let (toks, _) = lock_set::tokens_spanned(piece);
         let [Tok::Word { text, quoted }, Tok::Word { text: kind, quoted: false }, ..] = toks.as_slice() else { continue };
         let not_a_column = !quoted
-            && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"].iter().any(|w| text.eq_ignore_ascii_case(w));
+            && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "NOT", "LIKE"].iter().any(|w| text.eq_ignore_ascii_case(w));
         if not_a_column || !types.iter().any(|t| kind.eq_ignore_ascii_case(t)) {
             continue;
         }
@@ -908,6 +908,9 @@ pub struct Held {
 /// The stretch of the new partition for a row at `at`, which none of `held`
 /// takes: one step of the grid, cut where a neighbour begins or ends.
 pub fn place(options: &Options, kind: Kind, held: &[Held], at: i64) -> Result<(i64, i64), Refusal> {
+    if crate::core::session_zone::is_infinite(at) {
+        return Err(refusal("0A000", "no partition is made for an infinite time: create one that takes it"));
+    }
     let step = match &options.partition_interval {
         Some(text) => {
             let step = Step::of(age("partition_interval", text)?)?;

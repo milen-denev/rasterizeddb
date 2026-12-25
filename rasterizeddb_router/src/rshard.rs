@@ -51,6 +51,7 @@
 //! | 0x1A | Pg, checked | as 0x05, refused with [`SCHEMA_MOVED`] before effect when the schema is not the one the session pinned (PinSchema). Sent only on a session that has pinned one |
 //! | 0x1B | Pg, routed and checked | as 0x15 and 0x1A |
 //! | 0x1C | PinSchema | session u64 |
+//! | 0x1D | LoginSettings | database str, role str |
 //! | 0x20 | ShardRun | none: the number this run of the shard drew at its start, answered by Run. A shard that predates it refuses it |
 //! | 0x21 | Held | none: the gateway holds this shard (`shard_hold`), nothing of its runs there and nothing will start, so a stop need not wait to tell this connection. Any later request takes that back. Answered Done; a shard that predates it refuses it |
 //! | 0x30 | ReportNative | session u64: the native session answers with NativeReported from now on whenever what it holds has changed. Answered Done; a shard that predates it refuses it |
@@ -70,6 +71,7 @@
 //! | 0x8A | NativeReply | map_epoch u64, in_block u8 (the session holds an open transaction block), bytes (the native-protocol response) |
 //! | 0xB0 | NativeReported | as NativeReply, with the session's reports ahead of the bytes: list(name str, value str) |
 //! | 0x8E | Schema | version u64 |
+//! | 0x8F | Settings | list(name str, value str) |
 //! | 0x90 | Run | run u64 |
 //! | 0xFF | Refused | sqlstate [5], before_effect u8, map_epoch u64, message str |
 //!
@@ -92,6 +94,13 @@
 //!   attributes: another after any change to them, and for a role of the same
 //!   name in a database made again. It is not a counter: compare it for
 //!   equality only, and replace a cache entry whose epoch differs.
+//! - **LoginSettings** asks what a session of `role` in `database` starts
+//!   with where its client sends nothing: the role's `ALTER ROLE … SET`
+//!   values and the database's (`ALTER DATABASE … SET`), names in lower case
+//!   ([`Response::Settings`]). The shard applies them itself when a session
+//!   opens; the gateway asks so that it can report `TimeZone` and
+//!   `application_name` at the login, before any session is open. A shard
+//!   that predates it refuses the request ([`PROTOCOL`]).
 //! - **OpenSession** creates a virtual session: a full pgwire session on the
 //!   shard, already authenticated as `role` in `database`, with the client's
 //!   startup `params`. Among those the gateway sends `rdb.login_epoch`, the
@@ -335,6 +344,9 @@ pub enum Request {
     Hello { cluster_id: u128, gateway: String, map_epoch: u64, map_digest: u64 },
     MapFetch,
     AuthFetch { database: String, role: String },
+    /// The settings a session of `role` starts with, answered by
+    /// [`Response::Settings`].
+    LoginSettings { database: String, role: String },
     OpenSession {
         session: u64,
         database: String,
@@ -500,6 +512,8 @@ pub enum Response {
     Notifications { next: u64, lost: bool, notes: Vec<(i32, String, String)> },
     /// Answers `PinSchema`: the version of the schema now pinned.
     Schema { version: u64 },
+    /// Answers `LoginSettings`: (name, value).
+    Settings(Vec<(String, String)>),
     /// Answers `ShardRun`: drawn at the shard's start, never 0.
     Run { run: u64 },
 }
@@ -796,6 +810,7 @@ impl Request {
             Request::OpenSession { .. } => 0x04,
             Request::Pg { routed, checked, .. } => pg_kind(*routed, *checked),
             Request::PinSchema { .. } => 0x1C,
+            Request::LoginSettings { .. } => 0x1D,
             Request::ReportNative { .. } => 0x30,
             Request::Continue { .. } => 0x06,
             Request::CloseSession { .. } => 0x07,
@@ -829,7 +844,7 @@ impl Request {
                 w.u128(*cluster_id).str(gateway).u64(*map_epoch).u64(*map_digest);
             }
             Request::MapFetch => {}
-            Request::AuthFetch { database, role } => {
+            Request::AuthFetch { database, role } | Request::LoginSettings { database, role } => {
                 w.str(database).str(role);
             }
             Request::OpenSession { session, database, role, params, gateway, pinned } => {
@@ -966,6 +981,7 @@ impl Request {
                 Request::Pg { session: r.u64()?, map_epoch: r.u64()?, bytes: r.bytes()?.to_vec(), routed, checked }
             }
             0x1C => Request::PinSchema { session: r.u64()? },
+            0x1D => Request::LoginSettings { database: r.str()?, role: r.str()? },
             0x06 => Request::Continue { session: r.u64()? },
             0x07 => Request::CloseSession { session: r.u64()? },
             0x17 => Request::ResetSession { session: r.u64()? },
@@ -1090,6 +1106,7 @@ impl Response {
             Response::Waits { .. } => 0x8C,
             Response::Notifications { .. } => 0x8D,
             Response::Schema { .. } => 0x8E,
+            Response::Settings(_) => 0x8F,
             Response::Run { .. } => 0x90,
         }
     }
@@ -1174,6 +1191,12 @@ impl Response {
             }
             Response::Schema { version } => {
                 w.u64(*version);
+            }
+            Response::Settings(settings) => {
+                w.u32(settings.len() as u32);
+                for (name, value) in settings {
+                    w.str(name).str(value);
+                }
             }
             Response::Run { run } => {
                 w.u64(*run);
@@ -1282,6 +1305,17 @@ impl Response {
                 Response::Notifications { next, lost, notes }
             }
             0x8E => Response::Schema { version: r.u64()? },
+            0x8F => {
+                let n = r.u32()? as usize;
+                if n > 1 << 10 {
+                    return Err("rshard: too many settings".into());
+                }
+                let mut settings = Vec::with_capacity(n);
+                for _ in 0..n {
+                    settings.push((r.str()?, r.str()?));
+                }
+                Response::Settings(settings)
+            }
             0x90 => Response::Run { run: r.u64()? },
             0xFF => Response::Refused(Refusal {
                 sqlstate: r.array()?,
@@ -1407,6 +1441,12 @@ mod compression_tests {
         assert_eq!(Request::decode(&pin.encode()).unwrap(), pin);
         let schema = Response::Schema { version: u64::MAX - 1 };
         assert_eq!(Response::decode(&schema.encode()).unwrap(), schema);
+        let ask = Request::LoginSettings { database: "acme".into(), role: "app".into() };
+        assert_eq!(Request::decode(&ask.encode()).unwrap(), ask);
+        for settings in [Vec::new(), vec![("timezone".to_string(), "Europe/Athens".to_string())]] {
+            let told = Response::Settings(settings);
+            assert_eq!(Response::decode(&told.encode()).unwrap(), told);
+        }
     }
 
     #[test]

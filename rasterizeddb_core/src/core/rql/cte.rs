@@ -19,6 +19,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::row_pieces::HeldRows;
 
 /// The columns of a relation that exists only while one statement is
 /// described: a CTE or a derived table, resolved from its own query.
@@ -268,6 +269,9 @@ pub(crate) fn stored_label(item: &str) -> Option<String> {
 /// a unit, `ZONE`). `None` for anything else.
 fn implicit_alias(expression: &str) -> Option<&str> {
     let t = expression.trim_end();
+    if crate::core::rql::lexer_query::ends_in_two_word_type(t) {
+        return None;
+    }
     // A name in quotes may hold a space: it starts at its own quote.
     let start = match t.strip_suffix('"') {
         Some(quoted) => quoted.rfind('"')?,
@@ -546,6 +550,16 @@ pub(crate) fn constant_body(body: &str) -> Option<Vec<ConstantColumn>> {
     Some(columns)
 }
 
+/// What PostgreSQL calls a column with no name of its own, which a relation
+/// here numbers (`rql::item_names`).
+pub(crate) fn unnumbered(name: &str) -> &str {
+    const UNNAMED: &str = "?column?";
+    match name.strip_prefix(UNNAMED) {
+        Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => UNNAMED,
+        _ => name,
+    }
+}
+
 /// The output names of a `SELECT` that is about to be materialised.
 ///
 /// Each item's own name, as PostgreSQL gives it. A list holding a `*` has
@@ -696,7 +710,8 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::INTERVAL => "INTERVAL",
         DbType::MACADDR => "MACADDR",
         DbType::MACADDR8 => "MACADDR8",
-        DbType::BIT => "BIT",
+        // `BIT` alone is one bit in a cast.
+        DbType::BIT => "\"bit\"",
         DbType::VARBIT => "VARBIT",
         DbType::POINT => "POINT",
         DbType::LINE => "LINE",
@@ -707,6 +722,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::HALFVEC => "HALFVEC",
         DbType::SPARSEVEC => "SPARSEVEC",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => crate::core::rql::records::TYPE_NAME,
         DbType::POLYGON => "POLYGON",
         DbType::CIRCLE => "CIRCLE",
         DbType::INT4RANGE => "INT4RANGE",
@@ -736,6 +752,8 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
             DbType::I64 => "BIGINT[]",
             DbType::BOOL => "BOOLEAN[]",
             DbType::STRING => "TEXT[]",
+            DbType::JSONTEXT => "JSON[]",
+            DbType::JSONB => "JSONB[]",
             _ => "ARRAY",
         },
         DbType::ARRAY => "ARRAY",
@@ -843,13 +861,21 @@ async fn relation_columns(
             })
             .collect()
     };
+    let collations = made_collations(query, collations, database);
     let varying: Vec<Option<u32>> = {
         use crate::core::rql::type_modifier::TextTypmod;
+        let computed = varying_items(query, labels.len(), database);
         declared_fields
             .iter()
-            .map(|f| match f.as_ref().and_then(|f| (f.db_type == DbType::STRING).then(|| f.text_typmod()).flatten()) {
-                Some(TextTypmod::Varchar(n)) => Some(n),
-                _ => None,
+            .enumerate()
+            .map(|(k, f)| {
+                if let Some(own) = computed.get(k).copied().flatten() {
+                    return own;
+                }
+                match f.as_ref().and_then(|f| (f.db_type == DbType::STRING).then(|| f.text_typmod()).flatten()) {
+                    Some(TextTypmod::Varchar(n)) => Some(n),
+                    _ => None,
+                }
             })
             .collect()
     };
@@ -979,6 +1005,51 @@ async fn relation_columns(
         });
     }
     Ok(columns)
+}
+
+/// Each of the `count` items of `query` that is computed: the length it has
+/// as a `character varying` (`v::varchar(3)`; 0 for none, `coalesce(v, 'q')`),
+/// and `Some(None)` for one that is `text`, as the `max` of such a column is.
+/// `None` for a plain column, and for an item this cannot read.
+fn varying_items(query: &str, count: usize, database: &Arc<Database>) -> Vec<Option<Option<u32>>> {
+    use crate::core::rql::expr;
+    use crate::core::rql::type_modifier::TextTypmod;
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    const MADE_BY: &[&[u8]] = &[b"::", b"cast", b"coalesce", b"case", b"greatest", b"least", b"max(", b"min("];
+    let Some(list) = select_list_of(query) else { return Vec::new() };
+    let union = || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| crate::core::rql::join::find_keyword(query, w, 0).is_some());
+    if !MADE_BY.iter().any(|word| contains_ignore_ascii_case(list, word)) || union() {
+        return Vec::new();
+    }
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    if items.len() != count {
+        return Vec::new();
+    }
+    let mut fields = source_relation_fields(query, database).unwrap_or_default();
+    fields.retain(|f| !f.is_deleted);
+    let varying = |f: &SchemaField| f.db_type == DbType::STRING && matches!(f.text_typmod(), Some(TextTypmod::Varchar(_)));
+    if !fields.iter().any(varying) && !contains_ignore_ascii_case(list, b"varchar") && !contains_ignore_ascii_case(list, b"varying") {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .map(|item| {
+            let item = crate::core::rql::join::split_expr_alias(item.trim()).0;
+            let item = item.trim();
+            if !MADE_BY.iter().any(|word| contains_ignore_ascii_case(item, word)) {
+                return None;
+            }
+            if min_max_argument(item).is_some() {
+                return Some(None);
+            }
+            let read = expr::parse(item, &fields).ok()?;
+            let length = match &read {
+                expr::Expr::TypmodCast { typmod: expr::CastTypmod::Text(TextTypmod::Varchar(n)), .. } => *n,
+                _ => 0,
+            };
+            expr::yields_varchar(&read).then_some(Some(length))
+        })
+        .collect()
 }
 
 /// The element type every non-empty array cell of column `index` carries,
@@ -1154,8 +1225,9 @@ fn refuse_repeated_labels<S: AsRef<str>>(labels: &[S], subject: &str) -> Result<
 }
 
 /// Creates `temp` with one column per label, typed by [`relation_columns`],
-/// and writes `rows` into it. `subject` names what is being materialised in
-/// an error: "the WITH clause 'x'" or "the subquery for 's'".
+/// and writes `rows` into it, one after the other. `subject` names what is
+/// being materialised in an error: "the WITH clause 'x'" or "the subquery for
+/// 's'".
 ///
 /// `created` is set as soon as the table exists, so a caller can drop it
 /// when the fill then fails: DDL is not transactional here.
@@ -1164,7 +1236,7 @@ async fn build_relation(
     query: &str,
     temp: &str,
     labels: &[String],
-    rows: &[crate::core::row::row::Row],
+    mut rows: HeldRows,
     scales: Option<&[u32]>,
     subject: &str,
     database: &Arc<Database>,
@@ -1175,7 +1247,8 @@ async fn build_relation(
     // A scan fetches the columns its `WHERE` reads as well as the selected
     // ones, so a row may carry more than the select list names. The visible
     // columns come first, which is what `visible_columns` trims to elsewhere.
-    if let Some(row) = rows.first() {
+    let telling = rows.telling(labels.len())?;
+    if let Some(row) = telling.first() {
         if row.columns.len() < labels.len() {
             return Err(format!(
                 "{} returned {} columns but names {}",
@@ -1185,7 +1258,7 @@ async fn build_relation(
             ));
         }
     }
-    let columns = relation_columns(query, labels, rows, scales, database)
+    let columns = relation_columns(query, labels, &telling, scales, database)
         .await
         .map_err(|index| {
             format!(
@@ -1194,6 +1267,7 @@ async fn build_relation(
                 labels.get(index).map(String::as_str).unwrap_or("?")
             )
         })?;
+    drop(telling);
 
     let definitions: Vec<String> = labels
         .iter()
@@ -1209,15 +1283,13 @@ async fn build_relation(
     .map_err(|e| crate::core::notice::within(&format!("could not materialise {}", subject), &e))?;
     *created = true;
 
-    if rows.is_empty() {
+    if rows.is_done() {
         return Ok(());
     }
-    // The caller keeps them until the table is filled.
-    let _held = crate::core::large_memory::held_by(rows)?;
-    // And the table holds them in memory until it is dropped.
+    // The table holds them in memory until it is dropped. (`rows` asks for
+    // what they take beside it.)
     let mut stored = crate::core::large_memory::Growth::in_engine();
-    stored.reach(crate::core::large_memory::stored_bytes(rows))?;
-    crate::core::cancel::temporary_holds(temp, stored);
+    let mut stored_bytes = 0u64;
     // Filled in INSERTs of about FILL_CHUNK_BYTES of literal text each, not
     // one INSERT of every row: the single statement held the rows, their
     // literals, the joined text and its parse at once, about six times the
@@ -1238,8 +1310,12 @@ async fn build_relation(
     let mut record = direct.as_ref().and_then(|_| FillRecord::new(&head, database));
     let column_list = labels.join(", ");
     let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
-    for (n, row) in rows.iter().enumerate() {
-        if n % 256 == 0 {
+    let mut n = 0usize;
+    while let Some(row) = rows.next_row()? {
+        n += 1;
+        stored_bytes += crate::core::large_memory::stored_bytes(std::slice::from_ref(&row));
+        stored.reach(stored_bytes)?;
+        if n % 256 == 1 {
             if let Some(reason) = crate::core::cancel::tripped() {
                 return Err(reason.eval_error().as_str().to_string());
             }
@@ -1299,6 +1375,7 @@ async fn build_relation(
     if let Some(record) = record.as_mut() {
         record.flush(database, tx, temp);
     }
+    crate::core::cancel::temporary_holds(temp, stored);
     Ok(())
 }
 
@@ -1366,7 +1443,7 @@ tokio::task_local! {
 }
 
 /// Runs `create`, a `CREATE TABLE` of a temporary this module named.
-async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
+pub(crate) async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
     if let Some(name) = create.strip_prefix("CREATE TABLE ").and_then(|rest| rest.split([' ', '(']).next()) {
         crate::core::cancel::note_temporary(database, name);
     }
@@ -1546,8 +1623,11 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     // Read as a value and named as it was: a hidden column is not a select
     // item by its name ("column d.__t7_at does not exist").
-    let extra: Vec<String> =
-        hidden.iter().map(|c| format!("CAST({}.{} AS smallint) AS {}", quoted(alias), quoted(c), quoted(c))).collect();
+    let kept_as = |name: &str| if name == crate::core::rql::row_version::COLUMN { "bigint" } else { "smallint" };
+    let extra: Vec<String> = hidden
+        .iter()
+        .map(|c| format!("CAST({}.{} AS {}) AS {}", quoted(alias), quoted(c), kept_as(c), quoted(c)))
+        .collect();
     Some(format!("{}, {} {}", body[..from].trim_end(), extra.join(", "), &body[from..]))
 }
 
@@ -1950,6 +2030,27 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
         .take(24)
         .collect();
     format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
+}
+
+/// How the name of a temporary whose rows stand in an order ends: a series',
+/// or a query's with an `ORDER BY`. It is read in that order
+/// ([`keeps_order`]), as PostgreSQL reads one, where a scan otherwise gives a
+/// table's rows as its workers finish them.
+const IN_ORDER: &str = "__in_order";
+
+/// Whether the rows of the relation `name` are read in the order they stand
+/// in.
+pub(crate) fn keeps_order(name: &str) -> bool {
+    name.ends_with(IN_ORDER) && name.starts_with(TEMP_TABLE_PREFIX)
+}
+
+/// `temp`, the name of the relation `query`'s rows go to, marked when they
+/// come in an order: the query's own, or that of the one relation it reads.
+fn named_by_order(temp: String, query: &str) -> String {
+    use crate::core::rql::join::find_keyword;
+    let ordered = find_keyword(query, "ORDER", 0).is_some()
+        || (query.contains(IN_ORDER) && ["JOIN", "GROUP"].iter().all(|word| find_keyword(query, word, 0).is_none()));
+    if ordered { temp + IN_ORDER } else { temp }
 }
 
 /// What [`replace_relation_references`] expects of the next name.
@@ -2651,12 +2752,57 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
         return None;
     }
     let (defs, rest) = split_with(source).ok()??;
+    // A table made after a MERGE is made from where its WITH stands
+    // (`merge::split_with_merge`): moved, the MERGE was run as a query.
+    let merges = |d: &CteDef| crate::core::rql::merge::is_merge(crate::core::sql_scan::after_leading_comments(d.body.trim()));
+    if crate::core::sql_scan::starts_with_keyword(head.trim_start(), "CREATE") && defs.iter().any(merges) {
+        return None;
+    }
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
     let clauses: Vec<String> = defs.iter().map(|def| format!("{} AS ({})", def.head(), def.body)).collect();
     let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
     Some(format!("WITH {recursive}{} {} {}{}", clauses.join(", "), head.trim_end(), rest, tail))
+}
+
+/// The definitions of `defs` that nothing reads, by place: neither the
+/// statement `rest`, nor a part that writes, nor a definition one of these
+/// reads. PostgreSQL does not run such a query; a part that writes is always
+/// run. A name that may be read counts as read.
+pub(crate) fn unread_items(defs: &[CteDef], rest: &str) -> Vec<usize> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    let reads = |text: &str, name: &str| {
+        contains_ignore_ascii_case(text, name.as_bytes())
+            && (names_itself(text, name)
+                || contains_ignore_ascii_case(text, b"table")
+                || super::lock_set::relation_references(text).iter().any(|r| !r.is_written() && r.name.eq_ignore_ascii_case(name)))
+    };
+    let queries = |def: &CteDef| {
+        let body = after_leading_comments(&def.body).trim_start();
+        starts_with_keyword(body, "SELECT") || starts_with_keyword(body, "VALUES")
+    };
+    let mut unread: Vec<usize> = (0..defs.len()).filter(|&k| queries(&defs[k])).collect();
+    // A name in quotes in quotes, or given twice: left to its reader.
+    if unread.iter().any(|&k| defs[k].name.contains('"') || defs.iter().filter(|d| d.name.eq_ignore_ascii_case(&defs[k].name)).count() > 1) {
+        return Vec::new();
+    }
+    let mut run: Vec<&str> = std::iter::once(rest)
+        .chain(defs.iter().filter(|d| !queries(d)).map(|d| d.body.as_str()))
+        .collect();
+    while let Some(text) = run.pop() {
+        if unread.is_empty() {
+            break;
+        }
+        unread.retain(|&k| {
+            let read = reads(text, &defs[k].name);
+            if read {
+                run.push(defs[k].body.as_str());
+            }
+            !read
+        });
+    }
+    unread
 }
 
 pub async fn materialize(
@@ -2714,13 +2860,64 @@ fn read_only_refusal(body: &str, outer: &str) -> Option<String> {
     Some(format!("cannot execute {verb} in a read-only transaction"))
 }
 
+/// Whether `text` gives a row, or none, for each row of the one relation in
+/// its `FROM`, as that is read.
+fn reads_one_by_one(text: &str) -> bool {
+    use crate::core::rql::distinct_on::{has_word, word_positions};
+    // Joined, sorted, grouped or counted, its rows are known with the others.
+    const TOGETHER: [&str; 15] = [
+        "JOIN", "ORDER", "GROUP", "HAVING", "DISTINCT", "LIMIT", "OFFSET", "FETCH", "WINDOW", "OVER", "UNION", "INTERSECT",
+        "EXCEPT", "FOR", "INTO",
+    ];
+    let text = crate::core::sql_scan::after_leading_comments(text).trim();
+    if !crate::core::sql_scan::starts_with_keyword(text, "SELECT") || word_positions(text, "SELECT").count() != 1 {
+        return false;
+    }
+    let mut from = word_positions(text, "FROM");
+    let (Some(at), None) = (from.next(), from.next()) else { return false };
+    let source = &text[at + 4..word_positions(text, "WHERE").next().filter(|w| *w > at).unwrap_or(text.len())];
+    // (A call this does not know may fold the rows, or use them otherwise.)
+    !source.contains([',', '('])
+        && !TOGETHER.iter().any(|w| has_word(text, w))
+        && crate::core::rql::executor::calls_answer_alike(text)
+}
+
+/// Whether the rows of the definition at `at` are read by one query alone and
+/// come out of the statement one by one ([`reads_one_by_one`]), through any
+/// definitions between.
+fn read_one_by_one(defs: &[CteDef], at: usize, statement: &str) -> bool {
+    let name = &defs[at].name;
+    // As a word of its own, in quotes or not: more than names it.
+    let may_name = |text: &str| {
+        let ident = |b: Option<&u8>| b.is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b));
+        let (text, name) = (text.as_bytes(), name.as_bytes());
+        name.is_empty()
+            || name.contains(&b'"')
+            || text.windows(name.len()).enumerate().any(|(i, w)| {
+                w.eq_ignore_ascii_case(name) && !ident(i.checked_sub(1).and_then(|i| text.get(i))) && !ident(text.get(i + name.len()))
+            })
+    };
+    let by = |text: &str| reads_one_by_one(text) && replace_relation_references(text, name, "__rdb_with_item") != text;
+    let writes = |def: &CteDef| def.recursive || !crate::core::sql_scan::starts_with_keyword(def.body.trim_start(), "SELECT");
+    if defs.iter().any(writes) {
+        return false;
+    }
+    let mut later = (at + 1..defs.len()).filter(|i| may_name(&defs[*i].body));
+    match (later.next(), later.next(), may_name(statement)) {
+        (None, None, true) => by(statement),
+        (Some(next), None, false) => by(&defs[next].body) && read_one_by_one(defs, next, statement),
+        _ => false,
+    }
+}
+
 async fn materialize_inner(
     sql: &str,
     database: &Arc<Database>,
     temps: &mut Vec<String>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<Option<Materialized>, String> {
-    let Some((defs, rest)) = split_with(sql)? else {
+    let own = crate::core::row::late_error::take_own(sql);
+    let Some((mut defs, rest)) = split_with(sql)? else {
         return Ok(None);
     };
     if rest.trim().is_empty() {
@@ -2729,6 +2926,15 @@ async fn materialize_inner(
     // Before any of them runs.
     if let Some(refusal) = defs.iter().find_map(|def| read_only_refusal(&def.body, &rest)) {
         return Err(refusal);
+    }
+    let unread = unread_items(&defs, &rest);
+    if !unread.is_empty() {
+        let unread = crate::pgwire::sound_items(database, &defs, unread).await;
+        let mut place = 0usize;
+        defs.retain(|_| {
+            place += 1;
+            !unread.contains(&(place - 1))
+        });
     }
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Cte, tx, database);
 
@@ -2870,7 +3076,19 @@ async fn materialize_inner(
         // `WITH r AS (SELECT …, row_number() OVER (…) AS rn FROM t) SELECT …
         // FROM r WHERE rn = 1`: only the rows the query reads are built
         // (`derived_pushdown`).
-        if !modifies && def.columns.is_none() {
+        // Not the copy a column-only table is read through
+        // (`columnar::exec::fallback`), which is narrowed already by what the
+        // engine plans. Given the condition the engine declined, it was
+        // declined too, and copied again without end.
+        let a_copy = database.schema_view(&def.name).is_some_and(|v| v.schema().special.is_column_only())
+            && names_itself(&def.body, &def.name);
+        // (With a column list, the body read under the names it gives.)
+        let named = match &def.columns {
+            _ if modifies || a_copy => None,
+            None => Some((body.clone(), 0)),
+            Some(columns) => crate::core::rql::derived_pushdown::with_names(&body, columns),
+        };
+        if let Some((named, listed)) = named {
             const MARKER: &str = "__rdb_with_item";
             let marked = replace_relation_references(&rewritten, &def.name, MARKER);
             let quoted = format!("\"{}\"", def.name).to_ascii_lowercase();
@@ -2879,9 +3097,32 @@ async fn materialize_inner(
                 .any(|later| later.body.to_ascii_lowercase().contains(&def.name.to_ascii_lowercase()))
                 || rewritten.to_ascii_lowercase().contains(&quoted);
             if !elsewhere {
-                if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &body) {
+                if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &named) {
                     body = cut;
+                } else if let Some(keyed) = crate::core::rql::derived_pushdown::keyed_with(&marked, MARKER, &named, database) {
+                    // Its own select list again: only what follows changed.
+                    match keyed.strip_prefix(&named[..listed]) {
+                        Some(_) if listed == 0 => body = keyed,
+                        Some(rest) => body = format!("{}{rest}", &body[..body.len() - (named.len() - listed)]),
+                        None => {}
+                    }
                 }
+            }
+        }
+
+        // Nor what the statement reads nothing of (`unread_columns`).
+        if !modifies && !a_copy {
+            use crate::core::rql::unread_columns::{limited, pruned};
+            let later: Vec<_> =
+                defs[index + 1..].iter().map(|d| (d.name.as_str(), d.body.as_str(), d.columns.is_some())).collect();
+            if let Some(cut) = pruned(&body, &def.name, def.columns.as_deref(), &later, &rewritten, database) {
+                body = cut;
+            }
+            let name = def.name.to_ascii_lowercase();
+            if !later.iter().any(|(_, of_later, _)| of_later.to_ascii_lowercase().contains(&name))
+                && let Some(cut) = limited(&body, &def.name, &rewritten)
+            {
+                body = cut;
             }
         }
 
@@ -2890,7 +3131,14 @@ async fn materialize_inner(
         // body reaching the scan with `FROM (SELECT …) x` still in it was
         // reported as `relation '(' does not exist`. Rewriting it here, before
         // the body runs, is the only point at which it can be caught.
-        let derived = materialize_derived(&body, database, tx).await?;
+        // (An error at a row of it may wait until the statement has read
+        // those before, `row::late_error`.)
+        let own = own && !modifies && read_one_by_one(&defs, index, &rewritten);
+        let derived = if own {
+            Box::pin(crate::core::row::late_error::stored(&body, materialize_derived(&body, database, tx))).await?
+        } else {
+            materialize_derived(&body, database, tx).await?
+        };
         let body_owned;
         let body = match &derived {
             Some(d) => {
@@ -2926,8 +3174,10 @@ async fn materialize_inner(
             crate::core::rql::executor::run_returning_rows(body, database, tx)
                 .await
                 .map(|rows| (rows, scales))
+        } else if own {
+            Box::pin(crate::core::row::late_error::stored(body, rows_to_store(body, sql, true, database, tx))).await
         } else {
-            crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await
+            rows_to_store(body, sql, false, database, tx).await
         }
         .map_err(|e| crate::core::notice::within(&format!("the WITH clause '{}' failed", def.name), &e))?;
 
@@ -2946,7 +3196,7 @@ async fn materialize_inner(
             query_labels(def, body, database).await?
         };
 
-        let temp = temp_name(&def.name, sql, index);
+        let temp = named_by_order(temp_name(&def.name, sql, index), body);
 
         // Timed from here rather than from the top of the loop: the body has
         // already run, and a body containing its own derived table has already
@@ -2963,7 +3213,7 @@ async fn materialize_inner(
             body,
             &temp,
             &labels,
-            &rows,
+            rows,
             scales.as_deref(),
             &format!("the WITH clause '{}'", def.name),
             database,
@@ -2991,6 +3241,11 @@ async fn materialize_inner(
         published.push((def.name.clone(), temp));
     }
     if let Some(text) = using_over_built(&rewritten, database)? {
+        rewritten = text;
+    }
+    // `k IN (SELECT … WHERE b.id = a.id)` over a join of what was built: whose
+    // column `k` is can be told now, and what places the subquery needs it.
+    if let Some(text) = crate::core::rql::outer_columns::qualify_columns_in(database, &rewritten) {
         rewritten = text;
     }
 
@@ -3154,6 +3409,12 @@ async fn materialize_recursive(
     let (anchor, all, recursive_term) = recursive_parts(&def.name, body)?;
     let values_anchor = values_as_select(anchor);
     let anchor = values_anchor.as_deref().unwrap_or(anchor);
+    let counts = [anchor, recursive_term].map(crate::core::rql::set_ops::column_count);
+    if let [Some(a), Some(b)] = counts
+        && a != b
+    {
+        return Err(crate::core::rql::set_ops::unlike_counts("UNION"));
+    }
 
     let (anchor_rows, scales) = crate::core::rql::executor::run_query_rows_scaled(anchor, database, tx)
         .await
@@ -3352,11 +3613,19 @@ fn declared_types_among(
 
 /// Whether each output column of `query`, by position, compares blank-padded
 /// with a `character(n)` value: a bare `character(n)` or `character
-/// varying` column, which PostgreSQL resolves to `bpchar` against one. Any
-/// other item — a text column, an expression, a column this cannot read —
-/// is text, which compares with `character(n)` exactly, trailing spaces
-/// kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '` for `'ab'`).
+/// varying` column, which PostgreSQL resolves to `bpchar` against one, or a
+/// value cast to `character(n)`. Any other item — a text column, a column
+/// this cannot read — is text, which compares with `character(n)` exactly,
+/// trailing spaces kept (`a IN (SELECT t …)` does not take a `t` of `'ab  '`
+/// for `'ab'`).
 pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec<bool> {
+    characters_told(query, database).into_iter().map(|told| told.is_some_and(|(padded, _)| padded)).collect()
+}
+
+/// [`blank_padded_columns`], and beside each whether it is a `character(n)`
+/// itself; `None` for a column whose type is not told here (a join's, a
+/// view's, a derived table's).
+pub(crate) fn characters_told(query: &str, database: &Arc<Database>) -> Vec<Option<(bool, bool)>> {
     use crate::core::rql::type_modifier::TextTypmod;
     let Some(list) = select_list_of(query) else {
         return Vec::new();
@@ -3372,13 +3641,24 @@ pub(crate) fn blank_padded_columns(query: &str, database: &Arc<Database>) -> Vec
         .take_while(|item| !(*item == "*" || item.ends_with(".*")))
         .map(|item| bare_column(split_alias(item).0).unwrap_or_default())
         .collect();
-    declared_fields_among(query, &labels, database, &[])
+    let fields = declared_fields_among(query, &labels, database, &[]);
+    // An expression's own length.
+    let computed = list.contains('(') || list.contains("::");
+    let written = if computed && fields.iter().any(Option::is_none) && crate::core::rql::join::split_union(query).is_none() {
+        crate::core::rql::set_ops::branch_bpchar_widths(query, database)
+    } else {
+        Vec::new()
+    };
+    fields
         .into_iter()
-        .map(|f| {
-            f.is_some_and(|f| {
-                f.db_type == DbType::STRING
-                    && matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_) | TextTypmod::Varchar(_)))
-            })
+        .enumerate()
+        .map(|(at, f)| match f {
+            Some(f) => Some(match f.text_typmod() {
+                Some(TextTypmod::Bpchar(_)) if f.db_type == DbType::STRING => (true, true),
+                Some(TextTypmod::Varchar(_)) if f.db_type == DbType::STRING => (true, false),
+                _ => (false, false),
+            }),
+            None => written.get(at).copied().flatten().map(|_| (true, true)),
         })
         .collect()
 }
@@ -3402,6 +3682,101 @@ fn source_relation_fields(query: &str, database: &Arc<Database>) -> Option<Vec<S
         return None;
     }
     Some(database.schema_view(name)?.schema().fields.to_vec())
+}
+
+/// The text whose collation the result of the aggregate `call` has: the
+/// argument of a `min`, a `max`, a `string_agg`.
+pub(crate) fn aggregated_text(call: &str) -> Option<&str> {
+    use crate::core::rql::lexer_query::leading_word;
+    let open = call.find('(')?;
+    if !["MIN", "MAX", "STRING_AGG", "ANY_VALUE"].iter().any(|name| call[..open].trim().eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let inner = call[open + 1..].trim_end().strip_suffix(')')?.trim();
+    let inner = leading_word(inner, "DISTINCT").or_else(|| leading_word(inner, "ALL")).unwrap_or(inner);
+    crate::core::rql::aggregate::split_call_arguments(inner).ok().map(|(argument, _, _)| argument)
+}
+
+/// `expr` with each aggregate as the text its result is collated as, so what
+/// is made of it (`upper(max(n))`) is read as what is made of a column is.
+fn aggregates_as_texts(expr: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::rql::lexer_query::{find_aggregate_calls, trailing_filter};
+    let calls = find_aggregate_calls(expr);
+    // (A window's value is no group's.)
+    if calls.is_empty() || crate::core::rql::distinct_on::has_word(expr, "OVER") {
+        return expr.into();
+    }
+    let mut out = String::with_capacity(expr.len());
+    let mut cursor = 0usize;
+    for (start, end) in calls {
+        // (A call in the last one's `FILTER`.)
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&expr[cursor..start]);
+        match aggregated_text(&expr[start..end]) {
+            Some(text) => out.extend(["(", text, ")"]),
+            None => out.push('0'),
+        }
+        cursor = trailing_filter(expr, end).map_or(end, |(_, past)| past);
+    }
+    out.push_str(&expr[cursor..]);
+    out.into()
+}
+
+/// `collations`, those of `query`'s outputs that are plain columns, with the
+/// ones of a text made of such a column (`n || ''`), or given one by the
+/// statement (`collated::given_text`), and those of a set operation's.
+fn made_collations(query: &str, mut collations: Vec<Option<&'static str>>, database: &Arc<Database>) -> Vec<Option<&'static str>> {
+    use crate::core::rql::{collated, collation};
+    let fields = |name: &str| database.schema_view(name).map(|v| v.schema().fields.to_vec());
+    let named = |strength: Option<collation::Strength>| strength.filter(|s| !s.is_binary()).map(|s| s.name());
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| crate::core::rql::join::find_keyword(query, w, 0).is_some()) {
+        let reads_one = collated::may_compare_in(query, &[])
+            || crate::core::rql::row_version::relations_named(query)
+                .iter()
+                .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
+        if reads_one
+            && let Some(Ok(parts)) = crate::core::rql::join::split_union(query)
+            && let Ok(strengths) = collation::set_op_collations(&parts.branches, &fields)
+        {
+            for (own, of_all) in collations.iter_mut().zip(strengths) {
+                *own = own.or(named(of_all));
+            }
+        }
+        return collations;
+    }
+    let source = source_relation_fields(query, database).unwrap_or_default();
+    // (The relations of a join.)
+    let joined = match source.is_empty() && collations.iter().any(Option::is_none) {
+        true => crate::core::rql::collation_given::fields_read(query, database),
+        false => Vec::new(),
+    };
+    if !collated::may_compare_in(query, &source) && !joined.iter().any(|(_, fields)| collation::any(fields)) {
+        return collations;
+    }
+    let labelled: Vec<(&str, &[SchemaField])> = joined.iter().map(|(alias, fields)| (alias.as_str(), fields.as_slice())).collect();
+    let Some(list) = select_list_of(query) else { return collations };
+    let list = crate::core::rql::lexer_query::leading_word(list.trim(), "DISTINCT").unwrap_or(list);
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    if items.len() != collations.len() {
+        return collations;
+    }
+    let from_end = crate::core::rql::lateral::clause_end_of_from(query);
+    let aliases: Vec<String> = crate::core::rql::lateral::items_before(query, from_end).into_iter().map(|(alias, _)| alias).collect();
+    let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    for (item, own) in items.iter().zip(collations.iter_mut()).filter(|(_, own)| own.is_none()) {
+        let (expr, _) = crate::core::rql::join::split_expr_alias(item);
+        let expr = aggregates_as_texts(expr);
+        let expr = expr.as_ref();
+        let of = match source.is_empty() {
+            true => collated::strength_given(expr).or_else(|| crate::core::rql::join::strength_over(expr, &labelled)),
+            false => collated::strength_of_text(&crate::core::sql_scan::strip_qualifiers(expr, &aliases), &source)
+                .or_else(|| collated::strength_given(expr)),
+        };
+        *own = named(of);
+    }
+    collations
 }
 
 /// The collation of each of `query`'s outputs (`labels`), where it reads
@@ -3872,12 +4247,25 @@ pub async fn materialize_query(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
+    materialize_item(query, alias, statement, false, database, tx).await
+}
+
+/// [`materialize_query`]; `own`: the watched statement gives its rows one by
+/// one (`row::late_error::stored`).
+async fn materialize_item(
+    query: &str,
+    alias: &str,
+    statement: &str,
+    own: bool,
+    database: &Arc<Database>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<String, String> {
     // An explicit `return`, matching the same shape in `pgwire`: two cfg'd
     // blocks in tail position depend on cfg-stripping to decide which one is
     // the tail expression, and saying so outright costs nothing.
     #[cfg(not(feature = "query_stats"))]
     {
-        return materialize_query_inner(query, alias, statement, database, tx).await;
+        return materialize_query_inner(query, alias, statement, own, database, tx).await;
     }
 
     // A wrapper rather than a timer threaded through the body, because the body
@@ -3886,7 +4274,7 @@ pub async fn materialize_query(
     #[cfg(feature = "query_stats")]
     {
         let started = std::time::Instant::now();
-        let result = materialize_query_inner(query, alias, statement, database, tx).await;
+        let result = materialize_query_inner(query, alias, statement, own, database, tx).await;
         // Only a relation that was actually built, which is the same rule the
         // `WITH` path follows: a materialisation that failed produced nothing
         // to have been slow *for*, and the statement carrying it is recorded as
@@ -3904,6 +4292,7 @@ async fn materialize_query_inner(
     query: &str,
     alias: &str,
     statement: &str,
+    own: bool,
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
@@ -3914,15 +4303,30 @@ async fn materialize_query_inner(
     // only. Without this the inner query reached the scan with `FROM (SELECT`
     // still in it and failed as "Table not found". Each level drops what it
     // built once its own relation is filled: the rows have been copied out.
-    let nested = Box::pin(materialize_derived(query, database, tx)).await?;
-    let result = match &nested {
-        Some(inner) => {
-            build_derived(&inner.rewritten, alias, statement, database, tx).await
+    // A `WITH` in it that read the row around it (`fill_keyed_relation`), its
+    // value written in by now: built first, as any other is. A recursion was
+    // read as a table ("relation 'tb' does not exist").
+    let with = hoist_nested_with(query);
+    let query = with.as_deref().unwrap_or(query);
+    if own {
+        crate::core::row::late_error::own(query);
+    }
+    let items = Box::pin(materialize(query, database, tx)).await?;
+    let query = items.as_ref().map_or(query, |items| items.rewritten.as_str());
+    if own {
+        crate::core::row::late_error::own(query);
+    }
+    let result = match Box::pin(materialize_derived(query, database, tx)).await {
+        Ok(Some(inner)) => {
+            let built = build_derived(&inner.rewritten, alias, statement, own, database, tx).await;
+            drop_temps(database, &inner.temps, tx).await;
+            built
         }
-        None => build_derived(query, alias, statement, database, tx).await,
+        Ok(None) => build_derived(query, alias, statement, own, database, tx).await,
+        Err(e) => Err(e),
     };
-    if let Some(inner) = &nested {
-        drop_temps(database, &inner.temps, tx).await;
+    if let Some(items) = &items {
+        drop_temps(database, &items.temps, tx).await;
     }
     result
 }
@@ -3991,7 +4395,7 @@ async fn count_rows_of(
 ) -> Result<(String, String), String> {
     let nested = Box::pin(materialize_derived(query, database, tx)).await?;
     let body = nested.as_ref().map_or(query, |inner| inner.rewritten.as_str());
-    let counted = crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await;
+    let counted = crate::core::rql::executor::run_query_rows_held(body, database, tx).await;
     // `x(a, b)`: the list is passed by, but not one longer than the columns.
     let labels = if names > 0 && counted.is_ok() { select_labels(body, database).await } else { None };
     if let Some(inner) = &nested {
@@ -4019,7 +4423,7 @@ async fn count_rows_of(
         .await
         .map_err(|e| crate::core::notice::within(&format!("could not materialise '{alias}'"), &e))?;
     let filled = crate::core::rql::executor::run_statement(
-        &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.len()),
+        &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.count()),
         database,
         tx,
     )
@@ -4031,15 +4435,44 @@ async fn count_rows_of(
     Ok((temp, rewritten))
 }
 
+/// The rows of `query`, a relation of `statement`: in their tables' order
+/// where the statement's own are read in parts and one of them may fail
+/// (`row::late_error`). `own`: they may end at one that fails, for whom this
+/// is watched.
+async fn rows_to_store(
+    query: &str,
+    statement: &str,
+    own: bool,
+    database: &Arc<Database>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<(HeldRows, Option<Vec<u32>>), String> {
+    let read = crate::core::rql::executor::run_query_rows_held(query, database, tx);
+    // (Of a query that asks no other: the rows of that one are used whole.)
+    if own
+        && crate::core::rql::distinct_on::word_positions(query, "SELECT").count() == 1
+        && crate::core::rql::executor::may_fail(query)
+    {
+        crate::core::row::late_error::own_rows();
+        return read.await;
+    }
+    if crate::core::row::late_error::watched() && crate::core::rql::executor::may_fail(statement) {
+        // (Apart: an error of the item's own ends the statement, not its rows.)
+        let read = crate::core::row::late_error::apart(read);
+        return Box::pin(crate::core::row::late_error::in_turn(read)).await;
+    }
+    read.await
+}
+
 /// [`materialize_query`] for a query that reads relations only.
 async fn build_derived(
     query: &str,
     alias: &str,
     statement: &str,
+    own: bool,
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
-    let (rows, scales) = crate::core::rql::executor::run_query_rows_scaled(query, database, tx)
+    let (rows, scales) = rows_to_store(query, statement, own, database, tx)
         .await
         .map_err(|e| {
             // A value's input error is PostgreSQL's own words, unwrapped:
@@ -4064,13 +4497,13 @@ async fn build_derived(
         )
     })?;
 
-    let temp = temp_name(alias, statement, 0);
+    let temp = named_by_order(temp_name(alias, statement, 0), query);
     let mut created = false;
     let built = build_relation(
         query,
         &temp,
         &labels,
-        &rows,
+        rows,
         scales.as_deref(),
         &format!("the subquery for '{}'", alias),
         database,
@@ -4089,8 +4522,8 @@ async fn build_derived(
     Ok(temp)
 }
 
-/// Rows per `INSERT` a `CREATE TABLE … AS` fills its table with: a statement
-/// per this many rows rather than one holding every row's text.
+/// Rows per `INSERT` such a relation is filled with: a statement per this many
+/// rows rather than one holding every row's text.
 const TABLE_AS_FILL_ROWS: usize = 512;
 
 /// `rows` in parts of at most that many, and fewer where they are wide: a
@@ -4114,8 +4547,8 @@ fn fill_parts(rows: &[crate::core::row::row::Row]) -> Vec<&[crate::core::row::ro
 /// `CREATE TABLE … AS` (`ctas`): runs the query once in `tx`, creates the
 /// table typed as a CTE's relation over the same query would be (the query's
 /// description, so a client reading the new table sees the types it was
-/// told), and fills it by `INSERT`s of its own. `Ok(Some(rows))` written, or
-/// `Ok(None)` for `WITH NO DATA`. The caller has checked the name is free.
+/// told), and fills it by `INSERT`s of its own, each of a piece of the rows.
+/// `Ok(Some(rows))` written, or `Ok(None)` for `WITH NO DATA`. The caller has checked the name is free.
 ///
 /// DDL is not transactional here: a fill that fails drops the table it
 /// created, so a failed statement leaves nothing behind, as in PostgreSQL.
@@ -4133,6 +4566,9 @@ pub(crate) async fn create_table_as(
     // PostgreSQL names them. It was "over anything but a SELECT or TABLE".
     let values_form = values_as_select(query);
     let query = values_form.as_deref().unwrap_or(query);
+    // `AS SELECT t COLLATE rdb_ci`: the column has it.
+    let given = crate::core::rql::collation_given::given_in_a_query(query)?;
+    let query = given.as_deref().unwrap_or(query);
     // `AS (SELECT …) UNION ALL (SELECT …)`, as the top level reads it.
     let unparenthesised = crate::core::sql_scan::plain_branch_parentheses(query);
     let query = unparenthesised.as_ref();
@@ -4186,30 +4622,67 @@ async fn build_table_as(
     if !query.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
         return Err("CREATE TABLE … AS over anything but a SELECT or TABLE is not supported; write it as a SELECT".to_string());
     }
+    let named = crate::core::rql::ctas::subquery_items_named(query);
+    let query = named.as_deref().unwrap_or(query);
     // The query's own error, as it would be on its own: not the subquery
     // runner's prefix.
-    let (rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_scaled(query, database, tx))
+    let (mut rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_held(query, database, tx))
         .await
         .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
-    let _held = crate::core::large_memory::held_by(&rows)?;
     let labels = result_labels(query, database)
         .await
         .ok_or_else(|| "CREATE TABLE … AS has a column this cannot name; alias it with AS".to_string())?;
     if statement.columns.len() > labels.len() {
         return Err("too many column names were specified".to_string());
     }
+    // A length or a precision that the query's text says a value has
+    // (`x::numeric(5,1)`), which its rows do not.
+    let told = crate::core::rql::ctas::TOLD.try_with(|told| (told.len() == labels.len()).then(|| told.clone())).ok().flatten();
+    let lengths = match told {
+        Some(told) => told,
+        None => Box::pin(crate::core::rql::wire_types::declared_lengths(database, &statement.query, tx, labels.len())).await,
+    };
     // The statement's list names the leading columns; the rest keep theirs.
-    let names: Vec<&str> = labels
+    // (A stand-in for a name's capitals is the query's alone, `case_marks`.)
+    let names: Vec<std::borrow::Cow<'_, str>> = labels
         .iter()
         .enumerate()
-        .map(|(index, label)| statement.columns.get(index).map_or(label.as_str(), String::as_str))
+        .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
+    let mut names: Vec<&str> = names.iter().map(|n| &**n).collect();
+    // `5::oid` is `oid`, which the engine names after its own type. A column's
+    // own name, and an alias, stand: `SELECT relname AS text`.
+    let items = select_list_of(query).map(|list| crate::core::rql::lexer_ct::split_definitions(without_set_quantifier(list))).unwrap_or_default();
+    let of_a_cast = |index: usize| {
+        items.len() == labels.len() && items.get(index).is_some_and(|item| {
+            let item = item.trim();
+            split_alias(item).1.is_none() && implicit_alias(item).is_none() && bare_column(item).is_none() && !item.ends_with(".*")
+        })
+    };
+    for (index, name) in names.iter_mut().enumerate().skip(statement.columns.len()) {
+        if matches!(*name, "int8" | "varchar" | "text")
+            && of_a_cast(index)
+            && let Some(own) = lengths.get(index).copied().flatten().and_then(|(oid, _)| crate::core::rql::wire_types::cast_name_of(oid))
+        {
+            *name = own;
+        }
+    }
+    // (A statement's own relation keeps the numbers.)
+    let table = statement.name.trim_start_matches('"');
+    let lasting = !table.starts_with(TEMP_TABLE_PREFIX) || table.starts_with(SESSION_TABLE_PREFIX);
+    if lasting {
+        for name in names.iter_mut().skip(statement.columns.len()) {
+            *name = unnumbered(*name);
+        }
+    }
+    let names = names;
     for (index, name) in names.iter().enumerate() {
         if names[..index].contains(name) {
             return Err(format!("column \"{name}\" specified more than once"));
         }
     }
-    if let Some(row) = rows.first() {
+    let telling = rows.telling(labels.len())?;
+    if let Some(row) = telling.first() {
         if row.columns.len() < labels.len() {
             return Err(format!(
                 "CREATE TABLE … AS: the query returned {} columns but names {}",
@@ -4220,7 +4693,7 @@ async fn build_table_as(
     }
     // Typed under the query's own labels, which is what the declared-type
     // lookups match against; the table then takes the statement's names.
-    let columns = relation_columns(query, &labels, &rows, scales.as_deref(), database)
+    let mut columns = relation_columns(query, &labels, &telling, scales.as_deref(), database)
         .await
         .map_err(|index| {
             format!(
@@ -4228,9 +4701,46 @@ async fn build_table_as(
                 names.get(index).copied().unwrap_or("?")
             )
         })?;
+    // A record is a value and no column's type.
+    for (name, column) in names.iter().zip(&columns) {
+        if let Some(rest) = column.sql_type.strip_prefix(crate::core::rql::records::TYPE_NAME) {
+            return Err(format!("column \"{name}\" has pseudo-type record{rest}"));
+        }
+    }
+    // (A name is a text to the engine, so a column of `regclass` with no value
+    // in it was made one of texts. One with values has the oids.)
+    let valueless: Vec<bool> =
+        (0..labels.len()).map(|k| !telling.iter().any(|row| row.columns.get(k).is_some_and(|c| c.column_type != DbType::NULL))).collect();
+    drop(telling);
+    for ((column, length), valueless) in columns.iter_mut().zip(lengths).zip(valueless) {
+        let named = |oid: i32| u32::try_from(oid).is_ok_and(|oid| crate::core::rql::type_modifier::reg_name(oid).is_some());
+        let told = length.and_then(|length| {
+            let numbers = valueless && column.sql_type == "TEXT" && named(length.0);
+            crate::core::rql::wire_types::with_length(if numbers { "BIGINT" } else { column.sql_type.as_str() }, length)
+        });
+        if let Some(sql_type) = told {
+            column.sql_type = sql_type;
+        } else if lasting && length.is_none() && column.sql_type.starts_with("NUMERIC(38,") {
+            // Computed (`n * 2`, `avg(n)`): the scale is that of the values
+            // there are, and would round those that are written later.
+            column.sql_type = "NUMERIC".to_string();
+        }
+    }
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
-    let mut own_types = named_types(query, &labels, database);
+    let mut own_types: Vec<Option<(String, bool)>> = match statement.types.len() == labels.len() {
+        // As the statement's own text says, its expressions' too.
+        true => statement
+            .types
+            .iter()
+            .map(|ty| {
+                let (name, array) = ty.as_ref()?;
+                let shown = crate::core::rql::user_types::display_name(name);
+                Some((if *array { format!("{shown}[]") } else { shown }, false))
+            })
+            .collect(),
+        false => named_types(query, &labels, database),
+    };
     // And a computed one (`max(m)`, `'ok'::mood`, a set operation's), as the
     // statement was read before its types were in their stored form.
     if let Some((_, of)) = statement.enum_columns.as_ref().filter(|(count, _)| *count == labels.len()) {
@@ -4252,7 +4762,8 @@ async fn build_table_as(
             None => format!("{} {}", quote_ident(name), column.sql_type),
         })
         .collect();
-    let mut create = format!("CREATE TABLE {} ({})", statement.name, definitions.join(", "));
+    let storage = if statement.storage.is_empty() { String::new() } else { format!(" {}", statement.storage) };
+    let mut create = format!("CREATE TABLE {} ({}){storage}", statement.name, definitions.join(", "));
     if own_types.iter().any(Option::is_some) {
         // The types' stored forms and constraints, as the front ends write
         // them into a `CREATE TABLE` that names one.
@@ -4269,10 +4780,34 @@ async fn build_table_as(
     }
     let column_list: Vec<String> = names.iter().map(|name| quote_ident(name)).collect();
     let column_list = column_list.join(", ");
+    let count = rows.count();
+    let head = format!("INSERT INTO {} ({column_list})", statement.name);
     let filled: Result<(), String> = async {
-        for chunk in fill_parts(&rows) {
+        use crate::core::rql::insert_lane::{Cell, Given, Later};
+        // The first rows go by the statement (`insert_lane`).
+        let mut direct = Later::new(None);
+        loop {
+            let chunk = rows.next_piece()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let whole = chunk.iter().all(|row| row.columns.len() >= columns.len());
+            if whole && let Some(lane) = direct.get(columns.len(), database, tx).await {
+                let given = |lane: &crate::core::rql::insert_lane::Lane, row: usize, at: usize| {
+                    let (cell, column) = (&chunk[row].columns[at], &columns[at]);
+                    let scale = column.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+                    let held = Cell { ty: cell_type(column, cell), bytes: cell.data.into_slice(), scale, zoned: None };
+                    match lane.stored(at, &held) {
+                        Some(stored) => Ok(stored),
+                        None => cell_literal(column, cell).map(|text| Given::Literal(text.into())).ok_or_else(String::new),
+                    }
+                };
+                if lane.write(chunk.len(), &given, database, 0, tx).await? {
+                    continue;
+                }
+            }
             let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
-            for row in chunk {
+            for row in &chunk {
                 let mut parts: Vec<String> = Vec::with_capacity(names.len());
                 for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
                     parts.push(cell_literal(column, cell).ok_or_else(|| {
@@ -4286,11 +4821,12 @@ async fn build_table_as(
                 tuples.push(format!("({})", parts.join(", ")));
             }
             crate::core::rql::executor::run_statement(
-                &format!("INSERT INTO {} ({}) VALUES {}", statement.name, column_list, tuples.join(", ")),
+                &format!("{head} VALUES {}", tuples.join(", ")),
                 database,
                 tx,
             )
             .await?;
+            direct.after(&head);
         }
         Ok(())
     }
@@ -4299,7 +4835,7 @@ async fn build_table_as(
         let _ = crate::core::rql::executor::run_statement(&format!("DROP TABLE {}", statement.name), database, tx).await;
         return Err(e);
     }
-    Ok(Some(rows.len() as u64))
+    Ok(Some(count))
 }
 
 /// Drops the temporary tables a statement materialised. Best effort: a failure
@@ -4653,6 +5189,19 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_filled_in_an_order_is_named_so() {
+        let series = temp_name("g", "SELECT g FROM generate_series(1, 3) g", 100) + IN_ORDER;
+        assert!(keeps_order(&series));
+        let marked = |query: &str| keeps_order(&named_by_order(temp_name("q", query, 0), query));
+        assert!(marked("SELECT a FROM t ORDER BY a"));
+        assert!(marked(&format!("SELECT g * 2 AS x FROM {series} g WHERE g > 3")));
+        assert!(!marked("SELECT a FROM t"));
+        assert!(!marked("SELECT row_number() OVER (ORDER BY a) AS n FROM t"));
+        assert!(!marked(&format!("SELECT t.a FROM t JOIN {series} g ON g.g = t.a")));
+        assert!(!keeps_order("orders__in_order"));
+    }
+
+    #[test]
     fn a_with_clause_after_the_insert_target_is_moved_to_the_front() {
         assert_eq!(
             hoist_insert_with(
@@ -4684,6 +5233,10 @@ mod tests {
         );
         assert!(hoist_insert_with("CREATE TABLE c AS SELECT n FROM d").is_none());
         assert!(hoist_insert_with("CREATE TABLE c (n INT)").is_none());
+        assert!(
+            hoist_insert_with("CREATE TABLE c AS WITH m AS (MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE RETURNING t.a) SELECT a FROM m")
+                .is_none()
+        );
     }
 
     #[test]
@@ -4727,6 +5280,99 @@ mod tests {
     }
 }
 
+/// Makes `temp` of the next rows of `filling`, `most` at most, and gives how
+/// many they were. The table is held in memory, so what it takes is asked
+/// for, and charged to the statement until it is dropped.
+async fn fill_with(
+    filling: &mut crate::core::rql::table_functions::Filling,
+    most: u64,
+    temp: &str,
+    alias: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<u64, String> {
+    /// A stored row of one short value, its version and its place. Measured.
+    const ROW_BYTES: u64 = 144;
+    let names: Vec<String> = filling.columns.iter().map(|(name, _, _)| crate::core::rql::ctas::quote_ident(name)).collect();
+    let definitions: Vec<String> = names.iter().zip(&filling.columns).map(|(name, column)| format!("{name} {}", column.2)).collect();
+    create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
+        .await
+        .map_err(|e| crate::core::notice::within(&format!("could not materialise '{alias}'"), &e))?;
+    temps.push(temp.to_string());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let (mut given, mut bytes) = (0u64, 0u64);
+    let head = format!("INSERT INTO {temp} ({})", names.join(", "));
+    // The first rows go by the statement (`insert_lane`).
+    let mut direct = crate::core::rql::insert_lane::Later::new(None);
+    while given < most {
+        crate::core::cancel::go_on()?;
+        let chunk = filling.next_rows(TABLE_AS_FILL_ROWS.min((most - given) as usize))?;
+        if chunk.is_empty() {
+            break;
+        }
+        given += chunk.len() as u64;
+        bytes += chunk.iter().map(|row| ROW_BYTES + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum::<u64>();
+        room.hold(bytes)?;
+        if chunk.iter().all(|row| row.len() == names.len())
+            && let Some(lane) = direct.get(names.len(), database, tx).await
+        {
+            let value = |_: &crate::core::rql::insert_lane::Lane, row: usize, at: usize| {
+                Ok::<_, String>(crate::core::rql::insert_lane::Given::Literal(chunk[row][at].as_str().into()))
+            };
+            if lane
+                .write(chunk.len(), &value, database, 0, tx)
+                .await
+                .map_err(|e| crate::core::notice::within(&format!("could not fill '{alias}'"), &e))?
+            {
+                continue;
+            }
+        }
+        let tuples: Vec<String> = chunk.iter().map(|row| format!("({})", row.join(", "))).collect();
+        crate::core::rql::executor::run_statement(
+            &format!("{head} VALUES {}", tuples.join(", ")),
+            database,
+            tx,
+        )
+        .await
+        .map_err(|e| crate::core::notice::within(&format!("could not fill '{alias}'"), &e))?;
+        direct.after(&head);
+    }
+    crate::core::cancel::temporary_holds(temp, room);
+    Ok(given)
+}
+
+/// The aggregates of `parts` over the rows of `filling`, a part of them in
+/// memory at a time: what is left of the statement reads the parts' own.
+async fn aggregated_in_parts(
+    item: &crate::core::rql::table_functions::Item,
+    filling: &mut crate::core::rql::table_functions::Filling,
+    parts: crate::core::rql::long_series::Parts,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<String, String> {
+    let partial = temp_name("parts", &parts.query, 0);
+    create_temporary(&format!("CREATE TABLE {partial} ({})", parts.definitions), database, tx)
+        .await
+        .map_err(|e| crate::core::notice::within(&format!("could not materialise '{}'", item.alias), &e))?;
+    temps.push(partial.clone());
+    loop {
+        let part = temp_name("part", &parts.query, 1) + IN_ORDER;
+        let given = fill_with(filling, crate::core::rql::long_series::part_rows(), &part, &item.alias, database, temps, tx).await?;
+        if given > 0 {
+            let query = with_relation_at(&parts.query, parts.item.start, parts.item.end, &part, &item.alias);
+            crate::core::rql::executor::run_statement(&format!("INSERT INTO {partial} {query}"), database, tx).await?;
+        }
+        temps.retain(|t| *t != part);
+        drop_temps(database, std::slice::from_ref(&part), tx).await;
+        if given == 0 {
+            break;
+        }
+    }
+    Ok(format!("{} FROM {partial}", parts.whole))
+}
+
 /// Materialises every derived table — `FROM (SELECT …) alias` — into a
 /// temporary table and points the statement at it.
 ///
@@ -4753,6 +5399,24 @@ pub async fn materialize_derived(
     }
 }
 
+/// `sql` with each join of a case-insensitive column and one compared by its
+/// bytes on the keys of both, as the top level has its own
+/// (`pgwire::joined_operands`): a derived table, a `WITH` item and a
+/// subquery's body do not pass there.
+pub(crate) fn joined_on_keys(sql: &str, database: &Arc<Database>) -> Option<String> {
+    use crate::core::rql::collation;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"join") {
+        return None;
+    }
+    let reads_one = crate::core::rql::row_version::relations_named(sql)
+        .iter()
+        .any(|name| database.schema_view(name).is_some_and(|v| collation::any(&v.schema().fields)));
+    if !reads_one {
+        return None;
+    }
+    crate::pgwire::joined_operands(database, sql)
+}
+
 async fn materialize_derived_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -4761,6 +5425,7 @@ async fn materialize_derived_inner(
 ) -> Result<Option<Materialized>, String> {
     let mut current = sql.to_string();
     let mut found_any = false;
+    let own = crate::core::row::late_error::take_own(sql);
 
     // A correlated scalar subquery, as the `LATERAL` join it means
     // (`rql::correlated`), materialised with the other `LATERAL` items below.
@@ -4771,6 +5436,12 @@ async fn materialize_derived_inner(
     // every row, without an error.
     if let Some(rewritten) = crate::core::rql::correlated::rewrite_select(&current) {
         current = rewritten?;
+        found_any = true;
+    }
+
+    // The branches of a set operation, each through all of this alone.
+    if let Some(rewritten) = crate::core::rql::set_branches::materialize(&current, database, temps, tx).await? {
+        current = rewritten;
         found_any = true;
     }
 
@@ -4843,8 +5514,8 @@ async fn materialize_derived_inner(
                 None => break,
             }
         }
-        let computed = match crate::core::rql::table_functions::compute_in(&item, database).await {
-            Ok(computed) => computed,
+        let mut filling = match crate::core::rql::table_functions::filling(&item, database).await {
+            Ok(filling) => filling,
             // A function over an earlier item's column is a `LATERAL` item,
             // with or without the word.
             Err(e) if crate::core::rql::lateral::is_outer_reference_refusal(&e) => {
@@ -4853,31 +5524,18 @@ async fn materialize_derived_inner(
             }
             Err(e) => return Err(e),
         };
-        let temp = temp_name(&item.alias, &current, 100 + index);
-        let definitions: Vec<String> = computed
-            .columns
-            .iter()
-            .map(|(name, _, sql_type)| format!("{} {}", crate::core::rql::ctas::quote_ident(name), sql_type))
-            .collect();
-        create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
-            .await
-            .map_err(|e| crate::core::notice::within(&format!("could not materialise '{}'", item.alias), &e))?;
-        temps.push(temp.clone());
-        let mut stored = crate::core::large_memory::Growth::in_engine();
-        stored.reach(computed.rows.iter().map(|row| 64 + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum())?;
-        crate::core::cancel::temporary_holds(&temp, stored);
-        let names: Vec<String> =
-            computed.columns.iter().map(|(name, _, _)| crate::core::rql::ctas::quote_ident(name)).collect();
-        for chunk in computed.rows.chunks(TABLE_AS_FILL_ROWS) {
-            let tuples: Vec<String> = chunk.iter().map(|row| format!("({})", row.join(", "))).collect();
-            crate::core::rql::executor::run_statement(
-                &format!("INSERT INTO {} ({}) VALUES {}", temp, names.join(", "), tuples.join(", ")),
-                database,
-                tx,
-            )
-            .await
-            .map_err(|e| crate::core::notice::within(&format!("could not fill '{}'", item.alias), &e))?;
+        if let Some(most) = crate::core::rql::long_series::most_rows(&current, &item) {
+            filling.stop_after(most);
         }
+        // A long series under aggregates: a part of it at a time.
+        if filling.is_longer_than(crate::core::rql::long_series::part_rows()).unwrap_or(false)
+            && let Some(parts) = crate::core::rql::long_series::parts(&current, &item, database).await
+        {
+            current = aggregated_in_parts(&item, &mut filling, parts, database, temps, tx).await?;
+            continue;
+        }
+        let temp = temp_name(&item.alias, &current, 100 + index) + IN_ORDER;
+        fill_with(&mut filling, u64::MAX, &temp, &item.alias, database, temps, tx).await?;
         current = with_relation_at(&current, item.start, item.end, &temp, &item.alias);
     }
 
@@ -4907,6 +5565,10 @@ async fn materialize_derived_inner(
             Some(narrowed) => narrowed,
             None => inner,
         };
+        // A column nothing reads is not worked out, nor a row past a `LIMIT`.
+        let reader = with_relation_at(&current, start, end, "__rdb_item", &alias);
+        let inner = crate::core::rql::unread_columns::pruned(&inner, "__rdb_item", None, &[], &reader, database).unwrap_or(inner);
+        let inner = crate::core::rql::unread_columns::limited(&inner, "__rdb_item", &reader).unwrap_or(inner);
         // A copy of whole rows carries the hidden columns read by name.
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
@@ -4919,7 +5581,13 @@ async fn materialize_derived_inner(
             current = rewritten;
             continue;
         }
-        let temp = materialize_query(&inner, &alias, &current, database, tx).await?;
+        // (An error at a row of it may wait until those before are read.)
+        let temp = if own && reads_one_by_one(&with_relation_at(&current, start, end, "__rdb_item", &alias)) {
+            let item = materialize_item(&inner, &alias, &current, true, database, tx);
+            Box::pin(crate::core::row::late_error::stored(&inner, item)).await?
+        } else {
+            materialize_query(&inner, &alias, &current, database, tx).await?
+        };
         temps.push(temp.clone());
         current = with_relation_at(&current, start, end, &temp, &alias);
         let _ = index;
@@ -4928,18 +5596,29 @@ async fn materialize_derived_inner(
     // `LATERAL` items last: each reads the items before it, which are
     // relations by now, and its keys join to them (`lateral`). Its body sits
     // in parentheses after `LATERAL`, where neither pass above looks.
-    if let Some(rewritten) = crate::core::rql::lateral::materialize(&current, database, temps, tx).await? {
+    if let Some(rewritten) = crate::core::rql::lateral::materialize_any(&current, database, temps, tx).await? {
         current = rewritten;
         found_any = true;
     }
 
-    if !found_any {
-        return Ok(None);
-    }
     // `JOIN … USING` with what was a derived table whose columns its text did
     // not tell (a `*`, a function's): it is a relation now (`join_using`).
-    if let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
+    if found_any && let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
         current = rewritten.map_err(|(_, message)| message)?;
+    }
+    if let Some(rewritten) = joined_on_keys(&current, database) {
+        found_any = true;
+        match Box::pin(materialize_derived(&rewritten, database, tx)).await? {
+            Some(inner) => {
+                temps.extend(inner.temps);
+                current = inner.rewritten;
+            }
+            None => current = rewritten,
+        }
+    }
+
+    if !found_any {
+        return Ok(None);
     }
     // A window whose keys are computed (`OVER (ORDER BY x / 3)`) over what
     // was a derived table or a function until now: its columns are known, so
@@ -5094,6 +5773,33 @@ mod derived_tests {
     use super::*;
 
     #[test]
+    fn a_definition_is_read_one_by_one_through_others() {
+        let read = |sql: &str| {
+            let (defs, rest) = split_with(sql).unwrap().unwrap();
+            read_one_by_one(&defs, 0, &rest)
+        };
+        assert!(read("WITH l AS (SELECT 1 / v AS q FROM t) SELECT * FROM l WHERE q > 2"));
+        assert!(read("WITH l AS (SELECT 1 / v AS q FROM t), m AS (SELECT q + 1 AS r FROM l) SELECT r FROM m"));
+        for whole in [
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT sum(q) FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT corr(q, q) FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT json_arrayagg(q) FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT q FROM l ORDER BY q",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT q FROM l LIMIT 2",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT DISTINCT q FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT u.id FROM u LEFT JOIN l ON l.q = u.id",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT l.q FROM l, u",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT id FROM u WHERE id NOT IN (SELECT q FROM l)",
+            "WITH l AS (SELECT 1 / v AS q FROM t) SELECT q FROM l UNION ALL SELECT q FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t), m AS (SELECT q AS r FROM l) SELECT count(*) FROM m",
+            "WITH l AS (SELECT 1 / v AS q FROM t), m AS (SELECT q AS r FROM l) SELECT q FROM l",
+            "WITH l AS (SELECT 1 / v AS q FROM t), w AS (INSERT INTO u VALUES (1) RETURNING id) SELECT q FROM l",
+        ] {
+            assert!(!read(whole), "{whole}");
+        }
+    }
+
+    #[test]
     fn a_nested_with_moves_to_the_statements_own() {
         let h = |sql: &str| hoist_nested_with(sql);
         assert_eq!(
@@ -5136,6 +5842,17 @@ mod derived_tests {
     fn the_as_spelling_is_accepted() {
         let (_, _, _, alias) = next_derived_table("SELECT * FROM (SELECT 1) AS r").expect("found");
         assert_eq!(alias, "r");
+        // A name in quotes ends with them.
+        for (list, name, left) in [
+            ("(SELECT 1 AS a) AS \"v\", t", "v", ", t"),
+            ("(SELECT 1 AS a)  as   \"v\"(b), t", "v", "(b), t"),
+            ("(SELECT 1 AS a) \"v\") x", "v", ") x"),
+            ("(SELECT 1 AS a) AS \"My, v\" JOIN t", "\"My, v\"", " JOIN t"),
+        ] {
+            let sql = format!("SELECT * FROM {list}");
+            let (_, end, _, alias) = next_derived_table(&sql).expect("found");
+            assert_eq!((alias.as_str(), &sql[end..]), (name, left), "{list}");
+        }
     }
 
     /// Breaks when the alias is read up to the next space: the comma after it
@@ -5266,6 +5983,30 @@ mod derived_tests {
         );
         assert_eq!((defs[1].body.as_str(), rest.as_str()), ("SELECT 2, 3", "SELECT 6"));
         assert!(split_with(r#"WITH "" AS (SELECT 1) SELECT 1"#).is_err());
+    }
+
+    /// What no part that runs reads.
+    #[test]
+    fn the_items_nothing_reads() {
+        let unread = |sql: &str| {
+            let (defs, rest) = split_with(sql).expect("split").expect("a WITH");
+            unread_items(&defs, &rest)
+        };
+        assert_eq!(unread("WITH a AS (SELECT 1) SELECT 2"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT 2"), [0, 1]);
+        assert_eq!(unread("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT 7"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1), w AS (DELETE FROM t RETURNING id) SELECT 2"), [0]);
+        assert_eq!(unread("WITH a AS (SELECT 1 AS id), b AS (SELECT 2) INSERT INTO b SELECT id FROM t"), [0, 1]);
+        for read in [
+            "WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b",
+            "WITH a AS (SELECT 1 AS id), w AS (DELETE FROM t USING a WHERE t.id = a.id) SELECT 2",
+            "WITH a AS (SELECT 1 AS id) SELECT (SELECT max(id) FROM A)",
+            "WITH a AS (SELECT 1 AS id) SELECT * FROM t, a",
+            "WITH a AS (SELECT 1 AS id) TABLE a",
+            "WITH a AS (SELECT 1 AS id) UPDATE t SET v = 1 FROM a WHERE t.id = a.id",
+        ] {
+            assert!(unread(read).is_empty(), "{read}");
+        }
     }
 
     /// A client's items go by bare names, but where the name is not a

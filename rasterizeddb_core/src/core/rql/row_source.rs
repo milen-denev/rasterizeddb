@@ -424,8 +424,11 @@ impl RowSource {
             RowSource::Partitioned(fan) => fan,
         };
         let ordered = order_by.is_some();
+        let whole = !ordered && limit.is_none();
+        // One partition after another, none after a row that failed.
+        let in_turn = !ordered && crate::core::row::late_error::scans();
         let enough = |got: &[(Vec<u8>, bool)]| {
-            !ordered
+            in_turn && crate::core::row::late_error::met() || !ordered
                 && limit.is_some_and(|k| {
                     got.iter().map(|(b, _)| crate::core::row::row::count_serialized_rows(b)).sum::<u64>() >= k
                 })
@@ -436,7 +439,7 @@ impl RowSource {
         let parts = Box::pin(fan.each(enough, |part, visibility, cache| {
                 let (qf, rf, order_by) = (query_row_fetch.clone(), requested_row_fetch.clone(), order_by.clone());
                 async move {
-                    part.query_row_bytes_reporting_with_visibility(
+                    let read = part.query_row_bytes_reporting_with_visibility(
                         where_clause,
                         schema_fields,
                         qf,
@@ -446,7 +449,13 @@ impl RowSource {
                         visibility,
                         cache,
                     )
-                    .await
+                    .await;
+                    match read {
+                        // Sent as they are read: the last rows of each too,
+                        // which of many partitions are a table's worth.
+                        Ok((rows, over)) if whole => Ok((crate::core::row::row_stream::offer_rest(rows).await, over)),
+                        read => read,
+                    }
                 }
             }))
             .await?;
@@ -474,6 +483,10 @@ impl RowSource {
             // Each partition stopped at `k`; the concatenation may hold more.
             let rest = crate::core::row::row::skip_serialized_rows(&out, k)?.len();
             out.truncate(out.len() - rest);
+            // A row past the limit failed: the statement never comes to it.
+            if in_turn && crate::core::row::late_error::met() && crate::core::row::row::count_serialized_rows(&out) >= k {
+                crate::core::row::late_error::forget();
+            }
         }
         Ok((out, overfetched))
     }
@@ -601,6 +614,7 @@ impl FanOut {
         let width = if hook.is_some() { 1 } else { FANOUT_IN_FLIGHT };
         #[cfg(not(test))]
         let width = FANOUT_IN_FLIGHT;
+        let width = if crate::core::row::late_error::scans() { 1 } else { width };
         for (group, chunk) in self.parts.chunks(width).enumerate() {
             if enough(&out) {
                 break;
@@ -661,7 +675,7 @@ impl FanOut {
 
 /// One partition's share of a partitioned `UPDATE` or `DELETE`: how many rows
 /// it changed, and their pre-images when the statement collects them.
-pub(crate) type PartWrite = io::Result<(u64, Vec<Row>)>;
+pub(crate) type PartWrite = io::Result<(u64, crate::core::row::written_rows::WrittenRows)>;
 
 /// A partitioned `UPDATE` or `DELETE` (§9): `write` runs on every routed,
 /// materialized partition, and the counts sum. `collect`, when given,
@@ -698,7 +712,7 @@ pub(crate) async fn write_partitions_as_of<F, Fut>(
     where_clause: &str,
     tx: TxId,
     statement: Option<Visibility>,
-    mut collect: Option<&mut Vec<Row>>,
+    mut collect: Option<&mut crate::core::row::written_rows::WrittenRows>,
     lone_is_last: bool,
     mut write: F,
 ) -> io::Result<u64>
@@ -729,7 +743,7 @@ where
         let (n, rows) = write(part, None, collecting).await?;
         drop(ahead);
         if let Some(c) = collect.as_deref_mut() {
-            c.extend(rows);
+            c.append(rows);
         }
         return Ok(n);
     }
@@ -743,7 +757,7 @@ where
             Ok((n, rows)) => {
                 applied = applied.saturating_add(n);
                 if let Some(c) = collect.as_deref_mut() {
-                    c.extend(rows);
+                    c.append(rows);
                 }
             }
             Err(e) if applied > 0 => return Err(without_retry_marker(e)),
@@ -888,6 +902,10 @@ mod join_tests;
 #[cfg(test)]
 #[path = "row_source_joined_write_tests.rs"]
 mod joined_write_tests;
+
+#[cfg(test)]
+#[path = "row_source_write_runs_tests.rs"]
+mod write_runs_tests;
 
 #[cfg(test)]
 #[path = "correlated_write_exists_tests.rs"]

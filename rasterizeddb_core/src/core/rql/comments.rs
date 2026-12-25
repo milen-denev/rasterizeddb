@@ -42,6 +42,10 @@ pub enum Target {
     /// A table, view, materialized view or foreign table.
     Relation(String),
     Column { table: String, column: String },
+    /// The collation of a client's own a column was given, kept as the
+    /// "comment" on it (`rql::collations`): no comment, and listed as none.
+    /// A server that knows no such kind passes over it.
+    Collated { table: String, column: String },
     Index { table: String, name: String },
     Sequence(String),
     Constraint { table: String, name: String },
@@ -71,6 +75,8 @@ pub struct Comment {
 pub struct Stored {
     pub target: Target,
     pub body: String,
+    /// Where a column of a view is, from 1: a table's says so itself.
+    pub at: Option<i64>,
 }
 
 impl Target {
@@ -81,6 +87,7 @@ impl Target {
         match self {
             Target::Relation(name) => (name.clone(), None),
             Target::Column { table, column } => (table.clone(), Some(column.clone())),
+            Target::Collated { table, column } => on("collation", table, column),
             Target::Index { table, name } => on("index", table, name),
             Target::Sequence(name) => plain("sequence", name),
             Target::Constraint { table, name } => on("constraint", table, name),
@@ -108,6 +115,7 @@ impl Target {
         let (kind, parent) = marked.split_once(KIND_MARK).unwrap_or((marked, ""));
         let (parent, name) = (parent.to_string(), col?);
         Some(match kind {
+            "collation" => Target::Collated { table: parent, column: name },
             "index" => Target::Index { table: parent, name },
             "sequence" => Target::Sequence(name),
             "constraint" => Target::Constraint { table: parent, name },
@@ -137,7 +145,9 @@ impl Target {
     fn oids(&self) -> (i64, i64) {
         use crate::core::rql::catalog_model::{self as model, oid_of};
         match self {
-            Target::Relation(name) | Target::Sequence(name) | Target::Column { table: name, .. } => (oid_of(name), 1259),
+            Target::Relation(name) | Target::Sequence(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => {
+                (oid_of(name), 1259)
+            }
             Target::Index { table, name } => (model::index_oid(table, name), 1259),
             Target::Constraint { table, name } => (model::constraint_oid(table, name), 2606),
             Target::DomainConstraint { domain, name } => (model::domain_constraint_oid(domain, name), 2606),
@@ -461,6 +471,8 @@ struct Objects {
     /// Every table and view but those dropped, as a set and in order: a
     /// stored name is found in the set, one a client wrote may differ by case.
     relations: Option<(std::collections::HashSet<String>, Vec<String>)>,
+    /// The columns of each view, once `relations` is read.
+    views: std::collections::HashMap<String, Vec<String>>,
     indexes: Option<Vec<(String, String)>>,
     sequences: Option<Vec<String>>,
     /// Each routine's name and argument types.
@@ -509,21 +521,30 @@ impl Objects {
             .clone()
     }
 
-    /// The stored name of a table or view `name` spells, and its columns
-    /// (`None` for a view, whose columns are not checked). The views are read
-    /// from their catalogue: the names a process keeps are read late.
+    /// The stored name of a table or view `name` spells, and its columns.
+    /// The views are read from their catalogue: the names a process keeps are
+    /// read late.
     async fn relation(
         &mut self,
         database: &Arc<Database>,
         name: &str,
         tx: Option<TxId>,
     ) -> Result<(String, Option<Vec<String>>), (&'static str, String)> {
+        if database.views.temporary.holds(name) {
+            let view = crate::core::rql::views::lookup(database, name, tx).await.map_err(unread)?;
+            if let Some(view) = view {
+                return Ok((view.name, Some(view.columns)));
+            }
+        }
         if self.relations.is_none() {
             let gone = self.gone(database, tx);
             let mut names: Vec<String> =
                 database.relation_names().into_iter().filter(|t| !gone.iter().any(|g| g.eq_ignore_ascii_case(t))).collect();
             let views = Box::pin(crate::core::rql::views::load(database, None, tx)).await.map_err(unread)?;
-            names.extend(views.into_iter().map(|v| v.name));
+            for view in views {
+                names.push(view.name.clone());
+                self.views.insert(view.name, view.columns);
+            }
             self.relations = Some((names.iter().cloned().collect(), names));
         }
         let found = self
@@ -541,6 +562,7 @@ impl Objects {
                 .map(|f| f.name.clone())
                 .collect()
         });
+        let columns = columns.or_else(|| self.views.get(&found).cloned());
         Ok((found, columns))
     }
 
@@ -554,7 +576,7 @@ impl Objects {
         let missing_relation = |name: &str| ("42P01", format!("relation \"{}\" does not exist", shown_spaces(name)));
         Ok(match target {
             Target::Relation(name) => Target::Relation(self.relation(database, name, tx).await?.0),
-            Target::Column { table, column } => {
+            Target::Column { table, column } | Target::Collated { table, column } => {
                 let (table, columns) = self.relation(database, table, tx).await?;
                 let column = match &columns {
                     Some(columns) => pick(columns, column).ok_or_else(|| {
@@ -562,7 +584,10 @@ impl Objects {
                     })?,
                     None => column.clone(),
                 };
-                Target::Column { table, column }
+                match target {
+                    Target::Collated { .. } => Target::Collated { table, column },
+                    _ => Target::Column { table, column },
+                }
             }
             Target::Index { table, name } => {
                 if self.indexes.is_none() {
@@ -750,7 +775,7 @@ fn database_exists(database: &Arc<Database>, name: &str) -> bool {
 async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Option<(&'static str, String)> {
     use crate::core::rql::privileges;
     use crate::core::sql_scan::shown_spaces;
-    let viewer = crate::core::cancel::viewer()?;
+    let viewer = crate::core::cancel::reader()?;
     if viewer.superuser {
         return None;
     }
@@ -761,7 +786,7 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     };
     let of = |key: &str, what: String| (!privileges::owns(&rows, me, key)).then(|| ("42501", format!("must be owner of {what}")));
     match target {
-        Target::Relation(t) | Target::Column { table: t, .. } => of(t, format!("table {}", shown_spaces(t))),
+        Target::Relation(t) | Target::Column { table: t, .. } | Target::Collated { table: t, .. } => of(t, format!("table {}", shown_spaces(t))),
         Target::Index { table, name } => of(table, format!("index {}", shown_spaces(name))),
         Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => {
             of(table, format!("table {}", shown_spaces(table)))
@@ -797,6 +822,52 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     }
 }
 
+/// The refusal of `sql`, a `COMMENT ON` the relation `name` (as `comment` has
+/// it), that calls it another kind of relation than it is.
+pub(crate) async fn of_another_kind(database: &Arc<Database>, sql: &str, comment: &Comment, tx: Option<TxId>) -> Option<(&'static str, String)> {
+    use crate::core::rql::{sequence_catalog, views};
+    let Target::Relation(name) = &comment.target else { return None };
+    let mut words = Words { text: sql.trim_start(), at: 0 };
+    if !words.keywords(&["COMMENT", "ON"]) {
+        return None;
+    }
+    let kinds: [(&[&str], &str); 4] =
+        [(&["TABLE"], "table"), (&["VIEW"], "view"), (&["MATERIALIZED", "VIEW"], "materialized view"), (&["FOREIGN", "TABLE"], "foreign table")];
+    let (_, said) = kinds.into_iter().find(|(kind, _)| words.keywords(kind))?;
+    let is = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) if view.kind == views::ViewKind::View => "view",
+        Ok(Some(_)) => "materialized view",
+        _ if database.has_table(name) => "table",
+        _ if sequence_catalog::exists(database, name, tx).await => "sequence",
+        _ => return None,
+    };
+    (said != is).then(|| ("42809", format!("\"{}\" is not a {said}", crate::core::sql_scan::shown_spaces(name))))
+}
+
+/// Puts `comment` on the session's temporary table it names, by its real
+/// name: in memory, as a temporary view's is.
+pub(crate) fn of_a_temporary_table(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
+    use crate::core::sql_scan::shown_spaces;
+    let (table, column) = match &comment.target {
+        Target::Relation(name) => (name, None),
+        Target::Column { table, column } => (table, Some(column)),
+        _ => return Ok(()),
+    };
+    let missing = || ("42P01", format!("relation \"{}\" does not exist", shown_spaces(table)));
+    let schema = database.schema_view(table).ok_or_else(missing)?;
+    let column = match column {
+        None => None,
+        Some(column) => {
+            let fields = crate::core::rql::nullable::visible_fields(&schema.schema().fields);
+            let names: Vec<String> = fields.into_iter().map(|f| f.name).collect();
+            Some(pick(&names, column).ok_or_else(|| {
+                ("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown_spaces(column), shown_spaces(table)))
+            })?)
+        }
+    };
+    database.views.temporary.comment_table(database, table, column.as_deref(), comment.body.as_deref(), tx).map_err(|e| ("40001", e))
+}
+
 /// Stores `comment` (or deletes it, for `IS NULL`). `Err` carries a SQLSTATE
 /// and a message: 42P01 for a relation that is not there, 42703 for a
 /// column, 42704 for a constraint, trigger, policy, type or role, 42883 for
@@ -807,11 +878,20 @@ pub async fn store(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>
         return Err(refusal);
     }
     let internal = |e: String| ("XX000", e);
+    // A temporary view's is written nowhere.
+    let of_a_view = match &target {
+        Target::Relation(name) => Some((name, None)),
+        Target::Column { table, column } => Some((table, Some(column.as_str()))),
+        _ => None,
+    };
+    if let Some((name, column)) = of_a_view.filter(|(name, _)| database.views.temporary.holds(name)) {
+        return database.views.temporary.comment(database, name, column, comment.body.as_deref(), tx).map_err(|e| ("40001", e));
+    }
     if !database.has_table(COMMENT_TABLE) {
         if comment.body.is_none() {
             return Ok(());
         }
-        run(database, COMMENT_TABLE_DDL, None).await.map_err(internal)?;
+        crate::core::rql::user_types::there_now(database, COMMENT_TABLE, run(database, COMMENT_TABLE_DDL, None).await).map_err(internal)?;
     }
     delete_row(database, &target, tx).await.map_err(internal)?;
     if let Some(body) = &comment.body {
@@ -845,28 +925,91 @@ fn row_id(tbl: &str, col: Option<&str>) -> String {
 
 /// Every stored comment, its object there or not.
 async fn all(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Stored> {
+    try_all(database, tx).await.unwrap_or_default()
+}
+
+async fn try_all(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Stored>, String> {
     if !database.has_table(COMMENT_TABLE) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(response) = run(database, &format!("SELECT tbl, col, body FROM {COMMENT_TABLE}"), tx).await else {
-        return Vec::new();
-    };
+    let response = run(database, &format!("SELECT tbl, col, body FROM {COMMENT_TABLE}"), tx).await?;
     if response.first() != Some(&2) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else {
-        return Vec::new();
-    };
-    rows.into_iter()
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
+    let stored = rows
+        .into_iter()
         .filter_map(|row| {
             let text = |i: usize| {
                 row.columns.get(i).and_then(|c| {
                     (c.column_type != crate::core::db_type::DbType::NULL).then(|| String::from_utf8_lossy(c.data.into_slice()).into_owned())
                 })
             };
-            Some(Stored { target: Target::from_key(text(0)?, text(1))?, body: text(2)? })
+            Some(Stored { target: Target::from_key(text(0)?, text(1))?, body: text(2)?, at: None })
         })
-        .collect()
+        .collect();
+    Ok(stored)
+}
+
+/// The columns given a collation of a client's own that `tx` sees: table,
+/// column, collation.
+pub(crate) fn collated(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Result<Vec<(String, String, String)>, String>> {
+    Box::pin(async move {
+        let mut objects = Objects::default();
+        let mut out = Vec::new();
+        for stored in try_all(database, tx).await? {
+            let Target::Collated { table, column } = &stored.target else { continue };
+            if !is_gone(&stored.target, &objects.resolve(database, &stored.target, tx).await) {
+                out.push((table.clone(), column.clone(), stored.body));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Keeps `collation` as the one `column` of `table` was given, or that it has
+/// none of a client's own any more.
+pub(crate) fn note_collation<'a>(
+    database: &'a Arc<Database>,
+    table: &'a str,
+    column: &'a str,
+    collation: Option<&'a str>,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        if !database.has_table(COMMENT_TABLE) {
+            if collation.is_none() {
+                return Ok(());
+            }
+            crate::core::rql::user_types::there_now(database, COMMENT_TABLE, run(database, COMMENT_TABLE_DDL, None).await)?;
+        }
+        let named = Target::Collated { table: table.to_string(), column: column.to_string() };
+        // (A temporary table's is no relation of this list, nor what a word
+        // that begins a constraint would name.)
+        let target = match Objects::default().resolve(database, &named, tx).await {
+            Ok(target) => target,
+            Err((UNREAD, e)) => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        delete_row(database, &target, tx).await?;
+        match collation {
+            Some(name) => insert_row(database, &target, name, tx).await,
+            None => Ok(()),
+        }
+    })
+}
+
+/// The columns kept as given the collation `from` have it as `to`.
+pub(crate) fn rename_collation<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        for stored in try_all(database, tx).await? {
+            if matches!(stored.target, Target::Collated { .. }) && stored.body == from {
+                delete_row(database, &stored.target, tx).await?;
+                insert_row(database, &stored.target, to, tx).await?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The comments `tx` sees, of objects that still exist.
@@ -874,10 +1017,27 @@ pub fn load(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, Vec<Stored>
     Box::pin(async move {
         let mut objects = Objects::default();
         let mut out = Vec::new();
-        for stored in all(database, tx).await {
+        for mut stored in all(database, tx).await {
+            if matches!(stored.target, Target::Collated { .. }) {
+                continue;
+            }
             // Its own name still, not another's that differs by case.
             if objects.resolve(database, &stored.target, tx).await.is_ok_and(|found| found == stored.target) {
+                if let Target::Column { table, column } = &stored.target {
+                    stored.at = objects.views.get(table).and_then(|c| c.iter().position(|c| c == column)).map(|at| at as i64 + 1);
+                }
                 out.push(stored);
+            }
+        }
+        // Those on the session's temporary views.
+        let own = crate::core::rql::own_temporaries::all().filter(|_| database.views.temporary.any());
+        for (_, real) in own.iter().flat_map(|own| own.iter()) {
+            for (column, body) in database.views.temporary.comments(database, real, tx) {
+                let target = match column {
+                    Some(column) => Target::Column { table: real.clone(), column },
+                    None => Target::Relation(real.clone()),
+                };
+                out.push(Stored { target, body, at: None });
             }
         }
         out
@@ -919,6 +1079,7 @@ fn may_make(sql: &str, target: &Target) -> bool {
         Target::Routine { name, .. } => has(name),
         Target::Index { table, name } => has(table) || has(name),
         Target::Column { table: on, .. }
+        | Target::Collated { table: on, .. }
         | Target::Constraint { table: on, .. }
         | Target::Trigger { table: on, .. }
         | Target::Policy { table: on, .. }
@@ -962,7 +1123,7 @@ fn delete_gone<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) 
 fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
     let mut target = target.clone();
     let name = match &mut target {
-        Target::Relation(name) | Target::Column { table: name, .. } => name,
+        Target::Relation(name) | Target::Column { table: name, .. } | Target::Collated { table: name, .. } => name,
         Target::Index { table, .. } | Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => table,
         _ => return None,
     };
@@ -989,10 +1150,17 @@ pub(crate) fn rename_column<'a>(
     to: &str,
     tx: Option<TxId>,
 ) -> Boxed<'a, Result<(), String>> {
+    if table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        let done = database.views.temporary.rename_commented(database, table, from, to, tx);
+        return Box::pin(async move { done });
+    }
     let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
     follow(database, tx, move |target| match target {
         Target::Column { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
             Some(Target::Column { table: t.clone(), column: to.clone() })
+        }
+        Target::Collated { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
+            Some(Target::Collated { table: t.clone(), column: to.clone() })
         }
         _ => None,
     })
@@ -1019,6 +1187,9 @@ fn follow<'a>(
 
 /// A column's `attnum`, as `pg_attribute` numbers it.
 fn attnum(database: &Arc<Database>, table: &str, column: &str) -> Option<i64> {
+    if database.views.temporary.holds(table) && !database.has_table(table) {
+        return database.views.temporary.column_at(table, column);
+    }
     let view = database.schema_view(table)?;
     let mut fields: Vec<_> = view
         .schema()
@@ -1039,7 +1210,7 @@ pub fn description_rows(database: &Arc<Database>, comments: &[Stored]) -> Vec<(i
         .filter(|c| !c.target.shared())
         .filter_map(|c| {
             let sub = match &c.target {
-                Target::Column { table, column } => attnum(database, table, column)? as i32,
+                Target::Column { table, column } => c.at.or_else(|| attnum(database, table, column))? as i32,
                 _ => 0,
             };
             let (oid, class) = c.target.oids();

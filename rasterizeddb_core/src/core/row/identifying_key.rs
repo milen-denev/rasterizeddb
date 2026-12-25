@@ -27,6 +27,10 @@ pub(crate) struct IdentifyingKey {
     /// is a value it names (`IS NULL`), and every row equal in every column
     /// is named at once.
     pub(crate) whole_row: bool,
+    /// Of each field, whether equal values of it may be written otherwise
+    /// (`1.0` and `1.00`, `x` and `X` of a case-insensitive column), and the
+    /// row is to be named by how its own is written. Empty when none is.
+    pub(crate) spelled: Vec<bool>,
 }
 
 impl IdentifyingKey {
@@ -134,7 +138,20 @@ impl IdentifyingKey {
 /// so the same refusal covers such a row. A partial key is never chosen:
 /// rows outside its predicate share its values, and writing back by it would
 /// reach every one of them.
+///
+/// A column-only table's rows are named by all their values, with a key as
+/// without one ([`whole_row_key`], [`lock_key`]): what locks, writes back and
+/// replicates its rows goes by those.
 pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    if schema.special.is_column_only() {
+        return None;
+    }
+    declared_key(schema)
+}
+
+/// [`identifying_key`] by what is declared, whatever the table's kind: for
+/// what only reads by it.
+pub(crate) fn declared_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
     let live = |name: &str| {
         schema
             .fields
@@ -143,21 +160,25 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
             .cloned()
     };
     let resolve = |columns: &[String]| columns.iter().map(|c| live(c)).collect::<Option<Vec<_>>>();
-    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.predicate.is_none());
+    // A deferrable key names no row, as it is no replica identity in
+    // PostgreSQL: until it is checked, two rows may have it.
+    let whole = || schema.unique_keys.iter().filter(|k| !k.is_deleted && k.is_whole() && !k.deferral.deferrable());
 
     let key = |fields: Vec<crate::core::row::schema::SchemaField>| {
         let scales = fields
             .iter()
             .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
             .collect();
-        IdentifyingKey { fields, scales, whole_row: false }
+        IdentifyingKey { fields, scales, whole_row: false, spelled: Vec::new() }
     };
-    if let Some(field) = schema.primary_key.as_deref().and_then(live) {
+    let primary = crate::core::rql::unique_key::primary_key_of(schema)
+        .filter(|pk| !crate::core::rql::unique_key::deferral_of(schema, &pk.name).deferrable());
+    if let Some(field) = schema.primary_key.as_deref().filter(|_| primary.is_some()).and_then(live) {
         return Some(key(vec![field]));
     }
     // A composite primary key, by its mark or its name
     // (`unique_key::primary_key_of`).
-    if let Some(fields) = crate::core::rql::unique_key::primary_key_of(schema).and_then(|pk| resolve(&pk.columns)) {
+    if let Some(fields) = primary.and_then(|pk| resolve(&pk.columns)) {
         return Some(key(fields));
     }
 
@@ -188,28 +209,201 @@ pub(crate) fn identifying_key(schema: &crate::core::row::schema::TableSchema) ->
 /// column's values do not compare exactly as stored (a float, JSON, an
 /// array): a predicate over them could miss the row, silently.
 pub(crate) fn whole_row_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
-    use crate::core::db_type::DbType;
-    let fields: Vec<crate::core::row::schema::SchemaField> = schema
-        .fields
-        .iter()
-        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-        .cloned()
-        .collect();
-    let exact = |f: &crate::core::row::schema::SchemaField| {
-        !f.json_text
-            && matches!(
-                f.db_type,
-                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
-                    | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
-                    | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
-            )
+    let fields = own_fields(schema);
+    fields.iter().all(compares_as_stored).then_some(())?;
+    by_values(schema, fields)
+}
+
+/// The columns of `schema` whose values compare exactly as stored, as a key:
+/// it names a row and every row equal to it in those. For a lock, which may
+/// take more rows than it was asked for and never fewer. `None` when there
+/// is no such column.
+#[cfg(feature = "columnar")]
+pub(crate) fn exact_columns_key(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    let mut fields = own_fields(schema);
+    fields.retain(compares_as_stored);
+    by_values(schema, fields)
+}
+
+/// Whether rows that are equal in the columns of [`exact_columns_key`] are
+/// equal in all there is to see of them, so that one is as good as another:
+/// a float is no such column, nor a NUMERIC of no declared precision, whose
+/// 1.0 is not 1.00.
+#[cfg(feature = "columnar")]
+pub(crate) fn tells_all(schema: &crate::core::row::schema::TableSchema) -> bool {
+    use crate::core::rql::{nullable, type_modifier};
+    let fields = own_fields(schema);
+    let whole = |f: &crate::core::row::schema::SchemaField| {
+        compares_as_stored(f)
+            && (f.db_type != crate::core::db_type::DbType::DECIMAL
+                || type_modifier::precision_of(&f.name, &schema.type_modifiers).is_some())
     };
-    if fields.is_empty() || !fields.iter().all(exact) {
+    // (Beside a column of time SQL Server's client reads a digit of its own.)
+    fields.iter().all(whole)
+        && !schema.fields.iter().any(|f| !f.is_deleted && nullable::is_tick_digit(&f.name))
+        && crate::core::columnar::store::group_fields(&schema.fields).len() == fields.len()
+}
+
+/// The columns a user of the table sees.
+fn own_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
+    schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).cloned().collect()
+}
+
+/// [`whole_row_key`] of any columns. A row's cell of one that does not
+/// compare as stored ([`compares_as_stored`]) is to be its text, `CAST(c AS
+/// text)`, by which [`IdentifyingKey::predicate`] then names it. Rows whose
+/// values are equal and written otherwise are told apart: given each other's,
+/// `SET b = length(n::text)` over 1.0 and 1.00 wrote 3 to both.
+pub(crate) fn whole_row_key_by_text(schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+    use crate::core::db_type::DbType;
+    let mut key = by_values(schema, own_fields(schema))?;
+    let spelled = |f: &crate::core::row::schema::SchemaField| match f.db_type {
+        // (A declared scale writes every number alike.)
+        DbType::DECIMAL => crate::core::rql::type_modifier::precision_of(&f.name, &schema.type_modifiers).is_none(),
+        DbType::STRING => !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary(),
+        _ => false,
+    };
+    key.spelled = key.fields.iter().map(spelled).collect();
+    Some(key)
+}
+
+/// Whether `f`'s values compare exactly as stored: a float, a document, an
+/// array or an address does not.
+pub(crate) fn compares_as_stored(f: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    !f.json_text
+        && matches!(
+            f.db_type,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+                | DbType::U64 | DbType::U128 | DbType::DECIMAL | DbType::STRING | DbType::BOOL | DbType::DATE
+                | DbType::TIMESTAMP | DbType::DATETIME | DbType::UUID
+        )
+}
+
+/// The columns by which one row as written is told from another: the write
+/// order of each, and of its NULL flag.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+pub(crate) fn cells_as_written(schema: &crate::core::row::schema::TableSchema) -> Vec<(u64, Option<u64>)> {
+    use crate::core::rql::nullable;
+    let told = |f: &&crate::core::row::schema::SchemaField| !f.is_deleted && (!nullable::is_hidden(&f.name) || nullable::is_tick_digit(&f.name));
+    let flag = |name: &str| nullable::flag_field(name, &schema.fields).map(|flag| flag.write_order);
+    schema.fields.iter().filter(told).map(|f| (f.write_order, flag(&f.name))).collect()
+}
+
+/// One row as another node wrote it, cell by cell: what finds it here among
+/// rows a predicate cannot tell from it. A NULL is kept as an empty value
+/// beside its flag, so `a = 0` finds it too; 1.0 equals 1.00.
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+pub(crate) struct RowAsWritten {
+    /// Of each column: its write order, its NULL flag's, and the bytes the
+    /// row has, `None` for a NULL.
+    cells: Vec<(u64, Option<u64>, Option<Vec<u8>>)>,
+}
+
+#[cfg_attr(not(feature = "sharding_raft"), allow(dead_code))]
+impl RowAsWritten {
+    /// From `cell`, which gives the row's bytes of a write order.
+    pub(crate) fn of<'a>(
+        schema: &crate::core::row::schema::TableSchema,
+        cell: impl Fn(u64) -> Option<&'a [u8]>,
+    ) -> Result<RowAsWritten, String> {
+        let mut cells = Vec::with_capacity(schema.fields.len());
+        for (column, flag) in cells_as_written(schema) {
+            let null = flag.and_then(&cell).is_some_and(crate::core::rql::nullable::flag_is_set);
+            let held = match null {
+                true => None,
+                false => {
+                    let bytes = cell(column).ok_or_else(|| {
+                        let name = schema.fields.iter().find(|f| f.write_order == column).map_or("?", |f| f.name.as_str());
+                        format!("{}: the image has no column {name}", schema.name)
+                    })?;
+                    Some(bytes.to_vec())
+                }
+            };
+            cells.push((column, flag, held));
+        }
+        Ok(RowAsWritten { cells })
+    }
+
+    /// Whether the row holds a NULL in the column of `write_order`.
+    pub(crate) fn is_null(&self, write_order: u64) -> bool {
+        self.cells.iter().any(|(wo, _, held)| *wo == write_order && held.is_none())
+    }
+
+    /// Whether `row`, read whole, is written as this one is.
+    pub(crate) fn is(&self, row: &crate::core::row::row::Row) -> bool {
+        let of = |wo: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == wo).map(|c| c.data.into_slice());
+        self.cells.iter().all(|(wo, flag, held)| {
+            let null = flag.and_then(of).is_some_and(crate::core::rql::nullable::flag_is_set);
+            match held {
+                None => null,
+                Some(bytes) => !null && of(*wo) == Some(bytes.as_slice()),
+            }
+        })
+    }
+
+    /// The columns whose values a predicate can name the row by, as a key:
+    /// it finds the row, and maybe others. `None` when there is none.
+    pub(crate) fn narrowed_by(&self, schema: &crate::core::row::schema::TableSchema) -> Option<IdentifyingKey> {
+        let mut fields = own_fields(schema);
+        fields.retain(|f| compares_as_stored(f) && !self.is_null(f.write_order));
+        by_values(schema, fields)
+    }
+}
+
+fn by_values(
+    schema: &crate::core::row::schema::TableSchema,
+    fields: Vec<crate::core::row::schema::SchemaField>,
+) -> Option<IdentifyingKey> {
+    if fields.is_empty() {
         return None;
     }
     let scales = fields
         .iter()
         .map(|f| u32::from(crate::core::rql::type_modifier::scale_of(&f.name, &schema.type_modifiers)))
         .collect();
-    Some(IdentifyingKey { fields, scales, whole_row: true })
+    Some(IdentifyingKey { fields, scales, whole_row: true, spelled: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::db_type::DbType;
+    use crate::core::row::row::{Column, Row};
+    use crate::core::row::schema::{SchemaField, TableSchema};
+
+    /// Breaks when a NULL is taken for the empty value it is kept as, or 1.0
+    /// for 1.00.
+    #[test]
+    fn a_row_is_known_by_how_it_is_written() {
+        let mut schema = TableSchema::new("t".to_string(), false);
+        schema.fields.push(SchemaField::new("a".into(), DbType::I32, 4, 0, 0, false));
+        schema.fields.push(SchemaField::new("__null_a".into(), DbType::BOOL, 1, 0, 1, false));
+        schema.fields.push(SchemaField::new("s".into(), DbType::STRING, 0, 0, 2, false));
+        let cells = |a: i32, null: u8, s: &[u8]| [a.to_le_bytes().to_vec(), vec![null], s.to_vec()];
+        let row = |cells: &[Vec<u8>; 3]| {
+            let mut row = Row::default();
+            for (at, bytes) in cells.iter().enumerate() {
+                row.columns.push(Column {
+                    schema_id: at as u32,
+                    data: crate::memory_pool::MemoryBlock::from_vec(bytes.clone()),
+                    column_type: schema.fields[at].db_type.clone(),
+                });
+            }
+            row
+        };
+        let (zero, null, other) = (cells(0, 0, b"x"), cells(0, 1, b"x"), cells(0, 0, b"X"));
+        let all = [&zero, &null, &other];
+        for (at, of) in all.iter().enumerate() {
+            let named = RowAsWritten::of(&schema, |wo| of.get(wo as usize).map(Vec::as_slice)).unwrap();
+            for (i, one) in all.iter().enumerate() {
+                assert_eq!(named.is(&row(one)), i == at, "{at} and {i}");
+            }
+            assert_eq!(named.is_null(0), at == 1);
+            // (What is NULL is no value to look for.)
+            let by: Vec<String> = named.narrowed_by(&schema).unwrap().names().map(str::to_string).collect();
+            assert_eq!(by, if at == 1 { vec!["s"] } else { vec!["a", "s"] });
+        }
+        assert!(RowAsWritten::of(&schema, |_| None).is_err());
+    }
 }

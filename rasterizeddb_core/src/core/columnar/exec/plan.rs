@@ -120,6 +120,9 @@ pub struct FieldMeta {
     /// Declared `character varying`, which a `character(n)` is compared with
     /// in another way than with a `text`.
     pub varchar: bool,
+    /// The type of an array column's elements, by its code: `db` is the one
+    /// [`DbType::ARRAY`] for all of them.
+    pub element: Option<u8>,
 }
 
 impl FieldMeta {
@@ -340,6 +343,31 @@ impl Plan {
             Plan::Empty(shape) => shape.clone(),
             Plan::Union { inputs, .. } => inputs[0].shape(),
             Plan::Shared { plan, .. } => plan.shape(),
+        }
+    }
+
+    /// The type of the elements of its column `at`, where that is an array
+    /// column of a table shown as it is.
+    fn element(&self, at: usize) -> Option<u8> {
+        match self {
+            Plan::Scan { table, cols, .. } => table.fields[*cols.get(at)?].element,
+            Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Distinct { input } => {
+                input.element(at)
+            }
+            Plan::Project { input, exprs } => match exprs.get(at)?.k {
+                K::Col(from) => input.element(from),
+                _ => None,
+            },
+            Plan::Exists { left, .. } => left.element(at),
+            Plan::Join { left, right, .. } => match left.shape().len() {
+                width if at < width => left.element(at),
+                width => right.element(at - width),
+            },
+            // (A function's value after the input's columns is none.)
+            Plan::Window { input, .. } => (at < input.shape().len()).then(|| input.element(at)).flatten(),
+            Plan::Union { inputs, .. } => inputs.first()?.element(at),
+            Plan::Shared { plan, .. } => plan.element(at),
+            Plan::Agg { .. } | Plan::One | Plan::Empty(_) => None,
         }
     }
 
@@ -861,26 +889,34 @@ impl<'a> Planner<'a> {
                 if ls.len() != rs.len() {
                     return Err("a set operation of different shapes".into());
                 }
-                let mut to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
-                // In a zone other than UTC a `timestamptz` beside a `timestamp`
-                // or a date makes the column one, and the others are moved.
-                let moved = !crate::core::session_zone::current().is_utc();
-                if moved {
-                    let instant = |t: &(Ty, DbType)| t.0 == Ty::Ts && t.1 == DbType::DATETIME;
-                    for (to, (a, b)) in to.iter_mut().zip(ls.iter().zip(&rs)) {
-                        if to.0 == Ty::Ts {
-                            to.1 = if instant(a) || instant(b) { DbType::DATETIME } else { DbType::TIMESTAMP };
-                        }
-                    }
+                // Which the row executor casts to one type, or refuses.
+                if (0..ls.len()).any(|i| matches!((l.plan.element(i), r.plan.element(i)), (Some(a), Some(b)) if a != b)) {
+                    return Err("a set operation of arrays of two types".into());
                 }
+                // (A `timestamptz` beside a `timestamp` or a date makes the
+                // column one, and the others are moved.)
+                // A NULL without a type has the other side's.
+                let (ln, rn) = (bare_nulls(left, ls.len()), bare_nulls(right, rs.len()));
+                let to = (0..ls.len())
+                    .map(|i| match (ln[i], rn[i]) {
+                        (true, false) => Ok(rs[i].clone()),
+                        (false, true) => Ok(ls[i].clone()),
+                        _ => expr::union_type(&ls[i], &rs[i]),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 let mut inputs = Vec::with_capacity(2);
-                for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!(matches!(a.0, Ty::Int | Ty::F64) || moved && a.0 == Ty::Ts) || a.1 == b.1)) {
+                for (plan, is, nulls) in [(l.plan, ls, ln), (r.plan, rs, rn)] {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64 | Ty::Ts) || a.1 == b.1))
+                        && is.iter().zip(&to).zip(&nulls).all(|((a, b), null)| !null || a == b)
+                    {
                         inputs.push(plan);
                         continue;
                     }
                     let exprs = is.into_iter().zip(&to).enumerate();
                     let exprs = exprs.map(|(i, ((ty, db), to))| {
+                        if nulls[i] {
+                            return Ok(BE::null(to.0, to.1.clone()));
+                        }
                         let col = BE::col(i, ty, db);
                         let col = if to.0 == Ty::Ts && to.1 == DbType::DATETIME { expr::to_instant(col)? } else { col };
                         expr::cast_to(col, to.0, to.1.clone())
@@ -1954,6 +1990,14 @@ impl<'a> Planner<'a> {
         if !q.order_by.is_empty() || q.limit.is_some() || !s.group_by.is_empty() || s.having.is_some() || s.distinct || !s.plain() {
             return Err("correlated subquery with ORDER/LIMIT/GROUP/HAVING/DISTINCT".into());
         }
+        if q.offset.is_some() {
+            return Err("correlated subquery with OFFSET".into());
+        }
+        // An aggregate answers one row whatever it is over, and the keys below
+        // ask for one of its FROM.
+        if !scalar && s.items.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if has_aggregate(expr))) {
+            return Err("EXISTS of an aggregate".into());
+        }
         // The subquery's own FROM, with the conjuncts that do not reach out.
         let mut conj = Vec::new();
         if let Some(w) = &s.selection {
@@ -2744,7 +2788,7 @@ fn and_all(v: Vec<BE>) -> Option<BE> {
 
 /// The name PostgreSQL gives an output column without an alias, and how firm
 /// it is: a type's or `case` (1) gives way to one from inside.
-fn output_name(e: &Expr) -> (String, u8) {
+pub(super) fn output_name(e: &Expr) -> (String, u8) {
     let inner = |e: &Expr, or: &dyn Fn() -> String| match output_name(e) {
         (n, 2) => (n, 2),
         _ => (or(), 1),
@@ -3431,6 +3475,19 @@ pub fn output_scales(plan: &Plan) -> Vec<u32> {
             _ => DEC_SCALE,
         })
         .collect()
+}
+
+/// Which of the `n` columns of a set operation's side are the constant NULL,
+/// written without a type. (A `DISTINCT` and a set operation inside make such
+/// a column text, as in PostgreSQL.)
+fn bare_nulls(side: &SetExpr, n: usize) -> Vec<bool> {
+    match side {
+        SetExpr::Query(q) => bare_nulls(&q.body, n),
+        SetExpr::Select(s) if !s.distinct && s.distinct_on.is_empty() && s.items.len() == n => {
+            s.items.iter().map(|i| matches!(i, SelectItem::Expr { expr: Expr::Literal(Literal::Null), .. })).collect()
+        }
+        _ => vec![false; n],
+    }
 }
 
 #[cfg(test)]

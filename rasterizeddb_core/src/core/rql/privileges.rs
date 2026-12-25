@@ -139,6 +139,19 @@ pub const ROUTINE_PRIVILEGES: &[&str] = &["EXECUTE"];
 /// PUBLIC EXECUTE on every function it creates, so the default is no row,
 /// and routines made before privileges existed keep it.
 pub const NOEXECUTE: &str = "NOEXECUTE";
+/// The marker row that a relation's owner gave up `privilege` (`REVOKE SELECT
+/// ON t FROM owner`). It is kept under PUBLIC: in PostgreSQL the next owner is
+/// without it too.
+pub fn given_up(privilege: &str) -> String {
+    format!("NO{privilege}")
+}
+
+/// The table privilege that `row` says its relation's owner gave up.
+pub fn gives_up(row: &AclRow) -> Option<&str> {
+    let privilege = row.privilege.strip_prefix("NO").filter(|_| row.grantee == "public" && !row.relation.starts_with('@'))?;
+    TABLE_PRIVILEGES.contains(&privilege).then_some(privilege)
+}
+
 /// The ACL key of the schema. Schemas are one namespace here, so every
 /// schema name is this one object.
 pub const SCHEMA_KEY: &str = "@schema:public";
@@ -280,6 +293,61 @@ pub fn privileges_for(privs: Vec<String>, valid: &[&str]) -> Result<Vec<String>,
     }
 }
 
+/// The refusal of `p`, a privilege `what` does not take: one PostgreSQL does
+/// not know at all is no privilege type, anywhere.
+pub fn not_taken(p: &str, what: &str) -> (&'static str, String) {
+    let word = p.split('(').next().unwrap_or(p).trim();
+    let known = [TABLE_PRIVILEGES, SEQUENCE_PRIVILEGES, ROUTINE_PRIVILEGES, SCHEMA_PRIVILEGES, DATABASE_PRIVILEGES, TOPIC_PRIVILEGES, EXCHANGE_PRIVILEGES]
+        .iter()
+        .any(|k| k.contains(&word))
+        || matches!(word, "SET" | "ALTER SYSTEM" | "ALL" | "ALL PRIVILEGES");
+    if known {
+        ("0LP01", format!("invalid privilege type {word} for {what}"))
+    } else {
+        ("42601", format!("unrecognized privilege type \"{}\"", word.to_lowercase()))
+    }
+}
+
+/// Gives what was granted on `relation` to its new owner, as PostgreSQL does
+/// after `OWNER TO`: what the old one granted, the new one now has, and what
+/// either held besides is in the new owner's own.
+pub async fn follow_owner(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    relation: &str,
+    owner: &str,
+    tx: Option<TxId>,
+) -> Result<(), String> {
+    let old = owner_of(rows, relation);
+    let of_it = || rows.iter().filter(|r| r.relation == relation && r.privilege != "OWNER");
+    let is_grant = |r: &AclRow| {
+        let base = r.privilege.split(':').next().unwrap_or("");
+        [TABLE_PRIVILEGES, SEQUENCE_PRIVILEGES, ROUTINE_PRIVILEGES].iter().any(|k| k.contains(&base))
+    };
+    let holds = |who: &str, p: &str| of_it().any(|r| r.grantable && r.grantee == who && r.privilege == p);
+    for r in of_it().filter(|r| is_grant(r)) {
+        if r.grantee == owner || Some(r.grantee.as_str()) == old {
+            let filter = format!(
+                "relation = {} AND grantee = {} AND privilege = {}",
+                crate::auth::quote(relation),
+                crate::auth::quote(&r.grantee),
+                crate::auth::quote(&r.privilege)
+            );
+            delete_where(database, &filter, tx).await?;
+            // Given up by the old owner, held by the new one: it has it.
+            let marker = format!(
+                "relation = {} AND grantee = 'public' AND privilege = {}",
+                crate::auth::quote(relation),
+                crate::auth::quote(&given_up(&r.privilege))
+            );
+            delete_where(database, &marker, tx).await?;
+        } else if r.grantor != owner && (Some(r.grantor.as_str()) == old || !holds(&r.grantor, &r.privilege)) {
+            put(database, &AclRow { grantor: owner.to_string(), ..r.clone() }, tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `role` may execute the routine kept under `key`
 /// (`@function:name`, `@procedure:name`): its owner may, PUBLIC may unless
 /// a [`NOEXECUTE`] marker says otherwise, and a grantee of EXECUTE may.
@@ -342,6 +410,18 @@ pub fn granted_columns(rows: &[AclRow], role: &str, relation: &str, privilege: &
         .filter(|r| r.relation == relation && (r.grantee == "public" || acting.contains(&r.grantee)))
         .filter_map(|r| r.privilege.strip_prefix(&prefix).map(str::to_string))
         .collect()
+}
+
+/// Whether `role` may grant `privilege` on a column of `relation` that `of`
+/// takes, by a column grant made `WITH GRANT OPTION`.
+pub fn may_grant_column(rows: &[AclRow], role: &str, relation: &str, privilege: &str, of: impl Fn(&str) -> bool) -> bool {
+    let acting = roles_of(rows, role);
+    rows.iter().any(|r| {
+        r.grantable
+            && r.relation == relation
+            && acting.contains(&r.grantee)
+            && r.privilege.strip_prefix(privilege).and_then(|p| p.strip_prefix(':')).is_some_and(&of)
+    })
 }
 
 /// One option of a role membership.
@@ -723,7 +803,7 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         let privileges = if kind != DefaultKind::Other {
             match privilege_list(&body[..on]).map(|p| privileges_for(p, kind.privileges())) {
                 Ok(Ok(p)) => p,
-                Ok(Err(p)) => return Some(Err(("0LP01", format!("invalid privilege type {p} for {}", objects.to_ascii_lowercase())))),
+                Ok(Err(p)) => return Some(Err(not_taken(&p, &objects.to_ascii_lowercase()))),
                 Err(e) => return Some(Err(e)),
             }
         } else {
@@ -801,6 +881,9 @@ const NOT_CATALOGUES: &[&str] = &[
     "__rdb_search_snippet",
     // A call of a `LANGUAGE javascript` function, as `functions` writes it.
     "__rdb_js",
+    // A call an `ALTER … USING` leaves for its rows (`asked::of_rows`). A
+    // client's own is refused where its text arrives (`stored_calls`).
+    "__rdb_of_rows",
     // `ROWS FROM (…)` and `JSON_TABLE(…)`, as `more_syntax` writes them.
     "__rdb_rows_from",
     "__rdb_json_table",
@@ -1041,7 +1124,7 @@ mod cache {
     use dashmap::DashMap;
 
     use super::AclRow;
-    use crate::core::mvcc::{TxId, TxOutcome};
+    use crate::core::mvcc::TxId;
 
     static ROWS: std::sync::LazyLock<DashMap<u64, StdArc<Vec<AclRow>>>> = std::sync::LazyLock::new(DashMap::new);
     static PENDING: std::sync::LazyLock<DashMap<u64, Vec<TxId>>> = std::sync::LazyLock::new(DashMap::new);
@@ -1061,7 +1144,9 @@ mod cache {
     pub(super) fn settled(db: &crate::core::database::Database) -> Option<u64> {
         if let Some(mut p) = PENDING.get_mut(&db.id) {
             let before = p.len();
-            p.retain(|t| db.transactions.outcome(*t) == TxOutcome::InProgress);
+            // (One that has committed and is still listed as running: a load
+            // now would read, and keep, the rows as they were before it.)
+            p.retain(|t| db.transactions.unfinished(*t));
             if p.len() != before {
                 ROWS.remove(&db.id);
                 *GEN.entry(db.id).or_insert(0) += 1;
@@ -1104,9 +1189,18 @@ mod cache {
     }
 }
 
-/// The permission catalogue's generation, once the writers found finished
-/// have been counted (see `cache::settled`): equal across two calls, the
-/// committed rows have not changed between them, so a decision made from
+/// Runs `fut`, a read of a catalogue that says who may do what, as of now: a
+/// block that keeps one snapshot is held to the grants, policies and views of
+/// this moment, as in PostgreSQL, and still sees what it changed itself. The
+/// statement's own snapshot is not taken by it.
+pub(crate) async fn as_of_now<F: std::future::Future>(database: &Arc<Database>, tx: Option<TxId>, fut: F) -> F::Output {
+    let _now = tx.and_then(|tx| database.transactions.unpinned(tx));
+    crate::core::rql::statement_snapshot::apart(fut).await
+}
+
+/// The generation of the permission catalogue, the policies and the views,
+/// once the writers found finished have been counted (see `cache::settled`):
+/// equal across two calls, the committed rows have not changed between them, so a decision made from
 /// them still holds. An uncommitted write bumps it too (harmless: a reload
 /// of the committed rows), and its commit bumps it again when the next call
 /// sees it finished. The broker keys its per-connection decisions on this.
@@ -1115,8 +1209,15 @@ pub fn settled_generation(database: &Database) -> u64 {
     cache::generation(database.id)
 }
 
-/// A write to the permission catalogue made outside this module (a
-/// replicated statement): the cache treats it as its own.
+/// Whether `table` is one of the catalogues [`settled_generation`] is of.
+pub(crate) fn is_kept_there(table: &str) -> bool {
+    use crate::core::rql::{policies::POLICY_TABLE, views::VIEW_TABLE};
+    table.starts_with("__rdb_") && [ACL_TABLE, POLICY_TABLE, VIEW_TABLE].contains(&table)
+}
+
+/// A write to the permission catalogue, the policies or the views, by
+/// whatever made it (a replicated statement too): it counts as one of this
+/// module's.
 pub fn note_catalogue_write(database: u64, tx: TxId) {
     cache::wrote(database, Some(tx));
 }
@@ -1129,7 +1230,8 @@ pub(super) fn run(
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let database = database.clone();
     let sql = sql.to_string();
-    if !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    let writes = !sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
+    if writes {
         cache::wrote(database.id, tx);
     }
     // A spawned task does not inherit the caller's task-local scopes, so the
@@ -1144,7 +1246,16 @@ pub(super) fn run(
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
             None => {
-                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                let id = database.id;
+                let work = async move {
+                    let response = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database).await;
+                    // Again, now that it is committed: a load since the first
+                    // time read the rows as they were, and may have kept them.
+                    if writes {
+                        cache::wrote(id, None);
+                    }
+                    response
+                };
                 #[cfg(feature = "sharding_raft")]
                 let work: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> = if uncaptured {
                     Box::pin(crate::core::shard::certified::uncaptured(work))
@@ -1176,16 +1287,29 @@ fn id_of(row: &AclRow) -> String {
 /// check that only reads them takes. Every statement of a role that is no
 /// superuser reads the ACL, and [`load`] copied all of it each time.
 pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
+    let rows = load_kept(database, tx).await?;
+    // (Those of the temporary views are written nowhere.)
+    Ok(database.views.temporary.with_rights(database, rows, tx))
+}
+
+/// Whether anything has an owner or a grant.
+pub(crate) fn has_any(database: &Database) -> bool {
+    database.has_table(ACL_TABLE) || database.views.temporary.any()
+}
+
+/// [`load_shared`] of the catalogue table.
+async fn load_kept(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
     if !database.has_table(ACL_TABLE) {
         return Ok(std::sync::Arc::new(Vec::new()));
     }
-    if tx.is_none()
-        && let Some(rows) = cache::get(database)
-    {
+    // While nobody is writing them the committed rows are what everyone is
+    // held to, a block with an older snapshot too.
+    if let Some(rows) = cache::get(database) {
         return Ok(rows);
     }
+    let tx = tx.filter(|_| cache::settled(database).is_none());
     let seen = cache::generation(database.id);
-    let rows = load_uncached(database, tx).await?;
+    let rows = as_of_now(database, tx, load_uncached(database, tx)).await?;
     if tx.is_none() {
         cache::put(database, &rows, seen);
     }
@@ -1212,28 +1336,17 @@ pub fn unreadable(what: &str, e: &str) -> (&'static str, String) {
 /// trigger's function, for each row): while no transaction is writing the
 /// rows, the committed ones, cached, are what `tx` sees too.
 pub async fn load_settled(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
-    let tx = if cache::settled(database).is_some() { None } else { tx };
-    load_shared(database, tx).await
+    let settled = if cache::settled(database).is_some() { None } else { tx };
+    let rows = load_kept(database, settled).await?;
+    Ok(database.views.temporary.with_rights(database, rows, tx))
 }
 
 /// Every row `tx` sees.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclRow>, String> {
-    if !database.has_table(ACL_TABLE) {
+    if !has_any(database) {
         return Ok(Vec::new());
     }
-    // A statement's own transaction may hold uncommitted grants: it reads
-    // them itself. Only the committed view is cached.
-    if tx.is_none()
-        && let Some(rows) = cache::get(database)
-    {
-        return Ok((*rows).clone());
-    }
-    let seen = cache::generation(database.id);
-    let rows = load_uncached(database, tx).await?;
-    if tx.is_none() {
-        cache::put(database, &rows, seen);
-    }
-    Ok(rows)
+    load_shared(database, tx).await.map(|rows| (*rows).clone())
 }
 
 async fn load_uncached(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclRow>, String> {
@@ -1262,8 +1375,11 @@ async fn load_uncached(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec
 /// Writes `row`, replacing one with its relation, grantee and privilege.
 pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    if database.views.temporary.holds(&row.relation) {
+        return database.views.temporary.put_right(database, row, tx);
+    }
     if !database.has_table(ACL_TABLE) {
-        run(database, ACL_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, ACL_TABLE, run(database, ACL_TABLE_DDL, None).await)?;
     }
     // One statement, an upsert: two nodes that each write the same row (as
     // every node does for its owners at its first start) converge in any
@@ -1285,6 +1401,13 @@ pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Re
 
 /// Deletes the rows `filter` (an SQL condition over the table) picks.
 pub async fn delete_where(database: &Arc<Database>, filter: &str, tx: Option<TxId>) -> Result<(), String> {
+    if database.views.temporary.any() {
+        database.views.temporary.delete_rights(database, filter, tx)?;
+        let of_one = filter.strip_prefix("relation = '").and_then(|f| f.split('\'').next());
+        if of_one.is_some_and(crate::core::rql::views::is_temporary) {
+            return Ok(());
+        }
+    }
     if !database.has_table(ACL_TABLE) {
         return Ok(());
     }
@@ -1359,14 +1482,82 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 /// Every row of `relation`, renamed to `to` (a renamed table keeps its
 /// owner and grants, and its comments).
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    if database.views.temporary.holds(relation) {
+        // Moved with the view (`TemporaryViews::rename`).
+        return Ok(());
+    }
     crate::core::rql::comments::rename(database, relation, to, tx).await?;
+    move_rows(database, relation, to, tx).await?;
+    // (Last: a column that cannot be written does not keep the owner and the
+    // grants from following.)
+    crate::core::rql::reg_columns::renamed(database, relation, to, tx).await
+}
+
+async fn move_rows(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation).collect();
     if rows.is_empty() {
         return Ok(());
     }
-    delete_where(database, &format!("relation = {}", crate::auth::quote(relation)), tx).await?;
+    // (And whatever an object gone by now left under the new name.)
+    for name in [relation, to] {
+        delete_where(database, &format!("relation = {}", crate::auth::quote(name)), tx).await?;
+    }
     for mut row in rows {
         row.relation = to.to_string();
+        put(database, &row, tx).await?;
+    }
+    Ok(())
+}
+
+/// The grants on columns of `relation`, and of its partitions, that are one of
+/// `dropped` or that it has not: each its relation and its privilege.
+pub async fn grants_without_column(
+    database: &Arc<Database>,
+    relation: &str,
+    dropped: &[String],
+    tx: Option<TxId>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for row in load(database, tx).await? {
+        let Some((_, column)) = row.privilege.split_once(':') else { continue };
+        if row.relation != relation
+            && !crate::core::rql::declared_partitions::noted_parent(database, &row.relation)
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(relation))
+        {
+            continue;
+        }
+        let Some(view) = database.schema_view(&row.relation) else { continue };
+        let has = view.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
+        if !has || dropped.iter().any(|d| d == column) {
+            out.push((row.relation, row.privilege));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Deletes `grants`, as [`grants_without_column`] found them.
+pub async fn forget_grants(database: &Arc<Database>, grants: &[(String, String)], tx: Option<TxId>) -> Result<(), String> {
+    for (relation, privilege) in grants {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    Ok(())
+}
+
+/// The grants on column `from` of `relation`, once that is called `to`.
+pub async fn rename_column(database: &Arc<Database>, relation: &str, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    let on = |r: &AclRow| r.privilege.split_once(':').is_some_and(|(_, column)| column == from);
+    let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation && on(r)).collect();
+    for row in &rows {
+        let filter = format!("relation = {} AND privilege = {}", crate::auth::quote(relation), crate::auth::quote(&row.privilege));
+        delete_where(database, &filter, tx).await?;
+    }
+    for mut row in rows {
+        if let Some((privilege, _)) = row.privilege.split_once(':') {
+            row.privilege = column_key(privilege, to);
+        }
         put(database, &row, tx).await?;
     }
     Ok(())
@@ -1671,7 +1862,8 @@ pub async fn own_database(database: &Arc<Database>, owner: &str, grantor: &str) 
     put(database, &row, None).await
 }
 
-/// Whether `role` may use `privilege` on `relation` (its owner may do all).
+/// Whether `role` may use `privilege` on `relation` (its owner may do all that
+/// was not taken from it: [`given_up`]).
 /// A relation with no owner is nobody's to use but a superuser's, who is not
 /// asked: fails closed.
 pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
@@ -1679,7 +1871,7 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
         return false;
     };
     let acting = roles_of(rows, role);
-    if acting.iter().any(|r| r == owner) {
+    if acting.iter().any(|r| r == owner) && !rows.iter().any(|r| r.relation == relation && gives_up(r) == Some(privilege)) {
         return true;
     }
     granted_to(rows, &acting, relation, privilege)
@@ -1893,6 +2085,8 @@ mod tests {
         ];
         assert!(allows(&rows, "o", "t", "DELETE"));
         assert!(allows(&rows, "alice", "t", "SELECT"));
+        let given_up = [rows.clone(), vec![row("t", "public", "NODELETE")]].concat();
+        assert!(!allows(&given_up, "o", "t", "DELETE") && allows(&given_up, "o", "t", "SELECT"));
         assert!(!allows(&rows, "alice", "t", "INSERT"));
         assert!(!allows(&rows, "bob", "t", "SELECT"));
         assert!(allows(&rows, "bob", "u", "INSERT"));
@@ -1922,6 +2116,21 @@ mod r2r3_tests {
 
     fn row(relation: &str, grantee: &str, privilege: &str, grantor: &str, grantable: bool) -> AclRow {
         AclRow { relation: relation.into(), grantee: grantee.into(), privilege: privilege.into(), grantor: grantor.into(), grantable }
+    }
+
+    /// Rows loaded while a write outside a transaction ran are loaded again
+    /// after it: it counts at its start and at its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_of_its_own_transaction_counts_at_its_end_too() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        put(&db, &row("t", "a", "SELECT", "o", false), None).await.unwrap();
+        let before = settled_generation(&db);
+        put(&db, &row("t", "b", "SELECT", "o", false), None).await.unwrap();
+        let after = settled_generation(&db);
+        // (Its start, its row, its end, and that it was found finished.)
+        assert!(after >= before + 2, "{before} and {after}");
+        assert_eq!(load_shared(&db, None).await.unwrap().iter().filter(|r| r.relation == "t").count(), 2);
+        assert_eq!(settled_generation(&db), after, "a read counts too");
     }
 
     #[test]

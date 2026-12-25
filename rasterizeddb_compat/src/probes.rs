@@ -351,7 +351,7 @@ fn render_cell(row: &sqlx::postgres::PgRow, idx: usize) -> String {
                 Err(e) => format!("<decode BYTEA: {}>", first_line(&e.to_string())),
             };
         }
-        "TEXT[]" | "_TEXT" | "VARCHAR[]" => {
+        "TEXT[]" | "_TEXT" | "VARCHAR[]" | "NAME[]" => {
             return match row.try_get::<Vec<Option<String>>, _>(idx) {
                 Ok(v) => v
                     .into_iter()
@@ -376,6 +376,12 @@ fn render_cell(row: &sqlx::postgres::PgRow, idx: usize) -> String {
         "INT2" => decode!(i16),
         "INT4" => decode!(i32),
         "INT8" => decode!(i64),
+        "OID" => {
+            return match row.try_get::<sqlx::postgres::types::Oid, _>(idx) {
+                Ok(v) => v.0.to_string(),
+                Err(e) => format!("<decode OID: {}>", first_line(&e.to_string())),
+            };
+        }
         "FLOAT4" => decode!(f32),
         "FLOAT8" => decode!(f64),
         "NUMERIC" => decode!(rust_decimal::Decimal),

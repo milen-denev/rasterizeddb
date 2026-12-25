@@ -941,6 +941,19 @@ pub fn relation_references(sql: &str) -> Vec<RelationRef> {
         .collect()
 }
 
+/// The tables the `MERGE`s of `sql` write, which [`relation_references`] does
+/// not tell.
+pub(crate) fn merge_targets(sql: &str) -> Vec<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"MERGE") {
+        return Vec::new();
+    }
+    let toks = tokens(sql);
+    (0..toks.len())
+        .filter(|&i| is_kw(&toks[i], "MERGE") && toks.get(i + 1).is_some_and(|t| is_kw(t, "INTO")))
+        .filter_map(|i| relation_span_at(&toks, i + 2).map(|(name, _, _)| name))
+        .collect()
+}
+
 /// Every function a `FROM` or `JOIN` list calls as a row source (`FROM
 /// f(1) AS x`, `JOIN g(a) ON …`), where it is written: the span runs from
 /// its name to its `)`. Empty for DDL, as [`relation_references`] is.
@@ -1061,6 +1074,76 @@ pub(crate) fn locked_relations(sql: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Where the relations of `sql` stand whose rows a locking clause may lock
+/// (the start of each [`RelationRef::span`]): those of its own query it
+/// names, and those of a derived table in the `FROM` list of a query that
+/// locks. What a condition, a select list or a `WITH` reads is not locked.
+pub(crate) fn locked_starts(sql: &str) -> Vec<usize> {
+    const PAST_FROM: [&str; 12] =
+        ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+    const BEFORE_A_VALUE: [&str; 13] =
+        ["IN", "EXISTS", "ANY", "SOME", "MATERIALIZED", "ON", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE"];
+    let (toks, spans) = tokens_spanned(sql);
+    if ddl_targets(&toks).is_some() {
+        return Vec::new();
+    }
+    let clause = |i: usize| {
+        is_kw(&toks[i], "FOR") && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
+    };
+    // Whether the query in the parentheses at `open` is a value, a condition's
+    // or a `WITH` item, by what stands before it: no derived table. After the
+    // `AS` of a `CREATE TABLE` its own clauses may follow it.
+    let is_no_table = |open: usize| {
+        let goes_on = || {
+            toks.get(past_parens(&toks, open)).is_some_and(|t| ["FOR", "ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|kw| is_kw(t, kw)))
+        };
+        toks[..open].last().is_some_and(|t| match t {
+            Tok::Punct(c) => !matches!(c, ',' | ')'),
+            t if is_kw(t, "AS") => !goes_on(),
+            t => BEFORE_A_VALUE.iter().any(|kw| is_kw(t, kw)),
+        })
+    };
+    let locks = |f: &Found| {
+        let mut query = query_around(&toks, f.start);
+        if locks_relation(&toks, &query, &label_of(&toks, f.next, &f.name)) {
+            return true;
+        }
+        while let Some(mut open) = query.start.checked_sub(1) {
+            // Parentheses around its own: `((SELECT …) FOR UPDATE)` locks what
+            // the inner ones hold.
+            while open > 0 && toks[open - 1] == Tok::Punct('(') {
+                let rest = past_parens(&toks, open)..past_parens(&toks, open - 1).saturating_sub(1);
+                if find_at_depth(&toks, rest, clause).is_some() {
+                    return true;
+                }
+                open -= 1;
+            }
+            if is_no_table(open) {
+                return false;
+            }
+            query = query_around(&toks, open);
+            // (Without a list to look in, or with several, it is taken for one
+            // that is read there.)
+            let several = find_at_depth(&toks, query.clone(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| is_kw(&toks[i], kw)));
+            if several.is_none()
+                && let Some(from) = find_at_depth(&toks, query.clone(), |i| is_kw(&toks[i], "FROM"))
+            {
+                let end = find_at_depth(&toks, from + 1..query.end, |i| PAST_FROM.iter().any(|kw| is_kw(&toks[i], kw)));
+                // What a condition or a select list reads no clause further
+                // out locks either.
+                if !(from..end.unwrap_or(query.end)).contains(&f.start) {
+                    return false;
+                }
+            }
+            if find_at_depth(&toks, query.clone(), clause).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    scan(&toks).iter().filter(|&f| f.locking && !f.function && locks(f)).filter_map(|f| spans.get(f.start).map(|s| s.start)).collect()
+}
+
 /// One item of a `WITH` clause: its name, the token that writes it, and the
 /// tokens a reference to it can stand in.
 #[derive(Debug)]
@@ -1144,6 +1227,51 @@ pub(crate) fn cte_at(items: &[CteItem], name: &str, at: usize) -> Option<usize> 
         .filter(|(_, c)| c.name == name && c.scopes.iter().any(|s| s.contains(&at)))
         .max_by_key(|(_, c)| c.name_at)
         .map(|(i, _)| i)
+}
+
+/// `sql` without the locking clauses that lock nothing: those, naming no
+/// relation, of a query that reads `WITH` items alone. PostgreSQL passes over
+/// such an item, whose rows are no table's. `None` when there is none.
+pub(crate) fn without_idle_locks(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"WITH") || !contains_ignore_ascii_case(sql, b"FOR") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let items = cte_items(&toks);
+    if items.is_empty() {
+        return None;
+    }
+    let is = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)));
+    let found = scan(&toks);
+    let mut out = sql.to_string();
+    for at in (0..toks.len()).rev().filter(|&at| is(at, &["FOR"]) && is(at + 1, &["UPDATE", "SHARE", "NO", "KEY"])) {
+        let mut end = at + 1;
+        while is(end, &["UPDATE", "SHARE", "NO", "KEY", "NOWAIT", "SKIP", "LOCKED"]) {
+            end += 1;
+        }
+        let query = query_around(&toks, at);
+        let own = |words: &[&str]| find_at_depth(&toks, query.start..at, |i| is(i, words));
+        let (Some(select), Some(from)) = (own(&["SELECT"]), own(&["FROM"])) else { continue };
+        // One whose rows are not the item's is refused, as over a table.
+        if is(select + 1, &["DISTINCT"])
+            || own(&["GROUP", "HAVING", "OVER"]).is_some()
+            || select < from && crate::core::sql_scan::contains_aggregate_call(&sql[spans[select].start..spans[from].start])
+        {
+            continue;
+        }
+        if is(end, &["OF"]) || own(&["UNION", "INTERSECT", "EXCEPT"]).is_some() || is(from - 1, &["DISTINCT"]) {
+            continue;
+        }
+        let list = from + 1..own(&["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(at);
+        let mut read = found.iter().filter(|f| list.contains(&f.start)).peekable();
+        let of_items = read.peek().is_some() && read.all(|f| !f.function && f.next == f.start + 1 && cte_at(&items, &f.name, f.start).is_some());
+        // (What stands in parentheses there may be a derived table.)
+        if of_items && !toks[list].contains(&Tok::Punct('(')) {
+            out.replace_range(spans[at].start..spans[end - 1].end, "");
+        }
+    }
+    (out.len() != sql.len()).then_some(out)
 }
 
 /// What keeps `sql` from being one whole piece of text, in PostgreSQL's
@@ -1302,6 +1430,13 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
     out
 }
 
+/// Whether the `USING` at `at` is that of `CREATE TABLE t USING heap AS …`.
+fn names_a_method(toks: &[Tok<'_>], at: usize) -> bool {
+    let Some(table) = toks[..at].iter().rposition(|t| is_kw(t, "TABLE")).filter(|&table| table > 0) else { return false };
+    ["CREATE", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|kw| is_kw(&toks[table - 1], kw))
+        && !toks[table..at].iter().any(|t| is_kw(t, "AS"))
+}
+
 /// The relations the tokens of a statement that is not DDL name; see
 /// [`statement_lock_set`].
 fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
@@ -1382,7 +1517,7 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         // target's own list (still open, ROW EXCLUSIVE), so its first item
         // may be a subquery; a join's `USING (id)` names columns.
         let deletes_using = depth!().list == Some(TableMode::RowExclusive);
-        if is_kw(t, "USING") && !in_call && (deletes_using || toks.get(i + 1) != Some(&Tok::Punct('('))) {
+        if is_kw(t, "USING") && !in_call && (deletes_using || toks.get(i + 1) != Some(&Tok::Punct('('))) && !names_a_method(toks, i) {
             depth!().list = Some(TableMode::AccessShare);
             i = list_from(toks, i + 1, TableMode::AccessShare, &mut out, &mut item_paren);
             continue;
@@ -1578,6 +1713,62 @@ fn is_create_table_as(toks: &[Tok<'_>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locking_clause_over_with_items_alone_locks_nothing() {
+        for (sql, left) in [
+            ("with q as (select 1 as id) select * from q for update", Some("with q as (select 1 as id) select * from q ")),
+            ("with q as (select id from a for share) select * from q x order by id for update skip locked", Some("with q as (select id from a for share) select * from q x order by id ")),
+            ("with q as (select 1 as id) select * from q, a for update", None),
+            ("with q as (select 1 as id) select * from q join (select id from a) d on true for update", None),
+            ("with q as (select 1 as id) select * from s.q for update", None),
+            ("with q as (select id from q) select id from a for update", None),
+            ("with q as (select 1 as id) select count(*) from q for update", None),
+            ("with q as (select 1 as id) select distinct id from q for update", None),
+            ("with q as (select 1 as id) select id from q group by id for update", None),
+        ] {
+            assert_eq!(without_idle_locks(sql).as_deref(), left, "{sql}");
+        }
+    }
+
+    /// Each as PostgreSQL 18 asks UPDATE for it (a `WITH` item's name is told
+    /// too, which is no table's), in the order they are written.
+    #[test]
+    fn whose_rows_a_locking_clause_locks() {
+        for (sql, locked) in [
+            ("select a.id from a, b for update of a", &["a"][..]),
+            ("select a.id from a, b for update", &["a", "b"]),
+            ("select x.id from a x join b y on x.id = y.id for no key update of y", &["b"]),
+            ("select id from a where id in (select id from b) for update", &["a"]),
+            ("select id, (select max(v) from b) from a for update", &["a"]),
+            ("select * from (select id from a for update) q, b where b.id = q.id", &["a"]),
+            ("select q.id from (select id from b) q for update", &["b"]),
+            ("select q.id from (select id from a where id in (select id from b)) q for update", &["a"]),
+            ("select q.id from (select id, (select max(v) from b) from a) q for update", &["a"]),
+            ("select q.id from (select a.id from a join c on a.id in (select id from b)) q for update", &["a", "c"]),
+            ("select q.id from (select a.id from (a join (select id from b) d on true)) q for update", &["a", "b"]),
+            ("select q.id from (select id from (select id from b) d) q for update", &["b"]),
+            ("select q.id from (with d as (select id from b) select a.id from a, d) q for update", &["a", "d"]),
+            ("select id from a where id in (select id from (select id from b for update) q)", &["b"]),
+            ("insert into c (select id from a) for update", &["a"]),
+            ("(select id from a) for update", &["a"]),
+            ("with q as ((select id from a) for update) select * from q", &["a"]),
+            ("select id from b where id in ((select id from a) for update)", &["a"]),
+            ("select id from b where id in (((select id from a))) for update", &["b"]),
+            ("select * from (((select id from a)) order by id for update) q", &["a"]),
+            ("select id from ((select id from b) q cross join a) for update", &["b", "a"]),
+            ("create table c as (select id from a) for update", &["a"]),
+            ("with q as materialized (select id from b) select a.id from a, q for update", &["a", "q"]),
+            ("with q as (select id from b) select a.id from a, q for update of a", &["a"]),
+            ("insert into c select a.id from a, b for update of a", &["a"]),
+            ("select id from a where exists (select 1 from b) for update of a for share of a", &["a"]),
+            ("select id from a", &[]),
+        ] {
+            let starts = locked_starts(sql);
+            let names: Vec<String> = relation_references(sql).into_iter().filter(|r| starts.contains(&r.span.start)).map(|r| r.name).collect();
+            assert_eq!(names, locked, "{sql}");
+        }
+    }
 
     #[test]
     fn row_locks_ctes_and_whole_text_are_read() {
@@ -1809,6 +2000,8 @@ mod tests {
         assert_eq!(set("CREATE TABLE n AS SELECT * FROM t"), s(&[("t", AS)]));
         assert_eq!(set("CREATE TABLE n (a, b) AS SELECT a, b FROM t JOIN u ON t.id = u.id"), s(&[("t", AS), ("u", AS)]));
         assert_eq!(set("CREATE TEMP TABLE n AS (SELECT * FROM t WHERE x > 1)"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n USING heap AS SELECT a, b FROM t"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n (z) USING u WITH (c = 1) AS SELECT a, b FROM t"), s(&[("t", AS)]));
     }
 }
 

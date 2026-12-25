@@ -23,6 +23,10 @@ CREATE TABLE sales (y INT NOT NULL, m INT NOT NULL, amount INT) PARTITION BY RAN
 CREATE TABLE sales_2026h1 PARTITION OF sales FOR VALUES FROM (2026, 1) TO (2026, 7);
 CREATE TABLE sales_2026h2 PARTITION OF sales FOR VALUES FROM (2026, 7) TO (2027, MINVALUE);
 
+-- A partition has the parent's access method unless it names its own.
+CREATE TABLE events_2025 PARTITION OF events
+    FOR VALUES FROM ('2025-01-01') TO ('2026-01-01') USING column_only;
+
 ALTER TABLE events DETACH PARTITION events_2026_01;
 ALTER TABLE events ATTACH PARTITION events_2026_01
     FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
@@ -44,20 +48,36 @@ Above the engine, as views are (`rql::declared_partitions`,
     (`key = …`, `IN (…)`, `<`, `<=`, `>`, `>=`, `BETWEEN` on the key prune),
     with the `WHERE` pushed into each branch;
   - an `INSERT` is routed row by row (23514 when no partition takes a row
-    and there is no `DEFAULT`);
+    and there is no `DEFAULT`). `RETURNING` gives the rows in the order they
+    were given; where `ON CONFLICT` or a trigger left some out, partition by
+    partition;
   - an `UPDATE` or `DELETE` runs on each partition it can reach, in one
     transaction. An `UPDATE` that assigns the key moves a row its new value
     puts outside its partition, as PostgreSQL does: after the updates, each
     partition's rows outside its bound are inserted through the parent
     (routed as any insert, 23514 where no partition takes one) and deleted
     where they were, in the same transaction. The count and `RETURNING` are
-    the update's.
+    the update's; with a `RETURNING`, moving a row to a partition that has a
+    `BEFORE INSERT` row trigger is refused (0A000).
 - A partition written to by its own name takes only the rows of its bound.
   See [Writing to a partition by name](#writing-to-a-partition-by-name).
 - `ALTER TABLE`, `CREATE INDEX` and `TRUNCATE` on the parent run on every
   partition; `DROP TABLE parent` drops them all. `DROP INDEX` of an index
   made on the parent drops each partition's copy too, and a partition made
   afterwards does not get it.
+
+- A foreign key may reference a partitioned table, its own partitions'
+  included: the row is looked for in the partition its key belongs to, and
+  what is deleted or moved in one partition is asked, and acted on, in all of
+  them. As in PostgreSQL the checks and the actions of a statement on the
+  parent come after its last partition, a row that moves to another partition
+  is updated, not deleted, and an attached table is given the parent's foreign
+  keys, which its rows are checked against. `DETACH PARTITION` is refused
+  while a row references one of the partition's (`23503`), and so are
+  `DROP TABLE` (`2BP01`) and `TRUNCATE` (`0A000`) of one partition alone while
+  a foreign key names the table; `DROP TABLE partition CASCADE` drops that key.
+  A partition's foreign keys have names of their own (`e1_up_fkey`), which the
+  messages give.
 
 - Every statement on the parent takes its table lock on the parent first
   (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write or to make, attach or
@@ -69,6 +89,20 @@ Above the engine, as views are (`rql::declared_partitions`,
   `UPDATE` or `DELETE` over several partitions reads each of them as of its
   own turn, unless the statement also reads the table itself, in a subquery
   for example. Then the whole statement reads the table as it was before it.
+- `ATTACH PARTITION` matches the columns by name: the table must have the
+  parent's columns with the same types, in any order, and no other (`42804`).
+  An analytics table asks for the same order too. The table must have the
+  parent's `NOT NULL`s and `CHECK`s (`42804`; a `CHECK` is found by what it
+  says, not by its name). The parent's primary key and unique keys are made in
+  the table when it does not have them, and duplicate rows refuse the statement
+  (`23505`). So are the parent's other indexes, except in a column-only table,
+  which has none. `RETURNING *` of an `UPDATE … FROM` with an outer join is
+  refused (`0A000`) when a partition it writes has another column order; name
+  the columns.
+- A table with an identity column cannot be attached (`55000`): the parent's
+  sequence numbers the rows of every partition. `ALTER TABLE t ALTER COLUMN c
+  DROP IDENTITY` first. A partition that `DETACH` left has none, and can be
+  attached again; one detached by a release before 1.2.10 may still have its.
 - `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
   while its rows are checked against the bound. Making or attaching a
   partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`
@@ -82,10 +116,18 @@ Above the engine, as views are (`rql::declared_partitions`,
   known from the moment it is there. An `INSERT` into it on the receiving node
   is routed at once.
 
-A `RANGE` key is one or more (up to 32) integer, `date`, `timestamp` or
-`timestamptz` columns; a `LIST` key is one column, which may also be `text`
-or `uuid` (PostgreSQL's rule: 42P16 for a list of several). `MINVALUE` and
-`MAXVALUE` are read.
+A `RANGE` key is one or more (up to 32) integer, `numeric`, `double
+precision`, `date`, `time`, `timestamp`, `timestamptz` or `bytea` columns; a
+`LIST` key is one column, which may also be `text` or `uuid` (PostgreSQL's
+rule: 42P16 for a list of several). `MINVALUE` and `MAXVALUE` are read.
+
+`numeric`, `double precision`, `time` and `bytea` keys are new in 1.2.10. They
+compare as in PostgreSQL: `1.0` and `1.00` are one value, `-0` is `0`, and
+`NaN` is above `infinity`. A key declared `numeric(p, s)`, `timestamp(p)`,
+`timestamptz(p)` or `time(p)` places a row by the rounded value it keeps. A
+data directory with a parent that has such a key cannot be opened by an
+earlier version. A `real`, `boolean`, `interval`, `timetz` or `jsonb` column
+cannot be a key (`0A000`).
 
 A range key of several columns compares as PostgreSQL compares a row: the
 first column that differs decides, so `(2026, 6)` is below `(2026, 7)` and
@@ -158,7 +200,8 @@ table: `CREATE ANALYTICS TABLE … WITH (partition_by = '<column>', partitions =
   partitioning: it writes the parent's `PARTITION BY`, each partition as a
   table with its rows, then `ATTACH PARTITION`
   ([postgres-import.md](postgres-import.md#11-the-other-way-pg_dump)).
-- Text keys compare by bytes.
+- Text keys compare by bytes. A column with a case-insensitive collation
+  cannot be a key (`0A000`).
 - The simple and extended PostgreSQL protocols, the MySQL and SQL Server
   front ends and the native protocol (and so the embedded server) go
   through the rewrite: a native connection runs a statement naming a parent

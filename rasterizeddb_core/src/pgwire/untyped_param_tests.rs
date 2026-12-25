@@ -21,8 +21,11 @@ pub(super) async fn bound(db: &Arc<Database>, s: &mut Session, sql: &str, values
     bind.extend_from_slice(&0i16.to_be_bytes());
     s.state.error_in_batch = false;
     Box::pin(handle_parse(db, &mut s.state, &mut s.server, &parse)).await.unwrap();
-    Box::pin(handle_bind(db, &mut s.state, &mut s.server, bind)).await.unwrap();
-    Box::pin(handle_execute(db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+    // Nothing more is asked of a statement refused as it is parsed.
+    if !s.state.error_in_batch {
+        Box::pin(handle_bind(db, &mut s.state, &mut s.server, bind)).await.unwrap();
+        Box::pin(handle_execute(db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+    }
     s.state.error_in_batch = false;
     let mut rows = Vec::new();
     loop {

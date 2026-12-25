@@ -43,6 +43,11 @@ const GATHER: usize = 8 << 20;
 const GATHER_ROWS: usize = 2 << 20;
 /// What one thread encodes, and one append writes, at a time.
 const BLOCK: usize = 256 << 10;
+/// And how many rows at most. A row being written takes some 1.5 KB however
+/// short it is: eight megabytes of `7` were gigabytes.
+const BLOCK_ROWS: usize = 4096;
+/// The blocks held as rows at a time, one a thread.
+const WAVE: usize = 16;
 
 type Target = Arc<Table<DbStorageProvider>>;
 
@@ -539,11 +544,8 @@ impl Rows<'_> {
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
-            let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |p| at + p);
-            let mut line = &text[at..end];
-            if let Some(cut) = line.strip_suffix('\r') {
-                line = cut;
-            }
+            let end = super::text_line_end(&bytes[at..]).map_or(bytes.len(), |p| at + p);
+            let line = &text[at..at + super::without_cr(&bytes[at..end]).len()];
             let next = end + 1;
             if line == "\\." {
                 self.ended = true;
@@ -580,10 +582,7 @@ impl Rows<'_> {
             }
             if escaped {
                 self.values.clear();
-                let (mut rows, _, _) = super::text_rows(b, copy, true, super::Most { rows: 2, fields: self.shape.columns.len(), header: false }).ok()?;
-                // An empty line is a row of one empty field.
-                let row = if rows.len() == 1 { rows.pop()? } else { return None };
-                for value in &row {
+                for value in &super::text_row(b, copy, super::Most { rows: 2, fields: self.shape.columns.len(), header: false }, 0).ok()? {
                     self.push(value.as_deref())?;
                 }
             }
@@ -627,7 +626,8 @@ impl Rows<'_> {
                 if (!ends && bytes[stop] == copy.quote) || field.contains('\r') {
                     break;
                 }
-                if ends && self.values.is_empty() && field == "\\." {
+                // The end only as the data's last line (`csv_rows`).
+                if last && stop + 1 == bytes.len() && ends && self.values.is_empty() && field == "\\." {
                     self.ended = true;
                     return Some(());
                 }
@@ -643,7 +643,7 @@ impl Rows<'_> {
             }
             // The rest of the block by the statement path's reader.
             self.values.clear();
-            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last, super::Most::ALL).ok()?;
+            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last, super::Most::ALL, &mut Vec::new()).ok()?;
             if used != bytes.len() - start {
                 return None;
             }
@@ -697,6 +697,14 @@ impl Rows<'_> {
     }
 }
 
+/// Whether the end of `rows`, whole lines and one without its line feed, is
+/// a line `\.`: whether that one ends a CSV copy depends on what follows it,
+/// so no block ends there.
+fn is_marker(rows: &[u8]) -> bool {
+    let line = rows.strip_suffix(b"\r").unwrap_or(rows);
+    line.strip_suffix(b"\\.").is_some_and(|before| before.is_empty() || before.ends_with(b"\n"))
+}
+
 /// Where the whole rows at the start of `buf` can be cut into blocks: each
 /// block's end, the last one the end of the last whole row. Nothing when the
 /// format's rows cannot be told apart without reading them.
@@ -706,14 +714,23 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
     let mut last = 0;
     match copy.format {
         Format::Text => {
-            while from + BLOCK < buf.len() {
-                let Some(p) = memchr::memchr(b'\n', &buf[from + BLOCK..]) else { break };
-                last = from + BLOCK + p + 1;
+            while from < buf.len() {
+                let full = &buf[from..(from + BLOCK).min(buf.len())];
+                let past = match memchr::memchr_iter(b'\n', full).nth(BLOCK_ROWS - 1) {
+                    Some(p) => from + p,
+                    None if from + BLOCK < buf.len() => from + BLOCK,
+                    None => break,
+                };
+                // (A line feed behind a backslash is one of a value.)
+                last = match memchr::memchr_iter(b'\n', &buf[past..]).map(|p| past + p).find(|p| !super::escaped(buf, *p)) {
+                    Some(p) => p + 1,
+                    None => break,
+                };
                 ends.push(last);
                 from = last;
             }
-            if let Some(p) = memchr::memrchr(b'\n', &buf[last..]) {
-                last += p + 1;
+            if let Some(p) = memchr::memrchr_iter(b'\n', &buf[last..]).map(|p| last + p).find(|p| !super::escaped(buf, *p)) {
+                last = p + 1;
                 ends.push(last);
             }
         }
@@ -722,14 +739,17 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
                 return Vec::new();
             }
             let mut quoted = false;
+            let mut rows = 0;
             for p in memchr::memchr2_iter(copy.quote, b'\n', buf) {
                 if buf[p] == copy.quote {
                     quoted = !quoted;
-                } else if !quoted {
+                } else if !quoted && !is_marker(&buf[last..p]) {
                     last = p + 1;
-                    if last - from >= BLOCK {
+                    rows += 1;
+                    if last - from >= BLOCK || rows == BLOCK_ROWS {
                         ends.push(last);
                         from = last;
+                        rows = 0;
                     }
                 }
             }
@@ -740,6 +760,7 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
         Format::Binary => {
             let word = |at: usize| buf.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
             let mut at = 0;
+            let mut rows = 0;
             'rows: while let Some(count) = buf.get(at..at + 2).map(|b| i16::from_be_bytes([b[0], b[1]])) {
                 if count < 0 {
                     // The trailer, and nothing after it.
@@ -755,9 +776,11 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
                     break;
                 }
                 last = at;
-                if last - from >= BLOCK {
+                rows += 1;
+                if last - from >= BLOCK || rows == BLOCK_ROWS {
                     ends.push(last);
                     from = last;
+                    rows = 0;
                 }
             }
             if last > from {
@@ -801,7 +824,7 @@ impl Lane {
         // would have written them (`Lane::sent_on`); any other table's by
         // the statements, as before.
         let sent_on = database.replication.is_active();
-        if copy.format == Format::Csv && copy.escape != copy.quote {
+        if copy.format == Format::Csv && (copy.escape != copy.quote || copy.forces_nulls()) {
             return None;
         }
         // The text is cut at them.
@@ -921,66 +944,58 @@ impl Lane {
                 })
             })
         };
-        let mut blocks = read(self, &spans);
-        // An analytics table's missing partitions, made for all of them at
-        // once, and their blocks read again.
-        let keys: Vec<_> = blocks
-            .iter()
-            .filter_map(|b| match b {
-                Err(Declined::Unrouted(keys)) => Some(keys.iter().cloned()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !keys.is_empty()
-            && let Some((routes, _)) = &mut self.routes
-            && routes.grow(database, state, &keys).await?
-        {
-            let again: Vec<usize> =
-                (0..blocks.len()).filter(|i| matches!(blocks[*i], Err(Declined::Unrouted(_)))).collect();
-            let spans: Vec<Range<usize>> = again.iter().map(|i| spans[*i].clone()).collect();
-            for (i, block) in again.into_iter().zip(read(self, &spans)) {
-                blocks[i] = block;
-            }
-        }
-        let Some(tx) = state.current_tx() else {
-            return Ok((spans.into_iter().map(Loaded::Statements).collect(), false));
+        let mut out = Vec::with_capacity(spans.len());
+        // Those from `at` on, by the statements.
+        let rest = |mut out: Vec<Loaded>, at: usize| {
+            out.extend(spans[at..].iter().cloned().map(Loaded::Statements));
+            Ok((out, false))
         };
-        let mut out = Vec::with_capacity(blocks.len());
-        let mut blocks = blocks.into_iter().zip(spans);
-        while let Some((block, span)) = blocks.next() {
-            if let Err(e) = crate::core::cancel::step().await {
-                out.push(Loaded::Failed(e.as_str().to_string()));
-                return Ok((out, false));
-            }
-            let Ok(block) = block else {
-                // This one by the statements; those after it wait for it, as
-                // a row it refuses ends the copy.
-                out.push(Loaded::Statements(span));
-                for (_, span) in blocks {
-                    out.push(Loaded::Statements(span));
+        for (first, wave) in spans.chunks(WAVE).enumerate().map(|(n, wave)| (n * WAVE, wave)) {
+            let mut blocks = read(self, wave);
+            // An analytics table's missing partitions, made for all of them
+            // at once, and their blocks read again.
+            let keys: Vec<_> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Err(Declined::Unrouted(keys)) => Some(keys.iter().cloned()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if !keys.is_empty()
+                && let Some((routes, _)) = &mut self.routes
+                && routes.grow(database, state, &keys).await?
+            {
+                let again: Vec<usize> =
+                    (0..blocks.len()).filter(|i| matches!(blocks[*i], Err(Declined::Unrouted(_)))).collect();
+                let unread: Vec<Range<usize>> = again.iter().map(|i| wave[*i].clone()).collect();
+                for (i, block) in again.into_iter().zip(read(self, &unread)) {
+                    blocks[i] = block;
                 }
-                return Ok((out, false));
-            };
-            let ended = block.ended;
-            let count = block.count;
-            let written = match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
-                Ok(written) => written,
-                Err(e) => {
-                    out.push(Loaded::Failed(e));
+            }
+            let Some(tx) = state.current_tx() else { return rest(out, first) };
+            for (at, block) in (first..).zip(blocks) {
+                if let Err(e) = crate::core::cancel::step().await {
+                    out.push(Loaded::Failed(e.as_str().to_string()));
                     return Ok((out, false));
                 }
-            };
-            if !written {
-                out.push(Loaded::Statements(span));
-                for (_, span) in blocks {
-                    out.push(Loaded::Statements(span));
+                // This one by the statements; those after it wait for it, as
+                // a row it refuses ends the copy.
+                let Ok(block) = block else { return rest(out, at) };
+                let ended = block.ended;
+                let count = block.count;
+                match owner::under(&database.transactions, tx, OwnerKind::Block, self.write(database, block, tx)).await {
+                    Ok(true) => {}
+                    Ok(false) => return rest(out, at),
+                    Err(e) => {
+                        out.push(Loaded::Failed(e));
+                        return Ok((out, false));
+                    }
                 }
-                return Ok((out, false));
-            }
-            out.push(Loaded::Rows(count, span));
-            if ended {
-                return Ok((out, true));
+                out.push(Loaded::Rows(count, spans[at].clone()));
+                if ended {
+                    return Ok((out, true));
+                }
             }
         }
         Ok((out, false))
@@ -1090,24 +1105,45 @@ impl Lane {
         if rest.is_empty() {
             return Ok(());
         }
+        crate::core::cancel::go_on()?;
         let tx = state.current_tx().ok_or("the load's transaction ended before its rows were written")?;
         owner::under(&database.transactions, tx, OwnerKind::Block, add_groups(rest, tx)).await
     }
 }
 
 /// Encodes `loading` on every core and adds each table's row groups to it.
-async fn add_groups(loading: Vec<(Target, Loading)>, tx: TxId) -> Result<(), String> {
-    if loading.is_empty() {
-        return Ok(());
-    }
-    let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
-    for group in encoded {
-        let (table, group) = group.map_err(|e| e.to_string())?;
-        if let Some(group) = group {
-            crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
+/// Its type is hidden: written out it is past the compiler's recursion limit.
+fn add_groups(
+    loading: Vec<(Target, Loading)>,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        if loading.is_empty() {
+            return Ok(());
         }
-    }
-    Ok(())
+        // The load's first rows, which its statements wrote, wait in the
+        // table's row files, and a scan comes to those last: ahead of the
+        // groups here, a table's rows stay in the order they came in.
+        let mut before: Vec<Target> = Vec::new();
+        for (table, _) in &loading {
+            if !before.iter().any(|t| Arc::ptr_eq(t, table)) {
+                before.push(table.clone());
+            }
+        }
+        for table in before {
+            Box::pin(crate::core::columnar::store::gather(&*table, tx, None)).await.map_err(|e| e.to_string())?;
+        }
+        let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
+        for group in encoded {
+            let (table, group) = group.map_err(|e| e.to_string())?;
+            if let Some(group) = group {
+                crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
+                // (Many small loads make many small groups.)
+                crate::core::columnar::store::reclaim_soon(table);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Whether nothing the table declares makes more of a row than its columns
@@ -1143,5 +1179,62 @@ fn off_the_reactor<R>(f: impl FnOnce() -> R) -> R {
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_bounded_in_rows_and_in_bytes() {
+        let most = |buf: &[u8], sql: &str, done: bool| {
+            let copy = crate::pgwire::copy::parse(sql).unwrap();
+            let ends = cuts(buf, &copy, done);
+            assert_eq!(ends.last(), Some(&buf.len()), "{sql}");
+            assert!(ends.windows(2).all(|w| w[0] < w[1]), "{sql}");
+            let mut from = 0;
+            let mut most = (0, 0);
+            for end in ends {
+                assert_eq!(buf[end - 1], b'\n', "{sql}");
+                let rows = memchr::memchr_iter(b'\n', &buf[from..end]).count();
+                most = (most.0.max(rows), most.1.max(end - from));
+                from = end;
+            }
+            most
+        };
+        for sql in ["COPY t FROM STDIN", "COPY t FROM STDIN (FORMAT csv)"] {
+            for rows in [1, BLOCK_ROWS - 1, BLOCK_ROWS, BLOCK_ROWS + 1, 10 * BLOCK_ROWS + 7] {
+                let short = b"7\n".repeat(rows);
+                assert_eq!(most(&short, sql, true).0, rows.min(BLOCK_ROWS), "{sql}: {rows}");
+            }
+            let mut long = vec![b'x'; 1000];
+            long.push(b'\n');
+            let (rows, bytes) = most(&long.repeat(3000), sql, true);
+            assert!(rows < BLOCK_ROWS && bytes <= BLOCK + long.len(), "{sql}: {rows} rows, {bytes} bytes");
+            // A row longer than a block is one block.
+            let mut huge = vec![b'x'; 2 * BLOCK];
+            huge.push(b'\n');
+            assert_eq!(most(&huge.repeat(3), sql, true), (1, huge.len()), "{sql}");
+        }
+        // A line feed behind a backslash is no row's end, one behind two is.
+        let copy = crate::pgwire::copy::parse("COPY t FROM STDIN").unwrap();
+        assert_eq!(cuts(b"a\\\nb\nc\\\n", &copy, false), vec![5]);
+        assert_eq!(cuts(b"a\\\\\nb\\\n", &copy, false), vec![4]);
+        assert_eq!(cuts(b"a\nb\\\n", &copy, true), vec![2, 5]);
+        let mut run = b"7\n".repeat(BLOCK_ROWS - 1);
+        run.extend_from_slice(b"x\\\ny\nz\n");
+        assert_eq!(cuts(&run, &copy, false), vec![run.len() - 2, run.len()]);
+        // A CSV line `\.` stays with what follows it.
+        let csv = crate::pgwire::copy::parse("COPY t FROM STDIN (FORMAT csv)").unwrap();
+        assert_eq!(cuts(b"a\n\\.\n", &csv, false), vec![2]);
+        assert_eq!(cuts(b"a\n\\.\r\n", &csv, true), vec![2, 6]);
+        assert_eq!(cuts(b"a\n\\.\nb\n", &csv, false), vec![7]);
+        // The rows of a gather not ended yet wait for their rest.
+        let copy = crate::pgwire::copy::parse("COPY t FROM STDIN").unwrap();
+        let mut open = b"7\n".repeat(BLOCK_ROWS + 5);
+        let whole = open.len();
+        open.extend_from_slice(b"12");
+        assert_eq!(cuts(&open, &copy, false), vec![2 * BLOCK_ROWS, whole]);
     }
 }

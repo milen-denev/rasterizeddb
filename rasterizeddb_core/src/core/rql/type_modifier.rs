@@ -98,23 +98,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's declared type modifiers.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<TypeModifier> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<TypeModifier>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<TypeModifier> = Vec::new();
     if len < TYPE_MODIFIER_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; TYPE_MODIFIER_SIZE as usize];
     for i in 0..(len / TYPE_MODIFIER_SIZE) {
         let mut position = i * TYPE_MODIFIER_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -134,7 +130,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<TypeModifier> {
             Err(e) => log::error!("Skipping unreadable type modifier record: {}", e),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Appends a modifier, superseding any earlier one for the same column.
@@ -278,9 +274,9 @@ pub fn compression_of(column: &str, modifiers: &[TypeModifier]) -> Option<i32> {
 
 /// The element type `INTEGER[]`, `int4[]`, `boolean ARRAY` or
 /// `numeric(10,2)[]` declares, as a [`TextTypmod::Element`]; `None` for a type
-/// that is not an array, and for an array of text (`text[]`, `varchar(n)[]`),
-/// of `json`/`jsonb`, or of a type this cannot read, which stay the untyped
-/// array of text elements every array once was.
+/// that is not an array, and for an array of text (`text[]`, `varchar(n)[]`)
+/// or of a type this cannot read, which stay the untyped array of text
+/// elements every array once was.
 pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
     use crate::core::db_type::DbType;
     let upper = declared.trim().to_ascii_uppercase();
@@ -327,7 +323,8 @@ pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
         },
     };
     match db_type {
-        DbType::ARRAY | DbType::JSONTEXT | DbType::JSON | DbType::JSONB => None,
+        DbType::ARRAY => None,
+        DbType::JSON => element_typmod(DbType::JSONB.to_byte(), None),
         // Text elements are kept as written, the untyped array every array
         // once was, unless a length holds them (`varchar(5)[]`).
         DbType::STRING | DbType::CHAR => match modifier {
@@ -418,6 +415,17 @@ pub fn element_code(raw: u32) -> u8 {
 pub fn described_element(raw: u32) -> Option<u8> {
     let code = element_code(raw);
     (code != crate::core::db_type::DbType::STRING.to_byte()).then_some(code)
+}
+
+/// The name of an array type whose elements are kept as text and declared
+/// otherwise, a `varchar(5)[]` or a `character(3)[]`, as an error names it.
+pub fn text_array_name(typmod: Option<TextTypmod>) -> Option<&'static str> {
+    let Some(TextTypmod::Element(raw)) = typmod else { return None };
+    match element_modifier(raw)? {
+        ElementModifier::Varchar(_) => Some("character varying[]"),
+        ElementModifier::Bpchar(_) => Some("character[]"),
+        _ => None,
+    }
 }
 
 /// The element modifier a [`TextTypmod::Element`] value holds.
@@ -521,7 +529,12 @@ pub fn element_db_type(code: u32) -> Option<crate::core::db_type::DbType> {
 
 /// An element type's name as PostgreSQL writes it (`integer`), for errors.
 fn element_type_name(code: u32) -> &'static str {
-    element_db_type(code).map_or("unknown", |t| crate::core::value_codec::pg_input_type_name(&t))
+    match element_db_type(code) {
+        // (An input error calls either one `json`.)
+        Some(crate::core::db_type::DbType::JSONB) => "jsonb",
+        Some(t) => crate::core::value_codec::pg_input_type_name(&t),
+        None => "unknown",
+    }
 }
 
 /// The stored length of a bare `bpchar` column, which has none.
@@ -584,9 +597,20 @@ impl PackedTypmod {
 
     pub fn pack(t: TextTypmod) -> Option<PackedTypmod> {
         let (kind, n) = match t {
-            TextTypmod::Bpchar(n) => (0u32, n),
+            TextTypmod::Bpchar(n) => {
+                PADDED_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                (0u32, n)
+            }
             TextTypmod::Varchar(n) => (1, n),
-            TextTypmod::Precision(p) => (2, p),
+            TextTypmod::Precision(p) => {
+                if p & CATALOGUE_TYPE != 0 {
+                    CATALOGUE_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if reg_name(p & !CATALOGUE_TYPE).is_some() {
+                        REG_COLUMNS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                (2, p)
+            }
             TextTypmod::Element(b) => (3, b),
             TextTypmod::Bits(n) => (2, n | BIT_LENGTH),
         };
@@ -765,6 +789,15 @@ pub fn assign_bytes(field: &crate::core::row::schema::SchemaField, bytes: &[u8])
         return crate::core::value_codec::hold_array_elements_to(bytes, &element, element_modifier(code), false);
     }
     if let TextTypmod::Precision(p) = typmod {
+        if p & CATALOGUE_TYPE != 0 {
+            return match catalogue_type_of(field) {
+                // (A `regclass` and its kin are oids.)
+                Some(oid) if oid == 26 || reg_name(oid).is_some() => oid_bytes(bytes),
+                Some(19) => Ok(name_bytes(bytes)),
+                Some(18) => Ok(char_bytes(bytes)),
+                _ => Ok(None),
+            };
+        }
         // A time value assigned to a column of declared precision is rounded
         // to it, as PostgreSQL's assignment does.
         let rounded = round_time_bytes(&field.db_type, bytes, p);
@@ -814,6 +847,10 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         // `timestamp(0)[]` elements are typed so; a column is `DATETIME`).
         DbType::DATETIME | DbType::TIMESTAMP => {
             let raw = <[u8; 8]>::try_from(bytes).ok()?;
+            // An infinity has no digits to round.
+            if crate::core::session_zone::is_infinite(i64::from_le_bytes(raw)) {
+                return Some(raw.to_vec());
+            }
             let offset = crate::core::value_codec::PG_EPOCH_OFFSET_US;
             let pg = i64::from_le_bytes(raw).wrapping_sub(offset);
             let rounded = round_sqlserver_micros(pg, precision).unwrap_or_else(|| round_micros(pg, precision & PRECISION_DIGITS));
@@ -825,6 +862,9 @@ pub fn round_time_bytes(db_type: &crate::core::db_type::DbType, bytes: &[u8], pr
         }
         DbType::INTERVAL if bytes.len() == 16 => {
             let mut iv = crate::core::pg_types::decode_interval(bytes)?;
+            if iv.infinity().is_some() {
+                return Some(bytes.to_vec());
+            }
             restrict_interval_fields(&mut iv, precision >> INTERVAL_FIELDS_SHIFT);
             iv.micros = round_micros(iv.micros, precision & PRECISION_DIGITS);
             Some(crate::core::pg_types::encode_interval(iv))
@@ -854,6 +894,137 @@ pub const SQLSERVER_DATETIME: u32 = 1 << 16;
 /// SQL Server's `smalldatetime` (`timestamp(smalldatetime)`): rounded to the
 /// minute, up from 29.999 seconds. Its digits are 0.
 pub const SQLSERVER_SMALLDATETIME: u32 = 2 << 16;
+/// A [`TextTypmod::Precision`] flag of a `bigint` or a text column: declared
+/// as one of the catalogues' types, whose oid the low bits are.
+const CATALOGUE_TYPE: u32 = 1 << 28;
+
+/// Set once a column of such a type is met. Asked before a statement is read
+/// for one, as few databases have any.
+static CATALOGUE_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same for a column of `regclass` or one of its kin.
+static REG_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same for a column declared `character(n)`.
+static PADDED_COLUMNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether some table may have a column declared `character(n)`.
+pub(crate) fn has_padded_columns() -> bool {
+    PADDED_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether some table may have a column declared `oid`, `name` or `"char"`.
+pub(crate) fn has_catalogue_columns() -> bool {
+    CATALOGUE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether some table may have a column of `regclass` or one of its kin.
+pub(crate) fn has_reg_columns() -> bool {
+    REG_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The types of a named object's oid a column may have, each with its own
+/// oid. The other four name objects whose oids PostgreSQL does not keep from
+/// one release to the next.
+pub(crate) const REG_COLUMN_TYPES: [(&str, u32); 6] =
+    [("regclass", 2205), ("regtype", 2206), ("regproc", 24), ("regprocedure", 2202), ("regrole", 4096), ("regnamespace", 4089)];
+
+/// The one of [`REG_COLUMN_TYPES`] whose oid is `oid`.
+pub(crate) fn reg_name(oid: u32) -> Option<&'static str> {
+    REG_COLUMN_TYPES.iter().find(|(_, of)| *of == oid).map(|(name, _)| *name)
+}
+
+/// The type `field` was declared as, when that is one of [`REG_COLUMN_TYPES`].
+pub(crate) fn reg_type_of(field: &crate::core::row::schema::SchemaField) -> Option<&'static str> {
+    if !has_reg_columns() { None } else { catalogue_type_of(field).and_then(reg_name) }
+}
+
+/// The same of a declaration that has no field yet.
+pub(crate) fn reg_type_in(typmod: Option<TextTypmod>) -> Option<&'static str> {
+    match typmod {
+        Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => reg_name(p & !CATALOGUE_TYPE),
+        _ => None,
+    }
+}
+
+/// The mark of a column declared `oid`, `regclass` or one of its kin, held in
+/// a `bigint`, or `name` or `"char"`, held in a text: by it the column is
+/// described as what it was declared. `None` for any other type.
+pub(crate) fn parse_catalogue_type(declared: &str) -> Option<TextTypmod> {
+    let text = declared.trim();
+    let bare = match text.get(..11) {
+        Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &text[11..],
+        _ => text,
+    };
+    let oid = match bare {
+        t if t.eq_ignore_ascii_case("oid") => 26,
+        t if t.eq_ignore_ascii_case("name") => 19,
+        "\"char\"" => 18,
+        t => REG_COLUMN_TYPES.iter().find(|(name, _)| t.eq_ignore_ascii_case(name))?.1,
+    };
+    Some(TextTypmod::Precision(CATALOGUE_TYPE | oid))
+}
+
+/// The oid of the type `field` was declared as, when that is `oid`, `name`,
+/// `"char"` or one of [`REG_COLUMN_TYPES`].
+pub(crate) fn catalogue_type_of(field: &crate::core::row::schema::SchemaField) -> Option<u32> {
+    use crate::core::db_type::DbType;
+    match field.text_typmod() {
+        Some(TextTypmod::Precision(p)) if p & CATALOGUE_TYPE != 0 => match (&field.db_type, p & !CATALOGUE_TYPE) {
+            (DbType::I64, ty) if ty == 26 || reg_name(ty).is_some() => Some(ty),
+            (DbType::STRING, ty @ (18 | 19)) => Some(ty),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The bytes a `name` has room for, one less than its 64.
+const NAME_BYTES: usize = 63;
+
+/// A text for a column declared `name`, when it is longer than one: cut, as
+/// PostgreSQL cuts it, before the character that does not fit.
+fn name_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() <= NAME_BYTES {
+        return None;
+    }
+    let end = (0..=NAME_BYTES).rev().find(|at| bytes[*at] & 0xC0 != 0x80)?;
+    Some(bytes[..end].to_vec())
+}
+
+/// A text for a column declared `"char"`, when it is longer than one: its
+/// first byte, one that is no ASCII written as PostgreSQL shows it, `\303`.
+fn char_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let octal = |b: &u8| (b'0'..=b'7').contains(b);
+    match bytes {
+        [] => None,
+        [first, ..] if *first >= 0x80 => Some(format!("\\{first:03o}").into_bytes()),
+        [b'\\', a @ b'0'..=b'3', b, c] if octal(b) && octal(c) => {
+            let byte = (a - b'0') << 6 | (b - b'0') << 3 | (c - b'0');
+            match byte {
+                0 => Some(Vec::new()),
+                0x80.. => None,
+                _ => Some(vec![byte]),
+            }
+        }
+        [_] => None,
+        [first, ..] => Some(vec![*first]),
+    }
+}
+
+/// The eight bytes of a value for a column declared `oid`: PostgreSQL counts
+/// one below zero from the top of 32 bits, and has none past them.
+fn oid_bytes(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Ok(raw) = <[u8; 8]>::try_from(bytes) else { return Ok(None) };
+    let value = i64::from_le_bytes(raw);
+    if u32::try_from(value).is_ok() {
+        return Ok(None);
+    }
+    match i32::try_from(value) {
+        Ok(below) => Ok(Some(i64::from(below as u32).to_le_bytes().to_vec())),
+        Err(_) => Err("OID out of range".to_string()),
+    }
+}
 
 /// A timestamp's microseconds (on any epoch a whole minute apart from the
 /// Unix one) as SQL Server's `datetime` or `smalldatetime` keeps them, per
@@ -917,6 +1088,31 @@ fn parse_interval_fields(text: &str) -> Option<Result<TextTypmod, String>> {
         Some(Err(_)) => return Some(Err(format!("invalid type modifier '{}'", digits.unwrap_or_default()))),
     };
     Some(Ok(TextTypmod::Precision(precision | (range << INTERVAL_FIELDS_SHIFT))))
+}
+
+/// `value`, a literal written for `field`, with the units an `interval
+/// <fields>` column gives it: `'5'` is five hours in an `interval hour` one.
+/// It was read as five seconds and cut to none.
+pub(crate) fn in_declared_fields<'a>(value: &'a str, field: &crate::core::row::schema::SchemaField) -> std::borrow::Cow<'a, str> {
+    use crate::core::pg_types::{encode_interval, format_interval, parse_interval, parse_interval_in};
+    use std::borrow::Cow;
+    let written = value.trim();
+    if field.db_type != crate::core::db_type::DbType::INTERVAL || !(written.starts_with('\'') && written.ends_with('\'')) {
+        return Cow::Borrowed(value);
+    }
+    let Some(TextTypmod::Precision(p)) = field.text_typmod() else { return Cow::Borrowed(value) };
+    let range = p >> INTERVAL_FIELDS_SHIFT;
+    if range == 0 {
+        return Cow::Borrowed(value);
+    }
+    let text = crate::core::value_codec::unquote_sql(written);
+    match parse_interval_in(&text, range) {
+        Ok(read) if parse_interval(&text) != Some(read) => match format_interval(&encode_interval(read)) {
+            Some(said) => Cow::Owned(format!("'{said}'")),
+            None => Cow::Borrowed(value),
+        },
+        _ => Cow::Borrowed(value),
+    }
 }
 
 /// `iv` cut to the fields `range` keeps, as PostgreSQL's assignment to
@@ -1010,6 +1206,20 @@ pub fn parse_bit_typmod(declared: &str) -> Option<Result<TextTypmod, String>> {
         Ok(n) => Ok(TextTypmod::Bits(n as u32)),
         Err(_) => Err(format!("invalid type modifier '{digits}'")),
     })
+}
+
+/// The type `ty` as a cast that keeps every bit names it. PostgreSQL takes no
+/// length for a function's argument, result or variable from its type, and
+/// a cast to a bare `bit` is one to `bit(1)`.
+pub fn without_bit_length(ty: &str) -> &str {
+    let name = ty.trim();
+    if name.eq_ignore_ascii_case("bit") {
+        "\"bit\""
+    } else if name.eq_ignore_ascii_case("bit[]") {
+        "\"bit\"[]"
+    } else {
+        ty
+    }
 }
 
 /// `text` blank-padded to `n` characters (PostgreSQL counts characters, not
@@ -1160,7 +1370,8 @@ pub fn is_bpchar_type(declared: &str) -> bool {
 /// and an array of either.
 pub fn parse_text_typmod(declared: &str) -> Option<Result<TextTypmod, String>> {
     let text = declared.trim();
-    if text.contains('[') {
+    // (`"char"` is a type of its own, `parse_catalogue_type`.)
+    if text.contains('[') || text == "\"char\"" {
         return None;
     }
     let (name, args) = match text.find('(') {
@@ -1317,6 +1528,8 @@ mod tests {
         assert_eq!(element("timestamp(0)[]").1, Some(ElementModifier::Precision(0)));
         assert_eq!(element("timestamp(3) with time zone[]"), (DbType::DATETIME, Some(ElementModifier::Precision(3))));
         assert_eq!(element("int[]"), (DbType::I32, None));
+        assert_eq!(element("jsonb[]"), (DbType::JSONB, None));
+        assert_eq!(element("json[]"), (DbType::JSONTEXT, None));
         // The code alone, as every array typed before modifiers were kept.
         assert!(matches!(parse_array_element("int[]"), Some(TextTypmod::Element(c)) if c == u32::from(DbType::I32.to_byte())));
         // Text with no length stays the untyped array.

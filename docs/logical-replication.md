@@ -38,9 +38,10 @@ in the startup packet is accepted and not required.
 
 Every row a transaction stamps is recorded at the storage layer: an insert's
 new image, a delete's old one, an update's both (`core::cdc`). At commit the
-transaction's rows are decoded against the tables' schemas into text and
-given a position in commit order; each slot of the database queues the
-transaction, and a consumer reads it from there.
+transaction's rows are decoded into text, each by its table's columns and
+name as they were when the row was written, and given a position in commit
+order; each slot of the database queues the transaction, and a consumer
+reads it from there.
 
 Positions ("LSNs") number committed transactions. They start from the clock
 at process start, and past every position a durable slot has kept, so they
@@ -61,6 +62,22 @@ A durable slot is kept in the database's directory, `rdb_cdc/`:
   server stopped between the two) is skipped: the transaction log's verdict
   on it is read with the record. Segments go once every durable slot has
   confirmed past them.
+- `open-*.part` and `whole-*.part`: a **large transaction** on its way to the
+  spool. What an open transaction (or a savepoint of it) changed waits in
+  memory up to 16 MB and past that in a file here; its commit writes the
+  record from it a piece at a time, makes it durable, and only then takes its
+  position and becomes a segment of its own. It takes the disk twice for that
+  moment. Nothing of it is sent before its commit, it holds back no slot's
+  position while it is open, and its files go when it ends without a commit
+  or, after a crash, at the next start. From 1 GB on the log says how large
+  an open transaction's file has become.
+- `prepared-*.changes`: what a transaction ended with `PREPARE TRANSACTION`
+  changed, durable before `PREPARE TRANSACTION` answers. `COMMIT PREPARED`
+  gives it to the slots from there, also after a restart; the file goes once
+  the outcome is on disk, that of a `ROLLBACK PREPARED` too.
+
+A consumer is given a transaction once its commit is on disk, also under
+`synchronous_commit = off`.
 
 After a restart or a crash, each durable slot is open again at its
 confirmed position (`START_REPLICATION` from that position, or later), and
@@ -110,6 +127,17 @@ before stamping it (an update already does). In a database that has a slot:
   to its spool instead.)
 - A slot is not copied to a standby or a promoted replica: after a
   failover the consumer creates its slot again on the new primary.
+- **Large transactions.** With a durable slot a transaction of any size is
+  captured, committed and sent in bounded memory (before 1.2.10 its changes
+  were held whole, several times over, and past 1 GiB as text they could be
+  missing from the stream). In a database that has only temporary slots, or
+  is in memory, the changes of an open transaction still wait in memory until
+  it ends.
+- **Going back to 1.2.9.** It reads the spool this version writes, except a
+  single transaction whose changes take more than 1 GiB as text: 1.2.9 stops
+  at it with "a change stream record … could not be read" and sends that slot
+  nothing further. Let every consumer confirm past such a transaction before
+  going back, or drop the slot and create it again.
 - **No exported snapshot.** `CREATE_REPLICATION_SLOT` returns no snapshot
   name. A consumer that creates the slot first and then copies the tables
   sees every change at least once; a row committed between the two may be
@@ -122,7 +150,8 @@ before stamping it (an update already does). In a database that has a slot:
   cancel, `statement_timeout` or `lock_timeout`, and leaves no slot. A
   block that has written cannot create one itself (`25001`).
 - `TRUNCATE` and schema changes are not streamed. A table's `Relation`
-  message is sent again when its columns change.
+  message is sent again when its columns or its name change, before the
+  first row that is so, also within one transaction.
 - Protocol version 1: no streaming of transactions in progress, no
   two-phase messages, no origin or type messages. Values are text.
 - No row filters, no column lists, no `FOR TABLES IN SCHEMA` (refused, not

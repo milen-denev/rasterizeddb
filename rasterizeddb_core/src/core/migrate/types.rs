@@ -11,7 +11,7 @@
 //! [`value_codec::encode_literal`] — the same encoder the storage layer
 //! uses — before a statement is built from it. This is not belt-and-braces:
 //! the insert path *coerces* rather than refuses, so a `numeric` with ten
-//! decimal places, a timestamp of `infinity` and an unparseable `inet` are each
+//! decimal places, a timestamp of the year zero and an unparseable `inet` are each
 //! stored as a zero, with the statement reporting success. An import that
 //! turned a balance of 0.1234567891 into 0 and said `INSERT 1` would be the
 //! worst thing this feature could do, so the check happens here, before the
@@ -486,8 +486,7 @@ pub fn literal(mapping: &Mapping, value: Option<&str>) -> Result<String, String>
 
         Conversion::Timestamp => checked(mapping, value).map_err(|_| {
             format!(
-                "{:?} is not a timestamp this engine can store; `infinity`, `-infinity` and dates \
-                 before 1 AD have no representation here",
+                "{:?} is not a timestamp this engine can store: it is none, or past the range of one",
                 value
             )
         }),
@@ -790,7 +789,7 @@ mod tests {
         assert_eq!(lit("numeric", "1e40").unwrap(), "'1e40'");
         assert!(lit("uuid", "not-a-uuid").is_err());
         assert!(lit("inet", "garbage").is_err());
-        assert!(lit("timestamptz", "infinity").is_err());
+        assert_eq!(lit("timestamptz", "infinity").unwrap(), "'infinity'");
         // Before Christ is a date the engine holds.
         assert!(lit("timestamptz", "0001-01-01 00:00:00 BC").is_ok());
         assert!(lit("timestamptz", "0000-01-01 00:00:00 BC").is_err());

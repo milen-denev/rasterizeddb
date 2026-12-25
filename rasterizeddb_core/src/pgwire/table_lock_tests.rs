@@ -420,6 +420,45 @@ async fn lock_table_on_a_range_partitioned_table_blocks_its_writers() {
     }
 }
 
+/// `LOCK TABLE ONLY parent` leaves its partitions alone, wherever it stands
+/// in the list; `parent *` is the parent with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_table_only_leaves_the_partitions() {
+    let db = db().await;
+    let mut w = session(&db);
+    for sql in [
+        "CREATE TABLE lo (k INT NOT NULL, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE lo_1 PARTITION OF lo FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE lp (id INT PRIMARY KEY)",
+        "INSERT INTO lo VALUES (1, 1)",
+        "SET lock_timeout = '300ms'",
+    ] {
+        ok(&db, &mut w, sql).await;
+    }
+    for (lock, partition_is_held) in [
+        ("LOCK TABLE ONLY lo", false),
+        ("LOCK lp, ONLY lo", false),
+        ("LOCK TABLE ONLY (lo) IN SHARE MODE", false),
+        ("LOCK TABLE lo *", true),
+        ("LOCK lo", true),
+    ] {
+        let mut h = session(&db);
+        ok(&db, &mut h, "BEGIN").await;
+        ok(&db, &mut h, lock).await;
+        let direct = send(&db, &mut w, "INSERT INTO lo_1 VALUES (2, 2)").await;
+        assert_eq!(direct.is_err(), partition_is_held, "{lock}: {direct:?}");
+        let e = send(&db, &mut w, "INSERT INTO lo VALUES (3, 3)").await.expect_err(lock);
+        assert_eq!(sqlstate_of(&e), "55P03", "{lock}: {e}");
+        ok(&db, &mut h, "COMMIT").await;
+    }
+    for sql in ["LOCK TABLE ONLY lo *", "LOCK TABLE ONLY"] {
+        let mut h = session(&db);
+        ok(&db, &mut h, "BEGIN").await;
+        let e = send(&db, &mut h, sql).await.expect_err(sql);
+        assert_eq!(sqlstate_of(&e), "42601", "{sql}: {e}");
+    }
+}
+
 /// `NOWAIT` on the parent is refused by a lock on one of its partitions, and
 /// a writer already in its block goes on writing the parent while a
 /// `LOCK TABLE` of it waits.

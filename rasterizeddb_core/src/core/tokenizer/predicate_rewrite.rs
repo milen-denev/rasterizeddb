@@ -438,7 +438,11 @@ fn predicate_group(toks: &[Tok], open: usize, close: usize) -> bool {
     const WORDS: &[&str] = &["LIKE", "ILIKE", "IN", "BETWEEN", "IS", "AND", "OR", "NOT", "SIMILAR", "EXISTS"];
     // Through a group that is all its parent holds: an integer IN list is
     // already `((a = b OR a = 5))` here (`expand_expression_in_lists`).
-    if close > open + 2 && matches!(toks[open + 1], Tok::LPar) && toks_open_at(toks, close - 1) == Some(open + 1) {
+    // (Not `((a + 1) = 2)`, whose first group is an operand.)
+    if close > open + 2
+        && matches!((&toks[open + 1], &toks[close - 1]), (Tok::LPar, Tok::RPar))
+        && toks_open_at(toks, close - 1) == Some(open + 1)
+    {
         return predicate_group(toks, open + 1, close - 1);
     }
     let mut depth = 0i32;
@@ -1354,6 +1358,32 @@ impl NotParser<'_> {
     }
 }
 
+/// The type of the column `col`, where it is none a condition can be. The
+/// MySQL and SQL Server front ends have a rule of their own.
+fn not_a_truth_value(col: &str, schema: &[SchemaField]) -> Option<&'static str> {
+    no_condition(schema.iter().find(|f| f.name == col && !f.is_deleted)?)
+}
+
+/// [`not_a_truth_value`] of a column at hand.
+pub(crate) fn no_condition(field: &SchemaField) -> Option<&'static str> {
+    (field.db_type != crate::core::db_type::DbType::BOOL && !crate::core::statement_clock::front_end())
+        .then(|| operator_type_of(field))
+}
+
+/// What the term at token `i` is an argument of, as PostgreSQL names it.
+fn clause_around(toks: &[Tok], i: usize) -> &'static str {
+    let after = toks[i + 1..].iter().find(|t| !matches!(t, Tok::RPar));
+    let before = toks[..i].iter().rev().find(|t| !matches!(t, Tok::LPar));
+    let beside = |word: &str| [before, after].into_iter().flatten().any(|t| t.is_keyword(word));
+    if beside("and") {
+        "AND"
+    } else if beside("or") {
+        "OR"
+    } else {
+        "WHERE"
+    }
+}
+
 /// The comparison that holds exactly where `toks` is false — not where it is
 /// NULL.
 ///
@@ -1368,7 +1398,14 @@ impl NotParser<'_> {
 ///   before that one comparison, with the NULL guards of the columns it reads
 ///   placed outside the `NOT`, where they keep a NULL row out.
 fn negate_atom(toks: &[Tok], schema: &SmallVec<[SchemaField; 20]>) -> Result<String, String> {
-    let refuse = || format!("NOT over '{}' is not supported", render_tokens(toks));
+    let refuse = || {
+        if let [Tok::Word(w)] = toks
+            && let Some(said) = resolve_column(w, schema).and_then(|c| not_a_truth_value(&c, schema))
+        {
+            return format!("argument of NOT must be type boolean, not type {said}");
+        }
+        format!("NOT over '{}' is not supported", render_tokens(toks))
+    };
     if let [Tok::Word(w)] = toks {
         if w.eq_ignore_ascii_case("true") {
             return Ok(CONSTANT_FALSE.to_string());
@@ -2042,6 +2079,17 @@ pub(crate) fn lex(clause: &str) -> Result<Vec<Tok>, String> {
                         *quoted = crate::core::value_codec::quote_sql(&read);
                     }
                 }
+                // Longer than a day alone: it may name a time, which the cast
+                // drops and a timestamp beside it would read.
+                if name.eq_ignore_ascii_case("date")
+                    && let Some(Tok::Str(quoted)) = out.last_mut()
+                    && quoted.len() > "'2024-01-01'".len()
+                {
+                    let text = crate::core::value_codec::unquote_sql(quoted).to_string();
+                    if let Some(day) = crate::core::pg_types::day_text(&text) {
+                        *quoted = crate::core::value_codec::quote_sql(&day);
+                    }
+                }
                 let name = if name.eq_ignore_ascii_case("double") { "float8" } else { name };
                 let single = ["float4", "real"].iter().any(|t| name.eq_ignore_ascii_case(t));
                 if single || ["float8", "double", "float"].iter().any(|t| name.eq_ignore_ascii_case(t)) {
@@ -2694,7 +2742,8 @@ fn matching_paren_at(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// The comma-separated items of `inner`, split only at the top level.
+/// The comma-separated items of `inner`, split only at the top level: a comma
+/// inside `ARRAY[a, b]` is the array's.
 fn split_row_items(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
     let mut out = Vec::new();
@@ -2711,8 +2760,8 @@ fn split_row_items(inner: &str) -> Vec<&str> {
             }
             None => match c {
                 b'\'' | b'"' => quote = Some(c),
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
                     out.push(inner[start..i].trim());
                     start = i + 1;
@@ -2797,11 +2846,7 @@ fn row_in_list(
         }
         let right = split_row_items(&member[1..member.len() - 1]);
         if right.len() != left.len() {
-            return Err(format!(
-                "a row IN list needs rows of {} values, but one has {}",
-                left.len(),
-                right.len()
-            ));
+            return Err(crate::core::rql::whole_rows::UNEQUAL_ROWS.to_string());
         }
         let (each, join) = if negated { ("<>", " OR ") } else { ("=", " AND ") };
         let parts: Vec<String> = left
@@ -2938,13 +2983,7 @@ pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, Strin
                                             replacement =
                                                 Some((i, rclose + 1, format!("({expanded})")));
                                         } else {
-                                            return Err(format!(
-                                                "a row comparison needs the same number \
-                                                 of values on both sides, but the left \
-                                                 has {} and the right has {}",
-                                                left_items.len(),
-                                                right_items.len()
-                                            ));
+                                            return Err(crate::core::rql::whole_rows::UNEQUAL_ROWS.to_string());
                                         }
                                     }
                                 }
@@ -3491,6 +3530,10 @@ fn fold_null_comparisons(clause: &str) -> String {
     // Offset in `out` where the current term began, so the whole comparison can
     // be replaced rather than just its right-hand side.
     let mut term_start = 0usize;
+    // The term each open group stands in: a group may be the comparison's
+    // left side, `(a * 10) = NULL`, and is replaced with it. Left behind, the
+    // plan was `(a * 10) 1 = 0`.
+    let mut groups: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -3524,9 +3567,15 @@ fn fold_null_comparisons(clause: &str) -> String {
         // `fold_constant_null_tests` let `@p IS NULL` through. A quote right
         // after a separator was likewise copied without opening the quote.
         if let Some(keyword) = [" AND ", " OR ", "(", ")"].into_iter().find(|k| upper[i..].starts_with(k)) {
+            if keyword == "(" {
+                groups.push(term_start);
+            }
             out.push_str(&clause[i..i + keyword.len()]);
             i += keyword.len();
-            term_start = out.len();
+            term_start = match keyword {
+                ")" => groups.pop().unwrap_or(out.len()),
+                _ => out.len(),
+            };
             continue;
         }
 
@@ -3643,7 +3692,7 @@ pub fn rewrite_scan_where(
     // they mean, which the evaluator answers.
     let clause = &date_columns_against_stamp_constants(clause, schema);
     let lowered = normalize_where_shapes(clause, schema);
-    let lowered = crate::core::rql::check::lower_regex_operators(&lowered, "regexp_like");
+    let lowered = crate::core::rql::check::matches_of_a_where(&lowered)?;
     let lowered = crate::core::rql::check::lower_text_match(&lowered);
     // Before the lift, so an operand folded through the key function is
     // lifted with the rest (`collate_rewrite`).
@@ -3770,6 +3819,7 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || ((own_scale_arithmetic(text, schema) || date_arithmetic(text, schema) || timestamp_columns_arithmetic(text, schema))
             && !is_document_path(text, schema))
         || clock_beside_interval(text)
+        || interval_arithmetic(text, schema)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
@@ -3870,6 +3920,13 @@ fn past_engine_scale_literal(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` is arithmetic over an `interval` column (`now() - iv`, `ts +
+/// iv`): the evaluator's. The scan added the interval's bytes as a number, and
+/// read the clock beside one as a column.
+fn interval_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    arithmetic_over(text, schema, |f| f.db_type == crate::core::db_type::DbType::INTERVAL)
 }
 
 /// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an
@@ -4038,26 +4095,30 @@ fn compares_conditions(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool
     let Some((at, end, false)) = comparison_operator(body) else {
         return false;
     };
+    // What a group holds, brackets around brackets taken off
+    // (`((a = 1)) = flag`).
+    fn inside(t: &str) -> Option<&str> {
+        let mut inner = None;
+        let mut t = t.trim();
+        while t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1) {
+            t = t[1..t.len() - 1].trim();
+            inner = Some(t);
+        }
+        inner
+    }
     let grouped_condition = |t: &str| {
-        let t = t.trim();
-        t.starts_with('(')
-            && matching_paren_at(t, 0) == Some(t.len() - 1)
-            && {
-                let inner = &t[1..t.len() - 1];
-                let upper = inner.to_ascii_uppercase();
-                [" IS ", " LIKE ", " IN ", " AND ", " OR ", " BETWEEN "].iter().any(|k| upper.contains(k))
-                    || comparison_operator(inner).is_some()
-            }
+        inside(t).is_some_and(|inner| {
+            let upper = inner.to_ascii_uppercase();
+            [" IS ", " LIKE ", " IN ", " AND ", " OR ", " BETWEEN "].iter().any(|k| upper.contains(k))
+                || comparison_operator(inner).is_some()
+        })
     };
     let (left, right) = (&body[..at], &body[end..]);
     // Beside a value, only a predicate by its own words: no `CASE`, no
     // subquery. Beside `true` or `false` it is a truth test
     // (`expand_truth_tests`), which the scan and an index read. Beside a
     // number it is refused: the evaluator finds the two unequal.
-    let condition = |t: &str| {
-        let t = t.trim();
-        grouped_condition(t) && holds_condition(&t[1..t.len() - 1])
-    };
+    let condition = |t: &str| grouped_condition(t) && inside(t).is_some_and(holds_condition);
     let value = |t: &str| {
         let t = t.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {
@@ -4680,7 +4741,7 @@ fn needs_evaluator(text: &str) -> bool {
             // applies to what the path reaches.
             b')' if evaluated_cast_after(&text[i + 1..]) => {
                 let group = &text[group_open(bytes, i)..i];
-                if !group.contains("->") && !group.contains("#>") {
+                if !group.contains("->") && !group.contains("#>") || reaches_a_document(group) {
                     return true;
                 }
             }
@@ -4820,6 +4881,29 @@ fn group_open(bytes: &[u8], close: usize) -> usize {
 /// and a `WHERE` compares: an integer, a NUMERIC, a float, text, a boolean, a
 /// date or a timestamp. The other targets keep the comparison's own per-row
 /// conversion, which renders them correctly.
+/// Whether the last path operator of `group` is `->` or `#>`: what it reaches
+/// is a document, `(doc -> 'n')::int`, whose cast is not one of its bytes.
+fn reaches_a_document(group: &str) -> bool {
+    let bytes = group.as_bytes();
+    let mut document = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q).max(i + 1);
+                continue;
+            }
+            b'-' | b'#' if bytes.get(i + 1) == Some(&b'>') => {
+                document = bytes.get(i + 2) != Some(&b'>');
+                i += 2;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    document
+}
+
 /// Whether `after` starts, past whitespace, with a path operator.
 fn path_operator_after(after: &str) -> bool {
     let after = after.trim_start();
@@ -4873,6 +4957,10 @@ fn evaluated_cast_after(after: &str) -> bool {
                 // and read the literal as one, answering the wrong rows.
                 | DbType::TIME
                 | DbType::TIMETZ
+                // `v::bit(2) = '10'` cuts or fills, which only the evaluator
+                // does; a length after the name was refused here.
+                | DbType::BIT
+                | DbType::VARBIT
         )
     )
 }
@@ -4929,6 +5017,8 @@ pub fn lift_evaluated_operands(
     }
     let typed = typed_constants(clause, schema)?;
     let clause = typed.as_deref().unwrap_or(clause);
+    let ranges = range_casts_after_their_constants(clause);
+    let clause = ranges.as_deref().unwrap_or(clause);
     if !evaluated(clause, schema)
         && !char_lift_needed(clause, schema)
         && !reads_legacy_char(clause, schema)
@@ -4937,6 +5027,7 @@ pub fn lift_evaluated_operands(
         && !in_after_non_column(clause)
         && !may_compare_an_array(clause, schema)
         && !mentions_containment(clause)
+        && !mentions_network_operator(clause, schema)
         && !mentions_range_column(clause, schema)
         && !subtracts_quoted(clause)
         && !mentions_list_arithmetic(clause)
@@ -4949,6 +5040,63 @@ pub fn lift_evaluated_operands(
         return Ok(clause.to_string());
     }
     lift_condition(clause, schema, 0)
+}
+
+/// `clause` with each `CAST('[1,5)' AS int4range)` as `'[1,5)'::int4range`,
+/// the form the scan reads beside a range column; `None` when it has none.
+fn range_casts_after_their_constants(clause: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, quoted_end, skip_quoted, starts_with_keyword};
+    if !mentions_range(clause) || !contains_ignore_ascii_case(clause, b"cast") {
+        return None;
+    }
+    let bytes = clause.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == LIFTED_OPEN {
+            i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') || b >= 0x80;
+        if !name(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| name(**b)).count();
+        let open = end + bytes[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if clause[i..end].eq_ignore_ascii_case("CAST")
+            && bytes.get(open) == Some(&b'(')
+            && let Some(close) = matching_close(clause, open)
+        {
+            let inner = clause[open + 1..close].trim();
+            if inner.starts_with('\'') {
+                let past = quoted_end(inner.as_bytes(), 0, b'\'');
+                let rest = inner.get(past..).unwrap_or("").trim_start();
+                if starts_with_keyword(rest, "AS") {
+                    let ty = rest[2..].trim();
+                    if crate::core::rql::expr::cast_target(ty).is_some_and(|t| crate::core::rql::pg_functions::is_range(&t)) {
+                        out.push_str(&clause[copied..i]);
+                        out.push_str(&inner[..past]);
+                        out.push_str("::");
+                        out.push_str(ty);
+                        copied = close + 1;
+                        i = copied;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&clause[copied..]);
+    Some(out)
 }
 
 /// Whether `ty` is an array type.
@@ -5466,7 +5614,7 @@ fn number_as_text(text: &str) -> bool {
 
 /// Whether `text` is a quoted literal under a cast that may change its value
 /// for a length or a precision: `'xyz'::varchar(1)`, `'10'::numeric(12,3)`,
-/// `'xyz'::char` (which is `char(1)`).
+/// `'xyz'::char` (which is `char(1)`), `'10'::bit` (which is `bit(1)`).
 pub(crate) fn literal_with_modifier(text: &str) -> bool {
     let text = text.trim();
     if !text.starts_with('\'') {
@@ -5483,7 +5631,7 @@ pub(crate) fn literal_with_modifier(text: &str) -> bool {
     let word = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
     let is = |names: &[&str]| names.iter().any(|n| word.eq_ignore_ascii_case(n));
     if word.len() == name.len() {
-        return is(&["char", "character"]);
+        return is(&["char", "character", "bit"]);
     }
     name.contains('(')
         // With a cast of the result after it too (`'1010'::bit(4)::int`).
@@ -5530,10 +5678,11 @@ fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<O
 }
 
 /// A type's name in PostgreSQL's "operator does not exist".
-fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
+pub(crate) fn operator_type_name(ty: &crate::core::db_type::DbType) -> &'static str {
     use crate::core::db_type::DbType;
     match ty {
-        DbType::JSONB => "jsonb",
+        // (A `json` column is a JSONTEXT; JSON is a `jsonb` one held as text.)
+        DbType::JSONB | DbType::JSON => "jsonb",
         DbType::TIME => "time without time zone",
         DbType::DATETIME => "timestamp with time zone",
         DbType::TIMESTAMP => "timestamp without time zone",
@@ -5822,6 +5971,7 @@ fn char_lift_needed(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     contains_typed_text_spelling(text)
         || pattern_may_read_bpchar(text, schema)
         || (cast && contains_spaced_text_literal(text))
+        || (cast && contains_padded_literal(text) && schema.iter().any(|f| reads_padded_as_text(f)))
         || (padded && varying && padded_beside_varying(text, schema))
 }
 
@@ -5889,6 +6039,291 @@ fn contains_spaced_text_literal(text: &str) -> bool {
         from = at + 2;
     }
     false
+}
+
+/// Whether `field` holds text of no `character(n)`: beside a constant cast to
+/// one it is not read as that type's own columns are.
+fn reads_padded_as_text(field: &SchemaField) -> bool {
+    use crate::core::rql::type_modifier::TextTypmod;
+    !field.is_deleted
+        && field.db_type == crate::core::db_type::DbType::STRING
+        && !matches!(field.text_typmod(), Some(TextTypmod::Bpchar(_)))
+}
+
+/// Whether `text` may hold a constant cast to `character(n)`
+/// ([`without_padded_literals`]). Cheap and generous.
+fn contains_padded_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("::").map(|p| p + from) {
+        let cast = text[at + 2..].trim_start().as_bytes();
+        let named = |word: &[u8]| cast.len() >= word.len() && cast[..word.len()].eq_ignore_ascii_case(word);
+        if (named(b"char") || named(b"bpchar")) && bytes[..at].trim_ascii_end().ends_with(b"'") {
+            return true;
+        }
+        from = at + 2;
+    }
+    false
+}
+
+/// `text`, a condition, with each constant cast to a `character` of a length
+/// that is an operand or a list's item (`v = 'ab  '::char(5)`) as the same
+/// `bpchar` without its blanks: they count for nothing there, and what reads
+/// the condition knows the one spelling. Not a call's argument, whose blanks
+/// may show (`concat`), nor the text of a pattern match, whose blanks do
+/// (`'ab'::char(5) LIKE 'ab '`). `None` where it has none, and beside an `IS
+/// DISTINCT FROM`, which the evaluator computes with the cast as written.
+pub(crate) fn padded_constants_as_bpchar(text: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    let spelled = character_casts_as_operators(text);
+    let text = spelled.as_deref().unwrap_or(text);
+    if !contains_padded_literal(text) {
+        return None;
+    }
+    // (`(v = 'ab '::char(5)) IS TRUE` tests the comparison, not the constant.)
+    let is_distinct = |rest: &str| {
+        let mut words = rest.split_whitespace().map(|w| w.to_ascii_uppercase());
+        words.next().as_deref() == Some("IS")
+            && match words.next().as_deref() {
+                Some("NOT") => words.next().as_deref() == Some("DISTINCT"),
+                word => word == Some("DISTINCT"),
+            }
+    };
+    // Whether what follows the constant, past what closes around it, matches
+    // it with a pattern.
+    let matched = |rest: &str| {
+        let rest = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+        rest.starts_with(['~', '!']) && !rest.starts_with("!=")
+            || ["LIKE", "ILIKE", "SIMILAR", "NOT"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(rest, word))
+            || is_distinct(rest)
+    };
+    let distinct = |before: &str| {
+        let before = before.trim_end_matches(|c: char| c == '(' || c.is_whitespace()).as_bytes();
+        before.len() >= 4 && before[before.len() - 4..].eq_ignore_ascii_case(b"FROM")
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    // Whether each open parenthesis is a call's.
+    let mut calls: Vec<bool> = Vec::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+                continue;
+            }
+            LIFTED_OPEN => {
+                i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+                continue;
+            }
+            b'(' | b'[' => {
+                let before = text[..i].trim_end();
+                let word = &before[before.bytes().rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"') || b >= 0x80)).map_or(0, |p| p + 1)..];
+                let plain = word.is_empty() || ["AND", "OR", "NOT", "IN", "WHERE", "ON", "WHEN", "BETWEEN"].iter().any(|k| word.eq_ignore_ascii_case(k));
+                calls.push(bytes[i] == b'[' || !plain);
+            }
+            b')' | b']' => {
+                calls.pop();
+            }
+            b'\'' => {
+                let start = i;
+                i = crate::core::sql_scan::string_literal_end(bytes, i, false).max(i + 1);
+                // (`E'…'` and `B'…'` are written otherwise than they read.)
+                let prefixed = start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let joined = text[..start].trim_end().ends_with('|');
+                if prefixed || joined || calls.contains(&true) || distinct(&text[..start]) {
+                    continue;
+                }
+                let Some(cast) = text.get(i..).and_then(|r| r.trim_start().strip_prefix("::")) else { continue };
+                let after = text.len() - cast.trim_start().len();
+                let mut end = after + bytes[after..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+                if text[end..].trim_start().starts_with('(')
+                    && let Some(close) = crate::core::sql_scan::matching_close(text, text.len() - text[end..].trim_start().len())
+                {
+                    end = close + 1;
+                }
+                // What is computed of it is no operand (`'a'::char(3) || t`).
+                let next = text[end..].trim_start();
+                if next.starts_with(['|', ':', '[', '.']) || crate::core::sql_scan::starts_with_keyword(next, "VARYING") || matched(next) {
+                    continue;
+                }
+                let Some(Ok(typmod @ TextTypmod::Bpchar(1..))) = parse_text_typmod(&text[after..end]) else { continue };
+                let value = text[start + 1..i - 1].replace("''", "'");
+                out.push_str(&text[copied..start]);
+                out.push_str(&crate::core::value_codec::quote_sql(typmod.cast(&value)));
+                out.push_str("::bpchar");
+                copied = end;
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// `text` with each `CAST('ab ' AS char(5))` as `'ab '::char(5)`; `None`
+/// where it has none.
+fn character_casts_as_operators(text: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, skip_quoted, starts_with_keyword, string_literal_end};
+    if !contains_ignore_ascii_case(text, b"cast") || !contains_ignore_ascii_case(text, b"char") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == LIFTED_OPEN {
+            i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+            continue;
+        }
+        let word = bytes.get(i..i + 4).is_some_and(|w| w.eq_ignore_ascii_case(b"CAST"))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'"' | b'.') || bytes[i - 1] >= 0x80));
+        if word {
+            let open = text.len() - text[i + 4..].trim_start().len();
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = matching_close(text, open)
+                && let inner = text[open + 1..close].trim()
+                && inner.starts_with('\'')
+            {
+                let end = string_literal_end(inner.as_bytes(), 0, false).min(inner.len());
+                let ty = inner[end..].trim_start();
+                if starts_with_keyword(ty, "AS") && matches!(parse_text_typmod(ty[2..].trim()), Some(Ok(TextTypmod::Bpchar(_)))) {
+                    out.push_str(&text[copied..i]);
+                    out.push_str(&inner[..end]);
+                    out.push_str("::");
+                    out.push_str(ty[2..].trim());
+                    copied = close + 1;
+                    i = copied;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// `rest`, a comparison from its operator on, with each constant cast to
+/// `character(n)` that is a whole operand, bound or list item of it
+/// (`'ab  '::bpchar`) as the text it is: cut to its length, and its blanks,
+/// which count for nothing, gone. `None` where it has none. The scan reads
+/// such a constant without its cast, blanks and all.
+fn without_padded_literals(rest: &str) -> Option<String> {
+    use crate::core::rql::type_modifier::{TextTypmod, parse_text_typmod};
+    if !contains_padded_literal(rest) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = String::with_capacity(rest.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+                continue;
+            }
+            b'\'' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let start = i;
+        i = crate::core::sql_scan::string_literal_end(bytes, i, false).max(i + 1);
+        let word_before = |text: &str, words: &[&str]| {
+            let word = text.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            words.iter().any(|w| w.eq_ignore_ascii_case(word))
+        };
+        let before = rest[..start].trim_end();
+        let begins = before.ends_with([',', '=', '<', '>'])
+            || word_before(before, &["AND", "BETWEEN", "SYMMETRIC"])
+            || before.strip_suffix('(').is_some_and(|list| word_before(list.trim_end(), &["IN"]));
+        let Some(cast) = rest.get(i..).and_then(|r| r.trim_start().strip_prefix("::")).filter(|_| begins) else { continue };
+        let after = rest.len() - cast.trim_start().len();
+        let name = bytes[after..].iter().take_while(|b| b.is_ascii_alphanumeric()).count();
+        let mut end = after + name;
+        if rest[end..].trim_start().starts_with('(')
+            && let Some(close) = crate::core::sql_scan::matching_close(rest, rest.len() - rest[end..].trim_start().len())
+        {
+            end = close + 1;
+        }
+        let next = rest[end..].trim_start();
+        let ends = next.is_empty() || next.starts_with([',', ')']) || next.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("AND "));
+        let Some(Ok(typmod @ TextTypmod::Bpchar(_))) = parse_text_typmod(&rest[after..end]).filter(|_| ends) else { continue };
+        let value = rest[start + 1..i - 1].replace("''", "'");
+        out.push_str(&rest[copied..start]);
+        out.push_str(&crate::core::value_codec::quote_sql(typmod.cast(&value)));
+        copied = end;
+        i = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&rest[copied..]);
+    Some(out)
+}
+
+/// `body`, a comparison of a bare text column with constants cast to
+/// `character(n)`, as PostgreSQL resolves it: a `character varying` column is
+/// read blank-padded too, a `text` one as it is. `None` for any other.
+fn beside_padded_literals(body: &str, at: usize, op_end: usize, keyword: bool, schema: &SmallVec<[SchemaField; 20]>) -> Option<String> {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if !contains_padded_literal(body) {
+        return None;
+    }
+    // Whether the column is read without its trailing spaces.
+    let column = |side: &str| -> Option<bool> {
+        let name = side.trim();
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | ':')) {
+            return (text_kind(side, schema) == Some(TextSide::Varying)).then_some(true);
+        }
+        let column = resolve_column(name, schema)?;
+        let field = schema.iter().find(|f| f.name == column && !f.is_deleted).filter(|f| reads_padded_as_text(f))?;
+        Some(matches!(field.text_typmod(), Some(TextTypmod::Varchar(_))))
+    };
+    let read = |side: &str, trimmed: bool| if trimmed { format!("rtrim({}) ", side.trim()) } else { side.to_string() };
+    let (left, right) = (&body[..at], &body[op_end..]);
+    if keyword {
+        let rest = &body[at..];
+        if is_pattern_operator(rest) {
+            return None;
+        }
+        let trimmed = column(left)?;
+        let rest = without_padded_literals(rest)?;
+        // The items of a longer list have one type, `character varying`.
+        let list = rest.find('(').filter(|open| {
+            let head = rest[..*open].trim_end();
+            head.len() >= 2 && head.is_char_boundary(head.len() - 2) && head[head.len() - 2..].eq_ignore_ascii_case("IN")
+        });
+        let listed = list.is_some_and(|open| {
+            let close = crate::core::sql_scan::matching_close(&rest, open).unwrap_or(rest.len());
+            crate::core::sql_scan::split_top_level(&rest[open + 1..close], b',').len() > 1
+        });
+        return Some(format!("{}{rest}", read(left, trimmed && !listed)));
+    }
+    if let Some(trimmed) = column(left) {
+        let rest = without_padded_literals(&body[at..])?;
+        return Some(format!("{}{rest}", read(left, trimmed)));
+    }
+    let trimmed = column(right)?;
+    // The constant first: read as one that follows its operator.
+    let constant = without_padded_literals(&format!("= {}", left.trim()))?;
+    Some(format!("{} {} {}", &constant[2..], &body[at..op_end], read(right, trimmed)))
 }
 
 /// Whether `text` may hold a pattern match (`LIKE`, `ILIKE`, `SIMILAR TO`)
@@ -6036,6 +6471,21 @@ fn column_text_kind(operand: &str, schema: &SmallVec<[SchemaField; 20]>) -> Opti
         Some(TextTypmod::Varchar(_)) => Some(TextSide::Varying),
         _ => None,
     }
+}
+
+/// The [`TextSide`] of `operand`: a column's, or that of a `COALESCE`,
+/// `GREATEST`, `LEAST` or `CASE` by the type of its branches.
+fn text_kind(operand: &str, schema: &SmallVec<[SchemaField; 20]>) -> Option<TextSide> {
+    use crate::core::rql::expr::{parse, yields_bpchar, yields_varchar};
+    let inner = operand.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    if !["COALESCE", "GREATEST", "LEAST", "CASE"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(inner, word)) {
+        return column_text_kind(operand, schema);
+    }
+    let expr = parse(operand, schema).ok()?;
+    if yields_bpchar(&expr) {
+        return Some(TextSide::Padded);
+    }
+    yields_varchar(&expr).then_some(TextSide::Varying)
 }
 
 /// Whether `schema` holds both a `character(n)` and a `character varying`
@@ -6195,6 +6645,7 @@ fn lift_term(
         && !mentions_range(term)
         && !in_after_non_column(term)
         && !mentions_containment(term)
+        && !mentions_network_operator(term, schema)
         && !mentions_range_column(term, schema)
         && !subtracts_quoted(term)
         && !mentions_list_arithmetic(term)
@@ -6219,7 +6670,9 @@ fn lift_term(
     }
     let lifted = if body.starts_with('(') && matching_paren_at(body, 0) == Some(body.len() - 1) {
         format!("({})", lift_condition(&body[1..body.len() - 1], schema, depth + 1)?)
-    } else if let Some((condition, test)) = truth_tested_group(body).filter(|_| plain && may_compare_an_array(body, schema)) {
+    } else if let Some((condition, test)) = truth_tested_group(body)
+        .filter(|(condition, _)| plain && may_compare_an_array(body, schema) || mentions_a_record(condition))
+    {
         // `(tags <> ARRAY['x']) IS NOT TRUE`: the comparison inside is lifted,
         // as one alone is, and the test is expanded over it.
         format!("({}) {test}", lift_condition(condition, schema, depth + 1)?)
@@ -6228,15 +6681,22 @@ fn lift_term(
         // operator for the arrays' own and not for the documents'.
         let case = format!("CASE WHEN (({body}) = true) THEN true WHEN NOT (({body}) = true) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
+    } else if constant_beside_a_network(body, schema) {
+        // As above: the condition reader would split `<<` at its `<`.
+        let case = format!("CASE WHEN (({body}) = true) THEN true WHEN NOT (({body}) = true) THEN false END");
+        format!("{} = true", lift_operand(&case, schema, true)?)
     } else if quantified_over_array(body)
         || quantified_over_expression(body)
         || distinct_from_expression(body, schema)
+        || compares_a_date_with_a_stamp(body, schema)
         || compares_an_interval(body, schema)
+        || (!plain && compares_a_computed_character(body, schema))
         || compares_a_computed_time(body, schema)
         || compares_a_computed_address(body, schema)
         || tests_a_computed_time_or_interval(body, schema)
         || compares_a_computed_uuid(body, schema)
         || (array && compares_an_array(body, schema))
+        || compares_a_record(body, schema)
         || compares_a_computed_range(body, schema)
         || compares_a_computed_jsonb(body, schema)
         || contains_over_a_computed_side(body, schema)
@@ -6275,6 +6735,8 @@ fn lift_term(
         // onto the comparison below still leaves an unknown row out.
         let case = format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
+    } else if let Some(lifted) = condition_beside_truth(body, schema, depth)? {
+        lifted
     } else if plain && !tests_arithmetic_for_null(body) {
         // Let through for a `DISTINCT FROM` the sugar rewrite reads itself.
         return Ok(term.to_string());
@@ -6282,6 +6744,113 @@ fn lift_term(
         lift_comparison(body, schema, depth)?
     };
     Ok(format!("{lead}{nots}{lifted}{tail}"))
+}
+
+/// `((id + 1) IN (2)) = true`, either way round: what the condition computes
+/// is lifted inside it, and `expand_truth_tests` reads it as one. `None` for
+/// any other comparison.
+fn condition_beside_truth(body: &str, schema: &SmallVec<[SchemaField; 20]>, depth: usize) -> Result<Option<String>, String> {
+    let Some((at, end, false)) = comparison_operator(body) else { return Ok(None) };
+    let op = body[at..end].trim();
+    if !matches!(op, "=" | "<>" | "!=") {
+        return Ok(None);
+    }
+    let constant = |t: &str| t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false");
+    fn inside(t: &str) -> Option<&str> {
+        let grouped = t.starts_with('(') && matching_paren_at(t, 0) == Some(t.len() - 1);
+        grouped.then(|| &t[1..t.len() - 1]).filter(|inner| holds_condition(inner))
+    }
+    let (left, right) = (body[..at].trim(), body[end..].trim());
+    if constant(right) && let Some(inner) = inside(left) {
+        return Ok(Some(format!("({}) {op} {right}", lift_condition(inner, schema, depth + 1)?)));
+    }
+    if constant(left) && let Some(inner) = inside(right) {
+        return Ok(Some(format!("{left} {op} ({})", lift_condition(inner, schema, depth + 1)?)));
+    }
+    Ok(None)
+}
+
+/// Whether `body` compares a date the row computes (`ts::date`, `d + 1`) with
+/// a timestamp constant, by an operator, in a list or as a range. The date is
+/// at its midnight there, and read as a constant of the date's own type the
+/// timestamp lost its time of day. A bare column's is
+/// [`date_columns_against_stamp_constants`]'s.
+fn compares_a_date_with_a_stamp(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(body, b"::timestamp") {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let dated = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && parse(side, schema)
+                .is_ok_and(|e| !matches!(e, Expr::Column(_)) && static_type(&e) == crate::core::db_type::DbType::DATE)
+    };
+    dated(&body[..at]) || (!keyword && dated(&body[end..]))
+}
+
+/// Whether `body` compares a `character(n)` with a `character varying` that
+/// the row computes (`coalesce(v, 'q') = 'ab '::char(5)`, `v::varchar = c`),
+/// or a column of one with an array of the other: neither's blanks count
+/// there, which the evaluator's comparison knows. A bare column beside a
+/// constant or a column is [`beside_padded_literals`]' and the scan's own.
+fn compares_a_computed_character(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{Expr, parse, yields_bpchar, yields_varchar};
+    let constant = contains_padded_literal(body);
+    if !(constant || (body.contains('(') || body.contains("::")) && schema.iter().any(|f| !f.is_deleted && matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))))) {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let Ok(left) = parse(body[..at].trim(), schema) else {
+        return false;
+    };
+    let computed = |e: &Expr| !matches!(e, Expr::Column(_));
+    // Of a column, by a cast or a call: `c::char(5)`.
+    let padded = |e: &Expr| yields_bpchar(e) && computed(e) && !crate::core::rql::expr::columns_of(e).is_empty();
+    let rest = body[if keyword { at } else { end }..].trim();
+    if keyword {
+        let starts = |t: &str, w: &str| crate::core::sql_scan::starts_with_keyword(t, w);
+        let list = if starts(rest, "NOT") { rest[3..].trim_start() } else { rest };
+        if yields_varchar(&left) && (starts(list, "IN") || starts(list, "BETWEEN")) && !crate::core::sql_scan::contains_ignore_ascii_case(list, b"select") {
+            let items: Vec<&str> = if starts(list, "IN") {
+                let list = list[2..].trim();
+                match list.strip_prefix('(').and_then(|l| l.strip_suffix(')')) {
+                    Some(items) => crate::core::sql_scan::split_top_level(items, b','),
+                    None => Vec::new(),
+                }
+            } else {
+                let bounds = &list["BETWEEN".len()..];
+                match top_level_words(bounds).into_iter().find(|&(s, e)| bounds[s..e].eq_ignore_ascii_case("AND")) {
+                    Some((s, e)) => vec![&bounds[..s], &bounds[e..]],
+                    None => Vec::new(),
+                }
+            };
+            if items.iter().any(|item| parse(item.trim(), schema).is_ok_and(|e| padded(&e))) {
+                return true;
+            }
+        }
+        return constant
+            && computed(&left)
+            && yields_varchar(&left)
+            && (starts(list, "IN") || starts(list, "BETWEEN"))
+            && !crate::core::sql_scan::contains_ignore_ascii_case(list, b"select");
+    }
+    // `v = ANY('{ab ,q}'::char(5)[])`: the array's elements are its type.
+    let quantified = ["ANY", "SOME", "ALL"].iter().find(|w| crate::core::sql_scan::starts_with_keyword(rest, w));
+    if let Some(word) = quantified {
+        let array = rest[word.len()..].trim_start().strip_prefix('(').map(str::trim_start);
+        return constant && yields_varchar(&left) && array.is_some_and(|a| a.starts_with('\''));
+    }
+    let Ok(right) = parse(rest, schema) else {
+        return false;
+    };
+    let beside = |varying: &Expr, other: &Expr| yields_varchar(varying) && (computed(varying) && yields_bpchar(other) || padded(other));
+    beside(&left, &right) || beside(&right, &left)
 }
 
 /// Whether `body` is `x IS [NOT] DISTINCT FROM y` with something other than
@@ -6309,7 +6878,14 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(') && (side.starts_with('\'') || !side.contains('['));
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
-    !(column_left && simple_right)
+    // Nor does the scan's `=` between two columns read a `character varying`
+    // without its blanks, as one beside a `character(n)` is.
+    let varying_beside_padded = || match (column_text_kind(left, schema), column_text_kind(right, schema)) {
+        (Some(TextSide::Varying), Some(TextSide::Padded)) | (Some(TextSide::Padded), Some(TextSide::Varying)) => true,
+        (Some(TextSide::Varying), None) => contains_padded_literal(right),
+        _ => false,
+    };
+    !(column_left && simple_right) || varying_beside_padded()
 }
 
 /// Whether `text` holds `x [NOT] IN (…)` whose `x` is no bare column — a
@@ -6425,12 +7001,33 @@ fn compares_a_computed_range(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
 /// into one, stays the scan's own comparison.
 fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     use crate::core::rql::expr::{parse, static_type, Expr};
-    if !(body.contains("||") || subtracts_quoted(body) || crate::core::sql_scan::contains_ignore_ascii_case(body, b"json")) {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    // A call over a document column or a subscript of one: `coalesce(doc,
+    // other) = '{}'`, `doc['k'] = '3'`.
+    let over_a_document = || {
+        body.contains(['(', '['])
+            && schema.iter().any(|f| {
+                !f.is_deleted
+                    && f.db_type == crate::core::db_type::DbType::JSONB
+                    && !f.name.is_empty()
+                    && contains_ignore_ascii_case(body, f.name.as_bytes())
+            })
+    };
+    if !(body.contains("||") || subtracts_quoted(body) || contains_ignore_ascii_case(body, b"json") || over_a_document()) {
         return false;
     }
-    let Some((at, end, false)) = comparison_operator(body) else {
+    let Some((at, end, keyword)) = comparison_operator(body) else {
         return false;
     };
+    // Of the keyword forms, `IN` and `BETWEEN`, plain or under `NOT`.
+    if keyword {
+        let rest = body[at..].trim_start();
+        let word = |t: &str, w: &str| crate::core::sql_scan::starts_with_keyword(t, w);
+        let rest = if word(rest, "NOT") { rest[3..].trim_start() } else { rest };
+        if !(word(rest, "IN") || word(rest, "BETWEEN")) {
+            return false;
+        }
+    }
     let computed = |side: &str| {
         let side = side.trim();
         !side.is_empty()
@@ -6443,7 +7040,37 @@ fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
                 !plain && static_type(&e) == crate::core::db_type::DbType::JSONB
             })
     };
-    computed(&body[..at]) || computed(&body[end..])
+    computed(&body[..at]) || (!keyword && computed(&body[end..]))
+}
+
+/// Whether `text` holds an operator of networks and `schema` an address
+/// column: only the gate; [`constant_beside_a_network`] decides each term.
+fn mentions_network_operator(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    schema.iter().any(|f| !f.is_deleted && matches!(f.db_type, crate::core::db_type::DbType::INET | crate::core::db_type::DbType::CIDR))
+        && (text.contains("<<") || text.contains(">>") || text.contains("&&"))
+}
+
+/// Whether `body` is an operator of networks with a constant on its left:
+/// `'10.0.0.0/7' >> ip`. The scan reads these operators after an address
+/// only, and refused it; the evaluator reads the constant as an address.
+fn constant_beside_a_network(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    if !mentions_network_operator(body, schema) {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    if !matches!(&body[at..end], "<<" | "<<=" | ">>" | ">>=" | "&&") {
+        return false;
+    }
+    let constant = parse(body[..at].trim(), schema).is_ok_and(|e| match e {
+        Expr::Literal { .. } => true,
+        Expr::Cast(inner, _) => matches!(*inner, Expr::Literal { .. }),
+        _ => false,
+    });
+    constant && parse(body[end..].trim(), schema).is_ok_and(|e| matches!(static_type(&e), DbType::INET | DbType::CIDR))
 }
 
 /// Whether `text` holds a containment operator: only the gate;
@@ -6694,6 +7321,31 @@ fn compares_an_array(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     array(&body[..at]) || array(&body[end..])
 }
 
+/// Whether `text` holds a whole row as a value (`whole_rows` writes one so).
+fn mentions_a_record(text: &str) -> bool {
+    text.contains("__rdb_record(") || text.contains("__rdb_record_of(")
+}
+
+/// Whether `body` is a symbol comparison with a side that is a whole row
+/// (`u = ROW(1, 'x')`, `a > b` of two tables): only the evaluator compares
+/// records, field by field. The scan's operand was refused ("yields a RECORD
+/// value, which a WHERE clause cannot compare yet").
+fn compares_a_record(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    if !mentions_a_record(body) {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    let record = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && crate::core::rql::expr::parse(side, schema)
+                .is_ok_and(|e| crate::core::rql::expr::static_type(&e) == crate::core::db_type::DbType::RECORD)
+    };
+    matches!(body[at..end].trim(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=") && (record(&body[..at]) || record(&body[end..]))
+}
+
 /// Whether `body` compares with `ANY`/`SOME`/`ALL` over an array the
 /// evaluator expands (`expr::quantified_condition`): an `ARRAY[…]`, or an
 /// array literal under any form but the two the rewrite turns into an `IN`
@@ -6927,6 +7579,9 @@ fn lift_comparison(
         // A condition standing alone, as a boolean `CASE` is.
         return Ok(format!("{} = true", lift_operand(body, schema, true)?));
     };
+    if let Some(plain) = beside_padded_literals(body, at, op_end, keyword, schema) {
+        return lift_comparison(&plain, schema, depth);
+    }
     if !keyword {
         // `character(n)` against a `character varying` column compares
         // blank-padded: the varying side is read without trailing spaces.
@@ -6955,7 +7610,7 @@ fn lift_comparison(
             }
         }
         let (left, right): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-            match (column_text_kind(left, schema), column_text_kind(right, schema)) {
+            match (text_kind(left, schema), text_kind(right, schema)) {
                 (Some(TextSide::Padded), Some(TextSide::Varying)) => (left.into(), format!(" rtrim({})", right.trim()).into()),
                 (Some(TextSide::Varying), Some(TextSide::Padded)) => (format!("rtrim({}) ", left.trim()).into(), right.into()),
                 _ => match (legacy_char_operand(left, schema), legacy_char_operand(right, schema)) {
@@ -6965,6 +7620,7 @@ fn lift_comparison(
                     (None, None) => (left.into(), right.into()),
                 },
             };
+
         // `d < (doc->>'k')::date`: the side that names no `date` column is
         // lifted for the one that does.
         let dated = date_arithmetic(body, schema);
@@ -7109,7 +7765,7 @@ fn lift_comparison(
             return Err(format!(
                 "argument of IS {} must be type boolean, not type {}",
                 upper[1..].join(" "),
-                crate::core::value_codec::pg_input_type_name(&left_type)
+                operator_type_name(&left_type)
             ));
         }
         Ok(format!("{} = {}", left, value))
@@ -7232,7 +7888,7 @@ fn spell_out_list_or_range(
                     // beside a `character(n)` blank-padded (`lift_comparison`).
                     if column(item) {
                         let (l, r): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-                            match (column_text_kind(left, schema), column_text_kind(item, schema)) {
+                            match (column_text_kind(left, schema), text_kind(item, schema)) {
                                 (Some(TextSide::Padded), Some(TextSide::Varying)) => {
                                     (left.into(), format!("rtrim({})", item.trim()).into())
                                 }
@@ -7292,7 +7948,8 @@ fn lift_list_item(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result<St
 }
 
 fn lift_side(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result<String, String> {
-    if !evaluated(side, schema) && !spaced_text_literal(side) {
+    // `i - '5'`: the quoted number takes the column's type only there.
+    if !evaluated(side, schema) && !spaced_text_literal(side) && !subtracts_quoted(side) {
         return Ok(side.to_string());
     }
     let lead = &side[..side.len() - side.trim_start().len()];
@@ -7324,7 +7981,7 @@ fn lift_operand(
     if boolean && db_type != crate::core::db_type::DbType::BOOL {
         return Err(format!(
             "argument of WHERE must be type boolean, not type {}",
-            crate::core::value_codec::pg_input_type_name(&db_type)
+            operator_type_name(&db_type)
         ));
     }
     Ok(lifted)
@@ -8572,7 +9229,7 @@ fn date_columns_against_stamp_constants<'a>(
                 } else {
                     crate::core::value_codec::parse_timestamp_local_us(&text)?
                 };
-                (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
+                (!crate::core::date_input::begins_a_day(us)).then(|| us.div_euclid(86_400_000_000))
             });
             match (cast, off_midnight) {
                 (Some(at), Some(day)) => {
@@ -8584,6 +9241,10 @@ fn date_columns_against_stamp_constants<'a>(
                     i = at;
                 }
                 _ => {
+                    // `'…'::date`, cast and all.
+                    let dated = clause[end..].get(..6).is_some_and(|t| t.eq_ignore_ascii_case("::date"))
+                        && !bytes.get(end + 6).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b':'));
+                    let end = if dated { end + 6 } else { end };
                     spans.push((Kind::Str, i, end));
                     i = end;
                 }
@@ -9518,7 +10179,9 @@ fn unwrap_lone_names(clause: &str) -> String {
                         && (crate::core::jsonb::parse_path_expression_any(inner).is_some()
                             || crate::core::jsonb::parse_qualified_path_expression(inner).is_some())
                 };
-                if (is_lone_name(inner) || lone_path()) && !syntax && !attached {
+                // `(tags)[2]`, a subscript of the group.
+                let subscripted = || clause[close + 1..].trim_start().starts_with('[');
+                if (is_lone_name(inner) || lone_path()) && !syntax && !attached && !subscripted() {
                     out.push_str(&clause[copied..i]);
                     out.push(' ');
                     out.push_str(inner.trim());
@@ -9618,9 +10281,13 @@ fn folded_constant_list(name: &str, items: &[&str], schema: &SmallVec<[SchemaFie
 /// for integers the two agree. Anything else is left as written, to the
 /// operand lifting that reads it.
 ///
+/// So is `x IN (a, 2.5)` over numbers, where a column of the list is of another
+/// type than `x`: the scan reads a list's columns by the width of `x`, and
+/// failed on it. Not with a float in the list, whose common type may round.
+///
 /// Before that, arithmetic of constants is the number it makes: `k IN (5.5,
 /// 1 + 1)` is `k IN (5.5, 2)`, a list still, which a key's index answers.
-fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
+pub(crate) fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
     use crate::core::db_type::DbType;
     let integer_column = |name: &str| {
         let column = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
@@ -9640,6 +10307,23 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
             // A decimal point between digits is a numeric, not a qualifier.
             && !b.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
             && !b.windows(2).any(|w| w[0] == b'.' && w[1].is_ascii_digit())
+    };
+    let type_of = |name: &str| resolve_column(name, schema).and_then(|c| schema.iter().find(|f| f.name == c && !f.is_deleted)).map(|f| &f.db_type);
+    let exact = |t: &DbType| {
+        matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::DECIMAL)
+    };
+    let numbers_of_other_types = |name: &str, items: &[&str]| {
+        let Some(own) = type_of(name).filter(|t| exact(*t) || **t == DbType::F64) else { return false };
+        let mut other = false;
+        items.iter().all(|item| {
+            let Some(item) = bracketed_item(item) else { return false };
+            if !is_lone_name(item) || is_literal_item(item) {
+                return item.eq_ignore_ascii_case("NULL") || item.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit() || c == '.');
+            }
+            let ty = type_of(item);
+            other |= ty != Some(own);
+            ty.is_some_and(exact)
+        }) && other
     };
     let bytes = clause.as_bytes();
     let mut out = String::with_capacity(clause.len());
@@ -9703,10 +10387,12 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     i = close + 1;
                     continue;
                 }
-                if !is_lone_name(name)
-                    || name_start < copied
-                    || !integer_column(name)
-                    || !items.iter().all(|item| integer_arithmetic(item))
+                let mixed = is_lone_name(name) && name_start >= copied && numbers_of_other_types(name, &items);
+                if !mixed
+                    && (!is_lone_name(name)
+                        || name_start < copied
+                        || !integer_column(name)
+                        || !items.iter().all(|item| integer_arithmetic(item)))
                 {
                     // `k IN ((-2), '1')`: a bracketed constant is the
                     // constant. Its parenthesis read as a subquery's.
@@ -9727,6 +10413,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                 }
                 let terms: Vec<String> = items
                     .iter()
+                    .map(|item| if mixed { bracketed_item(item).unwrap_or(*item) } else { *item })
                     .map(|item| format!("{name} {} {}", if negated { "<>" } else { "=" }, item.trim()))
                     .collect();
                 out.push_str(&clause[copied..name_start]);
@@ -9757,7 +10444,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
 
     // The regular-expression operators as `regexp_like` (a no-op once
     // `rewrite_scan_where` has done it).
-    let clause = &crate::core::rql::check::lower_regex_operators(clause, "regexp_like");
+    let clause = &crate::core::rql::check::matches_of_a_where(clause)?;
     let clause = &crate::core::rql::check::lower_text_match(clause);
     // A comparison under a nondeterministic collation reads the column's
     // key companion (`collate_rewrite`).
@@ -10009,10 +10696,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             f.name == col && f.db_type == crate::core::db_type::DbType::BOOL
                         });
                         if !is_bool {
+                            let said = schema.iter().find(|f| f.name == col && !f.is_deleted).map_or("text", operator_type_of);
                             return Err(format!(
-                                "argument of IS {} must be type boolean, not the column '{}'",
+                                "argument of IS {}{} must be type boolean, not type {said}",
+                                if negated { "NOT " } else { "" },
                                 truth.to_ascii_uppercase(),
-                                col
                             ));
                         }
                         out.push(truth_test(&col, None, truth, negated, schema));
@@ -10374,6 +11062,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                 if !followed_by_operator {
                     // `NOT flag` was emitted as a pending negation; consume it.
                     let negate = out.last().map(|s| s == "\u{1}NOT").unwrap_or(false);
+                    // Compared with 1, an integer answered for a truth value.
+                    if let Some(said) = not_a_truth_value(&col, schema) {
+                        let clause = if negate { "NOT" } else { clause_around(&toks, i) };
+                        return Err(format!("argument of {clause} must be type boolean, not type {said}"));
+                    }
                     let fragment = if negate {
                         out.pop();
                         format!("{} = 0", col)
@@ -11013,6 +11706,43 @@ fn parse_in_list(toks: &[Tok], start: usize) -> Result<(Vec<String>, usize), Str
 #[cfg(test)]
 mod tests {
 
+    /// A constant cast to a `character(n)` that is compared is a `bpchar`
+    /// without its blanks.
+    #[test]
+    fn a_compared_character_constant_is_a_bpchar() {
+        for (text, there) in [
+            ("v = 'ab  '::char(5) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
+            ("'abcd'::character(2) <> v", "'ab'::bpchar <> v"),
+            ("NOT (v IN ('a ' :: char(3), 'b'))", "NOT (v IN ('a'::bpchar, 'b'))"),
+            ("(v, id) = ('it''s '::char(9), 2)", "(v, id) = ('it''s'::bpchar, 2)"),
+            ("v = CAST('ab ' AS char(5)) AND id > 1", "v = 'ab'::bpchar AND id > 1"),
+            ("v = 'ab '::char(5) OR v IS DISTINCT FROM 'q'", "v = 'ab'::bpchar OR v IS DISTINCT FROM 'q'"),
+            ("v = cast ( 'it''s ' as character(9) )", "v = 'it''s'::bpchar"),
+            ("(v = 'ab '::char(5)) IS TRUE", "(v = 'ab'::bpchar) IS TRUE"),
+            ("(v = 'ab '::char(5)) IS NOT NULL", "(v = 'ab'::bpchar) IS NOT NULL"),
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(text).as_deref(), Some(there), "{text}");
+        }
+        for kept in [
+            "octet_length('ab'::char(5)) = 5",
+            "v = 'ab'::character varying(5)",
+            "v = 'ab  '::bpchar",
+            "v = 'ab'::char(5) || 'x'",
+            "v = '''x''::char(3)'",
+            "v = \"'a'::char(3)\"",
+            "octet_length(CAST('ab' AS char(5))) = 5",
+            "v = CAST('ab ' AS varchar(5))",
+            "v = CAST(c AS char(5))",
+            "'ab'::char(5) LIKE 'ab'",
+            "('ab'::char(5)) NOT LIKE t",
+            "'ab'::char(5) ~ 'b $'",
+            "v IS DISTINCT FROM 'ab '::char(5)",
+            "('ab '::char(5)) IS NOT DISTINCT FROM v",
+        ] {
+            assert_eq!(super::padded_constants_as_bpchar(kept), None, "{kept}");
+        }
+    }
+
     /// A float constant against an exact column is the run of the column's
     /// values whose nearest double it is (PostgreSQL's `numeric = float8`).
     #[test]
@@ -11512,6 +12242,10 @@ mod tests {
         assert_eq!(rw("country <> NULL"), "1 = 0");
         // The whole comparison goes, not just its right-hand side.
         assert_eq!(rw("id = 5 AND country = NULL"), "id = 5 AND 1 = 0");
+        // Also when that side is a group, or a group begins it.
+        assert_eq!(fold_null_comparisons("id = 5 AND (a * 10) = NULL"), "id = 5 AND 1 = 0");
+        assert_eq!(fold_null_comparisons("(a = 1 OR (a + (b)) * 2 <> NULL) AND b = 1"), "(a = 1 OR 1 = 0) AND b = 1");
+        assert_eq!(fold_null_comparisons("(a = 1) AND (b = NULL OR c = 2)"), "(a = 1) AND (1 = 0 OR c = 2)");
         // `IS NULL` asks a different question and must not be folded away —
         // on a nullable column. (On a NOT NULL one it *is* the constant.)
         assert_ne!(
@@ -12179,6 +12913,21 @@ mod lifted_operand_tests {
         let m = lifted("age % 3");
         let out = lift_evaluated_operands("age % 3 IN (0, 2)", &schema()).unwrap();
         assert_eq!(out, format!("({m} = 0 OR {m} = 2)"));
+        // Inside a condition compared with a boolean, too.
+        let out = lift_evaluated_operands("(age % 3 IN (0, 2)) = true", &schema()).unwrap();
+        assert_eq!(out, format!("(({m} = 0 OR {m} = 2)) = true"));
+        let out = lift_evaluated_operands("false <> (age % 3 = 2)", &schema()).unwrap();
+        assert_eq!(out, format!("false <> ({m} = 2)"));
+        // Arithmetic is lifted for its list alone.
+        let test = "age + 1 IN (7)";
+        let listed = lifted(&format!("CASE WHEN ({test}) THEN true WHEN NOT ({test}) THEN false END"));
+        let out = lift_evaluated_operands("(age + 1 IN (7)) = false", &schema()).unwrap();
+        assert_eq!(out, format!("({listed} = true) = false"));
+        // A group whose first operand is one of its own is a condition.
+        let out = expand_truth_tests("true = ((age + 1) = 2)", &schema(), true).unwrap();
+        assert_eq!(out, "( ( age + 1 ) = 2 )");
+        let out = expand_truth_tests("((age + 1) = 2) = false", &schema(), true).unwrap();
+        assert_eq!(out, "( NOT ( ( age + 1 ) = 2 ) )");
         let out = lift_evaluated_operands("age % 3 NOT BETWEEN 1 AND 2", &schema()).unwrap();
         assert_eq!(out, format!("({m} < 1 OR {m} > 2)"));
         let out = lift_evaluated_operands("age % 3 IS NOT NULL", &schema()).unwrap();
@@ -12329,6 +13078,16 @@ mod date_against_stamp_constant_tests {
         );
     }
 
+    #[test]
+    fn a_range_constant_under_cast_is_the_scans_own_form() {
+        let f = |c: &str| range_casts_after_their_constants(c);
+        assert_eq!(f("CAST('[1,5)' AS int4range) @> r AND id = 1").as_deref(), Some("'[1,5)'::int4range @> r AND id = 1"));
+        assert_eq!(f("r <@ cast ( '[1,5)' as INT4RANGE )").as_deref(), Some("r <@ '[1,5)'::INT4RANGE"));
+        for kept in ["CAST(lo AS int4range) @> r", "CAST('1' AS int) <@ int4range(1, 2)", "t = 'cast(''[1,2)'' as int4range)'", "id = 1"] {
+            assert_eq!(f(kept), None, "{kept}");
+        }
+    }
+
     /// A date and a timestamp column under `IS [NOT] DISTINCT FROM`, or one
     /// in the other's `IN` list: a cast the evaluator answers.
     #[test]
@@ -12342,6 +13101,7 @@ mod date_against_stamp_constant_tests {
         let t = "'2024-01-02 12:00:00'::timestamp";
         assert_eq!(f(&format!("d IN ('2024-01-01', {t}, {t}, NULL)")), "d IN ('2024-01-01', NULL)");
         assert_eq!(f(&format!("d NOT IN ({t}, '2024-01-05 00:00:00'::timestamp)")), "d NOT IN ('2024-01-05 00:00:00'::timestamp)");
+        assert_eq!(f(&format!("d IN ({t}, '2024-03-31'::date)")), "d IN ('2024-03-31'::date)");
         assert_eq!(f(&format!("d IN ({t}) AND id = 1")), "(d = '2024-01-02' AND d <> '2024-01-02') AND id = 1");
         assert_eq!(f(&format!("d NOT IN ({t}, {t})")), "(d <> '2024-01-02' OR d = '2024-01-02')");
         assert!(matches!(date_columns_against_stamp_constants(&format!("ts IN ({t})"), &schema()), std::borrow::Cow::Borrowed(_)));

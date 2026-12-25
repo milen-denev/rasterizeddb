@@ -76,10 +76,54 @@ where
     F: std::future::Future<Output = Vec<u8>>,
 {
     let mut sent: Option<usize> = None;
+    let rest = StdArc::new(super::result_rest::Rest::new(database));
+    rows.rest_to(Box::new({
+        let rest = rest.clone();
+        move |chunk: &[u8]| rest.put(chunk)
+    }));
+    // Whether the rest is the client's. Known before the chunks end: they end
+    // when the read has returned. A read that failed has given it the rows
+    // before the error, and who takes them in parts is to have them all.
+    let wanted = std::sync::atomic::AtomicBool::new(false);
+    let read = async {
+        let answer = rows.settle(read.await);
+        let failed_late = answer.first() == Some(&3) && crate::core::row::late_error::watched();
+        wanted.store(answer.first() == Some(&2) || failed_late, std::sync::atomic::Ordering::Relaxed);
+        answer
+    };
     // Polled together with the read, never in turn: a client slow to take a
     // chunk must not keep the read from ending, nor its scan from noticing.
     let send = async {
-        while let Some(chunk) = chunks.recv().await {
+        // The chunk of the rest that is next, once the scan is over.
+        let mut resting: Option<usize> = None;
+        loop {
+            let chunk = match resting {
+                None => match chunks.recv().await {
+                    Some(chunk) => chunk,
+                    None if !rest.is_empty() && wanted.load(std::sync::atomic::Ordering::Relaxed) => {
+                        resting = Some(0);
+                        continue;
+                    }
+                    None => break,
+                },
+                Some(i) => {
+                    // A client that no longer wants the rest gets no more.
+                    if let Some(why) = crate::core::cancel::tripped() {
+                        let message = why.eval_error().to_string();
+                        return Some(Stopped::Damaged(sqlstate_for(&message), message));
+                    }
+                    let rest = rest.clone();
+                    let read = tokio::task::spawn_blocking(move || rest.chunk(i)).await;
+                    match read.unwrap_or_else(|e| Some(Err(e.to_string()))) {
+                        Some(Ok(chunk)) => {
+                            resting = Some(i + 1);
+                            chunk
+                        }
+                        Some(Err(message)) => return Some(Stopped::Damaged("58030", message)),
+                        None => break,
+                    }
+                }
+            };
             let step: Result<usize, Stopped> = async {
                 if sent.is_none() {
                     if let Some((purpose, epoch)) = under.of
@@ -114,7 +158,7 @@ where
         }
         None
     };
-    let (answer, stopped) = tokio::join!(rows.over(read), send);
+    let (answer, stopped) = tokio::join!(rows.clone().over(read), send);
     let failure = match stopped {
         Some(Stopped::Io(e)) => return Err(e),
         Some(Stopped::Shape) => Some(("0A000", CACHED_PLAN_CHANGED.to_string())),
@@ -136,6 +180,11 @@ where
         // PostgreSQL's does.
         Some(3) => {
             let message = String::from_utf8_lossy(&answer[1..]).to_string();
+            // Taken in parts, once those rows are read (`late_error`).
+            if crate::core::row::late_error::keep(&message) {
+                send_command_complete(stream, &format!("SELECT {total}")).await?;
+                return Ok(Ended::Answered);
+            }
             fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await?;
             return Ok(Ended::Answered);
         }
@@ -180,6 +229,11 @@ where
     }
     under.fields = Some(columns);
     let mut total = 0;
+    // Read from its file into the memory of the statement this one is run
+    // for. (A cursor counts what it keeps itself.)
+    let held = state.reply_held.is_some() && result_formats != cursors::KEEP;
+    let mut bytes = 0u64;
+    let mut room = crate::core::large_memory::Growth::default();
     while let Some(chunk) = answer.next().await {
         // A client that no longer wants the rest gets no more of it.
         let chunk = match crate::core::cancel::tripped() {
@@ -190,6 +244,18 @@ where
             Ok(chunk) => chunk,
             Err(message) => return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await,
         };
+        if held {
+            bytes += chunk.len() as u64;
+            if let Some((of, charged)) = &mut state.reply_held
+                && crate::core::cancel::statement_id() == Some(*of)
+            {
+                *charged += chunk.len() as u64;
+            }
+            let charged = crate::core::cancel::charge(chunk.len() as u64).map_err(|e| e.to_string());
+            if let Err(message) = charged.and_then(|()| room.reach(bytes)) {
+                return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await;
+            }
+        }
         match send_rows(stream, &under, &chunk, result_formats).await {
             Ok(n) => total += n,
             Err(Stopped::Io(e)) => return Err(e),
@@ -218,7 +284,7 @@ where
     match send_serialized_rows(stream, columns, under.scales.as_deref(), rows, result_formats).await {
         Ok(()) => Ok(count),
         Err(e) => Err(match CellDecodeError::of(&e) {
-            Some(bad) => Stopped::Damaged("XX001", bad.to_string()),
+            Some(bad) => Stopped::Damaged(bad.sqlstate(), bad.to_string()),
             None => match cursors::refused(&e) {
                 Some((code, message)) => Stopped::Damaged(code, message),
                 None => Stopped::Io(e),

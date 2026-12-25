@@ -760,7 +760,7 @@ fn non_ascii_and_quoted_constraint_names_over_the_wire() {
         "ALTER TABLE {t} ADD CONSTRAINT IF NOT EXISTS \"名2\" UNIQUE (tenant_id, id, n)",
         "CREATE UNIQUE INDEX IF NOT EXISTS {t}_索引 ON {t} (tenant_id, id, f)",
         "ALTER TABLE {t} ADD CONSTRAINT \"my key\" UNIQUE (tenant_id, id, n, s)",
-        "ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (id WITH =)",
+        "ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (tenant_id WITH =, id WITH =)",
     ] {
         pair.ok(ddl);
     }

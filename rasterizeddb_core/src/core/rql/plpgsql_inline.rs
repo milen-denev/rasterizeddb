@@ -26,7 +26,7 @@
 //! `RETURN`) cannot be raised by an expression, so such a path is not
 //! inlined either, unless the function returns `void`.
 
-use crate::core::rql::triggers::{PlStmt, parse_plpgsql};
+use crate::core::rql::triggers::{Conflict, PlStmt, parse_plpgsql};
 
 /// The longest expression a body is inlined as.
 const MAX_LEN: usize = 64 * 1024;
@@ -38,19 +38,24 @@ const MAX_STATEMENTS: usize = 500;
 /// is not of the shape this writes as one expression.
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
-    // `FOUND` is what the statement before it did, which nothing keeps here.
-    if reads_found(body) {
+    // (`functions::with_variables_apart` writes the option where a name has to
+    // be told from a column's, which only running it does.)
+    if asks_what_ran(body) || (body.trim_start().starts_with('#') && block.conflict != Conflict::Variable) {
         return None;
     }
     let mut scope = Scope { values: Vec::new(), types: Vec::new(), fixed: Vec::new() };
     let mut written = 0usize;
     for (name, ty, init) in &block.declarations {
-        let name = name.to_ascii_lowercase();
-        let (ty, constant, not_null) = crate::core::rql::plpgsql_statements::plain_type(ty);
-        // An expression refuses no NULL.
-        if not_null {
+        if name == crate::core::rql::plpgsql_statements::LABEL || crate::core::rql::plpgsql_cursors::is_bound(ty) {
             return None;
         }
+        let (ty, constant, not_null) = crate::core::rql::plpgsql_statements::plain_type(ty);
+        // An expression refuses no NULL.
+        if not_null || is_row(name, ty, body) {
+            return None;
+        }
+        let name = name.to_ascii_lowercase();
+        let ty = &crate::core::rql::type_modifier::without_bit_length(ty).to_string();
         if constant {
             scope.fixed.push(name.clone());
         }
@@ -71,10 +76,14 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     (expression.len() <= MAX_LEN).then(|| format!("({expression})"))
 }
 
-/// Whether `body` reads `FOUND`: the word outside strings, quoted names and
+/// Whether `body` reads `FOUND` or the diagnostics of a statement it ran,
+/// which only running it tells: the word outside strings, quoted names and
 /// comments, and no column's (`t.found`).
-fn reads_found(body: &str) -> bool {
+fn asks_what_ran(body: &str) -> bool {
     use crate::core::sql_scan::{is_identifier_byte, skip_comment, skip_quoted};
+    if crate::core::sql_scan::contains_ignore_ascii_case(body, b"DIAGNOSTICS") {
+        return true;
+    }
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -92,6 +101,16 @@ fn reads_found(body: &str) -> bool {
         i = i.max(start + 1);
     }
     false
+}
+
+/// Whether the variable `name` of type `ty` holds a row, or its type is one
+/// the catalogue still has to tell: the interpreter's to run.
+fn is_row(name: &str, ty: &str, body: &str) -> bool {
+    ty.contains('%')
+        || ty == "record"
+        // A table's name is a type too: `r t`, whose fields `body` reads.
+        || (crate::core::rql::expr::cast_target(ty.trim_end_matches("[]")).is_none()
+            && crate::core::sql_scan::contains_ignore_ascii_case(body, format!("{name}.").as_bytes()))
 }
 
 #[derive(Clone)]
@@ -147,7 +166,8 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
             scope.bind(&target, value);
             compile(rest, &scope, void)
         }
-        // (One row it must have, or an error no expression raises.)
+        // (One that is `STRICT` may have to be refused, with an error no
+        // expression raises.)
         PlStmt::SelectInto { targets, query, strict: false } => {
             let values = select_into(query, targets.len())?;
             let mut scope = scope.clone();
@@ -210,7 +230,8 @@ fn select_into(query: &str, targets: usize) -> Option<Vec<String>> {
     }
     let list_end = find("FROM").unwrap_or(q.len());
     let items = crate::core::sql_scan::split_top_level(&q[7..list_end], b',');
-    if items.len() != targets {
+    // (`*` is as many values as its tables have columns.)
+    if items.len() != targets || items.iter().any(|item| item.trim_end().ends_with('*')) {
         return None;
     }
     let tail = &q[list_end..];
@@ -270,6 +291,12 @@ fn substitute(text: &str, values: &[(String, String)]) -> String {
                 j += 1;
             }
             let word = text[i..j].to_ascii_lowercase();
+            // `b'101'`: the constant's own letter, whatever variable is called so.
+            if bytes.get(j) == Some(&b'\'') && matches!(word.as_str(), "b" | "x" | "e" | "n") {
+                out.push_str(&text[i..j]);
+                i = j;
+                continue;
+            }
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             let before_dot = bytes.get(j) == Some(&b'.');
             let cast_type = i >= 2 && &bytes[i - 2..i] == b"::";
@@ -327,6 +354,8 @@ mod tests {
             "BEGIN RAISE EXCEPTION 'no'; END",
             "BEGIN IF x THEN RETURN 1; END IF; END",
             "BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 2; END",
+            "DECLARE n int; BEGIN SELECT id INTO n FROM t; IF NOT Found THEN RETURN 0; END IF; RETURN n; END",
+            "DECLARE n int; BEGIN GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END",
             "DECLARE n int; BEGIN SELECT 1 INTO n FROM t; IF NOT FOUND THEN RETURN 0; END IF; RETURN n; END",
             "DECLARE c CONSTANT int := 1; BEGIN c := 2; RETURN c; END",
             "BEGIN CASE nextval('s') WHEN 1 THEN RETURN 1; ELSE RETURN 2; END CASE; END",
@@ -334,6 +363,8 @@ mod tests {
         ] {
             assert_eq!(as_expression(body, "int"), None, "{body}");
         }
+        let kept = as_expression("BEGIN IF x THEN RETURN 'not found'; END IF; RETURN t.found; END", "text");
+        assert_eq!(kept.as_deref(), Some("(CASE WHEN (x) THEN ('not found') ELSE (t.found) END)"));
         assert_eq!(as_expression("BEGIN IF x THEN RETURN; END IF; END", "void").as_deref(), Some("(CASE WHEN (x) THEN (NULL) ELSE (NULL) END)"));
     }
 }

@@ -398,6 +398,17 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    async fn write_run_txn_ahead(&self, txn: u64, writes: &[(u64, u32)], bytes: &[u8]) {
+        match self {
+            Self::File(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            Self::Memory(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+        }
+    }
+
     async fn write_data_txn_ahead(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
         match self {
             Self::File(p) => p.write_data_txn_ahead(txn, position, buffer).await,
@@ -554,6 +565,8 @@ impl StorageIO for DbStorageProvider {
     async fn try_create_new(&self, name: String) -> std::io::Result<Self> {
         match self {
             Self::File(p) => Ok(Self::File(p.try_create_new(name).await?)),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => Ok(Self::Mirror(p.try_create_new(name).await?)),
             other => Ok(other.create_new(name).await),
         }
     }

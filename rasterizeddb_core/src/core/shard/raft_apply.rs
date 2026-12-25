@@ -23,13 +23,16 @@ use dashmap::DashSet;
 use rasterizeddb_raft::{Index, SnapshotMeta};
 use rclite::Arc;
 
+use super::alike::Alike;
 use super::capture::{self, Command, Image, Op};
 use super::raft_group::StateMachine;
 use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::TxId;
-use crate::core::rql::applied_names;
+use crate::core::row::identifying_key::{RowAsWritten, identifying_key};
+use crate::core::row::schema::SchemaField;
+use crate::core::rql::{applied_names, nullable};
 
 const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
@@ -366,6 +369,123 @@ async fn confirm_read(group: &super::raft_group::Group) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this node is a replica of a Raft group, whose statements go
+/// through [`statement_barrier`].
+pub fn replicated() -> bool {
+    RAFT.get().is_some()
+}
+
+/// What a statement asks of a replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// To write. Only a leader does.
+    Write,
+    /// The rows as they are, locked: a leader's too, which must lead still.
+    Lock,
+    /// The rows as they are.
+    Read,
+    /// Nothing of the tables (SET, SHOW, BEGIN, …).
+    Nothing,
+}
+
+/// What `stmt` asks for, by its first word: past the comments and the
+/// parentheses it opens with, which hid a `/* note */ SELECT` and a
+/// `(SELECT …) UNION …` from the check. The word is given too.
+fn asks(stmt: &str) -> (String, Asks) {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case};
+    const WRITES: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "VACUUM",
+        "REINDEX", "CLUSTER", "REFRESH", "IMPORT", "CALL", "DO", "COMMENT", "LOCK", "NOTIFY", "PREPARE",
+    ];
+    const READS: &[&str] = &["SELECT", "WITH", "TABLE", "VALUES", "EXECUTE", "EXPLAIN", "FETCH", "DECLARE"];
+    let mut text = after_leading_comments(stmt);
+    while let Some(inside) = text.strip_prefix('(') {
+        text = after_leading_comments(inside);
+    }
+    let end = text.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(text.len());
+    let head = text[..end].to_ascii_uppercase();
+    let asked = if head == "COPY" {
+        // `COPY (query) TO` and `COPY t TO` read; `COPY t FROM` writes.
+        let rest = after_leading_comments(&text[end..]);
+        let way = rest.split_whitespace().find(|w| w.eq_ignore_ascii_case("TO") || w.eq_ignore_ascii_case("FROM"));
+        if rest.starts_with('(') || way.is_some_and(|w| w.eq_ignore_ascii_case("TO")) { Asks::Read } else { Asks::Write }
+    } else if WRITES.contains(&head.as_str()) {
+        Asks::Write
+    } else if !READS.contains(&head.as_str()) {
+        Asks::Nothing
+    } else if let Some(verb) = write_within(text, &head) {
+        return (verb.to_string(), Asks::Write);
+    } else if [" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE"]
+        .iter()
+        .any(|lock| contains_ignore_ascii_case(stmt, lock.as_bytes()))
+    {
+        Asks::Lock
+    } else {
+        Asks::Read
+    };
+    (head, asked)
+}
+
+/// The write that `text`, whose first word `head` is a read's, runs all the
+/// same: one of a `WITH`, or after it, and one that `EXPLAIN ANALYZE` runs.
+/// Told apart here, a follower refuses it by its name; taken for a read, it
+/// waited for the leader's read point, ran, and failed at its commit.
+fn write_within(text: &str, head: &str) -> Option<&'static str> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    const VERBS: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+    if !matches!(head, "WITH" | "EXPLAIN") || !VERBS.iter().any(|v| contains_ignore_ascii_case(text, v.as_bytes())) {
+        return None;
+    }
+    let verb = |text: &str| {
+        let text = after_leading_comments(text.trim_start_matches(|c: char| c == '(' || c.is_whitespace()));
+        VERBS.into_iter().find(|v| starts_with_keyword(text, v))
+    };
+    let explained;
+    let mut text = text;
+    if head == "EXPLAIN" {
+        // (Without ANALYZE nothing is run.)
+        explained = crate::pgwire::explain::parse_explain(text)?.ok().filter(|e| e.analyze)?.statement;
+        text = after_leading_comments(&explained);
+        if let Some(verb) = verb(text) {
+            return Some(verb);
+        }
+    }
+    let (defs, rest) = crate::core::rql::cte::split_with(text).ok()??;
+    // A part may be a write after a `WITH` of its own, whose parts only read.
+    let part = |body: &str| {
+        let body = after_leading_comments(body);
+        verb(body).or_else(|| verb(&crate::core::rql::cte::split_with(body).ok()??.1))
+    };
+    defs.iter().find_map(|d| part(&d.body)).or_else(|| verb(&rest))
+}
+
+/// Whether `COMMIT PREPARED` may run here: on the leader, once it has
+/// applied what earlier leaders committed. Before that an entry may still
+/// come that the prepared transaction is in the way of
+/// ([`past_prepared`]), and the two would wait for each other.
+pub async fn may_commit_prepared() -> Result<(), String> {
+    let Some((group, _, _)) = RAFT.get() else {
+        return Ok(());
+    };
+    if super::certified::enabled() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    while group.reads().serves() {
+        if group.reads().caught_up() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    Err(format!(
+        "25006: cannot run COMMIT PREPARED on a follower of this shard's Raft group (leader: {}); it stays prepared here",
+        group.status().leader.map_or("unknown".to_string(), |l| l.to_string())
+    ))
+}
+
 /// Before a statement on a session of this replica (B4.1). On the leader:
 /// a read waits until this node is known to lead still ([`ReadMode`]). On a
 /// follower: a write is refused (25006, with the leader to go to), and a
@@ -390,25 +510,20 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         return Ok(());
     }
     let s = group.status();
-    let head = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
-    const WRITES: &[&str] = &[
-        "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE",
-        "VACUUM", "REINDEX", "CLUSTER", "REFRESH", "IMPORT", "CALL", "DO", "COMMENT", "LOCK", "NOTIFY", "PREPARE",
-    ];
-    let writes = WRITES.contains(&head.as_str()) || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b" FOR UPDATE");
-    if s.serves && writes {
+    let (head, asked) = asks(stmt);
+    if s.serves && asked == Asks::Write {
         // Its commit asks the quorum. A leader just elected may still be
         // applying what the last one committed, though, rows and fences
         // alike: a write reads them first.
         return just_elected(group).await;
     }
-    if writes {
+    if asked == Asks::Write || (asked == Asks::Lock && !s.serves) {
         return Err(format!(
             "25006: cannot run {head} on a follower of this shard's Raft group (leader: {}); connect to the leader",
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         ));
     }
-    if !matches!(head.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES" | "EXECUTE" | "EXPLAIN" | "FETCH") {
+    if asked == Asks::Nothing {
         return Ok(());
     }
     confirm_read(group).await
@@ -507,7 +622,9 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     let clock = if super::clock::active() { super::clock::now() } else { 0 };
     let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
-    if doomed() || database.transactions.outcome(root) == crate::core::mvcc::TxOutcome::Aborted {
+    // (As recorded: aborted during the wait above, it may be forgotten by now.)
+    let aborted = || matches!(database.transactions.recorded_outcome(root), Ok(crate::core::mvcc::TxOutcome::Aborted) | Err(_));
+    if doomed() || aborted() {
         unregister_origin(*node, &database.name, tx);
         return Err(super::certified::doom_error());
     }
@@ -814,6 +931,8 @@ pub struct ShardMachine {
     node: u64,
     /// Highest index applied, per database, loaded on first use.
     applied: HashMap<String, u64>,
+    /// The databases an entry was applied to since the server started.
+    past_first: std::collections::HashSet<String>,
     /// Certified replication's window (docs/certified-replication.md §4),
     /// fed every certified entry in log order, replayed ones included.
     certifier: super::certify::Certifier,
@@ -842,6 +961,7 @@ impl ShardMachine {
             catalog,
             node,
             applied: HashMap::new(),
+            past_first: Default::default(),
             certifier: super::certify::Certifier::new(),
             root,
             last_index: 0,
@@ -870,7 +990,110 @@ fn run_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
 
-async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
+/// How long an entry waits for a lock before it asks who holds it, and then
+/// again.
+#[cfg(feature = "sharding_2pc")]
+const ASK_WHO: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `work`, an entry's writes under `tx`. Where it waits for a prepared
+/// transaction of this member, prepared while it led, that one is rolled
+/// back (`Database::prepared_gives_way`): its decision goes to the leader of
+/// now, which does not know it, so an `ALTER TABLE` waited here for ever,
+/// and every entry behind it.
+#[cfg(feature = "sharding_2pc")]
+pub(crate) async fn past_prepared<F: std::future::Future>(db: &Arc<Database>, tx: TxId, work: F) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    let mut ask = tokio::time::interval_at(tokio::time::Instant::now() + ASK_WHO, ASK_WHO);
+    ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            _ = ask.tick() => {
+                let ahead = waited_for(db, tx);
+                if !ahead.is_empty() {
+                    overtake(db, |prepared| ahead.contains(&prepared));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "sharding_2pc"))]
+pub(crate) async fn past_prepared<F: std::future::Future>(_db: &Arc<Database>, _tx: TxId, work: F) -> F::Output {
+    work.await
+}
+
+/// Every transaction `tx` waits for, through others too.
+#[cfg(feature = "sharding_2pc")]
+fn waited_for(db: &Database, tx: TxId) -> std::collections::HashSet<TxId> {
+    let mut found = std::collections::HashSet::new();
+    let mut next = vec![db.row_locks.owner_of(tx)];
+    while let Some(waiter) = next.pop() {
+        let mut ahead: Vec<TxId> = db.row_locks.waiting_on(waiter).to_vec();
+        if let Some(owner) = crate::core::mvcc::owner::LockOwner::block(waiter) {
+            ahead.extend(db.row_locks.table_locks().blockers(owner).iter().map(|o| o.id()));
+        }
+        next.extend(ahead.into_iter().filter(|t| *t != tx && found.insert(*t)));
+    }
+    found
+}
+
+/// Whether a session of this node waits for its entry `index`, which it then
+/// commits itself. A certified entry's waits elsewhere (`certified::claim`).
+fn claimed_by_its_session(index: Index, c: &Command) -> bool {
+    if c.cert.is_none()
+        && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
+        && slot.is_none()
+    {
+        *slot = Some(index);
+        UNSETTLED.lock().unwrap().insert(index);
+        return true;
+    }
+    false
+}
+
+/// Rolls back the prepared transactions that `in_the_way` says, and answers
+/// whether one was. One a session is ending just now is left to it.
+#[cfg(feature = "sharding_2pc")]
+fn overtake(db: &Database, in_the_way: impl Fn(TxId) -> bool) -> bool {
+    let running = |tx: TxId| db.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::InProgress;
+    let mut ended = false;
+    for tx in db.prepared().unwrap_or_default().into_values().filter(|tx| running(*tx) && in_the_way(*tx)) {
+        db.prepared_gives_way(tx);
+        ended |= !running(tx);
+    }
+    ended
+}
+
+/// Rolls back the prepared transactions that hold what an entry could not
+/// write: `blocker`, whom it met, or else those with a lock on a table of
+/// `ops`. Whether there was one.
+#[cfg(feature = "sharding_2pc")]
+fn overtake_for(db: &Database, ops: &[Op], blocker: Option<TxId>) -> bool {
+    if let Some(blocker) = blocker {
+        let root = db.transactions.top_level(blocker);
+        if overtake(db, |tx| tx == root) {
+            return true;
+        }
+    }
+    let tables: Vec<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } | Op::DeleteRows { table, .. } => {
+                Some(crate::core::mvcc::fold_lock_name(table).to_string())
+            }
+            Op::Ddl { .. } => None,
+        })
+        .collect();
+    let holds = |tx: TxId| {
+        crate::core::mvcc::owner::LockOwner::block(tx)
+            .is_some_and(|owner| db.row_locks.table_locks().tables_of(owner).iter().any(|(name, _)| tables.contains(name)))
+    };
+    !tables.is_empty() && overtake(db, holds)
+}
+
+pub(crate) async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let out = match tx {
@@ -883,16 +1106,79 @@ async fn exec(db: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// [`exec`] of a schema change as its session's node captured it: a client's
-/// own text, read and run in that session's zone and as its front end's
-/// (`session_zone::marked`), as a replicated statement is.
-async fn exec_marked(db: &Arc<Database>, marked: &str, tx: TxId) -> Result<Vec<u8>, String> {
-    let (sql, clock) = crate::core::session_zone::to_run_again(marked);
-    let run = exec(db, sql, Some(tx));
-    match clock {
-        None => run.await,
-        Some(clock) => crate::core::statement_clock::scope(clock, run).await,
+/// Runs a schema change of the log by the clock and in the zone of the
+/// session that made it (`entry_text`).
+///
+/// What the change replaces is kept aside, as a leader's block keeps it, so
+/// that an entry that fails further on, or is cut short by a crash, is applied
+/// again to the tables it found. `alone`: the entry does no more than this.
+///
+/// A change that nothing keeps aside (a `DROP`) is made at once. `again`: the
+/// server has applied no entry since it started, and so may have stopped
+/// between such a change and the entry's end; the change is there then.
+/// `ours`: this node was the leader, which made it before it was an entry.
+async fn as_it_was_given(db: &Arc<Database>, sql: &str, tx: TxId, alone: bool, again: bool, ours: bool) -> Result<Vec<u8>, String> {
+    use crate::core::mvcc::owner;
+    super::entry_text::as_marked(sql, |sql| async move {
+        let aside = async {
+            match alone {
+                true => Box::pin(db.block_ddl_prepare_alone(tx, sql)).await,
+                false => Box::pin(db.block_ddl_prepare(tx, sql)).await,
+            }
+        };
+        let kept = owner::under(&db.transactions, tx, owner::OwnerKind::Block, aside).await?;
+        match exec(db, sql, Some(tx)).await {
+            Err(e) if again && (ours || !kept) && was_made(sql, &e) => {
+                log::info!("raft apply: made before the server stopped: {sql} ({e})");
+                Ok(vec![0])
+            }
+            done => done,
+        }
+    })
+    .await
+}
+
+/// Whether `error` says of `sql`, a schema change, that it is made already.
+fn was_made(sql: &str, error: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let sql = after_leading_comments(sql).trim_start();
+    let says = |words: &str| error.to_ascii_lowercase().contains(words);
+    let alters = starts_with_keyword(sql, "ALTER");
+    let has = |word: &str| crate::core::rql::join::find_keyword(sql, word, 0).is_some();
+    if starts_with_keyword(sql, "DROP") || alters && has("RENAME") {
+        return says("does not exist");
     }
+    // (Not of the table itself, which a change of it that was made leaves.)
+    if alters && has("DROP") && (says("column ") || says("constraint ")) && says("does not exist") {
+        return true;
+    }
+    (starts_with_keyword(sql, "CREATE") || alters) && (says("already exists") || says("multiple primary keys"))
+}
+
+/// Makes the names `ops` wrote to the catalogues known here, as `tx`, which
+/// applies them, sees them; and that they say who may do what: the rows go
+/// past the executor, which notes it for a statement.
+async fn know_names(db: &Arc<Database>, ops: &[Op], tx: TxId) -> Result<(), String> {
+    let mut written: Vec<&'static str> = Vec::new();
+    for op in ops {
+        let table = match op {
+            Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
+            Op::Ddl { sql } => applied_names::written_by(sql),
+            Op::Delete { .. } | Op::DeleteRows { .. } => None,
+        };
+        if let Some(table) = table.filter(|t| !written.contains(t)) {
+            written.push(table);
+        }
+    }
+    applied_names::add(db, &written, tx).await?;
+    let tables = ops.iter().filter_map(|op| match op {
+        Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } | Op::DeleteRows { table, .. } => {
+            Some(table.as_str())
+        }
+        Op::Ddl { .. } => None,
+    });
+    applied_names::note_rights(db, tables, tx);
+    Ok(())
 }
 
 /// The highest index applied to `db` (0 for none); makes the table.
@@ -920,6 +1206,19 @@ async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
         .and_then(|r| r.columns.first())
         .and_then(|c| <[u8; 8]>::try_from(c.data.into_slice()).ok())
         .map_or(0, |b| i64::from_le_bytes(b).max(0) as u64))
+}
+
+/// Writes that `tx` applies the entry `index`. As a row, like the entry's
+/// own: a statement reads the catalogues it may need, and waited for ever for
+/// the lock of the entry that had just made one (`CREATE TABLE
+/// __rdb_functions`).
+async fn note_applied(db: &Arc<Database>, index: Index, tx: TxId) -> Result<(), String> {
+    let view = db.schema_view(APPLIED_TABLE).ok_or_else(|| format!("{APPLIED_TABLE} does not exist here"))?;
+    let of = view.schema().fields.iter().find(|f| !f.is_deleted && f.name == "idx").map(|f| f.write_order);
+    drop(view);
+    let of = of.ok_or_else(|| format!("{APPLIED_TABLE} has no column idx"))?;
+    let value = (index as i64).to_le_bytes().to_vec();
+    insert(db, APPLIED_TABLE, &vec![(of as u32, crate::core::db_type::DbType::I64.to_byte(), value)], tx).await
 }
 
 fn column(wo: u32, ty: u8, bytes: &[u8]) -> crate::core::row::row::Column {
@@ -950,14 +1249,35 @@ fn write_of(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Resu
     Ok(crate::core::row::row::RowWrite { columns_writing_data: cols })
 }
 
-/// The predicate naming the row `img` is, by the table's identifying key.
-fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Result<String, String> {
-    // A table with no key: the row by every column, as the leader admitted
-    // it (`capture::addressable`). Halting on it, as this did, stopped the
-    // whole group at the first UPDATE or DELETE of such a table.
-    let key = crate::core::row::identifying_key::identifying_key(schema)
-        .or_else(|| crate::core::row::identifying_key::whole_row_key(schema))
-        .ok_or_else(|| format!("{} has no key a replica can address its rows by", schema.name))?;
+/// What finds the row `img` is: a predicate, and where that may find others
+/// too, the row itself, to tell it from them.
+fn row_named(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Result<(String, Option<RowAsWritten>), String> {
+    let cell = |wo: u64| img.iter().find(|(o, _, _)| u64::from(*o) == wo).map(|(_, _, bytes)| bytes.as_slice());
+    // A NULL in a key names no row, and the condition is asked of the stored
+    // values, where a NULL is an empty one.
+    let null = |f: &SchemaField| nullable::flag_field(&f.name, &schema.fields).and_then(|flag| cell(flag.write_order)).is_some_and(nullable::flag_is_set);
+    if let Some(key) = identifying_key(schema)
+        && !key.fields.iter().any(null)
+    {
+        let mut filter = key_predicate(schema, &key, img)?;
+        // (`id = 0` finds a row whose `id` is NULL too; a statement's
+        // condition has this from `predicate_rewrite`.)
+        for flag in key.fields.iter().filter_map(|f| nullable::flag_field(&f.name, &schema.fields)) {
+            filter = format!("{} = 0 AND {filter}", flag.name);
+        }
+        return Ok((filter, None));
+    }
+    let whole = RowAsWritten::of(schema, cell)?;
+    let narrowed = whole.narrowed_by(schema).map(|key| key_predicate(schema, &key, img)).transpose()?;
+    Ok((narrowed.unwrap_or_default(), Some(whole)))
+}
+
+/// The predicate of `key` with the values `img` has.
+fn key_predicate(
+    schema: &crate::core::row::schema::TableSchema,
+    key: &crate::core::row::identifying_key::IdentifyingKey,
+    img: &Image,
+) -> Result<String, String> {
     let cells: Vec<crate::core::row::row::Column> = key
         .fields
         .iter()
@@ -972,7 +1292,7 @@ fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) ->
     key.predicate(&refs)
 }
 
-async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
+pub(super) async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
     match db.relation(table) {
         Some(Relation::Plain(t)) => {
             let w = write_of(&t.schema, img)?;
@@ -993,15 +1313,24 @@ async fn insert(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
 async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Result<(), String> {
     let relation = db.relation(table).ok_or_else(|| format!("{table} does not exist here (schemas diverged)"))?;
     let schema = relation.schema().clone();
-    let filter = key_predicate(&schema, img)?;
+    let (filter, like) = row_named(&schema, img)?;
+    let like = like.map(std::sync::Arc::new);
     let fetch = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(&schema.fields);
     let n = match relation {
-        Relation::Plain(t) => t.delete_rows_in_txn(&filter, fetch, Some(1), tx).await.map_err(|e| format!("{table}: {e}"))?,
+        Relation::Plain(t) => match &like {
+            Some(like) => t.delete_row_like(&filter, like, tx, None).await,
+            None => t.delete_rows_in_txn(&filter, fetch, Some(1), tx).await,
+        }
+        .map_err(|e| format!("{table}: {e}"))?,
+        // (A row is in the partition of its key, and so are its equals.)
         Relation::Partitioned(pt) => crate::core::rql::row_source::write_partitions_as_of(&pt, &filter, tx, None, None, false, |part, vis, _| {
-            let (fetch, filter) = (fetch.clone(), filter.clone());
+            let (fetch, filter, like) = (fetch.clone(), filter.clone(), like.clone());
             async move {
-                let n = part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?;
-                Ok((n, Vec::new()))
+                let n = match &like {
+                    Some(like) => part.delete_row_like(&filter, like, tx, vis).await?,
+                    None => part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?,
+                };
+                Ok((n, Default::default()))
             }
         })
         .await
@@ -1009,6 +1338,106 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
     };
     if n != 1 {
         return Err(format!("{table}: the row {filter} the leader changed is not here ({n} found): the replica diverged"));
+    }
+    Ok(())
+}
+
+/// The rows an entry deletes that nothing names but all their values, kept
+/// until its other writes are in and then found together ([`Alike`]). Their
+/// places in the entry's order do not matter: whichever of the rows alike goes
+/// first, as many are left; and none of them holds a value of a unique key, so
+/// no row the entry writes meanwhile meets one.
+#[derive(Default)]
+struct Nameless<'a> {
+    of: Vec<(&'a str, Vec<&'a Image>)>,
+}
+
+impl<'a> Nameless<'a> {
+    /// Whether the row `old` of `table` is one of those. It is kept then.
+    fn keep(&mut self, db: &Database, table: &'a str, old: &'a Image) -> bool {
+        // (What is wrong with a table that is not here is `delete`'s to say.)
+        if !db.relation(table).is_some_and(|relation| nameless(relation.schema(), old)) {
+            return false;
+        }
+        match self.of.iter_mut().find(|(t, _)| *t == table) {
+            Some((_, rows)) => rows.push(old),
+            None => self.of.push((table, vec![old])),
+        }
+        true
+    }
+
+    /// Deletes them. Before a schema change of the entry's, and at its end.
+    async fn flush(&mut self, db: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        for (table, rows) in std::mem::take(&mut self.of) {
+            match rows.as_slice() {
+                [one] => delete(db, table, one, tx).await?,
+                rows => Box::pin(delete_nameless(db, table, rows, tx)).await?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `img`, a row of a table of `schema`, holds a NULL in every key the
+/// table has, if it has one.
+fn nameless(schema: &crate::core::row::schema::TableSchema, img: &Image) -> bool {
+    let cell = |wo: u64| img.iter().find(|(o, _, _)| u64::from(*o) == wo).map(|(_, _, bytes)| bytes.as_slice());
+    let null = |f: &SchemaField| nullable::flag_field(&f.name, &schema.fields).and_then(|flag| cell(flag.write_order)).is_some_and(nullable::flag_is_set);
+    let live = |name: &str| schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+    !schema.special.is_column_only()
+        && schema.primary_key.as_deref().and_then(live).is_none_or(null)
+        && schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).all(null)
+        && schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()).all(|k| !k.nulls_equal && k.columns.iter().any(|c| live(c).is_some_and(null)))
+}
+
+/// Deletes the rows `rows` of `table`, which are [`nameless`], in one look
+/// through it, or through each partition that holds some of them.
+async fn delete_nameless(db: &Arc<Database>, table: &str, rows: &[&Image], tx: TxId) -> Result<(), String> {
+    let relation = db.relation(table).ok_or_else(|| format!("{table} does not exist here (schemas diverged)"))?;
+    let schema = relation.schema().clone();
+    let told = |e: std::io::Error| format!("{table}: {e}");
+    match relation {
+        Relation::Plain(t) => delete_nameless_of(db, table, &t, &schema, rows, tx).await,
+        Relation::Partitioned(pt) => {
+            // (Held to the end, as a statement holds it: what a reshape
+            // retires stays till then.)
+            let epoch = pt.epoch().map_err(told)?;
+            let mut by_part: std::collections::BTreeMap<u32, Vec<&Image>> = std::collections::BTreeMap::new();
+            for img in rows {
+                let point = pt.point_of_write(&write_of(&schema, img)?).map_err(told)?;
+                by_part.entry(epoch.map.pid_of(point)).or_default().push(*img);
+            }
+            for (pid, rows) in by_part {
+                let part = pt.open_part(pid).await.map_err(told)?;
+                delete_nameless_of(db, table, &part, &schema, &rows, tx).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// [`delete_nameless`] of the rows that lie in `part`.
+async fn delete_nameless_of(
+    db: &Arc<Database>,
+    table: &str,
+    part: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    schema: &crate::core::row::schema::TableSchema,
+    rows: &[&Image],
+    tx: TxId,
+) -> Result<(), String> {
+    let told = |e: std::io::Error| format!("{table}: {e}");
+    let Some(first) = rows.first() else { return Ok(()) };
+    let (clause, _) = row_named(schema, first)?;
+    if rows.len() == 1 || part.sooner_one_by_one(rows.len(), &clause).await.map_err(told)? {
+        for img in rows {
+            delete(db, table, img, tx).await?;
+        }
+        return Ok(());
+    }
+    let mut alike = Alike::of(schema, rows)?;
+    let gone = part.delete_rows_alike(&mut alike, tx).await.map_err(told)?;
+    if gone != rows.len() as u64 {
+        return Err(format!("{table}: of {} rows the leader changed, {gone} are here: the replica diverged", rows.len()));
     }
     Ok(())
 }
@@ -1070,13 +1499,7 @@ impl ShardMachine {
             foreign_keys = Some(cert.keys.clone());
         }
         // The leader's own, still waiting: its transaction commits the rows.
-        if c.cert.is_none()
-            && c.origin_node == self.node
-            && let Some(mut slot) = ORIGINS.get_mut(&(c.origin_node, c.database.clone(), c.origin_tx))
-            && slot.is_none()
-        {
-            *slot = Some(index);
-            UNSETTLED.lock().unwrap().insert(index);
+        if c.origin_node == self.node && claimed_by_its_session(index, &c) {
             return Ok(());
         }
         let guard = self.catalog.connect(&c.database).ok_or_else(|| format!("database {} does not exist here", c.database))?;
@@ -1138,16 +1561,11 @@ impl ShardMachine {
         }
         // The entry of a transaction prepared here, whose COMMIT PREPARED
         // proposed it and is not waiting any more: its rows are written from
-        // the entry, and it holds them.
+        // the entry, and it holds them. Its session, if it is at it still,
+        // finds it committed.
         #[cfg(feature = "sharding_2pc")]
         if c.origin_node == self.node && horizon.is_none_or(|h| c.origin_tx >= h) {
             db.prepared_went_through(c.origin_tx);
-        }
-        // A schema change the group has made takes its tables from any
-        // transaction prepared here.
-        #[cfg(feature = "sharding_2pc")]
-        if c.ops.iter().any(|op| matches!(op, Op::Ddl { sql } if !crate::core::introspect::is_shard_statement(sql))) {
-            db.prepared_yield_tables();
         }
         // This node's own entries before this one commit first: this entry may
         // build on their rows. And it writes its index into the applied table:
@@ -1179,7 +1597,10 @@ impl ShardMachine {
                 .ops
                 .iter()
                 .filter_map(|op| match op {
-                    Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                    Op::Insert { table, .. }
+                    | Op::Delete { table, .. }
+                    | Op::Update { table, .. }
+                    | Op::DeleteRows { table, .. } => Some(table.as_str()),
                     Op::Ddl { .. } => None,
                 })
                 .collect();
@@ -1200,6 +1621,7 @@ impl ShardMachine {
         // ([`block_gives_way`]).
         const ENDS_BY_ITSELF: u32 = 50;
         let attempts = if foreign_keys.is_some() { 2000 } else { 500 };
+        let again = !self.past_first.contains(&c.database);
         let mut attempt = 0;
         let (tx, owner) = loop {
             attempt += 1;
@@ -1212,38 +1634,49 @@ impl ShardMachine {
             APPLYING.insert((db.id, tx));
             // With whom its writes conflicted: not every message names it (a
             // key being written, a row locked only).
-            let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(async {
-                for op in &c.ops {
+            let (result, met) = crate::core::rql::conflict_wait::capture(super::ownership::as_replica(past_prepared(&db, tx, async {
+                let mut by_value = super::column_rows::Rows::new(&db, tx);
+                let mut nameless = Nameless::default();
+                super::column_rows::past_layouts(&db, &c.ops, tx).await;
+                for (at, op) in c.ops.iter().enumerate() {
                     match op {
-                        Op::Insert { table, row } => insert(&db, table, row, tx).await?,
-                        Op::Delete { table, old } => delete(&db, table, old, tx).await?,
+                        Op::Insert { table, row } => {
+                            by_value.hold(table).await?;
+                            if !by_value.keep(table, row) {
+                                insert(&db, table, row, tx).await?;
+                            }
+                        }
+                        Op::DeleteRows { table, rows, bounds } => by_value.delete(table, rows, bounds),
+                        Op::Delete { table, old } => {
+                            if !nameless.keep(&db, table, old) {
+                                delete(&db, table, old, tx).await?;
+                            }
+                        }
                         Op::Update { table, old, new } => {
-                            delete(&db, table, old, tx).await?;
+                            if !nameless.keep(&db, table, old) {
+                                delete(&db, table, old, tx).await?;
+                            }
                             insert(&db, table, new, tx).await?;
                         }
                         Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => {
+                            nameless.flush(&db, tx).await?;
                             crate::core::introspect::replay_shard_statement(&db, sql).await?;
                         }
                         Op::Ddl { sql } => {
-                            exec_marked(&db, sql, tx).await?;
+                            by_value.flush().await?;
+                            nameless.flush(&db, tx).await?;
+                            // (It may call a function made before it.)
+                            know_names(&db, &c.ops[..at], tx).await?;
+                            let ours = c.origin_node == self.node;
+                            as_it_was_given(&db, sql, tx, c.ops.len() == 1, again, ours).await?;
                         }
                     }
                 }
-                exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
-                // The names it wrote to the catalogues, before its commit
-                // shows them to this member's statements.
-                let mut written: Vec<&'static str> = Vec::new();
-                for op in &c.ops {
-                    let table = match op {
-                        Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
-                        Op::Ddl { sql } => applied_names::written_by(sql),
-                        Op::Delete { .. } => None,
-                    };
-                    if let Some(table) = table.filter(|t| !written.contains(t)) {
-                        written.push(table);
-                    }
-                }
-                applied_names::add(&db, &written, tx).await?;
+                by_value.flush().await?;
+                nameless.flush(&db, tx).await?;
+                note_applied(&db, index, tx).await?;
+                // Before its commit shows them to this member's statements.
+                know_names(&db, &c.ops, tx).await?;
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the
@@ -1255,27 +1688,49 @@ impl ShardMachine {
                 // kept the table and lost the index, the replay ran the
                 // CREATE again and the replica halted on "already exists"
                 // (`leader-failover`, tools/certified/cluster_test.py).
-                db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
+                #[cfg_attr(not(feature = "logical_replication"), allow(unused_mut, unused_variables))]
+                let mut family = db.commit_written_transaction(tx).map_err(|e| e.to_string())?;
                 // The outcome record into the log, as the autocommit path
                 // writes it (`flush_deferred`): without it the commit lived
                 // only in memory, a SIGKILL took it, and every row and applied
                 // index of the entry read as aborted at the restart, while a
                 // schema change it made had reached the disk on its own.
-                db.transactions.flush_deferred().map_err(|e| e.to_string())?;
-                if c.ops.iter().any(|op| matches!(op, Op::Ddl { .. })) {
-                    db.sync_own_location().map_err(|e| e.to_string())?;
+                let ddl = c.ops.iter().any(|op| matches!(op, Op::Ddl { .. }));
+                let logged = db.transactions.flush_deferred().and_then(|()| if ddl { db.sync_own_location() } else { Ok(()) });
+                #[cfg(feature = "logical_replication")]
+                match &logged {
+                    Ok(()) => db.tell_slots(&mut family, true),
+                    // The next start applies the entry again, and tells them.
+                    Err(_) => family.hold_streamed(),
                 }
+                // (Its tables stay with it: the next start finds how it ended.)
+                if logged.is_err() && stays_committed(&db, tx) {
+                    db.block_ddl_left(tx);
+                }
+                logged.map_err(|e| e.to_string())?;
+                if ddl {
+                    // (What a schema change kept aside to be undone.)
+                    db.block_ddl_commit(tx).await;
+                }
+                by_value.committed().await;
                 Ok::<(), String>(())
-            }))
+            })))
             .await;
             let Err(e) = result else {
                 APPLYING.remove(&(db.id, tx));
                 break (tx, owner);
             };
+            // Its schema change first, under the locks it still holds.
+            db.block_ddl_abort(tx).await;
             db.abort_transaction(tx);
             APPLYING.remove(&(db.id, tx));
             owner.release();
             capture::discard(db.id, tx);
+            // It stays committed though the log did not take it: tried again,
+            // its rows would be here twice.
+            if db.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed {
+                return Err(format!("entry {index} of {}: {e}", c.database));
+            }
             // A passed entry meets only local transactions that cannot commit
             // (their snapshot is older): whichever of them holds a row it
             // writes, as an uncommitted version or a unique value, is the
@@ -1286,13 +1741,20 @@ impl ShardMachine {
                 || e.contains("40P01")
                 || e.contains("duplicate key")
                 || e.contains("being written by another transaction");
+            let blocker = blocking_transaction(&e).or(met.blocker);
+            // A prepared transaction of this member may hold it, and be
+            // waited for in vain. (One being rolled back is gone in a moment.)
+            #[cfg(feature = "sharding_2pc")]
+            if (!retryable || attempt % 50 == 20) && attempt < attempts && overtake_for(&db, &c.ops, blocker) {
+                continue;
+            }
             if !retryable || attempt >= attempts {
                 return Err(format!("entry {index} of {}: {e}", c.database));
             }
             if attempt % 100 == 1 {
                 log::debug!("certified: entry {index} met a local writer ({e}); dooming it and retrying (attempt {attempt})");
             }
-            if let Some(blocker) = blocking_transaction(&e).or(met.blocker)
+            if let Some(blocker) = blocker
                 && db.transactions.top_level(blocker) != tx
             {
                 if foreign_keys.is_some() {
@@ -1312,7 +1774,10 @@ impl ShardMachine {
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => Some(table.as_str()),
+                        Op::Insert { table, .. }
+                        | Op::Delete { table, .. }
+                        | Op::Update { table, .. }
+                        | Op::DeleteRows { table, .. } => Some(table.as_str()),
                         Op::Ddl { .. } => None,
                     })
                     .collect();
@@ -1328,6 +1793,9 @@ impl ShardMachine {
         crate::core::rql::sequence_catalog::entry_applied(&db, &c.ops);
         owner.release();
         self.applied.insert(c.database.clone(), index);
+        if again {
+            self.past_first.insert(c.database.clone());
+        }
         log::debug!("certified: entry {index} of {} written", c.database);
         Ok(())
     }
@@ -1392,6 +1860,72 @@ impl StateMachine for ShardMachine {
 }
 
 #[cfg(test)]
+mod asks_tests {
+    use super::{Asks, asks};
+
+    /// Breaks when a change cut short by a crash halts the member that meets
+    /// it again, or when another failure is taken for one.
+    #[test]
+    fn a_change_that_is_made_says_so() {
+        for (sql, error, made) in [
+            ("DROP TABLE t", "relation 't' does not exist", true),
+            ("/* n */ drop index i", "index \"i\" does not exist", true),
+            ("ALTER TABLE t RENAME TO u", "relation \"t\" does not exist", true),
+            ("CREATE TABLE t (a INT)", "Table already exists", true),
+            ("ALTER TABLE t ADD COLUMN a INT", "42701: column \"a\" of relation \"t\" already exists", true),
+            ("ALTER TABLE t ADD COLUMN a INT", "relation 't' does not exist", false),
+            ("ALTER TABLE t DROP COLUMN a", "column 'a' does not exist", true),
+            ("ALTER TABLE t DROP CONSTRAINT c", "constraint \"c\" of relation \"t\" does not exist", true),
+            ("ALTER TABLE t DROP COLUMN a", "relation 't' does not exist", false),
+            ("ALTER TABLE t ADD PRIMARY KEY (a)", "multiple primary keys for table \"t\" are not allowed", true),
+            ("DROP TABLE t", "cannot drop table t because other objects depend on it", false),
+            ("CREATE TABLE t (a nosuch)", "type \"nosuch\" does not exist", false),
+        ] {
+            assert_eq!(super::was_made(sql, error), made, "{sql}: {error}");
+        }
+    }
+
+    /// Breaks when a read with a comment or a parenthesis ahead of it is
+    /// served without asking whether this replica may.
+    #[test]
+    fn what_a_statement_asks_of_a_replica() {
+        for (stmt, asked) in [
+            ("SELECT 1", Asks::Read),
+            ("  -- a note\n /* and more */ select * from t", Asks::Read),
+            ("(SELECT 1) UNION (SELECT 2)", Asks::Read),
+            ("( /* x */ ((VALUES(1))))", Asks::Read),
+            ("SELECT*FROM t", Asks::Read),
+            ("WITH a AS (SELECT 1) TABLE a", Asks::Read),
+            ("DECLARE c CURSOR FOR SELECT * FROM t", Asks::Read),
+            ("WITH a AS (SELECT 'DELETE FROM t' AS x) SELECT * FROM a", Asks::Read),
+            ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", Asks::Write),
+            ("WITH a AS (SELECT 1 AS x), b AS ( /* n */ insert into t values (1)) SELECT * FROM a", Asks::Write),
+            ("WITH a AS (WITH b AS (SELECT 1 AS x) INSERT INTO t SELECT x FROM b RETURNING x) TABLE a", Asks::Write),
+            ("/* n */ WITH a AS (SELECT 1 AS x) UPDATE t SET v = x FROM a", Asks::Write),
+            ("WITH a AS (SELECT 1 AS id) MERGE INTO t USING a ON t.id = a.id WHEN MATCHED THEN DELETE", Asks::Write),
+            ("EXPLAIN DELETE FROM t", Asks::Read),
+            ("EXPLAIN ANALYZE DELETE FROM t", Asks::Write),
+            ("EXPLAIN (ANALYZE, FORMAT JSON) WITH a AS (SELECT 1) DELETE FROM t", Asks::Write),
+            ("COPY t TO STDOUT", Asks::Read),
+            ("COPY (SELECT * FROM t) TO STDOUT", Asks::Read),
+            ("COPY t (a, b) FROM STDIN", Asks::Write),
+            ("SELECT * FROM t FOR UPDATE", Asks::Lock),
+            ("SELECT * FROM t for no key update", Asks::Lock),
+            ("/* x */ INSERT INTO t VALUES (1)", Asks::Write),
+            ("CREATE TABLE t (a INT)", Asks::Write),
+            ("SET x = 1", Asks::Nothing),
+            ("BEGIN", Asks::Nothing),
+            ("", Asks::Nothing),
+            ("/* only a note", Asks::Nothing),
+        ] {
+            assert_eq!(asks(stmt).1, asked, "{stmt}");
+        }
+        assert_eq!(asks("/* x */ insert into t values (1)").0, "INSERT");
+        assert_eq!(asks("WITH a AS (SELECT 1) DELETE FROM t").0, "DELETE");
+    }
+}
+
+#[cfg(test)]
 mod marked_tests {
     use super::*;
     use crate::core::session_zone::{self, SessionZone};
@@ -1415,7 +1949,7 @@ mod marked_tests {
             )
             .await;
             let tx = db.transactions.begin();
-            let ran = exec_marked(&db, &sent, tx).await;
+            let ran = super::super::entry_text::as_marked(&sent, |sql| exec(&db, sql, Some(tx))).await;
             assert_eq!(ran.is_ok(), front_end, "{sent}: {ran:?}");
             db.abort_transaction(tx);
         }

@@ -183,6 +183,9 @@ fn group_close(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// A scalar subquery that gave a second row, in PostgreSQL's words (21000).
+pub const MORE_THAN_ONE_ROW: &str = "more than one row returned by a subquery used as an expression";
+
 /// A parenthesised `SELECT` standing where a value is expected, in the select
 /// list.
 ///
@@ -786,11 +789,14 @@ pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
             let operand = before[..before.len() - held.len()].trim_end();
             // `'…'`, or `'…'::type`, as the first of two subqueries is by now.
             // (A boolean one is `true::boolean`.)
-            operand.ends_with('\'')
+            ends_in_whole_literal(operand)
                 || operand.rsplit_once("::").is_some_and(|(value, ty)| {
-                    (value.ends_with('\'') || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
+                    (ends_in_whole_literal(value)
+                        || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
                         && !ty.is_empty()
                         && ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'(' | b')' | b'[' | b']'))
+                        // `coalesce(b, 'true'::boolean)` is no constant.
+                        && ty.matches('(').count() == ty.matches(')').count()
                 })
         } else {
             let operand = after[next.len()..].trim_start();
@@ -816,6 +822,31 @@ pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
         Some(_) => ValuePlace::Whole,
         None => if top == Some(true) { ValuePlace::Item } else { ValuePlace::Whole },
     }
+}
+
+/// Whether `text` ends in a quoted constant that is an operand of its own:
+/// `a = 'x'`, `date 'x'`, and not the end of `f | B'0001'`.
+fn ends_in_whole_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !text.ends_with('\'') {
+        return false;
+    }
+    let mut open = bytes.len() - 1;
+    loop {
+        let Some(quote) = text[..open].rfind('\'') else { return false };
+        // `''` inside the constant is a quote of its text.
+        if quote > 0 && bytes[quote - 1] == b'\'' {
+            open = quote - 1;
+            continue;
+        }
+        open = quote;
+        break;
+    }
+    let head = text[..open].trim_end();
+    let before = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let word = &head[before.len()..];
+    !["LIKE", "ILIKE", "TO", "ESCAPE"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !before.trim_end().ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '@', '?', '!', '<', '>', '='])
 }
 
 /// Renders the single value a scalar subquery returned.
@@ -877,10 +908,7 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Opt
                 )
             })
         }
-        n => Err(format!(
-            "a subquery used as a value returned {} rows, but must return at most one",
-            n
-        )),
+        _ => Err(MORE_THAN_ONE_ROW.to_string()),
     }
 }
 
@@ -1182,7 +1210,9 @@ pub fn exists_to_in_pinned(
     // `FROM` becomes the rewritten subquery's `FROM`, and the join path runs it
     // like any other. Only the *set of inner names* had to grow — the rewrite
     // itself never depended on there being exactly one relation.
-    let joined = relation_text.to_ascii_uppercase().contains(" JOIN ");
+    // (`FROM a, b` joins too.)
+    let joined = crate::core::rql::join::find_keyword(relation_text, "JOIN", 0).is_some()
+        || crate::core::sql_scan::split_top_level(relation_text, b',').len() > 1;
     let inner = inner_names(relation_text);
     if inner.is_empty() {
         return Err("EXISTS names no relation".to_string());
@@ -2301,6 +2331,8 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::JSONTEXT => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
         // Its canonical text, which reads back as the same vector.
         DbType::TSVECTOR => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
+        // As `records::read_held` reads it back, fields and types.
+        DbType::RECORD => value_codec::quote_sql(&crate::core::rql::records::held(bytes)),
         DbType::UUID => value_codec::quote_sql(&value_codec::format_uuid(bytes)),
         DbType::INET => value_codec::quote_sql(&value_codec::format_inet(bytes)?),
         DbType::CIDR => format!("{}::cidr", value_codec::quote_sql(&value_codec::format_cidr(bytes)?)),
@@ -2417,7 +2449,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         }
         // Variable-width types whose literal is their own text syntax.
         DbType::BYTEA => value_codec::quote_sql(&value_codec::format_bytea(bytes)),
-        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array(bytes)?),
+        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array_as(bytes, false)?),
         // An empty value is how a NULL arrives for a variable-width column.
         // Anything else of an unknown type has no faithful literal, and
         // inventing one would store a value nobody wrote.
@@ -2524,7 +2556,7 @@ pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: boo
     let literal = subquery_literal(db_type, bytes, exact_text)?;
     Some(
         if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)
-            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| !crate::core::date_input::begins_a_day(i64::from_le_bytes(b)))
         {
             format!("{literal}::{}", if *db_type == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" })
         } else {
@@ -2601,10 +2633,13 @@ pub fn quantified_predicate(
         return Err(format!("{} {quantifier} (subquery) over a json value is not supported", q.op));
     }
     let x = q.operand.as_str();
-    let bare = crate::core::rql::window_join::is_bare_reference(x);
+    // (A `character varying` beside a `character(n)` is read through `rtrim`,
+    // NULL where the column is.)
+    let column = x.strip_prefix("rtrim(").and_then(|c| c.strip_suffix(')')).unwrap_or(x);
+    let bare = crate::core::rql::window_join::is_bare_reference(column);
     let unknown = || -> Result<String, String> {
         if bare {
-            Ok(format!("{x} IN (NULL)"))
+            Ok(format!("{column} IN (NULL)"))
         } else {
             Err(format!(
                 "{} {quantifier} (subquery) over an expression, when the subquery yields a NULL, is not \
@@ -3222,6 +3257,17 @@ mod tests {
         assert!(!rewritten.contains(r#"d0"."tagsid IS"#), "{rewritten}");
     }
 
+    /// So does one of a list, `FROM a, b`, or of a join over several lines.
+    #[test]
+    fn an_inner_key_of_several_relations_is_kept_whole() {
+        for from in ["a, b", "a JOIN b ON true", "a\nJOIN\nb ON true"] {
+            let sql = format!("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM {from} WHERE b.id = o.id)");
+            let (clause, _) = strip_exists_tail(&find_exists(&sql).unwrap()).unwrap();
+            let rewritten = exists_to_in(&clause, &["o".to_string()]).unwrap();
+            assert_eq!(rewritten, format!("o.id IN (SELECT b.id FROM {from} WHERE b.id IS NOT NULL)"));
+        }
+    }
+
     #[test]
     fn a_correlated_exists_with_a_limit_rewrites_to_a_full_in() {
         let sql = "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM t WHERE t.a = o.b AND t.on = 1 LIMIT 1)";
@@ -3355,6 +3401,10 @@ mod pinned_exists_tests {
             ("SELECT * FROM t WHERE @ = '1'", BesideConstant),
             ("SELECT * FROM t WHERE '1'::date = @", BesideConstant),
             ("SELECT * FROM t WHERE true::boolean = @", BesideConstant),
+            ("SELECT * FROM t WHERE a = 1 AND date '1''2' = @", BesideConstant),
+            ("SELECT * FROM t WHERE coalesce(b, 'true'::boolean) = @", Whole),
+            ("SELECT * FROM t WHERE f | B'0001' = @", Whole),
+            ("SELECT * FROM t WHERE f | '0001'::bit(4) = @", Whole),
             ("SELECT * FROM t WHERE a = @", Whole),
             ("SELECT * FROM t WHERE a = (@)", Whole),
             ("SELECT * FROM t WHERE 'ü' <> b AND a IN (@)", Whole),

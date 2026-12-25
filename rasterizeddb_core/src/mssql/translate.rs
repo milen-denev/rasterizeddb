@@ -3866,7 +3866,7 @@ fn table_indexes(env: &dyn Env, t: &str) -> Vec<Index> {
             (None, None) => {}
         }
         let key_columns: Option<Vec<String>> = out.first().map(|k| k.columns.clone());
-        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary) {
+        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted && !k.primary && k.exclusion.is_none()) {
             let columns: Vec<String> = k.columns.iter().map(|c| base(c)).collect();
             // The primary key's own record under another mark (a
             // table made before the mark was kept): once.
@@ -5067,6 +5067,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             values(rows, &cols, empty(&cols))
         }
         ("information_schema", "views") => {
+            // (SQL Server says NO of every view here, one that can be written too.)
             let cols = ["table_catalog", "table_schema", "table_name", "view_definition", "check_option", "is_updatable"];
             let rows = views
                 .iter()

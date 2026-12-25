@@ -278,23 +278,116 @@ async fn pg_cursors_lists_the_sessions_own() {
     assert_eq!(ids(&ok(&db, &mut s, "SELECT name FROM pg_cursors").await), "b");
 }
 
-/// PostgreSQL updates the row; here it is refused, and says so.
+fn message(error: &str) -> &str {
+    error.split('\0').find_map(|field| field.strip_prefix('M')).unwrap_or("")
+}
+
+fn cells(rows: &Rows) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(","))
+        .collect()
+}
+
+/// `WHERE CURRENT OF` writes the row the cursor is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn where_current_of_is_refused() {
+async fn where_current_of_writes_the_cursors_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[cfg(feature = "columnar")]
+    let kinds = [("h", ""), ("c", " USING columnar"), ("p", " PARTITION BY RANGE (id)")];
+    #[cfg(not(feature = "columnar"))]
+    let kinds = [("h", ""), ("p", " PARTITION BY RANGE (id)")];
+    for (k, kind) in kinds {
+        let t = format!("co_{k}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, v TEXT){kind}")).await;
+        if k == "p" {
+            ok(&db, &mut s, &format!("CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (3)")).await;
+            ok(&db, &mut s, &format!("CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (3) TO (100)")).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT g, 'v' || g FROM generate_series(1, 5) g")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c SCROLL CURSOR FOR SELECT v FROM {t} ORDER BY id")).await;
+        ok(&db, &mut s, "SAVEPOINT a").await;
+        let write = format!("UPDATE {t} SET v = v || '!' WHERE CURRENT OF c RETURNING id, v");
+        assert_eq!(message(&refused(&db, &mut s, &write, "24000").await), "cursor \"c\" is not positioned on a row");
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        // The key is the cursor's own, and no reader's.
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH 2 FROM c").await), ["v1", "v2"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, &write).await), ["2,v2!"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, &write).await), ["2,v2!!"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH c").await), ["v3"], "{t}");
+        let gone = format!("DELETE FROM {t} WHERE CURRENT OF c RETURNING id");
+        assert_eq!(cells(&ok(&db, &mut s, &gone).await), ["3"], "{t}");
+        assert!(ok(&db, &mut s, &gone).await.is_empty(), "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH PRIOR FROM c").await), ["v2"], "{t}");
+        let within = format!("WITH q AS (UPDATE {t} SET v = 'w' WHERE CURRENT OF c RETURNING id) SELECT * FROM q");
+        assert_eq!(cells(&ok(&db, &mut s, &within).await), ["2"], "{t}");
+        ok(&db, &mut s, "MOVE LAST IN c").await;
+        ok(&db, &mut s, "FETCH c").await;
+        refused(&db, &mut s, &gone, "24000").await;
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        ok(&db, &mut s, &format!("DECLARE d CURSOR FOR SELECT * FROM {t} WHERE id > 3 ORDER BY id FOR UPDATE")).await;
+        ok(&db, &mut s, "FETCH d").await;
+        ok(&db, &mut s, &format!("UPDATE {t} z SET v = 'four' FROM (SELECT 1 AS id) o WHERE CURRENT OF d")).await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(cells(&ok(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await), ["1,v1", "2,v2", "3,v3", "4,four", "5,v5"], "{t}");
+    }
+}
+
+/// What `WHERE CURRENT OF` cannot write, by PostgreSQL's codes and words; and
+/// what only this server refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_current_of_a_cursor_that_is_not_a_tables() {
     let db = db().await;
     let mut s = session(&db);
     ten(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE u (id INT, w INT)").await;
+    ok(&db, &mut s, "INSERT INTO u VALUES (1, 1), (2, 2), (2, 2)").await;
     // With no cursor open.
     for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
         assert!(refused(&db, &mut s, sql, "34000").await.contains("cursor \"c\" does not exist"));
     }
-    ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t").await;
-    ok(&db, &mut s, "FETCH c").await;
-    for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
-        assert!(refused(&db, &mut s, sql, "0A000").await.contains("WHERE CURRENT OF is not supported"));
-    }
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t").await;
+    ok(&db, &mut s, "FETCH h").await;
+    ok(&db, &mut s, "COMMIT").await;
+    let e = refused(&db, &mut s, "DELETE FROM t WHERE CURRENT OF h", "24000").await;
+    assert_eq!(message(&e), "cursor \"h\" is held from a previous transaction");
     refused(&db, &mut s, "DELETE FROM t WHERE CURRENT OF d", "34000").await;
-    ok(&db, &mut s, "UPDATE t SET v = 'x' WHERE id = 1").await;
+    for (query, write, code, said) in [
+        ("SELECT DISTINCT v FROM t", "DELETE FROM t WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"t\""),
+        ("SELECT v FROM t", "DELETE FROM u WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"u\""),
+        ("SELECT t.v FROM t JOIN u USING (id)", "DELETE FROM t WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"t\""),
+        ("SELECT v FROM t FOR UPDATE", "DELETE FROM u WHERE CURRENT OF c", "24000", "cursor \"c\" does not have a FOR UPDATE/SHARE reference to table \"u\""),
+        ("SELECT v FROM t", "DELETE FROM t WHERE CURRENT OF c AND id = 1", "42601", "syntax error at or near \"AND\""),
+        // PostgreSQL writes these.
+        (
+            "SELECT v FROM t UNION ALL SELECT 'x'",
+            "DELETE FROM t WHERE CURRENT OF c",
+            "0A000",
+            "WHERE CURRENT OF is not supported for cursor \"c\": select from one table, its columns and simple expressions of them alone",
+        ),
+        (
+            "SELECT * FROM u WHERE id = 2",
+            "UPDATE u SET w = 5 WHERE CURRENT OF c",
+            "0A000",
+            "WHERE CURRENT OF is not supported for cursor \"c\": the table has no primary key, and several rows hold the values of the one it is on",
+        ),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}")).await;
+        ok(&db, &mut s, "FETCH c").await;
+        assert_eq!(message(&refused(&db, &mut s, write, code).await), said, "{query}: {write}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // By its values, and its key changed.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT w FROM u WHERE id = 1").await;
+    ok(&db, &mut s, "FETCH c").await;
+    ok(&db, &mut s, "UPDATE u SET w = 7 WHERE CURRENT OF c").await;
+    assert_eq!(cells(&ok(&db, &mut s, "SELECT * FROM u ORDER BY id").await), ["1,7", "2,2", "2,2"]);
+    refused(&db, &mut s, "DELETE FROM u WHERE CURRENT OF c", "0A000").await;
+    ok(&db, &mut s, "ROLLBACK").await;
 }
 
 /// A role reads through a cursor what it reads without one.
@@ -425,4 +518,238 @@ async fn a_dumps_cursor() {
     assert_eq!(ok(&db, &mut s, "FETCH 100 FROM _pg_dump_cursor").await.len(), 0);
     ok(&db, &mut s, "CLOSE _pg_dump_cursor").await;
     ok(&db, &mut s, "COMMIT").await;
+}
+
+/// A read that fails at its sixth row, taken in parts: the rows before it are
+/// given first, and only who asks past them meets the error. What each step
+/// answers is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    const READ: &str = "SELECT id, 60 / (6 - id) AS x FROM late";
+    let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    for kind in kinds {
+        let db = db().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE late (id int, v int){kind}")).await;
+        if kind.contains("PARTITION") {
+            ok(&db, &mut s, "CREATE TABLE late1 PARTITION OF late FOR VALUES FROM (0) TO (100)").await;
+        }
+        ok(&db, &mut s, "INSERT INTO late SELECT g, g FROM generate_series(1, 8) g").await;
+
+        // Each: what comes before the step that fails, and that step.
+        let fails: [(&[(&str, &str)], &str); 7] = [
+            (&[("FETCH 2 c", "1,2"), ("FETCH 3 c", "3,4,5")], "FETCH 1 c"),
+            (&[("FETCH 5 c", "1,2,3,4,5"), ("FETCH 0 c", "5")], "FETCH NEXT c"),
+            (&[("FETCH ABSOLUTE 5 c", "5"), ("FETCH PRIOR c", "4")], "FETCH ABSOLUTE 6 c"),
+            (&[], "FETCH ALL c"),
+            (&[], "FETCH LAST c"),
+            (&[], "FETCH ABSOLUTE -4 c"),
+            (&[], "MOVE ALL c"),
+        ];
+        for (before, last) in fails {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("DECLARE c SCROLL CURSOR FOR {READ}")).await;
+            for (sql, want) in before {
+                assert_eq!(ids(&ok(&db, &mut s, sql).await), *want, "{kind}: {sql}");
+            }
+            refused(&db, &mut s, last, "22012").await;
+            refused(&db, &mut s, "FETCH 1 c", "25P02").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {READ} LIMIT 7")).await;
+        ok(&db, &mut s, "SAVEPOINT s").await;
+        refused(&db, &mut s, "FETCH 9 c", "22012").await;
+        ok(&db, &mut s, "ROLLBACK TO s").await;
+        refused(&db, &mut s, "FETCH 1 c", "55000").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        // One that outlives its block is read before the block ends, a sorted
+        // one before its first row, and one asked for whole fails whole.
+        for sql in [
+            format!("BEGIN; DECLARE c CURSOR WITH HOLD FOR {READ}; COMMIT"),
+            format!("BEGIN; DECLARE c CURSOR FOR {READ} ORDER BY x; FETCH 1 c; COMMIT"),
+            READ.to_string(),
+        ] {
+            let mut last = None;
+            for one in sql.split("; ") {
+                if last.is_none() && one != "COMMIT" {
+                    last = send_frames(&db, &mut s, one).await;
+                }
+            }
+            assert_eq!(last.as_deref(), Some("22012"), "{kind}: {sql}");
+            let _ = send_frames(&db, &mut s, "ROLLBACK").await;
+        }
+
+        // `Execute` with a row limit: how many rows it gives, and how it ends.
+        let runs: [&[(i32, usize, u8)]; 4] = [
+            &[(2, 2, b's'), (2, 2, b's'), (2, 1, b'E')],
+            &[(5, 5, b's'), (1, 0, b'E')],
+            &[(3, 3, b's'), (0, 2, b'E')],
+            &[(6, 5, b'E')],
+        ];
+        for steps in runs {
+            ok(&db, &mut s, "BEGIN").await;
+            handle_parse(&db, &mut s.state, &mut s.server, &[&b"\0"[..], READ.as_bytes(), &b"\0\0\0"[..]].concat()).await.unwrap();
+            frames(&mut s, b"1").await;
+            handle_bind(&db, &mut s.state, &mut s.server, b"p\0\0\0\0\0\0\0\0".to_vec()).await.unwrap();
+            frames(&mut s, b"2").await;
+            for (limit, rows, end) in steps {
+                let execute = [&b"p\0"[..], &limit.to_be_bytes()[..]].concat();
+                Box::pin(handle_execute(&db, &mut s.state, &mut s.server, &execute)).await.unwrap();
+                let said = frames(&mut s, &[*end]).await;
+                assert_eq!(said.iter().filter(|(tag, _)| *tag == b'D').count(), *rows, "{kind}: {steps:?}");
+                assert_eq!(said.last().map(|(tag, _)| *tag), Some(*end), "{kind}: {steps:?}");
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
+
+/// The same where the condition fails, and in a table that several workers
+/// would read: every row before the failing one, in the table's order. What
+/// each step answers is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_condition_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    for kind in kinds {
+        let db = db().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE lw (id int, v int){kind}")).await;
+        if kind.contains("PARTITION") {
+            ok(&db, &mut s, "CREATE TABLE lw1 PARTITION OF lw FOR VALUES FROM (0) TO (5000)").await;
+            ok(&db, &mut s, "CREATE TABLE lw2 PARTITION OF lw FOR VALUES FROM (5000) TO (16000)").await;
+            ok(&db, &mut s, "CREATE TABLE lw3 PARTITION OF lw FOR VALUES FROM (16000) TO (90000)").await;
+        }
+        ok(&db, &mut s, "INSERT INTO lw SELECT g, g FROM generate_series(1, 40000) g").await;
+        for (read, before, next, left) in [
+            ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7 LIMIT 14000", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id, 60000 / (15001 - id) FROM lw WHERE id > 10", 14985, "14996,14997,14998,14999,15000", 0),
+            // The rows of an item, which are stored first, keep their order.
+            ("WITH l AS (SELECT id FROM lw) SELECT id FROM l WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id FROM (SELECT id FROM lw) l WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+            ("SELECT id, 60000 / (15002 - id) FROM lw WHERE 60000 / (15001 - id) <> 7", 13920, "14992,14993,14994,14995,14996", 4),
+        ] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {read}")).await;
+            assert_eq!(tag(&db, &mut s, &format!("MOVE {before} FROM c")).await, format!("MOVE {before}"), "{kind}: {read}");
+            assert_eq!(ids(&ok(&db, &mut s, "FETCH 5 FROM c").await), next, "{kind}: {read}");
+            if left > 0 {
+                assert_eq!(tag(&db, &mut s, &format!("MOVE {left} FROM c")).await, format!("MOVE {left}"), "{kind}: {read}");
+            }
+            refused(&db, &mut s, "FETCH 1 FROM c", "22012").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+            // Asked for whole, it fails whole. Without an order any 14000
+            // rows are a LIMIT's: workers side by side may have them before
+            // one meets the row that fails, as PostgreSQL 18's may.
+            match super::owner_tests::send(&db, &mut s, read).await {
+                Ok(rows) => assert!(read.ends_with("LIMIT 14000") && rows == 14000, "{kind}: {read}: {rows} rows"),
+                Err(e) => assert_eq!(code(&e), "22012", "{kind}: {read}"),
+            }
+        }
+        // The limit is reached first: there is no error to come to.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM lw WHERE 60000 / (15001 - id) <> 7 LIMIT 13000").await;
+        assert_eq!(tag(&db, &mut s, "MOVE 12999 FROM c").await, "MOVE 12999", "{kind}");
+        assert_eq!(ids(&ok(&db, &mut s, "FETCH 5 FROM c").await), "14071", "{kind}");
+        assert_eq!(tag(&db, &mut s, "FETCH 1 FROM c").await, "FETCH 0", "{kind}");
+        ok(&db, &mut s, "COMMIT").await;
+    }
+}
+
+/// The same over a join, over a `UNION ALL`, and in the order of a key; what
+/// is sorted or made distinct first fails before its first row, as in
+/// PostgreSQL 18.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE la (a int PRIMARY KEY, x int)").await;
+    ok(&db, &mut s, "CREATE TABLE lb (b int PRIMARY KEY, y int)").await;
+    ok(&db, &mut s, "INSERT INTO la SELECT g, g FROM generate_series(1, 8) g").await;
+    ok(&db, &mut s, "INSERT INTO lb SELECT g, g FROM generate_series(1, 8) g").await;
+    for (query, before) in [
+        ("SELECT a, 60 / (6 - y) FROM la JOIN lb ON a = b", 5),
+        ("SELECT a, 60 / (6 - x) FROM la ORDER BY a", 5),
+        ("SELECT a, 60 / (3 - x) FROM la ORDER BY a DESC", 5),
+        ("SELECT a, x FROM la UNION ALL SELECT b, 60 / (6 - y) FROM lb", 13),
+        ("SELECT a, 60 / (6 - x) FROM la ORDER BY x", 0),
+        ("SELECT a, 60 / (6 - x) FROM la UNION SELECT b, y FROM lb", 0),
+        ("SELECT DISTINCT a, 60 / (6 - y) FROM la JOIN lb ON a = b", 0),
+        // Another statement's rows fail it whole.
+        ("SELECT q FROM (SELECT 60 / (6 - y) AS q FROM la JOIN lb ON a = b ORDER BY y OFFSET 0) s", 0),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}")).await;
+        if before > 0 {
+            assert_eq!(ok(&db, &mut s, &format!("FETCH {before} FROM c")).await.len(), before, "{query}");
+        }
+        refused(&db, &mut s, "FETCH 1 FROM c", "22012").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(send_frames(&db, &mut s, query).await.as_deref(), Some("22012"), "{query}");
+    }
+}
+
+/// Runs a statement, and the code of its error, if it has one.
+async fn send_frames(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
+    super::owner_tests::send(db, s, sql).await.err().map(|e| code(&e).to_string())
+}
+
+/// PostgreSQL makes a cursor's rows when they are fetched, and an error at
+/// one of them is the first `FETCH`'s; what needs no row fails the `DECLARE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_at_a_row_is_the_first_fetchs() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE kt (id INT PRIMARY KEY, v INT, s TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO kt VALUES (1, 0, 'x'), (2, 5, '7')").await;
+    for (query, want) in [
+        ("SELECT id FROM kt WHERE 10 / v > 1", "22012"),
+        ("SELECT id FROM kt WHERE v / 0 = 1", "22012"),
+        ("SELECT id FROM kt WHERE s::int = 1", "22P02"),
+        ("SELECT sum(10 / v) FROM kt", "22012"),
+        ("SELECT id FROM kt ORDER BY 10 / v", "22012"),
+        ("SELECT DISTINCT 10 / v FROM kt", "22012"),
+        ("SELECT row_number() OVER (ORDER BY 10 / v) FROM kt", "22012"),
+        ("SELECT id FROM kt WHERE id = (SELECT id FROM kt)", "21000"),
+        ("WITH w AS (SELECT 10 / v AS q FROM kt) SELECT sum(q) FROM w", "22012"),
+    ] {
+        let declare = format!("DECLARE c CURSOR FOR {query}");
+        for steps in [&["FETCH c"][..], &["MOVE c"], &["FETCH 0 FROM c", "FETCH ALL FROM c"]] {
+            ok(&db, &mut s, "BEGIN").await;
+            assert_eq!(tag(&db, &mut s, &declare).await, "DECLARE CURSOR", "{query}");
+            let (last, before) = steps.split_last().unwrap();
+            for sql in before {
+                assert!(ok(&db, &mut s, sql).await.is_empty(), "{query}: {sql}");
+            }
+            refused(&db, &mut s, last, want).await;
+            refused(&db, &mut s, "SELECT 1", "25P02").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        // Not read, it fails nothing.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &declare).await;
+        ok(&db, &mut s, "INSERT INTO kt VALUES (3, 1, '1')").await;
+        ok(&db, &mut s, "CLOSE c").await;
+        ok(&db, &mut s, "COMMIT").await;
+        ok(&db, &mut s, "DELETE FROM kt WHERE id = 3").await;
+    }
+    for (query, want) in [
+        ("SELECT 1/0", "22012"),
+        ("SELECT id FROM kt WHERE 1/0 = 1", "22012"),
+        ("SELECT id FROM kt WHERE id = 'abc'", "22P02"),
+        ("SELECT id FROM kt WHERE nope = 1", "42703"),
+        ("SELECT id FROM nosuch WHERE 10 / id > 1", "42P01"),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        refused(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}"), want).await;
+        refused(&db, &mut s, "SELECT 1", "25P02").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
 }

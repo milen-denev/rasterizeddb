@@ -21,6 +21,7 @@ use rclite::Arc;
 use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
+use crate::pgwire::held_wire::HeldWire;
 use crate::pgwire::proxied::{
     BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
@@ -1285,7 +1286,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "23505" => (2627, 14),
         "23502" => (515, 16),
         "23503" | "23001" => (547, 16),
-        "23514" => (547, 16),
+        "23514" | "23P01" => (547, 16),
         "42P01" => (208, 16),
         "42703" => (207, 16),
         "42601" => (102, 15),
@@ -1397,23 +1398,16 @@ fn quoted_names(message: &str) -> Vec<&str> {
     message.split('"').skip(1).step_by(2).collect()
 }
 
-/// A duplicate's values from the engine's `…: a = 'x', b = 2` tail, as
+/// A duplicate's values from its DETAIL (`Key (a, b)=(x, 2) already exists.`), as
 /// SQL Server lists them (`x, 2`).
-fn duplicate_values(message: &str) -> Option<String> {
-    let (_, tail) = message.split_once("): ")?;
-    let tail = tail.split("; the row being updated is").next().unwrap_or(tail);
-    let mut values = Vec::new();
-    for part in tail.split(", ") {
-        let (column, v) = part.split_once(" = ")?;
-        // A case-insensitive key compares its folded companion, whose
-        // value is not the one written: none shown rather than a wrong one.
-        if column.starts_with("__ci_") {
-            return None;
-        }
-        let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(v);
-        values.push(v.replace("''", "'"));
+fn duplicate_values(detail: &str) -> Option<String> {
+    let (columns, values) = detail.strip_prefix("Key (")?.split_once(")=(")?;
+    // A case-insensitive key compares its folded companion, whose value is
+    // not the one written: none shown rather than a wrong one.
+    if columns.contains("__ci_") || columns.contains("__cia_") {
+        return None;
     }
-    Some(values.join(", "))
+    values.strip_suffix(") already exists.").map(str::to_string)
 }
 
 /// A time parameter's type as bound: none (read as its text, as a literal
@@ -2252,9 +2246,11 @@ impl Session {
         // reached the client yet.
         let mut undescribed = false;
         // Numeric columns with no declared scale: rows held until their
-        // scale is known.
-        let mut held: Option<Vec<Vec<Option<Vec<u8>>>>> = None;
-        let mut kept = crate::pgwire::proxied::KeptRows::default();
+        // scale is known: the most digits before and after the point that
+        // any value of each such column has.
+        let mut held: Option<HeldWire> = None;
+        let mut not_kept: Option<String> = None;
+        let mut shapes: Vec<Option<(usize, usize)>> = Vec::new();
         let mut count = 0u64;
         let mut identity: Option<i64> = None;
         let mut error: Option<PgNotice> = None;
@@ -2343,7 +2339,9 @@ impl Session {
                     }
                     if !capture {
                         if unknown {
-                            held = Some(Vec::new());
+                            held = Some(HeldWire::new(&b.database));
+                            let unscaled = ColType::Decimal { precision: 38, scale: 0 };
+                            shapes = cols.iter().map(|c| (c.oid == 1700 && c.ty == unscaled).then_some((1, 0))).collect();
                         } else {
                             tds::col_metadata(self.wire.reply(), &cols);
                         }
@@ -2368,20 +2366,16 @@ impl Session {
                         .and_then(|(_, values)| values.get(count as usize - 1))
                         .map(|v| v.as_bytes().to_vec());
                     if let Some(rows) = held.as_mut() {
-                        if error.is_some() {
-                            continue;
+                        for (shape, cell) in shapes.iter_mut().zip(&cells) {
+                            if let (Some((int, frac)), Some(v)) = (shape, cell) {
+                                let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
+                                *int = (*int).max(i);
+                                *frac = (*frac).max(f);
+                            }
                         }
-                        if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
-                            *rows = Vec::new();
-                            error = Some(full);
-                            continue;
+                        if not_kept.is_none() {
+                            not_kept = rows.push_row(frame.body).err();
                         }
-                        let mut row: Vec<Option<Vec<u8>>> =
-                            cells.iter().map(|c| c.map(|v| v.to_vec())).collect();
-                        if extra.is_some() {
-                            row.push(extra_value);
-                        }
-                        rows.push(row);
                         continue;
                     }
                     if encode_error.is_some() {
@@ -2474,26 +2468,10 @@ impl Session {
                 false,
             ));
         }
-        if let (Some(rows), Some(cols)) = (held, columns.as_mut()) {
+        if let (Some(mut rows), Some(cols)) = (held, columns.as_mut()) {
             // The scale of each undeclared numeric: the most any value has.
-            for (k, c) in cols.iter_mut().enumerate() {
-                if c.oid == 1700
-                    && matches!(
-                        c.ty,
-                        ColType::Decimal {
-                            precision: 38,
-                            scale: 0
-                        }
-                    )
-                {
-                    let (mut int, mut frac) = (1usize, 0usize);
-                    for r in &rows {
-                        if let Some(Some(v)) = r.get(k) {
-                            let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
-                            int = int.max(i);
-                            frac = frac.max(f);
-                        }
-                    }
+            for (c, shape) in cols.iter_mut().zip(&shapes) {
+                if let Some((int, frac)) = *shape {
                     let frac = frac.min(38 - int.min(38));
                     c.ty = ColType::Decimal {
                         precision: (int + frac).clamp(1, 38) as u8,
@@ -2502,7 +2480,21 @@ impl Session {
                 }
             }
             tds::col_metadata(self.wire.reply(), cols);
-            for r in rows {
+            let mut n = 0usize;
+            while not_kept.is_none() && !self.wire.attention_buffered() {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(e) => {
+                        not_kept = Some(e);
+                        break;
+                    }
+                };
+                let mut r = data_row_cells(&row[5..])?;
+                if let Some((_, values)) = extra {
+                    r.push(values.get(n).map(|v| v.as_bytes()));
+                }
+                n += 1;
                 let mut frame = self.wire.frame();
                 let out = self.wire.reply();
                 let at = out.len();
@@ -2512,7 +2504,7 @@ impl Session {
                         .get(k)
                         .map(|c| c.ty.clone())
                         .unwrap_or(ColType::NVarChar(None));
-                    if let Err(e) = tds::put_value(out, &ty, cell.as_deref(), &mut frame) {
+                    if let Err(e) = tds::put_value(out, &ty, *cell, &mut frame) {
                         out.truncate(at);
                         encode_error = Some(e);
                         break;
@@ -2524,12 +2516,26 @@ impl Session {
                 self.wire.commit(frame);
                 if self.wire.reply_len() > 64 * 1024 {
                     self.send_part().await?;
+                    // (Its attention, or its leaving: the rest is not sent.)
+                    if asks_to_stop(&mut self.wire).await {
+                        break;
+                    }
                 }
             }
         }
         let started = columns.is_some() && !capture;
         if let Some(e) = error {
             return Ok(Outcome::Failed(e, started));
+        }
+        if let Some(e) = not_kept {
+            return Ok(Outcome::Failed(
+                PgNotice {
+                    code: "53200".into(),
+                    message: e,
+                    ..Default::default()
+                },
+                started,
+            ));
         }
         if let Some(e) = encode_error {
             return Ok(Outcome::Failed(
@@ -5987,7 +5993,7 @@ impl Session {
             x.permissions = acl
                 .iter()
                 .filter(|r| database.has_table(&r.relation) || database.views.contains(&r.relation))
-                .filter(|r| r.privilege != "OWNER")
+                .filter(|r| r.privilege != "OWNER" && privileges::gives_up(r).is_none())
                 .filter(|r| superuser || r.grantee == "public" || mine(&r.grantee) || x.defines(&r.relation))
                 .map(|r| catalog::Permission {
                     relation: r.relation.clone(),
@@ -6940,7 +6946,7 @@ impl Session {
                     Some((t, if k.from_index { None } else { Some(false) }))
                 });
                 owner.map(|(table, kind)| {
-                    let values = duplicate_values(&n.message)
+                    let values = n.detail.as_deref().and_then(duplicate_values)
                         .map(|v| format!(" The duplicate key value is ({v})."))
                         .unwrap_or_default();
                     match kind {
@@ -7577,6 +7583,14 @@ mod inline_tests {
 
     fn text(v: &str) -> (i16, Option<Vec<u8>>, u32) {
         (0, Some(v.as_bytes().to_vec()), 0)
+    }
+
+    #[test]
+    fn a_duplicates_values_are_read_from_its_detail() {
+        assert_eq!(duplicate_values("Key (id)=(1) already exists.").as_deref(), Some("1"));
+        assert_eq!(duplicate_values("Key (a, f)=(it's, 1) already exists.").as_deref(), Some("it's, 1"));
+        assert_eq!(duplicate_values("Key (a)=(x, y) already exists.").as_deref(), Some("x, y"));
+        assert_eq!(duplicate_values("Key (a)=(1) is not present in table \"p\"."), None);
     }
 
     /// A value is written as a quoted literal whose text is exactly the

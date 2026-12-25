@@ -168,7 +168,7 @@ async fn a_catalogue_select_list_is_described_as_its_items() {
         ("SELECT n_live_tup AS live FROM pg_stat_user_tables WHERE relname = 'docs'", vec!["live:INT8"]),
         (
             "SELECT relname AS name, n_live_tup + n_dead_tup AS slots FROM pg_stat_user_tables WHERE relname = 'docs'",
-            vec!["name:TEXT", "slots:INT8"],
+            vec!["name:NAME", "slots:INT8"],
         ),
         ("SELECT reltuples >= 0 AS counted FROM pg_class WHERE relname = 'docs'", vec!["counted:BOOL"]),
         ("SELECT COUNT(*) AS n FROM pg_class c", vec!["n:INT8"]),
@@ -213,11 +213,7 @@ async fn a_user_table_named_tables_is_not_the_catalogue_view() {
 /// `text`, `date` and `character varying` among them, so an ORM read those
 /// columns as text. `table_catalog` is the database, not the schema.
 ///
-/// Four rows differ from PostgreSQL's, for what the engine does not record:
-/// a `json` column is stored and advertised as `jsonb` and reads so; a
-/// `bit(n)` or `bit varying(n)` length is not kept (`NULL`, where PostgreSQL
-/// says 3 and 5); and an array's element type is not kept, so `int[]` reads
-/// `_text`, as the wire's `text[]` says.
+/// One row differs from PostgreSQL's: `int[]` reads `_text`.
 #[tokio::test(flavor = "multi_thread")]
 async fn information_schema_columns_match_postgresql() {
     let server = TestServer::start().await.expect("server should start");
@@ -267,8 +263,8 @@ async fn information_schema_columns_match_postgresql() {
         "x|inet|inet|NULL|NULL|NULL|NULL|NULL|YES",
         "y|macaddr|macaddr|NULL|NULL|NULL|NULL|NULL|YES",
         "z|macaddr8|macaddr8|NULL|NULL|NULL|NULL|NULL|YES",
-        "aa|bit|bit|NULL|NULL|NULL|NULL|NULL|YES",
-        "ab|bit varying|varbit|NULL|NULL|NULL|NULL|NULL|YES",
+        "aa|bit|bit|3|NULL|NULL|NULL|NULL|YES",
+        "ab|bit varying|varbit|5|NULL|NULL|NULL|NULL|YES",
         "ac|point|point|NULL|NULL|NULL|NULL|NULL|YES",
         "ad|line|line|NULL|NULL|NULL|NULL|NULL|YES",
         "ae|lseg|lseg|NULL|NULL|NULL|NULL|NULL|YES",
@@ -283,7 +279,7 @@ async fn information_schema_columns_match_postgresql() {
         "an|tstzrange|tstzrange|NULL|NULL|NULL|NULL|NULL|YES",
         "ao|daterange|daterange|NULL|NULL|NULL|NULL|NULL|YES",
         "ap|ARRAY|_text|NULL|NULL|NULL|NULL|NULL|YES",
-        "aq|ARRAY|_text|NULL|NULL|NULL|NULL|NULL|YES",
+        "aq|ARRAY|_int4|NULL|NULL|NULL|NULL|NULL|YES",
         "ar|integer|int4|NULL|32|0|2|NULL|NO",
         "ass|character|bpchar|1|NULL|NULL|NULL|NULL|YES",
         "at|timestamp without time zone|timestamp|NULL|NULL|NULL|NULL|3|YES",

@@ -239,3 +239,24 @@ async fn a_hash_partitioned_tables_ids_begin_again() {
     ok(&db, &mut s, insert).await;
     assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT id) || ' ' || max(id) FROM h").await, "40 40");
 }
+
+/// It was made, owned by nothing that is there, and went with no table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sequence_is_owned_by_a_column_that_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "seq_owned").await;
+    let mut a = session(&db);
+    ok(&db, &mut a, "CREATE TABLE t (id INT)").await;
+    ok(&db, &mut a, "CREATE VIEW v AS SELECT id FROM t").await;
+    ok(&db, &mut a, "CREATE SEQUENCE s").await;
+    for (column, code) in [("missing.id", "C42P01"), ("t.nope", "C42703"), ("v.id", "C42809")] {
+        for sql in [format!("CREATE SEQUENCE made OWNED BY {column}"), format!("ALTER SEQUENCE s OWNED BY {column}")] {
+            let refused = send(&db, &mut a, &sql).await.expect_err(&sql);
+            assert!(refused.contains(code), "{sql}: {refused}");
+        }
+    }
+    assert!(send(&db, &mut a, "SELECT nextval('made')").await.is_err(), "a refused sequence was made");
+    ok(&db, &mut a, "ALTER SEQUENCE s OWNED BY public.t.id").await;
+    ok(&db, &mut a, "CREATE TEMP TABLE own (n INT)").await;
+    ok(&db, &mut a, "CREATE SEQUENCE of_own OWNED BY own.n").await;
+}

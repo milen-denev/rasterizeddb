@@ -13,6 +13,11 @@
 //! unchanged row agree. A table no statement reads `xmin` of has no such
 //! column and pays nothing.
 //!
+//! PostgreSQL's `xmin` is an `xid`, of 32 bits, and a client keeps it in as
+//! many. So one that is shown goes out as the lower half of the value
+//! (`wire_types`), and one that is compared with something else than another
+//! `xmin`, or cast, is that half too ([`read_as`]).
+//!
 //! What it is not: the id of the transaction that wrote the row. Nothing
 //! compares it with `txid_current()` here (the engine has none), and a client
 //! that does would need the real one.
@@ -219,15 +224,50 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
     }) {
         return None;
     }
+    Some(read_as(sql, &spans))
+}
+
+/// `sql` with the `xmin` at each of `spans` read as [`COLUMN`]: the lower half
+/// of it where a client's value, or a cast, meets it.
+fn read_as(sql: &str, spans: &[(usize, usize)]) -> String {
+    use crate::core::sql_scan::starts_with_keyword;
+    // The name before a `.`, back from `at`.
+    let qualified = |at: usize| -> usize {
+        let Some(before) = sql[..at].strip_suffix('.') else { return at };
+        match before.strip_suffix('"') {
+            Some(quoted) => quoted.rfind('"').unwrap_or(at),
+            None => before.bytes().rposition(|b| !crate::core::sql_scan::is_identifier_byte(b)).map_or(0, |p| p + 1),
+        }
+    };
+    let operator = |text: &str| ["<>", "!=", "="].iter().find(|op| text.starts_with(**op)).map(|op| op.len());
     let mut out = String::with_capacity(sql.len() + 32);
     let mut copied = 0;
-    for (a, b) in spans {
-        out.push_str(&sql[copied..a]);
-        out.push_str(COLUMN);
+    for (k, (a, b)) in spans.iter().copied().enumerate() {
+        let start = qualified(a);
+        let (before, after) = (sql[..start].trim_end(), sql[b..].trim_start());
+        let compared = if let Some(length) = operator(after) {
+            // With the next one, `g.xmin = j.xmin`?
+            let other = after[length..].trim_start();
+            let other = sql.len() - other.len();
+            !spans.get(k + 1).is_some_and(|(next, _)| qualified(*next) == other)
+        } else if before.ends_with('=') || before.ends_with("<>") {
+            let left = before.trim_end_matches(['=', '<', '>', '!']).trim_end().len();
+            !(k > 0 && spans[k - 1].1 == left)
+        } else {
+            let mut words = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'));
+            let call = before.ends_with('(') && words.nth(1).is_some_and(|w| !w.is_empty() && !["IN", "SELECT", "BY", "AND", "OR", "WHERE", "ON", "NOT"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+            call || after.starts_with("::") || ["AS", "IN", "NOT", "IS"].iter().any(|word| starts_with_keyword(after, word))
+        };
+        out.push_str(&sql[copied..if compared { start } else { a }]);
+        if compared {
+            out.push_str(&format!("({}{COLUMN} % 4294967296)", &sql[start..a]));
+        } else {
+            out.push_str(COLUMN);
+        }
         copied = b;
     }
     out.push_str(&sql[copied..]);
-    Some(out)
+    out
 }
 
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
@@ -326,6 +366,20 @@ mod tests {
             ["scheduled_task", "scheduled_job"]
         );
         assert_eq!(relations_named("SELECT 1 FROM a x, b y WHERE x.id = y.id"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_version_a_client_s_value_meets_is_its_lower_half() {
+        let read = |sql: &str| read_as(sql, &word_spans(sql, "xmin"));
+        for (sql, expected) in [
+            ("SELECT t.xmin, id FROM t WHERE g.xmin = j.\"xmin\"", "SELECT t.__row_version, id FROM t WHERE g.__row_version = j.__row_version"),
+            ("UPDATE t SET v = 1 WHERE id = 1 AND t.xmin = 5 RETURNING xmin", "UPDATE t SET v = 1 WHERE id = 1 AND (t.__row_version % 4294967296) = 5 RETURNING __row_version"),
+            ("SELECT xmin::text, \"T a\".xmin AS v FROM t", "SELECT (__row_version % 4294967296)::text, (\"T a\".__row_version % 4294967296) AS v FROM t"),
+            ("SELECT 1 FROM t WHERE '7' = xmin OR xmin IN (1, 2)", "SELECT 1 FROM t WHERE '7' = (__row_version % 4294967296) OR (__row_version % 4294967296) IN (1, 2)"),
+            ("SELECT CAST(xmin AS text), id FROM t WHERE (xmin = 5)", "SELECT CAST((__row_version % 4294967296) AS text), id FROM t WHERE ((__row_version % 4294967296) = 5)"),
+        ] {
+            assert_eq!(read(sql), expected, "{sql}");
+        }
     }
 
     #[test]

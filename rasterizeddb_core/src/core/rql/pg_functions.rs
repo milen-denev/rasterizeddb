@@ -221,6 +221,8 @@ pub enum PgFunc {
     /// `pg_get_constraintdef`, `pg_get_function_result`,
     /// `pg_get_function_arguments`, `pg_get_expr`, `pg_encoding_to_char`.
     PgGetUserById,
+    /// `acldefault(type, owner)`: the grants an object has before any.
+    AclDefault,
     FormatType,
     PgGetIndexDef,
     PgGetConstraintDef,
@@ -228,6 +230,7 @@ pub enum PgFunc {
     PgGetPartKeyDef,
     PgGetFunctionResult,
     PgGetFunctionArguments,
+    PgGetFunctionIdentityArguments,
     PgGetExpr,
     PgEncodingToChar,
     /// `obj_description`, `col_description`, `shobj_description`: no object
@@ -236,13 +239,33 @@ pub enum PgFunc {
     /// `pg_relation_is_publishable(oid)`: whether the oid names a table a
     /// publication can carry (an ordinary or partitioned table).
     RelationIsPublishable,
-    /// `pg_column_is_updatable`: a table's column is, a view's is not (views
-    /// here are read-only); answered for the relation the oid names.
+    /// `pg_relation_is_updatable(oid, triggers)` and
+    /// `pg_column_is_updatable(oid, attnum, triggers)`: what can be written
+    /// through the relation the oid names.
+    RelationIsUpdatable,
     ColumnIsUpdatable,
     /// `oid::regclass` read as text: the relation's name.
     RegclassName,
     /// `x::regtype` over a column: the type's name (`reg_casts`).
     RegtypeName,
+    /// `x::regproc` and `x::regprocedure` over a column: the function's.
+    RegprocName,
+    RegprocedureName,
+    /// The oid behind a function's name, where a derived table has the name
+    /// alone (`catalog_model::with_oids`).
+    RegprocOid,
+    /// `x::regoper`, `x::regoperator`, `x::regcollation` and
+    /// `x::regdictionary` over a column.
+    RegoperName,
+    RegoperatorName,
+    RegcollationName,
+    RegdictionaryName,
+    /// A `regrole` or a `regnamespace` that is worked out (`named_types`).
+    RegroleName,
+    RegnamespaceName,
+    /// `x::regtype[]` over a column of oids: an `oidvector`'s, which is text
+    /// here, begins at 0.
+    RegtypeNames,
     /// `sha224`, `sha256`, `sha384`, `sha512` of a `bytea` (or text's bytes):
     /// the digest as `bytea`.
     Sha1,
@@ -324,6 +347,8 @@ pub enum PgFunc {
     /// `__rdb_js(shape, source, …)`: a call of a `LANGUAGE javascript`
     /// function (`core::js`), as `functions::inline_calls` writes it.
     JsCall,
+    /// `rdb_signal_backend(key, n, pid)` (`rql::session_calls`).
+    SignalBackend,
     /// `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)`:
     /// a wait, made by the async caller of a `SELECT` with no `FROM`
     /// (`no_from::NoFrom::wait`) before it evaluates the row. Evaluated
@@ -434,7 +459,7 @@ pub const NAMES: &[&str] = &[
     "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "__RDB_SEARCH_TERMS", "__RDB_SEARCH_TERMS_SIMPLE", "__RDB_SEARCH_VECTOR", "__RDB_SEARCH_VECTOR_LATER", "__RDB_SEARCH_STORE",
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
-    "__RDB_JS",
+    "__RDB_JS", "RDB_SIGNAL_BACKEND",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
@@ -446,7 +471,8 @@ pub const NAMES: &[&str] = &[
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
-    "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS",
+    "PG_RELATION_IS_UPDATABLE", "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "__REGPROC_NAME", "__REGPROCEDURE_NAME", "__REGPROC_OID", "__REGOPER_NAME",
+    "__REGOPERATOR_NAME", "__REGCOLLATION_NAME", "__REGDICTIONARY_NAME", "__REGROLE_NAME", "__REGNAMESPACE_NAME", "__REGTYPE_NAMES", "PG_GET_STATISTICSOBJDEF_COLUMNS",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
@@ -460,7 +486,7 @@ pub const NAMES: &[&str] = &[
 ];
 
 /// `a ~ b`, `a ~* b`, `a !~ b`, `a !~* b` (one, at the top level) as the
-/// `regexp_like` call it means, for a select list: the expression grammar
+/// call it means ([`crate::core::rql::check::REGEXP_OPERATOR`]), for a select list: the expression grammar
 /// reads no regular-expression operator, which a `WHERE` rewrites the same
 /// way. `None` for text with none, or more than one.
 pub fn regex_operator_as_call(text: &str) -> Option<String> {
@@ -500,7 +526,8 @@ pub fn regex_operator_as_call(text: &str) -> Option<String> {
     if lhs.is_empty() || rhs.is_empty() {
         return None;
     }
-    let call = if insensitive { format!("regexp_like({lhs}, {rhs}, 'i')") } else { format!("regexp_like({lhs}, {rhs})") };
+    let flags = if insensitive { ", 'i'" } else { "" };
+    let call = format!("{}({lhs}, {rhs}{flags})", crate::core::rql::check::REGEXP_OPERATOR);
     Some(if negated { format!("NOT {call}") } else { call })
 }
 
@@ -527,7 +554,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
         "__RDB_T7_DIGIT" => (TickDigit, &[1]),
         "RDB_MYSQL_NUMBER" => (MysqlNumber, &[1]),
-        "RDB_REGCLASS" => (RdbRegclass, &[1]),
+        "RDB_REGCLASS" => (RdbRegclass, &[1, 2]),
         "RDB_REGTYPE" => (RdbRegtype, &[1]),
         "__RDB_T7_TEXT" => (TickText, &[2]),
         "__RDB_T7_FLOOR" => (TickFloor, &[2]),
@@ -573,7 +600,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "ARRAY_LOWER" => (ArrayLower, &[2]),
         "ARRAY_DIMS" => (ArrayDims, &[1]),
         "TRIM_ARRAY" => (TrimArray, &[2]),
-        "ARRAY_FILL" => (ArrayFill, &[2]),
+        "ARRAY_FILL" => (ArrayFill, &[2, 3]),
         "SCALE" => (Scale, &[1]),
         "MIN_SCALE" => (MinScale, &[1]),
         "TRIM_SCALE" => (TrimScale, &[1]),
@@ -647,12 +674,14 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "SETVAL" => (SetVal, &[2, 3]),
         "LASTVAL" => (LastVal, &[0]),
         "PG_GET_USERBYID" => (PgGetUserById, &[1]),
+        "ACLDEFAULT" => (AclDefault, &[2]),
         "FORMAT_TYPE" => (FormatType, &[2]),
         "PG_GET_INDEXDEF" => (PgGetIndexDef, &[1, 3]),
         "PG_GET_CONSTRAINTDEF" => (PgGetConstraintDef, &[1, 2]),
         "PG_GET_PARTKEYDEF" => (PgGetPartKeyDef, &[1]),
         "PG_GET_FUNCTION_RESULT" => (PgGetFunctionResult, &[1]),
-        "PG_GET_FUNCTION_ARGUMENTS" | "PG_GET_FUNCTION_IDENTITY_ARGUMENTS" => (PgGetFunctionArguments, &[1]),
+        "PG_GET_FUNCTION_ARGUMENTS" => (PgGetFunctionArguments, &[1]),
+        "PG_GET_FUNCTION_IDENTITY_ARGUMENTS" => (PgGetFunctionIdentityArguments, &[1]),
         "PG_GET_EXPR" => (PgGetExpr, &[2, 3]),
         "PG_ENCODING_TO_CHAR" => (PgEncodingToChar, &[1]),
         "OBJ_DESCRIPTION" => (Description, &[1, 2]),
@@ -670,9 +699,20 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "CONVERT_TO" => (ConvertTo, &[2]),
         "CONVERT_FROM" => (ConvertFrom, &[2]),
         "PG_RELATION_IS_PUBLISHABLE" => (RelationIsPublishable, &[1]),
+        "PG_RELATION_IS_UPDATABLE" => (RelationIsUpdatable, &[2]),
         "PG_COLUMN_IS_UPDATABLE" => (ColumnIsUpdatable, &[3]),
         "__REGCLASS_NAME" => (RegclassName, &[1]),
         "__REGTYPE_NAME" => (RegtypeName, &[1]),
+        "__REGPROC_NAME" => (RegprocName, &[1]),
+        "__REGPROCEDURE_NAME" => (RegprocedureName, &[1]),
+        "__REGPROC_OID" => (RegprocOid, &[1]),
+        "__REGOPER_NAME" => (RegoperName, &[1]),
+        "__REGOPERATOR_NAME" => (RegoperatorName, &[1]),
+        "__REGCOLLATION_NAME" => (RegcollationName, &[1]),
+        "__REGDICTIONARY_NAME" => (RegdictionaryName, &[1]),
+        "__REGROLE_NAME" => (RegroleName, &[1]),
+        "__REGNAMESPACE_NAME" => (RegnamespaceName, &[1]),
+        "__REGTYPE_NAMES" => (RegtypeNames, &[1]),
         "ISEMPTY" => (RangeIsEmpty, &[1]),
         "LOWER_INC" => (RangeLowerInc, &[1]),
         "UPPER_INC" => (RangeUpperInc, &[1]),
@@ -687,6 +727,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "TSTZRANGE" => (TstzRange, &[2, 3]),
         "__RDB_DOMAIN_VALUE" => (DomainValue, &[]),
         "__RDB_JS" => (JsCall, &[]),
+        "RDB_SIGNAL_BACKEND" => (SignalBackend, &[3]),
         "PG_SLEEP" => (PgSleep, &[1]),
         "PG_WAL_LSN_DIFF" => (PgWalLsnDiff, &[2]),
         "PG_TABLESPACE_LOCATION" => (PgTablespaceLocation, &[1]),
@@ -815,12 +856,15 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         IsFinite => DbType::BOOL,
         GetByte | RegexpCount | ArrayPosition | ArrayUpper | ArrayLower => DbType::I32,
         RegexpSplitToArray | ArrayRemove | ArrayReplace | TrimArray | ArrayFill => DbType::ARRAY,
-        Scale | MinScale => DbType::I32,
+        Scale | MinScale | RelationIsUpdatable => DbType::I32,
         TrimScale => DbType::DECIMAL,
         NextVal | CurrVal | SetVal | LastVal => DbType::I64,
         PgGetUserById | FormatType | PgGetIndexDef | PgGetConstraintDef | PgGetPartKeyDef | PgGetFunctionResult
-        | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
-        RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
+        | PgGetFunctionArguments | PgGetFunctionIdentityArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName | RegprocName
+        | RegprocedureName | RegoperName | RegoperatorName | RegcollationName | RegdictionaryName | RegroleName | RegnamespaceName => DbType::STRING,
+        RegtypeNames => DbType::ARRAY,
+        RegprocOid => DbType::I64,
+        RelationIsPublishable | ColumnIsUpdatable | SignalBackend => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom | Host | Abbrev => DbType::STRING,
         TsVectorToArray => DbType::ARRAY,
@@ -843,7 +887,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Overlay if first() == DbType::BYTEA => DbType::BYTEA,
         Substr if first() == DbType::BYTEA => DbType::BYTEA,
         JsonBuildObjectText | JsonBuildArrayText | ToJsonText => DbType::JSONTEXT,
-        StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
+        AclDefault | StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
         BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot => bitwise_type(func, args),
         StructOp => DbType::BOOL,
         QuantifiedCmp => DbType::BOOL,
@@ -866,6 +910,11 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange => constructed_range(func).expect("a constructor"),
         _ => DbType::STRING,
     }
+}
+
+/// Whether `func` yields an `integer[]` whatever it is given.
+pub fn yields_integers(func: PgFunc) -> bool {
+    matches!(func, PgFunc::More(index) if more::MORE.get(usize::from(index)).is_some_and(|m| m.name == "ARRAY_POSITIONS"))
 }
 
 /// Whether `func` yields `json`, text in PostgreSQL's layout, which travels
@@ -912,11 +961,8 @@ fn bool_argument(v: &Value) -> Result<bool, String> {
         Value::Data { bytes, db_type: DbType::BOOL } => Ok(bytes.first() == Some(&1)),
         other => {
             let text = text_of(other);
-            match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
-                "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
-                _ => Err(format!("invalid input syntax for type boolean: \"{text}\"")),
-            }
+            crate::core::value_codec::parse_bool(&text)
+                .ok_or_else(|| format!("invalid input syntax for type boolean: \"{text}\""))
         }
     }
 }
@@ -969,6 +1015,9 @@ pub(crate) enum Zone {
 fn zone_of(v: &Value) -> Result<Zone, String> {
     if let Value::Data { bytes, db_type: DbType::INTERVAL } = v {
         let iv = crate::core::pg_types::decode_interval(bytes).ok_or("could not read the interval time zone")?;
+        if iv.infinity().is_some() {
+            return Err("interval time zone \"{}\" must be finite".replace("{}", &text_of(v)));
+        }
         if iv.months != 0 || iv.days != 0 {
             return Err("interval time zone \"{}\" must not include months or days".replace("{}", &text_of(v)));
         }
@@ -1018,6 +1067,10 @@ fn zone_of(v: &Value) -> Result<Zone, String> {
 /// 07:30 UTC, `2024-11-03 01:30` 06:30 UTC.
 pub(crate) fn shift_zone(us: i64, zone: &Zone, to_local: bool) -> Result<i64, String> {
     let out_of_range = || "timestamp out of range".to_string();
+    // An infinity is the same one in every zone.
+    if crate::core::session_zone::is_infinite(us) {
+        return Ok(us);
+    }
     match zone {
         Zone::Fixed(east) => {
             let shift = east.checked_mul(1_000_000).ok_or_else(out_of_range)?;
@@ -1140,7 +1193,11 @@ fn integer_width(t: &DbType) -> u8 {
 fn bitwise_type(func: PgFunc, args: &[Expr]) -> DbType {
     let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
     // `<<` / `>>` between networks: containment; between ranges, position.
-    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR) || is_range(t)) {
+    // `&`, `|` and `~` of addresses are of their bits.
+    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR)) {
+        return if matches!(func, PgFunc::ShiftLeft | PgFunc::ShiftRight) { DbType::BOOL } else { DbType::INET };
+    }
+    if types.iter().any(is_range) {
         return DbType::BOOL;
     }
     if types.iter().any(|t| matches!(t, DbType::BIT | DbType::VARBIT)) {
@@ -1336,11 +1393,14 @@ fn structural(args: &[Value]) -> Result<Value, String> {
     // right is at the left's (`'[1,6)' @> r`, `'{1,2}' && tags`).
     if *left_type == DbType::STRING
         && !op.takes_text_operand()
-        && (is_range(right_type) || *right_type == DbType::ARRAY)
+        && (is_range(right_type) || matches!(right_type, DbType::ARRAY | DbType::INET | DbType::CIDR))
         && op.applies_to(right_type)
     {
         let text = String::from_utf8_lossy(left);
         let Some(bytes) = crate::core::value_codec::encode_literal(right_type, &text) else {
+            if matches!(right_type, DbType::INET | DbType::CIDR) {
+                return Err(format!("invalid input syntax for type inet: \"{text}\""));
+            }
             let kind = if *right_type == DbType::ARRAY { "array" } else { "range" };
             return Err(format!("malformed {kind} literal: \"{text}\""));
         };
@@ -1401,6 +1461,14 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let (_, bits) = bits_of(bytes).ok_or("could not read a bit string")?;
             return Ok(bit_value(&bits.iter().map(|b| !b).collect::<Vec<_>>()));
         }
+        // An address with each of its bits turned; the netmask stays.
+        if let Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } = &args[0] {
+            let mut net: [u8; crate::core::value_codec::INET_LEN] =
+                bytes.as_slice().try_into().map_err(|_| "could not read an address")?;
+            let last = if net[0] == 4 { 4 } else { 16 };
+            net[1..=last].iter_mut().for_each(|b| *b = !*b);
+            return Ok(data(net.to_vec(), DbType::INET));
+        }
         let (v, t) = bitwise_operand(&args[0], symbol, None)?;
         return Ok(integer_of(!v, &t));
     }
@@ -1431,6 +1499,24 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         return crate::core::pg_ops::evaluate(op, &DbType::INET, l, &DbType::INET, r)
             .map(|v| data(vec![u8::from(v)], DbType::BOOL))
             .ok_or_else(|| "could not compare the networks".to_string());
+    }
+    // `&` / `|` of two addresses: bit by bit, under the longer netmask.
+    if let (Value::Data { bytes: l, db_type: DbType::INET | DbType::CIDR }, Value::Data { bytes: r, db_type: DbType::INET | DbType::CIDR }) = (a, b)
+        && matches!(func, BitAnd | BitOr)
+    {
+        const LEN: usize = crate::core::value_codec::INET_LEN;
+        let (Ok(mut net), Ok(other)) = (<[u8; LEN]>::try_from(l.as_slice()), <[u8; LEN]>::try_from(r.as_slice())) else {
+            return Err("could not read an address".to_string());
+        };
+        if net[0] != other[0] {
+            let verb = if func == BitAnd { "AND" } else { "OR" };
+            return Err(format!("cannot {verb} inet values of different sizes"));
+        }
+        for i in 1..LEN - 1 {
+            net[i] = if func == BitAnd { net[i] & other[i] } else { net[i] | other[i] };
+        }
+        net[LEN - 1] = net[LEN - 1].max(other[LEN - 1]);
+        return Ok(data(net.to_vec(), DbType::INET));
     }
     let name = |v: &Value| v.db_type().map_or("unknown", crate::core::value_codec::pg_input_type_name);
     let mismatch = || Err(format!("operator does not exist: {} {symbol} {}", name(a), name(b)));
@@ -1744,6 +1830,15 @@ fn char_span(text: &str, from: usize, to: usize) -> &str {
     &rest[..end]
 }
 
+/// The text a value is held as in an array of its type: a record's says its
+/// fields' types, any other's is the one it shows.
+fn element_text(v: &Value) -> String {
+    match v {
+        Value::Data { bytes, db_type: DbType::RECORD } => crate::core::rql::records::held(bytes),
+        _ => text_of(v),
+    }
+}
+
 /// A value as the text PostgreSQL prints it.
 pub(crate) fn text_of(v: &Value) -> String {
     match v {
@@ -2054,6 +2149,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         SearchSnippet => return crate::core::search::eval::snippet(args),
         // Not strict: a NULL argument is `null` in the function.
         JsCall => return crate::core::js::call(args),
+        SignalBackend => return crate::core::rql::session_calls::call(args),
         Kept => {
             keep(kept_number(args)?, &args[1]);
             return Ok(args[1].clone());
@@ -2089,6 +2185,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let value = text_of(&args[0]);
                 if !text_of(&pair[1]).split('\n').any(|label| label == value) {
                     return Err(format!("invalid input value for enum {domain}: \"{value}\""));
+                }
+                continue;
+            }
+            if matches!(&pair[0], Value::Data { bytes, .. } if bytes.starts_with(crate::core::rql::domains::ONCE.as_bytes())) {
+                if let Some(broken) = crate::core::rql::domains::broken_by(&text_of(&pair[0]), &text_of(&pair[1]), &args[0])? {
+                    return Err(format!("value for domain {domain} violates check constraint \"{broken}\""));
                 }
                 continue;
             }
@@ -2272,12 +2374,32 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RdbRegclass => {
             // An index's is its table's and its own (`catalog_model::index_oid`),
             // which the statement's model knows.
-            let name = reg_name(&s(0));
-            use crate::core::rql::catalog_model::{named_oid, regclass_oid};
-            int_value(named_oid(&name).unwrap_or_else(|| regclass_oid(&name)))
+            let text = s(0);
+            // (A subquery's oid is one.)
+            if let Ok(oid) = text.trim().parse::<i64>() {
+                return Ok(data(oid.to_le_bytes().to_vec(), DbType::I64));
+            }
+            let name = reg_name(&text);
+            use crate::core::rql::catalog_model::{named_oid, regclass_name, regclass_oid};
+            let oid = named_oid(&name).unwrap_or_else(|| regclass_oid(&name));
+            // Where it is shown, the statement has the catalogue at hand.
+            if args.len() == 2 && regclass_name(oid) == oid.to_string() {
+                // (`to_regclass(n)`.)
+                if matches!(&args[1], Value::Data { bytes, .. } if bytes.first() == Some(&0)) {
+                    return Ok(Value::Null);
+                }
+                return Err(format!("relation \"{}\" does not exist", text.trim().trim_matches('"')));
+            }
+            int_value(oid)
         }
         // `…::regtype` of a computed type name: as `format_type` prints it.
-        RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
+        RdbRegtype => {
+            let text = s(0);
+            text_value(match text.trim().parse::<i64>() {
+                Ok(oid) => crate::core::rql::catalog_model::format_type(oid, None).unwrap_or(text),
+                Err(_) => regtype_display(&reg_name(&text)),
+            })
+        }
         TickFloor => {
             let offset = int_of(&args[1], "the 100 ns offset")?;
             tick_floor(&args[0], offset).unwrap_or_else(|| args[0].clone())
@@ -2413,9 +2535,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             data(vec![u8::from(!matches!(text.as_str(), "infinity" | "-infinity"))], DbType::BOOL)
         }
         GetByte => {
-            let Value::Data { bytes, db_type: DbType::BYTEA } = &args[0] else {
+            let Value::Data { db_type: DbType::BYTEA | DbType::STRING, .. } = &args[0] else {
                 return Err("function get_byte needs a bytea".to_string());
             };
+            let bytes = bytea_argument(&args[0]);
             let n = int_of(&args[1], "the offset")?;
             match usize::try_from(n).ok().and_then(|i| bytes.get(i)) {
                 Some(b) => int_value(i64::from(*b)),
@@ -2453,31 +2576,57 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 _ => int_value(i64::from(scale)),
             }
         }
-        // `array_fill(value, ARRAY[n])`: one dimension of `n` copies.
+        // `array_fill(value, ARRAY[n, m] [, ARRAY[lo, lo]])`: `n` times `m`
+        // copies, each dimension starting where the third argument says.
         // Its value may be NULL (`{NULL,NULL}`); its dimensions may not.
         ArrayFill => {
-            if args[1].is_null() {
-                return Err("dimension array or low bound array cannot be null".to_string());
+            let whole = |v: &Value| -> Result<Vec<i32>, String> {
+                let Value::Data { bytes, db_type: DbType::ARRAY } = v else {
+                    return Err(if v.is_null() {
+                        "dimension array or low bound array cannot be null".to_string()
+                    } else {
+                        "array_fill needs its dimensions as an integer array".to_string()
+                    });
+                };
+                let (_, dims, elements) = crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?;
+                if dims.len() > 1 {
+                    return Err("wrong number of array subscripts".to_string());
+                }
+                elements
+                    .into_iter()
+                    .map(|e| {
+                        let text = std::str::from_utf8(e.ok_or("dimension values cannot be null")?).unwrap_or("");
+                        text.trim().parse::<i32>().map_err(|_| "array_fill needs a whole number of elements".to_string())
+                    })
+                    .collect()
+            };
+            let lengths = whole(&args[1])?;
+            let lower = args.get(2).map(&whole).transpose()?;
+            if lengths.len() > 6 {
+                return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", lengths.len()));
             }
-            let Value::Data { bytes: dims_raw, db_type: DbType::ARRAY } = &args[1] else {
-                return Err("array_fill needs its dimensions as an integer array".to_string());
-            };
-            let dims = array_elements(&text_of(&data(dims_raw.clone(), DbType::ARRAY)))?;
-            let [Some(n)] = dims.as_slice() else {
-                return Err("array_fill over more than one dimension is not supported yet".to_string());
-            };
-            let n: usize = n.trim().parse().map_err(|_| "array_fill needs a whole number of elements".to_string())?;
+            if lower.as_ref().is_some_and(|l| l.len() != lengths.len()) {
+                return Err("wrong number of array subscripts".to_string());
+            }
+            let too_large = || "array size exceeds the maximum allowed".to_string();
+            let dims = lengths.iter().map(|n| usize::try_from(*n).map_err(|_| too_large())).collect::<Result<Vec<usize>, _>>()?;
+            let n = if dims.is_empty() { 0 } else { dims.iter().try_fold(1usize, |all, d| all.checked_mul(*d)).ok_or_else(too_large)? };
             if n > 1_000_000 {
-                return Err("array size exceeds the maximum allowed".to_string());
+                return Err(too_large());
             }
             let _room = room_for_pieces(n, n * text_of(&args[0]).len())?;
             let copies: Vec<Value> = std::iter::repeat_n(args[0].clone(), n).collect();
-            if copies.is_empty() {
-                let empty: Vec<Value> = Vec::new();
-                call(ArrayCtor, &empty)?
-            } else {
-                call(ArrayCtor, &copies)?
-            }
+            let filled = call(ArrayCtor, &copies)?;
+            let flat = n == 0 || (dims.len() < 2 && lower.is_none());
+            let shaped = match &filled {
+                Value::Data { bytes, .. } if !flat => {
+                    let (oid, _, elements) = crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?;
+                    let built = crate::core::value_codec::build_array_dims(oid, &dims, elements.into_iter());
+                    Some(crate::core::value_codec::with_array_lower(built, &lower.unwrap_or_default()))
+                }
+                _ => None,
+            };
+            shaped.map_or(filled, |raw| data(raw, DbType::ARRAY))
         }
         ArrayPosition | ArrayRemove | ArrayReplace | ArrayUpper | ArrayLower | ArrayDims | TrimArray => array_call(func, args)?,
         Ceil | Floor => {
@@ -2615,10 +2764,18 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         // `timestamp.c`'s three: whole days out of the time, whole months
         // out of the days (thirty each), then the signs made to agree.
         JustifyHours | JustifyDays | JustifyInterval => {
-            let Value::Data { bytes, db_type: DbType::INTERVAL } = &args[0] else {
-                return Err(format!("function {}(unknown) does not exist", format!("{func:?}").to_lowercase()));
+            let iv = match &args[0] {
+                Value::Data { bytes, db_type: DbType::INTERVAL } => {
+                    crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?
+                }
+                // `justify_hours('30 hours')`.
+                Value::Data { db_type: DbType::STRING, .. } => crate::core::pg_types::parse_interval(&s(0))
+                    .ok_or_else(|| format!("invalid input syntax for type interval: \"{}\"", s(0)))?,
+                _ => return Err(format!("function {}(unknown) does not exist", format!("{func:?}").replace("fy", "fy_").to_lowercase())),
             };
-            let iv = crate::core::pg_types::decode_interval(bytes).ok_or("an interval could not be read")?;
+            if iv.infinity().is_some() {
+                return Ok(data(crate::core::pg_types::encode_interval(iv), DbType::INTERVAL));
+            }
             let (mut month, mut day, mut time) = (iv.months as i64, iv.days as i64, iv.micros);
             const DAY: i64 = 86_400_000_000;
             if func != JustifyDays {
@@ -2752,11 +2909,29 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 data(us.to_le_bytes().to_vec(), DbType::DATETIME)
             }
         }
+        ToChar if matches!(&args[0], Value::Data { bytes, db_type: DbType::INTERVAL } if crate::core::pg_types::decode_interval(bytes).is_some_and(|iv| iv.infinity().is_some())) => {
+            Value::Null
+        }
         ToChar if matches!(&args[0], Value::Data { db_type: DbType::INTERVAL, .. }) => {
             text_value(more::to_char_interval(&args[0], &s(1))?)
         }
+        // An infinite time has no text of a template: NULL there.
+        ToChar if matches!(&args[0], Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some()) => Value::Null,
         ToChar => text_value(to_char(&args[0], &s(1))?),
         Age => {
+            // From or to an infinity it is without end.
+            let endless = |v: &Value| match v {
+                Value::Data { bytes, db_type } => {
+                    crate::core::date_input::infinity_of(db_type, bytes).map(|last| if last { i64::MAX } else { i64::MIN })
+                }
+                Value::Null => None,
+            };
+            let earlier = args.last().expect("one or two");
+            let (from, to) = (endless(earlier), if args.len() == 2 { endless(&args[0]) } else { None });
+            if from.is_some() || to.is_some() {
+                let span = crate::core::pg_types::interval_of_instants(to.unwrap_or(0), from.unwrap_or(0)).ok_or("interval out of range")?;
+                return Ok(data(crate::core::pg_types::encode_interval(span), DbType::INTERVAL));
+            }
             let later = match args.len() {
                 2 => timestamp_of(&args[0])?,
                 _ => {
@@ -2767,11 +2942,13 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     now - now.rem_euclid(86_400_000_000)
                 }
             };
-            let earlier = timestamp_of(args.last().expect("one or two"))?;
+            let earlier = timestamp_of(earlier)?;
             data(crate::core::pg_types::encode_interval(age(later, earlier)), DbType::INTERVAL)
         }
         Encode => {
+            // `encode('\xdead', 'hex')`: the constant is a bytea there.
             let bytes = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => bytea_argument(&args[0]),
                 Value::Data { bytes, .. } => bytes.clone(),
                 Value::Null => return Ok(Value::Null),
             };
@@ -2900,7 +3077,8 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // An array of another type converts element by element, as that
             // type's cast does (`ARRAY[1.5, 2.25]::int[]` is `{2,2}`); its
             // text read as the new type's input would refuse `1.5`. To text,
-            // only a boolean's differs from the text kept: `t` is `true`.
+            // only a boolean's differs from the text kept: `t` is `true`,
+            // and an address's: `10.0.0.1` is `10.0.0.1/32`.
             // The element type, and the modifier when the tag carries one
             // (`expr::cast_to`).
             let (tag, modifier) = match &args[1] {
@@ -2919,7 +3097,9 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 // the whole `if`, and only timestamps would be cast.
                 && let stamped = (!zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP))
                 && let Some(target) =
-                    tag.clone().or_else(|| (source == DbType::BOOL || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING))
+                    tag.clone().or_else(|| {
+                        (matches!(source, DbType::BOOL | DbType::INET) || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING)
+                    })
                 && source != target
                 // (A numeric's text is what is kept, `1.50`.)
                 && !(source == DbType::DECIMAL && target == DbType::STRING)
@@ -2952,10 +3132,13 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     };
                     cast.push((!converted.is_null()).then(|| text_of(&converted).into_bytes()));
                 }
-                raw = crate::core::value_codec::build_array_dims(
-                    crate::core::value_codec::OID_TEXT,
-                    &dims,
-                    cast.iter().map(|e| e.as_deref()),
+                raw = crate::core::value_codec::with_array_lower(
+                    crate::core::value_codec::build_array_dims(
+                        crate::core::value_codec::OID_TEXT,
+                        &dims,
+                        cast.iter().map(|e| e.as_deref()),
+                    ),
+                    &crate::core::value_codec::array_lower(bytes),
                 );
             }
             match tag {
@@ -2979,6 +3162,10 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             // which is a row of the array when the values are arrays.
             let element = if indexes == [FIRST_COLLECTED] {
                 crate::core::value_codec::array_first(bytes)
+            } else if let [at] = indexes[..]
+                && at >= COUNTED
+            {
+                crate::core::value_codec::array_element_counted(bytes, at - COUNTED)
             } else {
                 crate::core::value_codec::array_element_at_all(bytes, &indexes)
             };
@@ -3059,29 +3246,33 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let Value::Data { bytes, .. } = &args[0] else { return Ok(Value::Null) };
-            let bound = |v: &Value, open: i64| -> Result<Option<i64>, String> {
+            // An omitted bound is the array's own; a NULL one makes the
+            // slice NULL.
+            if args[1..].iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let bound = |v: &Value| -> Result<Option<i64>, String> {
                 match v {
-                    Value::Null => Ok(Some(open)),
+                    Value::Data { bytes, db_type: DbType::STRING } if bytes == OPEN_BOUND => Ok(None),
                     v => crate::core::rql::expr::as_i64(v)
                         .map(Some)
                         .ok_or_else(|| "array subscript must have type integer".to_string()),
                 }
             };
-            // An omitted bound is the array's own; a NULL one makes the
-            // slice NULL (`expr::parse` passes an omitted one as NULL and a
-            // written one as itself, so a written NULL arrives typed).
-            let (Some(lo), Some(hi)) = (bound(&args[1], i64::MIN)?, bound(&args[2], i64::MAX)?) else {
-                return Ok(Value::Null);
-            };
-            match crate::core::value_codec::array_slice(bytes, lo, hi) {
+            let bounds = args[1..]
+                .chunks(2)
+                .map(|pair| Ok((bound(&pair[0])?, pair.get(1).map(&bound).transpose()?.flatten())))
+                .collect::<Result<Vec<_>, String>>()?;
+            match crate::core::value_codec::array_slice(bytes, &bounds) {
                 Some(b) => data(b, DbType::ARRAY),
-                None => return Err("slicing a multidimensional array is not supported yet".to_string()),
+                None => return Err("cannot subscript a value that is not an array".to_string()),
             }
         }
         // `ARRAY[ARRAY[1,2], ARRAY[3,4]]`: the inner arrays, all of one
         // shape, as the rows of one more dimension.
         ArrayCtor if args.iter().any(|a| matches!(a, Value::Data { db_type: DbType::ARRAY, .. })) => {
             let mut dims: Option<Vec<usize>> = None;
+            let mut lower: Vec<i32> = Vec::new();
             let mut oid = 0i32;
             let mut elements: Vec<Option<Vec<u8>>> = Vec::new();
             for a in args {
@@ -3091,12 +3282,13 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let (o, d, e) = crate::core::value_codec::decode_array_dims(bytes)
                     .ok_or_else(|| "could not read an inner array".to_string())?;
                 match &dims {
-                    Some(have) if *have != d => {
+                    Some(have) if *have != d || lower != crate::core::value_codec::array_lower(bytes) => {
                         return Err("multidimensional arrays must have array expressions with matching dimensions".to_string())
                     }
                     Some(_) => {}
                     None => {
                         dims = Some(d.clone());
+                        lower = crate::core::value_codec::array_lower(bytes);
                         oid = o;
                     }
                 }
@@ -3108,8 +3300,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             }
             let mut all = vec![args.len()];
             all.extend(inner);
+            lower.insert(0, 1);
             data(
-                crate::core::value_codec::build_array_dims(if oid == 0 { 25 } else { oid }, &all, elements.iter().map(|e| e.as_deref())),
+                crate::core::value_codec::with_array_lower(
+                    crate::core::value_codec::build_array_dims(if oid == 0 { 25 } else { oid }, &all, elements.iter().map(|e| e.as_deref())),
+                    &lower,
+                ),
                 DbType::ARRAY,
             )
         }
@@ -3125,7 +3321,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 if a.is_null() {
                     literal.push_str("NULL");
                 } else {
-                    literal.push_str(&array_element(&text_of(a)));
+                    literal.push_str(&array_element(&element_text(a)));
                 }
             }
             literal.push('}');
@@ -3183,7 +3379,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let shown: Vec<String> = elements.into_iter().filter_map(|e| e.or_else(|| null_as.clone())).collect();
             text_value(shown.join(&between))
         }
-        Cardinality => int_value(array_elements(&s(0))?.len() as i64),
+        Cardinality => match &args[0] {
+            Value::Data { bytes, db_type: DbType::ARRAY } => {
+                int_value(crate::core::value_codec::decode_array_dims(bytes).ok_or("could not read the array")?.2.len() as i64)
+            }
+            _ => int_value(array_elements(&s(0))?.len() as i64),
+        },
         JsonbSet => {
             let create = args.get(3).map_or(Ok(true), bool_argument)?;
             data(crate::core::jsonb::set_path(&jsonb_of(&args[0])?, &json_path_of(&args[1])?, &jsonb_of(&args[2])?, create)?, DbType::JSONB)
@@ -3214,6 +3415,15 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         JsonbStripNulls => data(crate::core::jsonb::strip_nulls(&jsonb_of(&args[0])?)?, DbType::JSONB),
         PgGetUserById => text_value(crate::core::rql::catalog_model::user_by_id(int_of(&args[0], "the role's oid")?)),
+        AclDefault => {
+            let owner = crate::core::rql::catalog_model::user_by_id(int_of(&args[1], "the owner's oid")?);
+            let literal = crate::core::rql::catalog_model::default_grants(&s(0), &owner)
+                .ok_or_else(|| format!("unrecognized object type abbreviation: {}", s(0)))?;
+            data(
+                crate::core::value_codec::parse_array_literal(&literal).ok_or_else(|| format!("could not build the array {literal}"))?,
+                DbType::ARRAY,
+            )
+        }
         // Not strict: a NULL modifier is none (`format_type(23, NULL)` is
         // `integer`), and only a NULL type is NULL.
         FormatType if args[0].is_null() => Value::Null,
@@ -3242,8 +3452,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             Some(text) => text_value(text),
             None => Value::Null,
         },
-        PgGetFunctionResult | PgGetFunctionArguments => {
-            let what = if func == PgGetFunctionResult { "result" } else { "arguments" };
+        PgGetFunctionResult | PgGetFunctionArguments | PgGetFunctionIdentityArguments => {
+            let what = match func {
+                PgGetFunctionResult => "result",
+                PgGetFunctionIdentityArguments => "identity",
+                _ => "arguments",
+            };
             match crate::core::rql::catalog_model::function_text(int_of(&args[0], "the function's oid")?, what) {
                 Some(text) => text_value(text),
                 None => Value::Null,
@@ -3254,7 +3468,16 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         PgEncodingToChar => text_value(if int_of(&args[0], "the encoding")? == 6 { "UTF8" } else { "" }.to_string()),
         Description => Value::Null,
         RelationIsPublishable => data(vec![crate::core::rql::catalog_model::relation_is_publishable(int_of(&args[0], "the relation's oid")?) as u8], DbType::BOOL),
-        ColumnIsUpdatable => data(vec![1], DbType::BOOL),
+        RelationIsUpdatable => {
+            let oid = int_of(&args[0], "the relation's oid")?;
+            let events = crate::core::rql::catalog_model::relation_is_updatable(oid, bool_argument(&args[1])?);
+            data(events.to_le_bytes().to_vec(), DbType::I32)
+        }
+        ColumnIsUpdatable => {
+            let (oid, column) = (int_of(&args[0], "the relation's oid")?, int_of(&args[1], "the column's number")?);
+            let answer = crate::core::rql::catalog_model::column_is_updatable(oid, column, bool_argument(&args[2])?);
+            data(vec![u8::from(answer)], DbType::BOOL)
+        }
         Sha1 => {
             let sha1 = &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
             data(crate::core::fips::digest(sha1, &bytea_argument(&args[0])), DbType::BYTEA)
@@ -3321,11 +3544,77 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 text_value(String::from_utf8(bytes).map_err(|_| "invalid byte sequence for encoding \"UTF8\"".to_string())?)
             }
         }
+        // What a PL/pgSQL function returns is a text, of a name or an oid.
+        RegclassName | RegtypeName | RegprocName | RegprocedureName | RegoperName | RegoperatorName | RegcollationName
+        | RegdictionaryName | RegroleName | RegnamespaceName
+            if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) && s(0).parse::<u32>().is_ok() =>
+        {
+            let oid = i64::from(s(0).parse::<u32>().map_err(|e| e.to_string())?);
+            return call_inner(func, &[data(oid.to_le_bytes().to_vec(), DbType::I64)]);
+        }
+        // (A `regclass` cast on the way is the name already.)
+        RegclassName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        // Nor is a text the type's own name: `int4` is `integer`.
+        RegtypeName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => {
+            let text = s(0);
+            let named = match crate::core::rql::reg_casts::type_oid(&text) {
+                0 => None,
+                oid => crate::core::rql::catalog_model::format_type(oid, None),
+            };
+            text_value(named.unwrap_or(text))
+        }
         RegclassName => text_value(crate::core::rql::catalog_model::regclass_name(int_of(&args[0], "the relation's oid")?)),
         // An oid no type has is shown as the number, as PostgreSQL shows it.
         RegtypeName => {
             let oid = int_of(&args[0], "the type's oid")?;
             text_value(crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string()))
+        }
+        // `typinput` and its kin are the names already.
+        RegprocName | RegprocedureName if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) => text_value(s(0)),
+        RegprocName | RegprocedureName => {
+            let oid = int_of(&args[0], "the function's oid")?;
+            text_value(crate::core::rql::catalog_model::routine_name(oid, func == RegprocedureName)?)
+        }
+        RegprocOid => {
+            let oid = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => crate::core::rql::catalog_model::function_named(&s(0)),
+                number => int_of(number, "the function's oid")?,
+            };
+            data(oid.to_le_bytes().to_vec(), DbType::I64)
+        }
+        RegoperName | RegoperatorName | RegcollationName | RegdictionaryName | RegroleName | RegnamespaceName
+            if matches!(&args[0], Value::Data { db_type: DbType::STRING, .. }) =>
+        {
+            text_value(s(0))
+        }
+        RegoperName | RegoperatorName => {
+            text_value(crate::core::rql::catalog_model::operator_name(int_of(&args[0], "the operator's oid")?, func == RegoperatorName))
+        }
+        RegcollationName => text_value(crate::core::rql::catalog_model::collation_name(int_of(&args[0], "the collation's oid")?)),
+        RegdictionaryName => text_value(crate::core::rql::catalog_model::dictionary_name(int_of(&args[0], "the dictionary's oid")?)),
+        RegroleName => text_value(crate::core::rql::catalog_model::role_shown(int_of(&args[0], "the role's oid")?)),
+        RegnamespaceName => text_value(crate::core::rql::catalog_model::namespace_shown(int_of(&args[0], "the schema's oid")?)),
+        RegtypeNames => {
+            use crate::core::value_codec::{format_array, parse_array_literal, with_array_lower};
+            let (list, vector) = match &args[0] {
+                Value::Data { db_type: DbType::STRING, .. } => (s(0), true),
+                Value::Data { bytes, .. } => (format_array(bytes).ok_or("an array of oids was expected")?, false),
+                Value::Null => return Ok(Value::Null),
+            };
+            let list = list.rsplit('=').next().unwrap_or_default().trim_matches(['{', '}']);
+            let mut names = Vec::new();
+            for oid in list.split([' ', ',']).filter(|oid| !oid.is_empty()) {
+                names.push(match oid.parse::<i64>() {
+                    Ok(oid) => {
+                        let name = crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string());
+                        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+                    }
+                    Err(_) if oid.eq_ignore_ascii_case("NULL") => "NULL".to_string(),
+                    Err(_) => return Err(format!("invalid input syntax for type oid: \"{oid}\"")),
+                });
+            }
+            let built = parse_array_literal(&format!("{{{}}}", names.join(","))).ok_or("the types could not be read")?;
+            data(if vector && !names.is_empty() { with_array_lower(built, &[0]) } else { built }, DbType::ARRAY)
         }
         NextVal | CurrVal | SetVal | LastVal => {
             use crate::core::rql::sequence;
@@ -3382,9 +3671,30 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     _ => Err(format!("{name}: could not make an array of the element")),
                 }
             };
+            // A timestamp under the array's own kind of it: a value does not
+            // say in a session under UTC which of the two it is.
+            let held = |array: &Option<Vec<u8>>, one: Vec<u8>| -> Result<Vec<u8>, String> {
+                use crate::core::value_codec::{array_element_type, hold_array_elements};
+                match (array.as_deref().and_then(array_element_type), array_element_type(&one)) {
+                    (Some(kind @ (DbType::TIMESTAMP | DbType::DATETIME)), Some(DbType::DATETIME))
+                        if crate::core::session_zone::current().is_utc() =>
+                    {
+                        Ok(hold_array_elements(&one, &kind)?.unwrap_or(one))
+                    }
+                    _ => Ok(one),
+                }
+            };
             let (a, b) = match func {
-                ArrayAppend => (array(&args[0])?, Some(element(&args[1])?)),
-                ArrayPrepend => (Some(element(&args[0])?), array(&args[1])?),
+                ArrayAppend => {
+                    let array = array(&args[0])?;
+                    let one = held(&array, element(&args[1])?)?;
+                    (array, Some(one))
+                }
+                ArrayPrepend => {
+                    let array = array(&args[1])?;
+                    let one = held(&array, element(&args[0])?)?;
+                    (Some(one), array)
+                }
                 _ => (array(&args[0])?, array(&args[1])?),
             };
             match func {
@@ -3392,10 +3702,17 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 ArrayPrepend => b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?,
                 _ => {}
             }
+            // An array an element is put before starts where it did.
+            let lower = match (func, &b) {
+                (ArrayPrepend, Some(b)) => crate::core::value_codec::array_lower(b),
+                _ => Vec::new(),
+            };
             match (a, b) {
                 (None, None) => Value::Null,
                 (Some(only), None) | (None, Some(only)) => data(only, DbType::ARRAY),
-                (Some(a), Some(b)) => data(crate::core::value_codec::array_cat(&a, &b)?, DbType::ARRAY),
+                (Some(a), Some(b)) => {
+                    data(crate::core::value_codec::with_array_lower(crate::core::value_codec::array_cat(&a, &b)?, &lower), DbType::ARRAY)
+                }
             }
         }
         // Answered by `range_call` above.
@@ -3404,7 +3721,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet | JsCall | Kept | KeptAgain | More(_) => {
+        | SearchHighlight | SearchSnippet | JsCall | SignalBackend | Kept | KeptAgain | More(_) => {
             unreachable!("search functions, a JavaScript call and a described function are answered first")
         }
     })
@@ -3563,7 +3880,8 @@ fn format_text(args: &[Value]) -> Result<String, String> {
                 }
                 let name = text_of(arg);
                 let bare = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !crate::core::rql::catalog_views::is_quoted_word(&name);
                 if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) }
             }
             _ => {
@@ -3704,9 +4022,11 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         return Err("the first argument must be an array".to_string());
     };
     let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(raw).ok_or("could not read the array")?;
+    let lower = crate::core::value_codec::array_lower(raw);
+    let first = lower.first().map_or(1, |lo| i64::from(*lo));
     let multi = dims.len() > 1;
     // An element argument as the array's elements are held: its text.
-    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| text_of(v).into_bytes()) };
+    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| element_text(v).into_bytes()) };
     let same = |e: Option<&[u8]>, p: &Option<Vec<u8>>| match (e, p) {
         (None, None) => true,
         (Some(e), Some(p)) => crate::core::value_codec::array_elements_equal(oid, e, p),
@@ -3714,14 +4034,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     };
     let rebuilt = |items: Vec<Option<&[u8]>>| {
         let dims: Vec<usize> = if items.is_empty() { Vec::new() } else { vec![items.len()] };
-        data(crate::core::value_codec::build_array_dims(oid, &dims, items.into_iter()), DbType::ARRAY)
+        let built = crate::core::value_codec::build_array_dims(oid, &dims, items.into_iter());
+        data(if func == TrimArray { built } else { crate::core::value_codec::with_array_lower(built, &lower) }, DbType::ARRAY)
     };
     Ok(match func {
         ArrayUpper | ArrayLower => {
             let dim = int_of(&args[1], "the dimension")?;
-            match usize::try_from(dim).ok().filter(|d| *d >= 1).and_then(|d| dims.get(d - 1)) {
-                Some(len) if func == ArrayUpper => int_value(*len as i64),
-                Some(_) => int_value(1),
+            match usize::try_from(dim).ok().filter(|d| *d >= 1).and_then(|d| dims.get(d - 1).zip(lower.get(d - 1))) {
+                Some((len, lo)) if func == ArrayUpper => int_value(i64::from(*lo) + *len as i64 - 1),
+                Some((_, lo)) => int_value(i64::from(*lo)),
                 None => Value::Null,
             }
         }
@@ -3729,15 +4050,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             if dims.is_empty() {
                 Value::Null
             } else {
-                text_value(dims.iter().map(|d| format!("[1:{d}]")).collect())
+                text_value(dims.iter().zip(&lower).map(|(d, lo)| format!("[{lo}:{}]", i64::from(*lo) + *d as i64 - 1)).collect())
             }
         }
         _ if multi => return Err("searching for elements in multidimensional arrays is not supported".to_string()),
         ArrayPosition => {
             let p = probe(&args[1]);
-            let from = args.get(2).map(|a| int_of(a, "the start")).transpose()?.unwrap_or(1).max(1) as usize;
-            match elements.iter().enumerate().skip(from - 1).find(|(_, e)| same(**e, &p)) {
-                Some((i, _)) => int_value(i as i64 + 1),
+            let from = args.get(2).map(|a| int_of(a, "the start")).transpose()?.unwrap_or(first).saturating_sub(first).max(0) as usize;
+            match elements.iter().enumerate().skip(from).find(|(_, e)| same(**e, &p)) {
+                Some((i, _)) => int_value(first + i as i64),
                 None => Value::Null,
             }
         }
@@ -3759,6 +4080,15 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
     })
 }
+
+/// What is added to a subscript that counts an array's elements from 1,
+/// through every dimension, as `unnest` in a select list reads them
+/// (`sql_scan::expand_array_calls`). No subscript a statement writes is as
+/// large: PostgreSQL's are integers.
+pub(crate) const COUNTED: i64 = 1 << 61;
+
+/// A slice's bound that is not written, which no value a bound computes to is.
+pub(crate) const OPEN_BOUND: &[u8] = b":";
 
 /// The subscript that asks for the first value an `array_agg` collected,
 /// one array of it when they are arrays. PostgreSQL answers NULL for such a
@@ -3786,6 +4116,7 @@ pub(crate) fn json_of(v: &Value) -> Result<String, String> {
             }
             DbType::DATETIME | DbType::TIMESTAMP => json_string(&text_of(v).replacen(' ', "T", 1)),
             DbType::ARRAY => more::array_json(v)?,
+            DbType::RECORD => crate::core::rql::records::json(bytes)?,
             _ => json_string(&text_of(v)),
         },
     })
@@ -3814,12 +4145,23 @@ fn subscript_type(args: &[crate::core::rql::expr::Expr]) -> DbType {
 
 /// The element OID of `ARRAY[…]` over `args`: their type when every
 /// non-NULL one shares it (integers of any width as `bigint`, which orders
-/// them alike), text's otherwise.
+/// them alike), the other's where integers are beside NUMERICs or doubles,
+/// text's otherwise. (As text, `to_json(ARRAY[1.50, 2])` was `["1.50","2"]`
+/// and `array_position(ARRAY[1.50, 2], 1.5)` NULL.)
 fn array_ctor_oid(args: &[Value]) -> i32 {
     let int = |t: &DbType| matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32);
-    let mut types = args.iter().filter_map(Value::db_type).map(|t| if int(t) { DbType::I64 } else { t.clone() });
-    let Some(first) = types.next() else { return 25 };
-    if types.all(|t| t == first) { crate::core::value_codec::array_oid_for(&first) } else { 25 }
+    let mut common: Option<DbType> = None;
+    for t in args.iter().filter_map(Value::db_type) {
+        let t = if int(t) { DbType::I64 } else { t.clone() };
+        common = Some(match common {
+            None => t,
+            Some(c) if c == t => c,
+            Some(DbType::I64) if matches!(t, DbType::DECIMAL | DbType::F64) => t,
+            Some(c @ (DbType::DECIMAL | DbType::F64)) if t == DbType::I64 => c,
+            Some(_) => return 25,
+        });
+    }
+    common.map_or(25, |t| crate::core::value_codec::array_oid_for(&t))
 }
 
 fn array_element(text: &str) -> String {
@@ -4256,98 +4598,19 @@ fn to_char_scientific(value: &Value, fmt: &str) -> Result<String, String> {
     Ok(format!("{}{mantissa}{}", if negative { '-' } else { ' ' }, exponent(e)))
 }
 
-/// `to_char(number, template)` over the digit patterns `9` (a digit, a
-/// leading zero shown as a space) and `0` (a digit always), `.`, `,`, and
-/// `FM` (no padding, no trailing zeros a `9` holds). The value is rounded
-/// half away from zero to the template's places; one too wide for it is
-/// `#` in every digit place, as PostgreSQL shows it.
+/// `to_char(number, template)` ([`super::number_format`]).
 fn to_char_number(value: &Value, fmt: &str) -> Result<String, String> {
+    use super::number_format::{Number, to_char};
     if fmt.to_ascii_uppercase().contains("EEEE") {
         return to_char_scientific(value, fmt);
     }
-    let fill = fmt.to_ascii_uppercase().contains("FM");
-    let body: String = {
-        let mut b = fmt.to_string();
-        while let Some(at) = b.to_ascii_uppercase().find("FM") {
-            b.replace_range(at..at + 2, "");
-        }
-        b
+    let number = match value {
+        Value::Data { db_type: DbType::F32, .. } => Number::Float(float_of(value)?, 6),
+        Value::Data { db_type: DbType::F64, .. } => Number::Float(float_of(value)?, 15),
+        Value::Data { bytes, db_type: DbType::DECIMAL } => Number::Exact(crate::core::rql::expr::decimal_value_as_any(bytes)?.to_text()),
+        other => Number::Exact(numeric_of(other)?.to_text()),
     };
-    if body.chars().any(|c| !matches!(c, '9' | '0' | '.' | ',' | 'D' | 'G')) {
-        return Err(format!("to_char with the template '{fmt}' is not supported yet"));
-    }
-    let body = body.replace('D', ".").replace('G', ",");
-    let (int_part, frac_part) = match body.find('.') {
-        Some(at) => (&body[..at], Some(&body[at + 1..])),
-        None => (body.as_str(), None),
-    };
-    let places = frac_part.map_or(0, |f| f.chars().filter(|c| matches!(c, '9' | '0')).count()) as u32;
-    let n = numeric_of(value)?.round_to(places).ok_or("numeric out of range")?;
-    let negative = n.m < 0;
-    let units = n.m.unsigned_abs();
-    let whole = (units / 10u128.pow(places)).to_string();
-    let frac_digits = format!("{:0width$}", units % 10u128.pow(places), width = places as usize);
-    let int_slots = int_part.chars().filter(|c| matches!(c, '9' | '0')).count();
-    let whole_digits: Vec<char> = if whole == "0" { Vec::new() } else { whole.chars().collect() };
-    if whole_digits.len() > int_slots {
-        let hashes: String = body.chars().map(|c| if matches!(c, '9' | '0') { '#' } else { c }).collect();
-        return Ok(format!("{}{}", if fill { "" } else { " " }, hashes));
-    }
-    let mut int_out = String::new();
-    let mut started = false;
-    let mut slot = 0usize;
-    let first_zero = int_part.chars().filter(|c| matches!(c, '9' | '0')).position(|c| c == '0');
-    for c in int_part.chars() {
-        match c {
-            '9' | '0' => {
-                let digit_at = slot as isize - (int_slots - whole_digits.len()) as isize;
-                let forced = first_zero.is_some_and(|z| slot >= z);
-                if digit_at >= 0 {
-                    int_out.push(whole_digits[digit_at as usize]);
-                    started = true;
-                } else if forced || (c == '0') {
-                    int_out.push('0');
-                    started = true;
-                } else if slot + 1 == int_slots && places == 0 {
-                    // A value of zero with no fraction still shows one digit.
-                    int_out.push('0');
-                    started = true;
-                } else if !fill {
-                    int_out.push(' ');
-                }
-                slot += 1;
-            }
-            ',' => {
-                if started {
-                    int_out.push(',');
-                } else if !fill {
-                    int_out.push(' ');
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut frac_out = String::new();
-    if let Some(frac) = frac_part {
-        let pattern: Vec<char> = frac.chars().filter(|c| matches!(c, '9' | '0')).collect();
-        let digits: Vec<char> = frac_digits.chars().collect();
-        let mut keep = digits.len();
-        if fill {
-            while keep > 0 && pattern[keep - 1] == '9' && digits[keep - 1] == '0' {
-                keep -= 1;
-            }
-        }
-        frac_out = digits[..keep].iter().collect();
-    }
-    // The sign sits just before the first character shown.
-    let lead = int_out.len() - int_out.trim_start().len();
-    let sign = if negative { "-" } else if fill { "" } else { " " };
-    let mut out = format!("{}{}{}", &int_out[..lead], sign, &int_out[lead..]);
-    if frac_part.is_some() {
-        out.push('.');
-        out.push_str(&frac_out);
-    }
-    Ok(out)
+    to_char(&number, fmt)
 }
 
 struct Parsed {

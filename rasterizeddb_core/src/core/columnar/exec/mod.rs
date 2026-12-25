@@ -13,10 +13,12 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod answer;
+mod by_key;
 pub mod expr;
 pub mod fallback;
 mod held;
 mod keys;
+mod patterns;
 pub mod plan;
 mod pool;
 pub mod room;
@@ -29,6 +31,7 @@ pub mod run;
 mod sort;
 pub mod value;
 mod window;
+mod without_case;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,6 +178,9 @@ pub fn wants(database: &Database, sql: &str) -> bool {
 /// columnar table is among them, or the query says something only this
 /// engine knows.
 fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> bool {
+    if without_case::compares(database, q, names) || without_case::given(sql) {
+        return false;
+    }
     let mut columnar = false;
     let all = names.iter().all(|n| {
         database.schema_view(n).is_some_and(|v| {
@@ -290,7 +296,7 @@ fn by_key(database: &Database, q: &Query) -> bool {
         return true;
     }
     if schema.unique_keys.iter().any(|k| {
-        !k.is_deleted && k.predicate.is_none() && !k.columns.is_empty() && few(rows(&mut k.columns.iter().map(|c| c.as_str())))
+        !k.is_deleted && k.is_whole() && !k.columns.is_empty() && few(rows(&mut k.columns.iter().map(|c| c.as_str())))
     }) {
         return true;
     }
@@ -406,7 +412,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
-        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false)?;
+        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false, plain_read(&q))?;
         let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
         catalog.insert(name, std::sync::Arc::new(meta));
     }
@@ -516,6 +522,9 @@ async fn answer_taken(
     if !only && by_key_on() && by_key(database, &q) {
         return decline(sql, "its rows are found by a unique key, which the row executor reads by index");
     }
+    if let Some(wrong) = patterns::refused(sql) {
+        return Some(Err(wrong));
+    }
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
@@ -542,11 +551,15 @@ async fn answer_taken(
     }
     // The statement's snapshot, taken with every table locked and before any
     // of them is looked into (`store::view`).
-    let visibility = tables[0].1.read_visibility_for(tx);
+    let shared = tables[0].1.shared_visibility_for(tx);
     let mut catalog = Catalog::new();
+    let plain = plain_read(&q);
     for (name, table) in tables {
-        match load_meta(&name, table, wanted.as_ref(), &visibility, raw).await {
-            Ok(Some(meta)) => {
+        let visibility = table.renewed(shared.clone());
+        let passing = crate::core::rql::statement_snapshot::passed_over(table.writer_mark(), &visibility);
+        match load_meta(&name, table, wanted.as_ref(), passing.as_ref().unwrap_or(&visibility), raw, plain, true).await {
+            Ok(Some(mut meta)) => {
+                Box::pin(by_key::narrow(&q, &mut meta)).await;
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
             Ok(None) => return declined(only, sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
@@ -614,6 +627,7 @@ async fn answer_taken(
             Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
                 return declined(only, &sql_owned, fallback::PAST_38);
             }
+            Err(e) if e.contains(expr::INFINITE_TIME) => return declined(only, &sql_owned, expr::INFINITE_TIME),
             Err(e) => return Some(Err(e)),
         }
         let rows = out.finish().and_then(|a| if chunks && a.in_file() { Ok(Rows::Chunks(a)) } else { a.whole().map(Rows::Whole) });
@@ -658,17 +672,22 @@ fn plain_read(q: &Query) -> bool {
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
 /// not know. A shredded JSON column is one of those: what the table holds is
-/// the `uuid` its document is found by, which is no answer to anybody.
+/// the `uuid` its document is found by, which is no answer to anybody. So is
+/// a text whose collation calls other bytes equal, but for a plain read
+/// (`plain`): the engine compares bytes.
 #[allow(clippy::type_complexity)]
 fn fields_of(
     schema: &crate::core::row::schema::TableSchema,
     wanted: Option<&HashSet<String>>,
     raw: bool,
+    plain: bool,
 ) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
     let all_fields = super::store::group_fields(&schema.fields);
     let shredded = |name: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(name));
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
+    // (Asked once: a table of many columns would be walked for each.)
+    let folding = !plain && crate::core::rql::collation::any(&schema.fields);
     for (f, class) in &all_fields {
         // `timestamp` and `timestamptz` are stored alike and shown apart.
         // And a `character(n)` is stored as text and compared, and shown,
@@ -683,7 +702,8 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let ty = ty_of(&db).filter(|_| !shredded(&f.name)).map(|ty| match (ty, class) {
+        let folded = folding && !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary();
+        let ty = ty_of(&db).filter(|_| !folded && !shredded(&f.name)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
             // too ([`plain_read`]).
@@ -710,6 +730,10 @@ fn fields_of(
             write_order: f.write_order,
             scale,
             varchar: matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Varchar(_))),
+            element: (f.db_type == DbType::ARRAY).then(|| match f.text_typmod() {
+                Some(crate::core::rql::type_modifier::TextTypmod::Element(raw)) => crate::core::rql::type_modifier::element_code(raw),
+                _ => DbType::STRING.to_byte(),
+            }),
         });
     }
     Some((fields, read))
@@ -725,14 +749,17 @@ async fn load_meta(
     wanted: Option<&HashSet<String>>,
     visibility: &Visibility,
     raw: bool,
+    plain: bool,
+    // Whether the rows outside a column-only table's groups are read too.
+    waiting: bool,
 ) -> Result<Option<TableMeta>, String> {
-    let Some((fields, read)) = fields_of(&table.schema, wanted, raw) else { return Ok(None) };
+    let Some((fields, read)) = fields_of(&table.schema, wanted, raw, plain) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
     let refreeze = table.schema.special.is_columnar() && super::store::refreeze_enabled();
     let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
-    let view = match super::store::view(&table, visibility, &stored).await {
+    let view = match super::store::view(&table, visibility, &stored, waiting).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Too much of it outside its groups: the row executor's this
@@ -753,6 +780,7 @@ async fn load_meta(
         let (bytes, columns) = super::group::encode_group(&classes, &cols)?;
         let meta = super::group::GroupMeta {
             id: u64::MAX,
+            addr: u64::MAX,
             seg_offset: 0,
             seg_len: bytes.len() as u64,
             rows: rows as u32,
@@ -763,8 +791,21 @@ async fn load_meta(
             changed: false,
             fields: stored.iter().map(|f| f.write_order).collect(),
             columns,
+            tail: None,
         };
         groups.push(TableGroup { meta: std::sync::Arc::new(meta), gone: None, made: Some(std::sync::Arc::new(bytes)) });
+    }
+    // Many small groups cost a query more than their rows: put together once
+    // it has read them.
+    if table.schema.special.is_column_only()
+        && groups.len() > super::store::rewrite::MANY_SMALL
+        && super::store::rewrite::enabled()
+    {
+        let most = super::store::rewrite::group_size(&table);
+        let small = groups.iter().filter(|g| g.made.is_none() && super::store::rewrite::is_small(g, most)).count();
+        if small > super::store::rewrite::MANY_SMALL {
+            super::store::reclaim_soon(table.clone());
+        }
     }
     let gone = |g: &TableGroup| g.gone.as_ref().map_or(0, |b| b.iter().map(|w| w.count_ones() as u64).sum());
     let rows = groups.iter().map(|g| g.rows as u64 - gone(g)).sum();
@@ -871,8 +912,13 @@ fn prepare_set(s: &mut SetExpr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx)
                 prepare_table(t, ctes, planner, ctx)?;
             }
             for it in sel.items.iter_mut() {
-                if let SelectItem::Expr { expr, .. } = it {
+                if let SelectItem::Expr { expr, alias } = it {
+                    // Named by what it was written as, not by the constant.
+                    let name = (alias.is_none() && expr.has_subquery()).then(|| plan::output_name(expr).0);
                     prepare_expr(expr, ctes, planner, ctx)?;
+                    if let Some(text) = name {
+                        *alias = Some(Ident { text, quoted: true });
+                    }
                 }
             }
             for e in sel.selection.iter_mut().chain(&mut sel.having).chain(&mut sel.qualify) {
@@ -989,7 +1035,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         (Scalar::Null, _) => Literal::Null,
         (Scalar::Bool(b), _) => Literal::Bool(*b),
         (Scalar::Int(v), Ty::Date) => {
-            Literal::Date(crate::core::value_codec::format_day(*v + 10_957))
+            Literal::Date(expr::day_text(*v))
         }
         (Scalar::Int(v), Ty::Ts) => Literal::Timestamp(crate::core::value_codec::format_timestamp_us(*v)),
         (Scalar::Int(v), _) => Literal::Int(*v as i128),
@@ -1012,6 +1058,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             DbType::BOOL => "BOOLEAN",
             DbType::DATE => "DATE",
             DbType::TIMESTAMP => "TIMESTAMP",
+            DbType::DATETIME => "TIMESTAMPTZ",
             _ => return l,
         };
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
@@ -1027,9 +1074,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         _ => {}
     }
     // An instant stays one: a bare timestamp is a wall clock.
-    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db)
-        && !crate::core::session_zone::current().is_utc()
-    {
+    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db) {
         let text = Expr::Literal(Literal::Str(crate::core::value_codec::format_timestamptz_us(*v)));
         return Expr::Cast { expr: Box::new(text), ty: TypeName { name: "TIMESTAMPTZ".into(), modifiers: Vec::new() } };
     }
@@ -1040,8 +1085,12 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
     l
 }
 
+/// A row group, a flag for each of its rows, whether a condition holds for
+/// it, and the rows that were gone before it was asked.
+pub type Hits = (std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>, super::store::Gone);
+
 /// The rows of column-only `table`'s row groups, as `visibility` sees them,
-/// that `where_sql` (the condition of a `DELETE`) is true for: each group
+/// that `where_sql` (the condition of an `UPDATE` or a `DELETE`) is true for: each group
 /// that holds any, with a flag a row. The rows outside the groups are not
 /// looked at. The condition is the columnar engine's to compute, whether or
 /// not the engine answers queries ([`enabled`]): no other executor reads the
@@ -1051,7 +1100,7 @@ pub async fn matching_rows(
     where_sql: &str,
     alias: Option<&str>,
     visibility: &Visibility,
-) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+) -> Result<Vec<Hits>, String> {
     let found = matching_rows_as(table.clone(), where_sql, alias, visibility, false).await;
     match found {
         // A NUMERIC past the engine's 38 digits: its column is read as it is
@@ -1079,7 +1128,7 @@ async fn matching_rows_as(
     alias: Option<&str>,
     visibility: &Visibility,
     raw: bool,
-) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+) -> Result<Vec<Hits>, String> {
     let name = table.schema.name.clone();
     // No row group: every row is the row files', whose DELETE the row
     // executor runs, whatever the condition.
@@ -1093,13 +1142,21 @@ async fn matching_rows_as(
         if told_as_is(why) {
             return why.to_string();
         }
-        format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
+        format!("0A000: this condition of an UPDATE or a DELETE is not supported on column-only table \"{of}\", which holds more rows than the row executor is given: {why}")
     };
-    let q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
+    let mut q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
+    let folded = without_case::folded(&table.schema.fields);
+    if !folded.is_empty()
+        && let SetExpr::Select(s) = &mut q.body
+        && let Some(condition) = &mut s.selection
+    {
+        without_case::on_keys(condition, &folded).map_err(|e| refused(&e))?;
+    }
     let wanted = plan::wanted_columns(&q);
-    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw).await? else {
-        return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
+    let Some(mut meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw, false, false).await? else {
+        return Err(refused("it reads a type the columnar engine does not compute in"));
     };
+    Box::pin(by_key::narrow(&q, &mut meta)).await;
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
     let handle = tokio::runtime::Handle::current();
@@ -1120,7 +1177,7 @@ async fn matching_rows_as(
             return Ok(Vec::new());
         }
         run::matching(&plan, &ctx).map_err(|e| {
-            if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
+            if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.contains(expr::INFINITE_TIME) || e.starts_with("its condition") {
                 refused(&e)
             } else {
                 e

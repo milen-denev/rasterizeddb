@@ -2404,7 +2404,7 @@ async fn an_error_names_its_code_once_over_native() {
     ok(&c, "CREATE TABLE dz (id INT, v BIGINT, w BIGINT) USING column_only").await;
     ok(&c, "INSERT INTO dz (id, v, w) SELECT g, g, 0 FROM generate_series(1, 5) g").await;
     assert_eq!(refused(&c, "SELECT sum(v / w) FROM dz").await, "division by zero (SQLSTATE 22012)");
-    let e = refused(&c, "UPDATE dz SET v = 0").await;
+    let e = refused(&c, "CREATE INDEX dz_v ON dz (v)").await;
     assert!(e.ends_with(" (SQLSTATE 0A000)") && !e.starts_with("0A000"), "{e}");
 }
 
@@ -2512,4 +2512,135 @@ async fn a_default_is_no_way_to_read_a_table_over_native() {
     assert!(said.errors.is_empty(), "{said:?}");
     let taken = ask("INSERT INTO df (id) VALUES (3)").await;
     assert_ne!(taken.first(), Some(&3), "{}", text(&taken));
+}
+
+/// Statements of types and domains, and a column changed to one, run on a
+/// native connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_and_domains_are_made_over_a_native_connection() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "ALTER TYPE mood ADD VALUE 'happy'",
+        "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+        "CREATE TABLE nt (id INT, m mood, p pos, t TEXT)",
+        "INSERT INTO nt VALUES (1, 'happy', 5, 'ok'), (2, 'ok', 6, 'sad')",
+        "ALTER TABLE nt ALTER COLUMN t TYPE mood USING t::mood",
+        "ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5) NOT VALID",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    for sql in ["UPDATE nt SET t = 'nosuch'", "INSERT INTO nt VALUES (3, 'ok', 5, 'ok')", "DROP TYPE mood"] {
+        assert_eq!(ask(sql).await.first(), Some(&3), "{sql}");
+    }
+    let answer = ask("DROP TYPE mood CASCADE").await;
+    assert_ne!(answer.first(), Some(&3), "{}", text(&answer));
+    assert_eq!(ask("SELECT m FROM nt").await.first(), Some(&3));
+    let answer = ask("SELECT p FROM nt ORDER BY id").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+}
+
+/// A `UNION ALL` of reads by key, over native: each branch from its own
+/// learned parse, the answer that of the statement path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_union_of_point_reads_answers_as_the_reads_do() {
+    let (_dir, database) = database().await;
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE native_union (id INT PRIMARY KEY, v TEXT, n NUMERIC(10,2))",
+        "INSERT INTO native_union (id, v, n) VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, 3.5), (4, 'd', NULL)",
+    ] {
+        let out = run_native_query(sql, database.clone()).await;
+        assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out));
+    }
+    let cells = |answer: &[u8]| -> Vec<Vec<Option<String>>> {
+        assert_eq!(answer.first(), Some(&2), "{}", text(answer));
+        crate::core::row::row::vec_into_rows(&answer[1..])
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.columns
+                    .iter()
+                    .map(|c| crate::core::rql::subquery::value_to_literal(&c.column_type, c.data.into_slice()))
+                    .collect()
+            })
+            .collect()
+    };
+    for (a, b) in [(1, 2), (2, 3), (3, 4), (4, 4), (9, 1), (2, 1), (1, 4)] {
+        let sql = format!("SELECT v, n FROM native_union WHERE id = {a} UNION ALL SELECT v, n FROM native_union WHERE id = {b}");
+        let plain = run_native_query(&sql, database.clone()).await;
+        let learned = run_native_query_learning(&sql, database.clone(), &session, None, None).await;
+        assert_eq!(cells(&learned), cells(&plain), "{sql}");
+    }
+    if crate::core::storage_providers::file_sync::MAPS_FILES {
+        let before = crate::core::rql::express::test_counters::answered_on("native_union");
+        let sql = "SELECT v, n FROM native_union WHERE id = 1 UNION ALL SELECT v, n FROM native_union WHERE id = 2";
+        run_native_query_learning(sql, database.clone(), &session, None, None).await;
+        assert_eq!(crate::core::rql::express::test_counters::answered_on("native_union"), before + 2);
+    }
+}
+
+/// An `ALTER TABLE` of several changes is one: where a later one fails, the
+/// table is as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alter_of_several_changes_is_undone_whole_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    // As a connection sends it: the block it runs in is its session's.
+    let session = crate::pgwire::NativeSession::new(db.clone(), "svc", true, false, false);
+    let alter = async |sql: &str| {
+        let principal = std::sync::Arc::new(rastcp::session::Principal::new("svc", true));
+        process_native_request(c.clone(), principal, Some(&session), sql.as_bytes().to_vec()).await
+    };
+    ok(&c, "CREATE TABLE sc (a INT, b TEXT)").await;
+    ok(&c, "INSERT INTO sc (a, b) VALUES (1, 'x'), (2, 'x')").await;
+    let failed = alter("ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD CONSTRAINT sc_u UNIQUE (b)").await;
+    assert_eq!(failed.first(), Some(&3), "{}", text(&failed));
+    let missing = refused(&c, "SELECT c FROM sc").await;
+    assert!(missing.contains('c'), "{missing}");
+    let failed = alter("-- two changes\nALTER TABLE sc ALTER COLUMN a SET DEFAULT 5, ALTER COLUMN b TYPE INT USING b::INT").await;
+    assert_eq!(failed.first(), Some(&3), "{}", text(&failed));
+    ok(&c, "INSERT INTO sc (b) VALUES ('y')").await;
+    assert_eq!(rows(&c, "SELECT b FROM sc WHERE a IS NULL").await.len(), 1);
+    let done = alter("ALTER TABLE sc ADD COLUMN c INT DEFAULT 1, ADD COLUMN d INT").await;
+    assert_ne!(done.first(), Some(&3), "{}", text(&done));
+    assert_eq!(rows(&c, "SELECT b FROM sc WHERE c = 1 AND d IS NULL").await.len(), 3);
+}
+
+/// A query in an expression a table keeps is refused, as over pgwire: its
+/// value of the moment was what every later row was held to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_in_a_declaration_is_refused_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    ok(&c, "CREATE TABLE qs (v INT)").await;
+    ok(&c, "INSERT INTO qs (v) VALUES (1)").await;
+    for (sql, place) in [
+        ("CREATE TABLE qt (v INT CHECK (v > (SELECT max(v) FROM qs)))", "check constraint"),
+        ("CREATE TABLE qt (v INT DEFAULT (SELECT max(v) FROM qs))", "DEFAULT expression"),
+        ("CREATE TABLE qt (v INT, w INT GENERATED ALWAYS AS (v + (SELECT 1)) STORED)", "column generation expression"),
+        ("ALTER TABLE qs ADD CHECK (v > (SELECT 0))", "check constraint"),
+        ("ALTER TABLE qs ALTER v TYPE BIGINT USING v + (SELECT 1)", "transform expression"),
+        ("CREATE UNIQUE INDEX qs_v ON qs (v) WHERE v > (SELECT 0)", "index predicate"),
+    ] {
+        let e = refused(&c, sql).await;
+        assert_eq!(e, format!("cannot use subquery in {place} (SQLSTATE 0A000)"), "{sql}");
+    }
+    ok(&c, "CREATE TABLE qt (v INT DEFAULT 1 CHECK (v > 0))").await;
 }

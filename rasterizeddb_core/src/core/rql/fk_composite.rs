@@ -129,6 +129,190 @@ pub(super) fn tuple_predicate(columns: &[String], tuples: &[Vec<String>]) -> Str
     }
 }
 
+/// Up to so many keys a row group's filter is asked for each.
+#[cfg(feature = "columnar")]
+const ASKED_OF_GROUPS: usize = 64;
+
+/// Whether two values of `field` are equal exactly when their bytes are, to
+/// a foreign key as to a unique one.
+#[cfg(feature = "columnar")]
+fn one_spelling(field: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(field.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::DATE | DbType::UUID | DbType::STRING)
+        && !matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_)))
+        && crate::core::rql::collation::companion_of(&field.name).is_none()
+}
+
+/// The rows of column-only `table` holding one of `tuples` (a literal per
+/// field of `fields`), each as those fields' stored bytes, deduplicated and
+/// as of now, for `tuples_now_fut` and `referenced_values_now`: such a
+/// table's rows are in its row groups and in its row files, and a scan reads
+/// the one or the other. A group none of whose numbers is wanted is not read.
+#[cfg(feature = "columnar")]
+pub(super) async fn keys_in_columns(
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    fields: &[crate::core::row::schema::SchemaField],
+    tuples: &[Vec<String>],
+    tx: TxId,
+    limit: Option<u64>,
+) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    use crate::core::columnar::{store, types};
+    let by_value = |cells: &[Vec<u8>]| -> Vec<u8> {
+        let keys: Vec<Vec<u8>> =
+            fields.iter().zip(cells).map(|(f, c)| crate::core::value_codec::equality_key(&f.db_type, c).into_owned()).collect();
+        lock_key(&keys)
+    };
+    let mut wanted: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::with_capacity(tuples.len());
+    // Between which numbers the first field's are.
+    let class = fields.first().map(store::class_for);
+    let mut within: Option<(i128, i128)> = None;
+    let mut numbers = true;
+    // The few keys of a row being written are asked of each group first.
+    let mut few: Vec<Vec<Vec<u8>>> = Vec::new();
+    'tuples: for tuple in tuples {
+        let mut cells = Vec::with_capacity(fields.len());
+        for (field, literal) in fields.iter().zip(tuple) {
+            let literal = literal.trim();
+            // No key is NULL, and an empty text is stored as no bytes too.
+            if literal.eq_ignore_ascii_case("NULL") {
+                continue 'tuples;
+            }
+            let encoded = crate::core::rql::lexer_ir::encode_column_value(literal, field, &table.schema.type_modifiers)
+                .map(|block| block.into_slice().to_vec());
+            // An encoder's refusal is this probe's only, never a later
+            // statement's reason.
+            let _ = crate::core::rql::lexer_ir::take_refusal();
+            let Some(bytes) = encoded else {
+                return Err(format!("the key value {literal} is no value of column \"{}\"", field.name));
+            };
+            cells.push(bytes);
+        }
+        if let (Some(types::Class::Int { width, signed, big_endian }), Some(first)) = (class, cells.first())
+            && first.len() == usize::from(width)
+        {
+            let v = types::to_int(first, width, signed, big_endian);
+            within = Some(within.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+        } else {
+            numbers = false;
+        }
+        wanted.insert(by_value(&cells));
+        if tuples.len() <= ASKED_OF_GROUPS {
+            few.push(cells);
+        }
+    }
+    let mut out = Vec::new();
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    let key = with_flags(fields, &table.schema.fields);
+    let seen = table.visibility_now_for(tx);
+    let mut found: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut rows = store::stored::AllRows::new(table, &seen, fields, within.filter(|_| numbers)).await.map_err(|e| e.to_string())?;
+    if !few.is_empty() && fields.iter().all(one_spelling) {
+        rows.only_with(&few).await.map_err(|e| e.to_string())?;
+    }
+    while let Some(some) = rows.next().await.map_err(|e| e.to_string())? {
+        for row in &some {
+            let cells: Option<Vec<Vec<u8>>> = key_values(row, &key).into_iter().map(|v| v.map(<[u8]>::to_vec)).collect();
+            let Some(cells) = cells else { continue };
+            if wanted.contains(&by_value(&cells)) && found.insert(lock_key(&cells)) {
+                out.push(cells);
+                if limit.is_some_and(|k| out.len() as u64 >= k) {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A key's columns, each with its NULL companion.
+#[cfg(feature = "columnar")]
+type FlaggedKey = Vec<(crate::core::row::schema::SchemaField, Option<crate::core::row::schema::SchemaField>)>;
+
+#[cfg(feature = "columnar")]
+fn with_flags(fields: &[crate::core::row::schema::SchemaField], schema: &[crate::core::row::schema::SchemaField]) -> FlaggedKey {
+    fields.iter().map(|f| (f.clone(), crate::core::rql::nullable::flag_field(&f.name, schema).cloned())).collect()
+}
+
+/// The stored bytes of each of `key`'s columns in `row`, `None` for a NULL.
+#[cfg(feature = "columnar")]
+fn key_values<'r>(
+    row: &'r crate::core::row::row::Row,
+    key: &[(crate::core::row::schema::SchemaField, Option<crate::core::row::schema::SchemaField>)],
+) -> Vec<Option<&'r [u8]>> {
+    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+    key.iter()
+        .map(|(field, flag)| {
+            let null = flag
+                .as_ref()
+                .is_some_and(|f| cell(f.write_order).is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice())));
+            let held = cell(field.write_order).filter(|c| !null && c.column_type != crate::core::db_type::DbType::NULL);
+            held.map(|c| c.data.into_slice())
+        })
+        .collect()
+}
+
+/// `existing_rows_break_foreign_key` for column-only `table`, whose rows are
+/// not all in its row files: each distinct key of them probed, some at a
+/// time.
+#[cfg(feature = "columnar")]
+pub(super) async fn columns_break_foreign_key(
+    database: &Arc<Database>,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    fk: &ForeignKey,
+    visibility: &crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    let name = table.schema.name.clone();
+    let fields = key_fields(&table.schema.fields, &fk.columns, &name)?;
+    let key = with_flags(&fields, &table.schema.fields);
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut pending: Vec<Vec<String>> = Vec::new();
+    let mut rows =
+        crate::core::columnar::store::stored::AllRows::new(table, visibility, &fields, None).await.map_err(|e| e.to_string())?;
+    loop {
+        let some = rows.next().await.map_err(|e| e.to_string())?;
+        for row in some.iter().flatten() {
+            let values = key_values(row, &key);
+            let nulls = values.iter().filter(|v| v.is_none()).count();
+            if nulls > 0 {
+                // MATCH SIMPLE: a row with a NULL key column references
+                // nothing. MATCH FULL: only a row with all of them NULL.
+                if fk.match_full && nulls < values.len() {
+                    return Ok(Some(match_full_violation(&name, fk)));
+                }
+                continue;
+            }
+            let cells: Vec<Vec<u8>> = values.iter().map(|v| v.unwrap_or_default().to_vec()).collect();
+            let seen_key = lock_key(&cells);
+            if seen.contains(&seen_key) {
+                continue;
+            }
+            if seen.len() >= VALIDATION_SEEN_CAP {
+                seen.clear();
+            }
+            seen.insert(seen_key);
+            pending.push(fields.iter().zip(&cells).map(|(f, c)| key_literal(f, c)).collect::<Result<Vec<String>, String>>()?);
+        }
+        if pending.len() >= REFERENCED_PROBE_CHUNK || some.is_none() {
+            let broken = if fk.is_composite() {
+                Box::pin(first_tuple_without_parent(database, &name, fk, &pending, tx)).await?
+            } else {
+                let literals: Vec<String> = pending.iter().flatten().cloned().collect();
+                Box::pin(first_value_without_parent(database, &name, fk, &literals, tx)).await?
+            };
+            if broken.is_some() {
+                return Ok(broken);
+            }
+            pending.clear();
+        }
+        if some.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
 /// How many tuples one probe carries: the one-column probe's literal count,
 /// spread over the columns.
 fn chunk_for(columns: usize) -> usize {
@@ -186,8 +370,32 @@ async fn tuples_now_fut(
         // data calls refuse, which is the error, never an empty answer.
         table.data().map_err(|e| e.to_string())?;
     }
+    // A declared parent's rows are its partitions' (`referenced_values_now`).
+    if side == KeySide::Parent
+        && crate::core::rql::declared_partitions::may_be_a_parent(database, table_name)
+        && let Some(partitions) =
+            crate::core::rql::declared_partitions::holding(database, table_name, columns, tuples, tx).await?
+    {
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (partition, which) in partitions {
+            let tuples: Vec<Vec<String>> = which.into_iter().map(|i| tuples[i].clone()).collect();
+            let found = tuples_now(database, &partition, columns, &tuples, tx, limit, side).await?;
+            out.extend(found.into_iter().filter(|cells| seen.insert(lock_key(cells))));
+            if limit.is_some_and(|k| out.len() as u64 >= k) {
+                break;
+            }
+        }
+        return Ok(out);
+    }
     let schema = &relation.schema().fields;
     let fields = key_fields(schema, columns, table_name)?;
+    #[cfg(feature = "columnar")]
+    if let crate::core::database::Relation::Plain(table) = &relation
+        && table.schema.special.is_column_only()
+    {
+        return keys_in_columns(table, &fields, tuples, tx, limit).await;
+    }
     let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     let requested = crate::core::rql::join::fetch_for(&fields, schema);
     let all_fields = schema.to_vec();
@@ -460,6 +668,12 @@ async fn check_child_row_fut(
     values: &[String],
     tx: TxId,
 ) -> Result<(), String> {
+    use crate::core::rql::declared_partitions;
+    if declared_partitions::is_moving(database, table_name) {
+        return Ok(());
+    }
+    let onto_the_parent = declared_partitions::onto_the_parent(database, table_name, fk, tx).await?;
+    let fk = onto_the_parent.as_ref().unwrap_or(fk);
     // A deferred key waits for COMMIT, its MATCH FULL rule too
     // (`deferred_constraints`).
     if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
@@ -492,7 +706,7 @@ async fn check_child_row_fut(
     }
     let pairs = || -> Vec<(String, String)> { fk.columns.iter().cloned().zip(values.iter().cloned()).collect() };
     let deferred = || {
-        let deferred = defer_self_reference(schema, table_name, fk, pairs());
+        let deferred = defer_self_reference(database, schema, table_name, fk, pairs());
         if deferred {
             database.transactions.forbid_in_place(tx);
         }
@@ -585,14 +799,85 @@ pub(super) fn parent_violation(parent_table: &str, fk: &ForeignKey, child_table:
     )
 }
 
-/// `ON DELETE` of composite key `fk` (on `child_table`) for the parent
-/// tuples `tuples` a `DELETE` from `parent_table` removes, already locked
-/// by the caller: `NO ACTION` and `RESTRICT` refuse while a child references
-/// one (a key onto the table itself is put in `deferred`, to be asked once
-/// the delete has run); `CASCADE` deletes the referencing rows; `SET NULL`
-/// and `SET DEFAULT` set the key's columns (or the ones the action lists).
-/// The actions run as statements in the delete's transaction, so a cascade
-/// that triggers another works by recursion; afterwards, anything still
+/// The refusal of a parent change by `fk`'s action `action`, `NO ACTION` or
+/// `RESTRICT`: PostgreSQL gives the second a code (23001) and words of its
+/// own. `found` is the key of a row of `child_table` that references it, a
+/// stored value per column of the key; one that cannot be shown is left out.
+pub(super) fn refused_by(
+    database: &Arc<Database>,
+    parent_table: &str,
+    fk: &ForeignKey,
+    child_table: &str,
+    action: crate::core::rql::foreign_key::ReferentialAction,
+    found: &[Vec<u8>],
+) -> String {
+    let restrict = action == crate::core::rql::foreign_key::ReferentialAction::Restrict;
+    let mut message = if restrict {
+        format!(
+            "update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
+            parent_table, fk.name, child_table
+        )
+    } else {
+        parent_violation(parent_table, fk, child_table)
+    };
+    // A column compared without case is known by its companion's folded
+    // value alone, which is not what the client wrote.
+    let folded = fk.columns.iter().any(|c| crate::core::rql::collation::companion_of(c.trim_matches('"')).is_some());
+    let shown = (!folded && found.len() == fk.columns.len())
+        .then(|| database.schema_view(child_table))
+        .flatten()
+        .and_then(|view| {
+            let fields = key_fields(&view.schema().fields, &fk.columns, child_table).ok()?;
+            fields
+                .iter()
+                .zip(found)
+                .map(|(field, bytes)| key_literal(field, bytes).ok().map(|v| key_display(&v)))
+                .collect::<Option<Vec<String>>>()
+        });
+    if let Some(shown) = shown {
+        message.push_str(&format!(
+            ": key ({})=({}) is {}referenced from table \"{}\"",
+            fk.parent_column_list(),
+            shown.join(", "),
+            if restrict { "" } else { "still " },
+            child_table
+        ));
+    }
+    message
+}
+
+/// Refuses a parent change while a row of `child_table` references one of
+/// `tuples` (child-typed literals of `fk`'s columns), as of now.
+pub(super) fn refuse_referenced<'a>(
+    database: &'a Arc<Database>,
+    parent_table: &'a str,
+    fk: &'a ForeignKey,
+    child_table: &'a str,
+    action: crate::core::rql::foreign_key::ReferentialAction,
+    tuples: &'a [Vec<String>],
+    tx: TxId,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        if tuples.is_empty() {
+            return Ok(());
+        }
+        let found = tuples_now(database, child_table, &fk.columns, tuples, tx, Some(1), KeySide::Child)
+            .await
+            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
+        match found.first() {
+            Some(key) => Err(refused_by(database, parent_table, fk, child_table, action, key)),
+            None => Ok(()),
+        }
+    })
+}
+
+/// `ON DELETE` of composite key `fk` (on `child_table`) for the tuples a
+/// `DELETE` from `parent_table` removes, already locked by the caller
+/// (`child_tuples`, at the child's types): `NO ACTION` and `RESTRICT` refuse
+/// while a child references one; `CASCADE` deletes the referencing rows;
+/// `SET NULL` and `SET DEFAULT` set the key's columns (or the ones the action
+/// lists). The actions run as statements in the delete's transaction, and
+/// what they lead to joins the queue (`KeyAction`); afterwards, anything still
 /// referencing a deleted tuple as of now is refused, as the one-column path
 /// refuses it.
 #[allow(clippy::too_many_arguments)]
@@ -601,33 +886,16 @@ async fn on_delete_fut(
     parent_table: &str,
     child_table: &str,
     fk: &ForeignKey,
-    tuples: &[Vec<String>],
+    child_tuples: Vec<Vec<String>>,
     depth: usize,
     tx: TxId,
-    deferred: &mut Vec<SelfReference>,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-    let child_tuples: Vec<Vec<String>> =
-        parent_tuples_for_child(database, child_table, fk, tuples).into_iter().flatten().collect();
     if child_tuples.is_empty() {
         return Ok(());
     }
     if fk.on_delete.blocks() {
-        // The table onto itself: its referencing rows may be deleted by this
-        // same statement, so asked once it has run.
-        if child_table.eq_ignore_ascii_case(parent_table) {
-            deferred.push(SelfReference {
-                fk_name: fk.name.clone(),
-                column: String::new(),
-                literals: Vec::new(),
-                composite: Some((fk.clone(), child_tuples)),
-            });
-            return Ok(());
-        }
-        if referenced_by_child(database, child_table, fk, &child_tuples, tx).await? {
-            return Err(parent_violation(parent_table, fk, child_table));
-        }
-        return Ok(());
+        return refuse_referenced(database, parent_table, fk, child_table, fk.on_delete, &child_tuples, tx).await;
     }
     // Left to the listener when the child has triggers for it, as the
     // one-column path leaves it (`triggers::holding`).
@@ -649,6 +917,8 @@ async fn on_delete_fut(
                     ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {predicate}"),
                     _ => format!("UPDATE {child} SET {set} WHERE {predicate}"),
                 },
+                rows: format!("{child} WHERE {predicate}"),
+                to_default: fk.on_delete == ReferentialAction::SetDefault,
                 parent: parent_table.to_string(),
                 child: child_table.to_string(),
                 fk: fk.clone(),
@@ -681,7 +951,19 @@ async fn on_delete_fut(
             // The blocking actions returned above.
             _ => return Ok(()),
         };
-        run_action(database, fk, child_table, &statement, depth, tx).await?;
+        if let Err(e) = run_action(database, fk, child_table, &statement, depth, tx).await {
+            // The declared default is itself one of the deleted tuples, which
+            // the child's own check finds gone.
+            let default_gone = fk.on_delete == ReferentialAction::SetDefault
+                && fk.on_delete_set_columns().len() == fk.columns.len()
+                && child_tuples.iter().any(|tuple| {
+                    fk.columns.iter().zip(tuple).all(|(c, value)| {
+                        *value == default_literal_for(database, child_table, &crate::core::rql::collation::base_of_key(c))
+                    })
+                })
+                && e.contains("violates foreign key constraint");
+            return Err(if default_gone { parent_violation(parent_table, fk, child_table) } else { e });
+        }
     }
     // As of now, past this transaction's snapshot: a child committed while
     // the tuple's lock was waited for is refused, never left an orphan.
@@ -696,7 +978,7 @@ async fn on_delete_fut(
 }
 
 /// Runs a foreign key's action `statement` on `child_table` in `tx`, one
-/// level deeper (`MAX_CASCADE_DEPTH` bounds a cycle).
+/// level below the statement that led to it.
 async fn run_action(
     database: &Arc<Database>,
     fk: &ForeignKey,
@@ -746,6 +1028,20 @@ async fn vanished_tuples_fut(
     Ok(((0..change.old_stored.len()).filter(|i| !present.contains(&change.old_stored[*i])).collect(), gone))
 }
 
+/// For each of the `moved` tuples of `change`, the place among them of the
+/// tuple it moves to (`cascade_order`).
+fn places_of_new(change: &KeyChange, moved: &[(usize, Vec<String>)]) -> Vec<Option<usize>> {
+    let places: std::collections::HashMap<&[String], usize> =
+        moved.iter().enumerate().map(|(at, (i, _))| (change.old_tuples[*i].as_slice(), at)).collect();
+    moved
+        .iter()
+        .map(|(i, _)| {
+            let new: Option<Vec<String>> = change.new_tuples[*i].iter().cloned().collect();
+            new.and_then(|new| places.get(new.as_slice()).copied())
+        })
+        .collect()
+}
+
 /// `ON UPDATE` of composite key `fk` (on `child_table`) once the `UPDATE`
 /// of `parent_table` has written, for the old tuples no parent row holds
 /// now: `NO ACTION` refuses while a child references one (`RESTRICT` of a
@@ -764,19 +1060,24 @@ async fn on_update_fut(
     tx: TxId,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-    let restrict_self = fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
+    let restrict_self = fk.on_update == ReferentialAction::Restrict
+        && crate::core::rql::declared_partitions::onto_itself(database, child_table, fk);
     let (mut vanished, gone): (Vec<usize>, Vec<bool>) = if restrict_self {
         ((0..change.old_stored.len()).collect(), vec![true; change.old_stored.len()])
     } else {
-        vanished_tuples(database, parent_table, change, tx).await.map_err(|e| {
+        vanished_tuples(database, &fk.parent_table, change, tx).await.map_err(|e| {
             format!("foreign key \"{}\" could not be checked: {}", fk.name, e)
         })?
     };
-    // A tuple still held in another spelling (1.0 set to 1.00) leaves no
-    // child without a parent; an action still runs for it, as PostgreSQL's
-    // does.
-    if fk.on_update == ReferentialAction::NoAction {
-        vanished.retain(|i| gone[*i]);
+    match fk.on_update {
+        // A tuple still held in another spelling (1.0 set to 1.00) leaves no
+        // child without a parent.
+        ReferentialAction::NoAction => vanished.retain(|i| gone[*i]),
+        ReferentialAction::Restrict => {}
+        // An action still runs for it, as PostgreSQL's does, and for one
+        // another row of the parent has taken: the children follow the row
+        // they referenced.
+        _ => vanished = (0..change.old_stored.len()).collect(),
     }
     if vanished.is_empty() {
         return Ok(());
@@ -803,17 +1104,38 @@ async fn on_update_fut(
         ))
         .await?
     {
-        if fk.on_update == ReferentialAction::Cascade
-            && let Some(refusal) = held_cascade_refusal(fk, child_table)
-        {
-            return Err(refusal);
-        }
         let (child, columns) = held_names(child_table, &fk.columns);
+        // As the one-column path: a CASE would compare a column with a
+        // case-insensitive collation by its bytes.
+        if fk.on_update == ReferentialAction::Cascade && fk.columns.iter().any(|c| keyed_by_companion(c)) {
+            let Some(order) = cascade_order(&places_of_new(change, &moved)) else {
+                return Err(keys_change_places(fk, child_table));
+            };
+            for (i, tuple) in order.into_iter().map(|at| &moved[at]) {
+                let set = columns
+                    .iter()
+                    .zip(&change.written[*i])
+                    .map(|(c, value)| format!("{c} = {}", value.as_deref().unwrap_or("NULL")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let predicate = tuple_predicate(&columns, std::slice::from_ref(tuple));
+                crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                    statement: format!("UPDATE {child} SET {set} WHERE {predicate}"),
+                    rows: format!("{child} WHERE {predicate}"),
+                    to_default: false,
+                    parent: parent_table.to_string(),
+                    child: child_table.to_string(),
+                    fk: fk.clone(),
+                    keys: if gone[*i] { vec![tuple.clone()] } else { Vec::new() },
+                });
+            }
+            return Ok(());
+        }
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
             let value = |at: usize| match fk.on_update {
                 ReferentialAction::Cascade => {
-                    let new_of = |i: usize| change.new_tuples[i][at].clone().unwrap_or_else(|| "NULL".to_string());
+                    let new_of = |i: usize| change.written[i][at].clone().unwrap_or_else(|| "NULL".to_string());
                     match chunk {
                         [(i, _)] => new_of(*i),
                         _ => {
@@ -833,6 +1155,8 @@ async fn on_update_fut(
             let set = columns.iter().enumerate().map(|(at, c)| format!("{c} = {}", value(at))).collect::<Vec<_>>().join(", ");
             crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
                 statement: format!("UPDATE {child} SET {set} WHERE {}", tuple_predicate(&columns, &tuples)),
+                rows: format!("{child} WHERE {}", tuple_predicate(&columns, &tuples)),
+                to_default: fk.on_update == ReferentialAction::SetDefault,
                 parent: parent_table.to_string(),
                 child: child_table.to_string(),
                 fk: fk.clone(),
@@ -843,6 +1167,18 @@ async fn on_update_fut(
         return Ok(());
     }
     if !fk.on_update.blocks() {
+        let mut moved = moved;
+        // In several statements, a tuple moved by one is not to be moved
+        // again by the next.
+        if fk.on_update == ReferentialAction::Cascade && moved.len() > chunk_for(fk.columns.len()) {
+            let Some(order) = cascade_order(&places_of_new(change, &moved)) else {
+                return Err(format!(
+                    "ON UPDATE CASCADE of foreign key \"{}\" is not supported for this many keys that change places",
+                    fk.name
+                ));
+            };
+            moved = order.into_iter().map(|at| moved[at].clone()).collect();
+        }
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
             let predicate = tuple_predicate(&fk.columns, &tuples);
@@ -850,10 +1186,12 @@ async fn on_update_fut(
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(at, column)| {
+                .map(|(at, key)| {
+                    // Found by its key, written through the column itself.
+                    let column = &crate::core::rql::collation::base_of_key(key);
                     let value = match fk.on_update {
                         ReferentialAction::Cascade => {
-                            let new_of = |i: usize| change.new_tuples[i][at].clone().unwrap_or_else(|| "NULL".to_string());
+                            let new_of = |i: usize| change.written[i][at].clone().unwrap_or_else(|| "NULL".to_string());
                             match chunk {
                                 [(i, _)] => new_of(*i),
                                 _ => {
@@ -880,6 +1218,9 @@ async fn on_update_fut(
             run_action(database, fk, child_table, &statement, depth, tx).await?;
         }
     }
+    if fk.on_update.blocks() {
+        return refuse_referenced(database, parent_table, fk, child_table, fk.on_update, &child_old, tx).await;
+    }
     if !child_old.is_empty() && referenced_by_child(database, child_table, fk, &child_old, tx).await? {
         return Err(match fk.on_update {
             ReferentialAction::Cascade | ReferentialAction::SetNull => {
@@ -903,10 +1244,7 @@ async fn restrict_update_fut(
 ) -> Result<(), String> {
     let child_old: Vec<Vec<String>> =
         parent_tuples_for_child(database, child_table, fk, &change.old_tuples).into_iter().flatten().collect();
-    if referenced_by_child(database, child_table, fk, &child_old, tx).await? {
-        return Err(parent_violation(parent_table, fk, child_table));
-    }
-    Ok(())
+    refuse_referenced(database, parent_table, fk, child_table, fk.on_update, &child_old, tx).await
 }
 
 /// A written cell of key column `field` as a literal: by the column's
@@ -933,11 +1271,14 @@ fn written_literal(
 /// checked as an insert's would be. A violation fails the statement, whose
 /// abort takes the rows back (the write ran under the statement's snapshot,
 /// so none was overwritten in place).
+///
+/// A row that has the key it had is not checked, as in PostgreSQL: its parent
+/// may be gone. `written` holds a constant's column as it was, and
+/// `after.kept` says it of the computed ones.
 async fn check_written_rows_fut(
     database: &Arc<Database>,
     table_name: &str,
-    keys: &[ForeignKey],
-    constants: &[crate::core::row::row::ColumnWritePayload],
+    after: &KeysAfterWrite,
     written: &[crate::core::row::row::Row],
     tx: TxId,
 ) -> Result<(), String> {
@@ -946,10 +1287,8 @@ async fn check_written_rows_fut(
     };
     let schema = std::sync::Arc::new(view.schema().clone());
     drop(view);
-    for fk in keys {
-        if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
-            continue;
-        }
+    let constants = &after.constants;
+    for (fk, kept) in after.composite.iter().zip(&after.kept) {
         let fields = key_fields(&schema.fields, &fk.columns, table_name)?;
         let flags: Vec<Option<crate::core::row::schema::SchemaField>> = fields
             .iter()
@@ -958,6 +1297,7 @@ async fn check_written_rows_fut(
         let mut seen = std::collections::HashSet::new();
         for row in written {
             let mut values = Vec::with_capacity(fields.len());
+            let mut same = true;
             for (field, flag) in fields.iter().zip(&flags) {
                 let constant = |write_order: u64| constants.iter().find(|c| u64::from(c.write_order) == write_order);
                 let null_constant = flag
@@ -991,7 +1331,29 @@ async fn check_written_rows_fut(
                         }
                     }
                 };
+                if constant(field.write_order).is_some() || null_constant.is_some() {
+                    let cell = |write_order: u64| row.columns.iter().find(|c| u64::from(c.schema_id) == write_order);
+                    let was_null = flag.as_ref().is_some_and(|f| {
+                        cell(f.write_order).is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+                    });
+                    let was = match cell(field.write_order) {
+                        Some(c) if !was_null && c.column_type != crate::core::db_type::DbType::NULL => {
+                            Some(written_literal(field, &c.column_type, c.data.into_slice())?)
+                        }
+                        _ => None,
+                    };
+                    same &= was == value;
+                }
                 values.push(value.unwrap_or_else(|| "NULL".to_string()));
+            }
+            let rewritten = fields.iter().any(|f| after.rewritten.contains(&(f.write_order as u32)));
+            let unchanged = if rewritten { kept.contains(&values) } else { same };
+            if unchanged {
+                continue;
+            }
+            // A deferred key waits for COMMIT.
+            if fk.deferral.deferrable() && crate::core::rql::deferred_constraints::defer(database, tx, table_name, fk) {
+                break;
             }
             if seen.insert(values.clone()) {
                 check_child_row(database, Some(&schema), table_name, fk, &values, tx).await?;
@@ -1065,12 +1427,11 @@ pub(super) fn on_delete<'a>(
     parent_table: &'a str,
     child_table: &'a str,
     fk: &'a ForeignKey,
-    tuples: &'a [Vec<String>],
+    child_tuples: Vec<Vec<String>>,
     depth: usize,
     tx: TxId,
-    deferred: &'a mut Vec<SelfReference>,
 ) -> Boxed<'a, Result<(), String>> {
-    Box::pin(on_delete_fut(database, parent_table, child_table, fk, tuples, depth, tx, deferred))
+    Box::pin(on_delete_fut(database, parent_table, child_table, fk, child_tuples, depth, tx))
 }
 
 /// [`vanished_tuples_fut`], boxed where it is made, so a caller's frame never holds
@@ -1120,10 +1481,9 @@ pub(super) fn restrict_update<'a>(
 pub(super) fn check_written_rows<'a>(
     database: &'a Arc<Database>,
     table_name: &'a str,
-    keys: &'a [ForeignKey],
-    constants: &'a [crate::core::row::row::ColumnWritePayload],
+    after: &'a KeysAfterWrite,
     written: &'a [crate::core::row::row::Row],
     tx: TxId,
 ) -> Boxed<'a, Result<(), String>> {
-    Box::pin(check_written_rows_fut(database, table_name, keys, constants, written, tx))
+    Box::pin(check_written_rows_fut(database, table_name, after, written, tx))
 }

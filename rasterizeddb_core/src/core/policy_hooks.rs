@@ -254,7 +254,8 @@ pub fn surface_of_verb(verb: &str) -> Option<ProcessSurface> {
         // Role management, and a table placed on a location or store the
         // server already has (`STORAGE PLACE|MOVE TABLE`), administer only the
         // session's own database.
-        "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" => return None,
+        // So do the settings its sessions start with.
+        "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" | "ALTER DATABASE" => return None,
         "SET CONFIG" | "SET FILTER" | "KV CONFIG" | "KV SAVE" => ProcessSurface::SetConfig,
         "STORAGE" | "BACKUP" | "RESTORE" | "STANDBY" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
         "IMPORT DATABASE" | "IMPORT" => ProcessSurface::Import,

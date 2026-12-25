@@ -255,6 +255,125 @@ async fn r2r3_column_privileges_allow_only_the_granted_columns() {
     assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM ct").await, 1);
 }
 
+/// A view's columns are granted as a table's are, and a column's grant is
+/// what `has_column_privilege` tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_views_columns_are_granted_one_by_one() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["vr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT PRIMARY KEY, \"B\" INT, c TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO gt VALUES (1, 2, 'x')").await;
+    ok(&db, &mut s, "CREATE VIEW gv AS SELECT a, \"B\", c AS \"my c\" FROM gt").await;
+    for missing in ["nope", "c", "\"A\""] {
+        let e = refused(&db, &mut s, &format!("GRANT SELECT ({missing}) ON gv TO vr")).await;
+        assert!(e.contains(&format!("column \"{}\" of relation \"gv\" does not exist", missing.trim_matches('"'))), "{e}");
+    }
+    ok(&db, &mut s, "GRANT SELECT (\"a\") ON gv TO vr").await;
+    ok(&db, &mut s, "GRANT SELECT (\"B\") ON gt TO vr").await;
+    for (asked, want) in [
+        ("has_column_privilege('vr', 'gv', 'a', 'select')", "t"),
+        ("has_column_privilege('vr', 'gv', 'B', 'select')", "f"),
+        ("has_column_privilege('vr', 'gv', 'a', 'update')", "f"),
+        ("has_table_privilege('vr', 'gv', 'select')", "f"),
+        ("has_column_privilege('vr', 'gt', 'B', 'select')", "t"),
+        ("has_column_privilege('vr', 'gt', 'a', 'select')", "f"),
+    ] {
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT {asked}")).await.as_deref(), Some(want), "{asked}");
+    }
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT a FROM gv WHERE a = 1").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM gv").await, 1);
+    for sql in ["SELECT * FROM gv", "SELECT gv FROM gv", "SELECT a FROM gv WHERE \"B\" = 2", "SELECT \"my c\" FROM gv", "DELETE FROM gv"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("permission denied for view gv"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT (\"B\", \"my c\") ON gv TO vr").await;
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM gv").await, 1);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT (\"a\") ON gv FROM vr").await;
+    act_as(&mut s, Some("vr"));
+    assert_eq!(ok(&db, &mut s, "SELECT \"B\" FROM gv").await, 1);
+    refused(&db, &mut s, "SELECT a FROM gv").await;
+}
+
+/// A column's grants go with it: one added under its name has none. Those on
+/// the other columns stay, and so do all when nothing was dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_columns_grants_go_with_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["dr"]).await;
+    ok(&db, &mut s, "CREATE TABLE gt (a INT, b INT, c INT)").await;
+    ok(&db, &mut s, "GRANT SELECT (a, b, c) ON gt TO dr").await;
+    ok(&db, &mut s, "GRANT UPDATE (b) ON gt TO dr").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'a', 'select'), has_column_privilege('dr', 'gt', 'b', 'select'), \
+                 has_column_privilege('dr', 'gt', 'b', 'update'), has_column_privilege('dr', 'gt', 'c', 'select'))";
+    refused(&db, &mut s, "ALTER TABLE gt DROP COLUMN nosuch").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tttt"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN b").await;
+    ok(&db, &mut s, "ALTER TABLE gt ADD COLUMN b INT").await;
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tfft"));
+    ok(&db, &mut s, "ALTER TABLE gt DROP COLUMN c, ADD COLUMN d INT").await;
+    ok(&db, &mut s, "ALTER TABLE gt RENAME COLUMN a TO c").await;
+    let asked = "SELECT concat(has_column_privilege('dr', 'gt', 'c', 'select'), has_column_privilege('dr', 'gt', 'd', 'select'))";
+    assert_eq!(first_cell(&db, &mut s, asked).await.as_deref(), Some("tf"));
+    act_as(&mut s, Some("dr"));
+    assert_eq!(ok(&db, &mut s, "SELECT c FROM gt").await, 0);
+    refused(&db, &mut s, "SELECT b FROM gt").await;
+}
+
+/// `… WITH GRANT OPTION` asks who may grant the privilege, of a column by the
+/// column's own grant too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_grant_option_is_asked_for_by_itself() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ga", "gb", "gc"]).await;
+    for sql in [
+        "CREATE TABLE gt (a INT, b INT, c INT)",
+        "GRANT SELECT (a) ON gt TO ga WITH GRANT OPTION",
+        "GRANT SELECT (b) ON gt TO ga",
+        "GRANT UPDATE ON gt TO gb WITH GRANT OPTION",
+        "GRANT ga TO gc",
+        "GRANT gb TO gc WITH ADMIN OPTION",
+        "CREATE FUNCTION gf() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (asked, want) in [
+        ("has_column_privilege('ga', 'gt', 'a', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('ga', 'gt', 'b', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_column_privilege('ga', 'gt', 'a', 'SELECT')", "t"),
+        ("has_column_privilege('ga', 'gt', 'c', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_column_privilege('gb', 'gt', 'c', 'UPDATE WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('gc', 'gt', 'a', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_column_privilege('ga', 'gt', 'a', 'UPDATE WITH GRANT OPTION, SELECT WITH GRANT OPTION')", "t"),
+        ("has_table_privilege('ga', 'gt', 'SELECT WITH GRANT OPTION')", "f"),
+        ("has_any_column_privilege('ga', 'gt', 'SELECT WITH GRANT OPTION')", "t"),
+        ("has_any_column_privilege('ga', 'gt', 'UPDATE WITH GRANT OPTION')", "f"),
+        ("has_any_column_privilege('gb', 'gt', 'UPDATE WITH GRANT OPTION')", "t"),
+        ("has_function_privilege('ga', 'gf()', 'EXECUTE')", "t"),
+        ("has_function_privilege('ga', 'gf()', 'EXECUTE WITH GRANT OPTION')", "f"),
+        ("has_schema_privilege('ga', 'public', 'USAGE')", "t"),
+        ("has_schema_privilege('ga', 'public', 'USAGE WITH GRANT OPTION')", "f"),
+        ("has_database_privilege('ga', current_database(), 'CONNECT')", "t"),
+        ("has_database_privilege('ga', current_database(), 'CONNECT WITH GRANT OPTION')", "f"),
+        ("pg_has_role('gc', 'ga', 'MEMBER')", "t"),
+        ("pg_has_role('gc', 'ga', 'MEMBER WITH ADMIN OPTION')", "f"),
+        ("pg_has_role('gc', 'gb', 'MEMBER WITH ADMIN OPTION')", "t"),
+        ("pg_has_role('gc', 'gc', 'USAGE WITH ADMIN OPTION')", "f"),
+    ] {
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT {asked}")).await.as_deref(), Some(want), "{asked}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_sequence_calls_need_their_privileges() {
     let db = db().await;
@@ -756,6 +875,230 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
     assert!(e.contains("42501"), "{e}");
 }
 
+/// A share lock holds up the table's writers, so it asks for `UPDATE`, on one
+/// column at least, as `FOR UPDATE` does. Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_of_any_strength_needs_update() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["lk_r"]).await;
+    for sql in ["CREATE TABLE lk (a INT PRIMARY KEY, b INT)", "INSERT INTO lk VALUES (1, 1)", "GRANT SELECT, DELETE ON lk TO lk_r"] {
+        ok(&db, &mut s, sql).await;
+    }
+    let locks = ["FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"];
+    act_as(&mut s, Some("lk_r"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM lk").await, 1);
+    for lock in locks {
+        for sql in [format!("SELECT * FROM lk {lock}"), format!("SELECT 1 WHERE EXISTS (SELECT 1 FROM lk {lock})")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501") && e.contains("permission denied for table lk"), "{sql}: {e}");
+        }
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT UPDATE (b) ON lk TO lk_r").await;
+    act_as(&mut s, Some("lk_r"));
+    for lock in locks {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM lk {lock}")).await, 1, "{lock}");
+    }
+}
+
+/// A CREATE that failed made its role the owner of a name nobody had, and so
+/// of what another made under it later: a `SECURITY DEFINER` function of the
+/// superuser's was then the role's to rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_failed_owns_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    // What an older release kept of one that failed.
+    ok(&db, &mut s, "CREATE FUNCTION seen() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    for relation in ["@function:kept", "@type:keptt"] {
+        let row = crate::core::rql::privileges::AclRow {
+            relation: relation.to_string(),
+            grantee: "app".to_string(),
+            privilege: "OWNER".to_string(),
+            grantor: "app".to_string(),
+            grantable: false,
+        };
+        crate::core::rql::privileges::put(&db, &row, None).await.unwrap();
+    }
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE TYPE ghost AS ENUM ('a', 'a')",
+        "CREATE FUNCTION gf() RETURNS int LANGUAGE nosuch AS 'SELECT 1'",
+        "CREATE DOMAIN gd AS nosuchtype",
+    ] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, None);
+    for name in ["gf", "kept"] {
+        ok(&db, &mut s, &format!("CREATE FUNCTION {name}() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")).await;
+    }
+    ok(&db, &mut s, "CREATE TYPE ghost AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE TYPE keptt AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN gd AS int").await;
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "CREATE OR REPLACE FUNCTION gf() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 666'",
+        "CREATE OR REPLACE FUNCTION kept() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 666'",
+        "CREATE FUNCTION gf(a int) RETURNS int LANGUAGE sql AS 'SELECT 666'",
+        "DROP FUNCTION gf()",
+        "DROP FUNCTION kept()",
+        "DROP TYPE ghost",
+        "DROP TYPE keptt",
+        "DROP DOMAIN gd",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner"), "{sql}: {e}");
+    }
+    for sql in ["CREATE TYPE ghost AS ENUM ('z')", "CREATE DOMAIN gd AS int"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("already exists"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT gf()").await.as_deref(), Some("1"));
+    // What it does make is its own.
+    ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "CREATE TYPE minet AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN mined AS int").await;
+    ok(&db, &mut s, "DROP FUNCTION mine()").await;
+    // Renamed, they are still.
+    ok(&db, &mut s, "ALTER TYPE minet RENAME TO minet2").await;
+    ok(&db, &mut s, "ALTER DOMAIN mined RENAME TO mined2").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TYPE minet AS ENUM ('a')").await;
+    ok(&db, &mut s, "CREATE DOMAIN mined AS int").await;
+    act_as(&mut s, Some("app"));
+    refused(&db, &mut s, "DROP TYPE minet").await;
+    refused(&db, &mut s, "DROP DOMAIN mined").await;
+    ok(&db, &mut s, "DROP TYPE minet2").await;
+    ok(&db, &mut s, "DROP DOMAIN mined2").await;
+}
+
+/// The grants are the name's: dropping one of two functions of it took them
+/// from the other, and PUBLIC could call it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_overload_leaves_the_grants_of_the_others() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "CREATE FUNCTION ov(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE FUNCTION ov(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION ov FROM PUBLIC").await;
+    ok(&db, &mut s, "DROP FUNCTION ov(int)").await;
+    act_as(&mut s, Some("app"));
+    let e = refused(&db, &mut s, "SELECT ov(1, 2)").await;
+    assert!(e.contains("permission denied"), "{e}");
+}
+
+/// Any role changed, renamed and dropped any sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_sequence_keeps_its_owner_and_its_grants() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO app").await;
+    ok(&db, &mut s, "CREATE SEQUENCE sq").await;
+    ok(&db, &mut s, "GRANT USAGE, SELECT, UPDATE ON SEQUENCE sq TO app").await;
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "CREATE SEQUENCE own").await;
+    for sql in ["DROP SEQUENCE sq", "DROP SEQUENCE own, sq", "DROP SEQUENCE IF EXISTS sq", "ALTER SEQUENCE sq RESTART WITH 50", "ALTER SEQUENCE sq RENAME TO own2"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("must be owner of sequence sq"), "{sql}: {e}");
+    }
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('sq')").await.as_deref(), Some("1"));
+    ok(&db, &mut s, "ALTER SEQUENCE own RESTART WITH 5").await;
+    // The owner and the grants follow a rename, and leave the old name.
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE own TO other").await;
+    ok(&db, &mut s, "ALTER SEQUENCE own RENAME TO moved").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('moved')").await.as_deref(), Some("5"));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE SEQUENCE own").await;
+    act_as(&mut s, Some("other"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('moved')").await.as_deref(), Some("6"));
+    refused(&db, &mut s, "SELECT nextval('own')").await;
+    act_as(&mut s, Some("app"));
+    refused(&db, &mut s, "DROP SEQUENCE own").await;
+    ok(&db, &mut s, "DROP SEQUENCE moved").await;
+}
+
+/// A MySQL or SQL Server client's write returned any column of a table its
+/// role may not read (`OUTPUT`). Only the id its own INSERT was given is told
+/// without the right to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_write_reads_is_asked_of_every_front_end() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["wo", "co"]).await;
+    ok(&db, &mut s, "CREATE TABLE sec (id SERIAL PRIMARY KEY, a INT, secret TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO sec (a, secret) VALUES (1, 'x'), (2, 'y')").await;
+    ok(&db, &mut s, "GRANT INSERT, UPDATE, DELETE ON sec TO wo").await;
+    ok(&db, &mut s, "GRANT USAGE ON SEQUENCE sec_id_seq TO wo, co").await;
+    ok(&db, &mut s, "GRANT INSERT (a, secret) ON sec TO co").await;
+    crate::core::statement_clock::session(true, async {
+        for role in ["wo", "co"] {
+            act_as(&mut s, Some(role));
+            ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+            for sql in [
+                "INSERT INTO sec (a, secret) VALUES (3, 'z') RETURNING secret",
+                "INSERT INTO sec (a) VALUES (3) RETURNING *",
+                "INSERT INTO sec (a) SELECT id FROM sec",
+                "UPDATE sec SET a = a WHERE id > 0 RETURNING id, secret",
+                "UPDATE sec SET a = length(secret)",
+                "UPDATE sec SET a = 1 WHERE secret LIKE 'x%'",
+                "DELETE FROM sec WHERE id = 1 RETURNING secret",
+                "DELETE FROM sec WHERE secret LIKE 'x%'",
+            ] {
+                let e = refused(&db, &mut s, sql).await;
+                assert!(e.contains("permission denied for table sec"), "{role}: {sql}: {e}");
+            }
+        }
+        // `ON DUPLICATE KEY UPDATE` changes a row, which INSERT alone may not.
+        let e = refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) ON CONFLICT (id) DO UPDATE SET a = 9").await;
+        assert!(e.contains("permission denied"), "{e}");
+        act_as(&mut s, Some("wo"));
+        ok(&db, &mut s, "UPDATE sec SET a = 1").await;
+        // The id of a row that was there is not its own.
+        let upsert = "INSERT INTO sec (id, a) VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9 RETURNING id";
+        let e = refused(&db, &mut s, upsert).await;
+        assert!(e.contains("permission denied for table sec"), "{e}");
+        ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) ON CONFLICT DO NOTHING RETURNING id").await;
+        act_as(&mut s, None);
+        ok(&db, &mut s, "GRANT SELECT (id) ON sec TO wo").await;
+        act_as(&mut s, Some("wo"));
+        ok(&db, &mut s, upsert).await;
+    })
+    .await;
+    // A PostgreSQL client is asked for the id too, which wo may read by now
+    // and co may not.
+    ok(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+    act_as(&mut s, Some("co"));
+    let e = refused(&db, &mut s, "INSERT INTO sec (a) VALUES (3) RETURNING id").await;
+    assert!(e.contains("permission denied for table sec"), "{e}");
+}
+
+/// `COMMENT ON` is the owner's of what it names: after a `SET ROLE` the role
+/// it names is asked, not the one that logged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comment_asks_the_role_of_the_statement() {
+    use crate::core::cancel::{VIEWER, Viewer};
+    let db = super::feature_round_tests::db().await;
+    let mut s = super::owner_tests::session(&db);
+    let login = Viewer { user: s.state.principal.name.clone(), superuser: true };
+    VIEWER
+        .scope(login, Box::pin(async {
+            for sql in ["CREATE ROLE cr_a", "CREATE TABLE cr_t (id int)", "SET ROLE cr_a"] {
+                super::feature_round_tests::ok(&db, &mut s, sql).await;
+            }
+            let refused = super::feature_round_tests::q(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
+            assert!(refused.is_err_and(|e| e.contains("42501")));
+            super::feature_round_tests::ok(&db, &mut s, "RESET ROLE").await;
+            super::feature_round_tests::ok(&db, &mut s, "COMMENT ON TABLE cr_t IS 'x'").await;
+        }))
+        .await;
+}
+
 /// The table a `SELECT … INTO` makes is its maker's however it is written
 /// and whoever runs it for the role, and nobody else's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -825,7 +1168,7 @@ async fn a_table_named_with_underscores_is_its_owners() {
         "UPDATE __mine SET n = 2".to_string(),
         "DELETE FROM __mine".to_string(),
         "CREATE TABLE copied AS SELECT * FROM __mine".to_string(),
-        "CREATE VIEW seen AS SELECT * FROM __mine".to_string(),
+        "CREATE MATERIALIZED VIEW seen AS SELECT * FROM __mine".to_string(),
         "SELECT (SELECT max(n) FROM __mine)".to_string(),
         format!("SELECT * FROM {held}"),
         format!("INSERT INTO {held} VALUES (3)"),
@@ -1029,6 +1372,46 @@ async fn a_table_made_after_anothers_needs_its_rights() {
     refused(&db, &mut s, "CREATE TABLE IF NOT EXISTS held_too (k INT REFERENCES kk (id))").await;
     refused(&db, &mut s, "CREATE TABLE IF NOT EXISTS alike_too (LIKE kk)").await;
     refused(&db, &mut s, "CREATE TEMP TABLE IF NOT EXISTS alike (LIKE kk)").await;
+}
+
+/// Written with capitals and no quotes, a table is its maker's under the name
+/// it is kept by, in a block and a routine's body too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_named_with_capitals_is_its_makers() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE Own (Id INT PRIMARY KEY)",
+        "INSERT INTO Own VALUES (1)",
+        "ALTER TABLE Own ADD COLUMN b INT",
+        "CREATE VIEW Seen AS SELECT Id FROM Own",
+        "SELECT * FROM Seen",
+        "CREATE MATERIALIZED VIEW Kept AS SELECT Id FROM Own",
+        "REFRESH MATERIALIZED VIEW Kept",
+        "DO $$ BEGIN CREATE TABLE Made (Id INT REFERENCES Own (Id)); ALTER TABLE Own ADD COLUMN c INT; END $$",
+        "INSERT INTO made VALUES (1)",
+        "BEGIN",
+        "CREATE VIEW In_Block AS SELECT Id FROM Own",
+        "ALTER TABLE Made ADD COLUMN d INT",
+        "DROP TABLE Made",
+        "COMMIT",
+        "SELECT * FROM in_block",
+        // Its query names another view with a capital.
+        "CREATE VIEW Twice AS SELECT S.Id FROM Seen S",
+        "SELECT * FROM Twice",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    // (A view's owner is asked when it is read, as in PostgreSQL.)
+    ok(&db, &mut s, "CREATE VIEW Mine AS SELECT Id FROM Own").await;
+    for sql in ["ALTER TABLE Own ADD COLUMN e INT", "DO $$ BEGIN DROP TABLE Own; END $$", "SELECT * FROM Mine", "DROP VIEW Seen"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
 }
 
 /// The sequence an `ADD COLUMN … SERIAL` made through 1.2.9 has no owner: it

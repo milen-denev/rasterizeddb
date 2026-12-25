@@ -78,6 +78,9 @@ pub struct StatementCancel {
     /// When this statement stops being allowed to run. `None` disables it,
     /// which is what `statement_timeout = 0` means.
     deadline: Option<Instant>,
+    /// The deadline has passed and a PL/pgSQL handler took the error
+    /// ([`Self::taken_by_a_handler`]): it is not met again.
+    past_deadline: std::sync::atomic::AtomicBool,
     /// Set out of band — by the connection noticing its client left. 0 is
     /// "not cancelled"; otherwise it is a `CancelReason` discriminant.
     flagged: AtomicU8,
@@ -121,6 +124,9 @@ pub struct StatementCancel {
     /// scoped to exactly the statement, and a scope of its own would wrap
     /// (and copy) the statement's future once more.
     notices: Option<parking_lot::Mutex<Vec<crate::core::notice::Notice>>>,
+    /// The row the last integrity error of the statement is about
+    /// (`rql::failing_row`).
+    failing_row: parking_lot::Mutex<Option<Box<crate::core::rql::failing_row::FailingRow>>>,
     /// When the statement began: the memory guard ends the oldest first
     /// among statements that charged nothing.
     started: Instant,
@@ -273,6 +279,7 @@ impl StatementCancel {
     pub fn new(deadline: Option<Instant>) -> Self {
         Self {
             deadline,
+            past_deadline: std::sync::atomic::AtomicBool::new(false),
             flagged: AtomicU8::new(0),
             gone: None,
             ask_gone_from: None,
@@ -283,6 +290,7 @@ impl StatementCancel {
             acts_for: AtomicU64::new(crate::core::mvcc::transaction::NO_TX),
             held_reply: None,
             notices: None,
+            failing_row: parking_lot::Mutex::new(None),
             started: Instant::now(),
             id: NEXT_STATEMENT.fetch_add(1, Ordering::Relaxed),
             charged: AtomicU64::new(0),
@@ -409,6 +417,11 @@ impl StatementCancel {
         self
     }
 
+    /// Whether this signal collects notices.
+    pub(crate) fn keeps_notices(&self) -> bool {
+        self.notices.is_some()
+    }
+
     /// Keeps `notice` if this signal collects notices; gives it back if not.
     pub(crate) fn keep_notice(
         &self,
@@ -429,6 +442,15 @@ impl StatementCancel {
             .as_ref()
             .map(|kept| std::mem::take(&mut *kept.lock()))
             .unwrap_or_default()
+    }
+
+    /// Keeps the row of an integrity error for whoever tells the error.
+    pub(crate) fn keep_failing_row(&self, row: crate::core::rql::failing_row::FailingRow) {
+        *self.failing_row.lock() = Some(Box::new(row));
+    }
+
+    pub(crate) fn take_failing_row(&self) -> Option<Box<crate::core::rql::failing_row::FailingRow>> {
+        self.failing_row.lock().take()
     }
 
     /// Holds back the end of this statement's reply (see [`HeldReply`]).
@@ -558,6 +580,23 @@ impl StatementCancel {
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// A `WHEN query_canceled` took the timeout or the cancel that this
+    /// statement was to stop for: it goes on, with no deadline, as in
+    /// PostgreSQL. `false` for one that has to end all the same: held to a
+    /// limit that is not its session's own, or stopped for another reason.
+    pub(crate) fn taken_by_a_handler(&self) -> bool {
+        if self.held_to_limit || self.within.is_some() {
+            return false;
+        }
+        for code in [1, 3] {
+            let _ = self.flagged.compare_exchange(code, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.past_deadline.store(true, Ordering::Relaxed);
+        }
+        self.tripped().is_none()
+    }
+
     /// Why it was asked to stop ([`Self::flag`]), its clock and its client
     /// aside.
     #[inline]
@@ -586,7 +625,7 @@ impl StatementCancel {
             self.hand_worker_over();
         }
         if let Some(at) = self.deadline {
-            if Instant::now() >= at {
+            if Instant::now() >= at && !self.past_deadline.load(Ordering::Relaxed) {
                 return Some(CancelReason::Timeout);
             }
         }
@@ -789,6 +828,38 @@ pub fn viewer() -> Option<Viewer> {
     VIEWER.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    /// The role a statement runs as where that is not its session's
+    /// [`VIEWER`]: after a `SET ROLE`, and in a `SECURITY DEFINER` body.
+    static READER: Viewer;
+}
+
+/// The role whose rights decide what the running statement is shown and may
+/// do: `current_user`. [`viewer`] is who logged in, which the server's own
+/// limits go by.
+pub fn reader() -> Option<Viewer> {
+    READER.try_with(Clone::clone).ok().or_else(viewer)
+}
+
+/// The role `user` for [`reading_as`], where it is not the [`reader`]
+/// already. `None` outside a session too.
+pub(crate) fn other_reader(user: &str, superuser: bool) -> Option<Viewer> {
+    let other = |now: &Viewer| now.user != user || now.superuser != superuser;
+    READER
+        .try_with(other)
+        .or_else(|_| VIEWER.try_with(other))
+        .unwrap_or(false)
+        .then(|| Viewer { user: user.to_string(), superuser })
+}
+
+/// Runs `run` with `reader` for [`reader`]; `None` leaves the one there is.
+pub(crate) async fn reading_as<F: std::future::Future>(reader: Option<Viewer>, run: F) -> F::Output {
+    match reader {
+        Some(reader) => READER.scope(reader, run).await,
+        None => run.await,
+    }
+}
+
 /// The running statement adds rows or objects: one its database's storage
 /// limit ends when it is passed.
 pub(crate) fn note_adds() {
@@ -811,6 +882,46 @@ pub fn charge(bytes: u64) -> Result<(), EvalError> {
     }) {
         Ok(Some(reason)) => Err(reason.eval_error()),
         _ => Ok(()),
+    }
+}
+
+/// What a step of the running statement holds, on the statement's account
+/// until it is dropped: a write's rows and what waits for its commit. A
+/// function may run a million writes, so each gives back what it charged.
+pub(crate) struct Holds {
+    statement: Option<Arc<StatementCancel>>,
+    bytes: u64,
+}
+
+impl Holds {
+    pub(crate) fn new() -> Holds {
+        Holds { statement: current(), bytes: 0 }
+    }
+
+    /// `bytes` more are held; the reason the statement must stop, if it must.
+    pub(crate) fn more(&mut self, bytes: u64) -> Result<(), EvalError> {
+        let Some(statement) = &self.statement else { return Ok(()) };
+        statement.charge(bytes);
+        self.bytes += bytes;
+        match statement.tripped() {
+            Some(reason) => Err(reason.eval_error()),
+            None => Ok(()),
+        }
+    }
+
+    /// `bytes` of them are let go.
+    pub(crate) fn less(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        if let Some(statement) = &self.statement {
+            statement.give_back(bytes);
+        }
+    }
+}
+
+impl Drop for Holds {
+    fn drop(&mut self) {
+        self.less(self.bytes);
     }
 }
 
@@ -1731,6 +1842,14 @@ pub fn activities() -> Vec<(i32, Activity)> {
     out
 }
 
+/// Where the client of the session `pid` speaks from: `None` when it is not
+/// over TCP, and for no session.
+pub(crate) fn client_of(pid: i32) -> Option<(std::net::IpAddr, u16)> {
+    let session = registry().lock().unwrap_or_else(|e| e.into_inner()).get(&pid).cloned()?;
+    let activity = session.activity.lock().unwrap_or_else(|e| e.into_inner());
+    Some((activity.client_addr?.to_canonical(), activity.client_port?))
+}
+
 /// See [`SessionCancel::fold`].
 #[cfg(feature = "sharding")]
 #[derive(Debug, Default)]
@@ -2200,6 +2319,22 @@ mod peer_ask_tests {
         // Flagged out of band, it still stops: the delay is on the question only.
         cancel.flag(CancelReason::UserRequest);
         assert!(matches!(cancel.tripped(), Some(CancelReason::UserRequest)));
+    }
+
+    /// A handler that took its timeout lets it go on, but for one under a
+    /// limit that is not its own.
+    #[test]
+    fn a_taken_timeout_is_not_met_again() {
+        let late = || StatementCancel::new(Some(Instant::now()));
+        let own = late();
+        assert!(own.tripped().is_some());
+        assert!(own.taken_by_a_handler());
+        assert!(own.tripped().is_none());
+        own.flag(CancelReason::MemoryBudget);
+        assert!(!own.taken_by_a_handler());
+        let held = late().held_to_limit(true);
+        assert!(!held.taken_by_a_handler());
+        assert!(held.tripped().is_some());
     }
 
     /// Once it has, every check asks, and a client that left stops it.

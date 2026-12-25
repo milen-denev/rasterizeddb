@@ -14,11 +14,21 @@ pub mod merge;
 pub mod ownership;
 pub mod reference;
 #[cfg(feature = "sharding_raft")]
+pub(crate) mod alike;
+#[cfg(feature = "sharding_raft")]
 pub mod capture;
 #[cfg(feature = "sharding_raft")]
 pub mod certified;
 #[cfg(feature = "sharding_raft")]
 pub mod certify;
+#[cfg(all(test, feature = "sharding_raft"))]
+mod certified_sim;
+#[cfg(feature = "sharding_raft")]
+mod column_rows;
+#[cfg(feature = "sharding_raft")]
+pub mod entry_text;
+#[cfg(feature = "sharding_raft")]
+pub mod members;
 #[cfg(feature = "sharding_raft")]
 pub mod raft_apply;
 #[cfg(feature = "sharding_raft")]

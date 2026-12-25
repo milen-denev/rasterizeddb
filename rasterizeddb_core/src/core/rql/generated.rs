@@ -99,6 +99,7 @@ impl GeneratedColumn {
 
         let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
             .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))?;
+        super::asked::note(&written);
         Ok(GeneratedColumn {
             column: read(0, 129)?,
             expression,
@@ -134,23 +135,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's generated columns.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<GeneratedColumn>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<GeneratedColumn> = Vec::new();
     if len < GENERATED_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; GENERATED_SIZE as usize];
     for i in 0..(len / GENERATED_SIZE) {
         let mut position = i * GENERATED_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -171,7 +168,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a record, superseding any earlier one for the same column.
@@ -254,6 +251,74 @@ fn read_in_this_zone(text: &str, field: &crate::core::row::schema::SchemaField) 
         DbType::TIME => format!("{}::time", crate::core::rql::subquery::value_to_literal(&ty, &bytes)?),
         _ => return None,
     })
+}
+
+/// `text`, one quoted constant for `field`, saying the column's type, for a
+/// column whose operators and functions are not a text's: `d + 1`, `j ->>
+/// 'k'`, `ip << '10.0.0.0/8'`, `tags[1]`, `length(bytes)`. `None` for any
+/// other column and any other text.
+pub fn typed_constant(text: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.declared_type() {
+        // A `uuid` is quoted in its one spelling.
+        DbType::UUID if crate::core::rql::expr::is_one_literal(text) => {
+            let bytes = crate::core::value_codec::encode_literal(&DbType::UUID, &crate::core::value_codec::unquote_sql(text))?;
+            return crate::core::rql::subquery::value_to_literal(&DbType::UUID, &bytes);
+        }
+        // `::bit` alone is one bit.
+        DbType::BIT => DbType::VARBIT,
+        t @ (DbType::BOOL
+        | DbType::DATE
+        | DbType::TIME
+        | DbType::TIMETZ
+        | DbType::INTERVAL
+        | DbType::INET
+        | DbType::CIDR
+        | DbType::JSONB
+        | DbType::JSON
+        | DbType::JSONTEXT
+        | DbType::BYTEA
+        | DbType::VARBIT) => t,
+        DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+        t if crate::core::rql::pg_functions::is_range(&t) => t,
+        _ => return None,
+    };
+    if !crate::core::rql::expr::is_one_literal(text) {
+        return None;
+    }
+    Some(format!("{text}::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
+}
+
+/// A NULL for `field` saying the column's type, for the types whose functions
+/// are not a text's: bare, `extract(hour from ev)` over a row without an `ev`
+/// was `extract(text)`, which no function is, and the row was refused.
+/// `None` for any other column.
+pub fn typed_null(field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.literal_type() {
+        DbType::DATETIME => return Some("NULL::timestamptz".to_string()),
+        DbType::TIMESTAMP => return Some("NULL::timestamp".to_string()),
+        _ => match field.declared_type() {
+            // `::bit` alone is one bit.
+            DbType::BIT => DbType::VARBIT,
+            t @ (DbType::BOOL
+            | DbType::DATE
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::INET
+            | DbType::CIDR
+            | DbType::JSONB
+            | DbType::JSON
+            | DbType::JSONTEXT
+            | DbType::BYTEA
+            | DbType::VARBIT) => t,
+            DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+            t if crate::core::rql::pg_functions::is_range(&t) => t,
+            _ => return None,
+        },
+    };
+    Some(format!("NULL::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
 }
 
 /// The literal an input column will actually hold once stored, for a
@@ -345,6 +410,9 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
         if let Some(v) = crate::core::value_codec::parse_float4(unquoted) {
             return format!("{}::real", crate::core::value_codec::quote_sql(&crate::core::value_codec::pg_float4_text(v)));
         }
+    }
+    if let Some(typed) = typed_constant(text, field) {
+        return typed;
     }
     if !numeric || text.eq_ignore_ascii_case("NULL") {
         return literal.to_string();
@@ -490,12 +558,16 @@ const VOLATILE_CALLS: &[&str] = &[
     "currval",
     "lastval",
     "setval",
+    "rdb_signal_backend",
     "txid_current",
     "pg_current_xact_id",
     "current_setting",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
 ];
-// The same, spelled without parentheses.
+// The same, spelled without parentheses, or with those of a precision,
+// `current_timestamp(3)`.
 const VOLATILE_WORDS: &[&str] = &[
     "current_timestamp",
     "current_date",
@@ -516,18 +588,40 @@ const VOLATILE_WORDS: &[&str] = &[
 pub(crate) fn is_volatile(expression: &str) -> bool {
     words_of(expression).iter().any(|(w, called)| {
         if *called {
-            VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+            VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
         } else {
             VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
         }
     })
 }
 
+/// Of [`VOLATILE_CALLS`], those that answer the same all through a statement:
+/// `VOLATILE_WORDS` do too.
+const SAME_FOR_A_STATEMENT: &[&str] = &[
+    "now",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "txid_current",
+    "pg_current_xact_id",
+    "current_setting",
+    "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
+];
+
+/// Whether `expression` calls one of [`VOLATILE_CALLS`] that may answer
+/// otherwise for the next row of the same statement, as `now()` does not.
+pub(crate) fn differs_by_row(expression: &str) -> bool {
+    let among = |list: &[&str], w: &str| list.iter().any(|f| f.eq_ignore_ascii_case(w));
+    words_of(expression).iter().any(|(w, called)| *called && among(VOLATILE_CALLS, w) && !among(SAME_FOR_A_STATEMENT, w))
+}
+
 /// Whether `expression` calls a function that moves a sequence (`nextval`,
-/// `setval`): a call with an effect, which nothing may make on the
+/// `setval`), or one that signals a session (`session_calls`): a call with an effect, which nothing may make on the
 /// statement's behalf before the statement makes it.
 pub(crate) fn moves_a_sequence(expression: &str) -> bool {
-    crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
+    crate::core::rql::session_calls::named_in(expression)
+        || crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
         && words_of(expression)
             .iter()
             .any(|(w, called)| *called && (w.eq_ignore_ascii_case("nextval") || w.eq_ignore_ascii_case("setval")))
@@ -570,7 +664,7 @@ pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), S
         }
         let volatile = words.iter().any(|(w, called)| {
             if *called {
-                VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+                VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
             } else {
                 VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
                     && !columns.iter().any(|c| c.eq_ignore_ascii_case(w))
@@ -647,6 +741,7 @@ pub fn parse_expression(
     text: &str,
     schema: &[crate::core::row::schema::SchemaField],
 ) -> Result<crate::core::rql::expr::Expr, String> {
+    crate::core::rql::reg_columns::read_as_a_text(text, schema)?;
     let scalar_error = match crate::core::rql::expr::parse(text, schema) {
         Ok(expr) => return Ok(expr),
         Err(e) => e,
@@ -927,11 +1022,23 @@ mod tests {
         for text in ["pn + 1", "abs(-3)", "'nextval(''s'')'", "upper('random()')", "nextval", "random_seed + 1"] {
             assert!(!is_volatile(text), "{text}");
         }
-        for text in ["nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
+        for text in ["rdb_signal_backend('k', 0, (7)::bigint)", "nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
             assert!(moves_a_sequence(text), "{text}");
         }
         for text in ["currval('s')", "'nextval(''s'')'", "nextval", "interval '1 day'", "gen_random_uuid()"] {
             assert!(!moves_a_sequence(text), "{text}");
+        }
+    }
+
+    /// One value for every row of a statement, or one for each.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn what_differs_by_row_is_told_from_what_differs_by_statement() {
+        for text in ["random()", "now() + random() * interval '1 day'", "clock_timestamp()", "Gen_Random_UUID ()", "nextval('s')", "timeofday()"] {
+            assert!(differs_by_row(text), "{text}");
+        }
+        for text in ["now()", "current_timestamp", "current_date + 1", "NOW() - interval '1 day'", "current_setting('a.b')", "5", "'random()'"] {
+            assert!(!differs_by_row(text), "{text}");
         }
     }
 
@@ -1083,7 +1190,7 @@ mod tests {
             refused(&[entry("g1", "g1 * 2")]),
             "cannot use generated column \"g1\" in column generation expression"
         );
-        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "gen_random_uuid()::text"] {
+        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "current_timestamp (3)::text", "localtime(2)", "gen_random_uuid()::text"] {
             assert_eq!(
                 refused(&[entry("g1", volatile)]),
                 "generation expression is not immutable",

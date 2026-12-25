@@ -285,9 +285,18 @@ pub fn classify_path(path: &Path) -> Option<FixedRecordFile> {
 pub struct SidecarWrites {
     /// Each write: the file, where (`None`: at its end), the bytes.
     files: Vec<(String, Option<u64>, Vec<u8>)>,
+    /// Not without a log ([`SidecarWrites::only_logged`]).
+    must_log: bool,
 }
 
 impl SidecarWrites {
+    /// Writes that may not land one by one: [`SidecarWrites::commit`] refuses
+    /// them (`Unsupported`), having written nothing, where there is no log to
+    /// make them one step.
+    pub fn only_logged() -> SidecarWrites {
+        SidecarWrites { must_log: true, ..SidecarWrites::default() }
+    }
+
     /// Adds `bytes`, whole records, to the end of sidecar `file`, after any
     /// added to it before.
     pub fn add(&mut self, file: String, bytes: &[u8]) {
@@ -326,7 +335,7 @@ impl SidecarWrites {
             providers.push(if *file == schema_io.get_name() {
                 schema_io.clone()
             } else {
-                schema_io.create_new(file.clone()).await
+                schema_io.try_create_new(file.clone()).await?
             });
         }
         // A `memory:` table has no log, but its definition has a copy on
@@ -334,6 +343,9 @@ impl SidecarWrites {
         // this statement's records together, as a log's transaction would.
         let definition = schema_io.hold_definition();
         let txn = providers[0].begin_txn();
+        if txn == 0 && self.must_log {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "nothing is logged here"));
+        }
         let mut logged = None;
         for (io, (_, offset, bytes)) in providers.iter().zip(&self.files) {
             let at = match offset {
@@ -366,6 +378,40 @@ impl SidecarWrites {
 /// file `schema_io` writes: `<schema file less .db>_<suffix>`.
 pub fn sidecar_name<S: crate::core::storage_providers::traits::StorageIO>(schema_io: &S, suffix: &str) -> String {
     format!("{}_{}", schema_io.get_name().replace(".db", ""), suffix)
+}
+
+/// The side file `file` of the table whose schema file is `schema_io`,
+/// opened to be read. That it could not be opened (no file handle left, a
+/// refused permission) is an error of the statement: a table without what
+/// the file declares would answer and take rows it must refuse.
+pub(crate) async fn open_sidecar<S: crate::core::storage_providers::traits::StorageIO>(schema_io: &S, file: String) -> std::io::Result<S> {
+    schema_io.try_create_new(file.clone()).await.map_err(|e| unread(&file, &e))
+}
+
+/// Reads the next record of `io` into `buffer`; false where the file ends
+/// before it does, as a cut append leaves it.
+pub(crate) async fn read_record<S: crate::core::storage_providers::traits::StorageIO>(
+    io: &S,
+    position: &mut u64,
+    buffer: &mut [u8],
+) -> std::io::Result<bool> {
+    match io.read_data_into_buffer(position, buffer).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(unread(&io.get_name(), &e)),
+    }
+}
+
+/// The error of a file of a table that is there and did not read. Of a kind
+/// of its own: `NotFound` and `InvalidData` say there is no schema.
+pub(crate) fn unread(file: &str, e: &std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("{file} could not be read: {e}"))
+}
+
+/// Whether a schema's load says there is none, or none that a build reads,
+/// rather than that its files could not be read just now.
+pub(crate) fn says_no_schema(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData)
 }
 
 /// Whether `record` is a schema sidecar record of zeros: never written by a

@@ -410,6 +410,7 @@ where
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
+        startup_login_settings(&parameters),
     );
     // A gateway that knows of them asks for the session's reports.
     #[cfg(feature = "sharding")]

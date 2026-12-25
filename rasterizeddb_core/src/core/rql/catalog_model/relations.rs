@@ -14,7 +14,7 @@ use DbType::{ARRAY, BOOL, DATETIME, F64, I16, I32, I64, STRING};
 
 type Columns = &'static [(&'static str, DbType)];
 
-/// Relations with no rows here.
+/// Relations with no rows here, but for the first of [`rows_of`].
 #[rustfmt::skip]
 const EMPTY: &[(&str, Columns)] = &[
     (
@@ -451,6 +451,26 @@ pub(crate) fn is_relation(view: &str) -> bool {
     find(view).is_some()
 }
 
+/// The dictionary each text search configuration reads words with.
+fn dictionary_rows() -> Vec<Vec<V>> {
+    // Those of the languages whose stop words PostgreSQL ships.
+    const STOPS: &[&str] = &[
+        "danish", "dutch", "english", "finnish", "french", "german", "hungarian", "italian", "nepali", "norwegian", "portuguese", "russian",
+        "spanish", "swedish", "turkish",
+    ];
+    crate::core::text_search::dictionaries()
+        .into_iter()
+        .map(|(oid, name)| {
+            let options = name.strip_suffix("_stem").map(|language| {
+                let stops = if STOPS.contains(&language) { format!(", stopwords = '{language}'") } else { String::new() };
+                format!("language = '{language}'{stops}")
+            });
+            let template = if options.is_some() { 13226 } else { 3727 };
+            vec![V::I(oid), t(&name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(template), options.map_or(V::N, t)]
+        })
+        .collect()
+}
+
 pub(super) fn columns_of(view: &str) -> Option<Columns> {
     find(view)
 }
@@ -530,6 +550,11 @@ fn relation_rows(model: &Model, view: &str, kinds: &[&str]) -> Vec<Vec<V>> {
 }
 
 pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
+    match view {
+        "pg_operator" => return Some(built_in::operator_rows(model)),
+        "pg_ts_dict" => return Some(dictionary_rows()),
+        _ => {}
+    }
     if EMPTY.iter().any(|(name, _)| *name == view) {
         return Some(Vec::new());
     }
@@ -566,6 +591,10 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .iter()
             .filter(|r| !r.config.is_empty())
             .map(|r| vec![V::I(0), V::I(r.oid), V::TA(r.config.clone())])
+            .chain(
+                (!model.database_config.is_empty())
+                    .then(|| vec![V::I(oid_of(&model.database)), V::I(0), V::TA(model.database_config.clone())]),
+            )
             .collect(),
         "pg_shdescription" => {
             model.shared_descriptions.iter().map(|(oid, class, text)| vec![V::I(*oid), V::I(*class), t(text)]).collect()
@@ -642,7 +671,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "constraint_column_usage" => {
             let mut rows = Vec::new();
             for rel in model.rels.iter().filter(|r| matches!(r.kind, "r" | "p")) {
-                for c in &rel.constraints {
+                // (PostgreSQL's view leaves out an exclusion's.)
+                for c in rel.constraints.iter().filter(|c| c.contype != "x") {
                     // A foreign key uses the columns it references.
                     let (table, keys) = if c.contype == "f" {
                         match model.rels.iter().find(|r| r.oid == c.foreign_table) {
@@ -795,6 +825,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                             ("action_statement", t(objects::trigger_action(trigger, false))),
                             ("action_orientation", t(if trigger.row_level { "ROW" } else { "STATEMENT" })),
                             ("action_timing", t(objects::timing_word(trigger))),
+                            ("action_reference_old_table", trigger.old_table.as_ref().map_or(V::N, |name| t(name))),
+                            ("action_reference_new_table", trigger.new_table.as_ref().map_or(V::N, |name| t(name))),
                         ],
                     ));
                 }
@@ -824,8 +856,9 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             for (name, reads) in &model.view_reads {
                 for read in reads {
                     let Some(rel) = model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(read)) else { continue };
-                    if model.owned_by_viewer(&rel.name) && model.rels.iter().any(|r| r.name == *name && r.kind == "v") {
-                        rows.push(vec![database(), public(), t(name), database(), public(), t(&rel.name)]);
+                    let (schema, shown) = model.name_listed(name);
+                    if model.owned_by_viewer(&rel.name) && model.listed().any(|r| r.kind == "v" && model.name_kept(r) == *name) {
+                        rows.push(vec![database(), t(schema), t(shown), database(), public(), t(&rel.name)]);
                     }
                 }
             }

@@ -241,8 +241,7 @@ async fn a_load_beside_a_change_stream_goes_into_row_groups() {
         assert!(row(3).contains("v[text]:null") && row(3).contains(":0.75"), "{}", row(3));
         assert!(row(4).contains("v[text]:'v4'") && row(4).contains(":1.00"), "{}", row(4));
         assert_eq!(told.iter().filter(|d| d.contains("v[text]:null")).count(), 233, "{table}");
-        // A DELETE writes the rows that stay again, and tells of those that
-        // went.
+        // A DELETE tells of the rows that went, and of none that stays.
         ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id <= 10")).await;
         let told = changes(&db, &mut s, "loads", table).await;
         assert_eq!(told.len(), 10, "{table}: {told:?}");

@@ -8,7 +8,7 @@ use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::session_zone::unmarked;
 use crate::core::statement_clock::session;
 
-use super::{declared_partitions, functions, privileges, sequence_catalog, user_types};
+use super::{declared_partitions, functions, privileges, sequence_catalog, triggers, user_types, views};
 
 type Runner = fn(
     &Arc<Database>,
@@ -26,12 +26,14 @@ async fn a_catalogue_statement_says_whose_session_it_was_run_for() {
     database.replication.set_config(config).unwrap();
     database.replication.open_storage(None).unwrap();
     database.replication.set_active(true);
-    let runners: [(&str, Runner); 5] = [
+    let runners: [(&str, Runner); 7] = [
         ("partitions", declared_partitions::run),
         ("sequences", sequence_catalog::run),
         ("types", user_types::run),
         ("functions", functions::run),
         ("privileges", privileges::run),
+        ("triggers", triggers::run),
+        ("views", views::run),
     ];
     for (name, run) in runners {
         for front_end in [true, false] {

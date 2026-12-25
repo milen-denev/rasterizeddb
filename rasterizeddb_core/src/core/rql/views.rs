@@ -28,6 +28,9 @@
 //! A materialized view is a real table under its own name, filled by its
 //! query (`CREATE TABLE … AS`), plus its row here. Reads go to the table.
 //! Writes to it are refused (42809) except by `REFRESH MATERIALIZED VIEW`.
+//!
+//! A session's `CREATE TEMP VIEW` is no row of the table: it is held in memory
+//! (`rql::temp_views`), and known here by the name the engine gave it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +39,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::rql::lock_set::RelationRef;
+use crate::core::rql::view_settings::{CheckOption, ViewOptions, ViewSettings};
 
 pub mod columns;
 
@@ -45,6 +49,10 @@ pub const VIEW_TABLE: &str = "__rdb_views";
 
 const VIEW_TABLE_DDL: &str = "CREATE TABLE __rdb_views (name TEXT PRIMARY KEY, kind TEXT NOT NULL, \
      definition TEXT NOT NULL, columns TEXT NOT NULL, deps TEXT NOT NULL)";
+
+/// The `kind` of a view `WITH (security_invoker = true)`. A version that does
+/// not know it reads its first letter, a view's.
+const INVOKER: &str = "vi";
 
 /// How deep views may be nested in one another before expansion stops: a
 /// cycle (which `CREATE` refuses, but a rename could make) ends here rather
@@ -60,6 +68,8 @@ pub struct ViewRegistry {
     loaded_at: AtomicU64,
     /// What the stores of the continuous rollups hold (`rollups::reading`).
     pub rollups: crate::core::rql::rollups::Known,
+    /// The sessions' temporary views.
+    pub(crate) temporary: std::sync::Arc<crate::core::rql::temp_views::TemporaryViews>,
 }
 
 /// How long the names read from the catalogue table are trusted. A view this
@@ -77,7 +87,7 @@ fn now_ms() -> u64 {
 impl ViewRegistry {
     /// Whether a view of that name is known to this process.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.names.contains_key(name)
+        self.names.contains_key(name) || self.temporary.holds(name)
     }
 
     fn note(&self, name: &str) {
@@ -86,7 +96,7 @@ impl ViewRegistry {
 
     /// Whether `sql` may name a view: one of the names appears in it.
     fn mentioned_in(&self, sql: &str) -> bool {
-        self.names
+        self.temporary.mentioned_in(sql) || self.names
             .iter()
             .any(|entry| crate::core::sql_scan::contains_ignore_ascii_case(sql, entry.key().as_bytes()))
     }
@@ -146,6 +156,11 @@ pub struct ViewDef {
     pub deps: Vec<String>,
     /// What a [`ViewKind::Rollup`] keeps and how it is read.
     pub rollup: Option<Box<crate::core::rql::rollups::Rollup>>,
+    /// `WITH (security_invoker = true)`: what it reads is read with its
+    /// reader's rights and policies, not its owner's.
+    pub invoker: bool,
+    /// Its other options, and its columns' defaults.
+    pub settings: ViewSettings,
 }
 
 /// A view statement, parsed.
@@ -162,7 +177,17 @@ pub enum ViewStatement {
         with_data: bool,
         /// How often a [`ViewKind::Rollup`] is refreshed, when it was said.
         every: Option<String>,
+        /// `WITH (security_invoker = true)`.
+        invoker: bool,
+        /// The other options, `WITH CHECK OPTION` among them.
+        settings: ViewSettings,
     },
+    /// `ALTER VIEW v RENAME [COLUMN] a TO b`.
+    RenameColumn { view: String, from: String, to: String, if_exists: bool },
+    /// `ALTER VIEW v SET (security_invoker = …)`, or `RESET`.
+    Options { name: String, if_exists: bool, options: ViewOptions },
+    /// `ALTER VIEW v ALTER [COLUMN] c SET DEFAULT …`, or `DROP DEFAULT`.
+    ColumnDefault { view: String, column: String, value: Option<String>, if_exists: bool },
     Drop {
         names: Vec<String>,
         kind: ViewKind,
@@ -236,7 +261,10 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// One identifier: `"quoted"` (its `""` read as `"`) or a bare word.
+    /// One identifier: `"quoted"` (its `""` read as `"`) or a bare word,
+    /// folded as [`crate::core::sql_scan::fold_unquoted_identifiers`] folds
+    /// it: `CREATE VIEW Mv` made a view no query found, and a table's DDL was
+    /// asked about under a name the table is not kept by.
     fn identifier(&mut self) -> Option<String> {
         let bytes = self.rest().as_bytes();
         if bytes.first() == Some(&b'"') {
@@ -255,7 +283,7 @@ impl<'a> Cursor<'a> {
         if len == 0 || bytes[0].is_ascii_digit() {
             return None;
         }
-        let name = self.rest()[..len].to_string();
+        let name = self.rest()[..len].to_ascii_lowercase();
         self.at += len;
         Some(name)
     }
@@ -290,11 +318,20 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
     let mut c = Cursor::new(sql);
     if c.eat("CREATE") {
         let or_replace = c.eat_all(&["OR", "REPLACE"]);
-        let temporary = c.eat("TEMP") || c.eat("TEMPORARY");
+        let scoped = |c: &mut Cursor<'_>, word: &str| c.eat_all(&["LOCAL", word]) || c.eat_all(&["GLOBAL", word]);
+        let temporary =
+            c.eat("TEMP") || c.eat("TEMPORARY") || scoped(&mut c, "TEMP") || scoped(&mut c, "TEMPORARY");
+        let unlogged = c.eat("UNLOGGED");
         let recursive = c.eat("RECURSIVE");
         let materialized = c.eat("MATERIALIZED");
         if !c.eat("VIEW") {
             return None;
+        }
+        if unlogged {
+            return Some(Err(match materialized {
+                true => refusal("0A000", "materialized views cannot be unlogged"),
+                false => refusal("42601", "views cannot be unlogged because they do not have storage"),
+            }));
         }
         return Some(parse_create(c, or_replace, temporary, recursive, materialized));
     }
@@ -367,12 +404,139 @@ pub fn parse_view_statement(sql: &str) -> Option<Result<ViewStatement, Refusal>>
             };
             return Some(Ok(ViewStatement::Rename { from, to, kind, if_exists }));
         }
+        if kind == ViewKind::View && c.eat("RENAME") {
+            return Some(renamed_view_column(&mut c, "ALTER VIEW", from, if_exists));
+        }
+        let sets = kind == ViewKind::View && c.eat("SET");
+        if sets || kind == ViewKind::View && c.eat("RESET") {
+            c.skip_ws();
+            if c.rest().starts_with('(') {
+                return Some(view_options(&mut c, "ALTER VIEW", !sets).map(|options| ViewStatement::Options { name: from, if_exists, options }));
+            }
+        }
+        if kind == ViewKind::View && c.eat("ALTER") {
+            return Some(view_column_default(&mut c, "ALTER VIEW", from, if_exists));
+        }
         return Some(Err(refusal(
             "0A000",
-            format!("ALTER {} supports only RENAME TO here", kind.noun().to_ascii_uppercase()),
+            format!(
+                "ALTER {} supports only RENAME TO{} here",
+                kind.noun().to_ascii_uppercase(),
+                if materialized { "" } else { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" }
+            ),
         )));
     }
     None
+}
+
+/// What is left of a view's `ALTER [COLUMN] c SET DEFAULT …` or `DROP
+/// DEFAULT` after the second `ALTER`.
+fn view_column_default(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: bool) -> Result<ViewStatement, Refusal> {
+    c.eat("COLUMN");
+    let column = c.name().ok_or_else(|| refusal("42601", format!("syntax error in {verb}: expected a column name")))?;
+    let value = if c.eat_all(&["SET", "DEFAULT"]) {
+        let value = c.rest().trim();
+        if value.is_empty() {
+            return Err(refusal("42601", "syntax error at end of input"));
+        }
+        if crate::core::rql::lock_set::unclosed(value, true).is_some() || crate::core::sql_scan::split_top_level(value, b',').len() > 1 {
+            return Err(refusal("0A000", format!("{verb} of a view supports one action at a time here")));
+        }
+        Some(value.to_string())
+    } else if c.eat_all(&["DROP", "DEFAULT"]) {
+        c.skip_ws();
+        if !c.rest().is_empty() {
+            return Err(refusal("0A000", format!("{verb} of a view supports one action at a time here")));
+        }
+        None
+    } else {
+        let message = format!("ALTER action ALTER COLUMN cannot be performed on relation \"{view}\" (DETAIL: This operation is not supported for views.)");
+        return Err(refusal("42809", message));
+    };
+    Ok(ViewStatement::ColumnDefault { view, column, value, if_exists })
+}
+
+/// What is left of a view's `RENAME [COLUMN] a TO b` after `RENAME`.
+fn renamed_view_column(c: &mut Cursor<'_>, verb: &str, view: String, if_exists: bool) -> Result<ViewStatement, Refusal> {
+    c.eat("COLUMN");
+    let names = c.name().and_then(|from| if c.eat("TO") { Some((from, c.name()?)) } else { None });
+    c.skip_ws();
+    match names {
+        Some((from, to)) if c.rest().is_empty() => Ok(ViewStatement::RenameColumn { view, from, to, if_exists }),
+        Some(_) => Err(refusal("42601", format!("syntax error at or near \"{}\"", c.rest()))),
+        None => Err(refusal("42601", format!("syntax error in {verb}: expected RENAME COLUMN name TO name"))),
+    }
+}
+
+/// `definition`, a view's query with the columns `shown`, with its columns
+/// called `names`: an outer select over it, as `CREATE VIEW v (names)` writes
+/// one, or the names of the one it has already.
+pub fn with_columns_named(definition: &str, shown: &[String], names: &[String]) -> String {
+    let written = || -> Option<String> {
+        const HEAD: &str = "SELECT __v.";
+        if !definition.starts_with(HEAD) || !definition.ends_with(") AS __v") {
+            return None;
+        }
+        let from = crate::core::rql::join::find_keyword(definition, "FROM", 0)?;
+        let query = definition[from..].strip_prefix("FROM (")?;
+        // (Another query may stand in front of the last ` AS __v`.)
+        if crate::core::sql_scan::matching_close(definition, from + 5)? + ") AS __v".len() != definition.len() {
+            return None;
+        }
+        let items = crate::core::sql_scan::split_top_level(&definition["SELECT ".len()..from], b',');
+        if items.len() != shown.len() {
+            return None;
+        }
+        let items: Option<Vec<String>> = items
+            .iter()
+            .zip(shown.iter().zip(names))
+            .map(|(item, (old, new))| Some(format!("{} AS {}", item.trim().strip_suffix(&format!(" AS {}", quote_ident(old)))?, quote_ident(new))))
+            .collect();
+        Some(format!("SELECT {} FROM ({query}", items?.join(", ")))
+    };
+    written().unwrap_or_else(|| {
+        let items: Vec<String> =
+            shown.iter().zip(names).map(|(old, new)| format!("__v.{} AS {}", quote_ident(old), quote_ident(new))).collect();
+        format!("SELECT {} FROM ({definition}) AS __v", items.join(", "))
+    })
+}
+
+/// `ALTER TABLE v SET (…)` or `RESET (…)` of the options of a view `v`, or
+/// `RENAME COLUMN` of one of its columns, which PostgreSQL takes as `ALTER
+/// VIEW`'s; `None` for any other statement. Only for a name known to be a
+/// view's: a table has options of its own.
+pub fn altered_options(sql: &str) -> Option<Result<ViewStatement, Refusal>> {
+    let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let mut c = Cursor::new(sql.trim().trim_end_matches(';').trim_end());
+    if !c.eat_all(&["ALTER", "TABLE"]) {
+        return None;
+    }
+    let if_exists = c.eat_all(&["IF", "EXISTS"]);
+    c.eat("ONLY");
+    let name = c.name()?;
+    if c.eat("RENAME") {
+        return Some(renamed_view_column(&mut c, "ALTER TABLE", name, if_exists));
+    }
+    if c.eat("ALTER") {
+        return Some(view_column_default(&mut c, "ALTER TABLE", name, if_exists));
+    }
+    let sets = c.eat("SET");
+    if !sets && !c.eat("RESET") {
+        return None;
+    }
+    c.skip_ws();
+    if !c.rest().starts_with('(') {
+        return None;
+    }
+    let options = match view_options(&mut c, "ALTER TABLE", !sets) {
+        Ok(options) => options,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    c.skip_ws();
+    if !c.rest().is_empty() {
+        return Some(Err(refusal("0A000", "ALTER TABLE of a view supports one SET or RESET of its options here")));
+    }
+    Some(Ok(ViewStatement::Options { name, if_exists, options }))
 }
 
 fn parse_create(
@@ -384,10 +548,10 @@ fn parse_create(
 ) -> Result<ViewStatement, Refusal> {
     let mut kind = if materialized { ViewKind::Materialized } else { ViewKind::View };
     if temporary {
-        return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported yet"));
+        return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported here"));
     }
-    if recursive {
-        return Err(refusal("0A000", "CREATE RECURSIVE VIEW is not supported; use WITH RECURSIVE in a view's query"));
+    if recursive && materialized {
+        return Err(refusal("42601", "syntax error at or near \"MATERIALIZED\""));
     }
     if materialized && or_replace {
         return Err(refusal("42601", "syntax error at or near \"MATERIALIZED\": OR REPLACE is not allowed here"));
@@ -426,15 +590,21 @@ fn parse_create(
         }
         c.at = close + 1;
     }
+    let mut options = ViewOptions::default();
     if c.eat("WITH") {
-        // `WITH (security_barrier, check_option = …)`: storage options.
-        return Err(refusal("0A000", format!("{} options (WITH (…)) are not supported", kind.noun())));
+        if materialized {
+            return Err(refusal("0A000", format!("{} options (WITH (…)) are not supported", kind.noun())));
+        }
+        options = view_options(&mut c, "CREATE VIEW", false)?;
     }
     if c.eat("USING") || c.eat("TABLESPACE") {
         return Err(refusal("0A000", format!("{} storage clauses are not supported", kind.noun())));
     }
     if !c.eat("AS") {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected AS"));
+    }
+    if recursive && columns.is_none() {
+        return Err(refusal("42601", "syntax error at or near \"AS\""));
     }
     let mut query = c.rest().trim();
     let mut with_data = true;
@@ -446,20 +616,39 @@ fn parse_create(
             query = rest;
         }
     } else {
-        for option in [&["WITH", "CHECK", "OPTION"][..], &["WITH", "LOCAL", "CHECK", "OPTION"], &["WITH", "CASCADED", "CHECK", "OPTION"]] {
-            if strip_trailing_words(query, option).is_some() {
-                return Err(refusal(
-                    "0A000",
-                    "WITH CHECK OPTION is not supported: views here are read-only, so there is nothing for it to check",
-                ));
+        for (words, check) in [
+            (&["WITH", "CHECK", "OPTION"][..], CheckOption::Cascaded),
+            (&["WITH", "CASCADED", "CHECK", "OPTION"], CheckOption::Cascaded),
+            (&["WITH", "LOCAL", "CHECK", "OPTION"], CheckOption::Local),
+        ] {
+            let Some(rest) = strip_trailing_words(query, words) else { continue };
+            query = rest;
+            if options.check.replace(Some(check)).is_some() {
+                return Err(refusal("22023", "parameter \"check_option\" specified more than once"));
             }
+            break;
         }
+    }
+    // `CREATE RECURSIVE VIEW v (a) AS q` is `WITH RECURSIVE v (a) AS (q)
+    // SELECT a FROM v`, under the name the view was written with.
+    let recursive_query;
+    if let Some(columns) = columns.as_ref().filter(|_| recursive) {
+        if options.check.is_some() {
+            return Err(refusal("0A000", "WITH CHECK OPTION not supported on recursive views"));
+        }
+        let list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+        let own = quote_ident(crate::core::rql::temp_views::shown_name(&name).unwrap_or(&name));
+        recursive_query = format!("WITH RECURSIVE {own} ({list}) AS ({query}) SELECT {list} FROM {own}");
+        query = &recursive_query;
     }
     let query = query.trim();
     let head = query.trim_start().as_bytes();
     let starts = |w: &str| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w.as_bytes());
     if query.is_empty() || !(starts("SELECT") || starts("WITH") || starts("VALUES") || starts("TABLE") || starts("(")) {
         return Err(refusal("42601", "syntax error in CREATE VIEW: expected a query after AS"));
+    }
+    if kind == ViewKind::View && starts("SELECT") && super::join::find_keyword(query, "INTO", 0).is_some() {
+        return Err(refusal("0A000", "views must not contain SELECT INTO"));
     }
     // A view whose query has its own `WITH` is not read back here (a
     // derived table holding a `WITH` is not): refused at CREATE rather than
@@ -477,7 +666,22 @@ fn parse_create(
     };
     let query = over_derived.as_deref().unwrap_or(query);
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
-    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every })
+    let (invoker, mut settings) = (options.invoker.unwrap_or(false), ViewSettings::default().with(&options));
+    settings.had_with = over_derived.is_some();
+    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings })
+}
+
+/// The options in parentheses after `WITH`, `SET` or `RESET`.
+fn view_options(c: &mut Cursor<'_>, verb: &str, names_only: bool) -> Result<ViewOptions, Refusal> {
+    c.skip_ws();
+    let open = c.at;
+    let close = (c.rest().starts_with('(')).then(|| crate::core::sql_scan::matching_close(c.text, open)).flatten();
+    let Some(close) = close else {
+        return Err(refusal("42601", format!("syntax error in {verb}: expected the options in parentheses")));
+    };
+    let options = super::view_settings::options(&c.text[open + 1..close], names_only)?;
+    c.at = close + 1;
+    Ok(options)
 }
 
 /// `text` without the trailing whitespace-separated `words`, ignoring case;
@@ -523,9 +727,12 @@ pub(crate) fn run(
         let purpose = recognize_query_purpose(&sql).ok_or_else(|| format!("could not parse: {sql}"))?;
         let response = match tx {
             Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
-            None => tokio::spawn(executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database))
-                .await
-                .map_err(|e| format!("the view catalogue statement did not finish: {e}"))?,
+            None => {
+                let work = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Statement, purpose, database);
+                tokio::spawn(crate::core::statement_clock::as_the_session(work))
+                    .await
+                    .map_err(|e| format!("the view catalogue statement did not finish: {e}"))?
+            }
         };
         if response.first() == Some(&3) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
@@ -538,8 +745,54 @@ fn lines(text: &str) -> Vec<String> {
     text.split('\n').filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
-/// The views `tx` sees whose names are in `names`, or all of them for `None`.
+/// Whether `database` has a view of any kind, a session's temporary one too.
+pub(crate) fn has_any(database: &Database) -> bool {
+    database.has_table(VIEW_TABLE) || database.views.temporary.any()
+}
+
+/// [`load`] of every view, with the temporary ones of every session: what a
+/// change of a relation has to look at. They are shown to nobody by it.
+pub(crate) async fn load_every(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<ViewDef>, String> {
+    let mut all = load(database, None, tx).await?;
+    all.extend(database.views.temporary.all(database, tx));
+    Ok(all)
+}
+
+/// [`load`] of every view the running statement's session is shown: its own
+/// temporary ones besides, under their real names.
+pub(crate) async fn load_listed(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<ViewDef>, String> {
+    let mut all = load(database, None, tx).await?;
+    if database.views.temporary.any()
+        && let Some(own) = crate::core::rql::own_temporaries::all()
+    {
+        let names: Vec<String> = own.iter().map(|(_, real)| real.clone()).collect();
+        all.extend(database.views.temporary.among(database, &names, tx));
+    }
+    Ok(all)
+}
+
+/// The views `tx` sees whose names are in `names`, or all of them for `None`,
+/// which leaves out the temporary ones ([`load_every`], [`load_listed`]).
 pub async fn load(
+    database: &Arc<Database>,
+    names: Option<&[String]>,
+    tx: Option<TxId>,
+) -> Result<Vec<ViewDef>, String> {
+    let temporary = match names {
+        Some(names) => database.views.temporary.among(database, names, tx),
+        None => Vec::new(),
+    };
+    if temporary.is_empty() {
+        return load_kept(database, names, tx).await;
+    }
+    let kept: Vec<String> = names.unwrap_or_default().iter().filter(|n| !temporary.iter().any(|v| v.name == **n)).cloned().collect();
+    let mut found = load_kept(database, Some(&kept), tx).await?;
+    found.extend(temporary);
+    Ok(found)
+}
+
+/// [`load`] of the catalogue table.
+async fn load_kept(
     database: &Arc<Database>,
     names: Option<&[String]>,
     tx: Option<TxId>,
@@ -556,7 +809,7 @@ pub async fn load(
         None => String::new(),
     };
     let sql = format!("SELECT name, kind, definition, columns, deps FROM {VIEW_TABLE}{filter}");
-    let response = run(database, &sql, tx).await?;
+    let response = crate::core::rql::privileges::as_of_now(database, tx, run(database, &sql, tx)).await?;
     if response.first() != Some(&2) {
         return Ok(Vec::new());
     }
@@ -577,13 +830,16 @@ pub async fn load(
             ViewKind::Rollup if rollup.is_none() => ViewKind::View,
             kind => kind,
         };
+        let mut deps = lines(&text(4));
         out.push(ViewDef {
             name: text(0),
             kind,
+            invoker: kind == ViewKind::View && code == INVOKER,
             rollup,
             definition: text(2),
             columns: lines(&text(3)),
-            deps: lines(&text(4)),
+            settings: ViewSettings::taken_from(&mut deps),
+            deps,
         });
     }
     Ok(out)
@@ -635,7 +891,11 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
     if calls.is_empty() {
         return Ok(None);
     }
-    let views = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
+    let own = crate::core::rql::own_temporaries::all();
+    let mut views = load_listed(database, tx).await.map_err(|e| refusal("XX000", e))?;
+    for view in views.iter_mut().filter(|_| own.as_ref().is_some_and(|own| !own.is_empty())) {
+        view.definition = crate::core::rql::own_temporaries::as_written_by(&view.definition, own.as_deref().unwrap_or_default());
+    }
     let literal = |text: &str| format!("'{}'", crate::core::sql_scan::shown_sql(text).replace('\'', "''"));
     let mut out = String::with_capacity(sql.len() + 64);
     let mut copied = 0usize;
@@ -662,6 +922,10 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
             let folded = match bare.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
                 Some(quoted) => database.stored_name_of(&quoted.replace("\"\"", "\"")),
                 None => bare.to_ascii_lowercase(),
+            };
+            let folded = match own.as_ref().and_then(|own| own.iter().find(|(name, _)| *name == folded)) {
+                Some((_, real)) => real.clone(),
+                None => folded,
             };
             match views.iter().find(|v| v.name == folded) {
                 Some(v) => literal(&v.definition),
@@ -690,10 +954,11 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
     Ok(Some(out))
 }
 
-/// Every view `tx` sees whose query names `relation`.
+/// Every view `tx` sees whose query names `relation`, any session's temporary
+/// one too.
 pub async fn dependents(database: &Arc<Database>, relation: &str, tx: Option<TxId>) -> Result<Vec<ViewDef>, String> {
     let lower = relation.to_ascii_lowercase();
-    Ok(load(database, None, tx).await?.into_iter().filter(|v| v.deps.iter().any(|d| *d == lower)).collect())
+    Ok(load_every(database, tx).await?.into_iter().filter(|v| v.deps.iter().any(|d| *d == lower)).collect())
 }
 
 /// Whether `query` names the column `column` of `table`: by its name, by a
@@ -801,11 +1066,13 @@ pub async fn rename_column(
     except: Option<&str>,
     tx: Option<TxId>,
 ) -> Result<Vec<ViewDef>, Refusal> {
-    let all = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
+    let all = load_every(database, tx).await.map_err(|e| refusal("XX000", e))?;
     let shown = |relation: &str| -> Option<Vec<String>> {
         if let Some(view) = all.iter().find(|v| v.name.eq_ignore_ascii_case(relation)) {
-            // (One over a `*` shows what its tables have by now.)
-            return (!view.definition.contains('*')).then(|| view.columns.clone());
+            // (One over a `*` shows what its tables have by now; the one whose
+            // column is renamed is written out with those it was made with.)
+            let ours = tables.iter().any(|t| t.eq_ignore_ascii_case(relation));
+            return (ours || !view.definition.contains('*')).then(|| view.columns.clone());
         }
         let view = database.schema_view(relation)?;
         let mut fields: Vec<_> =
@@ -861,17 +1128,30 @@ pub async fn rename_column(
     Ok(out)
 }
 
+/// Whether `name` is one the engine gives a session's temporary relation: a
+/// view of it is never written to the catalogue table.
+pub(crate) fn is_temporary(name: &str) -> bool {
+    crate::core::rql::temp_views::shown_name(name).is_some()
+}
+
 /// Writes `view` (a new row, or the one under its name replaced).
 pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    if is_temporary(&view.name) {
+        return database.views.temporary.store(database, view, tx);
+    }
     if !database.has_table(VIEW_TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
         // block holds nothing.
-        run(database, VIEW_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, VIEW_TABLE, run(database, VIEW_TABLE_DDL, None).await)?;
     }
     let columns = view.columns.join("\n");
-    let code = view.rollup.as_ref().map_or_else(|| view.kind.code().to_string(), |r| format!("{}{}", view.kind.code(), r.encode()));
-    let deps = view.deps.join("\n");
+    let code = match &view.rollup {
+        Some(r) => format!("{}{}", view.kind.code(), r.encode()),
+        None if view.invoker => INVOKER.to_string(),
+        None => view.kind.code().to_string(),
+    };
+    let deps = view.deps.iter().cloned().chain(view.settings.lines()).collect::<Vec<_>>().join("\n");
     let sql = if replace {
         format!(
             "UPDATE {VIEW_TABLE} SET kind = {}, definition = {}, columns = {}, deps = {} WHERE name = {}",
@@ -898,17 +1178,30 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
 
 /// Deletes the view `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    if is_temporary(name) {
+        return database.views.temporary.remove(database, name, tx);
+    }
     let sql = format!("DELETE FROM {VIEW_TABLE} WHERE name = {}", crate::auth::quote(name));
-    run(database, &sql, tx).await.map(|_| ())
+    run(database, &sql, tx).await?;
+    // Its triggers go with it.
+    if super::triggers::may_have_triggers(database, name).await {
+        super::triggers::remove_table(database, name, tx).await?;
+    }
+    Ok(())
 }
 
 /// Renames the view `from` to `to`, and points every view that names it at
 /// the new name.
 pub async fn rename(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
+    if is_temporary(from) {
+        database.views.temporary.rename(database, from, to, tx)?;
+        return retarget_dependents(database, from, to, tx).await;
+    }
     let sql = format!("UPDATE {VIEW_TABLE} SET name = {} WHERE name = {}", quote(to), quote(from));
     run(database, &sql, tx).await?;
     database.views.note(to);
+    super::triggers::rename_table(database, from, to, tx).await?;
     retarget_dependents(database, from, to, tx).await
 }
 
@@ -1312,7 +1605,7 @@ pub(crate) fn cte_names(sql: &str) -> Vec<String> {
 /// [`expand`] off every statement that names none.
 pub async fn may_name_a_view(database: &Arc<Database>, sql: &str) -> bool {
     if !database.has_table(VIEW_TABLE) {
-        return false;
+        return database.views.temporary.mentioned_in(sql);
     }
     let loaded_at = database.views.loaded_at.load(Ordering::Acquire);
     let now = now_ms();
@@ -1349,7 +1642,7 @@ pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Res
 /// reads them.
 pub fn names_no_view(database: &Database, sql: &str) -> bool {
     if !database.has_table(VIEW_TABLE) {
-        return true;
+        return !database.views.temporary.mentioned_in(sql);
     }
     let loaded_at = database.views.loaded_at.load(Ordering::Acquire);
     loaded_at != 0 && now_ms().saturating_sub(loaded_at) < RELOAD_AFTER_MS && !database.views.mentioned_in(sql)
@@ -1359,11 +1652,11 @@ pub fn names_no_view(database: &Database, sql: &str) -> bool {
 /// without reading the catalogue: for the native protocol, which cannot
 /// read one yet.
 pub fn names_a_known_view(database: &Database, sql: &str) -> bool {
-    database.has_table(VIEW_TABLE)
+    has_any(database)
         && database.views.mentioned_in(sql)
         && crate::core::rql::lock_set::relation_references(sql)
             .iter()
-            .any(|r| database.views.names.contains_key(&r.name))
+            .any(|r| database.views.contains(&r.name))
 }
 
 /// What expansion was allowed to leave as a write: `REFRESH` filling its
@@ -1372,6 +1665,200 @@ pub fn names_a_known_view(database: &Database, sql: &str) -> bool {
 pub struct ExpandOptions<'a> {
     /// The materialized view a `REFRESH` is writing.
     pub writing_materialized: Option<&'a str>,
+    /// Where to mark the tables with row-level security that the views read
+    /// (`rql::view_marks`): for a text that is held to its policies next.
+    pub marks: Option<&'a crate::core::rql::view_marks::Marks>,
+    /// Who `current_user` is in that text, if not the statement's role.
+    pub user: Option<&'a crate::core::rql::view_marks::Who>,
+    /// The statement's role, where the text is the statement's own
+    /// ([`Reads::bare_for`]).
+    pub bare_for: Option<&'a crate::core::rql::view_marks::Who>,
+    /// Who a view that is read as its reader is read as, where the text
+    /// around it is read as somebody else.
+    pub invokers: Option<&'a crate::core::rql::view_marks::Who>,
+}
+
+/// Whose policies hold what a query reads ([`with_marks`]).
+pub(crate) struct Reads<'a> {
+    pub owner: &'a crate::core::rql::view_marks::Who,
+    /// `view_marks::Read::user`.
+    pub user: Option<&'a crate::core::rql::view_marks::Who>,
+    /// The statement's role, for a query put into its own text: a table
+    /// whose policies hold neither it nor the owner is left as it is.
+    pub bare_for: Option<&'a crate::core::rql::view_marks::Who>,
+    /// What reads it, for a message.
+    pub by: &'a str,
+}
+
+/// `query`, the one of `view`, with a mark on each table in it that has
+/// row-level security: whose policies hold what is read there. A view
+/// `WITH (security_invoker = true)` reads as its reader does and has none.
+///
+/// Boxed: the executor comes to this module again (see [`run`]).
+pub(crate) fn marked<'a>(
+    database: &'a Arc<Database>,
+    view: &'a ViewDef,
+    query: String,
+    marks: &'a crate::core::rql::view_marks::Marks,
+    options: ExpandOptions<'a>,
+    tx: Option<TxId>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>> {
+    use crate::core::rql::{policies, privileges, view_marks};
+    Box::pin(async move {
+        let by = format!("view {}", view.name);
+        if let Some(reader) = options.invokers.filter(|_| view.invoker) {
+            let reads = Reads { owner: reader, user: options.user, bare_for: None, by: &by };
+            return with_marks(database, query, &reads, marks, tx).await;
+        }
+        if view.invoker || !privileges::has_any(database) {
+            return Ok(query);
+        }
+        let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+        if !rows.iter().any(|r| r.privilege == policies::RLS) {
+            return Ok(query);
+        }
+        // One with no owner is read by superusers alone.
+        let Some(owner) = privileges::owner_of(&rows, &view.name) else { return Ok(query) };
+        let superuser = crate::auth::is_superuser(database, owner, tx).await;
+        let owner = view_marks::Who { role: owner.to_string(), superuser };
+        let reads = Reads { owner: &owner, user: options.user, bare_for: options.bare_for, by: &by };
+        with_marks(database, query, &reads, marks, tx).await
+    })
+}
+
+/// `query` with a mark, as `reads` says, on each table in it that has
+/// row-level security and no mark yet.
+pub(crate) async fn with_marks(
+    database: &Arc<Database>,
+    query: String,
+    reads: &Reads<'_>,
+    marks: &crate::core::rql::view_marks::Marks,
+    tx: Option<TxId>,
+) -> Result<String, Refusal> {
+    use crate::core::rql::lock_set::{Tok, column_key, cte_at, cte_items, is_kw, relation_references, reserved, tokens_spanned};
+    use crate::core::rql::{policies, privileges, view_marks};
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| privileges::unreadable("privilege", &e.to_string()))?;
+    if !rows.iter().any(|r| r.privilege == policies::RLS) {
+        return Ok(query);
+    }
+    let query = crate::core::sql_scan::spaced_identifiers(&query).unwrap_or(query);
+    let names: Vec<String> = relation_references(&query).into_iter().map(|r| r.name).collect();
+    let governed = policies::governed_among(database, &rows, &names, tx).await.map_err(|e| refusal("XX000", e))?;
+    let held = match reads.bare_for {
+        Some(reader) => policies::held_among(database, &rows, governed, &[reader, reads.owner], tx).await.map_err(|e| refusal("XX000", e))?,
+        None => governed,
+    };
+    if held.is_empty() {
+        return Ok(query);
+    }
+    // A `tableoid` is read of the table here: a derived one has none.
+    let (query, brings) = match Box::pin(crate::pgwire::with_tableoids(database, &query, tx)).await? {
+        Some((text, brings)) => (text, brings),
+        None => (query, false),
+    };
+    let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    {
+        let references = relation_references(&query);
+        let (toks, spans) = tokens_spanned(&query);
+        let items = cte_items(&toks);
+        let alias_at = |next: usize| if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+        for r in references.iter().filter(|r| held.contains(&r.name)) {
+            let Ok(at) = spans.binary_search_by_key(&r.span.start, |s| s.start) else {
+                let message = format!("table {} with row-level security is read by {} in a way that cannot be held to its policies", r.name, reads.by);
+                return Err(refusal("0A000", message));
+            };
+            if spans[at] == r.span && cte_at(&items, &r.name, at).is_some() {
+                continue;
+            }
+            let next = spans.partition_point(|s| s.start < r.span.end);
+            if let Some(Tok::Word { text, quoted }) = toks.get(alias_at(next))
+                && view_marks::read_of(database, &column_key(text, *quoted)).is_some()
+            {
+                continue;
+            }
+            let only = |i: usize| toks.get(i).is_some_and(|t| is_kw(t, "ONLY"));
+            // `ONLY t`, and `ONLY (t)`, whose alias stands after the `)`.
+            let (span, table, aliased) = if at > 1
+                && toks[at - 1] == Tok::Punct('(')
+                && only(at - 2)
+                && toks.get(next) == Some(&Tok::Punct(')'))
+            {
+                let aliased = match toks.get(next + 1) {
+                    Some(t @ Tok::Word { quoted, .. }) => *quoted || is_kw(t, "AS") || !reserved(t),
+                    _ => false,
+                };
+                (spans[at - 2].start..spans[next].end, format!("ONLY {}", &query[r.span.clone()]), aliased)
+            } else if at > 0 && only(at - 1) {
+                (spans[at - 1].start..r.span.end, query[spans[at - 1].start..r.span.end].to_string(), r.aliased)
+            } else {
+                (r.span.clone(), query[r.span.clone()].to_string(), r.aliased)
+            };
+            let mark = marks.of(view_marks::Read { relation: r.name.clone(), owner: reads.owner.clone(), user: reads.user.cloned(), locks: false });
+            let columns = match brings && database.declared_partitions.contains(&r.name) {
+                true => format!("*, {}", crate::pgwire::TABLEOID_COLUMNS.join(", ")),
+                false => "*".to_string(),
+            };
+            let read = format!("(SELECT {columns} FROM {table} AS {mark})");
+            replaced.push((span, if aliased { read } else { format!("{read} AS {}", quote_ident(&r.name)) }));
+        }
+    }
+    Ok(if replaced.is_empty() { query } else { crate::core::sql_scan::put_in(&query, replaced) })
+}
+
+/// A view's stored `query` as this session reads it.
+pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<String, Refusal> {
+    // It is kept as it was written, and read as a statement is: a view that it
+    // names with a capital was no view.
+    let query: &str = &crate::core::sql_scan::fold_unquoted_identifiers(query);
+    // `t COLLATE rdb_ci`, as a statement's own (`rql::collation_given`).
+    let given = crate::core::rql::collation_given::given_in_a_query(query).map_err(|e| refusal("0A000", e))?;
+    let query = given.as_deref().unwrap_or(query);
+    // A view made before 1.2.10 may keep an aggregate of its outer query as
+    // it was written (`rql::outer_aggregates`).
+    let of_groups = crate::core::rql::outer_aggregates::rewrite_in(database, query, &|_| None)?;
+    let query = of_groups.as_deref().unwrap_or(query);
+    let ordered = Box::pin(crate::core::rql::user_types::run_view(database, query, tx)).await?;
+    let query = ordered.unwrap_or_else(|| query.to_string());
+    // A constant kept without an offset is one of a view a UTC session made.
+    if crate::core::session_zone::current().is_utc() {
+        return Ok(query);
+    }
+    Box::pin(constants_with_offsets(database, &query, true, tx)).await.map_err(|e| refusal("XX000", e))
+}
+
+/// `sql` with another name for each of its `WITH` items that has the name of
+/// a table a view it reads reads, at any depth: for a text the views are
+/// written into other than by [`expand`]. `None` when no item has.
+pub(crate) async fn items_apart(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+    use crate::core::rql::call_scope::{Text, without_hiding};
+    if cte_names(sql).is_empty() {
+        return Ok(None);
+    }
+    let mut text = sql.to_string();
+    let mut changed = false;
+    'again: loop {
+        for r in crate::core::rql::lock_set::relation_references(&text) {
+            let mut read = vec![r.name.clone()];
+            let mut at = 0;
+            while at < read.len() {
+                let view = if database.views.contains(&read[at]) { lookup(database, &read[at], tx).await? } else { None };
+                at += 1;
+                let Some(view) = view.filter(|v| v.kind == ViewKind::View) else { continue };
+                let renamed = without_hiding(&Text::new(&text), r.span.start, &view.definition);
+                if let Some(renamed) = renamed {
+                    text = renamed;
+                    changed = true;
+                    continue 'again;
+                }
+                for name in Text::new(&view.definition).relations() {
+                    if !read.contains(&name) {
+                        read.push(name);
+                    }
+                }
+            }
+        }
+        return Ok(changed.then_some(text));
+    }
 }
 
 /// `sql` with every view it reads written as the derived table it stands for,
@@ -1393,16 +1880,29 @@ pub async fn expand(
     // A view that reads another twice, read twice by the next …: a short text
     // doubles at each level. What the views hold themselves is theirs.
     let mut most = crate::core::stack_limit::most_text(sql.len());
-    for _ in 0..MAX_DEPTH {
+    let mut depth = 0;
+    let mut looped = String::new();
+    'pass: while depth < MAX_DEPTH {
         let ctes = cte_names(&text);
         let refs: Vec<RelationRef> = crate::core::rql::lock_set::relation_references(&text)
             .into_iter()
             .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
-            .filter(|r| database.views.names.contains_key(&r.name))
+            .filter(|r| database.views.contains(&r.name))
             .collect();
         if refs.is_empty() {
+            if !changed {
+                return Ok(None);
+            }
+            // The statement's own names, now that the views' columns are known.
+            let columns = |name: &str| cache.get(name).and_then(|v| v.as_ref()).map(|v| v.columns.clone());
+            if let Some(message) = crate::core::rql::exact_names::refused(database, sql, &|_| None, &columns) {
+                return Err(refusal("42703", message));
+            }
             // A view's query may hold a `WITH` in a derived table.
-            return Ok(changed.then(|| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text)));
+            let text = crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text);
+            // And two columns whose names differ only by case.
+            let marked = crate::core::rql::case_marks::rewrite_in(database, &text).map_err(|e| refusal("0A000", e))?;
+            return Ok(Some(marked.unwrap_or(text)));
         }
         // Each once, however often it is named: what it adds to `most` below
         // grew with the text that is held to it.
@@ -1419,6 +1919,7 @@ pub async fn expand(
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut written = text.len();
+        let names = (!ctes.is_empty()).then(|| crate::core::rql::call_scope::Text::new(&text));
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -1434,6 +1935,11 @@ pub async fn expand(
                     return Err(refusal("42809", format!("cannot change materialized view \"{}\"", view.name)));
                 }
                 ViewKind::View | ViewKind::Rollup => {
+                    // One replaced by a query that reads it.
+                    if view.deps.iter().any(|dep| *dep == view.name.to_ascii_lowercase()) {
+                        return Err(recursion(&view.name));
+                    }
+                    looped = view.name.clone();
                     if writes {
                         // PostgreSQL's words for a view it cannot write
                         // through (55000), by the verb.
@@ -1460,17 +1966,19 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    let ordered = Box::pin(crate::core::rql::user_types::order_view(database, query, tx)).await?;
-                    let query = ordered.as_ref().unwrap_or(query);
-                    // A constant kept without an offset is one of a view a
-                    // UTC session made.
-                    let said = if crate::core::session_zone::current().is_utc() {
-                        None
-                    } else {
-                        let read = Box::pin(constants_with_offsets(database, query, true, tx)).await;
-                        Some(read.map_err(|e| refusal("XX000", e))?)
+                    let query = as_read(database, query, tx).await?;
+                    // A `WITH` item of the statement is not the table of its
+                    // name that the view reads: the item gets another name.
+                    if let Some(names) = &names
+                        && let Some(renamed) = crate::core::rql::call_scope::without_hiding(names, r.span.start, &query)
+                    {
+                        text = renamed;
+                        continue 'pass;
+                    }
+                    let query = match options.marks {
+                        Some(marks) => marked(database, view, query, marks, options, tx).await?,
+                        None => query,
                     };
-                    let query = said.as_ref().unwrap_or(query);
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {
@@ -1487,8 +1995,14 @@ pub async fn expand(
         }
         text = crate::core::sql_scan::put_in(&text, replaced);
         changed = true;
+        depth += 1;
     }
-    Err(refusal("42P17", "infinite recursion detected in the views this statement reads"))
+    Err(recursion(&looped))
+}
+
+/// PostgreSQL's refusal of a view that reads itself, told when it is read.
+fn recursion(view: &str) -> Refusal {
+    refusal("42P17", format!("infinite recursion detected in rules for relation \"{}\"", crate::core::sql_scan::shown_spaces(view)))
 }
 
 /// The views among `names`, as `tx` sees them, by name.
@@ -1497,7 +2011,7 @@ pub async fn views_among(
     names: &[String],
     tx: Option<TxId>,
 ) -> Result<Vec<ViewDef>, String> {
-    if !database.has_table(VIEW_TABLE) {
+    if !has_any(database) {
         return Ok(Vec::new());
     }
     load(database, Some(names), tx).await
@@ -1673,6 +2187,8 @@ mod tests {
                 if_not_exists: false,
                 with_data: true,
                 every: None,
+                invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -1686,6 +2202,8 @@ mod tests {
                 if_not_exists: true,
                 with_data: false,
                 every: None,
+                invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -1699,6 +2217,8 @@ mod tests {
                 if_not_exists: false,
                 with_data: true,
                 every: None,
+                invoker: false,
+                settings: ViewSettings::default(),
             }
         );
         assert_eq!(
@@ -1713,9 +2233,37 @@ mod tests {
             create("ALTER VIEW v RENAME TO w"),
             ViewStatement::Rename { from: "v".into(), to: "w".into(), kind: ViewKind::View, if_exists: false }
         );
+        for sql in ["ALTER VIEW v RENAME COLUMN a TO \"B c\"", "alter view v rename a to \"B c\";"] {
+            let Some(Ok(ViewStatement::RenameColumn { view, from, if_exists: false, .. })) = parse_view_statement(sql) else {
+                panic!("{sql}");
+            };
+            assert_eq!((view.as_str(), from.as_str()), ("v", "a"));
+        }
+        assert_eq!(parse_view_statement("ALTER VIEW v RENAME COLUMN a").unwrap().unwrap_err().0, "42601");
+        let columns = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let once = with_columns_named("SELECT a, 1 AS b FROM t", &columns(&["a", "b"]), &columns(&["a", "c"]));
+        assert_eq!(once, "SELECT __v.\"a\" AS \"a\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v");
+        assert_eq!(
+            with_columns_named(&once, &columns(&["a", "c"]), &columns(&["d", "c"])),
+            "SELECT __v.\"a\" AS \"d\", __v.\"b\" AS \"c\" FROM (SELECT a, 1 AS b FROM t) AS __v"
+        );
         assert!(parse_view_statement("CREATE TABLE t (a INT)").is_none());
         assert!(parse_view_statement("DROP TABLE v").is_none());
-        assert!(parse_view_statement("CREATE VIEW v AS SELECT 1 WITH CHECK OPTION").unwrap().is_err());
+        for (sql, check) in [
+            ("CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION", CheckOption::Cascaded),
+            ("CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION", CheckOption::Local),
+            ("CREATE VIEW v WITH (check_option = local) AS SELECT a FROM t", CheckOption::Local),
+        ] {
+            let ViewStatement::Create { query, settings, .. } = create(sql) else { panic!("{sql}") };
+            assert_eq!((query.as_str(), settings.check), ("SELECT a FROM t", Some(check)), "{sql}");
+        }
+        let twice = "CREATE VIEW v WITH (check_option = local) AS SELECT a FROM t WITH CHECK OPTION";
+        assert_eq!(parse_view_statement(twice).unwrap().unwrap_err().0, "22023");
+        assert_eq!(
+            create("ALTER VIEW v ALTER COLUMN a SET DEFAULT f(1, 2)"),
+            ViewStatement::ColumnDefault { view: "v".into(), column: "a".into(), value: Some("f(1, 2)".into()), if_exists: false }
+        );
+        assert_eq!(parse_view_statement("ALTER VIEW v ALTER a TYPE text").unwrap().unwrap_err().0, "42809");
         assert!(parse_view_statement("CREATE TEMP VIEW v AS SELECT 1").unwrap().is_err());
         assert!(parse_view_statement("CREATE VIEW v").unwrap().is_err());
     }
@@ -1733,6 +2281,19 @@ mod tests {
         assert_eq!(table_ddl("ALTER TABLE t RENAME TO u"), Some(TableDdl::Alter { name: "t".into(), rename_to: Some("u".into()) }));
         assert_eq!(table_ddl("ALTER TABLE t RENAME COLUMN a TO b"), Some(TableDdl::Alter { name: "t".into(), rename_to: None }));
         assert_eq!(table_ddl("CREATE INDEX i ON t (a)"), None);
+    }
+
+    /// A name without quotes is folded, one in quotes is kept.
+    #[test]
+    fn unquoted_names_are_folded() {
+        assert_eq!(table_ddl("CREATE TABLE Public.Orders (Id INT)"), Some(TableDdl::Create { name: "orders".into(), if_not_exists: false }));
+        assert_eq!(
+            table_ddl("ALTER TABLE \"Orders\" RENAME TO Orders2"),
+            Some(TableDdl::Alter { name: "Orders".into(), rename_to: Some("orders2".into()) })
+        );
+        let ViewStatement::Create { name, columns, .. } = create("CREATE VIEW Mv (Aa, \"Bb\") AS SELECT 1, 2") else { panic!() };
+        assert_eq!((name.as_str(), columns), ("mv", Some(vec!["aa".to_string(), "Bb".to_string()])));
+        assert_eq!(create("DROP VIEW Mv, \"Mv\""), create("DROP VIEW mv, \"Mv\""));
     }
 
     #[test]

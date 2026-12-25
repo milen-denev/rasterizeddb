@@ -19,7 +19,8 @@ use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
-use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
+use super::policy_paths::Unheld;
+use super::trigger_exec::wire_onward_as_caller;
 use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_len, read_message_body, send_command_complete,
@@ -31,6 +32,8 @@ use crate::core::large_memory::{Growth, LARGE};
 
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 mod bulk;
+mod place;
+mod sent;
 
 /// A COPY's data format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,14 +55,48 @@ pub(crate) struct Copy {
     pub delimiter: u8,
     pub null: String,
     pub header: bool,
+    /// `HEADER MATCH`: the first line names the columns, in their order.
+    pub header_match: bool,
     pub quote: u8,
     pub escape: u8,
     /// Columns `FORCE_QUOTE` names (`*` is every column).
     pub force_quote: Vec<String>,
     pub force_quote_all: bool,
+    /// Columns `FORCE_NULL` and `FORCE_NOT_NULL` name (`*` is every column).
+    pub force_null: Vec<String>,
+    pub force_not_null: Vec<String>,
+    /// Both for each column the copy fills: [`Copy::placed`].
+    pub forced: Vec<(bool, bool)>,
     /// `(FORMAT crdb)`: the table as one column file (docs/crdb-files.md),
     /// not as rows, and what else was asked of it.
     pub crdb: Option<CrdbOptions>,
+}
+
+impl Copy {
+    /// This copy with its `FORCE_NULL` and `FORCE_NOT_NULL` by the positions
+    /// of `columns`, those it fills in `table`.
+    fn placed(&self, database: &Arc<Database>, table: &str, columns: &[(String, i64)]) -> Result<Copy, Refusal> {
+        for (option, names) in [("FORCE_QUOTE", &self.force_quote), ("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)] {
+            if let Some(twice) = named_twice(names) {
+                return Err(refuse("42701", format!("column \"{twice}\" specified more than once")));
+            }
+            for name in names.iter().filter(|n| *n != "*") {
+                if !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)) {
+                    if database.has_table(table) {
+                        target_columns(database, table, std::slice::from_ref(name))?;
+                    }
+                    return Err(refuse("42P10", format!("{option} column \"{name}\" not referenced by COPY")));
+                }
+            }
+        }
+        let holds = |names: &[String], column: &str| names.iter().any(|n| n == "*" || n.eq_ignore_ascii_case(column));
+        let forced = columns.iter().map(|(c, _)| (holds(&self.force_null, c), holds(&self.force_not_null, c))).collect();
+        Ok(Copy { forced, ..self.clone() })
+    }
+
+    fn forces_nulls(&self) -> bool {
+        !(self.force_null.is_empty() && self.force_not_null.is_empty())
+    }
 }
 
 /// The options of `COPY … (FORMAT crdb)`: those of `EXPORT CRDB` for `TO`,
@@ -211,10 +248,14 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         delimiter: b'\t',
         null: "\\N".to_string(),
         header: false,
+        header_match: false,
         quote: b'"',
         escape: b'"',
         force_quote: Vec::new(),
         force_quote_all: false,
+        force_null: Vec::new(),
+        force_not_null: Vec::new(),
+        forced: Vec::new(),
         crdb: None,
     };
     let mut escape = None;
@@ -275,7 +316,8 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     if is(toks.get(i), "WITH") {
         i += 1;
     }
-    let mut format_set = false;
+    // The options given so far: each is taken once.
+    let mut given: Vec<String> = Vec::new();
     let mut null_set = false;
     let mut delimiter_set = false;
     // The options that only `FORMAT crdb` has, each with its value as it is
@@ -316,10 +358,13 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             if option != "FORMAT" && not_crdb.is_none() {
                 not_crdb = Some(option.to_ascii_lowercase());
             }
+            once(&mut given, &option)?;
             let first = value.first();
+            if first.is_none() && matches!(option.as_str(), "FORMAT" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "ENCODING" | "DEFAULT" | "ON_ERROR" | "REJECT_LIMIT") {
+                return Err(refuse("42601", format!("{} requires a parameter", option.to_ascii_lowercase())));
+            }
             match option.as_str() {
                 "FORMAT" => {
-                    format_set = true;
                     copy.format = match string_value(first)?.to_ascii_lowercase().as_str() {
                         "text" => Format::Text,
                         "csv" => Format::Csv,
@@ -337,17 +382,18 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     };
                 }
                 "HEADER" => {
-                    copy.header = match first.map(|v| v.trim_matches('\'').to_ascii_lowercase()) {
+                    let asked = first.map(|v| v.trim_matches('\'').to_ascii_lowercase());
+                    copy.header_match = asked.as_deref() == Some("match");
+                    if copy.header_match && !copy.from {
+                        return Err(refuse("0A000", "cannot use \"match\" with HEADER in COPY TO"));
+                    }
+                    copy.header = copy.header_match || match first.map(|v| v.trim_matches('\'').to_ascii_lowercase()) {
                         None => true,
                         Some(v) => match v.as_str() {
                             "true" | "on" | "1" => true,
                             "false" | "off" | "0" => false,
-                            _ => {
-                                return Err(refuse(
-                                    "0A000",
-                                    "COPY HEADER MATCH is not supported here",
-                                ));
-                            }
+                            "match" => true,
+                            _ => return Err(refuse("42601", "header requires a Boolean value or \"match\"")),
                         },
                     };
                 }
@@ -365,7 +411,10 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     let encoding = string_value(first)?
                         .to_ascii_uppercase()
                         .replace(['-', '_'], "");
-                    if encoding != "UTF8" {
+                    if !ENCODINGS.contains(&encoding.as_str()) {
+                        return Err(refuse("22023", "argument to option \"encoding\" must be a valid encoding name"));
+                    }
+                    if !matches!(encoding.as_str(), "UTF8" | "UNICODE") {
                         return Err(refuse(
                             "0A000",
                             "COPY ENCODING other than UTF8 is not supported here",
@@ -373,6 +422,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     }
                 }
                 "FORCE_QUOTE" => {
+                    if !matches!(first.map(String::as_str), Some("(" | "*")) {
+                        return Err(refuse("22023", "argument to option \"force_quote\" must be a list of column names"));
+                    }
                     if value.iter().any(|v| v == "*") {
                         copy.force_quote_all = true;
                     } else {
@@ -383,7 +435,19 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                             .collect();
                     }
                 }
-                "FORCE_NOT_NULL" | "FORCE_NULL" | "FREEZE" => {}
+                "FORCE_NOT_NULL" | "FORCE_NULL" => {
+                    if !matches!(first.map(String::as_str), Some("(" | "*")) {
+                        return Err(refuse("22023", format!("argument to option \"{}\" must be a list of column names", option.to_ascii_lowercase())));
+                    }
+                    let names = value.iter().filter(|v| !matches!(v.as_str(), "(" | ")" | ",")).map(|v| name_of(v)).collect();
+                    match option == "FORCE_NULL" {
+                        true => copy.force_null = names,
+                        false => copy.force_not_null = names,
+                    }
+                }
+                "FREEZE" => copy_freeze(copy.from, first)?,
+                // One row that does not read stops the copy, as asked.
+                "ON_ERROR" | "REJECT_LIMIT" | "LOG_VERBOSITY" | "DEFAULT" => unheld_option(copy.from, &option, &string_value(first).unwrap_or_default())?,
                 other => {
                     return Err(refuse(
                         "42601",
@@ -399,12 +463,16 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             let word = toks[i].to_ascii_uppercase();
             i += 1;
             match word.as_str() {
+                "BINARY" | "CSV" => once(&mut given, "FORMAT")?,
+                "HEADER" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "FREEZE" => once(&mut given, &word)?,
+                _ => {}
+            }
+            match word.as_str() {
+                "FREEZE" => copy_freeze(copy.from, None)?,
                 "BINARY" => {
-                    format_set = true;
                     copy.format = Format::Binary;
                 }
                 "CSV" => {
-                    format_set = true;
                     copy.format = Format::Csv;
                 }
                 "HEADER" => copy.header = true,
@@ -428,26 +496,34 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                     }
                 }
                 "FORCE" => {
-                    // `FORCE QUOTE cols` / `FORCE NOT NULL cols`.
-                    let quote = is(toks.get(i), "QUOTE");
-                    while i < toks.len()
-                        && !matches!(
-                            toks[i].to_ascii_uppercase().as_str(),
-                            "CSV" | "HEADER" | "DELIMITER" | "NULL" | "QUOTE" | "ESCAPE" | "BINARY"
-                        )
-                        || is(toks.get(i), "QUOTE")
-                        || is(toks.get(i), "NOT")
-                    {
-                        if quote && toks[i] == "*" {
-                            copy.force_quote_all = true;
-                        }
+                    // `FORCE QUOTE cols`, `FORCE NOT NULL cols`, `FORCE NULL cols`.
+                    let not = is(toks.get(i), "NOT");
+                    i += usize::from(not);
+                    let quote = !not && is(toks.get(i), "QUOTE");
+                    if !quote && !is(toks.get(i), "NULL") {
+                        return Err(refuse("42601", format!("syntax error at or near \"{}\"", toks.get(i).map_or("FORCE", String::as_str))));
+                    }
+                    i += 1;
+                    let mut names = Vec::new();
+                    while let Some(name) = toks.get(i) {
+                        names.push(name_of(name));
                         i += 1;
-                        if i >= toks.len() {
+                        if toks.get(i).map(String::as_str) != Some(",") {
                             break;
                         }
+                        i += 1;
+                    }
+                    once(&mut given, if quote { "FORCE_QUOTE" } else if not { "FORCE_NOT_NULL" } else { "FORCE_NULL" })?;
+                    match (quote, not) {
+                        (true, _) => {
+                            copy.force_quote_all = names.iter().any(|n| n == "*");
+                            copy.force_quote = if copy.force_quote_all { Vec::new() } else { names };
+                        }
+                        (_, true) => copy.force_not_null = names,
+                        _ => copy.force_null = names,
                     }
                 }
-                "WHERE" => return Err(refuse("0A000", "COPY FROM … WHERE is not supported here")),
+                "WHERE" => return Err(where_refused(copy.from)),
                 _ => {
                     return Err(refuse(
                         "42601",
@@ -459,14 +535,13 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     }
     if i < toks.len() && toks[i] != ";" {
         if is(toks.get(i), "WHERE") {
-            return Err(refuse("0A000", "COPY FROM … WHERE is not supported here"));
+            return Err(where_refused(copy.from));
         }
         return Err(refuse(
             "42601",
             format!("syntax error at or near \"{}\"", toks[i]),
         ));
     }
-    let _ = format_set;
     // As PostgreSQL: the quote itself, whichever it is, where none is given.
     copy.escape = escape.unwrap_or(copy.quote);
     if let Some(options) = &mut copy.crdb {
@@ -496,13 +571,121 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
             copy.null = String::new();
         }
     }
-    if copy.format == Format::Binary && (delimiter_set || null_set || copy.header) {
-        return Err(refuse(
-            "42601",
-            "cannot specify DELIMITER, NULL or HEADER in BINARY mode",
-        ));
+    if copy.format == Format::Binary {
+        if let Some(option) = ["DELIMITER", "NULL", "HEADER"].into_iter().find(|o| given.iter().any(|g| g == o) && (*o != "HEADER" || copy.header)) {
+            let code = if option == "HEADER" { "0A000" } else { "42601" };
+            return Err(refuse(code, format!("cannot specify {option} in BINARY mode")));
+        }
+    } else {
+        separators_apart(&copy)?;
+    }
+    if copy.format != Format::Csv
+        && let Some(option) = ["QUOTE", "ESCAPE"].into_iter().find(|o| given.iter().any(|g| g == o))
+    {
+        return Err(refuse("0A000", format!("COPY {option} requires CSV mode")));
+    }
+    if copy.force_quote_all || !copy.force_quote.is_empty() {
+        if copy.format != Format::Csv {
+            return Err(refuse("0A000", "COPY FORCE_QUOTE requires CSV mode"));
+        }
+        if copy.from {
+            return Err(refuse("0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM"));
+        }
+    }
+    for (option, names) in [("FORCE_NOT_NULL", &copy.force_not_null), ("FORCE_NULL", &copy.force_null)] {
+        if names.is_empty() {
+            continue;
+        }
+        if copy.format != Format::Csv {
+            return Err(refuse("0A000", format!("COPY {option} requires CSV mode")));
+        }
+        if !copy.from {
+            return Err(refuse("22023", format!("COPY {option} cannot be used with COPY TO")));
+        }
     }
     Ok(copy)
+}
+
+/// The encodings PostgreSQL knows, as [`parse`] folds a name.
+const ENCODINGS: &[&str] = &[
+    "UTF8", "UNICODE", "SQLASCII", "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10",
+    "ISO88591", "ISO88592", "ISO88593", "ISO88594", "ISO88595", "ISO88596", "ISO88597", "ISO88598", "ISO88599", "ISO885910", "ISO885913",
+    "ISO885914", "ISO885915", "ISO885916", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1252", "WIN1253", "WIN1254", "WIN1255", "WIN1256",
+    "WIN1257", "WIN1258", "WIN", "ALT", "ABC", "TCVN", "TCVN5712", "VSCII", "KOI8", "KOI8R", "KOI8U", "EUCJP", "EUCCN", "EUCKR", "EUCTW",
+    "EUCJIS2004", "SJIS", "SHIFTJIS", "MSKANJI", "WIN932", "WINDOWS932", "SHIFTJIS2004", "BIG5", "WIN950", "WINDOWS950", "GBK", "WIN936",
+    "WINDOWS936", "UHC", "WIN949", "WINDOWS949", "GB18030", "JOHAB", "MULEINTERNAL", "WINDOWS866", "WINDOWS874", "WINDOWS1250", "WINDOWS1251",
+    "WINDOWS1252", "WINDOWS1253", "WINDOWS1254", "WINDOWS1255", "WINDOWS1256", "WINDOWS1257", "WINDOWS1258",
+];
+
+/// Notes that `option` is given; a second one is refused, as neither is said
+/// to be the one meant.
+fn once(given: &mut Vec<String>, option: &str) -> Result<(), Refusal> {
+    if given.iter().any(|g| g == option) {
+        return Err(refuse("42601", "conflicting or redundant options"));
+    }
+    given.push(option.to_string());
+    Ok(())
+}
+
+fn where_refused(from: bool) -> Refusal {
+    match from {
+        true => refuse("0A000", "COPY FROM … WHERE is not supported here"),
+        false => refuse("42601", "WHERE clause not allowed with COPY TO"),
+    }
+}
+
+/// `FREEZE` changes nothing that is read here; one of a COPY TO is none.
+fn copy_freeze(from: bool, value: Option<&String>) -> Result<(), Refusal> {
+    let on = match value.map(|v| v.trim_matches('\'').to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "on" | "1") => true,
+        Some("false" | "off" | "0") => false,
+        _ => return Err(refuse("42601", "freeze requires a Boolean value")),
+    };
+    if on && !from {
+        return Err(refuse("22023", "COPY FREEZE cannot be used with COPY TO"));
+    }
+    Ok(())
+}
+
+/// The options of PostgreSQL that no copy here follows: taken where they ask
+/// for what is done anyway.
+fn unheld_option(from: bool, option: &str, value: &str) -> Result<(), Refusal> {
+    let value = value.to_ascii_lowercase();
+    match (option, value.as_str()) {
+        ("LOG_VERBOSITY", "default" | "verbose" | "silent") => Ok(()),
+        ("LOG_VERBOSITY", _) => Err(refuse("22023", format!("COPY LOG_VERBOSITY \"{value}\" not recognized"))),
+        ("DEFAULT", _) if !from => Err(refuse("0A000", "COPY DEFAULT cannot be used with COPY TO")),
+        ("ON_ERROR", _) if !from => Err(refuse("22023", "COPY ON_ERROR cannot be used with COPY TO")),
+        ("ON_ERROR", "stop") => Ok(()),
+        ("ON_ERROR", "ignore") | ("DEFAULT", _) => Err(refuse("0A000", format!("COPY FROM with {option} is not supported here"))),
+        ("ON_ERROR", _) => Err(refuse("22023", format!("COPY ON_ERROR \"{value}\" not recognized"))),
+        _ => Err(refuse("22023", format!("COPY {option} requires ON_ERROR to be set to IGNORE"))),
+    }
+}
+
+/// A delimiter, a quote and a NULL that could be taken for each other, or for
+/// the data, are refused: what was written so could not be read back.
+fn separators_apart(copy: &Copy) -> Result<(), Refusal> {
+    let delimiter = copy.delimiter as char;
+    if matches!(copy.delimiter, b'\n' | b'\r') {
+        return Err(refuse("22023", "COPY delimiter cannot be newline or carriage return"));
+    }
+    if copy.null.contains(['\n', '\r']) {
+        return Err(refuse("22023", "COPY null representation cannot use newline or carriage return"));
+    }
+    if copy.format == Format::Text && "\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(delimiter) {
+        return Err(refuse("22023", format!("COPY delimiter cannot be \"{delimiter}\"")));
+    }
+    if copy.format == Format::Csv && copy.delimiter == copy.quote {
+        return Err(refuse("22023", "COPY delimiter and quote must be different"));
+    }
+    if copy.null.contains(delimiter) {
+        return Err(refuse("22023", "COPY delimiter character must not appear in the NULL specification"));
+    }
+    if copy.format == Format::Csv && copy.null.contains(copy.quote as char) {
+        return Err(refuse("22023", "CSV quote character must not appear in the NULL specification"));
+    }
+    Ok(())
 }
 
 /// Reads one option that `FORMAT crdb` has into `options`: one of `COPY … TO`
@@ -582,6 +765,27 @@ fn literal(field: Option<&str>) -> String {
     }
 }
 
+/// Whether the byte at `at` stands behind a backslash that is not itself
+/// escaped.
+fn escaped(buf: &[u8], at: usize) -> bool {
+    buf[..at].iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1
+}
+
+/// Where the text-format line that `buf` begins with ends: at its first line
+/// feed that no backslash makes part of a value.
+fn text_line_end(buf: &[u8]) -> Option<usize> {
+    memchr::memchr_iter(b'\n', buf).find(|p| !escaped(buf, *p))
+}
+
+/// A text-format line, given without its line feed, without the carriage
+/// return in front of that one; a backslash makes this too part of a value.
+fn without_cr(line: &[u8]) -> &[u8] {
+    match line.strip_suffix(b"\r") {
+        Some(cut) if !escaped(line, cut.len()) => cut,
+        _ => line,
+    }
+}
+
 /// How many rows one look at the data makes at most, and of how many
 /// fields: a line end and a delimiter are one byte each, and what is made of
 /// them is many times that.
@@ -611,97 +815,31 @@ impl Most {
 }
 
 /// The complete text-format rows at the start of `buf` (each its fields,
-/// NULL as `None`), and the bytes they took; `\.` ends the data.
+/// NULL as `None`), and the bytes they took; `\.` ends the data. `ends` is
+/// given where each row ends in `buf`.
 fn text_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
     most: Most,
+    ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
     while rows.len() < most.rows {
-        let line_end = match memchr::memchr(b'\n', &buf[at..]) {
+        let line_end = match text_line_end(&buf[at..]) {
             Some(p) => at + p,
             None if at_end && at < buf.len() => buf.len(),
             None => break,
         };
-        let mut line = &buf[at..line_end];
+        let line = without_cr(&buf[at..line_end]);
         let next = (line_end + 1).min(buf.len());
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
         if line == b"\\." {
             return Ok((rows, buf.len(), true));
         }
-        let mut fields = Vec::new();
-        let mut raw: Vec<u8> = Vec::new();
-        let mut i = 0usize;
-        let push = |raw: &mut Vec<u8>, fields: &mut Vec<Option<String>>| -> Result<(), Refusal> {
-            let text = String::from_utf8(std::mem::take(raw))
-                .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-            fields.push(Some(text));
-            Ok(())
-        };
-        // Whether the field as written was the NULL marker.
-        let mut written: Vec<u8> = Vec::new();
-        while i <= line.len() {
-            if i == line.len() || line[i] == copy.delimiter {
-                if written == copy.null.as_bytes() {
-                    fields.push(None);
-                    raw.clear();
-                } else {
-                    push(&mut raw, &mut fields)?;
-                }
-                most.takes(rows.len(), fields.len())?;
-                written.clear();
-                i += 1;
-                continue;
-            }
-            let b = line[i];
-            written.push(b);
-            if b == b'\\' && i + 1 < line.len() {
-                let c = line[i + 1];
-                written.push(c);
-                i += 2;
-                match c {
-                    b'b' => raw.push(8),
-                    b'f' => raw.push(12),
-                    b'n' => raw.push(b'\n'),
-                    b'r' => raw.push(b'\r'),
-                    b't' => raw.push(b'\t'),
-                    b'v' => raw.push(11),
-                    b'x' if i < line.len() && line[i].is_ascii_hexdigit() => {
-                        let mut v = 0u8;
-                        let mut n = 0;
-                        while n < 2 && i < line.len() && line[i].is_ascii_hexdigit() {
-                            v = v * 16 + (line[i] as char).to_digit(16).unwrap_or(0) as u8;
-                            written.push(line[i]);
-                            i += 1;
-                            n += 1;
-                        }
-                        raw.push(v);
-                    }
-                    b'0'..=b'7' => {
-                        let mut v = u32::from(c - b'0');
-                        let mut n = 1;
-                        while n < 3 && i < line.len() && (b'0'..=b'7').contains(&line[i]) {
-                            v = v * 8 + u32::from(line[i] - b'0');
-                            written.push(line[i]);
-                            i += 1;
-                            n += 1;
-                        }
-                        raw.push(v as u8);
-                    }
-                    other => raw.push(other),
-                }
-                continue;
-            }
-            raw.push(b);
-            i += 1;
-        }
-        rows.push(fields);
+        rows.push(text_row(line, copy, most, rows.len())?);
         at = next;
+        ends.push(at);
         if at >= buf.len() {
             break;
         }
@@ -709,12 +847,93 @@ fn text_rows(
     Ok((rows, at, false))
 }
 
-/// The complete CSV records at the start of `buf`, and the bytes they took.
+/// The fields of one text-format line, given without its line end; `row`
+/// others were read before it ([`Most::takes`]).
+fn text_row(line: &[u8], copy: &Copy, most: Most, row: usize) -> Result<Vec<Option<String>>, Refusal> {
+    let mut fields = Vec::new();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    let push = |raw: &mut Vec<u8>, fields: &mut Vec<Option<String>>| -> Result<(), Refusal> {
+        let text = String::from_utf8(std::mem::take(raw))
+            .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+        fields.push(Some(text));
+        Ok(())
+    };
+    // Whether the field as written was the NULL marker.
+    let mut written: Vec<u8> = Vec::new();
+    while i <= line.len() {
+        if i == line.len() || line[i] == copy.delimiter {
+            if written == copy.null.as_bytes() {
+                fields.push(None);
+                raw.clear();
+            } else {
+                push(&mut raw, &mut fields)?;
+            }
+            most.takes(row, fields.len())?;
+            written.clear();
+            i += 1;
+            continue;
+        }
+        let b = line[i];
+        if b == b'\\' && i + 1 == line.len() {
+            // The data ends within an escape: PostgreSQL reads no character.
+            i += 1;
+            continue;
+        }
+        written.push(b);
+        if b == b'\\' && i + 1 < line.len() {
+            let c = line[i + 1];
+            written.push(c);
+            i += 2;
+            match c {
+                b'.' => return Err(refuse("22P04", "end-of-copy marker is not alone on its line")),
+                b'b' => raw.push(8),
+                b'f' => raw.push(12),
+                b'n' => raw.push(b'\n'),
+                b'r' => raw.push(b'\r'),
+                b't' => raw.push(b'\t'),
+                b'v' => raw.push(11),
+                b'x' if i < line.len() && line[i].is_ascii_hexdigit() => {
+                    let mut v = 0u8;
+                    let mut n = 0;
+                    while n < 2 && i < line.len() && line[i].is_ascii_hexdigit() {
+                        v = v * 16 + (line[i] as char).to_digit(16).unwrap_or(0) as u8;
+                        written.push(line[i]);
+                        i += 1;
+                        n += 1;
+                    }
+                    raw.push(v);
+                }
+                b'0'..=b'7' => {
+                    let mut v = u32::from(c - b'0');
+                    let mut n = 1;
+                    while n < 3 && i < line.len() && (b'0'..=b'7').contains(&line[i]) {
+                        v = v * 8 + u32::from(line[i] - b'0');
+                        written.push(line[i]);
+                        i += 1;
+                        n += 1;
+                    }
+                    raw.push(v as u8);
+                }
+                other => raw.push(other),
+            }
+            continue;
+        }
+        raw.push(b);
+        i += 1;
+    }
+    Ok(fields)
+}
+
+/// The complete CSV records at the start of `buf`, and the bytes they took,
+/// as [`text_rows`]. A line `\.` ends the data where it is the last one (a
+/// psql before 18 sends it); before others it is a value, as in PostgreSQL 18.
 fn csv_rows(
     buf: &[u8],
     copy: &Copy,
     at_end: bool,
     most: Most,
+    ends: &mut Vec<usize>,
 ) -> Result<(Vec<Vec<Option<String>>>, usize, bool), Refusal> {
     let mut rows = Vec::new();
     let mut at = 0usize;
@@ -732,9 +951,10 @@ fn csv_rows(
                     break 'records;
                 }
                 // The last record, with no line end.
-                fields.push(csv_field(field, quoted, copy)?);
+                fields.push(csv_field(field, quoted, copy, fields.len())?);
                 rows.push(fields);
                 at = buf.len();
+                ends.push(at);
                 break 'records;
             }
             let b = buf[i];
@@ -752,9 +972,9 @@ fn csv_rows(
                     let c = buf[i];
                     if c == copy.escape
                         && copy.escape != copy.quote
-                        && buf.get(i + 1) == Some(&copy.quote)
+                        && let Some(next) = buf.get(i + 1).filter(|n| **n == copy.quote || **n == copy.escape)
                     {
-                        field.push(copy.quote);
+                        field.push(*next);
                         i += 2;
                         continue;
                     }
@@ -773,7 +993,7 @@ fn csv_rows(
                 continue;
             }
             if b == copy.delimiter {
-                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
+                fields.push(csv_field(std::mem::take(&mut field), quoted, copy, fields.len())?);
                 // One more follows.
                 most.takes(rows.len(), fields.len() + 1)?;
                 quoted = false;
@@ -781,16 +1001,25 @@ fn csv_rows(
                 continue;
             }
             if b == b'\n' || b == b'\r' {
-                fields.push(csv_field(std::mem::take(&mut field), quoted, copy)?);
                 let mut next = i + 1;
+                // The line feed of this carriage return may be still to come.
+                if b == b'\r' && next == buf.len() && !at_end {
+                    break 'records;
+                }
                 if b == b'\r' && buf.get(next) == Some(&b'\n') {
                     next += 1;
                 }
-                if fields.len() == 1 && fields[0].as_deref() == Some("\\.") && !quoted {
-                    return Ok((rows, buf.len(), true));
+                if next == buf.len() && fields.is_empty() && !quoted && field == b"\\." {
+                    match at_end {
+                        true => return Ok((rows, buf.len(), true)),
+                        // Whether more follows is not known yet.
+                        false => break 'records,
+                    }
                 }
+                fields.push(csv_field(std::mem::take(&mut field), quoted, copy, fields.len())?);
                 rows.push(fields);
                 at = next;
+                ends.push(at);
                 continue 'records;
             }
             field.push(b);
@@ -800,12 +1029,18 @@ fn csv_rows(
     Ok((rows, at, false))
 }
 
-fn csv_field(bytes: Vec<u8>, quoted: bool, copy: &Copy) -> Result<Option<String>, Refusal> {
+/// The field at position `at` of its record.
+fn csv_field(bytes: Vec<u8>, quoted: bool, copy: &Copy, at: usize) -> Result<Option<String>, Refusal> {
     let text = String::from_utf8(bytes)
         .map_err(|_| refuse("22021", "invalid byte sequence for encoding \"UTF8\""))?;
-    // An unquoted field equal to the NULL string is NULL; a quoted one never.
-    if !quoted && text == copy.null {
-        return Ok(None);
+    // An unquoted field equal to the NULL string is NULL and a quoted one is
+    // not, unless the column is forced the other way.
+    if text == copy.null {
+        let (null, not_null) = copy.forced.get(at).copied().unwrap_or_default();
+        let is_null = if quoted { null } else { !not_null };
+        if is_null {
+            return Ok(None);
+        }
     }
     Ok(Some(text))
 }
@@ -876,6 +1111,11 @@ fn binary_rows(
     }
 }
 
+/// The first name of `names` that stands before it already.
+fn named_twice(names: &[String]) -> Option<&String> {
+    names.iter().enumerate().find_map(|(at, name)| names[..at].iter().any(|n| n.eq_ignore_ascii_case(name)).then_some(name))
+}
+
 /// The table's columns COPY names, or all of them, with each one's type oid.
 fn target_columns(
     database: &Arc<Database>,
@@ -900,6 +1140,9 @@ fn target_columns(
     };
     if named.is_empty() {
         return Ok(fields.iter().map(|f| typed(f)).collect());
+    }
+    if let Some(twice) = named_twice(named) {
+        return Err(refuse("42701", format!("column \"{twice}\" specified more than once")));
     }
     named
         .iter()
@@ -1066,18 +1309,39 @@ where
         return crdb_from(database, state, stream, copy).await;
     }
     let real = table.clone();
-    let columns = match target_columns(database, &real, &copy.columns) {
+    // A view's, which its triggers take.
+    let of_view = if database.has_table(&real) {
+        None
+    } else {
+        match Box::pin(super::trigger_exec::view_instead::copied(database, state, &real, &copy.columns)).await {
+            Ok(columns) => columns,
+            Err(e) => return Ok(Err(e)),
+        }
+    };
+    let into_view = of_view.is_some();
+    let columns = match of_view.map_or_else(|| target_columns(database, &real, &copy.columns), Ok) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
+    let placed;
+    let copy = if copy.forces_nulls() {
+        placed = match copy.placed(database, &real, &columns) {
+            Ok(placed) => placed,
+            Err(e) => return Ok(Err(e)),
+        };
+        &placed
+    } else {
+        copy
+    };
     // The rows go to the table in batches of the engine's own, which no
     // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
-    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
-    if let Some(refusal) =
-        Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "COPY FROM not supported with row-level security")).await
-    {
-        return Ok(Err(refusal));
-    }
+    let unheld = match into_view {
+        true => None,
+        false => match Box::pin(Unheld::begin(database, state, &real, "COPY FROM not supported with row-level security")).await {
+            Ok(unheld) => unheld,
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+    };
     let binary = copy.format == Format::Binary;
     // CopyInResponse: the overall format and each column's.
     let mut response = vec![u8::from(binary)];
@@ -1107,17 +1371,54 @@ where
             .join(", "),
         if always_identity { "OVERRIDING SYSTEM VALUE " } else { "" }
     );
+    // What its triggers raise is said with the COPY's answer (`notice::hold`).
+    let _notices = crate::core::notice::hold();
     let own_block = state.transaction.is_none();
     let mut failure: Option<Refusal> = None;
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         failure = Some((sqlstate_for(&e), e));
     }
+    // Locked before its triggers are looked up: one made after this waits.
+    if failure.is_none()
+        && !into_view
+        && let Err(e) =
+            Box::pin(database.lock_table(&real, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::RowExclusive)).await
+    {
+        failure = Some((sqlstate_for(&e), e));
+    }
+    // Those of a table whose triggers fire for them are one statement's.
+    let copied = match failure.is_none() && !into_view {
+        true => Box::pin(super::trigger_exec::Copied::into(database, state, &real, columns.iter().map(|(n, _)| n.clone()).collect())).await,
+        false => None,
+    };
     // The rows, every batch one statement of the block, under one scope of
     // foreign-key checks: a row referencing its own table may name a row of
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, own_block, failure));
+    // Those of a partitioned table or a view go on by batches, one statement
+    // to the triggers all the same.
+    let mut over = None;
+    if failure.is_none()
+        && (into_view || database.declared_partitions.contains(&real))
+        && database.has_table(crate::core::rql::triggers::TRIGGER_TABLE)
+    {
+        let insert = vec![(crate::core::rql::triggers::Event::Insert, Vec::new())];
+        match Box::pin(super::trigger_exec::OverWrites::begin(database, state, real.clone(), insert)).await? {
+            Ok(begun) => over = Some(begun),
+            Err((code, message)) => failure = Some((known_code(&code), message)),
+        }
+    }
+    let over = over.as_ref();
+    let rows = Box::pin(async {
+        let rows = Box::pin(copy_rows(database, &mut *state, stream, copy, &columns, &insert_head, &real, copied, unheld.as_ref(), own_block, failure));
+        let Some(over) = over else { return rows.await };
+        let (written, mut failure) = over.within(rows).await?;
+        if failure.is_none() && let Err((code, message)) = over.end(database, &mut *state).await? {
+            failure = Some((known_code(&code), message));
+        }
+        Ok((written, failure))
+    });
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),
@@ -1134,6 +1435,12 @@ where
     {
         failure = Some((sqlstate_for(&e), e));
     }
+    if failure.is_none()
+        && let Some(unheld) = &unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        failure = Some(e);
+    }
     if own_block && state.transaction.is_some() {
         if let Err(e) = Box::pin(super::end_own_block(database, state, failure.is_none())).await
             && failure.is_none()
@@ -1144,7 +1451,7 @@ where
     // A columnar table's committed rows frozen into row groups now, so the
     // load is read column by column at once (`core::columnar::store`).
     // In an implicit block, once that has committed (`close_implicit_block`).
-    if failure.is_none() {
+    if failure.is_none() && !into_view {
         if state.transaction.is_none() {
             settle(database, &real).await;
         } else if state.transaction.as_ref().is_some_and(|t| t.implicit) && !state.copied.contains(&real) {
@@ -1277,10 +1584,7 @@ where
         return Ok(None);
     }
     // Rows the role's policies must check go by the statement path.
-    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
-    if Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "")).await.is_some() {
-        return Ok(None);
-    }
+    let Ok(unheld) = Box::pin(Unheld::begin(database, state, &real, "")).await else { return Ok(None) };
     let query = stmt[spans[at].start..].trim_end().trim_end_matches(';');
     let Ok(mut columns) = target_columns(database, &real, &named) else { return Ok(None) };
     let Ok(Some((given, _))) = Box::pin(super::describe_query(database, query)).await else { return Ok(None) };
@@ -1314,7 +1618,13 @@ where
         result = Err((sqlstate_for(&e), e));
     }
     if result.is_ok() {
-        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
+        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real, unheld.as_ref())).await?;
+    }
+    if result.is_ok()
+        && let Some(unheld) = &unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        result = Err(e);
     }
     if own_block && state.transaction.is_some() {
         if let Err(e) = Box::pin(super::end_own_block(database, state, result.is_ok())).await
@@ -1337,6 +1647,7 @@ where
 
 /// The rows of `query` written into `table`, in the session's transaction.
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[allow(clippy::too_many_arguments)]
 async fn select_into(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1345,28 +1656,44 @@ async fn select_into(
     columns: &[(String, i64)],
     head: &str,
     table: &str,
+    unheld: Option<&Unheld>,
 ) -> io::Result<Result<u64, Refusal>> {
-    // The rows as the wire has them, every value as text.
-    let (wire, _held) = match wire_of(database, state, query).await? {
-        Ok(got) => got,
+    // The rows as the wire has them, every value as text. All are read before
+    // the first is written: the query may read this table.
+    let mut wire = match super::held_wire::HeldWire::of_query(database, state, query, true).await? {
+        Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
-    let mut writer =
-        Writer { copy, columns, head, pending: Vec::new(), pending_bytes: 0, written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
+    let mut writer = Writer {
+        copy,
+        columns,
+        head,
+        pending: Vec::new(),
+        pending_bytes: 0,
+        written: 0,
+        header_skipped: true,
+        binary_header: false,
+        ended: false,
+        noting: None,
+        copied: None,
+        unheld,
+        told: None,
+        lines: place::Lines::default(),
+        kept: place::Kept::default(),
+        place: None,
+    };
     let mut lane: Option<bulk::Lane> = None;
     let mut asked = false;
     let mut buf: Vec<u8> = Vec::new();
-    let mut at = 0;
     loop {
         // The first rows by statement; then as much as a COPY gathers.
         let wanted = lane.as_ref().map_or(64 << 10, bulk::Lane::gather);
-        while buf.len() < wanted && at + 5 <= wire.len() {
-            let size = u32::from_be_bytes([wire[at + 1], wire[at + 2], wire[at + 3], wire[at + 4]]) as usize;
-            let message = &wire[at..(at + 1 + size).min(wire.len())];
-            at += message.len();
-            if message[0] != b'D' {
-                continue;
-            }
+        while buf.len() < wanted {
+            let message = match wire.next() {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+            };
             for (i, value) in data_row_fields(message).into_iter().enumerate() {
                 if i > 0 {
                     buf.push(b'\t');
@@ -1382,7 +1709,7 @@ async fn select_into(
         if let Err(e) = cancel::step().await {
             return Ok(Err((sqlstate_for(e.as_str()), e.as_str().to_string())));
         }
-        let done = at + 5 > wire.len();
+        let done = wire.left() == 0;
         let ran = match &mut lane {
             Some(lane) => lane_blocks(database, state, lane, &mut writer, &mut buf, done).await?,
             None => writer.rows(database, state, &buf, done).await?.map(|taken| {
@@ -1413,38 +1740,6 @@ async fn select_into(
     Ok(writer.flush(database, state).await?.map(|()| writer.written))
 }
 
-/// What a query's reply is on the wire, and the room it takes.
-#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
-async fn wire_of(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    sql: &str,
-) -> io::Result<Result<(Vec<u8>, crate::core::large_memory::Growth), String>> {
-    let mut nothing = std::io::Cursor::new(Vec::<u8>::new());
-    let mut sink = super::CaptureWrites { inner: &mut nothing, out: Vec::new(), room: Default::default(), full: None };
-    // The client's query: held to its role.
-    let client_text = state.role_rights();
-    let was_internal = std::mem::replace(&mut state.view_internal, true);
-    let was_client = std::mem::replace(&mut state.client_text, client_text);
-    let was_capturing = std::mem::replace(&mut state.native_capture, false);
-    let kept_result = state.native_result.take();
-    state.names_resolved = true;
-    let ran = super::internal_run(Box::pin(super::execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
-    state.names_resolved = false;
-    state.native_capture = was_capturing;
-    state.native_result = kept_result;
-    state.view_internal = was_internal;
-    state.client_text = was_client;
-    ran?;
-    if state.statement_failed {
-        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
-    }
-    if let Some(why) = sink.full.take() {
-        return Ok(Err(why));
-    }
-    Ok(Ok((sink.out, sink.room)))
-}
-
 /// The rows of a `COPY … FROM STDIN`, read off the client to its CopyDone
 /// or CopyFail and inserted in batches: how many were written, and why the
 /// copy failed when it did.
@@ -1456,7 +1751,9 @@ async fn copy_rows<S>(
     copy: &Copy,
     columns: &[(String, i64)],
     insert_head: &str,
-    #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
+    table: &str,
+    copied: Option<super::trigger_exec::Copied>,
+    unheld: Option<&Unheld>,
     own_block: bool,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
@@ -1465,6 +1762,8 @@ where
 {
     let mut incoming = Incoming::default();
     let mut undone = false;
+    // As the client wrote it.
+    let shown = state.temp_tables.iter().find(|t| t.real == table).map_or_else(|| table.to_string(), |t| t.name.clone());
     let mut writer = Writer {
         copy,
         columns,
@@ -1476,6 +1775,12 @@ where
         binary_header: false,
         ended: false,
         noting: None,
+        copied,
+        unheld,
+        told: Some((table, shown.as_str())),
+        lines: place::Lines::default(),
+        kept: place::Kept::default(),
+        place: None,
     };
     // The lane of a large load, asked for once, when the first rows are in.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
@@ -1489,6 +1794,7 @@ where
             undone = true;
             incoming.let_go();
             writer.pending = Vec::new();
+            writer.copied = None;
             #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
             {
                 lane = None;
@@ -1592,6 +1898,18 @@ where
             "COPY binary data ended without its trailer".to_string(),
         ));
     }
+    // All rows are there: the one statement they are.
+    if failure.is_none()
+        && let Some(copied) = writer.copied.take()
+    {
+        match Box::pin(copied.write(database, state, insert_head)).await? {
+            Ok(n) => writer.written = n,
+            Err((code, message)) => failure = Some((known_code(&code), message)),
+        }
+    }
+    if failure.is_some() {
+        state.copy_place = writer.place.take();
+    }
     Ok((writer.written, failure))
 }
 
@@ -1605,6 +1923,10 @@ async fn lane_blocks(
     buf: &mut Vec<u8>,
     done: bool,
 ) -> io::Result<Result<(), Refusal>> {
+    // The statements ask this themselves; a load of row groups runs none.
+    if let Err(e) = crate::core::cancel::go_on() {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     let ends = bulk::cuts(buf, writer.copy, done);
     let Some(end) = ends.last().copied() else {
         // A row longer than what is gathered: more of it is read, unless
@@ -1618,12 +1940,20 @@ async fn lane_blocks(
     if crate::core::tenant_quota::is_over(database) {
         return Ok(Err(("53100", crate::core::tenant_quota::refusal(database))));
     }
+    if let Some(unheld) = writer.unheld
+        && let Err(e) = Box::pin(unheld.still(database)).await
+    {
+        return Ok(Err(e));
+    }
     crate::core::tenant_limits::adding();
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {
             bulk::Loaded::Rows(n, span) => {
                 writer.written += n;
+                if lane.sent_on().is_none() {
+                    writer.lines.skip(&buf[span.clone()], n, writer.copy.format);
+                }
                 // To the peers of a replicating node as statements: read
                 // again as tuples, and kept for them instead of run.
                 if let Some(table) = lane.sent_on() {
@@ -1678,6 +2008,18 @@ struct Writer<'a> {
     /// The table whose tuples are kept for the peers as statements, their
     /// rows being written already (`bulk::Lane::sent_on`).
     noting: Option<String>,
+    /// Where the rows of a table with triggers for them wait for the last.
+    copied: Option<super::trigger_exec::Copied>,
+    /// Asked as the rows are written, whose client may be slow.
+    unheld: Option<&'a Unheld>,
+    /// The table and its name to the client, whom an error is told by the
+    /// data's line (`place`); `None` for rows no client sent.
+    told: Option<(&'a str, &'a str)>,
+    lines: place::Lines,
+    /// Of the pending tuples.
+    kept: place::Kept,
+    /// Where the error is that the rows ended with.
+    place: Option<String>,
 }
 
 impl Writer<'_> {
@@ -1715,23 +2057,37 @@ impl Writer<'_> {
         let bytes = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<Vec<u8>>>> {
             rows.into_iter().map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect()).collect()
         };
+        let mut ends = Vec::new();
         let parsed = match copy.format {
-            Format::Text => text_rows(buf, copy, done, most).map(|(r, n, e)| (bytes(r), n, e)),
-            Format::Csv => csv_rows(buf, copy, done, most).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Text => text_rows(buf, copy, done, most, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Csv => csv_rows(buf, copy, done, most, &mut ends).map(|(r, n, e)| (bytes(r), n, e)),
             Format::Binary => binary_rows(buf, &mut self.binary_header, most),
         };
         let (rows, consumed, end) = match parsed {
             Ok(parsed) => parsed,
-            Err(e) => return Ok(Err(e)),
+            Err(e) => {
+                self.place = self.told.map(|(_, shown)| place::of_unread(shown, &mut self.lines, buf, &ends, copy, e.0));
+                return Ok(Err(e));
+            }
         };
         self.ended |= end;
         let more = !end && rows.len() >= ROWS_AT_ONCE;
-        for row in rows {
+        let mut from = 0;
+        for (n, row) in rows.into_iter().enumerate() {
+            let record = ends.get(n).map(|to| &buf[std::mem::replace(&mut from, *to)..*to]);
+            let line = self.lines.next(record, copy.format);
             if !self.header_skipped {
                 self.header_skipped = true;
+                if copy.header_match
+                    && let Some(message) = header_mismatch(&row, columns, &copy.null)
+                {
+                    self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
+                    return Ok(Err(("22P04", message)));
+                }
                 continue;
             }
             if row.len() != columns.len() {
+                self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
                 return Ok(Err((
                     "22P04",
                     if row.len() < columns.len() {
@@ -1751,12 +2107,16 @@ impl Writer<'_> {
                     };
                     match crate::pg_params::param_to_literal(&param) {
                         Ok(v) => v,
-                        Err(e) => return Ok(Err(("22P03", e))),
+                        Err(e) => {
+                            self.place = self.told.map(|(_, shown)| place::of_line(shown, line, None));
+                            return Ok(Err(("22P03", e)));
+                        }
                     }
                 } else {
                     // `\000` in the text format, or the byte itself: no text
                     // holds it.
                     if field.as_ref().is_some_and(|b| memchr::memchr(0, b).is_some()) {
+                        self.place = self.told.map(|(_, shown)| place::of_record(shown, line, record));
                         return Ok(Err(refuse("22021", "invalid byte sequence for encoding \"UTF8\": 0x00")));
                     }
                     literal(field.as_deref().map(|b| std::str::from_utf8(b).unwrap_or_default()))
@@ -1765,6 +2125,9 @@ impl Writer<'_> {
             let tuple = format!("({})", values.join(", "));
             self.pending_bytes += tuple.len();
             self.pending.push(tuple);
+            if self.told.is_some() {
+                self.kept.push(line, record);
+            }
             if (self.pending.len() >= BATCH || self.pending_bytes >= LARGE)
                 && let Err(e) = self.flush(database, state).await?
             {
@@ -1783,27 +2146,83 @@ impl Writer<'_> {
         if let Some(table) = &self.noting {
             let sql = format!("{}{}", self.head, self.pending.join(", "));
             self.pending.clear();
+            self.kept.clear();
             if let Some(tx) = state.current_tx() {
                 crate::core::rql::executor::note_fill(database, tx, &sql, table);
             }
             return Ok(Ok(()));
         }
-        Ok(match insert(database, state, self.head, &mut self.pending).await? {
+        if let Some(unheld) = self.unheld
+            && let Err(e) = Box::pin(unheld.still(database)).await
+        {
+            return Ok(Err(e));
+        }
+        if let Some(copied) = &mut self.copied {
+            let sql = format!("{}{}", self.head, self.pending.join(", "));
+            self.pending.clear();
+            let (kept, at) = place::hearing(Box::pin(copied.keep(database, state, &sql))).await;
+            return Ok(match kept? {
+                Ok(kept) => {
+                    self.kept.clear();
+                    Ok(kept)
+                }
+                Err((code, message)) => Err(self.placed(database, (known_code(&code), message), &sql, at)),
+            });
+        }
+        let (ran, sql, at) = insert(database, state, self.head, &mut self.pending).await?;
+        Ok(match ran {
             Ok(n) => {
                 self.written += n;
+                self.kept.clear();
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(self.placed(database, e, &sql, at)),
         })
+    }
+
+    /// `refusal` of `sql`, the pending tuples' statement, whose place in the
+    /// data is kept.
+    #[cold]
+    fn placed(&mut self, database: &Arc<Database>, mut refusal: Refusal, sql: &str, failed: Option<(String, usize)>) -> Refusal {
+        if let Some((table, shown)) = self.told {
+            let failed = place::Failed {
+                kept: &self.kept,
+                tuples: sql.get(self.head.len()..).unwrap_or_default(),
+                at: place::told(failed, table),
+                columns: self.columns,
+                format: self.copy.format,
+            };
+            self.place = failed.place(database, table, shown, &mut refusal);
+        }
+        self.kept.clear();
+        refusal
     }
 }
 
+/// Why `row`, the first line of a `HEADER MATCH`, does not name `columns`.
+fn header_mismatch(row: &[Option<Vec<u8>>], columns: &[(String, i64)], null: &str) -> Option<String> {
+    if row.len() != columns.len() {
+        return Some(format!("wrong number of fields in header line: got {}, expected {}", row.len(), columns.len()));
+    }
+    row.iter().zip(columns).enumerate().find_map(|(at, (found, (expected, _)))| {
+        let got = match found {
+            Some(found) if found == expected.as_bytes() => return None,
+            Some(found) => format!("\"{}\"", String::from_utf8_lossy(found)),
+            None => format!("null value (\"{null}\")"),
+        };
+        Some(format!("column name mismatch in header line field {}: got {got}, expected \"{expected}\"", at + 1))
+    })
+}
+
+/// Runs the statement of `pending`: how many rows it wrote, its text and,
+/// where it failed, which row did.
+#[allow(clippy::type_complexity)]
 async fn insert(
     database: &Arc<Database>,
     state: &mut SessionState,
     head: &str,
     pending: &mut Vec<String>,
-) -> io::Result<Result<u64, Refusal>> {
+) -> io::Result<(Result<u64, Refusal>, String, Option<(String, usize)>)> {
     // Rows of large values: read as the text of a statement they take many
     // times their size.
     let bytes: usize = pending.iter().map(String::len).sum();
@@ -1812,30 +2231,38 @@ async fn insert(
         && let Err(e) = held.reach(8 * bytes as u64)
     {
         pending.clear();
-        return Ok(Err((sqlstate_for(&e), e)));
+        return Ok((Err((sqlstate_for(&e), e)), String::new(), None));
     }
     let sql = format!("{head}{}", pending.join(", "));
     let count = pending.len() as u64;
     pending.clear();
-    Ok(match run_internal(database, state, &sql).await? {
-        Ok(_) => Ok(count),
+    let (ran, at) = place::hearing(run_internal(database, state, &sql)).await;
+    let ran = match ran? {
+        // (A row a trigger left out is not counted.)
+        Ok(tag) => Ok(tag.strip_prefix("INSERT 0 ").and_then(|n| n.trim().parse().ok()).unwrap_or(count)),
         // Stopped: whatever step of the INSERT heard of it first, and called
         // it an error of its own.
-        Err(e) => Err(match cancel::go_on() {
-            Err(why) => (sqlstate_for(&why), why),
-            Ok(()) => (failed_with(state, &e), e),
-        }),
-    })
+        Err(e) => match cancel::go_on() {
+            Err(why) => return Ok((Err((sqlstate_for(&why), why)), String::new(), None)),
+            Ok(()) => Err((failed_with(state, &e), e)),
+        },
+    };
+    Ok((ran, sql, at))
 }
 
 /// The code the statement that failed with `message` was refused with; that
 /// of its message when it left none.
 fn failed_with(state: &SessionState, message: &str) -> &'static str {
+    match state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") {
+        Some(code) => known_code(code),
+        None => sqlstate_for(message),
+    }
+}
+
+/// `code` as this file carries one.
+fn known_code(code: &str) -> &'static str {
     // A few dozen codes at most, each kept once.
     static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let Some(code) = state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") else {
-        return sqlstate_for(message);
-    };
     let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(known) = codes.iter().find(|c| **c == code) {
         return known;
@@ -1897,7 +2324,7 @@ fn csv_value(value: Option<&str>, force: bool, copy: &Copy, out: &mut Vec<u8>) {
 }
 
 /// A DataRow's fields, as their bytes.
-fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
+pub(super) fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
     let count = u16::from_be_bytes([message[5], message[6]]) as usize;
     let mut out = Vec::with_capacity(count);
     let mut i = 7;
@@ -1914,6 +2341,43 @@ fn data_row_fields(message: &[u8]) -> Vec<Option<&[u8]>> {
     out
 }
 
+/// The list of a table's columns that are written, where one is a `regclass`
+/// or of its kin: its name in a text, four bytes in the binary form.
+fn reg_list(database: &Arc<Database>, table: &str, copy: &Copy) -> Option<String> {
+    let columns = target_columns(database, table, &copy.columns).ok()?;
+    let reg = |oid: i64| u32::try_from(oid).ok().and_then(crate::core::rql::type_modifier::reg_name);
+    if !columns.iter().any(|(_, oid)| reg(*oid).is_some()) {
+        return None;
+    }
+    let binary = copy.format == Format::Binary;
+    let item = |(name, oid): &(String, i64)| {
+        let name = crate::core::rql::views::quote_ident(name);
+        match reg(*oid) {
+            Some(_) if binary => format!("{name}::oid AS {name}"),
+            Some(ty) => format!("__{ty}_name({name}) AS {name}"),
+            None => name,
+        }
+    };
+    Some(columns.iter().map(item).collect::<Vec<_>>().join(", "))
+}
+
+/// The refusal of a `COPY name TO` for a view or a sequence, whose rows a
+/// query reads.
+async fn not_copied(database: &Arc<Database>, state: &SessionState, name: &str) -> Option<Refusal> {
+    use crate::core::rql::{sequence_catalog, views};
+    let shown = crate::core::sql_scan::shown_spaces(name);
+    let tx = state.current_tx();
+    match views::lookup(database, name, tx).await {
+        Ok(Some(view)) if view.kind == views::ViewKind::View => {
+            Some(refuse("42809", format!("cannot copy from view \"{shown}\" (HINT: Try the COPY (SELECT ...) TO variant.)")))
+        }
+        Ok(None) if !database.has_table(name) && sequence_catalog::exists(database, name, tx).await => {
+            Some(refuse("42809", format!("cannot copy from sequence \"{shown}\"")))
+        }
+        _ => None,
+    }
+}
+
 /// `COPY … TO STDOUT`.
 async fn copy_to<S>(
     database: &Arc<Database>,
@@ -1928,11 +2392,41 @@ where
         return crdb_to(database, state, stream, copy).await;
     }
     let sql = match (&copy.query, &copy.table) {
-        (Some(q), _) => q.clone(),
+        // (Its names are resolved.)
+        // (The names of a `regclass` are written before it is run for this.)
+        (Some(q), _) => {
+            let blanks = crate::core::rql::char_blanks::of_query(database, q, &|_| None).unwrap_or_else(|| q.clone());
+            match crate::core::rql::reg_columns::shown(database, &blanks) {
+                Ok(named) => named.unwrap_or(blanks),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        }
         (None, Some(t)) => {
-            let list = if copy.columns.is_empty() {
+            if let Some(refusal) = Box::pin(not_copied(database, state, t)).await {
+                return Ok(Err(refusal));
+            }
+            if !copy.force_quote.is_empty() && database.relation(t).is_some() {
+                let placed = target_columns(database, t, &copy.columns).and_then(|columns| copy.placed(database, t, &columns));
+                if let Err(refusal) = placed {
+                    return Ok(Err(refusal));
+                }
+            }
+            let shown = match crate::core::rql::type_modifier::has_reg_columns() && database.relation(t).is_some() {
+                true => reg_list(database, t, copy),
+                false => None,
+            };
+            let list = if let Some(shown) = shown {
+                shown
+            } else if copy.columns.is_empty() {
                 "*".to_string()
             } else {
+                // In PostgreSQL's words: the query below names no relation
+                // in its own.
+                if database.relation(t).is_some()
+                    && let Err(refusal) = target_columns(database, t, &copy.columns)
+                {
+                    return Ok(Err(refusal));
+                }
                 copy.columns
                     .iter()
                     .map(|c| crate::core::rql::views::quote_ident(c))
@@ -1958,98 +2452,37 @@ where
     };
     #[cfg(not(feature = "columnar"))]
     let listed: Option<Vec<Vec<Option<String>>>> = None;
-    let asked = match listed {
-        Some(rows) => {
-            let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
-            Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
+    let mut out = sent::Sent::new(copy);
+    if let Some(rows) = listed {
+        let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
+        out.describe(names);
+        for row in &rows {
+            out.texts(stream, row).await?;
         }
-        None => query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?,
-    };
-    let rows: Rows = match asked {
-        Ok(rows) => rows,
-        Err(e) => return Ok(Err((sqlstate_for(&e), e))),
-    };
-    if rows.description.is_none() {
+    } else {
+        // The query and its rows' way to the client, by turns.
+        let (to, from) = tokio::io::duplex(sent::PIPE);
+        let formats: &[i16] = if binary { &[1] } else { &[] };
+        let ran = Box::pin(wire_onward_as_caller(database, state, &sql, formats, to));
+        let reads = crate::core::rql::statement_snapshot::is_read_only(&sql);
+        let (ran, went) = tokio::join!(ran, out.forward(stream, from, reads));
+        // (A client that is gone fails the query too.)
+        let stopped = went?;
+        if let Err(e) = ran? {
+            return Ok(Err((sqlstate_for(&e), e)));
+        }
+        if let Some(why) = stopped {
+            return Ok(Err(why));
+        }
+    }
+    if !out.described() {
         return Ok(Err(refuse(
             "0A000",
             "COPY query must have a RETURNING clause or return rows",
         )));
     }
-    let width = rows.names.len();
-    let mut response = vec![u8::from(binary)];
-    response.extend_from_slice(&(width as i16).to_be_bytes());
-    for _ in 0..width {
-        response.extend_from_slice(&i16::from(binary).to_be_bytes());
-    }
-    send_message(stream, b'H', &response).await?;
-    let mut out: Vec<u8> = Vec::new();
-    if binary {
-        out.extend_from_slice(BINARY_SIGNATURE);
-        out.extend_from_slice(&0i32.to_be_bytes());
-        out.extend_from_slice(&0i32.to_be_bytes());
-        send_message(stream, b'd', &out).await?;
-        for message in &rows.data {
-            out.clear();
-            let fields = data_row_fields(message);
-            out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
-            for field in fields {
-                match field {
-                    None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-                    Some(bytes) => {
-                        out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
-                        out.extend_from_slice(bytes);
-                    }
-                }
-            }
-            send_message(stream, b'd', &out).await?;
-        }
-        send_message(stream, b'd', &(-1i16).to_be_bytes()).await?;
-    } else {
-        let forced: Vec<bool> = rows
-            .names
-            .iter()
-            .map(|n| {
-                copy.force_quote_all || copy.force_quote.iter().any(|f| crate::core::sql_scan::shown_spaces(f).eq_ignore_ascii_case(n))
-            })
-            .collect();
-        if copy.header {
-            out.clear();
-            for (i, name) in rows.names.iter().enumerate() {
-                if i > 0 {
-                    out.push(copy.delimiter);
-                }
-                if copy.format == Format::Csv {
-                    csv_value(Some(name), false, copy, &mut out);
-                } else {
-                    text_field(Some(name), copy, &mut out);
-                }
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-        for row in &rows.rows {
-            out.clear();
-            for (i, value) in row.iter().enumerate() {
-                if i > 0 {
-                    out.push(copy.delimiter);
-                }
-                if copy.format == Format::Csv {
-                    csv_value(
-                        value.as_deref(),
-                        forced.get(i).copied().unwrap_or(false),
-                        copy,
-                        &mut out,
-                    );
-                } else {
-                    text_field(value.as_deref(), copy, &mut out);
-                }
-            }
-            out.push(b'\n');
-            send_message(stream, b'd', &out).await?;
-        }
-    }
-    send_message(stream, b'c', &[]).await?;
-    Ok(Ok(rows.rows.len() as u64))
+    out.end(stream).await?;
+    Ok(Ok(out.rows))
 }
 
 /// A refusal's SQLSTATE as this file carries one. (They are few: each is
@@ -2147,6 +2580,8 @@ where
         Ok(own) => own,
         Err(failure) => return Ok(Err(refusal(failure))),
     };
+    // (A role a policy holds already is refused by `copy_in`.)
+    let unheld = Box::pin(Unheld::begin(database, state, table, "COPY FROM not supported with row-level security")).await;
     let file = match crdb::copy_in(database, state, table, &copy.columns, options).await? {
         Ok(file) => file,
         Err(failure) => {
@@ -2210,7 +2645,17 @@ where
     let Some(file) = file else {
         return Ok(Err(refuse("XX000", "COPY (FORMAT crdb) ended without its file")));
     };
-    let done = crdb::copy_done(database, state, file).await?.map_err(refusal);
+    let mut done = crdb::copy_done(database, state, file).await?.map_err(refusal);
+    if done.is_ok() {
+        let still = match unheld {
+            Ok(Some(unheld)) => Box::pin(unheld.still(database)).await,
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = still {
+            done = Err(e);
+        }
+    }
     match crdb::copy_end(database, state, own, done.is_ok()).await? {
         Err(failure) if done.is_ok() => Ok(Err(refusal(failure))),
         _ => Ok(done),
@@ -2227,6 +2672,7 @@ pub(super) async fn run_copy<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    state.copy_place = None;
     if copy.from {
         let read_only = state
             .transaction
@@ -2269,8 +2715,18 @@ where
     match result {
         Ok(n) => send_command_complete(stream, &format!("COPY {n}")).await,
         Err((code, message)) => {
-            // Outside a block too: a string of several statements ends here.
-            fail_statement(state, stream, code, &message).await
+            // A name the query of a copy does not have is looked for in that
+            // query, and its position counted from the statement's start.
+            let query_at = copy.query.as_deref().and_then(|query| state.error_text.find(query));
+            let Some(at) = query_at else { return fail_statement(state, stream, code, &message).await };
+            let query = copy.query.unwrap_or_default();
+            let whole = std::mem::replace(&mut state.error_text, query);
+            let base = state.error_base;
+            state.error_base = base.map(|base| base + whole[..at].chars().count());
+            let told = fail_statement(state, stream, code, &message).await;
+            state.error_text = whole;
+            state.error_base = base;
+            told
         }
     }
 }
@@ -2281,6 +2737,63 @@ mod tests {
 
     fn p(sql: &str) -> Copy {
         parse_copy(sql).unwrap().unwrap()
+    }
+
+    /// Taken and not followed: the fields were read as without them.
+    #[test]
+    fn forced_nulls_are_read() {
+        let old = p("COPY t FROM STDIN CSV NULL 'N' FORCE NOT NULL a, b FORCE NULL c HEADER");
+        assert_eq!((old.force_not_null.join(","), old.force_null.join(","), old.header), ("a,b".to_string(), "c".to_string(), true));
+        let quoted = p("COPY t TO STDOUT CSV FORCE QUOTE a, b HEADER");
+        assert_eq!((quoted.force_quote.join(","), quoted.header), ("a,b".to_string(), true));
+        assert!(p("COPY t TO STDOUT CSV FORCE QUOTE *").force_quote_all);
+        let mut c = p("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (b), FORCE_NOT_NULL (a), NULL 'N')");
+        assert_eq!((c.force_not_null.join(","), c.force_null.join(",")), ("a".to_string(), "b".to_string()));
+        // `a`, `b`, and one of neither.
+        c.forced = vec![(false, true), (true, false), (false, false)];
+        let (rows, _, _) = csv_rows(b"N,N,N\n\"N\",\"N\",\"N\"\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
+        let n = || Some("N".to_string());
+        assert_eq!(rows, [vec![n(), None, None], vec![n(), None, n()]]);
+        for (sql, code) in [
+            ("COPY t FROM STDIN (FORCE_NULL (a))", "0A000"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_NOT_NULL (a))", "22023"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL a)", "22023"),
+        ] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
+        }
+    }
+
+    /// Each was taken, and one of the two, or none, followed.
+    #[test]
+    fn options_that_do_not_go_together_are_refused() {
+        for (sql, code, message) in [
+            ("COPY t TO STDOUT (FORMAT csv, FORMAT text)", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT (DELIMITER ',', DELIMITER ';')", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT CSV HEADER CSV", "42601", "conflicting or redundant options"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (b), FORCE_NULL (a))", "42601", "conflicting or redundant options"),
+            ("COPY t TO STDOUT (FORCE_QUOTE (b))", "0A000", "COPY FORCE_QUOTE requires CSV mode"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_QUOTE (b))", "0A000", "COPY FORCE_QUOTE cannot be used with COPY FROM"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE b)", "22023", "argument to option \"force_quote\" must be a list of column names"),
+            ("COPY t TO STDOUT (QUOTE 'a')", "0A000", "COPY QUOTE requires CSV mode"),
+            ("COPY t TO STDOUT (FORMAT binary, NULL 'a')", "42601", "cannot specify NULL in BINARY mode"),
+            ("COPY t TO STDOUT (FORMAT binary, HEADER)", "0A000", "cannot specify HEADER in BINARY mode"),
+            ("COPY t TO STDOUT (FORMAT csv, DELIMITER '\"')", "22023", "COPY delimiter and quote must be different"),
+            ("COPY t TO STDOUT (FORMAT csv, NULL 'a,b')", "22023", "COPY delimiter character must not appear in the NULL specification"),
+            ("COPY t TO STDOUT (FORMAT csv, NULL 'a\"b')", "22023", "CSV quote character must not appear in the NULL specification"),
+            ("COPY t TO STDOUT (DELIMITER 'a')", "22023", "COPY delimiter cannot be \"a\""),
+            ("COPY t TO STDOUT (DELIMITER)", "42601", "delimiter requires a parameter"),
+            ("COPY t TO STDOUT (FREEZE)", "22023", "COPY FREEZE cannot be used with COPY TO"),
+            ("COPY t TO STDOUT (FREEZE maybe)", "42601", "freeze requires a Boolean value"),
+            ("COPY t TO STDOUT (ENCODING 'nosuch')", "22023", "argument to option \"encoding\" must be a valid encoding name"),
+            ("COPY t TO STDOUT (ON_ERROR stop)", "22023", "COPY ON_ERROR cannot be used with COPY TO"),
+            ("COPY t FROM STDIN (REJECT_LIMIT 3)", "22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE"),
+            ("COPY t TO STDOUT WHERE a > 5", "42601", "WHERE clause not allowed with COPY TO"),
+        ] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err(), (code, message.to_string()), "{sql}");
+        }
+        assert_eq!(p("COPY t TO STDOUT CSV FORCE QUOTE \"C d\", b").force_quote, ["C d", "b"]);
+        assert!(!p("COPY t TO STDOUT (FORMAT csv, FREEZE false, HEADER false)").header);
+        assert_eq!(p("COPY t FROM STDIN (ON_ERROR stop, LOG_VERBOSITY default)").format, Format::Text);
     }
 
     /// A schema-qualified quoted name, as `pg_dump` writes a table named by
@@ -2378,9 +2891,51 @@ mod tests {
     }
 
     #[test]
+    fn a_line_feed_behind_a_backslash_is_one_of_the_value() {
+        let c = parse("COPY t FROM STDIN").unwrap();
+        // (What each gives was asked of PostgreSQL 18.)
+        let read = |data: &[u8]| {
+            let whole = text_rows(data, &c, true, Most::ALL, &mut Vec::new()).map(|(rows, _, _)| {
+                rows.into_iter().map(|r| r.into_iter().map(|f| f.unwrap_or("NULL".into())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>()
+            });
+            whole.map_err(|e| e.0)
+        };
+        assert_eq!(read(b"1\ta\\\nb\n2\tc\n").unwrap(), ["1|a\nb", "2|c"]);
+        assert_eq!(read(b"a\\\\\nb\n").unwrap(), ["a\\", "b"]);
+        assert_eq!(read(b"a\\\r\n").unwrap(), ["a\r"]);
+        assert_eq!(read(b"a\\\\\r\n").unwrap(), ["a\\"]);
+        assert_eq!(read(b"a\\\n").unwrap(), ["a\n"]);
+        assert_eq!(read(b"a\\").unwrap(), ["a"]);
+        assert_eq!(read(b"a\n\\\n\\.\n"), Err("22P04"));
+        assert_eq!(read(b"a\n\\.\nb\n").unwrap(), ["a"]);
+        // The rest of the value may come with the next message.
+        let (rows, used, _) = text_rows(b"a\nb\\\n", &c, false, Most::ALL, &mut Vec::new()).unwrap();
+        assert_eq!((rows.len(), used), (1, 2));
+    }
+
+    #[test]
+    fn a_csv_file_is_read_to_its_end() {
+        let c = parse("COPY t FROM STDIN (FORMAT csv, ESCAPE '\\')").unwrap();
+        let read = |data: &[u8], at_end| {
+            let (rows, used, ended) = csv_rows(data, &c, at_end, Most::ALL, &mut Vec::new()).unwrap();
+            (rows.into_iter().map(|mut r| r.remove(0).unwrap_or("NULL".into())).collect::<Vec<_>>(), used, ended)
+        };
+        // An escaped escape, also before the closing quote.
+        assert_eq!(read(b"\"a\\\\\"\n\"b\\\\c\\\"\"\n", true).0, ["a\\", "b\\c\""]);
+        // `\.` before other lines is a value.
+        assert_eq!(read(b"a\n\\.\nb\n", true), (vec!["a".to_string(), "\\.".into(), "b".into()], 7, false));
+        assert_eq!(read(b"a\n\\.\n", true), (vec!["a".to_string()], 5, true));
+        assert_eq!(read(b"a\n\\.\n", false), (vec!["a".to_string()], 2, false));
+        // A line end cut in two by the messages is one.
+        assert_eq!(read(b"a\r", false), (vec![], 0, false));
+        assert_eq!(read(b"a\r\nb\r", true).0, ["a", "b"]);
+    }
+
+    #[test]
     fn text_rows_read_escapes_and_nulls() {
         let c = p("COPY t FROM STDIN");
-        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false, Most::ALL).unwrap();
+        let mut ends = Vec::new();
+        let (rows, used, end) = text_rows(b"1\ta\\tb\n2\t\\N\n3\tpartial", &c, false, Most::ALL, &mut ends).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2388,16 +2943,33 @@ mod tests {
                 vec![Some("2".into()), None]
             ]
         );
-        assert_eq!((used, end), (12, false));
-        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true, Most::ALL).unwrap();
+        assert_eq!((used, end, ends), (12, false, vec![7, 12]));
+        let (rows, _, end) = text_rows(b"4\tx\\\\y\n\\.\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
         assert_eq!(rows, vec![vec![Some("4".into()), Some("x\\y".into())]]);
         assert!(end);
     }
 
     #[test]
+    fn a_header_is_matched_by_name_and_place() {
+        assert!(p("COPY t FROM STDIN (HEADER MATCH)").header_match);
+        assert!(!p("COPY t FROM STDIN (HEADER)").header_match);
+        for (sql, code) in [("COPY t TO STDOUT (HEADER match)", "0A000"), ("COPY t FROM STDIN (HEADER 3)", "42601")] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
+        }
+        let columns = [("a".to_string(), 23), ("b".to_string(), 25)];
+        let of = |row: &[Option<&str>]| {
+            header_mismatch(&row.iter().map(|f| f.map(|f| f.as_bytes().to_vec())).collect::<Vec<_>>(), &columns, "\\N")
+        };
+        assert_eq!(of(&[Some("a"), Some("b")]), None);
+        assert_eq!(of(&[Some("a")]).as_deref(), Some("wrong number of fields in header line: got 1, expected 2"));
+        assert_eq!(of(&[Some("a"), Some("B")]).as_deref(), Some("column name mismatch in header line field 2: got \"B\", expected \"b\""));
+        assert_eq!(of(&[None, Some("b")]).as_deref(), Some("column name mismatch in header line field 1: got null value (\"\\N\"), expected \"a\""));
+    }
+
+    #[test]
     fn csv_rows_keep_quoted_delimiters_and_lines() {
         let c = p("COPY t FROM STDIN (FORMAT csv)");
-        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true, Most::ALL).unwrap();
+        let (rows, _, _) = csv_rows(b"1,\"a,b\",\n2,\"x\"\"y\nz\",\"\"\n", &c, true, Most::ALL, &mut Vec::new()).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -2410,7 +2982,7 @@ mod tests {
             ]
         );
         // An incomplete quoted record waits for more data.
-        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false, Most::ALL).unwrap();
+        let (rows, used, _) = csv_rows(b"1,\"open\n", &c, false, Most::ALL, &mut Vec::new()).unwrap();
         assert!(rows.is_empty());
         assert_eq!(used, 0);
     }
@@ -2423,14 +2995,14 @@ mod tests {
         let csv = p("COPY t FROM STDIN (FORMAT csv)");
         let two = Most { rows: 3, fields: 2, header: false };
         let tabs = vec![b'\t'; 1000];
-        assert_eq!(text_rows(&tabs, &c, true, two).unwrap_err().0, "22P04");
-        assert_eq!(csv_rows(&[b','; 1000], &csv, false, two).unwrap_err().1, "extra data after last expected column");
+        assert_eq!(text_rows(&tabs, &c, true, two, &mut Vec::new()).unwrap_err().0, "22P04");
+        assert_eq!(csv_rows(&[b','; 1000], &csv, false, two, &mut Vec::new()).unwrap_err().1, "extra data after last expected column");
         let headed = Most { header: true, ..two };
-        assert!(csv_rows(b"a,b,c\n1,2\n", &csv, true, headed).is_ok(), "a header may have more");
-        assert!(csv_rows(b"a,b,c\n1,2,3\n", &csv, true, headed).is_err());
-        let (rows, used, end) = text_rows(b"1\t2\n3\t4\n5\t6\n7\t8\n", &c, true, two).unwrap();
+        assert!(csv_rows(b"a,b,c\n1,2\n", &csv, true, headed, &mut Vec::new()).is_ok(), "a header may have more");
+        assert!(csv_rows(b"a,b,c\n1,2,3\n", &csv, true, headed, &mut Vec::new()).is_err());
+        let (rows, used, end) = text_rows(b"1\t2\n3\t4\n5\t6\n7\t8\n", &c, true, two, &mut Vec::new()).unwrap();
         assert_eq!((rows.len(), used, end), (3, 12, false));
-        assert_eq!(csv_rows(b"1,2\n3,4\n5,6\n7,8\n", &csv, true, two).map(|(r, n, _)| (r.len(), n)).unwrap(), (3, 12));
+        assert_eq!(csv_rows(b"1,2\n3,4\n5,6\n7,8\n", &csv, true, two, &mut Vec::new()).map(|(r, n, _)| (r.len(), n)).unwrap(), (3, 12));
     }
 
     /// A line without an end is looked over a few times, not once for each

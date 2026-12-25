@@ -92,23 +92,18 @@ pub(super) async fn everywhere(columns: &str, rows: &[&str], cases: &[(&str, &st
 }
 
 /// `DELETE FROM t WHERE …`, each in a block that is rolled back: how many
-/// rows PostgreSQL takes, and whether a column-only table with row groups
-/// refuses it (its rows stay).
-pub(super) async fn deletes(columns: &str, rows: &[&str], cases: &[(&str, usize, bool)]) {
+/// rows PostgreSQL takes. A column-only table with row groups takes as many,
+/// whether the columnar engine computes the condition or not.
+pub(super) async fn deletes(columns: &str, rows: &[&str], cases: &[(&str, usize)]) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for lie in ALL {
         placed(&db, &mut s, "t", columns, &rows_of(rows), lie).await;
-        for (cond, want, refused) in cases {
+        for (cond, want) in cases {
             ok(&db, &mut s, "BEGIN").await;
             let got = tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await;
-            if *refused && matches!(lie, Lie::Groups | Lie::Both) {
-                let e = got.expect_err(cond);
-                assert!(e.contains("0A000"), "{lie:?}: {cond}: {e}");
-            } else {
-                assert_eq!(got, Ok(format!("DELETE {want}")), "{lie:?}: {cond}");
-                assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, (rows.len() - want).to_string(), "{lie:?}: {cond}");
-            }
+            assert_eq!(got, Ok(format!("DELETE {want}")), "{lie:?}: {cond}");
+            assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, (rows.len() - want).to_string(), "{lie:?}: {cond}");
             ok(&db, &mut s, "ROLLBACK").await;
             assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, rows.len().to_string(), "{lie:?}: {cond}");
         }
@@ -177,13 +172,13 @@ async fn a_delete_by_a_value_with_no_byte_order_takes_the_right_rows() {
         WHOLE,
         &WHOLE_ROWS,
         &[
-            ("a <> '{1,2,3}'", 1, false),
-            (r#"jb <> '{"a": 10}'"#, 1, false),
-            (r"bb = '\x61'", 1, false),
-            (r"bb <> '\x61'", 2, false),
-            (r"bb IN ('\x61', '\x00ff')", 2, false),
-            ("a IS NULL", 1, false),
-            ("jb IS NOT NULL AND id > 1", 2, false),
+            ("a <> '{1,2,3}'", 1),
+            (r#"jb <> '{"a": 10}'"#, 1),
+            (r"bb = '\x61'", 1),
+            (r"bb <> '\x61'", 2),
+            (r"bb IN ('\x61', '\x00ff')", 2),
+            ("a IS NULL", 1),
+            ("jb IS NOT NULL AND id > 1", 2),
         ],
     )
     .await;
@@ -296,7 +291,7 @@ async fn a_cidr_is_compared_with_an_inet() {
         ],
     )
     .await;
-    deletes(columns, &rows, &[("k = '10.0.0.0/8'::inet", 1, false), ("k = i", 2, false), ("k <> i", 1, false)]).await;
+    deletes(columns, &rows, &[("k = '10.0.0.0/8'::inet", 1), ("k = i", 2), ("k <> i", 1)]).await;
 }
 
 const CLOCK: &str = "id int, tm time, tz timetz, iv interval, p point, l line, s lseg, b box, c circle";
@@ -345,13 +340,13 @@ async fn a_delete_by_a_time_takes_the_rows_of_that_time() {
         CLOCK,
         &CLOCK_ROWS,
         &[
-            ("tm > '09:30'", 3, false),
-            ("tm = '11:00'", 1, false),
-            ("tm <> '11:00'", 3, false),
-            ("tm NOT IN ('11:00', '09:00')", 2, false),
-            ("tm IS NULL", 1, false),
-            ("iv > '2 days'", 1, false),
-            ("iv IS NOT NULL AND id > 1", 3, false),
+            ("tm > '09:30'", 3),
+            ("tm = '11:00'", 1),
+            ("tm <> '11:00'", 3),
+            ("tm NOT IN ('11:00', '09:00')", 2),
+            ("tm IS NULL", 1),
+            ("iv > '2 days'", 1),
+            ("iv IS NOT NULL AND id > 1", 3),
         ],
     )
     .await;
@@ -392,7 +387,7 @@ async fn a_quoted_name_in_mixed_case_is_the_column_it_names() {
         ],
     )
     .await;
-    deletes(columns, &rows, &[(r#""Name" = 'A'"#, 2, false), ("title = 'x'", 2, false), (r#""Order No" > 15 AND "Name" IS NOT NULL"#, 1, false)]).await;
+    deletes(columns, &rows, &[(r#""Name" = 'A'"#, 2), ("title = 'x'", 2), (r#""Order No" > 15 AND "Name" IS NOT NULL"#, 1)]).await;
 }
 
 const NARROW: &str = "id int, c char(4), c2 char(2), vc varchar(5), tx text, f4 real, f8 float8, ts timestamp, i int";
@@ -462,12 +457,12 @@ async fn a_character_n_is_compared_and_shown_with_its_blanks_where_they_count() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_by_a_real_or_a_character_n_takes_postgresqls_rows() {
     // Rows beside these, for a delete that takes one too many.
-    deletes("id int, c char(4), vc varchar(5)", &["(1, 'ab', 'ab')", "(2, 'ab', 'ab ')", "(3, NULL, 'q')"], &[("c <> vc", 0, false), ("c = vc", 2, false)]).await;
-    deletes("id int, a char(4)", &["(1, 'x')", "(2, 'y')"], &[("a = 'x '::text", 0, false), ("a = 'x '", 1, false), ("a <> 'x'", 1, false)]).await;
+    deletes("id int, c char(4), vc varchar(5)", &["(1, 'ab', 'ab')", "(2, 'ab', 'ab ')", "(3, NULL, 'q')"], &[("c <> vc", 0), ("c = vc", 2)]).await;
+    deletes("id int, a char(4)", &["(1, 'x')", "(2, 'y')"], &[("a = 'x '::text", 0), ("a = 'x '", 1), ("a <> 'x'", 1)]).await;
     deletes(
         "id int, f4 real",
         &["(1, 0.1)", "(2, 0.5)", "(3, 1)", "(4, 2)", "(5, -0.25)", "(6, NULL)"],
-        &[("f4 NOT IN (0.1, 0.5)", 3, false), ("f4 IN (0.1, 0.5)", 2, false), ("f4::text = '0.1'", 1, false), ("f4 = 0.5", 1, false)],
+        &[("f4 NOT IN (0.1, 0.5)", 3), ("f4 IN (0.1, 0.5)", 2), ("f4::text = '0.1'", 1), ("f4 = 0.5", 1)],
     )
     .await;
 }

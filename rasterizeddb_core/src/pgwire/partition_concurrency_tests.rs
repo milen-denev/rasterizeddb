@@ -137,7 +137,10 @@ async fn concurrent_upserts_over_new_partitions_all_finish() {
             let mut added = 0u64;
             for day in 2..12 {
                 for order in [[day, day + 1], [day + 1, day]] {
-                    match send(&db, &mut s, &upsert("ma", &order)).await {
+                    // Each by itself: they meet in crossed orders by the
+                    // dozen, and every deadlock takes a second to be found,
+                    // here as in PostgreSQL.
+                    match within("an upsert", send(&db, &mut s, &upsert("ma", &order))).await {
                         Ok(_) => added += 2,
                         Err(e) => assert!(e.contains("40P01") || e.contains("40001"), "{e}"),
                     }
@@ -148,9 +151,230 @@ async fn concurrent_upserts_over_new_partitions_all_finish() {
     }
     let mut added = 1;
     for task in tasks {
-        added += within("an upsert", task).await.unwrap();
+        added += task.await.unwrap();
     }
     assert_eq!(pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ma").await[0][0], Some(added.to_string()));
+}
+
+/// A `DROP` that waited for the `CREATE` of a partition takes it out of its
+/// parent too, in a block as well: the table went and stayed listed, and no
+/// statement on the parent ran again. Under a snapshot from before, it is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_partition_that_was_waited_for_is_not_listed() {
+    let db = db().await;
+    let mut x = session(&db);
+    for (t, begin, refused) in [("da", "", false), ("dc", "BEGIN", false), ("dr", "BEGIN ISOLATION LEVEL REPEATABLE READ", true)] {
+        ok(&db, &mut x, &format!("CREATE TABLE {t} (a INT, b INT) PARTITION BY RANGE (a)")).await;
+        ok(&db, &mut x, &format!("CREATE TABLE {t}1 PARTITION OF {t} FOR VALUES FROM (0) TO (10)")).await;
+        ok(&db, &mut x, "BEGIN").await;
+        ok(&db, &mut x, &format!("CREATE TABLE {t}2 PARTITION OF {t} FOR VALUES FROM (10) TO (20)")).await;
+        let mut y = session(&db);
+        if !begin.is_empty() {
+            ok(&db, &mut y, begin).await;
+            ok(&db, &mut y, &format!("SELECT count(*) FROM {t}")).await;
+        }
+        let drop = spawn(&db, y, &format!("DROP TABLE IF EXISTS {t}2"));
+        tokio::time::sleep(SETTLE).await;
+        assert!(!drop.is_finished(), "{t}: the DROP did not wait");
+        ok(&db, &mut x, "COMMIT").await;
+        let (mut y, out) = within("the DROP", drop).await.unwrap();
+        match refused {
+            true => assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{t}: {out:?}"),
+            false => assert!(out.is_ok(), "{t}: {out:?}"),
+        }
+        if !begin.is_empty() {
+            let _ = send(&db, &mut y, if refused { "ROLLBACK" } else { "COMMIT" }).await;
+        }
+        assert_eq!(pg_rows(&db, &mut x, &format!("SELECT count(*)::text FROM {t}")).await[0][0].as_deref(), Some("0"), "{t}");
+        let stored = send(&db, &mut x, &format!("INSERT INTO {t} VALUES (15, 1)")).await;
+        assert_eq!(stored.is_ok(), refused, "{t}: {stored:?}");
+    }
+}
+
+/// What a block undoes of a `CREATE TABLE` that waited for the name is its
+/// own table and no other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_that_waited_undoes_its_own_table() {
+    let db = db().await;
+    let (mut x, mut y) = (session(&db), session(&db));
+    ok(&db, &mut x, "CREATE TABLE un (a INT)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE un").await;
+    ok(&db, &mut y, "BEGIN").await;
+    let made = spawn(&db, y, "CREATE TABLE un (b INT)");
+    tokio::time::sleep(SETTLE).await;
+    ok(&db, &mut x, "COMMIT").await;
+    let (mut y, out) = within("the CREATE", made).await.unwrap();
+    out.unwrap();
+    ok(&db, &mut y, "ROLLBACK").await;
+    let e = send(&db, &mut x, "SELECT * FROM un").await.unwrap_err();
+    assert!(e.contains("42P01"), "{e}");
+}
+
+/// Two blocks whose rows need the same new partition, and which each come to
+/// make it themselves: the second finds the first one's. It failed on the
+/// name, and its undo took the first one's table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_blocks_that_make_one_partition_share_it() {
+    let db = db().await;
+    let mut s = keyed(&db, "tw").await;
+    let other = StatementOwner { owner: LockOwner::autocommit(db.transactions.begin_owner()).unwrap(), kind: OwnerKind::Statement };
+    db.lock_table("tw_p20260102", Some(other), TableMode::AccessExclusive).await.unwrap();
+    let mut blocks = Vec::new();
+    for k in 1..3 {
+        let (db, mut s) = (db.clone(), session(&db));
+        blocks.push(tokio::spawn(async move {
+            ok(&db, &mut s, "BEGIN").await;
+            let stored = send(&db, &mut s, &format!("INSERT INTO tw VALUES ('2026-01-02 00:00:00+00', {k}, 1)")).await;
+            let _ = send(&db, &mut s, "COMMIT").await;
+            stored
+        }));
+    }
+    // Longer than the two of them wait beside their statements.
+    tokio::time::sleep(Duration::from_millis(7_000)).await;
+    db.row_locks.release_owner(other.owner);
+    for block in blocks {
+        within("a block", block).await.unwrap().unwrap();
+    }
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM tw").await[0][0].as_deref(), Some("3"));
+}
+
+/// A row whose partition another block drops: 40001, and by then the parent
+/// has no place for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_whose_partition_is_dropped_meanwhile_may_be_run_again() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE gi (a INT) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut x, "CREATE TABLE gi1 PARTITION OF gi FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE gi1").await;
+    let stored = spawn(&db, session(&db), "INSERT INTO gi VALUES (1)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!stored.is_finished(), "the INSERT did not wait");
+    ok(&db, &mut x, "COMMIT").await;
+    let (mut y, out) = within("the INSERT", stored).await.unwrap();
+    assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{out:?}");
+    let again = send(&db, &mut y, "INSERT INTO gi VALUES (1)").await.unwrap_err();
+    assert!(again.contains("23514"), "{again}");
+}
+
+/// The same through a MERGE, whose errors reach the client as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_whose_partition_is_dropped_meanwhile_may_be_run_again() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE gm (a INT) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut x, "CREATE TABLE gm1 PARTITION OF gm FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE gm1").await;
+    let merge = "MERGE INTO gm USING (VALUES (1)) AS s(a) ON gm.a = s.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a)";
+    let stored = spawn(&db, session(&db), merge);
+    tokio::time::sleep(SETTLE).await;
+    assert!(!stored.is_finished(), "the MERGE did not wait");
+    ok(&db, &mut x, "COMMIT").await;
+    let (_, out) = within("the MERGE", stored).await.unwrap();
+    assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{out:?}");
+}
+
+/// A partitioned table made in a block over a name another block drops waits
+/// for that block, and goes with its own ROLLBACK as a plain table does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_table_over_a_name_being_dropped_is_rolled_back() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE pn (a INT)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE pn").await;
+    let mut y = session(&db);
+    ok(&db, &mut y, "BEGIN").await;
+    let made = spawn(&db, y, "CREATE TABLE pn (a INT) PARTITION BY RANGE (a)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!made.is_finished(), "the CREATE did not wait for the DROP");
+    ok(&db, &mut x, "COMMIT").await;
+    let (mut y, out) = within("the CREATE", made).await.unwrap();
+    out.unwrap();
+    ok(&db, &mut y, "ROLLBACK").await;
+    let e = send(&db, &mut x, "SELECT * FROM pn").await.unwrap_err();
+    assert!(e.contains("42P01"), "{e}");
+}
+
+/// `DROP TABLE IF EXISTS t; CREATE TEMP TABLE t` in blocks beside each other:
+/// a name no table has is not kept locked, written in a function too. One
+/// the block renamed a table from is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_keeps_no_lock_on_a_name_it_found_no_table_under() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE was (a INT)").await;
+    ok(&db, &mut x, "CREATE FUNCTION gone() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN DROP TABLE IF EXISTS nn; RETURN 1; END $$").await;
+    for dropped in ["DROP TABLE IF EXISTS nn", "SELECT gone()"] {
+        ok(&db, &mut x, "BEGIN").await;
+        ok(&db, &mut x, dropped).await;
+        let (_, out) = within("a DROP beside it", spawn(&db, session(&db), "DROP TABLE IF EXISTS nn")).await.unwrap();
+        out.unwrap();
+        ok(&db, &mut x, "COMMIT").await;
+    }
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "ALTER TABLE was RENAME TO now_is").await;
+    ok(&db, &mut x, "DROP TABLE IF EXISTS was").await;
+    let made = spawn(&db, session(&db), "CREATE TABLE was (b INT)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!made.is_finished(), "the CREATE did not wait for the rename");
+    ok(&db, &mut x, "ROLLBACK").await;
+    let (_, out) = within("the CREATE", made).await.unwrap();
+    assert!(out.is_err_and(|e| e.contains("42P07")));
+    ok(&db, &mut x, "SELECT a FROM was").await;
+}
+
+/// `CREATE TABLE IF NOT EXISTS` of a table that is there waits for none of
+/// its readers and writers and keeps nothing on it. While another block makes
+/// the table, it waits for that block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_if_not_exists_of_a_table_that_is_there_takes_no_lock() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE lk (a INT)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "INSERT INTO lk VALUES (1)").await;
+    let mut y = session(&db);
+    within("in a statement of its own", ok(&db, &mut y, "CREATE TABLE IF NOT EXISTS lk (a INT)")).await;
+    ok(&db, &mut y, "BEGIN").await;
+    within("in a block", ok(&db, &mut y, "CREATE TABLE IF NOT EXISTS lk (a INT)")).await;
+    within("a write beside it", ok(&db, &mut x, "INSERT INTO lk VALUES (2)")).await;
+    ok(&db, &mut x, "COMMIT").await;
+    within("a change of it beside the block", ok(&db, &mut x, "ALTER TABLE lk ADD COLUMN b INT")).await;
+    ok(&db, &mut y, "COMMIT").await;
+    for (end, there) in [("COMMIT", true), ("ROLLBACK", false)] {
+        ok(&db, &mut x, "BEGIN").await;
+        ok(&db, &mut x, "DROP TABLE IF EXISTS made").await;
+        ok(&db, &mut x, "CREATE TABLE made (a INT)").await;
+        ok(&db, &mut y, "BEGIN").await;
+        let wait = spawn(&db, y, "CREATE TABLE IF NOT EXISTS made (b INT)");
+        tokio::time::sleep(SETTLE).await;
+        assert!(!wait.is_finished(), "it did not wait for the block that makes the table");
+        ok(&db, &mut x, end).await;
+        let (back, out) = within("the CREATE", wait).await.unwrap();
+        y = back;
+        out.unwrap();
+        ok(&db, &mut y, if there { "SELECT a FROM made" } else { "SELECT b FROM made" }).await;
+        if there {
+            within("a write beside the block", ok(&db, &mut x, "INSERT INTO made VALUES (1)")).await;
+        }
+        ok(&db, &mut y, "COMMIT").await;
+        ok(&db, &mut x, "DROP TABLE made").await;
+    }
+}
+
+/// The statements that are the first to need a catalogue's table, at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_objects_of_a_kind_are_made_beside_each_other() {
+    let db = db().await;
+    let made: Vec<Running> = (0..6).map(|i| spawn(&db, session(&db), &format!("CREATE DOMAIN first{i} AS INT CHECK (VALUE > 0)"))).collect();
+    for one in made {
+        within("a CREATE DOMAIN", one).await.unwrap().1.unwrap();
+    }
 }
 
 /// How a read is made, and how its count comes back.
@@ -356,26 +580,22 @@ async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
     }
 }
 
-/// What a WITH item before a write may not do: be worked out once for each
-/// partition when that shows.
+/// A WITH item before a write that would give each partition's statement
+/// other rows, or write more than once, is run once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_with_item_that_answers_anew_does_not_feed_a_write_of_a_parent() {
+async fn a_with_item_that_answers_anew_feeds_a_write_of_a_parent_once() {
     let db = db().await;
     let mut s = session(&db);
     days(&db, "wv").await;
     ok(&db, &mut s, "INSERT INTO wv VALUES (TIMESTAMPTZ '2026-01-02 00:00:00+00', 4)").await;
     ok(&db, &mut s, "CREATE TABLE wq (id INT)").await;
-    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (2)").await;
-    let before = pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await;
-    for write in [
-        "WITH q AS (SELECT random() AS r) UPDATE wv SET a = 0 WHERE (SELECT r FROM q) >= 0",
-        "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id",
-    ] {
-        let e = send(&db, &mut s, write).await.expect_err(write);
-        assert!(e.contains("0A000"), "{write}: {e}");
-    }
-    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await, before);
-    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("2"));
+    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (4)").await;
+    let held = "SELECT count(*)::text, sum(a)::text FROM wv";
+    ok(&db, &mut s, "WITH q AS (SELECT random() AS r) UPDATE wv SET a = a + 1 WHERE (SELECT r FROM q) >= 0").await;
+    assert_eq!(pg_rows(&db, &mut s, held).await[0], [Some("4".to_string()), Some("14".to_string())]);
+    ok(&db, &mut s, "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id").await;
+    assert_eq!(pg_rows(&db, &mut s, held).await[0], [Some("3".to_string()), Some("10".to_string())]);
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("0"));
 }
 
 /// Such a write beside another writer of its rows loses no update: replayed

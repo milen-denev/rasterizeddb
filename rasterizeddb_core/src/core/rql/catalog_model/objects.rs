@@ -26,6 +26,9 @@ pub(super) const JAVASCRIPT: i64 = 13_001;
 pub(crate) struct UserTypes {
     pub enums: Vec<EnumType>,
     pub domains: Vec<Domain>,
+    pub collations: Vec<crate::core::rql::collations::Collation>,
+    /// The columns given one of those: table, column, collation.
+    pub collated: Vec<(String, String, String)>,
 }
 
 /// A type as `information_schema` spells it out (`columns`, `domains`,
@@ -74,9 +77,15 @@ fn written_typmod(text: &str, oid: i64) -> i64 {
 
 impl UserTypes {
     pub(crate) async fn load(database: &Arc<Database>, tx: Option<crate::core::mvcc::transaction::TxId>) -> UserTypes {
+        let collations = Box::pin(crate::core::rql::collations::load(database, None, tx)).await.unwrap_or_default();
         UserTypes {
             enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
             domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
+            collated: match collations.is_empty() {
+                true => Vec::new(),
+                false => crate::core::rql::comments::collated(database, tx).await.unwrap_or_default(),
+            },
+            collations,
         }
     }
 
@@ -270,11 +279,39 @@ pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Colu
 /// `varchar(80)` read through a view was `text`, a `numeric(10,2)` one
 /// `numeric`.
 pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], types: &UserTypes) -> Vec<(String, Vec<Column>)> {
+    // A view that joins `pg_class` is described over that catalogue, which
+    // lists the views' columns: those are not asked for again.
+    if DESCRIBING.try_with(|_| ()).is_ok() {
+        return views.iter().filter(|v| v.kind != ViewKind::Materialized).map(|v| (v.name.clone(), Vec::new())).collect();
+    }
+    DESCRIBING.scope((), view_columns_in(database, views, types, None)).await
+}
+
+tokio::task_local! {
+    /// Set while the views are described for a catalogue ([`view_columns`]).
+    static DESCRIBING: ();
+}
+
+/// [`view_columns`] as the transaction `tx` sees the views, which may have
+/// made them.
+pub(crate) async fn view_columns_in(
+    database: &Arc<Database>,
+    views: &[ViewDef],
+    types: &UserTypes,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Vec<(String, Vec<Column>)> {
     let mut out: Vec<(String, Vec<Column>)> = Vec::new();
     for view in views.iter().filter(|v| v.kind != ViewKind::Materialized) {
-        let select = format!("SELECT * FROM {}", quote_ident(&view.name));
+        let mut select = format!("SELECT * FROM {}", quote_ident(&view.name));
+        // A description sees what is committed alone: a view of the
+        // transaction's own is written out for it.
+        if tx.is_some()
+            && let Ok(Some(expanded)) = Box::pin(crate::core::rql::views::expand(database, &select, tx, Default::default())).await
+        {
+            select = expanded;
+        }
         let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
-            Ok(Some((fields, true))) => fields,
+            Ok(Some((fields, exact))) if exact || tx.is_some() => fields,
             _ => Vec::new(),
         };
         let columns = fields
@@ -283,6 +320,8 @@ pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], ty
             .map(|(i, (name, ty))| {
                 let oid = ty.pg_oid() as i64;
                 let (len, collation) = types.storage(oid);
+                // The describe keeps the view's own columns in their order.
+                let default = view.columns.get(i).and_then(|own| view.settings.defaults.iter().find(|(column, _)| column == own));
                 Column {
                     attnum: i as i64 + 1,
                     name: name.clone(),
@@ -290,7 +329,7 @@ pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], ty
                     typmod: ty.pg_typmod() as i64,
                     len,
                     not_null: false,
-                    default: None,
+                    default: default.map(|(_, value)| value.clone()),
                     identity: "",
                     generated: "",
                     collation,
@@ -317,6 +356,7 @@ fn settle_views(database: &Database, views: &[ViewDef], types: &UserTypes, done:
             let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
             let mut columns = done[i].1.clone();
             settle(&mut columns, origins.as_deref(), types, false);
+            sources.settle_enums(view, &mut columns, 0);
             let same = columns.iter().zip(&done[i].1).all(|(a, b)| (a.type_oid, a.typmod) == (b.type_oid, b.typmod));
             if !same {
                 done[i].1 = columns;
@@ -343,6 +383,7 @@ pub(super) fn settle_materialized(
     let sources = Sources { database, views, types, done };
     let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
     settle(columns, origins.as_deref(), types, true);
+    sources.settle_enums(view, columns, 0);
 }
 
 /// The columns a query's `FROM` list may show.
@@ -371,8 +412,41 @@ impl Sources<'_> {
         if depth < 8 && let Some(view) = self.views.iter().find(|v| v.kind == ViewKind::Materialized && v.name.eq_ignore_ascii_case(name)) {
             let origins = origins_over(&view.definition, &|n| self.columns(n, depth + 1));
             settle(&mut columns, origins.as_deref(), self.types, true);
+            self.settle_enums(view, &mut columns, depth);
         }
         Some((oid_of(name), cut(&columns)))
+    }
+
+    /// The enum type of each of `view`'s columns that computes a value of
+    /// one (`'ok'::mood`, a `CASE` of its labels), which the engine has as
+    /// `text`.
+    fn settle_enums(&self, view: &ViewDef, columns: &mut [Column], depth: usize) {
+        let enums = &self.types.enums;
+        if enums.is_empty() || !columns.iter().any(|c| matches!(c.type_oid, 25 | 1009)) {
+            return;
+        }
+        use crate::core::rql::enum_order::ARRAY;
+        // An enum's array type is the one after it.
+        let of = |oid: i64| {
+            enums.iter().position(|e| e.oid() == oid).or_else(|| enums.iter().position(|e| e.oid() + 1 == oid).map(|at| at | ARRAY))
+        };
+        let known = |name: &str| -> Option<crate::core::rql::enum_order::Columns> {
+            let (_, columns) = self.columns(name, depth + 1)?;
+            Some(columns.into_iter().map(|c| (c.name, of(c.type_oid))).collect())
+        };
+        let Some(found) = crate::core::rql::enum_order::columns_of(&view.definition, enums, &known) else { return };
+        if found.len() != columns.len() {
+            return;
+        }
+        for (column, (_, ty)) in columns.iter_mut().zip(found) {
+            if let Some(ty) = ty
+                && column.type_oid == if ty & ARRAY == 0 { 25 } else { 1009 }
+            {
+                column.type_oid = enums[ty & !ARRAY].oid() + i64::from(ty & ARRAY != 0);
+                column.typmod = -1;
+                (column.len, column.collation) = self.types.storage(column.type_oid);
+            }
+        }
     }
 }
 
@@ -428,6 +502,8 @@ pub(crate) struct ProcRow {
     pub strict: bool,
     pub definer: bool,
     pub volatility: char,
+    /// `proconfig`: `Routine::settings`.
+    pub settings: Vec<String>,
 }
 
 /// The mode a procedure's parameter is written with, `mode` one of
@@ -468,6 +544,9 @@ impl ProcRow {
         let attributes = self.attributes();
         if !attributes.is_empty() {
             out.push_str(&format!(" {attributes}\n"));
+        }
+        for setting in &self.settings {
+            out.push_str(&format!(" {}\n", crate::core::rql::routine_settings::as_clause(setting)));
         }
         // A quote the body does not hold, as PostgreSQL makes one.
         let mut quote = tag.to_string();
@@ -601,6 +680,7 @@ pub(super) async fn procs(
                 body: r.body.clone(),
                 strict: r.strict,
                 volatility: r.volatility,
+                settings: r.settings,
             }
         })
         .collect()
@@ -612,9 +692,11 @@ pub(super) async fn procs(
 /// events.
 pub(super) fn trigger_type(t: &TriggerDef) -> i64 {
     let mut bits = i64::from(t.row_level);
-    if t.timing == Timing::Before {
-        bits |= 2;
-    }
+    bits |= match t.timing {
+        Timing::Before => 2,
+        Timing::After => 0,
+        Timing::Instead => 64,
+    };
     for event in &t.events {
         bits |= match event {
             Event::Insert => 4,
@@ -630,6 +712,7 @@ pub(super) fn timing_word(t: &TriggerDef) -> &'static str {
     match t.timing {
         Timing::Before => "BEFORE",
         Timing::After => "AFTER",
+        Timing::Instead => "INSTEAD OF",
     }
 }
 
@@ -660,8 +743,18 @@ pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) 
             }
         })
         .collect();
+    // As PostgreSQL writes them, the old rows first.
+    let mut referencing = String::new();
+    for (which, name) in [("OLD", &t.old_table), ("NEW", &t.new_table)] {
+        if let Some(name) = name {
+            referencing.push_str(&format!(" {which} TABLE AS {}", quote_ident(name)));
+        }
+    }
+    if !referencing.is_empty() {
+        referencing.insert_str(0, " REFERENCING");
+    }
     format!(
-        "CREATE TRIGGER {} {} {} ON {}{} FOR EACH {}{} {}",
+        "CREATE TRIGGER {} {} {} ON {}{}{referencing} FOR EACH {}{} {}",
         quote_ident(&t.name),
         timing_word(t),
         events.join(" OR "),

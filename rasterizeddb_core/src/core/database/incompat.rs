@@ -109,6 +109,26 @@ pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
 /// them.
 pub const ROLLUP_DISTINCT_V1: &str = "rollup_distinct_v1";
 
+/// A column-only table in the directory has a PRIMARY KEY or a UNIQUE
+/// constraint (`columnar::store::keys`). A build before 1.2.10 would write
+/// rows into it without looking for their keys in its row groups.
+pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
+
+/// A table in the directory has a `UNIQUE NULLS NOT DISTINCT` constraint or
+/// index (`UniqueKey::nulls_equal`). A build before 1.2.10 would take it for
+/// a plain one and let the second NULL in.
+pub const UNIQUE_NULLS_V1: &str = "unique_nulls_not_distinct_v1";
+
+/// A table in the directory has an exclusion constraint
+/// (`UniqueKey::exclusion`). A build before 1.2.10 would hold its columns
+/// unique, which refuses rows that may stand.
+pub const EXCLUSION_V1: &str = "exclusion_constraints_v1";
+
+/// A table in the directory is partitioned by a `numeric`, `double
+/// precision`, `time` or `bytea` column. A build before 1.2.10 knows no such
+/// key: it would read the parent as a table with no rows.
+pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -145,8 +165,12 @@ const DESCRIBED: &[(&str, &str)] = &[
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
+    (COLUMN_ONLY_KEYS_V1, "column-only tables with a PRIMARY KEY or UNIQUE constraint"),
+    (UNIQUE_NULLS_V1, "UNIQUE constraints and indexes with NULLS NOT DISTINCT"),
+    (EXCLUSION_V1, "exclusion constraints (EXCLUDE USING …)"),
     (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
+    (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
 ];
 
 /// The first released version that opens a directory carrying each flag. A
@@ -166,6 +190,10 @@ const FIRST_VERSION: &[(&str, [u16; 3])] = &[
     (COLUMNAR_V1, [1, 2, 9]),
     (ANALYTICS_TIME_UNIT_V1, [1, 2, 10]),
     (ROLLUP_DISTINCT_V1, [1, 2, 10]),
+    (COLUMN_ONLY_KEYS_V1, [1, 2, 10]),
+    (UNIQUE_NULLS_V1, [1, 2, 10]),
+    (EXCLUSION_V1, [1, 2, 10]),
+    (PARTITION_KEY_TYPES_V1, [1, 2, 10]),
 ];
 
 /// What a directory with no flag answers: the first version that reads the
@@ -264,7 +292,9 @@ fn built_in() -> &'static [&'static str] {
         if cfg!(feature = "persistent_indexes") {
             k.push(INDEX_STORE_V1);
         }
-        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1]);
+        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1, UNIQUE_NULLS_V1]);
+        k.push(PARTITION_KEY_TYPES_V1);
+        k.push(EXCLUSION_V1);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -276,6 +306,7 @@ fn built_in() -> &'static [&'static str] {
         }
         if cfg!(feature = "columnar") {
             k.push(COLUMNAR_V1);
+            k.push(COLUMN_ONLY_KEYS_V1);
         }
         k
     })
@@ -555,6 +586,12 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
     for database in directories_needing_composite_foreign_keys(dir)? {
         require(&database, COMPOSITE_FOREIGN_KEY_V1)?;
     }
+    for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_equal_nulls)? {
+        require(&database, UNIQUE_NULLS_V1)?;
+    }
+    for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_an_exclusion)? {
+        require(&database, EXCLUSION_V1)?;
+    }
     // A build without the feature cannot set this flag, nor open what needs
     // it; it is set by one that can.
     if known().contains(&COMPRESSED_VALUES_V1) {
@@ -564,6 +601,7 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
     }
     for (catalogue, text, flag) in [
         (crate::core::rql::declared_partitions::PART_TABLE, "\ntime_unit=", ANALYTICS_TIME_UNIT_V1),
+        (crate::core::rql::declared_partitions::PART_TABLE, crate::core::rql::declared_partitions::LATER_KEY_TYPES, PARTITION_KEY_TYPES_V1),
         (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
     ] {
         for database in directories_with(dir, catalogue, text)? {
@@ -593,6 +631,23 @@ pub fn fence_composite_foreign_keys(dir: &Path, keys: &[crate::core::rql::foreig
         return Ok(());
     }
     require(dir, COMPOSITE_FOREIGN_KEY_V1)
+}
+
+/// Sets [`UNIQUE_NULLS_V1`], [`EXCLUSION_V1`] and [`COLUMN_ONLY_KEYS_V1`] in `dir` when a
+/// table's keys need them and the flag is not set yet, as
+/// [`fence_composite_foreign_keys`] does its own.
+pub fn fence_unique_keys(dir: &Path, schema: &crate::core::row::schema::TableSchema) -> io::Result<()> {
+    let keys = || schema.unique_keys.iter().filter(|k| !k.is_deleted);
+    let equal = keys().any(|k| k.nulls_equal);
+    let column_only = schema.special.is_column_only()
+        && (keys().next().is_some() || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted));
+    let excludes = keys().any(|k| k.exclusion.is_some());
+    for (needed, flag) in [(equal, UNIQUE_NULLS_V1), (excludes, EXCLUSION_V1), (column_only, COLUMN_ONLY_KEYS_V1)] {
+        if needed && !flags(dir).map_err(io::Error::other)?.iter().any(|f| f == flag) {
+            require(dir, flag)?;
+        }
+    }
+    Ok(())
 }
 
 /// The database directories under `dir` whose tables hold a live composite

@@ -23,6 +23,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::sql_scan::shown_spaces;
+use crate::pgwire::held_wire::HeldWire;
 use crate::pgwire::proxied::{
     BridgeOptions, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
@@ -267,14 +268,7 @@ pub(crate) struct Session {
     temp_prefix: String,
     /// Open cursors (an execute with CURSOR_TYPE_READ_ONLY), by statement:
     /// the columns and the rows not fetched yet.
-    cursors: HashMap<
-        u32,
-        (
-            Vec<MyColumn>,
-            std::collections::VecDeque<Vec<Option<String>>>,
-            crate::pgwire::proxied::KeptRows,
-        ),
-    >,
+    cursors: HashMap<u32, (Vec<MyColumn>, HeldWire)>,
     /// The error last written, for a procedure's handlers.
     last_error: Option<MyError>,
     /// How deep in CALLs.
@@ -1394,7 +1388,7 @@ impl Session {
                     }
                     self.end_of_rows(false);
                 }
-                0x1c => self.com_fetch(body),
+                0x1c => self.com_fetch(body).await?,
                 0x1f => {
                     self.reset_connection().await;
                     self.ok(0, 0, "");
@@ -4031,7 +4025,7 @@ fn described_from(
         let unique: Vec<String> = schema
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.columns.len() == 1)
+            .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.len() == 1)
             // A key on a collation's companion is a key on its column.
             .map(|k| {
                 crate::core::rql::collation::companion_of(&k.columns[0])
@@ -4061,7 +4055,7 @@ fn described_from(
                 schema
                     .unique_keys
                     .iter()
-                    .filter(|k| !k.is_deleted && k.columns.len() > 1)
+                    .filter(|k| !k.is_deleted && k.exclusion.is_none() && k.columns.len() > 1)
                     .map(|k| k.columns[0].clone()),
             )
             .collect();
@@ -4173,7 +4167,7 @@ pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<
         if let Some(pk) = &schema.primary_key {
             push("PRIMARY", false, std::slice::from_ref(pk), "BTREE");
         }
-        for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+        for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()) {
             // The primary key's own constraint is the PRIMARY row already.
             if schema
                 .primary_key
@@ -4986,7 +4980,6 @@ impl Session {
         prepared: &Prepared,
         values: Vec<Option<ParamValue>>,
     ) -> Result<(), MyError> {
-        let mut kept = crate::pgwire::proxied::KeptRows::default();
         let (columns, rows) = match &prepared.engine_name {
             Some(name) => {
                 let params: Vec<(i16, Option<Vec<u8>>)> = values
@@ -5015,40 +5008,7 @@ impl Session {
                 b.describe(b'P', "");
                 b.execute("", 0);
                 b.sync();
-                let mut error = None;
-                let mut fields = Vec::new();
-                let mut rows = std::collections::VecDeque::new();
-                loop {
-                    let frame = match b.next().await {
-                        Err(_) if error.is_some() => break,
-                        read => read.map_err(|e| MyError::new(2013, "HY000", e.to_string()))?,
-                    };
-                    match frame.tag {
-                        b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
-                        b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
-                        b'D' if error.is_some() => {}
-                        b'D' => {
-                            if let Ok(cells) = data_row_cells(frame.body) {
-                                if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
-                                    rows = std::collections::VecDeque::new();
-                                    error = Some(full);
-                                    continue;
-                                }
-                                rows.push_back(
-                                    cells
-                                        .iter()
-                                        .map(|c| c.map(|v| String::from_utf8_lossy(v).into_owned()))
-                                        .collect(),
-                                );
-                            }
-                        }
-                        b'Z' => break,
-                        _ => {}
-                    }
-                }
-                if let Some(e) = error {
-                    return Err(results::error_from_engine(&e));
-                }
+                let (fields, rows) = self.held_rows().await?;
                 (self.describe_fields(&fields), rows)
             }
             None => {
@@ -5071,7 +5031,7 @@ impl Session {
                     })
                     .collect();
                 // In the database it is about, as `Self::statement` runs it.
-                let read = match self.other_database(&tokens)? {
+                match self.other_database(&tokens)? {
                     None => self.cursor_rows(&prepared.sql, tokens).await?,
                     Some(database) => {
                         self.may_leave(&database, &tokens).await?;
@@ -5080,12 +5040,7 @@ impl Session {
                         self.leave_database(home).await;
                         read?
                     }
-                };
-                for row in &read.1 {
-                    let bytes: usize = row.iter().flatten().map(String::len).sum();
-                    kept.keep(bytes, row.len()).map_err(|e| results::error_from_engine(&e))?;
                 }
-                read
             }
         };
         let schema = self.database_name().to_string();
@@ -5102,7 +5057,7 @@ impl Session {
         } else {
             results::write_eof(&mut self.io, status, warnings);
         }
-        self.cursors.insert(id, (columns, rows, kept));
+        self.cursors.insert(id, (columns, rows));
         Ok(())
     }
 
@@ -5111,39 +5066,82 @@ impl Session {
         &mut self,
         sql: &[u8],
         tokens: Vec<Token>,
-    ) -> Result<(Vec<MyColumn>, std::collections::VecDeque<Vec<Option<String>>>), MyError> {
+    ) -> Result<(Vec<MyColumn>, HeldWire), MyError> {
         let tokens = self.rename_temp_references(tokens);
         self.load_columns_view(&tokens).await;
         self.load_system_views(&tokens).await?;
         let forward = self.translated(sql, tokens, false)?;
         let sql = forward.statements.last().cloned().unwrap_or_default();
-        let (fields, rows) = self.fetch(&sql).await.map_err(|e| results::error_from_engine(&e))?;
-        Ok((self.describe_fields(&fields), rows.into_iter().collect()))
+        self.bridge().query(&sql);
+        let (fields, rows) = self.held_rows().await?;
+        Ok((self.describe_fields(&fields), rows))
     }
 
-    fn com_fetch(&mut self, body: &[u8]) {
+    /// The answer to what the engine was just sent, its rows kept for the
+    /// client to fetch: in a temporary file, past the first of them.
+    async fn held_rows(&mut self) -> Result<(Vec<PgField>, HeldWire), MyError> {
+        let mut rows = HeldWire::new(self.database());
+        let b = self.bridge();
+        let mut error = None;
+        let mut fields = Vec::new();
+        let mut kept = Ok(());
+        loop {
+            let frame = match b.next().await {
+                Err(_) if error.is_some() => break,
+                read => read.map_err(|e| MyError::new(2013, "HY000", e.to_string()))?,
+            };
+            match frame.tag {
+                b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
+                b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
+                // After a failure the rest is read all the same, so that the
+                // connection is at its next answer.
+                b'D' if kept.is_ok() => kept = rows.push_row(frame.body),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if let Some(e) = error {
+            return Err(results::error_from_engine(&e));
+        }
+        // Neither a file nor memory for them.
+        kept.map_err(|message| {
+            results::error_from_engine(&PgNotice { code: "53200".into(), message, ..Default::default() })
+        })?;
+        Ok((fields, rows))
+    }
+
+    async fn com_fetch(&mut self, body: &[u8]) -> io::Result<()> {
         let mut r = Reader::new(body);
         let id = r.u32().unwrap_or(0);
         let n = r.u32().unwrap_or(0).max(1) as usize;
         log::debug!("COM_STMT_FETCH statement {id}: {n} rows");
-        let Some((columns, mut rows, kept)) = self.cursors.remove(&id) else {
+        let Some((columns, mut rows)) = self.cursors.remove(&id) else {
             self.err(&MyError::new(
                 1421,
                 "HY000",
                 format!("The statement ({id}) has no open cursor."),
             ));
-            return;
+            return Ok(());
         };
         for _ in 0..n {
-            let Some(row) = rows.pop_front() else { break };
-            let cells: Vec<Option<&[u8]>> = row
-                .iter()
-                .map(|c| c.as_deref().map(str::as_bytes))
-                .collect();
-            let _ = results::write_binary_row(&mut self.io, &columns, &cells);
+            let cells = match rows.next() {
+                Ok(Some(row)) => data_row_cells(&row[5..]).map_err(|e| e.to_string()),
+                Ok(None) => break,
+                Err(e) => Err(e),
+            };
+            let sent = cells.and_then(|cells| results::write_binary_row(&mut self.io, &columns, &cells));
+            // The cursor is closed: a row of it cannot be sent.
+            if let Err(e) = sent {
+                self.err(&not_kept(e));
+                return Ok(());
+            }
+            if self.io.pending() > 64 * 1024 {
+                self.limit_writes();
+                self.io.flush().await?;
+            }
         }
         let mut status = self.status(false) | SERVER_STATUS_CURSOR_EXISTS;
-        if rows.is_empty() {
+        if rows.left() == 0 {
             status |= SERVER_STATUS_LAST_ROW_SENT;
         }
         let warnings = self.warnings.len() as u16;
@@ -5152,10 +5150,16 @@ impl Session {
         } else {
             results::write_eof(&mut self.io, status, warnings);
         }
-        if !rows.is_empty() {
-            self.cursors.insert(id, (columns, rows, kept));
+        if rows.left() > 0 {
+            self.cursors.insert(id, (columns, rows));
         }
+        Ok(())
     }
+}
+
+/// A cursor's rows could not be read again or sent.
+fn not_kept(message: String) -> MyError {
+    MyError::new(1105, "HY000", message)
 }
 
 /// A block of a running procedure: its variables, cursors and handlers.

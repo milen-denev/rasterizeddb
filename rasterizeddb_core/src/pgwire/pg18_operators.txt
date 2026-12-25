@@ -1,0 +1,799 @@
+15 =(integer,bigint)	b	mh	23	20	16	416	36	852	101	105
+36 <>(integer,bigint)	b		23	20	16	417	15	853	102	106
+37 <(integer,bigint)	b		23	20	16	419	82	854	103	107
+58 <(boolean,boolean)	b		16	16	16	59	1695	56	103	107
+59 >(boolean,boolean)	b		16	16	16	58	1694	57	104	108
+76 >(integer,bigint)	b		23	20	16	418	80	855	104	108
+80 <=(integer,bigint)	b		23	20	16	430	76	856	336	386
+82 >=(integer,bigint)	b		23	20	16	420	37	857	337	398
+85 <>(boolean,boolean)	b		16	16	16	85	91	84	102	106
+91 =(boolean,boolean)	b	mh	16	16	16	91	85	60	101	105
+92 =("char","char")	b	mh	18	18	16	92	630	61	101	105
+93 =(name,name)	b	mh	19	19	16	93	643	62	101	105
+94 =(smallint,smallint)	b	mh	21	21	16	94	519	63	101	105
+95 <(smallint,smallint)	b		21	21	16	520	524	64	103	107
+96 =(integer,integer)	b	mh	23	23	16	96	518	65	101	105
+97 <(integer,integer)	b		23	23	16	521	525	66	103	107
+98 =(text,text)	b	mh	25	25	16	98	531	67	101	105
+254 =(name,text)	b	mh	19	25	16	260	259	240	101	105
+255 <(name,text)	b		19	25	16	264	257	241	103	107
+256 <=(name,text)	b		19	25	16	263	258	242	336	386
+257 >=(name,text)	b		19	25	16	262	255	243	337	398
+258 >(name,text)	b		19	25	16	261	256	244	104	108
+259 <>(name,text)	b		19	25	16	265	254	245	102	106
+260 =(text,name)	b	mh	25	19	16	254	265	247	101	105
+261 <(text,name)	b		25	19	16	258	263	248	103	107
+262 <=(text,name)	b		25	19	16	257	264	249	336	386
+263 >=(text,name)	b		25	19	16	256	261	250	337	398
+264 >(text,name)	b		25	19	16	255	262	251	104	108
+265 <>(text,name)	b		25	19	16	259	260	252	102	106
+349 ||(anycompatiblearray,anycompatible)	b		5078	5077	5078	0	0	378	0	0
+352 =(xid,xid)	b	h	28	28	16	352	3315	68	101	105
+353 =(xid,integer)	b		28	23	16	0	3316	1319	101	105
+374 ||(anycompatible,anycompatiblearray)	b		5077	5078	5078	0	0	379	0	0
+375 ||(anycompatiblearray,anycompatiblearray)	b		5078	5078	5078	0	0	383	0	0
+385 =(cid,cid)	b	h	29	29	16	385	0	69	101	105
+387 =(tid,tid)	b	mh	27	27	16	387	402	1292	101	105
+402 <>(tid,tid)	b		27	27	16	402	387	1265	102	106
+410 =(bigint,bigint)	b	mh	20	20	16	410	411	467	101	105
+411 <>(bigint,bigint)	b		20	20	16	411	410	468	102	106
+412 <(bigint,bigint)	b		20	20	16	413	415	469	103	107
+413 >(bigint,bigint)	b		20	20	16	412	414	470	104	108
+414 <=(bigint,bigint)	b		20	20	16	415	413	471	336	386
+415 >=(bigint,bigint)	b		20	20	16	414	412	472	337	398
+416 =(bigint,integer)	b	mh	20	23	16	15	417	474	101	105
+417 <>(bigint,integer)	b		20	23	16	36	416	475	102	106
+418 <(bigint,integer)	b		20	23	16	76	430	476	103	107
+419 >(bigint,integer)	b		20	23	16	37	420	477	104	108
+420 <=(bigint,integer)	b		20	23	16	82	419	478	336	386
+430 >=(bigint,integer)	b		20	23	16	80	418	479	337	398
+433 @>(box,point)	b		603	600	16	511	0	193	1302	1303
+439 %(bigint,bigint)	b		20	20	20	0	0	945	0	0
+473 @(NONE,bigint)	l		0	20	20	0	0	1230	0	0
+484 -(NONE,bigint)	l		0	20	20	0	0	462	0	0
+485 <<(polygon,polygon)	b		604	604	16	0	0	341	1300	1301
+486 &<(polygon,polygon)	b		604	604	16	0	0	342	1300	1301
+487 &>(polygon,polygon)	b		604	604	16	0	0	343	1300	1301
+488 >>(polygon,polygon)	b		604	604	16	0	0	344	1300	1301
+489 <@(polygon,polygon)	b		604	604	16	490	0	345	1302	1303
+490 @>(polygon,polygon)	b		604	604	16	489	0	340	1302	1303
+491 ~=(polygon,polygon)	b		604	604	16	491	0	339	101	105
+492 &&(polygon,polygon)	b		604	604	16	492	0	346	139	140
+493 <<(box,box)	b		603	603	16	0	0	188	1300	1301
+494 &<(box,box)	b		603	603	16	0	0	189	1300	1301
+495 &>(box,box)	b		603	603	16	0	0	190	1300	1301
+496 >>(box,box)	b		603	603	16	0	0	191	1300	1301
+497 <@(box,box)	b		603	603	16	498	0	192	1302	1303
+498 @>(box,box)	b		603	603	16	497	0	187	1302	1303
+499 ~=(box,box)	b		603	603	16	499	0	186	101	105
+500 &&(box,box)	b		603	603	16	500	0	125	139	140
+501 >=(box,box)	b		603	603	16	505	504	126	139	140
+502 >(box,box)	b		603	603	16	504	505	127	139	140
+503 =(box,box)	b		603	603	16	503	0	128	101	105
+504 <(box,box)	b		603	603	16	502	501	129	139	140
+505 <=(box,box)	b		603	603	16	501	502	130	139	140
+506 >^(point,point)	b		600	600	16	0	0	131	1300	1301
+507 <<(point,point)	b		600	600	16	0	0	132	1300	1301
+508 >>(point,point)	b		600	600	16	0	0	133	1300	1301
+509 <^(point,point)	b		600	600	16	0	0	134	1300	1301
+510 ~=(point,point)	b		600	600	16	510	713	135	101	105
+511 <@(point,box)	b		600	603	16	433	0	136	1302	1303
+512 <@(point,path)	b		600	602	16	755	0	137	0	0
+513 @@(NONE,box)	l		0	603	600	0	0	138	0	0
+514 *(integer,integer)	b		23	23	23	514	0	141	0	0
+517 <->(point,point)	b		600	600	701	517	0	991	0	0
+518 <>(integer,integer)	b		23	23	16	518	96	144	102	106
+519 <>(smallint,smallint)	b		21	21	16	519	94	145	102	106
+520 >(smallint,smallint)	b		21	21	16	95	522	146	104	108
+521 >(integer,integer)	b		23	23	16	97	523	147	104	108
+522 <=(smallint,smallint)	b		21	21	16	524	520	148	336	386
+523 <=(integer,integer)	b		23	23	16	525	521	149	336	386
+524 >=(smallint,smallint)	b		21	21	16	522	95	151	337	398
+525 >=(integer,integer)	b		23	23	16	523	97	150	337	398
+526 *(smallint,smallint)	b		21	21	21	526	0	152	0	0
+527 /(smallint,smallint)	b		21	21	21	0	0	153	0	0
+528 /(integer,integer)	b		23	23	23	0	0	154	0	0
+529 %(smallint,smallint)	b		21	21	21	0	0	155	0	0
+530 %(integer,integer)	b		23	23	23	0	0	156	0	0
+531 <>(text,text)	b		25	25	16	531	98	157	102	106
+532 =(smallint,integer)	b	mh	21	23	16	533	538	158	101	105
+533 =(integer,smallint)	b	mh	23	21	16	532	539	159	101	105
+534 <(smallint,integer)	b		21	23	16	537	542	160	103	107
+535 <(integer,smallint)	b		23	21	16	536	543	161	103	107
+536 >(smallint,integer)	b		21	23	16	535	540	162	104	108
+537 >(integer,smallint)	b		23	21	16	534	541	163	104	108
+538 <>(smallint,integer)	b		21	23	16	539	532	164	102	106
+539 <>(integer,smallint)	b		23	21	16	538	533	165	102	106
+540 <=(smallint,integer)	b		21	23	16	543	536	166	336	386
+541 <=(integer,smallint)	b		23	21	16	542	537	167	336	386
+542 >=(smallint,integer)	b		21	23	16	541	534	168	337	398
+543 >=(integer,smallint)	b		23	21	16	540	535	169	337	398
+544 *(smallint,integer)	b		21	23	23	545	0	170	0	0
+545 *(integer,smallint)	b		23	21	23	544	0	171	0	0
+546 /(smallint,integer)	b		21	23	23	0	0	172	0	0
+547 /(integer,smallint)	b		23	21	23	0	0	173	0	0
+550 +(smallint,smallint)	b		21	21	21	550	0	176	0	0
+551 +(integer,integer)	b		23	23	23	551	0	177	0	0
+552 +(smallint,integer)	b		21	23	23	553	0	178	0	0
+553 +(integer,smallint)	b		23	21	23	552	0	179	0	0
+554 -(smallint,smallint)	b		21	21	21	0	0	180	0	0
+555 -(integer,integer)	b		23	23	23	0	0	181	0	0
+556 -(smallint,integer)	b		21	23	23	0	0	182	0	0
+557 -(integer,smallint)	b		23	21	23	0	0	183	0	0
+558 -(NONE,integer)	l		0	23	23	0	0	212	0	0
+559 -(NONE,smallint)	l		0	21	21	0	0	213	0	0
+584 -(NONE,real)	l		0	700	700	0	0	206	0	0
+585 -(NONE,double precision)	l		0	701	701	0	0	220	0	0
+586 +(real,real)	b		700	700	700	586	0	204	0	0
+587 -(real,real)	b		700	700	700	0	0	205	0	0
+588 /(real,real)	b		700	700	700	0	0	203	0	0
+589 *(real,real)	b		700	700	700	589	0	202	0	0
+590 @(NONE,real)	l		0	700	700	0	0	207	0	0
+591 +(double precision,double precision)	b		701	701	701	591	0	218	0	0
+592 -(double precision,double precision)	b		701	701	701	0	0	219	0	0
+593 /(double precision,double precision)	b		701	701	701	0	0	217	0	0
+594 *(double precision,double precision)	b		701	701	701	594	0	216	0	0
+595 @(NONE,double precision)	l		0	701	701	0	0	221	0	0
+596 |/(NONE,double precision)	l		0	701	701	0	0	230	0	0
+597 ||/(NONE,double precision)	l		0	701	701	0	0	231	0	0
+606 <->(box,point)	b		603	600	701	615	0	357	0	0
+607 =(oid,oid)	b	mh	26	26	16	607	608	184	101	105
+608 <>(oid,oid)	b		26	26	16	608	607	185	102	106
+609 <(oid,oid)	b		26	26	16	610	612	716	103	107
+610 >(oid,oid)	b		26	26	16	609	611	1638	104	108
+611 <=(oid,oid)	b		26	26	16	612	610	717	336	386
+612 >=(oid,oid)	b		26	26	16	611	609	1639	337	398
+613 <->(point,line)	b		600	628	701	760	0	725	0	0
+614 <->(point,lseg)	b		600	601	701	761	0	363	0	0
+615 <->(point,box)	b		600	603	701	606	0	364	0	0
+616 <->(lseg,line)	b		601	628	701	762	0	727	0	0
+617 <->(lseg,box)	b		601	603	701	763	0	365	0	0
+618 <->(point,path)	b		600	602	701	784	0	371	0	0
+620 =(real,real)	b	mh	700	700	16	620	621	287	101	105
+621 <>(real,real)	b		700	700	16	621	620	288	102	106
+622 <(real,real)	b		700	700	16	623	625	289	103	107
+623 >(real,real)	b		700	700	16	622	624	291	104	108
+624 <=(real,real)	b		700	700	16	625	623	290	336	386
+625 >=(real,real)	b		700	700	16	624	622	292	337	398
+630 <>("char","char")	b		18	18	16	630	92	70	102	106
+631 <("char","char")	b		18	18	16	633	634	1246	103	107
+632 <=("char","char")	b		18	18	16	634	633	72	336	386
+633 >("char","char")	b		18	18	16	631	632	73	104	108
+634 >=("char","char")	b		18	18	16	632	631	74	337	398
+639 ~(name,text)	b		19	25	16	0	640	79	1818	1824
+640 !~(name,text)	b		19	25	16	0	639	1252	1821	1827
+641 ~(text,text)	b		25	25	16	0	642	1254	1818	1824
+642 !~(text,text)	b		25	25	16	0	641	1256	1821	1827
+643 <>(name,name)	b		19	19	16	643	93	659	102	106
+644 <>(oidvector,oidvector)	b		30	30	16	644	649	619	102	106
+645 <(oidvector,oidvector)	b		30	30	16	646	648	677	103	107
+646 >(oidvector,oidvector)	b		30	30	16	645	647	681	104	108
+647 <=(oidvector,oidvector)	b		30	30	16	648	646	678	336	386
+648 >=(oidvector,oidvector)	b		30	30	16	647	645	680	337	398
+649 =(oidvector,oidvector)	b	mh	30	30	16	649	644	679	101	105
+654 ||(text,text)	b		25	25	25	0	0	1258	0	0
+660 <(name,name)	b		19	19	16	662	663	655	103	107
+661 <=(name,name)	b		19	19	16	663	662	656	336	386
+662 >(name,name)	b		19	19	16	660	661	657	104	108
+663 >=(name,name)	b		19	19	16	661	660	658	337	398
+664 <(text,text)	b		25	25	16	666	667	740	103	107
+665 <=(text,text)	b		25	25	16	667	666	741	336	386
+666 >(text,text)	b		25	25	16	664	665	742	104	108
+667 >=(text,text)	b		25	25	16	665	664	743	337	398
+670 =(double precision,double precision)	b	mh	701	701	16	670	671	293	101	105
+671 <>(double precision,double precision)	b		701	701	16	671	670	294	102	106
+672 <(double precision,double precision)	b		701	701	16	674	675	295	103	107
+673 <=(double precision,double precision)	b		701	701	16	675	674	296	336	386
+674 >(double precision,double precision)	b		701	701	16	672	673	297	104	108
+675 >=(double precision,double precision)	b		701	701	16	673	672	298	337	398
+682 @(NONE,smallint)	l		0	21	21	0	0	1253	0	0
+684 +(bigint,bigint)	b		20	20	20	684	0	463	0	0
+685 -(bigint,bigint)	b		20	20	20	0	0	464	0	0
+686 *(bigint,bigint)	b		20	20	20	686	0	465	0	0
+687 /(bigint,bigint)	b		20	20	20	0	0	466	0	0
+688 +(bigint,integer)	b		20	23	20	692	0	1274	0	0
+689 -(bigint,integer)	b		20	23	20	0	0	1275	0	0
+690 *(bigint,integer)	b		20	23	20	694	0	1276	0	0
+691 /(bigint,integer)	b		20	23	20	0	0	1277	0	0
+692 +(integer,bigint)	b		23	20	20	688	0	1278	0	0
+693 -(integer,bigint)	b		23	20	20	0	0	1279	0	0
+694 *(integer,bigint)	b		23	20	20	690	0	1280	0	0
+695 /(integer,bigint)	b		23	20	20	0	0	1281	0	0
+706 <->(box,box)	b		603	603	701	706	0	978	0	0
+707 <->(path,path)	b		602	602	701	707	0	370	0	0
+708 <->(line,line)	b		628	628	701	708	0	239	0	0
+709 <->(lseg,lseg)	b		601	601	701	709	0	361	0	0
+712 <->(polygon,polygon)	b		604	604	701	712	0	729	0	0
+713 <>(point,point)	b		600	600	16	713	510	988	102	106
+731 +(point,point)	b		600	600	600	731	0	1441	0	0
+732 -(point,point)	b		600	600	600	0	0	1442	0	0
+733 *(point,point)	b		600	600	600	733	0	1443	0	0
+734 /(point,point)	b		600	600	600	0	0	1444	0	0
+735 +(path,path)	b		602	602	602	735	0	1435	0	0
+736 +(path,point)	b		602	600	602	0	0	1436	0	0
+737 -(path,point)	b		602	600	602	0	0	1437	0	0
+738 *(path,point)	b		602	600	602	0	0	1438	0	0
+739 /(path,point)	b		602	600	602	0	0	1439	0	0
+755 @>(path,point)	b		602	600	16	512	0	1426	0	0
+756 <@(point,polygon)	b		600	604	16	757	0	1429	1302	1303
+757 @>(polygon,point)	b		604	600	16	756	0	1428	1302	1303
+758 <@(point,circle)	b		600	718	16	759	0	1478	1302	1303
+759 @>(circle,point)	b		718	600	16	758	0	1477	1302	1303
+760 <->(line,point)	b		628	600	701	613	0	702	0	0
+761 <->(lseg,point)	b		601	600	701	614	0	380	0	0
+762 <->(line,lseg)	b		628	601	701	616	0	704	0	0
+763 <->(box,lseg)	b		603	601	701	617	0	381	0	0
+773 @(NONE,integer)	l		0	23	23	0	0	1251	0	0
+784 <->(path,point)	b		602	600	701	618	0	421	0	0
+792 =(path,path)	b		602	602	16	792	0	984	101	105
+793 <(path,path)	b		602	602	16	794	0	982	0	0
+794 >(path,path)	b		602	602	16	793	0	983	0	0
+795 <=(path,path)	b		602	602	16	796	0	985	0	0
+796 >=(path,path)	b		602	602	16	795	0	986	0	0
+797 #(NONE,path)	l		0	602	23	0	0	1432	0	0
+798 ?#(path,path)	b		602	602	16	0	0	973	0	0
+799 @-@(NONE,path)	l		0	602	701	0	0	987	0	0
+800 >^(box,box)	b		603	603	16	0	0	115	1300	1301
+801 <^(box,box)	b		603	603	16	0	0	116	1300	1301
+802 ?#(box,box)	b		603	603	16	0	0	125	139	140
+803 #(box,box)	b		603	603	603	0	0	980	0	0
+804 +(box,point)	b		603	600	603	0	0	1422	0	0
+805 -(box,point)	b		603	600	603	0	0	1423	0	0
+806 *(box,point)	b		603	600	603	0	0	1424	0	0
+807 /(box,point)	b		603	600	603	0	0	1425	0	0
+808 ?-(point,point)	b		600	600	16	808	0	990	0	0
+809 ?|(point,point)	b		600	600	16	809	0	989	0	0
+818 +(bigint,smallint)	b		20	21	20	822	0	837	0	0
+819 -(bigint,smallint)	b		20	21	20	0	0	838	0	0
+820 *(bigint,smallint)	b		20	21	20	824	0	839	0	0
+821 /(bigint,smallint)	b		20	21	20	0	0	840	0	0
+822 +(smallint,bigint)	b		21	20	20	818	0	841	0	0
+823 -(smallint,bigint)	b		21	20	20	0	0	942	0	0
+824 *(smallint,bigint)	b		21	20	20	820	0	943	0	0
+825 /(smallint,bigint)	b		21	20	20	0	0	948	0	0
+843 *(money,real)	b		790	700	790	845	0	846	0	0
+844 /(money,real)	b		790	700	790	0	0	847	0	0
+845 *(real,money)	b		700	790	790	843	0	848	0	0
+900 =(money,money)	b	m	790	790	16	900	901	888	101	105
+901 <>(money,money)	b		790	790	16	901	900	889	102	106
+902 <(money,money)	b		790	790	16	903	905	890	103	107
+903 >(money,money)	b		790	790	16	902	904	892	104	108
+904 <=(money,money)	b		790	790	16	905	903	891	336	386
+905 >=(money,money)	b		790	790	16	904	902	893	337	398
+906 +(money,money)	b		790	790	790	906	0	894	0	0
+907 -(money,money)	b		790	790	790	0	0	895	0	0
+908 *(money,double precision)	b		790	701	790	916	0	896	0	0
+909 /(money,double precision)	b		790	701	790	0	0	897	0	0
+912 *(money,integer)	b		790	23	790	917	0	864	0	0
+913 /(money,integer)	b		790	23	790	0	0	865	0	0
+914 *(money,smallint)	b		790	21	790	918	0	866	0	0
+915 /(money,smallint)	b		790	21	790	0	0	867	0	0
+916 *(double precision,money)	b		701	790	790	908	0	919	0	0
+917 *(integer,money)	b		23	790	790	912	0	862	0	0
+918 *(smallint,money)	b		21	790	790	914	0	863	0	0
+931 <<(inet,inet)	b		869	869	16	933	0	927	3560	3561
+932 <<=(inet,inet)	b		869	869	16	934	0	928	3560	3561
+933 >>(inet,inet)	b		869	869	16	931	0	929	3560	3561
+934 >>=(inet,inet)	b		869	869	16	932	0	930	3560	3561
+965 ^(double precision,double precision)	b		701	701	701	0	0	232	0	0
+966 +(aclitem[],aclitem)	b		1034	1033	1034	0	0	1035	0	0
+967 -(aclitem[],aclitem)	b		1034	1033	1034	0	0	1036	0	0
+968 @>(aclitem[],aclitem)	b		1034	1033	16	0	0	1037	0	0
+969 @@(NONE,lseg)	l		0	601	600	0	0	225	0	0
+971 @@(NONE,polygon)	l		0	604	600	0	0	227	0	0
+974 =(aclitem,aclitem)	b	h	1033	1033	16	974	0	1062	101	105
+1038 ^(numeric,numeric)	b		1700	1700	1700	0	0	1739	0	0
+1054 =(character,character)	b	mh	1042	1042	16	1054	1057	1048	101	105
+1055 ~(character,text)	b		1042	25	16	0	1056	1658	1818	1824
+1056 !~(character,text)	b		1042	25	16	0	1055	1659	1821	1827
+1057 <>(character,character)	b		1042	1042	16	1057	1054	1053	102	106
+1058 <(character,character)	b		1042	1042	16	1060	1061	1049	103	107
+1059 <=(character,character)	b		1042	1042	16	1061	1060	1050	336	386
+1060 >(character,character)	b		1042	1042	16	1058	1059	1051	104	108
+1061 >=(character,character)	b		1042	1042	16	1059	1058	1052	337	398
+1070 =(anyarray,anyarray)	b	mh	2277	2277	16	1070	1071	744	101	105
+1071 <>(anyarray,anyarray)	b		2277	2277	16	1071	1070	390	102	106
+1072 <(anyarray,anyarray)	b		2277	2277	16	1073	1075	391	103	107
+1073 >(anyarray,anyarray)	b		2277	2277	16	1072	1074	392	104	108
+1074 <=(anyarray,anyarray)	b		2277	2277	16	1075	1073	393	336	386
+1075 >=(anyarray,anyarray)	b		2277	2277	16	1074	1072	396	337	398
+1076 +(date,interval)	b		1082	1186	1114	2551	0	2071	0	0
+1077 -(date,interval)	b		1082	1186	1114	0	0	2072	0	0
+1093 =(date,date)	b	mh	1082	1082	16	1093	1094	1086	101	105
+1094 <>(date,date)	b		1082	1082	16	1094	1093	1091	102	106
+1095 <(date,date)	b		1082	1082	16	1097	1098	1087	103	107
+1096 <=(date,date)	b		1082	1082	16	1098	1097	1088	336	386
+1097 >(date,date)	b		1082	1082	16	1095	1096	1089	104	108
+1098 >=(date,date)	b		1082	1082	16	1096	1095	1090	337	398
+1099 -(date,date)	b		1082	1082	23	0	0	1140	0	0
+1100 +(date,integer)	b		1082	23	1082	2555	0	1141	0	0
+1101 -(date,integer)	b		1082	23	1082	0	0	1142	0	0
+1108 =(time without time zone,time without time zone)	b	mh	1083	1083	16	1108	1109	1145	101	105
+1109 <>(time without time zone,time without time zone)	b		1083	1083	16	1109	1108	1106	102	106
+1110 <(time without time zone,time without time zone)	b		1083	1083	16	1112	1113	1102	103	107
+1111 <=(time without time zone,time without time zone)	b		1083	1083	16	1113	1112	1103	336	386
+1112 >(time without time zone,time without time zone)	b		1083	1083	16	1110	1111	1104	104	108
+1113 >=(time without time zone,time without time zone)	b		1083	1083	16	1111	1110	1105	337	398
+1116 +(real,double precision)	b		700	701	701	1126	0	281	0	0
+1117 -(real,double precision)	b		700	701	701	0	0	282	0	0
+1118 /(real,double precision)	b		700	701	701	0	0	280	0	0
+1119 *(real,double precision)	b		700	701	701	1129	0	279	0	0
+1120 =(real,double precision)	b	mh	700	701	16	1130	1121	299	101	105
+1121 <>(real,double precision)	b		700	701	16	1131	1120	300	102	106
+1122 <(real,double precision)	b		700	701	16	1133	1125	301	103	107
+1123 >(real,double precision)	b		700	701	16	1132	1124	303	104	108
+1124 <=(real,double precision)	b		700	701	16	1135	1123	302	336	386
+1125 >=(real,double precision)	b		700	701	16	1134	1122	304	337	398
+1126 +(double precision,real)	b		701	700	701	1116	0	285	0	0
+1127 -(double precision,real)	b		701	700	701	0	0	286	0	0
+1128 /(double precision,real)	b		701	700	701	0	0	284	0	0
+1129 *(double precision,real)	b		701	700	701	1119	0	283	0	0
+1130 =(double precision,real)	b	mh	701	700	16	1120	1131	305	101	105
+1131 <>(double precision,real)	b		701	700	16	1121	1130	306	102	106
+1132 <(double precision,real)	b		701	700	16	1123	1135	307	103	107
+1133 >(double precision,real)	b		701	700	16	1122	1134	309	104	108
+1134 <=(double precision,real)	b		701	700	16	1125	1133	308	336	386
+1135 >=(double precision,real)	b		701	700	16	1124	1132	310	337	398
+1201 =(inet,inet)	b	mh	869	869	16	1201	1202	920	101	105
+1202 <>(inet,inet)	b		869	869	16	1202	1201	925	102	106
+1203 <(inet,inet)	b		869	869	16	1205	1206	921	103	107
+1204 <=(inet,inet)	b		869	869	16	1206	1205	922	336	386
+1205 >(inet,inet)	b		869	869	16	1203	1204	923	104	108
+1206 >=(inet,inet)	b		869	869	16	1204	1203	924	337	398
+1207 ~~(name,text)	b		19	25	16	0	1208	858	1819	1825
+1208 !~~(name,text)	b		19	25	16	0	1207	859	1822	1828
+1209 ~~(text,text)	b		25	25	16	0	1210	850	1819	1825
+1210 !~~(text,text)	b		25	25	16	0	1209	851	1822	1828
+1211 ~~(character,text)	b		1042	25	16	0	1212	1631	1819	1825
+1212 !~~(character,text)	b		1042	25	16	0	1211	1632	1822	1828
+1220 =(macaddr,macaddr)	b	mh	829	829	16	1220	1221	830	101	105
+1221 <>(macaddr,macaddr)	b		829	829	16	1221	1220	835	102	106
+1222 <(macaddr,macaddr)	b		829	829	16	1224	1225	831	103	107
+1223 <=(macaddr,macaddr)	b		829	829	16	1225	1224	832	336	386
+1224 >(macaddr,macaddr)	b		829	829	16	1222	1223	833	104	108
+1225 >=(macaddr,macaddr)	b		829	829	16	1223	1222	834	337	398
+1226 ~*(name,text)	b		19	25	16	0	1227	1240	1820	1826
+1227 !~*(name,text)	b		19	25	16	0	1226	1241	1823	1829
+1228 ~*(text,text)	b		25	25	16	0	1229	1238	1820	1826
+1229 !~*(text,text)	b		25	25	16	0	1228	1239	1823	1829
+1234 ~*(character,text)	b		1042	25	16	0	1235	1656	1820	1826
+1235 !~*(character,text)	b		1042	25	16	0	1234	1657	1823	1829
+1320 =(timestamp with time zone,timestamp with time zone)	b	mh	1184	1184	16	1320	1321	1152	101	105
+1321 <>(timestamp with time zone,timestamp with time zone)	b		1184	1184	16	1321	1320	1153	102	106
+1322 <(timestamp with time zone,timestamp with time zone)	b		1184	1184	16	1324	1325	1154	103	107
+1323 <=(timestamp with time zone,timestamp with time zone)	b		1184	1184	16	1325	1324	1155	336	386
+1324 >(timestamp with time zone,timestamp with time zone)	b		1184	1184	16	1322	1323	1157	104	108
+1325 >=(timestamp with time zone,timestamp with time zone)	b		1184	1184	16	1323	1322	1156	337	398
+1327 +(timestamp with time zone,interval)	b		1184	1186	1184	2554	0	1189	0	0
+1328 -(timestamp with time zone,timestamp with time zone)	b		1184	1184	1186	0	0	1188	0	0
+1329 -(timestamp with time zone,interval)	b		1184	1186	1184	0	0	1190	0	0
+1330 =(interval,interval)	b	mh	1186	1186	16	1330	1331	1162	101	105
+1331 <>(interval,interval)	b		1186	1186	16	1331	1330	1163	102	106
+1332 <(interval,interval)	b		1186	1186	16	1334	1335	1164	103	107
+1333 <=(interval,interval)	b		1186	1186	16	1335	1334	1165	336	386
+1334 >(interval,interval)	b		1186	1186	16	1332	1333	1167	104	108
+1335 >=(interval,interval)	b		1186	1186	16	1333	1332	1166	337	398
+1336 -(NONE,interval)	l		0	1186	1186	0	0	1168	0	0
+1337 +(interval,interval)	b		1186	1186	1186	1337	0	1169	0	0
+1338 -(interval,interval)	b		1186	1186	1186	0	0	1170	0	0
+1360 +(date,time without time zone)	b		1082	1083	1114	1363	0	1272	0	0
+1361 +(date,time with time zone)	b		1082	1266	1184	1366	0	1297	0	0
+1363 +(time without time zone,date)	b		1083	1082	1114	1360	0	1296	0	0
+1366 +(time with time zone,date)	b		1266	1082	1184	1361	0	1298	0	0
+1383 <->(polygon,circle)	b		604	718	701	1523	0	785	0	0
+1399 -(time without time zone,time without time zone)	b		1083	1083	1186	0	0	1690	0	0
+1420 @@(NONE,circle)	l		0	718	600	0	0	1472	0	0
+1500 =(circle,circle)	b		718	718	16	1500	1501	1462	101	105
+1501 <>(circle,circle)	b		718	718	16	1501	1500	1463	102	106
+1502 <(circle,circle)	b		718	718	16	1503	1505	1464	139	140
+1503 >(circle,circle)	b		718	718	16	1502	1504	1465	139	140
+1504 <=(circle,circle)	b		718	718	16	1505	1503	1466	139	140
+1505 >=(circle,circle)	b		718	718	16	1504	1502	1467	139	140
+1506 <<(circle,circle)	b		718	718	16	0	0	1454	1300	1301
+1507 &<(circle,circle)	b		718	718	16	0	0	1455	1300	1301
+1508 &>(circle,circle)	b		718	718	16	0	0	1456	1300	1301
+1509 >>(circle,circle)	b		718	718	16	0	0	1457	1300	1301
+1510 <@(circle,circle)	b		718	718	16	1511	0	1458	1302	1303
+1511 @>(circle,circle)	b		718	718	16	1510	0	1453	1302	1303
+1512 ~=(circle,circle)	b		718	718	16	1512	0	1452	101	105
+1513 &&(circle,circle)	b		718	718	16	1513	0	1459	139	140
+1514 |>>(circle,circle)	b		718	718	16	0	0	1461	1300	1301
+1515 <<|(circle,circle)	b		718	718	16	0	0	1460	1300	1301
+1516 +(circle,point)	b		718	600	718	0	0	1146	0	0
+1517 -(circle,point)	b		718	600	718	0	0	1147	0	0
+1518 *(circle,point)	b		718	600	718	0	0	1148	0	0
+1519 /(circle,point)	b		718	600	718	0	0	1149	0	0
+1520 <->(circle,circle)	b		718	718	701	1520	0	1471	0	0
+1521 #(NONE,polygon)	l		0	604	23	0	0	1445	0	0
+1522 <->(point,circle)	b		600	718	701	3291	0	1476	0	0
+1523 <->(circle,polygon)	b		718	604	701	1383	0	728	0	0
+1525 ?#(lseg,lseg)	b		601	601	16	1525	0	994	0	0
+1526 ?||(lseg,lseg)	b		601	601	16	1526	0	995	0	0
+1527 ?-|(lseg,lseg)	b		601	601	16	1527	0	996	0	0
+1528 ?-(NONE,lseg)	l		0	601	16	0	0	998	0	0
+1529 ?|(NONE,lseg)	l		0	601	16	0	0	997	0	0
+1535 =(lseg,lseg)	b		601	601	16	1535	1586	999	101	105
+1536 #(lseg,lseg)	b		601	601	600	1536	0	362	0	0
+1537 ?#(lseg,line)	b		601	628	16	0	0	277	0	0
+1538 ?#(lseg,box)	b		601	603	16	0	0	373	0	0
+1539 ?#(line,box)	b		628	603	16	0	0	278	0	0
+1546 <@(point,line)	b		600	628	16	0	0	959	0	0
+1547 <@(point,lseg)	b		600	601	16	0	0	369	0	0
+1548 <@(lseg,line)	b		601	628	16	0	0	960	0	0
+1549 <@(lseg,box)	b		601	603	16	0	0	372	0	0
+1550 =(time with time zone,time with time zone)	b	mh	1266	1266	16	1550	1551	1352	101	105
+1551 <>(time with time zone,time with time zone)	b		1266	1266	16	1551	1550	1353	102	106
+1552 <(time with time zone,time with time zone)	b		1266	1266	16	1554	1555	1354	103	107
+1553 <=(time with time zone,time with time zone)	b		1266	1266	16	1555	1554	1355	336	386
+1554 >(time with time zone,time with time zone)	b		1266	1266	16	1552	1553	1357	104	108
+1555 >=(time with time zone,time with time zone)	b		1266	1266	16	1553	1552	1356	337	398
+1557 ##(point,line)	b		600	628	600	0	0	961	0	0
+1558 ##(point,lseg)	b		600	601	600	0	0	366	0	0
+1559 ##(point,box)	b		600	603	600	0	0	367	0	0
+1567 ##(lseg,box)	b		601	603	600	0	0	368	0	0
+1577 ##(line,lseg)	b		628	601	600	0	0	1488	0	0
+1578 ##(lseg,lseg)	b		601	601	600	0	0	1489	0	0
+1583 *(interval,double precision)	b		1186	701	1186	1584	0	1618	0	0
+1584 *(double precision,interval)	b		701	1186	1186	1583	0	1624	0	0
+1585 /(interval,double precision)	b		1186	701	1186	0	0	1326	0	0
+1586 <>(lseg,lseg)	b		601	601	16	1586	1535	1482	102	106
+1587 <(lseg,lseg)	b		601	601	16	1589	1590	1483	0	0
+1588 <=(lseg,lseg)	b		601	601	16	1590	1589	1484	0	0
+1589 >(lseg,lseg)	b		601	601	16	1587	1588	1485	0	0
+1590 >=(lseg,lseg)	b		601	601	16	1588	1587	1486	0	0
+1591 @-@(NONE,lseg)	l		0	601	701	0	0	1487	0	0
+1611 ?#(line,line)	b		628	628	16	1611	0	1495	0	0
+1612 ?||(line,line)	b		628	628	16	1612	0	1496	0	0
+1613 ?-|(line,line)	b		628	628	16	1613	0	1497	0	0
+1614 ?-(NONE,line)	l		0	628	16	0	0	1499	0	0
+1615 ?|(NONE,line)	l		0	628	16	0	0	1498	0	0
+1616 =(line,line)	b		628	628	16	1616	0	1492	101	105
+1617 #(line,line)	b		628	628	600	1617	0	1494	0	0
+1625 ~~*(name,text)	b		19	25	16	0	1626	1635	1814	1816
+1626 !~~*(name,text)	b		19	25	16	0	1625	1636	1815	1817
+1627 ~~*(text,text)	b		25	25	16	0	1628	1633	1814	1816
+1628 !~~*(text,text)	b		25	25	16	0	1627	1634	1815	1817
+1629 ~~*(character,text)	b		1042	25	16	0	1630	1660	1814	1816
+1630 !~~*(character,text)	b		1042	25	16	0	1629	1661	1815	1817
+1694 <=(boolean,boolean)	b		16	16	16	1695	59	1691	336	386
+1695 >=(boolean,boolean)	b		16	16	16	1694	58	1692	337	398
+1751 -(NONE,numeric)	l		0	1700	1700	0	0	1771	0	0
+1752 =(numeric,numeric)	b	mh	1700	1700	16	1752	1753	1718	101	105
+1753 <>(numeric,numeric)	b		1700	1700	16	1753	1752	1719	102	106
+1754 <(numeric,numeric)	b		1700	1700	16	1756	1757	1722	103	107
+1755 <=(numeric,numeric)	b		1700	1700	16	1757	1756	1723	336	386
+1756 >(numeric,numeric)	b		1700	1700	16	1754	1755	1720	104	108
+1757 >=(numeric,numeric)	b		1700	1700	16	1755	1754	1721	337	398
+1758 +(numeric,numeric)	b		1700	1700	1700	1758	0	1724	0	0
+1759 -(numeric,numeric)	b		1700	1700	1700	0	0	1725	0	0
+1760 *(numeric,numeric)	b		1700	1700	1700	1760	0	1726	0	0
+1761 /(numeric,numeric)	b		1700	1700	1700	0	0	1727	0	0
+1762 %(numeric,numeric)	b		1700	1700	1700	0	0	1729	0	0
+1763 @(NONE,numeric)	l		0	1700	1700	0	0	1704	0	0
+1784 =(bit,bit)	b	m	1560	1560	16	1784	1785	1581	101	105
+1785 <>(bit,bit)	b		1560	1560	16	1785	1784	1582	102	106
+1786 <(bit,bit)	b		1560	1560	16	1787	1789	1595	103	107
+1787 >(bit,bit)	b		1560	1560	16	1786	1788	1593	104	108
+1788 <=(bit,bit)	b		1560	1560	16	1789	1787	1594	336	386
+1789 >=(bit,bit)	b		1560	1560	16	1788	1786	1592	337	398
+1791 &(bit,bit)	b		1560	1560	1560	1791	0	1673	0	0
+1792 |(bit,bit)	b		1560	1560	1560	1792	0	1674	0	0
+1793 #(bit,bit)	b		1560	1560	1560	1793	0	1675	0	0
+1794 ~(NONE,bit)	l		0	1560	1560	0	0	1676	0	0
+1795 <<(bit,integer)	b		1560	23	1560	0	0	1677	0	0
+1796 >>(bit,integer)	b		1560	23	1560	0	0	1678	0	0
+1797 ||(bit varying,bit varying)	b		1562	1562	1562	0	0	1679	0	0
+1800 +(time without time zone,interval)	b		1083	1186	1083	1849	0	1747	0	0
+1801 -(time without time zone,interval)	b		1083	1186	1083	0	0	1748	0	0
+1802 +(time with time zone,interval)	b		1266	1186	1266	2552	0	1749	0	0
+1803 -(time with time zone,interval)	b		1266	1186	1266	0	0	1750	0	0
+1804 =(bit varying,bit varying)	b	m	1562	1562	16	1804	1805	1666	101	105
+1805 <>(bit varying,bit varying)	b		1562	1562	16	1805	1804	1667	102	106
+1806 <(bit varying,bit varying)	b		1562	1562	16	1807	1809	1671	103	107
+1807 >(bit varying,bit varying)	b		1562	1562	16	1806	1808	1669	104	108
+1808 <=(bit varying,bit varying)	b		1562	1562	16	1809	1807	1670	336	386
+1809 >=(bit varying,bit varying)	b		1562	1562	16	1808	1806	1668	337	398
+1849 +(interval,time without time zone)	b		1186	1083	1083	1800	0	1848	0	0
+1862 =(smallint,bigint)	b	mh	21	20	16	1868	1863	1850	101	105
+1863 <>(smallint,bigint)	b		21	20	16	1869	1862	1851	102	106
+1864 <(smallint,bigint)	b		21	20	16	1871	1867	1852	103	107
+1865 >(smallint,bigint)	b		21	20	16	1870	1866	1853	104	108
+1866 <=(smallint,bigint)	b		21	20	16	1873	1865	1854	336	386
+1867 >=(smallint,bigint)	b		21	20	16	1872	1864	1855	337	398
+1868 =(bigint,smallint)	b	mh	20	21	16	1862	1869	1856	101	105
+1869 <>(bigint,smallint)	b		20	21	16	1863	1868	1857	102	106
+1870 <(bigint,smallint)	b		20	21	16	1865	1873	1858	103	107
+1871 >(bigint,smallint)	b		20	21	16	1864	1872	1859	104	108
+1872 <=(bigint,smallint)	b		20	21	16	1867	1871	1860	336	386
+1873 >=(bigint,smallint)	b		20	21	16	1866	1870	1861	337	398
+1874 &(smallint,smallint)	b		21	21	21	1874	0	1892	0	0
+1875 |(smallint,smallint)	b		21	21	21	1875	0	1893	0	0
+1876 #(smallint,smallint)	b		21	21	21	1876	0	1894	0	0
+1877 ~(NONE,smallint)	l		0	21	21	0	0	1895	0	0
+1878 <<(smallint,integer)	b		21	23	21	0	0	1896	0	0
+1879 >>(smallint,integer)	b		21	23	21	0	0	1897	0	0
+1880 &(integer,integer)	b		23	23	23	1880	0	1898	0	0
+1881 |(integer,integer)	b		23	23	23	1881	0	1899	0	0
+1882 #(integer,integer)	b		23	23	23	1882	0	1900	0	0
+1883 ~(NONE,integer)	l		0	23	23	0	0	1901	0	0
+1884 <<(integer,integer)	b		23	23	23	0	0	1902	0	0
+1885 >>(integer,integer)	b		23	23	23	0	0	1903	0	0
+1886 &(bigint,bigint)	b		20	20	20	1886	0	1904	0	0
+1887 |(bigint,bigint)	b		20	20	20	1887	0	1905	0	0
+1888 #(bigint,bigint)	b		20	20	20	1888	0	1906	0	0
+1889 ~(NONE,bigint)	l		0	20	20	0	0	1907	0	0
+1890 <<(bigint,integer)	b		20	23	20	0	0	1908	0	0
+1891 >>(bigint,integer)	b		20	23	20	0	0	1909	0	0
+1916 +(NONE,bigint)	l		0	20	20	0	0	1910	0	0
+1917 +(NONE,smallint)	l		0	21	21	0	0	1911	0	0
+1918 +(NONE,integer)	l		0	23	23	0	0	1912	0	0
+1919 +(NONE,real)	l		0	700	700	0	0	1913	0	0
+1920 +(NONE,double precision)	l		0	701	701	0	0	1914	0	0
+1921 +(NONE,numeric)	l		0	1700	1700	0	0	1915	0	0
+1955 =(bytea,bytea)	b	mh	17	17	16	1955	1956	1948	101	105
+1956 <>(bytea,bytea)	b		17	17	16	1956	1955	1953	102	106
+1957 <(bytea,bytea)	b		17	17	16	1959	1960	1949	103	107
+1958 <=(bytea,bytea)	b		17	17	16	1960	1959	1950	336	386
+1959 >(bytea,bytea)	b		17	17	16	1957	1958	1951	104	108
+1960 >=(bytea,bytea)	b		17	17	16	1958	1957	1952	337	398
+2016 ~~(bytea,bytea)	b		17	17	16	0	2017	2005	1819	1825
+2017 !~~(bytea,bytea)	b		17	17	16	0	2016	2006	1822	1828
+2018 ||(bytea,bytea)	b		17	17	17	0	0	2011	0	0
+2060 =(timestamp without time zone,timestamp without time zone)	b	mh	1114	1114	16	2060	2061	2052	101	105
+2061 <>(timestamp without time zone,timestamp without time zone)	b		1114	1114	16	2061	2060	2053	102	106
+2062 <(timestamp without time zone,timestamp without time zone)	b		1114	1114	16	2064	2065	2054	103	107
+2063 <=(timestamp without time zone,timestamp without time zone)	b		1114	1114	16	2065	2064	2055	336	386
+2064 >(timestamp without time zone,timestamp without time zone)	b		1114	1114	16	2062	2063	2057	104	108
+2065 >=(timestamp without time zone,timestamp without time zone)	b		1114	1114	16	2063	2062	2056	337	398
+2066 +(timestamp without time zone,interval)	b		1114	1186	1114	2553	0	2032	0	0
+2067 -(timestamp without time zone,timestamp without time zone)	b		1114	1114	1186	0	0	2031	0	0
+2068 -(timestamp without time zone,interval)	b		1114	1186	1114	0	0	2033	0	0
+2314 ~<~(text,text)	b		25	25	16	2318	2317	2160	103	107
+2315 ~<=~(text,text)	b		25	25	16	2317	2318	2161	336	386
+2317 ~>=~(text,text)	b		25	25	16	2315	2314	2163	337	398
+2318 ~>~(text,text)	b		25	25	16	2314	2315	2164	104	108
+2326 ~<~(character,character)	b		1042	1042	16	2330	2329	2174	103	107
+2327 ~<=~(character,character)	b		1042	1042	16	2329	2330	2175	336	386
+2329 ~>=~(character,character)	b		1042	1042	16	2327	2326	2177	337	398
+2330 ~>~(character,character)	b		1042	1042	16	2326	2327	2178	104	108
+2345 <(date,timestamp without time zone)	b		1082	1114	16	2375	2348	2338	103	107
+2346 <=(date,timestamp without time zone)	b		1082	1114	16	2374	2349	2339	336	386
+2347 =(date,timestamp without time zone)	b	m	1082	1114	16	2373	2350	2340	101	105
+2348 >=(date,timestamp without time zone)	b		1082	1114	16	2372	2345	2342	337	398
+2349 >(date,timestamp without time zone)	b		1082	1114	16	2371	2346	2341	104	108
+2350 <>(date,timestamp without time zone)	b		1082	1114	16	2376	2347	2343	102	106
+2358 <(date,timestamp with time zone)	b		1082	1184	16	2388	2361	2351	103	107
+2359 <=(date,timestamp with time zone)	b		1082	1184	16	2387	2362	2352	336	386
+2360 =(date,timestamp with time zone)	b	m	1082	1184	16	2386	2363	2353	101	105
+2361 >=(date,timestamp with time zone)	b		1082	1184	16	2385	2358	2355	337	398
+2362 >(date,timestamp with time zone)	b		1082	1184	16	2384	2359	2354	104	108
+2363 <>(date,timestamp with time zone)	b		1082	1184	16	2389	2360	2356	102	106
+2371 <(timestamp without time zone,date)	b		1114	1082	16	2349	2374	2364	103	107
+2372 <=(timestamp without time zone,date)	b		1114	1082	16	2348	2375	2365	336	386
+2373 =(timestamp without time zone,date)	b	m	1114	1082	16	2347	2376	2366	101	105
+2374 >=(timestamp without time zone,date)	b		1114	1082	16	2346	2371	2368	337	398
+2375 >(timestamp without time zone,date)	b		1114	1082	16	2345	2372	2367	104	108
+2376 <>(timestamp without time zone,date)	b		1114	1082	16	2350	2373	2369	102	106
+2384 <(timestamp with time zone,date)	b		1184	1082	16	2362	2387	2377	103	107
+2385 <=(timestamp with time zone,date)	b		1184	1082	16	2361	2388	2378	336	386
+2386 =(timestamp with time zone,date)	b	m	1184	1082	16	2360	2389	2379	101	105
+2387 >=(timestamp with time zone,date)	b		1184	1082	16	2359	2384	2381	337	398
+2388 >(timestamp with time zone,date)	b		1184	1082	16	2358	2385	2380	104	108
+2389 <>(timestamp with time zone,date)	b		1184	1082	16	2363	2386	2382	102	106
+2534 <(timestamp without time zone,timestamp with time zone)	b		1114	1184	16	2544	2537	2520	103	107
+2535 <=(timestamp without time zone,timestamp with time zone)	b		1114	1184	16	2543	2538	2521	336	386
+2536 =(timestamp without time zone,timestamp with time zone)	b	m	1114	1184	16	2542	2539	2522	101	105
+2537 >=(timestamp without time zone,timestamp with time zone)	b		1114	1184	16	2541	2534	2524	337	398
+2538 >(timestamp without time zone,timestamp with time zone)	b		1114	1184	16	2540	2535	2523	104	108
+2539 <>(timestamp without time zone,timestamp with time zone)	b		1114	1184	16	2545	2536	2525	102	106
+2540 <(timestamp with time zone,timestamp without time zone)	b		1184	1114	16	2538	2543	2527	103	107
+2541 <=(timestamp with time zone,timestamp without time zone)	b		1184	1114	16	2537	2544	2528	336	386
+2542 =(timestamp with time zone,timestamp without time zone)	b	m	1184	1114	16	2536	2545	2529	101	105
+2543 >=(timestamp with time zone,timestamp without time zone)	b		1184	1114	16	2535	2540	2531	337	398
+2544 >(timestamp with time zone,timestamp without time zone)	b		1184	1114	16	2534	2541	2530	104	108
+2545 <>(timestamp with time zone,timestamp without time zone)	b		1184	1114	16	2539	2542	2532	102	106
+2551 +(interval,date)	b		1186	1082	1114	1076	0	2546	0	0
+2552 +(interval,time with time zone)	b		1186	1266	1266	1802	0	2547	0	0
+2553 +(interval,timestamp without time zone)	b		1186	1114	1114	2066	0	2548	0	0
+2554 +(interval,timestamp with time zone)	b		1186	1184	1184	1327	0	2549	0	0
+2555 +(integer,date)	b		23	1082	1082	1100	0	2550	0	0
+2570 <<|(box,box)	b		603	603	16	0	0	2562	1300	1301
+2571 &<|(box,box)	b		603	603	16	0	0	2563	1300	1301
+2572 |&>(box,box)	b		603	603	16	0	0	2564	1300	1301
+2573 |>>(box,box)	b		603	603	16	0	0	2565	1300	1301
+2574 <<|(polygon,polygon)	b		604	604	16	0	0	2566	1300	1301
+2575 &<|(polygon,polygon)	b		604	604	16	0	0	2567	1300	1301
+2576 |&>(polygon,polygon)	b		604	604	16	0	0	2568	1300	1301
+2577 |>>(polygon,polygon)	b		604	604	16	0	0	2569	1300	1301
+2589 &<|(circle,circle)	b		718	718	16	0	0	2587	1300	1301
+2590 |&>(circle,circle)	b		718	718	16	0	0	2588	1300	1301
+2634 ~(NONE,inet)	l		0	869	869	0	0	2627	0	0
+2635 &(inet,inet)	b		869	869	869	0	0	2628	0	0
+2636 |(inet,inet)	b		869	869	869	0	0	2629	0	0
+2637 +(inet,bigint)	b		869	20	869	2638	0	2630	0	0
+2638 +(bigint,inet)	b		20	869	869	2637	0	2631	0	0
+2639 -(inet,bigint)	b		869	20	869	0	0	2632	0	0
+2640 -(inet,inet)	b		869	869	20	0	0	2633	0	0
+2750 &&(anyarray,anyarray)	b		2277	2277	16	2750	0	2747	3817	3818
+2751 @>(anyarray,anyarray)	b		2277	2277	16	2752	0	2748	3817	3818
+2752 <@(anyarray,anyarray)	b		2277	2277	16	2751	0	2749	3817	3818
+2779 ||(text,anynonarray)	b		25	2776	25	0	0	2003	0	0
+2780 ||(anynonarray,text)	b		2776	25	25	0	0	2004	0	0
+2799 <(tid,tid)	b		27	27	16	2800	2802	2791	103	107
+2800 >(tid,tid)	b		27	27	16	2799	2801	2790	104	108
+2801 <=(tid,tid)	b		27	27	16	2802	2800	2793	336	386
+2802 >=(tid,tid)	b		27	27	16	2801	2799	2792	337	398
+2860 =(anymultirange,anymultirange)	b	mh	4537	4537	16	2860	2861	4244	101	105
+2861 <>(anymultirange,anymultirange)	b		4537	4537	16	2861	2860	4245	102	106
+2862 <(anymultirange,anymultirange)	b		4537	4537	16	2865	2864	4274	4243	107
+2863 <=(anymultirange,anymultirange)	b		4537	4537	16	2864	2865	4275	4243	386
+2864 >=(anymultirange,anymultirange)	b		4537	4537	16	2863	2862	4276	4243	398
+2865 >(anymultirange,anymultirange)	b		4537	4537	16	2862	2863	4277	4243	108
+2866 &&(anyrange,anymultirange)	b		3831	4537	16	2867	0	4246	4243	140
+2867 &&(anymultirange,anyrange)	b		4537	3831	16	2866	0	4247	4243	140
+2868 &&(anymultirange,anymultirange)	b		4537	4537	16	2868	0	4248	4243	140
+2869 @>(anymultirange,anyelement)	b		4537	2283	16	2872	0	4249	4243	1303
+2870 @>(anymultirange,anyrange)	b		4537	3831	16	2873	0	4250	4243	1303
+2871 @>(anymultirange,anymultirange)	b		4537	4537	16	2874	0	4251	4243	1303
+2872 <@(anyelement,anymultirange)	b		2283	4537	16	2869	0	4252	4243	1303
+2873 <@(anyrange,anymultirange)	b		3831	4537	16	2870	0	4253	4243	1303
+2874 <@(anymultirange,anymultirange)	b		4537	4537	16	2871	0	4254	4243	1303
+2875 &<(anyrange,anymultirange)	b		3831	4537	16	0	0	4264	4243	107
+2876 &<(anymultirange,anyrange)	b		4537	3831	16	0	0	4265	4243	107
+2877 &<(anymultirange,anymultirange)	b		4537	4537	16	0	0	4266	4243	107
+2972 =(uuid,uuid)	b	mh	2950	2950	16	2972	2973	2956	101	105
+2973 <>(uuid,uuid)	b		2950	2950	16	2973	2972	2959	102	106
+2974 <(uuid,uuid)	b		2950	2950	16	2975	2977	2954	103	107
+2975 >(uuid,uuid)	b		2950	2950	16	2974	2976	2958	104	108
+2976 <=(uuid,uuid)	b		2950	2950	16	2977	2975	2955	336	386
+2977 >=(uuid,uuid)	b		2950	2950	16	2976	2974	2957	337	398
+2988 =(record,record)	b	mh	2249	2249	16	2988	2989	2981	101	105
+2989 <>(record,record)	b		2249	2249	16	2989	2988	2982	102	106
+2990 <(record,record)	b		2249	2249	16	2991	2993	2983	103	107
+2991 >(record,record)	b		2249	2249	16	2990	2992	2984	104	108
+2992 <=(record,record)	b		2249	2249	16	2993	2991	2985	336	386
+2993 >=(record,record)	b		2249	2249	16	2992	2990	2986	337	398
+3147 ~(NONE,macaddr)	l		0	829	829	0	0	3144	0	0
+3148 &(macaddr,macaddr)	b		829	829	829	0	0	3145	0	0
+3149 |(macaddr,macaddr)	b		829	829	829	0	0	3146	0	0
+3188 *=(record,record)	b	m	2249	2249	16	3188	3189	3181	101	105
+3189 *<>(record,record)	b		2249	2249	16	3189	3188	3182	102	106
+3190 *<(record,record)	b		2249	2249	16	3191	3193	3183	103	107
+3191 *>(record,record)	b		2249	2249	16	3190	3192	3184	104	108
+3192 *<=(record,record)	b		2249	2249	16	3193	3191	3185	336	386
+3193 *>=(record,record)	b		2249	2249	16	3192	3190	3186	337	398
+3206 #>>(jsonb,text[])	b		3802	1009	25	0	0	3940	0	0
+3211 ->(jsonb,text)	b		3802	25	3802	0	0	3478	0	0
+3212 ->(jsonb,integer)	b		3802	23	3802	0	0	3215	0	0
+3213 #>(jsonb,text[])	b		3802	1009	3802	0	0	3217	0	0
+3222 =(pg_lsn,pg_lsn)	b	mh	3220	3220	16	3222	3223	3233	101	105
+3223 <>(pg_lsn,pg_lsn)	b		3220	3220	16	3223	3222	3236	102	106
+3224 <(pg_lsn,pg_lsn)	b		3220	3220	16	3225	3227	3231	103	107
+3225 >(pg_lsn,pg_lsn)	b		3220	3220	16	3224	3226	3235	104	108
+3226 <=(pg_lsn,pg_lsn)	b		3220	3220	16	3227	3225	3232	336	386
+3227 >=(pg_lsn,pg_lsn)	b		3220	3220	16	3226	3224	3234	337	398
+3228 -(pg_lsn,pg_lsn)	b		3220	3220	1700	0	0	3237	0	0
+3240 =(jsonb,jsonb)	b	mh	3802	3802	16	3240	3241	4043	101	105
+3241 <>(jsonb,jsonb)	b		3802	3802	16	3241	3240	4038	102	106
+3242 <(jsonb,jsonb)	b		3802	3802	16	3243	3245	4039	103	107
+3243 >(jsonb,jsonb)	b		3802	3802	16	3242	3244	4040	104	108
+3244 <=(jsonb,jsonb)	b		3802	3802	16	3245	3243	4041	336	386
+3245 >=(jsonb,jsonb)	b		3802	3802	16	3244	3242	4042	337	398
+3246 @>(jsonb,jsonb)	b		3802	3802	16	3250	0	4046	5040	5041
+3247 ?(jsonb,text)	b		3802	25	16	0	0	4047	5040	5041
+3248 ?|(jsonb,text[])	b		3802	1009	16	0	0	4048	5040	5041
+3249 ?&(jsonb,text[])	b		3802	1009	16	0	0	4049	5040	5041
+3250 <@(jsonb,jsonb)	b		3802	3802	16	3246	0	4050	5040	5041
+3276 <->(point,polygon)	b		600	604	701	3289	0	3275	0	0
+3284 ||(jsonb,jsonb)	b		3802	3802	3802	0	0	3301	0	0
+3285 -(jsonb,text)	b		3802	25	3802	0	0	3302	0	0
+3286 -(jsonb,integer)	b		3802	23	3802	0	0	3303	0	0
+3287 #-(jsonb,text[])	b		3802	1009	3802	0	0	3304	0	0
+3289 <->(polygon,point)	b		604	600	701	3276	0	3292	0	0
+3291 <->(circle,point)	b		718	600	701	1522	0	3290	0	0
+3315 <>(xid,xid)	b		28	28	16	3315	352	3308	102	106
+3316 <>(xid,integer)	b		28	23	16	0	353	3309	102	106
+3346 *(money,bigint)	b		790	20	790	3349	0	3344	0	0
+3347 /(money,bigint)	b		790	20	790	0	0	3345	0	0
+3349 *(bigint,money)	b		20	790	790	3346	0	3399	0	0
+3362 =(macaddr8,macaddr8)	b	mh	774	774	16	3362	3363	4113	101	105
+3363 <>(macaddr8,macaddr8)	b		774	774	16	3363	3362	4118	102	106
+3364 <(macaddr8,macaddr8)	b		774	774	16	3366	3367	4114	103	107
+3365 <=(macaddr8,macaddr8)	b		774	774	16	3367	3366	4115	336	386
+3366 >(macaddr8,macaddr8)	b		774	774	16	3364	3365	4116	104	108
+3367 >=(macaddr8,macaddr8)	b		774	774	16	3365	3364	4117	337	398
+3368 ~(NONE,macaddr8)	l		0	774	774	0	0	4120	0	0
+3369 &(macaddr8,macaddr8)	b		774	774	774	0	0	4121	0	0
+3370 |(macaddr8,macaddr8)	b		774	774	774	0	0	4122	0	0
+3398 -(jsonb,text[])	b		3802	1009	3802	0	0	3343	0	0
+3477 ->>(jsonb,text)	b		3802	25	25	0	0	3214	0	0
+3481 ->>(jsonb,integer)	b		3802	23	25	0	0	3216	0	0
+3516 =(anyenum,anyenum)	b	mh	3500	3500	16	3516	3517	3508	101	105
+3517 <>(anyenum,anyenum)	b		3500	3500	16	3517	3516	3509	102	106
+3518 <(anyenum,anyenum)	b		3500	3500	16	3519	3521	3510	103	107
+3519 >(anyenum,anyenum)	b		3500	3500	16	3518	3520	3511	104	108
+3520 <=(anyenum,anyenum)	b		3500	3500	16	3521	3519	3512	336	386
+3521 >=(anyenum,anyenum)	b		3500	3500	16	3520	3518	3513	337	398
+3552 &&(inet,inet)	b		869	869	16	3552	0	3551	3560	3561
+3585 &>(anyrange,anymultirange)	b		3831	4537	16	0	0	4267	4243	108
+3627 <(tsvector,tsvector)	b		3614	3614	16	3632	3631	3616	103	107
+3628 <=(tsvector,tsvector)	b		3614	3614	16	3631	3632	3617	336	386
+3629 =(tsvector,tsvector)	b	m	3614	3614	16	3629	3630	3618	101	105
+3630 <>(tsvector,tsvector)	b		3614	3614	16	3630	3629	3619	102	106
+3631 >=(tsvector,tsvector)	b		3614	3614	16	3628	3627	3620	337	398
+3632 >(tsvector,tsvector)	b		3614	3614	16	3627	3628	3621	104	108
+3633 ||(tsvector,tsvector)	b		3614	3614	3614	0	0	3625	0	0
+3636 @@(tsvector,tsquery)	b		3614	3615	16	3637	0	3634	3686	3687
+3637 @@(tsquery,tsvector)	b		3615	3614	16	3636	0	3635	3686	3687
+3660 @@@(tsvector,tsquery)	b		3614	3615	16	3661	0	3634	3686	3687
+3661 @@@(tsquery,tsvector)	b		3615	3614	16	3660	0	3635	3686	3687
+3674 <(tsquery,tsquery)	b		3615	3615	16	3679	3678	3662	103	107
+3675 <=(tsquery,tsquery)	b		3615	3615	16	3678	3679	3663	336	386
+3676 =(tsquery,tsquery)	b	m	3615	3615	16	3676	3677	3664	101	105
+3677 <>(tsquery,tsquery)	b		3615	3615	16	3677	3676	3665	102	106
+3678 >=(tsquery,tsquery)	b		3615	3615	16	3675	3674	3666	337	398
+3679 >(tsquery,tsquery)	b		3615	3615	16	3674	3675	3667	104	108
+3680 &&(tsquery,tsquery)	b		3615	3615	3615	0	0	3669	0	0
+3681 ||(tsquery,tsquery)	b		3615	3615	3615	0	0	3670	0	0
+3682 !!(NONE,tsquery)	l		0	3615	3615	0	0	3671	0	0
+3693 @>(tsquery,tsquery)	b		3615	3615	16	3694	0	3691	5040	5041
+3694 <@(tsquery,tsquery)	b		3615	3615	16	3693	0	3692	5040	5041
+3762 @@(text,text)	b		25	25	16	0	0	3760	5040	5041
+3763 @@(text,tsquery)	b		25	3615	16	0	0	3761	5040	5041
+3825 /(money,money)	b		790	790	701	0	0	3822	0	0
+3877 ^@(text,text)	b		25	25	16	0	0	3696	3437	3438
+3882 =(anyrange,anyrange)	b	mh	3831	3831	16	3882	3883	3855	101	105
+3883 <>(anyrange,anyrange)	b		3831	3831	16	3883	3882	3856	102	106
+3884 <(anyrange,anyrange)	b		3831	3831	16	3887	3886	3871	3169	107
+3885 <=(anyrange,anyrange)	b		3831	3831	16	3886	3887	3872	3169	386
+3886 >=(anyrange,anyrange)	b		3831	3831	16	3885	3884	3873	3169	398
+3887 >(anyrange,anyrange)	b		3831	3831	16	3884	3885	3874	3169	108
+3888 &&(anyrange,anyrange)	b		3831	3831	16	3888	0	3857	3169	140
+3889 @>(anyrange,anyelement)	b		3831	2283	16	3891	0	3858	3169	1303
+3890 @>(anyrange,anyrange)	b		3831	3831	16	3892	0	3859	3169	1303
+3891 <@(anyelement,anyrange)	b		2283	3831	16	3889	0	3860	3169	1303
+3892 <@(anyrange,anyrange)	b		3831	3831	16	3890	0	3861	3169	1303
+3893 <<(anyrange,anyrange)	b		3831	3831	16	3894	0	3863	3169	107
+3894 >>(anyrange,anyrange)	b		3831	3831	16	3893	0	3864	3169	108
+3895 &<(anyrange,anyrange)	b		3831	3831	16	0	0	3865	3169	107
+3896 &>(anyrange,anyrange)	b		3831	3831	16	0	0	3866	3169	108
+3897 -|-(anyrange,anyrange)	b		3831	3831	16	3897	0	3862	5040	5041
+3898 +(anyrange,anyrange)	b		3831	3831	3831	3898	0	3867	0	0
+3899 -(anyrange,anyrange)	b		3831	3831	3831	0	0	3869	0	0
+3900 *(anyrange,anyrange)	b		3831	3831	3831	3900	0	3868	0	0
+3962 ->(json,text)	b		114	25	114	0	0	3947	0	0
+3963 ->>(json,text)	b		114	25	25	0	0	3948	0	0
+3964 ->(json,integer)	b		114	23	114	0	0	3949	0	0
+3965 ->>(json,integer)	b		114	23	25	0	0	3950	0	0
+3966 #>(json,text[])	b		114	1009	114	0	0	3951	0	0
+3967 #>>(json,text[])	b		114	1009	25	0	0	3953	0	0
+4012 @?(jsonb,jsonpath)	b		3802	4072	16	0	0	4010	5040	5041
+4013 @@(jsonb,jsonpath)	b		3802	4072	16	0	0	4011	5040	5041
+4035 &>(anymultirange,anyrange)	b		4537	3831	16	0	0	4268	4243	108
+4142 &>(anymultirange,anymultirange)	b		4537	4537	16	0	0	4269	4243	108
+4161 |>>(point,point)	b		600	600	16	0	0	131	1300	1301
+4162 <<|(point,point)	b		600	600	16	0	0	134	1300	1301
+4179 -|-(anyrange,anymultirange)	b		3831	4537	16	4180	0	4255	5040	5041
+4180 -|-(anymultirange,anyrange)	b		4537	3831	16	4179	0	4257	5040	5041
+4198 -|-(anymultirange,anymultirange)	b		4537	4537	16	4198	0	4256	5040	5041
+4392 +(anymultirange,anymultirange)	b		4537	4537	4537	4392	0	4270	0	0
+4393 -(anymultirange,anymultirange)	b		4537	4537	4537	0	0	4271	0	0
+4394 *(anymultirange,anymultirange)	b		4537	4537	4537	4394	0	4272	0	0
+4395 <<(anyrange,anymultirange)	b		3831	4537	16	4399	0	4258	4243	107
+4396 <<(anymultirange,anyrange)	b		4537	3831	16	4398	0	4259	4243	107
+4397 <<(anymultirange,anymultirange)	b		4537	4537	16	4400	0	4260	4243	107
+4398 >>(anyrange,anymultirange)	b		3831	4537	16	4396	0	4261	4243	108
+4399 >>(anymultirange,anyrange)	b		4537	3831	16	4395	0	4262	4243	108
+4400 >>(anymultirange,anymultirange)	b		4537	4537	16	4397	0	4263	4243	108
+4539 @>(anyrange,anymultirange)	b		3831	4537	16	4540	0	4541	4243	1303
+4540 <@(anymultirange,anyrange)	b		4537	3831	16	4539	0	4542	4243	1303
+5005 <->(tsquery,tsquery)	b		3615	3615	3615	0	0	5003	0	0
+5025 +(pg_lsn,numeric)	b		3220	1700	3220	5026	0	5022	0	0
+5026 +(numeric,pg_lsn)	b		1700	3220	3220	5025	0	5023	0	0
+5027 -(pg_lsn,numeric)	b		3220	1700	3220	0	0	5024	0	0
+5068 =(xid8,xid8)	b	mh	5069	5069	16	5068	5072	5084	101	105
+5072 <>(xid8,xid8)	b		5069	5069	16	5072	5068	5085	102	106
+5073 <(xid8,xid8)	b		5069	5069	16	5074	5076	5034	103	107
+5074 >(xid8,xid8)	b		5069	5069	16	5073	5075	5035	104	108
+5075 <=(xid8,xid8)	b		5069	5069	16	5076	5074	5036	336	386
+5076 >=(xid8,xid8)	b		5069	5069	16	5075	5073	5037	337	398

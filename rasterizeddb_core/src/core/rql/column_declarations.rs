@@ -72,29 +72,33 @@ struct Sidecar {
     stride: u64,
     raw: Vec<Vec<u8>>,
     dirty: std::collections::BTreeSet<usize>,
+    /// How many of `raw` the file has; the others go to its end.
+    kept: usize,
 }
 
 impl Sidecar {
     /// `<schema file stem>_<suffix>`, as every sidecar module names its file.
-    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Sidecar {
+    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Result<Sidecar, String> {
         let name = format!("{}_{}", io_schema.get_name().replace(".db", ""), suffix);
-        let io = io_schema.create_new(name).await;
+        let io = crate::core::torn_tail::open_sidecar(&**io_schema, name).await.map_err(|e| e.to_string())?;
         let len = io.get_len().await;
         let mut raw = Vec::new();
         for i in 0..len / stride {
             let mut position = i * stride;
             let mut buffer = vec![0u8; stride as usize];
-            if io.read_data_into_buffer(&mut position, &mut buffer).await.is_err() {
+            // An edit of the records that did read would leave the rest.
+            if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await.map_err(|e| e.to_string())? {
                 break;
             }
             raw.push(buffer);
         }
-        Sidecar {
+        Ok(Sidecar {
             io,
             stride,
+            kept: raw.len(),
             raw,
             dirty: Default::default(),
-        }
+        })
     }
 
     fn set(&mut self, i: usize, bytes: Vec<u8>) {
@@ -108,10 +112,21 @@ impl Sidecar {
     /// Logs every rewritten record under `txn`; the last token handed back.
     async fn write(&self, txn: u64) -> u64 {
         let mut token = 0;
-        for &i in &self.dirty {
+        for &i in self.dirty.range(..self.kept) {
             let t = self
                 .io
                 .write_data_txn(txn, i as u64 * self.stride, &self.raw[i])
+                .await;
+            if t != 0 {
+                token = t;
+            }
+        }
+        // The new ones in one write: the file is as long as it was until the
+        // transaction commits.
+        if self.raw.len() > self.kept {
+            let t = self
+                .io
+                .write_data_txn(txn, self.kept as u64 * self.stride, &self.raw[self.kept..].concat())
                 .await;
             if t != 0 {
                 token = t;
@@ -129,6 +144,42 @@ trait LastWins: Sized + Clone {
     fn set_key(&mut self, key: &str);
     fn deleted(&self) -> bool;
     fn set_deleted(&mut self);
+    /// Every record of the file, one for each of `raw`.
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        raw.iter().map(|r| Self::decode(r)).collect()
+    }
+    /// The records that have to stand before this one's own.
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+}
+
+impl LastWins for check::CheckConstraint {
+    fn decode(raw: &[u8]) -> Option<Self> {
+        check::CheckConstraint::from_vec(raw).ok()
+    }
+    fn encode(&self) -> Vec<u8> {
+        self.into_vec()
+    }
+    fn key(&self) -> &str {
+        &self.name
+    }
+    fn set_key(&mut self, key: &str) {
+        self.name = key.to_string();
+    }
+    fn deleted(&self) -> bool {
+        self.is_deleted
+    }
+    fn set_deleted(&mut self) {
+        self.is_deleted = true;
+    }
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        let mut pieces = check::Pieces::default();
+        raw.iter().map(|r| pieces.read(r).and_then(Result::ok)).collect()
+    }
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        check::CheckConstraint::pieces(self)
+    }
 }
 
 macro_rules! last_wins {
@@ -159,7 +210,6 @@ last_wins!(column_default::ColumnDefault, column);
 last_wins!(generated::GeneratedColumn, column);
 last_wins!(type_modifier::TypeModifier, column);
 last_wins!(json_map::JsonColumn, column);
-last_wins!(check::CheckConstraint, name);
 last_wins!(path_index::PathIndex, name);
 
 /// The edits of [`LastWins`] records, on one sidecar.
@@ -169,10 +219,10 @@ struct Keyed<T: LastWins> {
 }
 
 impl<T: LastWins> Keyed<T> {
-    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Self {
-        let file = Sidecar::read(io_schema, suffix, stride).await;
-        let records = file.raw.iter().map(|r| T::decode(r)).collect();
-        Keyed { file, records }
+    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, suffix, stride).await?;
+        let records = T::decode_all(&file.raw);
+        Ok(Keyed { file, records })
     }
 
     fn last(&self, key: &str) -> Option<usize> {
@@ -201,8 +251,29 @@ impl<T: LastWins> Keyed<T> {
     }
 
     fn put(&mut self, i: usize, record: T) {
+        let pieces = record.pieces();
+        if !pieces.is_empty() {
+            return self.append(i, pieces, record);
+        }
         self.file.set(i, record.encode());
         self.records[i] = Some(record);
+    }
+
+    /// [`put`](Self::put) for a record of several, which may be more than
+    /// stand before `i`: they go to the end of the file, and what `i` held
+    /// is retired.
+    fn append(&mut self, i: usize, pieces: Vec<Vec<u8>>, record: T) {
+        if let Some(mut old) = self.records[i].take() {
+            old.set_deleted();
+            self.file.set(i, old.encode());
+            self.records[i] = Some(old);
+        }
+        for piece in pieces {
+            self.file.raw.push(piece);
+            self.records.push(None);
+        }
+        self.file.raw.push(record.encode());
+        self.records.push(Some(record));
     }
 
     /// `key` loads as absent.
@@ -252,8 +323,8 @@ struct Listed<T> {
 }
 
 impl Listed<unique_key::UniqueKey> {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
-        let file = Sidecar::read(io_schema, "UK.db", unique_key::UNIQUE_KEY_SIZE).await;
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, "UK.db", unique_key::UNIQUE_KEY_SIZE).await?;
         let mut records: Vec<Option<unique_key::UniqueKey>> =
             file.raw.iter().map(|r| unique_key::UniqueKey::from_vec(r).ok()).collect();
         // A partial key's own record holds only its flag (`predicate:
@@ -270,7 +341,7 @@ impl Listed<unique_key::UniqueKey> {
                 k.predicate = Some(text);
             }
         }
-        Listed { file, records }
+        Ok(Listed { file, records })
     }
     fn put(&mut self, i: usize, record: unique_key::UniqueKey) {
         self.file.set(i, record.into_vec());
@@ -288,10 +359,10 @@ impl Listed<unique_key::UniqueKey> {
 }
 
 impl Listed<foreign_key::ForeignKeyRecord> {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
-        let file = Sidecar::read(io_schema, "FK.db", foreign_key::FOREIGN_KEY_SIZE).await;
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, "FK.db", foreign_key::FOREIGN_KEY_SIZE).await?;
         let records = file.raw.iter().map(|r| foreign_key::ForeignKeyRecord::from_vec(r).ok()).collect();
-        Listed { file, records }
+        Ok(Listed { file, records })
     }
     fn put(&mut self, i: usize, record: foreign_key::ForeignKeyRecord) {
         self.file.set(i, record.into_vec());
@@ -327,13 +398,13 @@ struct Fields {
 }
 
 impl Fields {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
         let stride = SchemaField::new(String::new(), crate::core::db_type::DbType::I32, 4, 0, 0, false)
             .into_vec()
             .len() as u64;
-        let file = Sidecar::read(io_schema, "FIELDS.db", stride).await;
+        let file = Sidecar::read(io_schema, "FIELDS.db", stride).await?;
         let records = file.raw.iter().map(|r| SchemaField::from_vec(r).ok()).collect();
-        Fields { file, records }
+        Ok(Fields { file, records })
     }
 
     fn find(&self, name: &str, deleted: bool) -> Vec<usize> {
@@ -487,7 +558,7 @@ async fn other_foreign_keys(
     database: &Arc<Database>,
     table: &str,
     columns: &[&str],
-) -> Vec<(String, Arc<DbStorageProvider>, Listed<foreign_key::ForeignKeyRecord>)> {
+) -> Result<Vec<(String, Arc<DbStorageProvider>, Listed<foreign_key::ForeignKeyRecord>)>, String> {
     let ios: Vec<(String, Arc<DbStorageProvider>)> = database
         .fk_children_on(table, Some(columns))
         .into_iter()
@@ -496,10 +567,10 @@ async fn other_foreign_keys(
         .collect();
     let mut out = Vec::new();
     for (name, io) in ios {
-        let fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await;
+        let fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await?;
         out.push((name, io, fks));
     }
-    out
+    Ok(out)
 }
 
 /// The key of `column`'s `character(n)` record in the type-modifier sidecar.
@@ -543,17 +614,17 @@ struct Declarations {
 }
 
 impl Declarations {
-    async fn read(io: &Arc<DbStorageProvider>) -> Self {
-        Declarations {
-            defaults: Keyed::read(io, "DEF.db", column_default::COLUMN_DEFAULT_SIZE).await,
-            generated: Keyed::read(io, "GEN.db", generated::GENERATED_SIZE).await,
-            modifiers: Keyed::read(io, "TYP.db", type_modifier::TYPE_MODIFIER_SIZE).await,
-            json: Keyed::read(io, "JSON.db", json_map::JSON_COLUMN_SIZE).await,
-            checks: Keyed::read(io, "CHK.db", check::CHECK_SIZE).await,
-            paths: Keyed::read(io, "PIX.db", path_index::PATH_INDEX_SIZE).await,
-            unique: Listed::<unique_key::UniqueKey>::read(io).await,
-            foreign: Listed::<foreign_key::ForeignKeyRecord>::read(io).await,
-        }
+    async fn read(io: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        Ok(Declarations {
+            defaults: Keyed::read(io, "DEF.db", column_default::COLUMN_DEFAULT_SIZE).await?,
+            generated: Keyed::read(io, "GEN.db", generated::GENERATED_SIZE).await?,
+            modifiers: Keyed::read(io, "TYP.db", type_modifier::TYPE_MODIFIER_SIZE).await?,
+            json: Keyed::read(io, "JSON.db", json_map::JSON_COLUMN_SIZE).await?,
+            checks: Keyed::read(io, "CHK.db", check::CHECK_SIZE).await?,
+            paths: Keyed::read(io, "PIX.db", path_index::PATH_INDEX_SIZE).await?,
+            unique: Listed::<unique_key::UniqueKey>::read(io).await?,
+            foreign: Listed::<foreign_key::ForeignKeyRecord>::read(io).await?,
+        })
     }
 
     fn into_files(self) -> Vec<Sidecar> {
@@ -674,9 +745,9 @@ pub(crate) async fn retire_for_new_column(
     name: &str,
 ) -> Result<(bool, Vec<String>), String> {
     let fields = visible(schema);
-    let mut decl = Declarations::read(io_schema).await;
+    let mut decl = Declarations::read(io_schema).await?;
     decl.retire_leftovers(table, name, &fields);
-    let mut others = other_foreign_keys(database, table, &[name]).await;
+    let mut others = other_foreign_keys(database, table, &[name]).await?;
     retire_parent_side(&mut others, table, name);
     let header = schema
         .primary_key
@@ -718,8 +789,8 @@ pub(crate) async fn drop_column(
     // commit): their keys are gone to it, and hold nothing back.
     dropped: &[String],
 ) -> Result<Vec<String>, String> {
-    let mut decl = Declarations::read(io_schema).await;
-    let mut others = other_foreign_keys(database, table, &[name]).await;
+    let mut decl = Declarations::read(io_schema).await?;
+    let mut others = other_foreign_keys(database, table, &[name]).await?;
     others.retain(|(owner, _, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(owner)));
 
     let depends = |fk: &foreign_key::ForeignKeyRecord| {
@@ -748,7 +819,7 @@ pub(crate) async fn drop_column(
         ));
     }
 
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let live = fields.find(name, false);
     if live.is_empty() {
         return Err(format!("column '{}' does not exist", name));
@@ -823,7 +894,7 @@ pub(crate) async fn set_time_zone(
     name: &str,
     without_time_zone: bool,
 ) -> Result<Vec<String>, String> {
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let live = fields.find(name, false);
     if live.is_empty() {
         return Err(format!("column '{}' does not exist", name));
@@ -902,8 +973,8 @@ pub(crate) async fn rename_column(
         })
         .collect();
 
-    let mut decl = Declarations::read(io_schema).await;
-    let mut others = other_foreign_keys(database, table, &[from, to]).await;
+    let mut decl = Declarations::read(io_schema).await?;
+    let mut others = other_foreign_keys(database, table, &[from, to]).await?;
 
     // Leftovers under `to` first: they name a column no live field has.
     decl.retire_leftovers(table, to, &before);
@@ -1005,7 +1076,7 @@ pub(crate) async fn rename_column(
         // resolved from there (`stored_calls`).
         let written = c.written.as_deref().map(&rewrite);
         // An enum's or a domain's check names the column it types.
-        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, from, to);
+        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, &before, from, to);
         if expression == c.expression && written == c.written && typed.is_none() {
             continue;
         }
@@ -1109,7 +1180,7 @@ pub(crate) async fn rename_column(
     }
 
     // The field and its companion, and dead fields holding either name.
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let (old_flag, new_flag) = (nullable::flag_column_name(from), nullable::flag_column_name(to));
     fields.retire_dead(to)?;
     fields.retire_dead(&new_flag)?;
@@ -1202,7 +1273,7 @@ pub(crate) async fn retarget_parent(
     // Grouped by directory, one transaction each.
     let mut groups: BTreeMap<String, Vec<(String, Arc<DbStorageProvider>, Sidecar)>> = BTreeMap::new();
     for (name, io) in ios {
-        let mut fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await;
+        let mut fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await?;
         for i in 0..fks.records.len() {
             if let Some(mut fk) = fks.records[i].clone()
                 && !fk.is_deleted

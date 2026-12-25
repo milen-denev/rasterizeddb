@@ -19,7 +19,7 @@ async fn answer(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String
     }
 }
 
-async fn all(db: &Arc<Database>, s: &mut Session, using: &str, cases: &[(&str, Result<&str, &str>)]) {
+pub(super) async fn all(db: &Arc<Database>, s: &mut Session, using: &str, cases: &[(&str, Result<&str, &str>)]) {
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
         let got = answer(db, s, sql).await;
@@ -31,7 +31,7 @@ async fn all(db: &Arc<Database>, s: &mut Session, using: &str, cases: &[(&str, R
 }
 
 /// Tables `a`, `b` and `sm`.
-async fn tables(db: &Arc<Database>, s: &mut Session, using: &str) {
+pub(super) async fn tables(db: &Arc<Database>, s: &mut Session, using: &str) {
     for sql in [
         "DROP TABLE IF EXISTS a".to_string(),
         "DROP TABLE IF EXISTS b".to_string(),
@@ -178,7 +178,7 @@ async fn a_whole_row_over_the_native_protocol() {
 }
 
 /// What the columns of `sql` are described as.
-async fn described(db: &Arc<Database>, sql: &str) -> Vec<(String, DbType)> {
+pub(super) async fn described(db: &Arc<Database>, sql: &str) -> Vec<(String, DbType)> {
     describe_query(db, sql).await.unwrap().unwrap_or_else(|| panic!("{sql}: described as nothing")).0
 }
 

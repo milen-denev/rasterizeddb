@@ -257,6 +257,8 @@ pub struct Aggregate {
     /// The message of this shape's latest failure, empty when it never
     /// failed; cut as a statement's text is.
     pub last_error: String,
+    /// Whose statement that was: the message is worded for that role.
+    pub last_error_of: String,
 }
 
 impl Aggregate {
@@ -779,6 +781,7 @@ pub fn finish_coded(
         last_seen_unix_us: 0,
         last_sqlstate: String::new(),
         last_error: String::new(),
+        last_error_of: String::new(),
     });
     entry.calls += 1;
     entry.errors += u64::from(error.is_some());
@@ -786,6 +789,7 @@ pub fn finish_coded(
         entry.last_sqlstate.clear();
         entry.last_sqlstate.push_str(sqlstate.unwrap_or("XX000"));
         entry.last_error = bounded(e);
+        entry.last_error_of = username.to_string();
     }
     entry.total_us += duration_us;
     entry.min_us = entry.min_us.min(duration_us);
@@ -1117,6 +1121,7 @@ fn settle() {
                 last_seen_unix_us: 0,
                 last_sqlstate: String::new(),
                 last_error: String::new(),
+                last_error_of: String::new(),
             });
             entry.calls += shape.calls;
             entry.total_us += shape.total_us;
@@ -1254,11 +1259,11 @@ pub fn forget_database(name: &str) {
 //
 // The payload of `stats.warm`, little-endian: version u32, count u32, then
 // per shape its text, its nine counters, the sum of squares, when it was last
-// seen, and its latest failure's SQLSTATE and message; a text is its length
+// seen, and its latest failure's SQLSTATE, message and user; a text is its length
 // u32 and its bytes. The texts are the ones held here, so redacted and cut
 // already. The shape's id is not in it: it is the text's hash.
 
-const WARM_VERSION: u32 = 1;
+const WARM_VERSION: u32 = 2;
 /// The most a payload is, written or read: far more than the few megabytes
 /// a full map takes.
 const WARM_MAX: usize = 64 << 20;
@@ -1268,7 +1273,7 @@ const WARM_TEXT_MAX: usize = 64 << 10;
 
 /// What a shape takes in a payload.
 fn warm_size(a: &Aggregate) -> usize {
-    3 * 4 + 11 * 8 + a.query.len() + a.last_sqlstate.len() + a.last_error.len()
+    4 * 4 + 11 * 8 + a.query.len() + a.last_sqlstate.len() + a.last_error.len() + a.last_error_of.len()
 }
 
 fn encode_warm(shapes: &[&Aggregate], out: &mut dyn std::io::Write) -> std::io::Result<()> {
@@ -1297,6 +1302,7 @@ fn encode_warm(shapes: &[&Aggregate], out: &mut dyn std::io::Write) -> std::io::
         out.write_all(&a.last_seen_unix_us.to_le_bytes())?;
         text(out, &a.last_sqlstate)?;
         text(out, &a.last_error)?;
+        text(out, &a.last_error_of)?;
     }
     Ok(())
 }
@@ -1338,6 +1344,7 @@ fn decode_warm(mut bytes: &[u8], database: &str) -> Option<Vec<Aggregate>> {
         let last_seen_unix_us = i64::from_le_bytes(take(bytes)?);
         let last_sqlstate = text(bytes)?;
         let last_error = text(bytes)?;
+        let last_error_of = text(bytes)?;
         out.push(Aggregate {
             queryid: hash_query(&query),
             database: database.to_string(),
@@ -1355,6 +1362,7 @@ fn decode_warm(mut bytes: &[u8], database: &str) -> Option<Vec<Aggregate>> {
             last_seen_unix_us,
             last_sqlstate,
             last_error,
+            last_error_of,
         });
     }
     bytes.is_empty().then_some(out)
@@ -1368,7 +1376,7 @@ pub(crate) fn write_warm(dir: &std::path::Path, mark: u64, until: Instant, shape
     let fits: Vec<&Aggregate> = shapes
         .iter()
         .take(MAX_DISTINCT)
-        .filter(|a| [&a.query, &a.last_sqlstate, &a.last_error].iter().all(|t| t.len() <= WARM_TEXT_MAX))
+        .filter(|a| [&a.query, &a.last_sqlstate, &a.last_error, &a.last_error_of].iter().all(|t| t.len() <= WARM_TEXT_MAX))
         .take_while(|a| {
             size += warm_size(a);
             size <= WARM_MAX
@@ -1675,7 +1683,7 @@ pub fn hash_query(normalized: &str) -> u64 {
 /// slowest query. The log answers "what has this server been doing for the
 /// application", and a client asking the server about itself is not that.
 ///
-/// Three families count:
+/// Four families count:
 ///
 /// * **Introspection and settings statements** — `SHOW …`, `SET …`, `RESET …`,
 ///   `DISCARD …`. Everything the `SHOW`/`SET CONFIG` surface owns, plus the
@@ -1686,6 +1694,8 @@ pub fn hash_query(normalized: &str) -> u64 {
 ///   catalogue reference and not somebody's table.
 /// * **Internal relations** — the `__…` tables: a JSON column's shadow table,
 ///   the temporary relation a CTE or a catalogue view materialises into.
+/// * **The stores asked about themselves** — `KV DBSIZE`, `KV SCAN`,
+///   `BROKER SHOW …`, `VAULT v LIST` ([`asks_a_store`]).
 ///
 /// Names inside string literals do not count. `SELECT … WHERE relname =
 /// 'pg_class'` is a query *about* the catalogue name, not one against it, and
@@ -1697,14 +1707,41 @@ pub fn is_introspection(sql: &str) -> bool {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(statement.len());
     let head = &statement[..head_len];
-    if ["show", "set", "reset", "discard"]
+    if ["show", "set", "reset", "discard", "describe", "desc"]
         .iter()
         .any(|k| head.eq_ignore_ascii_case(k))
     {
         return true;
     }
+    if ["kv", "broker", "vault"].iter().any(|k| head.eq_ignore_ascii_case(k)) {
+        return asks_a_store(head, &statement[head_len..]);
+    }
 
     names_internal_relation(statement)
+}
+
+/// Whether a `KV`, `BROKER` or `VAULT` statement asks the store about itself:
+/// `KV DBSIZE`, `BROKER SHOW TOPICS`, `VAULT v LIST`. A command that reads or
+/// writes one key, topic or secret is the application's. `KV SCAN` is how a
+/// console lists keys, a page a statement, so it counts with the first.
+fn asks_a_store(store: &str, rest: &str) -> bool {
+    let mut words = rest.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty());
+    let mut verb = words.next().unwrap_or("");
+    let asking: &[&str] = if store.eq_ignore_ascii_case("broker") {
+        &["show"]
+    } else if store.eq_ignore_ascii_case("vault") {
+        // The vault's name is first.
+        verb = words.next().unwrap_or("");
+        &["list", "audit"]
+    } else {
+        if verb.eq_ignore_ascii_case("binary") {
+            verb = words.next().unwrap_or("");
+        }
+        &[
+            "dbsize", "scan", "info", "config", "client", "command", "slowlog", "lastsave", "pubsub", "time", "ping",
+        ]
+    };
+    asking.iter().any(|a| verb.eq_ignore_ascii_case(a))
 }
 
 /// The statement itself, with leading whitespace and leading comments removed.
@@ -1844,6 +1881,14 @@ mod tests {
             "SELECT * FROM \"__json_users\"",
             "  -- refresh\n  SHOW TABLES",
             "/* console */ SHOW DATABASE STATS",
+            "KV DBSIZE",
+            "kv scan 0 MATCH '*' COUNT 100",
+            "KV BINARY SCAN 0",
+            "KV INFO;",
+            "BROKER SHOW TOPICS",
+            "broker\n show partitions orders",
+            "VAULT app LIST",
+            "DESCRIBE users",
         ] {
             assert!(is_introspection(sql), "still recorded: {sql}");
         }
@@ -1877,6 +1922,14 @@ mod tests {
             "SELECT * FROM audit WHERE note = 'it''s __json_users'",
             // `SET` only counts as the statement, not as a clause.
             "UPDATE t SET show = 1 WHERE id = 2",
+            // A key, a message or a secret of the application's.
+            "KV GET scan",
+            "KV SET dbsize 1",
+            "KV HSCAN h 0",
+            "BROKER PUBLISH show 'x'",
+            "BROKER READ orders FROM 0",
+            "VAULT list GET SECRET 'a'",
+            "SELECT * FROM kv WHERE scan = 1",
         ] {
             assert!(!is_introspection(sql), "wrongly dropped: {sql}");
         }
@@ -2374,6 +2427,7 @@ mod tests {
             last_seen_unix_us: 1_800_000_000_000_000,
             last_sqlstate: "42P01".into(),
             last_error: "relation \"é\" does not exist".into(),
+            last_error_of: "ann".into(),
         }
     }
 
@@ -2479,6 +2533,7 @@ mod tests {
         assert_eq!(recent[0].error.as_deref(), Some("table not found"));
         assert_eq!(aggregated()[0].errors, 1);
         assert_eq!(aggregated()[0].last_error, "table not found");
+        assert_eq!(aggregated()[0].last_error_of, "u");
         assert_eq!(aggregated()[0].last_sqlstate, "XX000", "a message without a code is an internal error");
         reset();
     }
@@ -2540,6 +2595,7 @@ mod tests {
             last_seen_unix_us: 0,
             last_sqlstate: String::new(),
             last_error: String::new(),
+            last_error_of: String::new(),
         };
         for d in [10u64, 20, 30] {
             agg.calls += 1;

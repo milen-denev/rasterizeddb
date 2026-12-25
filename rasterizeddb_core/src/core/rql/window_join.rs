@@ -40,13 +40,20 @@ const KEYWORDS: &[&str] = &[
 /// or cannot be rewritten faithfully. `columns_of` names a relation's
 /// columns, `None` for one it does not know.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
-    if find_keyword(sql, "OVER", 0).is_none() {
+    if next_over(sql, 0).is_none() {
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
     if crate::core::rql::cte::has_with_clause(trimmed) {
         // A CTE's columns are not known before it is materialised.
         return None;
+    }
+    // Of a set operation its first branch: each later one is read as a
+    // statement of its own and is rewritten there.
+    let operator = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|w| find_keyword(trimmed, w, 0)).min();
+    if let Some(at) = operator {
+        let branch = rewrite_select(trimmed[..at].trim_end(), columns_of)?;
+        return Some(format!("{branch} {}", &trimmed[at..]));
     }
     rewrite_select(trimmed, columns_of)
 }
@@ -90,7 +97,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         &sql[at + "ORDER".len() + by..tail_at]
     });
     let tail = sql[tail_at..].trim();
-    if find_keyword(list, "OVER", 0).is_none() && order_text.is_none_or(|o| find_keyword(o, "OVER", 0).is_none()) {
+    if next_over(list, 0).is_none() && order_text.is_none_or(|o| next_over(o, 0).is_none()) {
         return None;
     }
 
@@ -102,10 +109,10 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
     // and a term named `__w0` as one of them took that column's values.
     let base = first_free(sql);
     let mut refs: Vec<String> = vec![String::new(); base];
-    let list = window_terms(list, &mut refs)?;
+    let list = lifted_terms(list, &mut refs, &next_over)?;
     let list = list.as_str();
     let order_text = match order_text {
-        Some(text) => Some(window_terms(text, &mut refs)?),
+        Some(text) => Some(lifted_terms(text, &mut refs, &next_over)?),
         None => None,
     };
     let order_text = order_text.as_deref();
@@ -235,9 +242,11 @@ fn first_free(sql: &str) -> usize {
     free
 }
 
-/// The index of `reference` in `refs`, added when it is new.
+/// The index of `reference` in `refs`, added when it is new. The case of a
+/// text or a quoted name in it counts.
 pub(super) fn slot(refs: &mut Vec<String>, reference: String) -> usize {
-    refs.iter().position(|r| r.eq_ignore_ascii_case(&reference)).unwrap_or_else(|| {
+    let exact = reference.contains(['\'', '"']);
+    refs.iter().position(|r| *r == reference || !exact && r.eq_ignore_ascii_case(&reference)).unwrap_or_else(|| {
         refs.push(reference);
         refs.len() - 1
     })
@@ -247,10 +256,97 @@ pub(super) fn slot(refs: &mut Vec<String>, reference: String) -> usize {
 /// that is not a bare column replaced by `__wN`, its expression added to
 /// `refs` for the inner query to compute. `None` for a named window.
 pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
+    lifted_terms(text, refs, &|text, from| find_keyword(text, "OVER", from))
+}
+
+/// The next `OVER` of a window from `from` on: one inside another function's
+/// parentheses too (`round(sum(v + 1) OVER (), 1)`), not one of a subquery,
+/// whose windows are over rows of its own. An `OVER` inside parentheses that
+/// does not follow a call and open a specification is a name.
+fn next_over(text: &str, from: usize) -> Option<usize> {
+    use crate::core::sql_scan::{skip_quoted, starts_with_keyword};
+    let bytes = text.as_bytes();
+    // Most statements hold no window: `memchr` says so. Not for a long text,
+    // whose literals the walk below steps over whole (as `find_keyword`).
+    if bytes.len() < 4096 {
+        let rest = bytes.get(from..)?;
+        if !memchr::memchr2_iter(b'O', b'o', rest).any(|p| rest.len() - p >= 4 && rest[p..p + 4].eq_ignore_ascii_case(b"OVER")) {
+            return None;
+        }
+    }
+    crate::core::cancel::text_read(text.len().saturating_sub(from));
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                let inside = text[i + 1..].trim_start();
+                if ["SELECT", "WITH", "VALUES"].iter().any(|k| starts_with_keyword(inside, k)) {
+                    i = matching_paren(text, i)? + 1;
+                    continue;
+                }
+                depth += 1;
+            }
+            b')' => depth = depth.saturating_sub(1),
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$') || bytes[i] >= 0x80) {
+                    i += 1;
+                }
+                let is_over = bytes[start..i].eq_ignore_ascii_case(b"OVER") && !(start > 0 && bytes[start - 1] == b'.');
+                if is_over && (depth == 0 || text[..start].trim_end().ends_with(')') && text[i..].trim_start().starts_with('(')) {
+                    return Some(start);
+                }
+                continue;
+            }
+            // A number, and what is written against it (`1e5`).
+            c if c.is_ascii_digit() => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The `(` the `)` at `close` closes, looked for from `from` on, outside
+/// quotes.
+fn opening_paren(text: &str, from: usize, close: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut open = Vec::new();
+    let mut i = from;
+    while i <= close {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' if i == close => return open.pop(),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// [`window_terms`] of the windows `next` finds.
+fn lifted_terms(text: &str, refs: &mut Vec<String>, next: &dyn Fn(&str, usize) -> Option<usize>) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut from = 0;
-    while let Some(at) = find_keyword(text, "OVER", from) {
+    while let Some(at) = next(text, from) {
         let after = at + "OVER".len();
         let open = after + (text[after..].len() - text[after..].trim_start().len());
         if text.as_bytes().get(open) != Some(&b'(') {
@@ -264,27 +360,29 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
         // scan's windows read a column; it was "Column 'CASE WHEN …' not
         // found".
         let call_close = text[..at].trim_end().len().checked_sub(1).filter(|&c| text.as_bytes()[c] == b')');
-        let call_open = call_close.and_then(|c| {
-            let bytes = text.as_bytes();
-            let mut depth = 0i32;
-            (copied..=c).rev().find(|&k| {
-                match bytes[k] {
-                    b')' => depth += 1,
-                    b'(' => depth -= 1,
-                    _ => {}
-                }
-                depth == 0
-            })
-        });
+        let call_open = call_close.and_then(|c| opening_paren(text, copied, c));
         // `… FILTER (WHERE …) OVER`: that parenthesis is the filter's, not
-        // the call's.
-        let after_filter = call_open.is_some_and(|o| {
+        // the call's, which ends before it.
+        let filter_word = call_open.and_then(|o| {
             let before = text[..o].trim_end();
             // By `get`: the six bytes before may cut a multibyte character.
-            before.len() >= 6 && before.get(before.len() - 6..).is_some_and(|w| w.eq_ignore_ascii_case("FILTER"))
+            let word = before.len().checked_sub(6)?;
+            before.get(word..).is_some_and(|w| w.eq_ignore_ascii_case("FILTER")).then_some(word)
         });
+        let filter = match (filter_word, call_open, call_close) {
+            (Some(_), Some(o), Some(c)) => strip_word(&text[o + 1..c], "WHERE").map(str::trim),
+            _ => None,
+        };
+        let (call_open, call_close) = match filter_word {
+            Some(word) => {
+                let close = text[..word].trim_end().len().checked_sub(1).filter(|&c| c > copied && text.as_bytes()[c] == b')');
+                (close.and_then(|c| opening_paren(text, copied, c)), close)
+            }
+            None => (call_open, call_close),
+        };
+        let unread_filter = filter_word.is_some() && filter.is_none();
         let lifted = match (call_open, call_close) {
-            (Some(o), Some(c)) if o < c && !after_filter => {
+            (Some(o), Some(c)) if o < c && !unread_filter => {
                 let argument = text[o + 1..c].trim();
                 // `ntile(3)`: the bucket count is read as a number where
                 // the function is planned, and as a column it was "the
@@ -297,7 +395,7 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
                 // is read as a number where the function is planned, as
                 // `ntile`'s count is, and the default as a constant.
                 let parts = crate::core::sql_scan::split_top_level(argument, b',');
-                let takes_more = ["lag", "lead", "nth_value"].iter().any(|f| name.eq_ignore_ascii_case(f));
+                let takes_more = ["lag", "lead", "nth_value", "string_agg", "json_agg"].iter().any(|f| name.eq_ignore_ascii_case(f));
                 let several = parts.len() > 1;
                 let argument = if several && takes_more { parts[0] } else { argument };
                 let plain = argument.is_empty()
@@ -305,10 +403,17 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
                     || count
                     || is_column_reference(argument)
                     || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
+                    // Refused where the function is planned.
+                    || find_keyword(text[o + 1..c].trim(), "ORDER", 0).is_some()
                     || several && !takes_more;
                 let start = text[o + 1..c].len() - text[o + 1..c].trim_start().len() + o + 1;
                 let end = if several { start + argument.len() } else { c };
-                (!plain).then(|| (o, end, argument.to_string()))
+                // Of a row the filter leaves out the argument is not
+                // computed: `sum(1 / v) FILTER (WHERE v <> 0)`.
+                (!plain).then(|| match filter {
+                    Some(condition) => (o, end, format!("CASE WHEN {condition} THEN {argument} END")),
+                    None => (o, end, argument.to_string()),
+                })
             }
             _ => None,
         };
@@ -471,6 +576,15 @@ fn split_alias(item: &str) -> (&str, Option<&str>) {
             return (item[..at].trim(), Some(name));
         }
     }
+    // Without its `AS` (`a.id n`, `CASE … END c`) it was read as part of the
+    // expression.
+    if let (expr, Some(_)) = super::lexer_query::split_alias(item) {
+        let end = expr.as_ptr() as usize - item.as_ptr() as usize + expr.len();
+        let name = item[end..].trim();
+        if is_identifier(name) {
+            return (expr.trim(), Some(name));
+        }
+    }
     (item, None)
 }
 
@@ -497,7 +611,8 @@ fn quote(name: &str) -> String {
 /// `text` with every column reference replaced by the inner query's name for
 /// it (`__wN`), adding new ones to `refs` as `label.column`. `None` for a
 /// bare name two relations share (PostgreSQL's 42702, left to the native
-/// path), or an unknown qualifier.
+/// path), or an unknown qualifier. Of two that differ by case (`a` and `"A"`)
+/// the one spelled so is meant.
 pub(crate) fn replace_references(text: &str, known: &[(String, Vec<String>)], refs: &mut Vec<String>) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 16);
@@ -577,7 +692,14 @@ pub(crate) fn replace_references(text: &str, known: &[(String, Vec<String>)], re
                         match owners.as_slice() {
                             [] => continue,
                             [(label, column)] => format!("{label}.{column}"),
-                            _ => return None,
+                            _ => {
+                                let spelled = if bytes[start] == b'"' { first.clone() } else { first.to_ascii_lowercase() };
+                                let mut exact = owners.iter().filter(|(_, column)| **column == spelled);
+                                match (exact.next(), exact.next()) {
+                                    (Some((label, column)), None) => format!("{label}.{column}"),
+                                    _ => return None,
+                                }
+                            }
                         }
                     }
                 };
@@ -648,6 +770,12 @@ mod tests {
             "SELECT __w0 AS \"g\", sum(__w1) OVER (PARTITION BY __w0 ORDER BY __w1 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)::int AS s \
              FROM (SELECT a.g AS __w0, b.w AS __w1 FROM a, b WHERE a.id = b.id) __w LIMIT 3"
         );
+        // Two columns that differ by case, each by its own spelling.
+        let by_case = |table: &str| Some(if table == "a" { vec!["k".to_string()] } else { vec!["K".to_string()] });
+        assert_eq!(
+            rewrite_statement("SELECT k, rank() OVER (ORDER BY k, \"K\") FROM a, b", &by_case).as_deref(),
+            Some("SELECT __w0 AS \"k\", rank() OVER (ORDER BY __w0, __w1) AS \"rank\" FROM (SELECT a.k AS __w0, b.K AS __w1 FROM a, b) __w")
+        );
         // `NULLS FIRST` is not the column `first`.
         let got = rewrite_statement(
             "SELECT a.first, rank() OVER (ORDER BY b.w DESC NULLS FIRST) FROM a JOIN b ON a.id = b.id",
@@ -663,6 +791,22 @@ mod tests {
         )
         .unwrap();
         assert!(got.ends_with("ORDER BY g DESC"), "{got}");
+    }
+
+    /// Breaks when an alias without `AS` is read as part of its expression.
+    #[test]
+    fn an_alias_without_as_names_the_output() {
+        let got = rewrite_statement(
+            "SELECT a.id n, a.id + b.id \"S\", CASE WHEN a.id > 3 THEN 1 ELSE 2 END c, a.id IS NULL, rank() OVER (ORDER BY b.w) r FROM a JOIN b ON a.id = b.id ORDER BY n",
+            &columns,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "SELECT __w0 AS n, __w0 + __w1 AS \"S\", CASE WHEN __w0 > 3 THEN 1 ELSE 2 END AS c, __w0 IS NULL AS \"?column?\", \
+             rank() OVER (ORDER BY __w2) AS r \
+             FROM (SELECT a.id AS __w0, b.id AS __w1, b.w AS __w2 FROM a JOIN b ON a.id = b.id) __w ORDER BY n"
+        );
     }
 
     #[test]
@@ -703,6 +847,34 @@ mod tests {
         let got = rewrite_statement("SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id) FROM a", &columns).unwrap();
         assert!(got.contains("PARTITION BY __w0 ORDER BY"), "{got}");
         assert!(got.contains("1 AS __w0"), "{got}");
+    }
+
+    #[test]
+    fn a_window_inside_another_call_is_read_too() {
+        let got = rewrite_statement("SELECT round(sum(id + 1) OVER (ORDER BY g), 1) FROM a", &columns).unwrap();
+        assert_eq!(
+            got,
+            "SELECT round(sum(__w0) OVER (ORDER BY __w1), 1) AS \"round\" \
+             FROM (SELECT id + 1 AS __w0, a.g AS __w1 FROM a) __w"
+        );
+        // Its filter keeps the argument from the rows it leaves out.
+        let got = rewrite_statement("SELECT sum(1 / id) FILTER (WHERE id <> 0) OVER () FROM a", &columns).unwrap();
+        assert_eq!(
+            got,
+            "SELECT sum(__w0) FILTER (WHERE __w1 <> 0) OVER () AS \"sum\" \
+             FROM (SELECT CASE WHEN id <> 0 THEN 1 / id END AS __w0, a.id AS __w1 FROM a) __w"
+        );
+        // A parenthesis in a string is text.
+        let got = rewrite_statement("SELECT string_agg(lower(g), ')(') OVER (ORDER BY id) FROM a", &columns).unwrap();
+        assert!(got.starts_with("SELECT string_agg(__w0, ')(') OVER (ORDER BY __w1)"), "{got}");
+        // Columns only, a subquery's own window, a name: nothing to do.
+        for sql in [
+            "SELECT abs(sum(id) OVER (ORDER BY id)) FROM a",
+            "SELECT id, (SELECT max(x + 1) OVER () FROM b) FROM a",
+            "SELECT abs(over) FROM a",
+        ] {
+            assert!(rewrite_statement(sql, &columns).is_none(), "{sql}");
+        }
     }
 
     #[test]

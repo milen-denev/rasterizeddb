@@ -115,6 +115,9 @@ fn unquote(name: &str) -> String {
 
 /// One relation of the `FROM` list and how it joins.
 struct Joined {
+    /// The schema written before the name, its dot included. Kept: `public.t` is
+    /// not the temporary `t`.
+    schema: String,
     table: String,
     label: String,
     /// The join words before `JOIN` (`LEFT`, `FULL OUTER`, …), upper case.
@@ -169,7 +172,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
     if first.contains(',') || first.contains('(') {
         return None;
     }
-    let relation = |text: &str| -> Option<(String, String)> {
+    let relation = |text: &str| -> Option<(String, String, String)> {
         let mut parts = text.split_whitespace();
         let table = parts.next()?.to_string();
         let alias = match parts.next() {
@@ -179,14 +182,17 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         if parts.next().is_some() {
             return None;
         }
-        let table_name = unquote(table.rsplit('.').next().unwrap_or(&table));
+        let (schema, name) = table.split_at(table.rfind('.').map_or(0, |dot| dot + 1));
+        let table_name = unquote(name);
         Some((
+            schema.to_string(),
             table_name.clone(),
             alias.map(|a| unquote(&a)).unwrap_or(table_name),
         ))
     };
-    let (table, label) = relation(first)?;
+    let (schema, table, label) = relation(first)?;
     out.push(Joined {
+        schema,
         table,
         label,
         kind: String::new(),
@@ -205,7 +211,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         if relation_text.contains('(') || relation_text.contains(',') {
             return None;
         }
-        let (table, label) = relation(relation_text.trim())?;
+        let (schema, table, label) = relation(relation_text.trim())?;
         let mut using = None;
         let mut rest_text = rest.to_string();
         if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("USING") {
@@ -221,6 +227,7 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
         }
         let _ = (&upper, bytes);
         out.push(Joined {
+            schema,
             table,
             label,
             kind: starts[i].1.clone(),
@@ -345,6 +352,11 @@ fn set_operators(query: &str) -> Vec<(usize, usize)> {
 /// it is built: a join over it waits for that ([`rewrite_statement`]).
 const DEFINED: &str = "with:";
 
+/// Stands in a rewritten subquery that reads a merged name over a `WITH`
+/// definition whose text does not show its columns: the statement waits
+/// until that is built, too.
+const WAITS: char = '\u{2}';
+
 /// Every name a query's `FROM` list, `source`, has: its relations' columns,
 /// and the relations themselves. `None` when one's columns are not known.
 fn names_read(source: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
@@ -412,7 +424,11 @@ fn replace_in_query(
                 let ends = CLAUSE_ENDS.iter().filter_map(|k| find_keyword(after, k, 0)).min().unwrap_or(after.len());
                 let (source, tail) = after.split_at(ends);
                 match names_read(source, columns_of) {
-                    None => out.push_str(branch),
+                    None => {
+                        let waits = columns_of(DEFINED).is_some() && replace_bare(branch, merged, columns_of) != branch;
+                        out.push_str(branch);
+                        out.extend(waits.then_some(WAITS));
+                    }
                     Some(own) => {
                         let seen: Vec<(String, String)> =
                             merged.iter().filter(|(name, _)| !own.contains(name)).cloned().collect();
@@ -561,6 +577,10 @@ pub(crate) fn rewrite_statement(
             if defs.iter().any(|d| d.name.eq_ignore_ascii_case(name)) { None } else { columns_of(name) }
         };
         let seen = |name: &str| {
+            // Asked with no name: whether one's columns are not known yet.
+            if name == DEFINED {
+                return defs.iter().any(|d| d.columns.is_none() && known_derived_columns(&d.body, &relation).is_none()).then(Vec::new);
+            }
             let Some(def) = name.strip_prefix(DEFINED).and_then(|n| defs.iter().find(|d| d.name.eq_ignore_ascii_case(n))) else {
                 return relation(name);
             };
@@ -576,7 +596,7 @@ pub(crate) fn rewrite_statement(
             Ok(definitions) => definitions,
             Err(refusal) => return Some(Err(refusal)),
         };
-        return match rewrite_statement(rest, &seen) {
+        return match rewrite_statement(rest, &seen).filter(|main| !main.as_ref().is_ok_and(|main| main.contains(WAITS))) {
             Some(Ok(main)) => Some(Ok(format!("{}{main}", definitions.as_deref().unwrap_or(prefix)))),
             Some(Err(refusal)) => Some(Err(refusal)),
             None => definitions.map(|definitions| Ok(format!("{definitions}{rest}"))),
@@ -912,7 +932,7 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
         .map(|c| (c.clone(), format!("{}.{}", quote(&first.label), quote(&c))))
         .collect();
     let mut merged: Vec<(String, String)> = Vec::new();
-    let mut from_out = format!("{} {}", quote(&first.table), quote(&first.label));
+    let mut from_out = format!("{}{} {}", first.schema, quote(&first.table), quote(&first.label));
     for r in relations.iter().skip(1) {
         let right: Vec<String> = columns_of(&r.table)?;
         let right_ref = |c: &str| format!("{}.{}", quote(&r.label), quote(c));
@@ -938,8 +958,9 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
                 // in `c` the name is ambiguous, there and from there on.
                 merged.retain(|(n, _)| !right.contains(n));
                 from_out.push_str(&format!(
-                    " {} {} {} {}",
+                    " {} {}{} {} {}",
                     join_words,
+                    r.schema,
                     quote(&r.table),
                     quote(&r.label),
                     replace_bare(&r.rest, &merged, columns_of)
@@ -1003,14 +1024,16 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
                 };
                 if join_words == "CROSS JOIN" {
                     from_out.push_str(&format!(
-                        " CROSS JOIN {} {}",
+                        " CROSS JOIN {}{} {}",
+                        r.schema,
                         quote(&r.table),
                         quote(&r.label)
                     ));
                 } else {
                     from_out.push_str(&format!(
-                        " {} {} {} {}",
+                        " {} {}{} {} {}",
                         join_words,
+                        r.schema,
                         quote(&r.table),
                         quote(&r.label),
                         on
@@ -1363,6 +1386,31 @@ mod tests {
         assert!(full.contains("FULL JOIN sb sb ON sa.id = sb.id"), "{full}");
         let right = rw("SELECT id FROM sa RIGHT JOIN sb USING (id)");
         assert!(right.starts_with("SELECT sb.id AS id"), "{right}");
+    }
+
+    /// Breaks when `public.sa` is written as `sa`, which a temporary table may be.
+    #[test]
+    fn a_schema_written_is_kept() {
+        assert_eq!(
+            rw("SELECT id, v FROM sb JOIN public.sa a USING (id)"),
+            "SELECT sb.id AS id, v FROM sb sb JOIN public.sa a ON sb.id = a.id"
+        );
+        assert_eq!(rw("SELECT w FROM \"public\".sa LEFT JOIN sb USING (id)"), "SELECT w FROM \"public\".sa sa LEFT JOIN sb sb ON sa.id = sb.id");
+    }
+
+    /// Breaks when a subquery's own `id` is read as the merged one.
+    #[test]
+    fn a_subquery_reads_its_own_column_of_a_merged_name() {
+        assert_eq!(
+            rw("SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM sc WHERE sc.z = id) AND k IN (SELECT id FROM sa a UNION SELECT id FROM sc)"),
+            "SELECT v FROM sa sa JOIN sb sb ON sa.id = sb.id \
+             WHERE EXISTS (SELECT 1 FROM sc WHERE sc.z = sa.id) AND k IN (SELECT id FROM sa a UNION SELECT sa.id FROM sc)"
+        );
+        // Of a definition whose columns are known once it is built: waits.
+        let over = |body: &str| format!("WITH w AS ({body}) SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE w.z = id)");
+        assert!(rewrite_statement(&over("SELECT * FROM nope"), &cols).is_none());
+        assert!(rw(&over("SELECT 1 AS z")).ends_with("WHERE EXISTS (SELECT 1 FROM w WHERE w.z = sa.id)"));
+        assert!(rewrite_statement("SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE w.z = 1)", &cols).is_some());
     }
 
     #[test]

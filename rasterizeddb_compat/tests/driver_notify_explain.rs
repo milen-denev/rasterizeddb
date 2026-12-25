@@ -144,7 +144,7 @@ async fn columns_name_their_table_and_declared_type() {
     )
     .await
     .expect("setup");
-    let oid: i64 = c
+    let oid: u32 = c
         .query_one("SELECT oid FROM pg_class WHERE relname = 'items'", &[])
         .await
         .expect("oid")
@@ -154,7 +154,7 @@ async fn columns_name_their_table_and_declared_type() {
         .await
         .expect("prepare");
     let columns = stmt.columns();
-    assert_eq!(columns[0].table_oid(), Some(oid as u32));
+    assert_eq!(columns[0].table_oid(), Some(oid));
     assert_eq!(columns[0].column_id(), Some(1));
     assert_eq!(columns[1].column_id(), Some(2));
     assert_eq!(*columns[1].type_(), Type::VARCHAR);

@@ -314,6 +314,21 @@ fn options(w: &mut Words, alter: bool) -> Result<SequenceOptions, Refusal> {
     Ok(o)
 }
 
+/// `options` without `RESTART`, `OWNED BY` and those that leave a column's
+/// counter as it is: it starts at 1, steps by 1 and counts in 64 bits. (Django
+/// writes `AS bigint` where a key is widened.)
+pub fn beyond_a_counter(options: &SequenceOptions) -> SequenceOptions {
+    let mut rest = SequenceOptions { restart: None, owned_by: None, ..options.clone() };
+    rest.data_type = rest.data_type.filter(|ty| ty != "bigint");
+    rest.increment = rest.increment.filter(|by| *by != 1);
+    rest.min = rest.min.filter(|min| !matches!(min, None | Some(1)));
+    rest.max = rest.max.filter(|max| max.is_some());
+    rest.start = rest.start.filter(|start| *start != 1);
+    rest.cache = rest.cache.filter(|cache| *cache < 1);
+    rest.cycle = rest.cycle.filter(|cycle| *cycle);
+    rest
+}
+
 /// The definition `options` give a new sequence `name`, with PostgreSQL's
 /// defaults and checks (22023).
 pub fn definition_of(name: &str, options: &SequenceOptions) -> Result<SequenceDef, Refusal> {
@@ -504,7 +519,7 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
 pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option<&str>, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(SEQUENCE_TABLE) {
-        run(database, SEQUENCE_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, SEQUENCE_TABLE, run(database, SEQUENCE_TABLE_DDL, None).await)?;
     }
     let sql = match previous {
         Some(previous) => format!(
@@ -922,7 +937,11 @@ pub(crate) fn entry_applied(database: &Database, ops: &[crate::core::shard::capt
     let mut names = Some(Vec::new());
     for op in ops {
         match op {
-            Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } if elsewhere(table) => continue,
+            Op::Insert { table, .. } | Op::Update { table, .. } | Op::Delete { table, .. } | Op::DeleteRows { table, .. }
+                if elsewhere(table) =>
+            {
+                continue
+            }
             Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => continue,
             Op::Insert { row, .. } | Op::Delete { old: row, .. } => written.push(name_in(row)),
             Op::Update { old, new, .. } => written.extend([name_in(old), name_in(new)]),
@@ -1601,6 +1620,26 @@ pub fn owned_sequences(database: &Database) -> Vec<(String, String, String)> {
     all
 }
 
+/// The counters the serial and identity columns of the temporary table
+/// `table` (its real name) read: each with its column. They are listed to
+/// their session alone, so [`implicit_sequences`] has none of them.
+pub(crate) fn temporary_counters(database: &Database, table: &str) -> Vec<(String, String)> {
+    if !table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        return Vec::new();
+    }
+    let Some(view) = database.schema_view(table) else { return Vec::new() };
+    let read = view.schema().defaults.iter().filter(|d| !d.is_deleted);
+    // (Not a permanent sequence that a default of it names.)
+    read.filter_map(|d| Some((sequence::parse_nextval(&d.expression)?.to_ascii_lowercase(), d.column.clone())))
+        .filter(|(name, _)| name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX))
+        .collect()
+}
+
+/// The table and the column whose [`temporary_counters`] `name` is among.
+pub(crate) fn temporary_counter(database: &Database, name: &str) -> Option<(String, String)> {
+    of_a_temporary(database, name)
+}
+
 /// The table whose column the implicit sequence `name` of `all`
 /// ([`implicit_sequences`]) is: the one it is named by, not one that reads it
 /// too (`CREATE TABLE … (LIKE …)`), which may be another role's.
@@ -1647,6 +1686,10 @@ pub fn allowed(
     all: &[(String, String, String)],
 ) -> bool {
     use crate::core::rql::privileges;
+    // Its session's own, which no other has a name for.
+    if of_a_temporary(database, name).is_some() {
+        return true;
+    }
     let (needs, of_table): (&[&str], &[&str]) = match what {
         "nextval" => (&["USAGE", "UPDATE"], &["INSERT", "UPDATE"]),
         "currval" => (&["USAGE", "SELECT"], &["SELECT"]),
@@ -1680,6 +1723,7 @@ pub fn implicit_floor(database: &Database, table: &str, name: &str) -> Option<i6
 pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     matches!(load(database, Some(&[name.to_string()]), tx).await, Ok(v) if !v.is_empty())
         || implicit_sequences(database).iter().any(|(s, _, _)| s == name)
+        || temporary_counter(database, name).is_some()
 }
 
 /// `sql` with each sequence it reads as a relation (`SELECT last_value FROM
@@ -1725,7 +1769,8 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
         if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare {
             let is_sequence = explicit.is_some()
                 || implicit
-                    && implicit_names.get_or_insert_with(|| implicit_sequences(database)).iter().any(|(s, _, _)| *s == r.name);
+                    && (implicit_names.get_or_insert_with(|| implicit_sequences(database)).iter().any(|(s, _, _)| *s == r.name)
+                        || of_a_temporary(database, &r.name).is_some());
             if is_sequence {
                 return Err(("42809", format!("cannot change sequence \"{}\"", r.name)));
             }
@@ -1741,9 +1786,11 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(Strin
             )
         } else {
             let names = implicit_names.get_or_insert_with(|| implicit_sequences(database));
-            let Some((_, table, column)) = names.iter().find(|(s, _, _)| *s == r.name) else {
+            let listed = names.iter().find(|(s, _, _)| *s == r.name).map(|(_, table, column)| (table.clone(), column.clone()));
+            let Some((table, column)) = listed.or_else(|| of_a_temporary(database, &r.name)) else {
                 continue;
             };
+            let (table, column) = (&table, &column);
             // `log_cnt` as PostgreSQL's would stand after `last` values from
             // 1 with no checkpoint between (see `ExplicitSequence::log_cnt`).
             match sequence::current(database.id, &r.name) {
@@ -1839,6 +1886,45 @@ pub fn computes_a_name(sql: &str) -> bool {
     call_arguments(sql).into_iter().any(|(_, argument)| literal_name(&sql[argument]).is_none())
 }
 
+/// What the session writes for `real`, the sequence of a column of one of
+/// its temporary tables (`pgwire::temp_sequences`); `None` for any other.
+pub(crate) fn name_of_temporary(real: &str) -> Option<&str> {
+    // The prefix, the session in sixteen digits, `_`.
+    let rest = real.strip_prefix(crate::core::rql::cte::SESSION_TABLE_PREFIX)?;
+    (rest.as_bytes().get(16) == Some(&b'_')).then(|| rest.get(17..)).flatten()
+}
+
+/// The table and the column of the temporary table's sequence `name`. None
+/// of the catalogues' lists ([`implicit_sequences`]) has it.
+pub(crate) fn of_a_temporary(database: &Database, name: &str) -> Option<(String, String)> {
+    name_of_temporary(name)?;
+    let session = &name[..crate::core::rql::cte::SESSION_TABLE_PREFIX.len() + 17];
+    database.relation_names().into_iter().filter(|table| table.starts_with(session)).find_map(|table| {
+        let view = database.schema_view(&table)?;
+        let reads = |d: &&crate::core::rql::column_default::ColumnDefault| {
+            !d.is_deleted && sequence::parse_nextval(&d.expression).is_some_and(|read| read.eq_ignore_ascii_case(name))
+        };
+        let column = view.schema().defaults.iter().find(reads).map(|d| d.column.clone());
+        column.map(|column| (table, column))
+    })
+}
+
+/// A column's default as a catalogue shows it: a sequence it names is written
+/// as PostgreSQL's deparser does, `nextval('t_id_seq'::regclass)`. TypeORM,
+/// Rails and Prisma tell a serial column by that text.
+pub(crate) fn as_catalogued(default: &str) -> String {
+    let mut calls = call_arguments(default);
+    calls.sort_by_key(|(_, argument)| std::cmp::Reverse(argument.start));
+    let mut out = default.to_string();
+    for (_, argument) in calls {
+        if let Some(name) = literal_name(&default[argument.clone()]) {
+            let name = crate::core::rql::catalog_views::pg_ident(&name).replace('\'', "''");
+            out.replace_range(argument, &format!("'{name}'::regclass"));
+        }
+    }
+    out
+}
+
 /// Each `nextval`/`currval`/`setval` call a statement makes: the function,
 /// and where its first argument stands.
 pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> {
@@ -1915,6 +2001,16 @@ mod tests {
         assert_eq!(options.restart, Some(Some(7)));
         let SequenceStatement::Alter { options, .. } = create("ALTER SEQUENCE s RESTART") else { panic!() };
         assert_eq!(options.restart, Some(None));
+        for (written, taken) in [
+            ("AS bigint", true),
+            ("AS int8 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 20 NO CYCLE RESTART WITH 5 OWNED BY t.id", true),
+            ("INCREMENT BY 10", false),
+            ("MAXVALUE 100", false),
+            ("AS smallint", false),
+        ] {
+            let SequenceStatement::Alter { options, .. } = create(&format!("ALTER SEQUENCE t_id_seq {written}")) else { panic!() };
+            assert_eq!(beyond_a_counter(&options) == SequenceOptions::default(), taken, "{written}");
+        }
         assert!(parse_sequence_statement("CREATE TABLE s (a INT)").is_none());
     }
 
@@ -1929,6 +2025,16 @@ mod tests {
         assert_eq!(named_in("SELECT 'x', nextval('s') /* currval('q') */"), vec!["s"]);
         // Two literals joined are no name: read as one, it was `c'||'s`.
         assert!(named_in("SELECT nextval('c'||'s'), setval(n, 5), nextval('c'::text || 's')").is_empty());
+        for (written, shown) in [
+            ("nextval('t_id_seq')", "nextval('t_id_seq'::regclass)"),
+            ("nextval('public.s'::regclass) + 1", "nextval('s'::regclass) + 1"),
+            ("nextval('\"Odd\"'::regclass)", "nextval('\"Odd\"'::regclass)"),
+            ("nextval('a') * nextval('b')", "nextval('a'::regclass) * nextval('b'::regclass)"),
+            ("'nextval(''x'')'", "'nextval(''x'')'"),
+            ("now()", "now()"),
+        ] {
+            assert_eq!(as_catalogued(written), shown);
+        }
         assert!(computes_a_name("SELECT nextval('c'||'s')") && computes_a_name("SELECT nextval((SELECT n FROM t))"));
         assert!(!computes_a_name("SELECT nextval('s'::regclass), setval('t', 5, false), 'nextval(n)'"));
     }

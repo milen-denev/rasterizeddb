@@ -6,6 +6,7 @@ use super::*;
 use crate::core::notice;
 use crate::core::rql::functions::{self, Routine, RoutineStatement};
 use crate::core::rql::plpgsql_statements::{pieces, plain_type};
+use super::trigger_records::{Shape, place_of, type_of_oid, typed_value};
 use crate::core::rql::{plpgsql_conditions, triggers};
 
 /// A body's variables, the innermost last: name, type and value. The names
@@ -15,19 +16,33 @@ pub(super) type Vars = Vec<(String, String, Option<String>)>;
 
 /// How many rows the last statement gave or wrote.
 const ROW_COUNT: &str = "#row_count";
+/// What `GET DIAGNOSTICS … = PG_ROUTINE_OID` gives.
+pub(super) const ROUTINE_OID: &str = "#routine_oid";
 /// After a variable: it is `CONSTANT`, or `NOT NULL`.
-const CONSTANT: &str = "#constant";
-const NOT_NULL: &str = "#not null";
+pub(super) const CONSTANT: &str = "#constant";
+pub(super) const NOT_NULL: &str = "#not null";
+/// Before the variables of a block with a label, or of a function: its name
+/// stands for the type.
+pub(super) use crate::core::rql::plpgsql_statements::LABEL;
 /// The type a function's `RETURN` gives its value.
 pub(super) const RETURNS: &str = "#returns";
 /// In a handler, the error it took.
 const TAKEN_CODE: &str = "#sqlstate";
 const TAKEN_MESSAGE: &str = "#sqlerrm";
+/// The whole text of an error that no `RAISE` made: a client is told its
+/// detail, its hint and the names in it from that.
+const TAKEN_TEXT: &str = "#error";
 
-/// The variables every body starts with.
+/// Whether a statement of the body found a row.
+pub(super) const FOUND: &str = "found";
+/// How many of [`first_variables`] a body's own never are.
+pub(super) const COUNTERS: usize = 2;
+
+/// The variables every body starts with, where one the body declares hides
+/// them.
 pub(super) fn first_variables() -> Vars {
     vec![
-        ("found".to_string(), "boolean".to_string(), Some("f".to_string())),
+        (FOUND.to_string(), "boolean".to_string(), Some("f".to_string())),
         (ROW_COUNT.to_string(), String::new(), Some("0".to_string())),
     ]
 }
@@ -35,8 +50,10 @@ pub(super) fn first_variables() -> Vars {
 /// Sets `FOUND`.
 pub(super) fn set_found(vars: &mut Vars, found: bool) {
     // The first of the name: one the body declares hides it.
-    if let Some(var) = vars.iter_mut().find(|(name, _, _)| name == "found") {
-        var.2 = Some(if found { "t" } else { "f" }.to_string());
+    if let [found_var, (count, _, _), ..] = vars.as_mut_slice()
+        && count == ROW_COUNT
+    {
+        found_var.2 = Some(if found { "t" } else { "f" }.to_string());
     }
 }
 
@@ -47,22 +64,20 @@ pub(super) fn set_row_count(vars: &mut Vars, rows: usize) {
     }
 }
 
-/// After a statement that completed with `tag`: `ROW_COUNT`, and `FOUND`
-/// where the statement stood in the body itself.
-pub(super) fn completed(vars: &mut Vars, tag: &str, dynamic: bool) {
-    let mut words = tag.split_whitespace();
-    let reads_or_writes = words.next().is_some_and(|w| ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"].contains(&w));
-    let rows = words.next_back().filter(|_| reads_or_writes).and_then(|n| n.parse::<usize>().ok());
-    set_row_count(vars, rows.unwrap_or(0));
-    if let Some(rows) = rows
-        && !dynamic
-    {
+/// After the statement `text` that completed with `tag`: `ROW_COUNT`, and
+/// `FOUND` where it stood in the body itself and reads or writes rows (a
+/// `CREATE TABLE … AS`, whose tag counts them, does neither).
+pub(super) fn completed(vars: &mut Vars, text: &str, tag: &str, dynamic: bool) {
+    let rows = tag.split_whitespace().next_back().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    set_row_count(vars, rows);
+    let sets = ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES"];
+    if !dynamic && sets.iter().any(|w| first_word(text).eq_ignore_ascii_case(w)) {
         set_found(vars, rows > 0);
     }
 }
 
 /// A failure the interpreter raises, with its hint.
-fn refused(code: &str, message: &str, hint: Option<&str>) -> Failure {
+pub(super) fn refused(code: &str, message: &str, hint: Option<&str>) -> Failure {
     notice::raise(code, message, hint.map(|h| (b'H', h.to_string())).into_iter().collect());
     (code.to_string(), message.to_string())
 }
@@ -71,6 +86,12 @@ fn refused(code: &str, message: &str, hint: Option<&str>) -> Failure {
 pub(super) fn refused_with(code: &str, message: &str, (field, value): (u8, &str)) -> Failure {
     notice::raise(code, message, vec![(field, value.to_string())]);
     (code.to_string(), message.to_string())
+}
+
+/// A record without a row, whose fields nothing tells.
+pub(super) fn not_assigned(record: &str) -> Failure {
+    let detail = "The tuple structure of a not-yet-assigned record is indeterminate.";
+    refused_with("55000", &format!("record \"{record}\" is not assigned yet"), (b'D', detail))
 }
 
 /// Runs a body where what it raises is kept with all its fields, also for a
@@ -98,212 +119,67 @@ async fn computed(
     expr: &str,
     (new, old): (Option<&Values>, Option<&Values>),
     vars: &Vars,
-) -> io::Result<Result<(Option<String>, u32), Failure>> {
+) -> io::Result<Result<(Option<String>, String), Failure>> {
     let text = match substitute(expr, ctx, new, old, vars) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
-    typed_value_of(database, state, &text).await
+    typed_value(database, state, &text).await
 }
 
-/// [`value_of`], with the value's type.
-pub(super) async fn typed_value_of(
+/// [`computed`] as a message shows it: a `regclass` by its name.
+async fn told_value(
     database: &Arc<Database>,
     state: &mut SessionState,
+    ctx: &Context<'_>,
     expr: &str,
-) -> io::Result<Result<(Option<String>, u32), Failure>> {
-    Ok(match query_as_caller(database, state, &format!("SELECT {expr}"), &[]).await? {
-        Ok(rows) => {
-            let oid = rows.types.first().copied().unwrap_or(0);
-            Ok((rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(), oid))
-        }
-        Err(e) => Err(failure(e)),
-    })
-}
-
-/// The type OID of a declared type and the length `varchar(n)` says; `None`
-/// for a type whose values are kept as they come.
-fn known_type(ty: &str) -> Option<(u32, Option<usize>)> {
-    let (base, modifier) = match (ty.find('('), ty.find(')')) {
-        (Some(open), Some(close)) if open < close => (format!("{}{}", ty[..open].trim_end(), &ty[close + 1..]), Some(&ty[open + 1..close])),
-        _ => (ty.to_string(), None),
-    };
-    let oid = match base.trim() {
-        "boolean" | "bool" => 16,
-        "bigint" | "int8" => 20,
-        "smallint" | "int2" => 21,
-        "integer" | "int" | "int4" => 23,
-        "text" => 25,
-        "real" | "float4" => 700,
-        "double precision" | "float8" | "float" => 701,
-        "numeric" | "decimal" => 1700,
-        "character" | "char" | "bpchar" => 1042,
-        "varchar" | "character varying" => 1043,
-        "date" => 1082,
-        "time" | "time without time zone" => 1083,
-        "timestamp" | "timestamp without time zone" => 1114,
-        "timestamptz" | "timestamp with time zone" => 1184,
-        "interval" => 1186,
-        "uuid" => 2950,
-        "json" => 114,
-        "jsonb" => 3802,
-        _ => return None,
-    };
-    let length = match (oid, modifier) {
-        (1042, None) if base.trim() != "bpchar" => Some(1),
-        (_, None) => None,
-        (1042 | 1043, Some(n)) => n.trim().parse().ok(),
-        // Another modifier rounds: the cast is made in any case.
-        _ => Some(usize::MAX),
-    };
-    Some((oid, length))
-}
-
-/// `value`, of the type `oid`, as a variable of the type `ty` holds it: 3.7
-/// put into an `integer` is 4, and text too long for a `varchar(n)` is an
-/// error, where a cast would cut it.
-pub(super) async fn coerced(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    value: Option<String>,
-    oid: u32,
-    ty: &str,
+    rows: (Option<&Values>, Option<&Values>),
+    vars: &Vars,
 ) -> io::Result<Result<Option<String>, Failure>> {
-    let Some((target, length)) = known_type(ty) else { return Ok(Ok(value)) };
-    let Some(v) = value else { return Ok(Ok(None)) };
-    if matches!(target, 25 | 1042 | 1043) {
-        // A boolean's text is `true`; the wire's is `t`.
-        let text = match (oid, v.as_str()) {
-            (16, "t") => "true".to_string(),
-            (16, "f") => "false".to_string(),
-            _ => v,
-        };
-        let Some(n) = length else { return Ok(Ok(Some(text))) };
-        let written = text.chars().count();
-        if written > n {
-            if text.chars().skip(n).any(|c| c != ' ') {
-                let named = if target == 1043 { "character varying" } else { "character" };
-                return Ok(Err(("22001".into(), format!("value too long for type {named}({n})"))));
-            }
-            return Ok(Ok(Some(text.chars().take(n).collect())));
-        }
-        let padding = if target == 1042 { n - written } else { 0 };
-        return Ok(Ok(Some(text + &" ".repeat(padding))));
+    match computed(database, state, ctx, expr, rows, vars).await? {
+        Ok((value, ty)) => Ok(Ok(reg_variables::as_shown(database, state, &ty, value).await?)),
+        Err(e) => Ok(Err(e)),
     }
-    if target == oid && length.is_none() {
-        return Ok(Ok(Some(v)));
-    }
-    // Text, and what PostgreSQL has no assignment cast from (a boolean, a
-    // document), is read as the type reads text.
-    let from = if matches!(oid, 0 | 16 | 25 | 114 | 705 | 1042 | 1043 | 3802) { None } else { cast_of_oid(oid) };
-    value_of(database, state, &format!("CAST({} AS {ty})", literal(&Some(v), from))).await
-}
-
-/// Where the innermost variable `name` stands, when the body may set it.
-fn settable(vars: &Vars, name: &str) -> Result<usize, Failure> {
-    let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) else {
-        return Err(("42601".into(), format!("\"{name}\" is not a known variable")));
-    };
-    if holds(vars, at, CONSTANT) {
-        return Err(("22005".into(), format!("variable \"{name}\" is declared CONSTANT")));
-    }
-    Ok(at)
 }
 
 /// Whether the variable at `at` was declared with `what`.
-fn holds(vars: &Vars, at: usize, what: &str) -> bool {
-    vars[at + 1..].iter().take_while(|(n, _, _)| n == CONSTANT || n == NOT_NULL).any(|(n, _, _)| n == what)
+pub(super) fn holds(vars: &Vars, at: usize, what: &str) -> bool {
+    vars[at + 1..].iter().take_while(|(n, _, _)| is_mark(n)).any(|(n, _, _)| n == what)
 }
 
-/// `value` as the variable at `at` holds it.
-async fn held_by(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    vars: &Vars,
-    at: usize,
-    value: Option<String>,
-    oid: u32,
-) -> io::Result<Result<Option<String>, Failure>> {
-    let (name, ty, _) = &vars[at];
-    let value = match coerced(database, state, value, oid, ty).await? {
-        Ok(value) => value,
-        Err(e) => return Ok(Err(e)),
+/// Whether `name` is of a mark after a variable.
+pub(super) fn is_mark(name: &str) -> bool {
+    name == CONSTANT || name == NOT_NULL || name == plpgsql_cursors::BOUND
+}
+
+/// Where the variable `rest` of the block or function `label` is: `f.a`, and
+/// a record's field, `f.r.b`, though one inside hides it.
+pub(super) fn of_label(vars: &[(String, String, Option<String>)], label: &str, rest: &str) -> Option<usize> {
+    let from = vars.iter().rposition(|(name, of, _)| name == LABEL && of == label)? + 1;
+    let named = |wanted: &str| (from..vars.len()).find(|at| vars[*at].0 == wanted);
+    let (row, field) = match rest.split_once('.') {
+        None => return named(rest),
+        Some(names) => names,
     };
-    if value.is_none() && holds(vars, at, NOT_NULL) {
-        return Ok(Err(("22004".into(), format!("null value cannot be assigned to variable \"{name}\" declared NOT NULL"))));
-    }
-    Ok(Ok(value))
+    let at = named(row).filter(|at| vars[*at].1 == RECORD)?;
+    // Hidden once for each inner one of the row's name.
+    let depth = vars[at + 1..].iter().filter(|(name, _, _)| name == row).count();
+    let field = format!("{}{row}.{field}", HIDDEN.to_string().repeat(depth));
+    vars.iter().position(|(name, _, _)| *name == field)
 }
 
-/// `name := value`.
-pub(super) async fn assign(
+/// `name := value`, a value of the type `from`.
+async fn assign(
     database: &Arc<Database>,
     state: &mut SessionState,
     vars: &mut Vars,
     name: &str,
-    (value, oid): (Option<String>, u32),
+    (value, from): (Option<String>, &str),
 ) -> io::Result<Result<(), Failure>> {
-    let at = match settable(vars, name) {
-        Ok(at) => at,
-        Err(e) => return Ok(Err(e)),
-    };
-    Ok(held_by(database, state, vars, at, value, oid).await?.map(|value| vars[at].2 = value))
-}
-
-/// One row put into `targets` ([`assign_row`]), each value as its variable
-/// holds it.
-pub(super) async fn put_row(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    vars: &mut Vars,
-    targets: &[String],
-    names: &[String],
-    types: &[u32],
-    mut row: Option<Vec<Option<String>>>,
-) -> io::Result<Result<(), Failure>> {
-    let whole = matches!(targets, [one] if vars.iter().rfind(|(n, _, _)| n == one).is_some_and(|(_, ty, _)| ty == RECORD));
-    if !whole {
-        let values = row.get_or_insert_with(Vec::new);
-        values.resize(targets.len(), None);
-        for (n, target) in targets.iter().enumerate() {
-            // (`regclass` and a record among several: `assign_row`'s to say.)
-            let at = match settable(vars, target) {
-                Ok(at) => at,
-                Err(e) => return Ok(Err(e)),
-            };
-            values[n] = match held_by(database, state, vars, at, values[n].take(), types.get(n).copied().unwrap_or(0)).await? {
-                Ok(value) => value,
-                Err(e) => return Ok(Err(e)),
-            };
-        }
+    match place_of(vars, name) {
+        Ok(at) => trigger_records::keep(database, state, vars, at, from, value).await,
+        Err(e) => Ok(Err(e)),
     }
-    Ok(assign_row(database, vars, targets, names, types, row))
-}
-
-/// The rows of a statement with `INTO`: its first is put into `targets`.
-/// `strict`: there must be one, and only one; a write's `RETURNING` may give
-/// no second in any case.
-pub(super) async fn put_first(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    vars: &mut Vars,
-    targets: &[String],
-    found: Rows,
-    strict: bool,
-    statement: &str,
-) -> io::Result<Result<usize, Failure>> {
-    let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| first_word(statement).eq_ignore_ascii_case(w));
-    if strict && found.rows.is_empty() {
-        return Ok(Err(refused("P0002", "query returned no rows", None)));
-    }
-    if (strict || writes) && found.rows.len() > 1 {
-        let hint = "Make sure the query returns a single row, or use LIMIT 1.";
-        return Ok(Err(refused("P0003", "query returned more than one row", Some(hint))));
-    }
-    let Rows { names, types, rows, .. } = found;
-    let first = rows.into_iter().next();
-    let count = usize::from(first.is_some());
-    Ok(put_row(database, state, vars, targets, &names, &types, first).await?.map(|()| count))
 }
 
 /// Before a record's fields while a block inside declares its name anew. No
@@ -312,7 +188,7 @@ const HIDDEN: char = '\0';
 
 /// The fields of the record `name`, hidden while an inner variable has its
 /// name, and once deeper for those hidden before.
-fn hide_fields(vars: &mut Vars, name: &str) {
+pub(super) fn hide_fields(vars: &mut Vars, name: &str) {
     let prefix = format!("{name}.");
     for (n, _, _) in vars.iter_mut().filter(|(n, _, _)| n.trim_start_matches(HIDDEN).starts_with(&prefix)) {
         n.insert(0, HIDDEN);
@@ -356,34 +232,82 @@ async fn declare_each(
     vars: &mut Vars,
     made: &mut usize,
 ) -> io::Result<Result<(), Failure>> {
+    let (new, old) = rows;
     for (name, ty, init) in declarations {
+        if name == LABEL {
+            vars.push((LABEL.to_string(), ty.clone(), None));
+            *made += 1;
+            continue;
+        }
+        if crate::core::rql::plpgsql_cursors::is_bound(ty) {
+            hide_fields(vars, name);
+            vars.push((name.clone(), crate::core::rql::plpgsql_cursors::REFCURSOR.to_string(), None));
+            vars.push((plpgsql_cursors::BOUND.to_string(), ty.clone(), None));
+            *made += 1;
+            continue;
+        }
         let (ty, constant, not_null) = plain_type(ty);
-        let value = match init {
-            Some(expr) => match Box::pin(computed(database, state, ctx, expr, rows, vars)).await? {
-                Ok((value, oid)) => match Box::pin(coerced(database, state, value, oid, ty)).await? {
-                    Ok(value) => value,
-                    Err(e) => return Ok(Err(e)),
-                },
+        if not_null && init.is_none() {
+            return Ok(Err(("22004".into(), format!("variable \"{name}\" must have a default value, since it's declared NOT NULL"))));
+        }
+        let shape = match trigger_records::shape_of(database, state, ty, vars).await? {
+            Ok(shape) => shape,
+            Err(e) => return Ok(Err(e)),
+        };
+        let null = || ("22004".to_string(), format!("null value cannot be assigned to variable \"{name}\" declared NOT NULL"));
+        // Its first value is read before the name is its own.
+        let (ty, columns) = match shape {
+            Shape::Value(ty) if ty != RECORD => {
+                let value = match init {
+                    Some(expr) => match Box::pin(trigger_records::value_as(database, state, ctx, expr, &ty, new, old, vars)).await? {
+                        Ok(value) => value,
+                        Err(e) => return Ok(Err(e)),
+                    },
+                    None => None,
+                };
+                if not_null && value.is_none() {
+                    return Ok(Err(null()));
+                }
+                hide_fields(vars, name);
+                vars.push((name.clone(), ty, value));
+                *made += 1;
+                mark(vars, name, constant, not_null);
+                continue;
+            }
+            Shape::Value(ty) => (ty, None),
+            Shape::Row(columns) => (RECORD.to_string(), Some(columns)),
+        };
+        let row = match init {
+            Some(expr) => match Box::pin(trigger_records::row_value(database, state, ctx, expr, new, old, vars)).await? {
+                Ok(None) if not_null => return Ok(Err(null())),
+                Ok(row) => Some(row),
                 Err(e) => return Ok(Err(e)),
             },
-            None if not_null => {
-                return Ok(Err(("22004".into(), format!("variable \"{name}\" must have a default value, since it's declared NOT NULL"))));
-            }
             None => None,
         };
-        if not_null && value.is_none() {
-            return Ok(Err(("22004".into(), format!("null value cannot be assigned to variable \"{name}\" declared NOT NULL"))));
-        }
         hide_fields(vars, name);
-        vars.push((name.clone(), ty.to_string(), value));
+        vars.push((name.clone(), ty, columns.is_some().then(|| trigger_records::NULL_ROW.to_string())));
         *made += 1;
-        for (said, mark) in [(constant, CONSTANT), (not_null, NOT_NULL)] {
-            if said {
-                vars.push((mark.to_string(), String::new(), None));
-            }
+        vars.extend(columns.unwrap_or_default().into_iter().map(|(column, ty)| (format!("{name}.{column}"), ty, None)));
+        if let Some(row) = row
+            && let Err(e) = Box::pin(trigger_records::fill(database, state, vars, name, row)).await?
+        {
+            return Ok(Err(e));
         }
+        mark(vars, name, constant, not_null);
     }
     Ok(Ok(()))
+}
+
+/// Says of the variable `name` that it is `CONSTANT` or `NOT NULL`, once it
+/// has its first value.
+fn mark(vars: &mut Vars, name: &str, constant: bool, not_null: bool) {
+    let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) else { return };
+    for (said, mark) in [(constant, CONSTANT), (not_null, NOT_NULL)] {
+        if said {
+            vars.insert(at + 1, (mark.to_string(), String::new(), None));
+        }
+    }
 }
 
 /// Takes a block's declared variables off again, each the innermost of its
@@ -391,7 +315,7 @@ async fn declare_each(
 pub(super) fn undeclare(vars: &mut Vars, declarations: &[(String, String, Option<String>)]) {
     for (name, _, _) in declarations.iter().rev() {
         if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
-            let marks = vars[at + 1..].iter().take_while(|(n, _, _)| n == CONSTANT || n == NOT_NULL).count();
+            let marks = vars[at + 1..].iter().take_while(|(n, _, _)| is_mark(n)).count();
             vars.drain(at..=at + marks);
             show_fields(vars, name);
         }
@@ -443,8 +367,8 @@ pub(super) async fn raise(
         for (n, piece) in pieces(format).iter().enumerate() {
             if n > 0 {
                 let Some(arg) = args.next() else { break };
-                match computed(database, state, ctx, arg, rows, vars).await? {
-                    Ok((value, _)) => text.push_str(value.as_deref().unwrap_or("<NULL>")),
+                match told_value(database, state, ctx, arg, rows, vars).await? {
+                    Ok(value) => text.push_str(value.as_deref().unwrap_or("<NULL>")),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -462,9 +386,9 @@ pub(super) async fn raise(
     };
     let mut fields: notice::Fields = Vec::new();
     for (option, expr) in options {
-        let value = match computed(database, state, ctx, expr, rows, vars).await? {
-            Ok((Some(value), _)) => value,
-            Ok((None, _)) => return Ok(Err(("22004".into(), "RAISE statement option cannot be null".into()))),
+        let value = match told_value(database, state, ctx, expr, rows, vars).await? {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(Err(("22004".into(), "RAISE statement option cannot be null".into()))),
             Err(e) => return Ok(Err(e)),
         };
         let field = field_of(option);
@@ -513,8 +437,8 @@ pub(super) async fn raise(
 
 /// Puts the error a handler took among its variables, for `SQLSTATE`,
 /// `SQLERRM`, `GET STACKED DIAGNOSTICS` and a bare `RAISE`; [`untake`] takes
-/// them off again.
-pub(super) fn take(vars: &mut Vars, code: &str, message: &str, fields: notice::Fields) -> Vec<String> {
+/// them off again. `text`: the error as it was made, when no `RAISE` made it.
+pub(super) fn take(vars: &mut Vars, code: &str, message: &str, fields: notice::Fields, text: Option<String>) -> Vec<String> {
     let message = without_code(message, code).to_string();
     let mut taken = vec![
         ("sqlstate".to_string(), code.to_string()),
@@ -527,8 +451,10 @@ pub(super) fn take(vars: &mut Vars, code: &str, message: &str, fields: notice::F
         let value = fields.iter().find(|(f, _)| *f == field).map(|(_, v)| v.clone()).unwrap_or_default();
         taken.push((format!("#{}", field as char), value));
     }
-    let names = taken.iter().map(|(name, _)| name.clone()).collect();
+    let mut names: Vec<String> = taken.iter().map(|(name, _)| name.clone()).collect();
+    names.push(TAKEN_TEXT.to_string());
     vars.extend(taken.into_iter().map(|(name, value)| (name, "text".to_string(), Some(value))));
+    vars.push((TAKEN_TEXT.to_string(), "text".to_string(), text));
     names
 }
 
@@ -540,7 +466,7 @@ pub(super) fn untake(vars: &mut Vars, names: Vec<String>) {
     }
 }
 
-/// The error `message` as a client is told it (`send_error_response_at`): its
+/// The error `message` as a client is told it (`fail_statement`): its
 /// message, and the further fields a `RAISE` gave it or a broken constraint
 /// and a number too large have. The names in them are as the client wrote
 /// them, cut out while they are as stored, where no quote is inside one: a
@@ -578,6 +504,19 @@ pub(super) fn told(code: &str, message: &str) -> (String, notice::Fields) {
     (as_written(shown), fields)
 }
 
+/// The error a handler took: its message as a client is told it, its fields,
+/// and, when no `RAISE` made it, its whole text.
+pub(super) async fn told_to_handler(database: &Arc<Database>, code: &str, message: String) -> (String, notice::Fields, Option<String>) {
+    let raised = notice::raised(&message).is_some();
+    let (said, fields) = told(code, &message);
+    if raised {
+        return (said, fields, None);
+    }
+    // Without the detail and the hint that may stand in its text.
+    let said = Box::pin(returned_rows::error_item(database, code, &message, "MESSAGE_TEXT")).await;
+    (super::names_as_written(&said, code).into_owned(), fields, Some(message))
+}
+
 /// The value the innermost handler kept under `name`.
 fn taken<'v>(vars: &'v Vars, name: &str) -> Option<&'v str> {
     vars.iter().rfind(|(n, _, _)| n == name).and_then(|(_, _, value)| value.as_deref())
@@ -588,6 +527,10 @@ pub(super) fn raise_again(vars: &Vars) -> Failure {
     let (Some(code), Some(message)) = (taken(vars, TAKEN_CODE), taken(vars, TAKEN_MESSAGE)) else {
         return ("0Z002".into(), "RAISE without parameters cannot be used outside an exception handler".into());
     };
+    // Told anew from its text, with all that a client reads in it.
+    if let Some(text) = taken(vars, TAKEN_TEXT) {
+        return (code.to_string(), text.to_string());
+    }
     let fields = b"DHcndts"
         .iter()
         .filter_map(|f| taken(vars, &format!("#{}", *f as char)).filter(|v| !v.is_empty()).map(|v| (*f, v.to_string())))
@@ -600,6 +543,8 @@ pub(super) fn raise_again(vars: &Vars) -> Failure {
 pub(super) async fn diagnostics(
     database: &Arc<Database>,
     state: &mut SessionState,
+    ctx: &Context<'_>,
+    new: &mut Option<Values>,
     vars: &mut Vars,
     stacked: bool,
     items: &[(String, String)],
@@ -608,16 +553,31 @@ pub(super) async fn diagnostics(
         return Ok(Err(("0Z002".into(), "GET STACKED DIAGNOSTICS cannot be used outside an exception handler".into())));
     }
     for (target, item) in items {
-        let kept = match item.as_str() {
+        let (value, oid) = match item.as_str() {
             "ROW_COUNT" => (taken(vars, ROW_COUNT).unwrap_or("0").to_string(), 20),
+            "PG_ROUTINE_OID" => match taken(vars, ROUTINE_OID) {
+                Some(oid) => (oid.to_string(), 20),
+                None if ctx.trigger.function == "inline_code_block" => ("0".to_string(), 20),
+                None => (crate::core::rql::catalog_model::routine_oid(&ctx.trigger.function, &[]).to_string(), 20),
+            },
             "RETURNED_SQLSTATE" => (taken(vars, TAKEN_CODE).unwrap_or("").to_string(), 25),
             "MESSAGE_TEXT" => (taken(vars, TAKEN_MESSAGE).unwrap_or("").to_string(), 25),
             other => {
                 let field = field_of(other).map(|f| format!("#{}", f as char));
-                (field.and_then(|f| taken(vars, &f)).unwrap_or("").to_string(), 25)
+                let kept = field.and_then(|f| taken(vars, &f)).unwrap_or("");
+                let value = match (taken(vars, TAKEN_CODE), taken(vars, TAKEN_TEXT)) {
+                    (Some(code), Some(text)) if kept.is_empty() => {
+                        let told = Box::pin(returned_rows::error_item(database, code, text, other)).await;
+                        super::names_as_written(&told, code).into_owned()
+                    }
+                    _ => kept.to_string(),
+                };
+                (value, 25)
             }
         };
-        if let Err(e) = assign(database, state, vars, target, (Some(kept.0), kept.1)).await? {
+        let (targets, names, types) = (std::slice::from_ref(target), [String::new()], [oid]);
+        let placed = trigger_records::place_row(database, state, ctx, new, vars, targets, &names, &types, Some(vec![Some(value)]));
+        if let Err(e) = Box::pin(placed).await? {
             return Ok(Err(e));
         }
     }
@@ -644,8 +604,8 @@ pub(super) async fn assert(
         Err(e) => return Ok(Err(e)),
     }
     let said = match message {
-        Some(expr) => match computed(database, state, ctx, expr, rows, vars).await? {
-            Ok((value, _)) => value,
+        Some(expr) => match told_value(database, state, ctx, expr, rows, vars).await? {
+            Ok(value) => value,
             Err(e) => return Ok(Err(e)),
         },
         None => None,
@@ -663,7 +623,7 @@ pub(super) async fn operand(
     rows: (Option<&Values>, Option<&Values>),
     vars: &Vars,
 ) -> io::Result<Result<String, Failure>> {
-    Ok(computed(database, state, ctx, expr, rows, vars).await?.map(|(value, oid)| literal(&value, cast_of_oid(oid))))
+    Ok(computed(database, state, ctx, expr, rows, vars).await?.map(|(value, ty)| variable_literal(database, &ty, &value)))
 }
 
 /// A procedure's `OUT` and `INOUT` parameters after its call, in their
@@ -712,7 +672,7 @@ pub(super) async fn call(
     for n in routine.outputs() {
         let target = triggers::name_of(&written[n]);
         let plain = written[n].starts_with('"') || written[n].bytes().all(crate::core::sql_scan::is_identifier_byte);
-        if !plain || settable(vars, &target).is_err() {
+        if !plain || place_of(vars, &target).is_err() {
             let parameter = Some(&routine.arg_names[n]).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("${}", n + 1));
             return Ok(Err((
                 "42601".into(),
@@ -728,23 +688,23 @@ pub(super) async fn call(
     if let Some(refusal) = body_refusal(database, state, ctx, &sql, false, true).await {
         return Ok(Err(refusal));
     }
-    let (types, outputs): (Vec<u32>, Vec<Option<String>>) = if routine.language == "plpgsql" {
+    let (types, outputs): (Vec<String>, Vec<Option<String>>) = if routine.language == "plpgsql" {
         if let Err(e) = super::super::routine_statements::may_call(database, state, &routine).await {
             return Ok(Err(owned(e)));
         }
         match run_procedure(database, state, &routine, &values).await? {
-            Ok(outputs) => outputs.into_iter().map(|(_, ty, value)| (known_type(&ty).map_or(0, |(oid, _)| oid), value)).unzip(),
+            Ok(outputs) => outputs.into_iter().map(|(_, ty, value)| (ty, value)).unzip(),
             Err(e) => return Ok(Err(e)),
         }
     } else {
         match query_as_caller(database, state, &sql, &[]).await? {
-            Ok(rows) => (rows.types, rows.rows.into_iter().next().unwrap_or_default()),
+            Ok(rows) => (rows.types.into_iter().map(type_of_oid).collect(), rows.rows.into_iter().next().unwrap_or_default()),
             Err(e) => return Ok(Err(failure_of(state, e, true))),
         }
     };
     for (n, (target, value)) in targets.iter().zip(outputs).enumerate() {
-        let oid = types.get(n).copied().unwrap_or(0);
-        if let Err(e) = assign(database, state, vars, target, (value, oid)).await? {
+        let from = types.get(n).map_or("", String::as_str);
+        if let Err(e) = assign(database, state, vars, target, (value, from)).await? {
             return Ok(Err(e));
         }
     }
@@ -772,7 +732,8 @@ pub(in crate::pgwire) fn run_procedure<'a>(
             Ok(block) => block,
             Err((code, message)) => return Ok(Err((code.to_string(), message))),
         };
-        let own_block = state.transaction.is_none() && fits_a_block(&block.body);
+        // (One with settings of its own ends no transaction either.)
+        let own_block = state.transaction.is_none() && (fits_a_block(&block.body) || !routine.settings.is_empty());
         if own_block && let Err(e) = Box::pin(super::super::view_statements::open_own_block(database, state)).await? {
             return Ok(Err(failure(e)));
         }
@@ -810,8 +771,12 @@ async fn procedure_body(
         when: String::new(),
         function: routine.name.clone(),
         args: Vec::new(),
+        old_table: None,
+        new_table: None,
+        disabled: false,
     };
     let ctx = Context {
+        database,
         trigger: &anonymous,
         event: Event::Insert,
         row_level: false,
@@ -819,13 +784,17 @@ async fn procedure_body(
         fields: &[],
         function: true,
         volatile: true,
+        returned: None,
+        conflict: block.conflict,
+        seen: Default::default(),
     };
     // Each parameter by its position and by its name, which is the one the
     // body sets; `places` is where each ends up.
     let mut vars = first_variables();
+    vars.push((LABEL.to_string(), routine.name.clone(), None));
     let mut places = Vec::with_capacity(args.len());
     for (n, arg) in args.iter().enumerate() {
-        let ty = routine.arg_types[n].clone();
+        let ty = crate::core::rql::type_modifier::without_bit_length(&routine.arg_types[n]).to_string();
         let value = if routine.is_out(n) {
             None
         } else {
@@ -839,31 +808,46 @@ async fn procedure_body(
             }
         };
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
-            vars.push((format!("${}", n + 1), ty.clone(), value.clone()));
             places.push(vars.len());
-            vars.push((name.to_ascii_lowercase(), ty, value));
+            vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
+            vars.push((format!("${}", n + 1), ty, value));
         } else {
             places.push(vars.len());
             vars.push((format!("${}", n + 1), ty, value));
         }
     }
+    let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
+    vars.push((ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
     let key = format!("@procedure:{}", routine.name);
     let before = match policy_paths::enter_definer(database, state, &key).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    // A SECURITY DEFINER procedure ends no transaction, as in PostgreSQL.
-    let ends = before.is_none() && (own_block || OWNS_BLOCK.try_with(|own| *own).unwrap_or(false));
+    let settings = match super::super::function_settings::enter(database, state, &routine.settings).await {
+        Ok(Ok(settings)) => settings,
+        refused => {
+            policy_paths::leave_definer(state, before);
+            return refused.map(|refused| refused.map(|_| Vec::new()));
+        }
+    };
+    // A SECURITY DEFINER procedure, or one that sets a setting, ends no
+    // transaction, as in PostgreSQL.
+    let ends = before.is_none() && settings.is_none() && (own_block || OWNS_BLOCK.try_with(|own| *own).unwrap_or(false));
     let around = policy_paths::enter_body(state);
-    let run = Box::pin(async {
+    // (The rows a trigger's body names are not this one's to read.)
+    let named = transition_tables::Naming::of(state, Vec::new());
+    let run = Box::pin(trigger_whole::apart(async {
+        let state = &mut *named.state;
         if let Err(e) = declare(database, state, &ctx, &block.declarations, (None, None), &mut vars).await? {
             return Ok(Err(e));
         }
         let mut new_row = None;
         run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars).await
-    });
+    }));
     let ran = keeping(FUNCTION_DEPTH.scope((depth.0 + 1, depth.1), OWNS_BLOCK.scope(ends, run))).await;
+    drop(named);
     policy_paths::leave_body(state, around);
+    super::super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
     Ok(match ran? {
         Ok(Some(Returned::Value(_))) => Err(("42804".into(), "RETURN cannot have a parameter in a procedure".into())),
@@ -888,13 +872,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_declared_type_is_known_with_its_length() {
-        assert_eq!(known_type("character varying(12)"), Some((1043, Some(12))));
-        assert_eq!(known_type("timestamp(3) with time zone"), Some((1184, Some(usize::MAX))));
-        assert_eq!((known_type("int"), known_type("int[]"), known_type("record")), (Some((23, None)), None, None));
-    }
-
-    #[test]
     fn an_inner_variable_goes_and_the_outer_one_stays() {
         let text = |n: &str, v: &str| (n.to_string(), "text".to_string(), Some(v.to_string()));
         let mut vars = first_variables();
@@ -904,10 +881,28 @@ mod tests {
         vars.push((CONSTANT.to_string(), String::new(), None));
         vars.push(("r".to_string(), RECORD.to_string(), None));
         vars.push(text("r.a", "1"));
-        assert_eq!(settable(&vars, "x").unwrap_err().0, "22005");
+        assert_eq!(place_of(&vars, "x").unwrap_err().0, "22005");
         undeclare(&mut vars, &inner);
         assert_eq!(vars.len(), 3);
-        assert_eq!(vars[settable(&vars, "x").unwrap()].2.as_deref(), Some("outer"));
+        assert_eq!(vars[place_of(&vars, "x").unwrap()].2.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_label_reaches_what_an_inner_name_hides() {
+        let var = |n: &str, ty: &str, v: &str| (n.to_string(), ty.to_string(), Some(v.to_string()));
+        let mut vars = first_variables();
+        vars.push((LABEL.to_string(), "f".to_string(), None));
+        vars.push(var("a", "int", "1"));
+        vars.push(var("$1", "int", "1"));
+        vars.push((LABEL.to_string(), "o".to_string(), None));
+        vars.push(var("a", "int", "2"));
+        vars.push(("r".to_string(), RECORD.to_string(), None));
+        vars.push(var("r.k", "int", "3"));
+        hide_fields(&mut vars, "r");
+        vars.push(var("r", "int", "4"));
+        let read = |label: &str, rest: &str| of_label(&vars, label, rest).and_then(|at| vars[at].2.as_deref());
+        assert_eq!([read("f", "a"), read("o", "a"), read("o", "r.k")], [Some("1"), Some("2"), Some("3")]);
+        assert_eq!([read("o", "r.z"), read("o", "z"), read("x", "a")], [None, None, None]);
     }
 
     #[test]
@@ -970,26 +965,39 @@ mod tests {
     #[test]
     fn a_statements_tag_tells_its_rows() {
         let mut vars = first_variables();
-        completed(&mut vars, "INSERT 0 3", false);
-        assert_eq!((taken(&vars, "found"), taken(&vars, ROW_COUNT)), (Some("t"), Some("3")));
-        completed(&mut vars, "UPDATE 0", true);
-        assert_eq!((taken(&vars, "found"), taken(&vars, ROW_COUNT)), (Some("t"), Some("0")));
-        completed(&mut vars, "DELETE 0", false);
-        assert_eq!(taken(&vars, "found"), Some("f"));
-        completed(&mut vars, "CREATE TABLE", false);
-        assert_eq!(taken(&vars, "found"), Some("f"));
+        let mut after = |text: &str, tag: &str, dynamic: bool| {
+            completed(&mut vars, text, tag, dynamic);
+            (taken(&vars, FOUND) == Some("t"), taken(&vars, ROW_COUNT).unwrap().to_string())
+        };
+        let told = |found: bool, rows: &str| (found, rows.to_string());
+        assert_eq!(after("INSERT INTO t VALUES (1), (2), (3)", "INSERT 0 3", false), told(true, "3"));
+        assert_eq!(after("UPDATE t SET a = 1", "UPDATE 0", true), told(true, "0"));
+        assert_eq!(after("DROP TABLE t", "DROP TABLE", false), told(true, "0"));
+        assert_eq!(after("delete from t", "DELETE 0", false), told(false, "0"));
+        assert_eq!(after("CREATE TABLE u AS SELECT 1", "SELECT 1", false), told(false, "1"));
+        assert_eq!(after("WITH a AS (SELECT 1) SELECT * FROM a", "SELECT 1", false), told(true, "1"));
+        // A body's own variables are never taken for them.
+        let mut own = vec![("a".to_string(), "int".to_string(), None), ("b".to_string(), "int".to_string(), None)];
+        set_found(&mut own, true);
+        set_row_count(&mut own, 1);
+        assert!(own.iter().all(|v| v.2.is_none()));
     }
 
     #[test]
     fn a_handler_inside_another_has_its_own_error() {
         let mut vars = first_variables();
         assert_eq!(raise_again(&vars).0, "0Z002");
-        let outer = take(&mut vars, "22012", "22012: division by zero", vec![(b'D', "d".into())]);
-        let inner = take(&mut vars, "P0001", "no", Vec::new());
+        let outer = take(&mut vars, "22012", "22012: division by zero", vec![(b'D', "d".into())], None);
+        let inner = take(&mut vars, "P0001", "no", Vec::new(), None);
         assert_eq!((raise_again(&vars), taken(&vars, "#D")), (("P0001".into(), "no".into()), Some("")));
         untake(&mut vars, inner);
         assert_eq!((raise_again(&vars), taken(&vars, "#D")), (("22012".into(), "division by zero".into()), Some("d")));
         untake(&mut vars, outer);
+        assert_eq!(vars.len(), 2);
+        // One the engine made is raised again with all its text says.
+        let kept = take(&mut vars, "23505", "duplicate key", Vec::new(), Some("duplicate key: k".into()));
+        assert_eq!(raise_again(&vars), ("23505".into(), "duplicate key: k".into()));
+        untake(&mut vars, kept);
         assert_eq!(vars.len(), 2);
     }
 }

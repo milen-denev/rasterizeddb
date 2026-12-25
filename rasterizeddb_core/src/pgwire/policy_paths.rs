@@ -1,10 +1,10 @@
 //! What a statement that runs others for a client asks before it does: row
-//! security held where it can be, and the statement refused where it cannot
-//! (`COPY FROM`, `MERGE`); a routine body's table DDL; and the owner a
+//! security held where it can be (`MERGE`), and the statement refused where it
+//! cannot (`COPY FROM`); a routine body's table DDL; and the owner a
 //! `SECURITY DEFINER` body runs as.
 
 use super::*;
-use crate::core::rql::{functions, policies, privileges, views};
+use crate::core::rql::{functions, policies, privileges, read_as, view_marks::Who, views};
 
 type Refusal = (&'static str, String);
 
@@ -16,9 +16,10 @@ pub(super) fn held_role(state: &SessionState) -> bool {
 
 /// `message` as a 0A000 when the session's role is held to the policies of a
 /// table one of `reads` names, through a view or an inlined function too.
-/// Each of `reads` is only read for its relations, never run.
+/// What a view reads is its owner's to read, whoever the session is. Each of `reads` is only read for its relations, never run.
 pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState, reads: &[String], message: &str) -> Option<Refusal> {
-    if !held_role(state) {
+    let superuser = !held_role(state);
+    if superuser && !views::has_any(database) && !functions::has_functions(database) {
         return None;
     }
     let tx = state.current_tx();
@@ -29,17 +30,23 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return None;
     }
-    let actor = policies::Actor { role: &state.principal.name, superuser: false };
+    let actor = policies::Actor { role: &state.principal.name, superuser };
+    let marks = crate::core::rql::view_marks::Marks::new(database);
     for read in reads {
+        if superuser && !views::may_name_a_view(database, read).await && !calls_a_routine(database, read).await {
+            continue;
+        }
         let mut text = read.clone();
         // A body that cannot be put in is run instead, and held as it runs.
-        if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
+        // What a `SECURITY DEFINER` one reads is its owner's to read, and that
+        // role's policies hold it, also where none holds the session's.
+        if let Ok(Some(inlined)) = super::inline_as_owners(database, state, &text, &marks).await {
             text = inlined;
         }
-        match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None }).await {
+        match views::expand(database, &text, tx, views::ExpandOptions { marks: Some(&marks), ..Default::default() }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
-                text = match functions::inline_calls(database, &expanded, tx, None, false).await {
+                text = match super::inline_as_owners(database, state, &expanded, &marks).await {
                     Ok(Some(inlined)) => inlined,
                     _ => expanded,
                 };
@@ -55,6 +62,250 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
         }
     }
     None
+}
+
+/// The policies a load into a table began under. It writes its rows past
+/// them, which it may because none held its role then. It has the table's lock
+/// from before it asked, so a statement that changes them waits for its end;
+/// what no lock keeps (a role's BYPASSRLS taken from it) is asked again.
+pub(super) struct Unheld {
+    role: String,
+    probe: String,
+    refusal: String,
+    /// The generation of the permission rows it was last asked of.
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl Unheld {
+    /// `Err` with `message` where a policy of `table` holds the session's
+    /// role, as [`held_refusal`]; `None` where none can.
+    pub(super) async fn begin(database: &Arc<Database>, state: &SessionState, table: &str, message: &str) -> Result<Option<Unheld>, Refusal> {
+        let wanted = [(table.to_string(), crate::core::mvcc::table_locks::TableMode::RowExclusive)];
+        if held_role(state)
+            && let Err(e) = Box::pin(database.lock_names(&wanted, crate::core::mvcc::owner::ensure())).await
+        {
+            return Err((sqlstate_for(&e), e));
+        }
+        // Before the rows are read: a change after that is seen by the next
+        // look.
+        let seen = privileges::settled_generation(database);
+        let probe = format!("INSERT INTO {} DEFAULT VALUES", views::quote_ident(table));
+        if let Some(refusal) = held_refusal(database, state, std::slice::from_ref(&probe), message).await {
+            return Err(refusal);
+        }
+        if !held_role(state) {
+            return Ok(None);
+        }
+        let refusal = format!("row-level security came to hold this role on \"{table}\" while its rows were written; none is kept");
+        let unheld = Unheld { role: state.principal.name.clone(), probe, refusal, seen: seen.into() };
+        Ok(match unheld.holds(database).await? {
+            false => Some(unheld),
+            // Committed, and not so for this transaction, which has turned
+            // it off itself; or it was committed this moment.
+            true if privileges::settled_generation(database) == seen => None,
+            true => return Err(("0A000", message.to_string())),
+        })
+    }
+
+    /// Whether what is committed now holds the role, whatever the
+    /// transaction's snapshot sees.
+    async fn holds(&self, database: &Arc<Database>) -> Result<bool, Refusal> {
+        let actor = policies::Actor { role: &self.role, superuser: false };
+        Ok(policies::context(database, &self.probe, &actor, None).await?.is_some())
+    }
+
+    /// Asked before rows are written, and once more after the last: those
+    /// written before a policy was there may stay.
+    pub(super) async fn still(&self, database: &Arc<Database>) -> Result<(), Refusal> {
+        use std::sync::atomic::Ordering;
+        let now = privileges::settled_generation(database);
+        if self.seen.load(Ordering::Relaxed) == now {
+            return Ok(());
+        }
+        if self.holds(database).await? {
+            return Err(("0A000", self.refusal.clone()));
+        }
+        self.seen.store(now, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Whether `stmt` works out what a table or an index keeps: an `ALTER TABLE …
+/// USING f(a)`, or an index, which may be over `f(a)`.
+pub(super) fn works_out_values(database: &Database, stmt: &str) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    let sql = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if starts_with_keyword(sql, "ALTER") {
+        return functions::has_functions(database)
+            && crate::core::rql::join::find_keyword(sql, "USING", 0).is_some()
+            && matches!(views::table_ddl(sql), Some(views::TableDdl::Alter { .. }));
+    }
+    starts_with_keyword(sql, "CREATE")
+        && functions::has_functions(database)
+        && sql.split_whitespace().skip(1).find(|word| !word.eq_ignore_ascii_case("UNIQUE")).is_some_and(|word| word.eq_ignore_ascii_case("INDEX"))
+}
+
+/// The refusal of `stmt`, one that [`works_out_values`], when a function in it
+/// reads what the role it runs as may not, or a table whose policies hold that
+/// role: the engine's own scan works the values out, and no policy is put in
+/// it. Asked of a partitioned table's too, before its partitions are changed
+/// one by one.
+pub(super) async fn kept_values_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Refusal> {
+    if !state.role_rights() || state.system_catalog || state.system_statement || !calls_a_routine(database, stmt).await {
+        return None;
+    }
+    // Whose the table is comes first: nothing is said of the function to who
+    // may not alter it.
+    if let Some(refusal) = privilege_statements::check(database, state, stmt).await {
+        return Some(refusal);
+    }
+    let tx = state.current_tx();
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    let role = &state.principal.name;
+    let reader = read_as::Reader { who: Who { role: role.clone(), superuser: !held_role(state) }, apart: false };
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    // A view its function reads is held to its own owner's policies, for a
+    // superuser too: marked for every reader.
+    let bodies = read_as::Bodies { marks: &marks, reader: &reader, callers: true, ask: read_as::Ask::Each, temporaries: read_as::Temporaries::Unseen, within: &[], read: &read };
+    let asked = held_role(state).then_some(role.as_str());
+    match functions::inline_calls_as(database, stmt, tx, asked, &bodies).await {
+        Ok(_) => {}
+        // Said better where the index is made, which cannot be either.
+        Err(("0A000", message)) if message.starts_with("PL/pgSQL function ") && crate::core::rql::stored_calls::is_declaration(stmt) => {
+            return None;
+        }
+        Err(refusal) => return Some(refusal),
+    }
+    let reads = marks.reads();
+    if reads.is_empty() {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
+    };
+    for read in &reads {
+        let table = std::collections::HashSet::from([read.relation.clone()]);
+        match policies::held_among(database, &rows, table, &[&read.owner], tx).await {
+            Ok(held) if held.is_empty() => {}
+            Ok(_) => {
+                return Some((
+                    "0A000",
+                    format!(
+                        "a value kept in a table or an index cannot be worked out by a function that reads table \"{}\", which has \
+                         row-level security for role \"{}\": set the values with an UPDATE",
+                        read.relation, read.owner.role
+                    ),
+                ));
+            }
+            Err(e) => return Some(("XX000", e)),
+        }
+    }
+    None
+}
+
+/// `stmt` with its `WITH` items that have the name of a relation by another
+/// ([`policies::items_apart`]), for a role that is asked for its rights;
+/// `None` for a text that is kept (a view's), which its readers see.
+pub(super) fn items_apart(database: &Database, state: &SessionState, stmt: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    if state.principal.may_administer() || !contains_ignore_ascii_case(stmt, b"WITH") {
+        return None;
+    }
+    let head = after_leading_comments(stmt).trim_start();
+    let runs = head.starts_with('(')
+        || ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "COPY", "EXPLAIN"].iter().any(|verb| starts_with_keyword(head, verb))
+        || matches!(views::table_ddl(head), Some(views::TableDdl::Create { .. }));
+    if !runs {
+        return None;
+    }
+    policies::items_apart(stmt, &|name| database.has_table(name) || database.views.contains(name))
+}
+
+/// The policies of `table` for `command` (their `USING`) as a condition on
+/// one row of it ([`policies::row_condition`]); `None` when none holds the
+/// session's role.
+pub(super) async fn row_condition(
+    database: &Arc<Database>,
+    state: &SessionState,
+    table: &str,
+    command: &str,
+) -> Result<Option<policies::Applied>, Refusal> {
+    if !held_role(state) {
+        return Ok(None);
+    }
+    let actor = policies::Actor { role: &state.principal.name, superuser: false };
+    let read = format!("SELECT 1 FROM {}", views::quote_ident(table));
+    let Some(context) = policies::context(database, &read, &actor, state.current_tx()).await? else { return Ok(None) };
+    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, context.rights(), pred), command)
+}
+
+/// The session as the rows of a table are read for its policies, put back
+/// when this is dropped, also when the statement is given up.
+struct ForPolicies<'a> {
+    state: &'a mut SessionState,
+    hidden: super::HiddenTemporaries,
+    reads: std::collections::HashSet<String>,
+    internal: bool,
+}
+
+impl Drop for ForPolicies<'_> {
+    fn drop(&mut self) {
+        super::put_temporaries_back(self.state, std::mem::take(&mut self.hidden));
+        self.state.policy_reads = std::mem::take(&mut self.reads);
+        self.state.partition_internal = self.internal;
+    }
+}
+
+/// `None` where `condition`, made by [`row_condition`], is true of the row
+/// `row` of `table`; else the policy that refuses it, if a refusal names it.
+pub(super) async fn row_meets(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    row: &trigger_exec::Values,
+    condition: &policies::Applied,
+) -> io::Result<Result<Option<Option<String>>, trigger_exec::Failure>> {
+    let Some(text) = &condition.text else { return Ok(Ok(None)) };
+    // What the policies read was asked for as they were read.
+    let held = ForPolicies {
+        hidden: take_temporaries(state, &condition.names),
+        reads: std::mem::replace(&mut state.policy_reads, condition.reads.clone()),
+        internal: std::mem::replace(&mut state.partition_internal, true),
+        state,
+    };
+    let passes = Box::pin(trigger_exec::row_passes(database, &mut *held.state, table, fields, row, text, None, false)).await;
+    let refused = match &passes {
+        Ok(Ok(false)) => {
+            let steps = &condition.steps;
+            Some(Box::pin(trigger_exec::refused_by(database, &mut *held.state, table, fields, row, steps, None, false)).await?)
+        }
+        _ => None,
+    };
+    drop(held);
+    Ok(passes?.map(|_| refused))
+}
+
+/// The session while a locking read of its own rows only reads: `MERGE`
+/// locks each row it matches, and asks the `UPDATE` and `DELETE` policies of
+/// those it writes, which PostgreSQL refuses and does not leave out.
+pub(super) struct LocksRead<'a> {
+    pub(super) state: &'a mut SessionState,
+    was: bool,
+}
+
+impl<'a> LocksRead<'a> {
+    pub(super) fn when(state: &'a mut SessionState, held: bool) -> LocksRead<'a> {
+        let was = std::mem::replace(&mut state.locks_read, held);
+        LocksRead { state, was }
+    }
+}
+
+impl Drop for LocksRead<'_> {
+    fn drop(&mut self) {
+        self.state.locks_read = self.was;
+    }
 }
 
 /// Whether the expression `expr` holds a query of its own.
@@ -81,7 +332,7 @@ pub(super) async fn owner_is_held(database: &Arc<Database>, relation: &str, read
         return Ok(false);
     }
     let Some(owner) = privileges::owner_of(&rows, relation) else { return Ok(false) };
-    if crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser) {
+    if crate::auth::is_superuser(database, owner, None).await {
         return Ok(false);
     }
     role_is_held(database, owner, read, None).await
@@ -109,26 +360,49 @@ pub(super) async fn role_is_held(
     Ok(policies::context(database, read, &actor, tx).await?.is_some())
 }
 
+/// The refusal of the table DDL `stmt` for a function it calls that the
+/// session's role may not execute: asked before the statement is taken apart,
+/// for its parts are run as the engine's own. What else is wrong with a call
+/// is said where the part with it is run.
+pub(super) async fn called_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Refusal> {
+    if !held_role(state) || !calls_a_routine(database, stmt).await {
+        return None;
+    }
+    let role = state.principal.name.as_str();
+    match functions::inline_calls(database, stmt, state.current_tx(), Some(role), true).await {
+        Err(("42501", message)) => return Some(("42501", message)),
+        Ok(_) | Err(_) => {}
+    }
+    super::privilege_statements::definer_refusal(database, state, stmt).await
+}
+
 /// Whether `sql` is a `DROP TABLE` or an `ALTER TABLE` in text a client
 /// wrote that another statement runs: guarded as the client's own is, or
 /// the table's owner, grants and policies outlived it for the next table of
-/// its name. Not of the session's own temporary tables, which have none.
+/// its name. Not of the session's own temporary tables, which have none, but
+/// where a temporary view may read one.
 pub(super) fn body_table_ddl(state: &SessionState, sql: &str) -> bool {
     state.view_internal
         && state.client_text
         && matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. } | views::TableDdl::Alter { .. }))
-        && !of_own_temporaries(state, sql)
+        && !of_unread_temporaries(state, sql)
+}
+
+/// [`of_own_temporaries`], in a session with no temporary view, which may
+/// read one of them.
+fn of_unread_temporaries(state: &SessionState, sql: &str) -> bool {
+    !state.temp_tables.iter().any(|t| t.view) && of_own_temporaries(state, sql)
 }
 
 /// Whether the table DDL `sql` names only the session's temporary tables,
-/// by their real names.
+/// by their real names. (Its views have owners.)
 fn of_own_temporaries(state: &SessionState, sql: &str) -> bool {
     let names = match views::table_ddl(sql) {
         Some(views::TableDdl::Drop { names, .. }) => names,
         Some(views::TableDdl::Alter { name, .. }) => vec![name],
         _ => return false,
     };
-    !names.is_empty() && names.iter().all(|n| state.temp_tables.iter().any(|t| t.real == *n))
+    !names.is_empty() && names.iter().all(|n| state.temp_tables.iter().any(|t| !t.view && t.real == *n))
 }
 
 /// The refusal of a statement another one runs for the client (a routine's
@@ -167,10 +441,31 @@ pub(super) async fn run_client_statement(
 ) -> io::Result<Result<String, String>> {
     // What it is is read from its first word, and a `SELECT … INTO t` makes
     // a table.
-    let made = crate::core::sql_scan::select_into(sql);
-    let sql = crate::core::sql_scan::after_leading_comments(made.as_deref().unwrap_or(sql));
+    let sql = crate::core::sql_scan::after_leading_comments(sql);
+    let into_table = crate::core::sql_scan::select_into(sql);
+    let sql = crate::core::sql_scan::after_leading_comments(into_table.as_deref().unwrap_or(sql));
     let temporary = temp_tables::of_pg_temp(database, state, sql);
     let sql = temporary.as_deref().unwrap_or(sql);
+    // As of a statement the client sends (`execute_recorded`), by its code.
+    use crate::core::rql::declared_text;
+    let mut refused = declared_text::refusal(database, sql);
+    if refused.is_none() && declared_text::is_index(sql) {
+        refused = Box::pin(declared_text::changing_function(database, sql, state.current_tx())).await;
+    }
+    // Whose the table is comes first, as in PostgreSQL.
+    if refused.is_some()
+        && let Some(refusal) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, sql)).await
+    {
+        refused = Some(refusal);
+    }
+    if refused.is_none() && !converts_on_assignment(state) {
+        refused = crate::core::rql::default_types::refusal(database, sql).map(|message| ("42804", message));
+    }
+    if let Some((code, message)) = refused {
+        state.statement_error = Some(message.clone());
+        state.statement_sqlstate = Some(code.to_string());
+        return Ok(Err(message));
+    }
     let mut creating = None;
     if held_role(state) {
         if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {
@@ -180,7 +475,7 @@ pub(super) async fn run_client_statement(
     }
     let ran = match state.transaction.as_ref().map(|t| t.id) {
         Some(root) if super::schema_verb(sql) || first_word_is(sql, "TRUNCATE") => {
-            Box::pin(run_schema_change_in_block(database, state, root, sql)).await?
+            run_schema_change_in_block(database, state, root, sql).await?
         }
         _ => view_statements::run_as_caller(database, state, sql).await?,
     };
@@ -200,7 +495,19 @@ fn first_word_is(sql: &str, word: &str) -> bool {
 /// undo, as one its client sends in a block is. Run as any other statement,
 /// the table a `DO` block made stayed when the block failed or its
 /// transaction was rolled back.
-async fn run_schema_change_in_block(
+///
+/// Its future's type is hidden: a body runs statements that run bodies, and
+/// the compiler's proof that all of it is `Send` stops here.
+fn run_schema_change_in_block<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    root: crate::core::mvcc::TxId,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    Box::pin(schema_change_in_block(database, state, root, sql))
+}
+
+async fn schema_change_in_block(
     database: &Arc<Database>,
     state: &mut SessionState,
     root: crate::core::mvcc::TxId,
@@ -216,10 +523,14 @@ async fn run_schema_change_in_block(
         return Ok(Err(e));
     }
     let mark = database.block_ddl_len(root);
+    let held_before = database.exclusive_names();
     let ran = match Box::pin(drop_table_refusal(database, state, sql)).await? {
         Some(message) => Err(message),
         None => view_statements::run_ddl_as_caller(database, state, sql).await?,
     };
+    if matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. })) {
+        database.release_absent(&held_before);
+    }
     if let Err(message) = &ran {
         // A handler may take the error, and its savepoint must not drop a
         // table this statement did not make.
@@ -241,7 +552,7 @@ async fn drop_table_refusal(database: &Arc<Database>, state: &mut SessionState, 
         return Ok(None);
     }
     let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
-    if !read_only && of_own_temporaries(state, sql) {
+    if !read_only && of_unread_temporaries(state, sql) {
         return Ok(None);
     }
     // As `view_statements::run_held` runs a statement for another.
@@ -333,7 +644,7 @@ async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: 
         return begin_definer(state);
     }
     let tx = state.current_tx();
-    let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
+    let superuser = crate::auth::is_superuser(database, owner, tx).await;
     let as_owner = Principal { name: owner.to_string(), superuser, authenticated: state.principal.authenticated };
     let before = begin_definer(state);
     state.principal = as_owner;
@@ -357,6 +668,8 @@ pub(super) struct AroundBody {
     client_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
+    merge_target: Option<String>,
+    locks_read: bool,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
@@ -368,6 +681,8 @@ pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
+        merge_target: state.merge_target.take(),
+        locks_read: std::mem::replace(&mut state.locks_read, false),
     }
 }
 
@@ -375,4 +690,6 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
+    state.merge_target = around.merge_target;
+    state.locks_read = around.locks_read;
 }

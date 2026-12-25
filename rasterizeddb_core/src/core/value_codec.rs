@@ -843,6 +843,11 @@ pub fn timestamp_wire_us(us: i64) -> i64 {
     if us == i64::MAX || us == i64::MIN { us } else { us.wrapping_sub(PG_EPOCH_OFFSET_US) }
 }
 
+/// [`timestamp_wire_us`]'s other direction; `None` for a time past the range.
+pub fn timestamp_of_wire(pg: i64) -> Option<i64> {
+    if pg == i64::MAX || pg == i64::MIN { Some(pg) } else { pg.checked_add(PG_EPOCH_OFFSET_US) }
+}
+
 #[cfg(test)]
 fn format_timestamp_us_legacy(us: i64) -> String {
     let secs = us.div_euclid(1_000_000);
@@ -1724,7 +1729,8 @@ pub fn parse_array_literal(text: &str) -> Option<Vec<u8>> {
 /// does ([`array_order`]).
 pub fn parse_array_literal_as(text: &str, oid: i32) -> Option<Vec<u8>> {
     let parsed = parse_nested_array(text)?;
-    Some(build_array_dims(oid, &parsed.dims, parsed.elements.iter().map(|e| e.as_deref().map(str::as_bytes))))
+    let built = build_array_dims(oid, &parsed.dims, parsed.elements.iter().map(|e| e.as_deref().map(str::as_bytes)));
+    Some(if parsed.lower.is_empty() { built } else { with_array_lower(built, &parsed.lower) })
 }
 
 /// An array literal read: its dimensions' lengths, outermost first (none
@@ -1732,6 +1738,9 @@ pub fn parse_array_literal_as(text: &str, oid: i32) -> Option<Vec<u8>> {
 /// NULL).
 pub struct NestedArray {
     pub dims: Vec<usize>,
+    /// Each dimension's first subscript, where the text names them
+    /// (`[2:4]={1,2,3}`); none where every one is 1.
+    pub lower: Vec<i32>,
     pub elements: Vec<Option<String>>,
 }
 
@@ -1765,6 +1774,10 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
         }
         _ => text,
     };
+    let (bounds, text) = match text.trim_start().starts_with('[') {
+        true => array_bounds(text)?,
+        false => (Vec::new(), text),
+    };
     let chars: Vec<char> = text.trim().chars().collect();
     let mut at = 0usize;
     let level = parse_level(&chars, &mut at)?;
@@ -1779,9 +1792,32 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
     // Any empty level makes the whole array empty, as PostgreSQL reads
     // `{{}}`.
     if dims.contains(&0) {
-        return Some(NestedArray { dims: Vec::new(), elements: Vec::new() });
+        return bounds.is_empty().then(|| NestedArray { dims: Vec::new(), lower: Vec::new(), elements: Vec::new() });
     }
-    Some(NestedArray { dims, elements })
+    // The bounds say how many elements there are, too.
+    if !bounds.is_empty() && !bounds.iter().map(|(_, len)| *len).eq(dims.iter().copied()) {
+        return None;
+    }
+    let lower = if bounds.iter().all(|(lo, _)| *lo == 1) { Vec::new() } else { bounds.iter().map(|(lo, _)| *lo).collect() };
+    Some(NestedArray { dims, lower, elements })
+}
+
+/// The bounds an array's text begins with (`[2:4][1:2]=`, `[3]=`), each as
+/// its first subscript and its length, and the text after them.
+fn array_bounds(text: &str) -> Option<(Vec<(i32, usize)>, &str)> {
+    let mut rest = text.trim_start();
+    let mut bounds = Vec::new();
+    while let Some(inside) = rest.strip_prefix('[') {
+        let close = inside.find(']')?;
+        let (lo, hi) = inside[..close].split_once(':').unwrap_or(("1", &inside[..close]));
+        let (lo, hi): (i32, i32) = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+        if bounds.len() == 6 {
+            return None;
+        }
+        bounds.push((lo, usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()?));
+        rest = inside[close + 1..].trim_start();
+    }
+    Some((bounds, rest.strip_prefix('=')?))
 }
 
 fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
@@ -1897,7 +1933,8 @@ fn flatten_level(level: &Level, depth: usize, dims: &mut Vec<usize>, out: &mut V
     }
 }
 
-/// [`build_array`] with each dimension's length (lower bounds 1); no
+/// A binary array of `elements` (`None` a NULL) under `oid`, with each
+/// dimension's length, each starting at 1 ([`with_array_lower`]); no
 /// dimensions is the empty array.
 pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<Item = Option<&'a [u8]>> + Clone) -> Vec<u8> {
     if dims.is_empty() {
@@ -1926,6 +1963,27 @@ pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<It
         }
     }
     out
+}
+
+/// Each dimension's first subscript in a stored array, outermost first; none
+/// for an empty array.
+pub fn array_lower(raw: &[u8]) -> Vec<i32> {
+    let be32 = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes);
+    let dims = be32(0).unwrap_or(0).clamp(0, 6) as usize;
+    (0..dims).map(|d| be32(16 + d * 8).unwrap_or(1)).collect()
+}
+
+/// `built`, an array as [`build_array_dims`] makes one, its dimensions
+/// starting at `lower`. One of other dimensions is left starting at 1.
+pub fn with_array_lower(mut built: Vec<u8>, lower: &[i32]) -> Vec<u8> {
+    if array_lower(&built).len() == lower.len() {
+        for (d, lo) in lower.iter().enumerate() {
+            if let Some(at) = built.get_mut(16 + d * 8..20 + d * 8) {
+                at.copy_from_slice(&lo.to_be_bytes());
+            }
+        }
+    }
+    built
 }
 
 /// A stored array's element OID, dimensions and elements (row-major); `None`
@@ -1962,28 +2020,6 @@ pub fn decode_array_dims(raw: &[u8]) -> Option<(i32, Vec<usize>, Vec<Option<&[u8
         at = end;
     }
     Some((oid, dims, out))
-}
-
-/// A one-dimensional binary array of `elements` (`None` a NULL) under `oid`.
-fn build_array<'a>(oid: i32, elements: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone) -> Vec<u8> {
-    let count = elements.len();
-    let mut out = Vec::with_capacity(20 + count * 8);
-    out.extend_from_slice(&1i32.to_be_bytes()); // one dimension
-    let has_null = elements.clone().any(|e| e.is_none());
-    out.extend_from_slice(&i32::from(has_null).to_be_bytes());
-    out.extend_from_slice(&oid.to_be_bytes());
-    out.extend_from_slice(&(count as i32).to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes()); // lower bound, as Postgres uses
-    for element in elements {
-        match element {
-            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(value) => {
-                out.extend_from_slice(&(value.len() as i32).to_be_bytes());
-                out.extend_from_slice(value);
-            }
-        }
-    }
-    out
 }
 
 /// A stored one-dimensional array's element OID and elements (`None` a
@@ -2036,14 +2072,13 @@ pub fn element_read_type(element: &crate::core::db_type::DbType) -> Option<crate
     element_type_of_oid(array_oid_for(element))
 }
 
-/// An array's element `index` (1-based, as PostgreSQL's arrays here
-/// always are): `Some(None)` for a NULL element or one past either end,
-/// `None` for bytes that are not an array.
+/// An array's element at the subscript `index`: `Some(None)` for a NULL
+/// element or one past either end, `None` for bytes that are not an array.
 pub fn array_element_at(raw: &[u8], index: i64) -> Option<Option<Vec<u8>>> {
     array_element_at_all(raw, &[index])
 }
 
-/// `raw[i][j]…`, one index per dimension (1-based): `Some(None)` for a
+/// `raw[i][j]…`, one index per dimension: `Some(None)` for a
 /// NULL element, an index past either end, or a count of indexes other
 /// than the array's dimensions (PostgreSQL's NULL there too).
 pub fn array_element_at_all(raw: &[u8], indexes: &[i64]) -> Option<Option<Vec<u8>>> {
@@ -2052,13 +2087,21 @@ pub fn array_element_at_all(raw: &[u8], indexes: &[i64]) -> Option<Option<Vec<u8
         return Some(None);
     }
     let mut flat = 0usize;
-    for (i, d) in indexes.iter().zip(&dims) {
-        if *i < 1 || *i as u64 > *d as u64 {
+    for ((i, d), lo) in indexes.iter().zip(&dims).zip(array_lower(raw)) {
+        let Some(at) = i.checked_sub(i64::from(lo)).filter(|at| *at >= 0 && (*at as u64) < *d as u64) else {
             return Some(None);
-        }
-        flat = flat * d + (*i - 1) as usize;
+        };
+        flat = flat * d + at as usize;
     }
     Some(elements.get(flat).copied().flatten().map(<[u8]>::to_vec))
+}
+
+/// The element of `raw` at place `n`, counted from 1 through every dimension:
+/// `Some(None)` for a NULL one or past the last.
+pub fn array_element_counted(raw: &[u8], n: i64) -> Option<Option<Vec<u8>>> {
+    let (_, _, elements) = decode_array_dims(raw)?;
+    let at = n.checked_sub(1).and_then(|at| usize::try_from(at).ok());
+    Some(at.and_then(|at| elements.get(at).copied()).flatten().map(<[u8]>::to_vec))
 }
 
 /// The first element of a one-dimensional array, or the first array of an
@@ -2073,22 +2116,45 @@ pub fn array_first(raw: &[u8]) -> Option<Option<Vec<u8>>> {
     Some(Some(format_array(&first)?.into_bytes()))
 }
 
-/// `raw[lo:hi]`, clamped to the array, as PostgreSQL slices one: empty
-/// when nothing is left. Under the array's own element OID.
-pub fn array_slice(raw: &[u8], lo: i64, hi: i64) -> Option<Vec<u8>> {
+/// `raw[lo:hi][lo:hi]…`, clamped to the array, as PostgreSQL slices one:
+/// empty when nothing is left or there are more bounds than dimensions, whole
+/// in the dimensions no bounds are given for. A bound left out is `None`. The
+/// slice starts at 1. Under the array's own element OID.
+pub fn array_slice(raw: &[u8], bounds: &[(Option<i64>, Option<i64>)]) -> Option<Vec<u8>> {
     let (oid, dims, elements) = decode_array_dims(raw)?;
-    // A slice of a multidimensional array is not read here (the caller
-    // refuses it).
-    if dims.len() > 1 {
-        return None;
-    }
-    let lo = lo.max(1);
-    let hi = hi.min(elements.len() as i64);
-    if lo > hi {
+    if dims.is_empty() || bounds.len() > dims.len() {
         return parse_array_literal("{}");
     }
-    let part = &elements[(lo - 1) as usize..hi as usize];
-    Some(build_array(if oid == 0 { OID_TEXT } else { oid }, part.iter().copied()))
+    let Some(ranges) = slice_ranges(&dims, &array_lower(raw), bounds) else { return parse_array_literal("{}") };
+    let part: Vec<Option<&[u8]>> = slice_places(&dims, &ranges).into_iter().map(|at| elements[at]).collect();
+    let lengths: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
+    Some(build_array_dims(if oid == 0 { OID_TEXT } else { oid }, &lengths, part.into_iter()))
+}
+
+/// What `bounds` leave of each of the dimensions `dims` that start at
+/// `lower`, counted from 0; `None` when one is left with nothing.
+fn slice_ranges(dims: &[usize], lower: &[i32], bounds: &[(Option<i64>, Option<i64>)]) -> Option<Vec<std::ops::Range<usize>>> {
+    dims.iter()
+        .zip(lower)
+        .enumerate()
+        .map(|(n, (len, first))| {
+            let (first, len) = (i64::from(*first), *len as i64);
+            let (lo, hi) = bounds.get(n).copied().unwrap_or((None, None));
+            let from = lo.map_or(0, |lo| lo.max(first).saturating_sub(first));
+            let to = hi.map_or(len, |hi| hi.min(first + len - 1).saturating_sub(first) + 1);
+            (from < to).then(|| from as usize..to as usize)
+        })
+        .collect()
+}
+
+/// The places in row-major order of the elements of an array of `dims` that
+/// `ranges`, one for each dimension, take in.
+pub(crate) fn slice_places(dims: &[usize], ranges: &[std::ops::Range<usize>]) -> Vec<usize> {
+    let mut places = vec![0usize];
+    for (len, range) in dims.iter().zip(ranges) {
+        places = places.iter().flat_map(|at| range.clone().map(move |i| at * len + i)).collect();
+    }
+    places
 }
 
 /// The element type an array's element OID names, for ordering its elements
@@ -2115,6 +2181,11 @@ pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbTy
         774 => DbType::MACADDR8,
         1560 => DbType::BIT,
         1562 => DbType::VARBIT,
+        114 => DbType::JSONTEXT,
+        3802 => DbType::JSONB,
+        // (Its element's text is `records::held`, which `format_array` shows
+        // as a record's.)
+        2249 => DbType::RECORD,
         _ => return None,
     })
 }
@@ -2166,6 +2237,9 @@ pub fn hold_array_elements_to(
         let mut canonical =
             crate::core::session_zone::in_utc(|| crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None))
                 .unwrap_or_else(|| text.to_string());
+        if *element == DbType::RECORD {
+            canonical = text.to_string();
+        }
         // A `numeric` keeps the places it was written with, as PostgreSQL's
         // does (`1.50` stays `1.50`, `01.0` is `1.0`); the formatter drops
         // trailing zeros.
@@ -2187,7 +2261,7 @@ pub fn hold_array_elements_to(
         }
         held.push(Some(canonical.into_bytes()));
     }
-    let rebuilt = build_array_dims(target, &dims, held.iter().map(|e| e.as_deref()));
+    let rebuilt = with_array_lower(build_array_dims(target, &dims, held.iter().map(|e| e.as_deref())), &array_lower(raw));
     Ok((rebuilt != raw || oid != target).then_some(rebuilt))
 }
 
@@ -2202,6 +2276,14 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
     // held to a length).
     if *element == DbType::STRING {
         return Some(text.as_bytes().to_vec());
+    }
+    // A document's text is no literal: nothing of it is a type's name or a
+    // quote. `json` keeps it as it is.
+    if matches!(element, DbType::JSONB | DbType::JSON) {
+        return crate::core::jsonb::encode_text(text).ok();
+    }
+    if *element == DbType::JSONTEXT {
+        return check_json_text(text).is_ok().then(|| text.as_bytes().to_vec());
     }
     let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
     fn integer(t: &str) -> Option<i128> {
@@ -2245,21 +2327,28 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
             }
         }
         DbType::BOOL => {
-            // `boolin`: a unique prefix of true/yes/false/no, `on`/`off`
-            // (two letters at least), `1` or `0`, in any case.
-            let l = t.to_ascii_lowercase();
-            let is = |word: &str, at_least: usize| l.len() >= at_least && word.starts_with(l.as_str());
-            let value = if is("true", 1) || is("yes", 1) || is("on", 2) || l == "1" {
-                true
-            } else if is("false", 1) || is("no", 1) || is("off", 2) || l == "0" {
-                false
-            } else {
-                return None;
-            };
-            vec![u8::from(value)]
+            vec![u8::from(parse_bool(t)?)]
         }
         _ => return encode_literal(element, text),
     })
+}
+
+/// `text` as a boolean, as PostgreSQL's `boolin` reads one: any beginning of
+/// `true`, `yes`, `false` or `no`, `on` and `off` by two letters at least,
+/// `1` and `0`, in any case, blanks around it. The one reader of a boolean's
+/// text: each place had its own, and `'of'` was a boolean in some of them.
+pub fn parse_bool(text: &str) -> Option<bool> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b').as_bytes();
+    let is = |word: &str, at_least: usize| {
+        text.len() >= at_least && word.as_bytes().get(..text.len()).is_some_and(|w| w.eq_ignore_ascii_case(text))
+    };
+    if is("true", 1) || is("yes", 1) || is("on", 2) || text == b"1" {
+        Some(true)
+    } else if is("false", 1) || is("no", 1) || is("off", 2) || text == b"0" {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// PostgreSQL's array order (`array_cmp`): element by element, each pair as
@@ -2302,7 +2391,7 @@ pub fn array_order_as(a: &[u8], b: &[u8], element: Option<&crate::core::db_type:
     ea.len().cmp(&eb.len()).then_with(|| {
         let da = decode_array_dims(a).map(|(_, d, _)| d).unwrap_or_default();
         let db = decode_array_dims(b).map(|(_, d, _)| d).unwrap_or_default();
-        da.len().cmp(&db.len()).then_with(|| da.cmp(&db))
+        da.len().cmp(&db.len()).then_with(|| da.cmp(&db)).then_with(|| array_lower(a).cmp(&array_lower(b)))
     })
 }
 
@@ -2374,19 +2463,21 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
         return Ok(a.to_vec());
     }
     // Arrays of one shape past the first dimension are one longer array; an
-    // array of an element's shape is one more element, on its side.
-    let dims: Vec<usize> = if dims_a[1..] == dims_b[1..] {
-        std::iter::once(dims_a[0] + dims_b[0]).chain(dims_a[1..].iter().copied()).collect()
-    } else if dims_a[1..] == dims_b[..] {
-        std::iter::once(dims_a[0] + 1).chain(dims_b.iter().copied()).collect()
-    } else if dims_b[1..] == dims_a[..] {
-        std::iter::once(dims_b[0] + 1).chain(dims_a.iter().copied()).collect()
+    // array of an element's shape is one more element, on its side. It starts
+    // where the first of the two does, or the one of more dimensions.
+    let (lower_a, lower_b) = (array_lower(a), array_lower(b));
+    let (dims, lower): (Vec<usize>, &[i32]) = if dims_a[1..] == dims_b[1..] && lower_a[1..] == lower_b[1..] {
+        (std::iter::once(dims_a[0] + dims_b[0]).chain(dims_a[1..].iter().copied()).collect(), &lower_a[..])
+    } else if dims_a[1..] == dims_b[..] && lower_a[1..] == lower_b[..] {
+        (std::iter::once(dims_a[0] + 1).chain(dims_b.iter().copied()).collect(), &lower_a[..])
+    } else if dims_b[1..] == dims_a[..] && lower_b[1..] == lower_a[..] {
+        (std::iter::once(dims_b[0] + 1).chain(dims_a.iter().copied()).collect(), &lower_b[..])
     } else {
         return Err("cannot concatenate incompatible arrays".to_string());
     };
     let all_null = |e: &[Option<&[u8]>]| e.iter().all(Option::is_none);
     let splice = |oid: i32| {
-        build_array_dims(oid, &dims, elements_a.iter().chain(elements_b.iter()).copied())
+        with_array_lower(build_array_dims(oid, &dims, elements_a.iter().chain(elements_b.iter()).copied()), lower)
     };
     if oid_a == oid_b || all_null(&elements_b) {
         return Ok(splice(oid_a));
@@ -2403,11 +2494,19 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
         _ if oid_b == 25 => oid_a,
         _ => return Err(format!("operator does not exist: array of type {oid_a} || array of type {oid_b}")),
     };
-    let (text_a, text_b) = (format_array(a).ok_or_else(unreadable)?, format_array(b).ok_or_else(unreadable)?);
+    // (Without the bounds an array that does not start at 1 is shown with.)
+    let shown = |raw: &[u8]| {
+        let text = format_array(raw).ok_or_else(unreadable)?;
+        let from = if text.starts_with('[') { text.find('{').unwrap_or(0) } else { 0 };
+        Ok::<String, String>(text[from..].to_string())
+    };
+    let (text_a, text_b) = (shown(a)?, shown(b)?);
     // The side that is one element of the other keeps its braces.
     let inside = |text: &str, sides: usize| if sides < dims.len() { text.to_string() } else { text[1..text.len() - 1].to_string() };
     let literal = format!("{{{},{}}}", inside(&text_a, dims_a.len()), inside(&text_b, dims_b.len()));
-    parse_array_literal_as(&literal, target).ok_or_else(|| format!("malformed array literal: \"{literal}\""))
+    parse_array_literal_as(&literal, target)
+        .map(|joined| with_array_lower(joined, lower))
+        .ok_or_else(|| format!("malformed array literal: \"{literal}\""))
 }
 
 /// A `timestamptz[]`'s element, kept in UTC, as the session shows it.
@@ -2421,6 +2520,12 @@ pub(crate) fn session_element(text: &str) -> String {
 /// Renders the binary array representation back to `{a,b,NULL}`, nested as
 /// it has dimensions (`{{1,2},{3,4}}`).
 pub fn format_array(raw: &[u8]) -> Option<String> {
+    format_array_as(raw, true)
+}
+
+/// [`format_array`], a record among the elements `shown` as PostgreSQL shows
+/// one, or as the text it reads back from (`records::held`).
+pub(crate) fn format_array_as(raw: &[u8], shown: bool) -> Option<String> {
     let (oid, dims, elements) = decode_array_dims(raw)?;
     if dims.is_empty() {
         return Some("{}".to_string());
@@ -2436,6 +2541,12 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
             None => "NULL".to_string(),
             Some(bytes) => {
                 let mut value = String::from_utf8_lossy(bytes).into_owned();
+                if oid == 2249
+                    && shown
+                    && let Some(shown) = crate::core::rql::records::read_held(&value).and_then(|raw| crate::core::rql::records::text(&raw).ok())
+                {
+                    value = shown;
+                }
                 if zoned {
                     value = session_element(&value);
                 }
@@ -2460,6 +2571,14 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
         })
         .collect();
     let mut out = String::new();
+    // An array that does not start at 1 says where it does: `[2:3]={5,6}`.
+    let lower = array_lower(raw);
+    if lower.iter().any(|lo| *lo != 1) {
+        for (lo, len) in lower.iter().zip(&dims) {
+            out.push_str(&format!("[{lo}:{}]", i64::from(*lo) + *len as i64 - 1));
+        }
+        out.push('=');
+    }
     write_nested(&dims, &rendered, &mut out);
     Some(out)
 }
@@ -2913,11 +3032,7 @@ pub fn coerce_literal(
             // refused as the literal's syntax.
             DbType::BYTEA => byteain(text).ok(),
             _ if has_text_literal(to) => encode_literal(to, text),
-            DbType::BOOL => match text.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "on" | "1" => Some(vec![1]),
-                "false" | "f" | "no" | "n" | "off" | "0" => Some(vec![0]),
-                _ => None,
-            },
+            DbType::BOOL => parse_bool(text).map(|b| vec![u8::from(b)]),
             DbType::CHAR => legacy_char_literal(text).map(|b| b.to_vec()),
             // Not `parse::<i128>().ok()?`: that `?` returned from the whole
             // function for any text that is not an integer, so the float
@@ -4032,6 +4147,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::HALFVEC => "halfvec",
         DbType::SPARSEVEC => "sparsevec",
         DbType::TSVECTOR => "tsvector",
+        DbType::RECORD => "record",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -4145,6 +4261,12 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
                 syntax()
             }
         }
+        // `'1-13'`, `'1:60'`: an interval with a field past its range.
+        DbType::INTERVAL
+            if crate::core::pg_types::parse_interval_in(text, 0) == Err(crate::core::pg_types::IntervalFault::OutOfRange) =>
+        {
+            format!("interval field value out of range: {}", double_quoted(text))
+        }
         // `[5,1)`: PostgreSQL's 22000, where the reader once stored `empty`.
         DbType::INT4RANGE | DbType::INT8RANGE | DbType::NUMRANGE | DbType::TSRANGE | DbType::TSTZRANGE | DbType::DATERANGE
             if crate::core::range_ops::literal_bounds_cross(db_type, text) =>
@@ -4227,6 +4349,7 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
             .or_else(|_| crate::core::text_search::canonical_tsvector(literal.trim()))
             .ok()
             .map(String::into_bytes),
+        DbType::RECORD => crate::core::rql::records::read_held(text),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -4266,6 +4389,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE
@@ -5328,6 +5452,17 @@ pub fn truncate_timestamp_us(us: i64, unit: &str) -> Option<i64> {
         }
         // Months, quarters and years vary in length, so they are floored on the
         // calendar rather than by arithmetic.
+        // A century and a millennium begin with the year 1, as PostgreSQL
+        // counts them, and a decade with a year that ends in 0.
+        "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
+            let (y, _, _) = civil_from_days(us.div_euclid(DAY));
+            let year = match unit {
+                "decade" | "decades" => y.div_euclid(10) * 10,
+                "century" | "centuries" => (y - 1).div_euclid(100) * 100 + 1,
+                _ => (y - 1).div_euclid(1000) * 1000 + 1,
+            };
+            return Some(days_from_civil(year, 1, 1) * DAY);
+        }
         "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
             let days = us.div_euclid(1_000_000).div_euclid(86_400);
             let (y, m, _) = civil_from_days(days);
@@ -5363,6 +5498,9 @@ mod truncate_tests {
             ("month", "2026-08-01 00:00:00"),
             ("quarter", "2026-07-01 00:00:00"),
             ("year", "2026-01-01 00:00:00"),
+            ("decade", "2020-01-01 00:00:00"),
+            ("century", "2001-01-01 00:00:00"),
+            ("millennium", "2001-01-01 00:00:00"),
         ] {
             let got = truncate_timestamp_us(t, unit).unwrap_or_else(|| panic!("{}", unit));
             assert_eq!(format_timestamp_us(got), expected, "unit {}", unit);

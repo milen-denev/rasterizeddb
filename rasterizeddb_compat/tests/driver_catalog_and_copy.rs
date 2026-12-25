@@ -81,7 +81,7 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
     assert_eq!(
         columns,
         [
-            "id|bigint|nextval('items_id_seq')|t",
+            "id|bigint|nextval('items_id_seq'::regclass)|t",
             "name|character varying(40)|'x'|t",
             "price|numeric(10,2)|NULL|f",
             "tags|text[]|NULL|f",

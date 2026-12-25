@@ -222,6 +222,97 @@ fn known(database: Option<u64>) -> Option<StdArc<Known>> {
     KNOWN.get(&id).map(|k| k.clone())
 }
 
+/// A call in a declaration that asks more than its arguments: its function
+/// reads a table, or names the session (`rql::asked`).
+pub(crate) struct Asking {
+    /// Where the call is written.
+    pub(crate) span: std::ops::Range<usize>,
+    pub(crate) args: Vec<String>,
+    routine: Routine,
+}
+
+impl Asking {
+    /// The call with `args` in place of its own.
+    pub(crate) fn with(&self, args: &[String]) -> String {
+        format!("{}({})", identifier(&self.routine.name), args.join(", "))
+    }
+
+    /// This call of the constants `args`.
+    pub(crate) fn with_constants(&self, args: &[String]) -> Asking {
+        Asking { span: self.span.clone(), args: args.to_vec(), routine: self.routine.clone() }
+    }
+
+    /// `value` as the function returns it.
+    pub(crate) fn returned(&self, value: &str) -> Result<String, String> {
+        functions::cast_as(&self.routine, value, &self.routine.return_type).map_err(|(_, e)| e)
+    }
+
+    /// `value` as the parameter `at` takes it.
+    pub(crate) fn passed(&self, at: usize, value: &str) -> Result<String, String> {
+        match self.routine.arg_types.get(at) {
+            Some(ty) => functions::cast_as(&self.routine, value, ty).map_err(|(_, e)| e),
+            None => Ok(value.to_string()),
+        }
+    }
+
+    pub(crate) fn is_strict(&self) -> bool {
+        self.routine.strict
+    }
+
+    pub(crate) fn is_immutable(&self) -> bool {
+        self.routine.volatility == 'i'
+    }
+}
+
+/// The functions a declaration is read with.
+pub(crate) struct Functions(StdArc<Known>);
+
+impl Functions {
+    /// Those the write of a row in `database` sees.
+    pub(crate) fn of_a_write(database: u64) -> Option<Functions> {
+        known(Some(database)).map(Functions)
+    }
+
+    /// Those `tx` sees, read now ([`declared`]).
+    pub(crate) async fn as_seen(database: &Arc<Database>, tx: TxId) -> Result<Functions, String> {
+        let tx = Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX);
+        let loaded = Box::pin(crate::core::rql::statement_snapshot::apart(functions::load(database, None, tx))).await?;
+        Ok(Functions(StdArc::new(Known::of(database, loaded))))
+    }
+
+    /// The calls in `text`, a client's, that ask more than their arguments,
+    /// in the order they are written.
+    pub(crate) fn asking(&self, text: &str) -> Result<Vec<Asking>, String> {
+        let routines = &self.0.routines;
+        let mut out = Vec::new();
+        for call in functions::outermost_calls(text, &|name: &str| routines.contains_key(name)) {
+            let Some(resolved) = put_in(routines, &text[call.span.clone()])? else { continue };
+            if !super::table_defaults::holds_a_query(&resolved) && !super::table_defaults::asks_the_session(&resolved) {
+                continue;
+            }
+            let named = &routines[&call.name];
+            let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
+            if let Some(routine) = routine {
+                out.push(Asking { span: call.span, args: call.args, routine: routine.clone() });
+            }
+        }
+        Ok(out)
+    }
+
+    /// `text` with its calls put in. Not kept: it is one row's.
+    pub(crate) fn put_in(&self, text: &str) -> Result<String, String> {
+        Ok(put_in(&self.0.routines, text)?.unwrap_or_else(|| text.to_string()))
+    }
+}
+
+/// Whether a declaration of a table of `database` asks more than its row, by
+/// its functions as they are now: one reads a table, or it names the session.
+pub(crate) fn asks(database: u64, expression: &str, written: Option<&str>) -> bool {
+    written.is_some()
+        && (runs_a_query(database, expression, written)
+            || current(Some(database), expression, written).is_ok_and(|text| super::table_defaults::asks_the_session(&text)))
+}
+
 /// The expression to evaluate for a declaration: its `written` text with the
 /// functions as they are now put in, or `expression` for one that calls none,
 /// and where the functions are not known.
@@ -255,6 +346,15 @@ pub(crate) fn calls_volatile(database: u64, written: &str) -> bool {
     functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
         .iter()
         .any(|call| known.routines[&call.name].iter().any(|routine| routine.volatility == 'v'))
+}
+
+/// Whether every function of `database` that `written` calls is `IMMUTABLE`;
+/// where its functions are not known, one may not be.
+pub(crate) fn calls_immutable_alone(database: u64, written: &str) -> bool {
+    let Some(known) = known(Some(database)) else { return false };
+    functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
+        .iter()
+        .all(|call| known.routines[&call.name].iter().all(|routine| routine.volatility == 'i'))
 }
 
 /// [`current`] for a default or a check, in the session's zone. A bare
@@ -307,16 +407,55 @@ pub(crate) async fn declare(database: &Arc<Database>, expression: &mut String, w
     Ok(())
 }
 
+/// [`declare`] for a `DEFAULT`, whose text is kept as its client's too where
+/// it asks the session (`table_defaults`).
+pub(crate) async fn declare_default(
+    database: &Arc<Database>,
+    expression: &mut String,
+    written: &mut Option<String>,
+    db_type: Option<&crate::core::db_type::DbType>,
+    tx: TxId,
+) -> Result<(), String> {
+    // `'t'::regclass`, kept as the oid (`reg_columns`).
+    if db_type.is_some_and(|ty| super::reg_columns::is_kept(expression, ty))
+        && let Some((literal, ty)) = super::reg_columns::constant(expression)
+    {
+        let (oid, shown) = super::reg_columns::named_constant(database, literal, ty, tx).await?;
+        *expression = oid;
+        *written = Some(shown);
+        return Ok(());
+    }
+    declare(database, expression, written, tx).await?;
+    super::table_defaults::mark(expression, written);
+    Ok(())
+}
+
+/// [`declare`] for a `CHECK`, whose text is kept as its client's too where it
+/// names the session.
+pub(crate) async fn declare_check(
+    database: &Arc<Database>,
+    expression: &mut String,
+    written: &mut Option<String>,
+    tx: TxId,
+) -> Result<(), String> {
+    declare(database, expression, written, tx).await?;
+    super::table_defaults::mark(expression, written);
+    super::asked::note(written);
+    Ok(())
+}
+
 /// [`declare`] for every declaration of a `CREATE TABLE`.
 pub(crate) async fn declare_table(database: &Arc<Database>, table: &mut crate::core::rql::lexer_ct::CreateTable, tx: TxId) -> Result<(), String> {
     for d in table.defaults.iter_mut().filter(|d| d.identity.is_none()) {
-        declare(database, &mut d.expression, &mut d.written, tx).await?;
+        let db_type = table.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&d.column)).map(|c| &c.data_type);
+        declare_default(database, &mut d.expression, &mut d.written, db_type, tx).await?;
     }
     for g in table.generated.iter_mut() {
         declare(database, &mut g.expression, &mut g.written, tx).await?;
+        super::asked::note(&g.written);
     }
     for c in table.checks.iter_mut() {
-        declare(database, &mut c.expression, &mut c.written, tx).await?;
+        declare_check(database, &mut c.expression, &mut c.written, tx).await?;
     }
     Ok(())
 }
@@ -329,31 +468,81 @@ pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a
     }
 }
 
-/// The first declaration of a table of `database` that calls the function
-/// `name` with a number of arguments `of` holds of, as PostgreSQL names such
-/// a dependant; `None` when none does. `going` are the tables the running
-/// block has dropped.
-pub(crate) fn user_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Option<String> {
-    let mut found: Option<String> = None;
+/// A declaration of a table that calls a function, by the names it is
+/// dropped by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum User {
+    Default { table: String, column: String },
+    Generated { table: String, column: String },
+    Check { table: String, name: String },
+    /// Over an expression, or with a predicate.
+    Index { table: String, name: String },
+}
+
+impl User {
+    /// As PostgreSQL names such a dependant.
+    pub(crate) fn told(&self) -> String {
+        use super::catalog_views::pg_ident;
+        let shown = |table: &str| {
+            let real = super::temp_views::as_shown(table);
+            pg_ident(real.as_deref().unwrap_or(table))
+        };
+        match self {
+            User::Default { table, column } => format!("default value for column {} of table {}", pg_ident(column), shown(table)),
+            User::Generated { table, column } => format!("column {} of table {}", pg_ident(column), shown(table)),
+            User::Check { table, name } => format!("constraint {} on table {}", pg_ident(name), shown(table)),
+            User::Index { name, .. } => format!("index {}", shown(name)),
+        }
+    }
+
+    pub(crate) fn table(&self) -> &str {
+        match self {
+            User::Default { table, .. } | User::Generated { table, .. } | User::Check { table, .. } | User::Index { table, .. } => table,
+        }
+    }
+}
+
+/// The declarations of the tables of `database` that call the function `name`
+/// with a number of arguments `of` holds of. `going` are the tables the
+/// running block has dropped.
+pub(crate) fn users_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Vec<User> {
+    let mut found: Vec<User> = Vec::new();
     database.each_schema(|table, schema| {
-        if found.is_some() || going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+        if going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
             return;
         }
-        let calls = |expression: &str, written: &Option<String>| {
-            let text = shown(expression, written.as_deref());
-            crate::core::sql_scan::contains_ignore_ascii_case(&text, name.as_bytes())
-                && functions::outermost_or_nested_calls(&text, &|n: &str| n == name).iter().any(|call| of(call.args.len()))
-        };
-        if let Some(d) = schema.defaults.iter().find(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
-            found = Some(format!("default value for column {} of table {table}", d.column));
-        } else if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
-            found = Some(if crate::core::rql::expression_key::is_column(&g.column) {
-                format!("an index on table {table}")
-            } else {
-                format!("column {} of table {table}", g.column)
-            });
-        } else if let Some(c) = schema.checks.iter().find(|c| !c.is_deleted && calls(&c.expression, &c.written)) {
-            found = Some(format!("constraint {} on table {table}", c.name));
+        let calls = |expression: &str, written: &Option<String>| functions::calls_function(&shown(expression, written.as_deref()), name, of);
+        let table = || table.to_string();
+        for d in schema.defaults.iter().filter(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
+            found.push(User::Default { table: table(), column: d.column.clone() });
+        }
+        let mut indexes: Vec<String> = Vec::new();
+        for g in schema.generated.iter().filter(|g| !g.is_deleted && calls(&g.expression, &g.written)) {
+            let before = indexes.len();
+            if crate::core::rql::expression_key::is_column(&g.column) {
+                let of_it = |k: &&crate::core::rql::unique_key::UniqueKey| {
+                    !k.is_deleted && k.columns.iter().any(|c| c.eq_ignore_ascii_case(&g.column))
+                };
+                indexes.extend(schema.unique_keys.iter().filter(of_it).map(|k| k.name.clone()));
+                if let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&g.column)) {
+                    let kept = schema.secondary_indexes.iter().filter(|i| !i.is_deleted && i.columns.iter().any(|w| u64::from(*w) == field.write_order));
+                    indexes.extend(kept.map(|i| i.name.clone()));
+                }
+            }
+            if indexes.len() == before {
+                found.push(User::Generated { table: table(), column: g.column.clone() });
+            }
+        }
+        for k in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+            if k.predicate.as_ref().is_some_and(|p| calls(p, &None)) {
+                indexes.push(k.name.clone());
+            }
+        }
+        indexes.sort();
+        indexes.dedup();
+        found.extend(indexes.into_iter().map(|name| User::Index { table: table(), name }));
+        for c in schema.checks.iter().filter(|c| !c.is_deleted && calls(&c.expression, &c.written)) {
+            found.push(User::Check { table: table(), name: c.name.clone() });
         }
     });
     found
@@ -419,6 +608,9 @@ pub(super) fn decode(field: &[u8]) -> Result<(String, Option<String>), std::str:
             Cow::Borrowed(_) => None,
         },
     };
+    if let Some(written) = &written {
+        super::reg_columns::note_default(written);
+    }
     // Only a declaration wrote what is stored: its functions run as they
     // are in it where the present ones are not known, also after a restart.
     register(&expression);
@@ -462,7 +654,7 @@ pub(crate) fn as_written(text: &str) -> Cow<'_, str> {
 }
 
 /// The text of a plain quoted literal.
-fn quoted(argument: &str) -> Option<&str> {
+pub(super) fn quoted(argument: &str) -> Option<&str> {
     let inner = argument.trim().strip_prefix('\'')?.strip_suffix('\'')?;
     (!inner.contains('\'')).then_some(inner)
 }
@@ -483,7 +675,7 @@ fn function_name(source: &str) -> Option<String> {
 }
 
 /// `name` as a statement writes it: quoted only when it has to be.
-fn identifier(name: &str) -> String {
+pub(super) fn identifier(name: &str) -> String {
     let plain = name.bytes().enumerate().all(|(i, b)| b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit()));
     if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
 }
@@ -549,7 +741,8 @@ fn whole_call(text: &str, span: &std::ops::Range<usize>) -> std::ops::Range<usiz
 /// The other `__rdb_` functions compute a value of their arguments, and the
 /// front ends and dumps write them: they run no code of anyone's, and stay.
 pub(crate) fn client_text(sql: &str) -> Result<Cow<'_, str>, functions::Refusal> {
-    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, CALL_FUNCTION.as_bytes()) {
+    // (All three start alike: what most statements pay.)
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"__rdb_") {
         return Ok(Cow::Borrowed(sql));
     }
     let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
@@ -561,14 +754,19 @@ pub(crate) fn client_text(sql: &str) -> Result<Cow<'_, str>, functions::Refusal>
     }
 }
 
+fn names_internal(text: &str, name: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(text, name.as_bytes())
+        && crate::core::rql::lock_set::named_words(text).iter().any(|w| !w.qualifier && w.name.eq_ignore_ascii_case(name))
+}
+
 /// The refusal of a client's text that names the internal call: a statement,
 /// or the body of a function or `DO` block that is run as SQL.
 pub(crate) fn body_refusal(text: &str) -> Option<functions::Refusal> {
-    let named = crate::core::sql_scan::contains_ignore_ascii_case(text, CALL_FUNCTION.as_bytes())
-        && crate::core::rql::lock_set::named_words(text)
-            .iter()
-            .any(|w| !w.qualifier && w.name.eq_ignore_ascii_case(CALL_FUNCTION));
-    named.then(|| ("42883", format!("{CALL_FUNCTION} is internal: call a JavaScript function by its name")))
+    if let Some(name) = super::asked::INTERNAL.iter().find(|name| names_internal(text, name)) {
+        return Some(("42883", format!("{name} is internal: call the function by its name")));
+    }
+    names_internal(text, CALL_FUNCTION)
+        .then(|| ("42883", format!("{CALL_FUNCTION} is internal: call a JavaScript function by its name")))
 }
 
 /// Whether `sql` declares what a table keeps and holds no query of its own
@@ -683,6 +881,7 @@ mod tests {
             strict: false,
             volatility: 'v',
             types: StdArc::default(),
+            settings: Vec::new(),
         }
     }
 

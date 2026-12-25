@@ -15,6 +15,9 @@ use crate::core::mvcc::row_locks::{HeldKey, HeldLocks};
 use crate::core::mvcc::table_locks::TableMode;
 
 const MAGIC: &[u8; 8] = b"RDBPREP1";
+/// In the place of all that, once the Raft group ended the transaction: this
+/// and a byte, 1 for committed ([`note_ended`]).
+const ENDED: &[u8; 8] = b"RDBPEND1";
 const PREFIX: &str = "rdb_prepared.";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -37,6 +40,49 @@ pub(super) fn write(dir: &Path, tx: TxId, kept: &Kept) -> io::Result<()> {
     let mut file = std::fs::File::create(path(dir, tx))?;
     file.write_all(&encode(kept))?;
     file.sync_all()
+}
+
+/// Writes down, durable on return, that the Raft group ended `tx`, whose
+/// line stays until it is asked how: its outcome by its id is forgotten in
+/// time. In a file of another name first: until it is there, what it keeps is.
+#[cfg(feature = "sharding_raft")]
+pub(super) fn note_ended(dir: &Path, tx: TxId, committed: bool) -> io::Result<()> {
+    let path = path(dir, tx);
+    let tmp = dir.join(format!("{PREFIX}{tx}.tmp"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(ENDED)?;
+    file.write_all(&[u8::from(committed)])?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)?;
+    crate::core::sync_path::sync_dir(dir).map(|_| ())
+}
+
+/// How the Raft group ended `tx` ([`note_ended`]): whether it is committed.
+/// `None` where it did not.
+pub(super) fn ended(dir: &Path, tx: TxId) -> Option<bool> {
+    let bytes = std::fs::read(path(dir, tx)).ok()?;
+    match bytes.strip_prefix(ENDED.as_slice())? {
+        [committed] => Some(*committed != 0),
+        _ => None,
+    }
+}
+
+/// `tx`'s file as a backup mark keeps it. The log its changes were certified
+/// by ends with the restore, so they pass against no write of the new one;
+/// and what waits there for the peers is theirs to ask for.
+pub(crate) fn for_a_mark(dir: &Path, tx: TxId) -> io::Result<Option<Vec<u8>>> {
+    if ended(dir, tx).is_some() {
+        return std::fs::read(path(dir, tx)).map(Some);
+    }
+    let Some(mut kept) = read(dir, tx)? else { return Ok(None) };
+    if let Some((snapshot, _)) = &mut kept.changes
+        && *snapshot != u64::MAX
+    {
+        *snapshot = 0;
+    }
+    kept.statements = None;
+    Ok(Some(encode(&kept)))
 }
 
 /// `None` when there is no file; an error for one that does not read whole.
@@ -66,6 +112,10 @@ pub(super) fn remove_others(dir: &Path, prepared: &[TxId]) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let tx = name.to_str().and_then(|n| n.strip_prefix(PREFIX)).and_then(|n| n.parse::<TxId>().ok());
+        // One that was being written when the server stopped.
+        if name.to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".tmp") && n != "rdb_prepared.tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
         if let Some(tx) = tx.filter(|tx| !prepared.contains(tx)) {
             remove(dir, tx);
         }
@@ -215,6 +265,27 @@ mod tests {
                 assert!(decode(&bytes[..cut]).is_none(), "cut at {cut}");
             }
         }
+    }
+
+    /// Breaks when a restart loses how the group ended a transaction, or a
+    /// mark keeps a point of a log the restored one does not have.
+    #[cfg(feature = "sharding_raft")]
+    #[test]
+    fn how_the_group_ended_one_is_kept_in_the_place_of_its_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let certified = Kept { changes: Some((40, vec![9])), ..kept() };
+        write(dir.path(), 7, &certified).unwrap();
+        assert_eq!((ended(dir.path(), 7), ended(dir.path(), 8)), (None, None));
+        let marked = decode(&for_a_mark(dir.path(), 7).unwrap().unwrap()).unwrap();
+        assert_eq!(marked, Kept { changes: Some((0, vec![9])), statements: None, ..certified });
+        for committed in [true, false] {
+            note_ended(dir.path(), 7, committed).unwrap();
+            assert_eq!(ended(dir.path(), 7), Some(committed));
+            assert_eq!(for_a_mark(dir.path(), 7).unwrap(), Some(std::fs::read(path(dir.path(), 7)).unwrap()));
+        }
+        remove_others(dir.path(), &[7]);
+        assert_eq!(ended(dir.path(), 7), Some(false));
+        assert_eq!(for_a_mark(dir.path(), 8).unwrap(), None);
     }
 
     #[test]

@@ -9,10 +9,12 @@ pub mod point_key;
 pub mod math;
 pub mod row;
 pub mod row_pointer;
+pub(crate) mod late_error;
 pub mod row_stream;
 pub mod schema;
 pub mod shaped;
 pub mod table;
+pub mod written_rows;
 #[cfg(test)]
 mod write_path_tests;
 #[cfg(test)]

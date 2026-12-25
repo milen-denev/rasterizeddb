@@ -736,6 +736,9 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             flag("zone_bounds"),
             text("json_table"),
             flag("is_dropped"),
+            // Whether the scan filters are built for the column (`SET FILTER`),
+            // which `is_indexed` said until it was given the indexes.
+            flag("filter_indexed"),
         ],
         // What ran, what it cost, and how much of the table it had to read.
         // `rows_scanned` against `rows` is the ratio that says why a statement
@@ -1311,6 +1314,23 @@ fn of_the_server(metric: &str) -> bool {
     ) || metric.starts_with("wal_location:")
 }
 
+/// How many seconds the session of `database` longest in its transaction has
+/// been in it, and which session that is.
+fn oldest_transaction(database: &str) -> (u64, String) {
+    let oldest = crate::core::cancel::activities()
+        .into_iter()
+        .filter(|(_, a)| a.database == database && a.state != "starting")
+        .filter_map(|(pid, a)| Some((a.xact_start?, pid, a.state)))
+        .min_by_key(|(start, _, _)| *start);
+    match oldest {
+        Some((start, pid, state)) => (
+            start.elapsed().unwrap_or_default().as_secs(),
+            format!("how long the oldest transaction of a session has been open: pid {pid}, {state} (pg_stat_activity)"),
+        ),
+        None => (0, "how long the oldest transaction of a session has been open; no session is in one".to_string()),
+    }
+}
+
 async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<Vec<Row>, String> {
     let mut names: Vec<String> = table_names(database);
     names.sort();
@@ -1355,7 +1375,7 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
         unique_keys += schema
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && !k.is_index())
+            .filter(|k| !k.is_deleted && !k.is_index() && k.exclusion.is_none())
             .count();
         unique_indexes += schema
             .unique_keys
@@ -1505,13 +1525,20 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
     push(
         "transaction_bookkeeping",
         transactions.bookkeeping_entries().to_string(),
-        "outcomes still being tracked",
+        "savepoints of running transactions being tracked, those rolled back among them; 0 when no block holds one",
     );
     push(
         "quiescent",
         transactions.quiescent().to_string(),
         "no transaction is running",
     );
+    push(
+        "open_transactions",
+        transactions.open_count().to_string(),
+        "transactions running now: open blocks, statements outside one (this one among them) and prepared transactions",
+    );
+    let (seconds, detail) = oldest_transaction(&database.name);
+    push("oldest_transaction_seconds", seconds.to_string(), &detail);
     push(
         "forgotten_below",
         transactions.status().forgotten_below().to_string(),
@@ -2183,7 +2210,11 @@ async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -
     // the label it always had.
     for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
         push(
-            if key.is_index() { "unique_index" } else { "unique_constraint" },
+            match &key.exclusion {
+                Some(_) => "exclusion_constraint",
+                None if key.is_index() => "unique_index",
+                None => "unique_constraint",
+            },
             format!("{} ({})", key.name, key.columns.join(", ")),
             "",
         );
@@ -2542,7 +2573,9 @@ async fn shard_admin_here(database: &Arc<Database>, admin: &ShardAdmin) -> Resul
             })
             .await?;
             Box::pin(shard_admin(database, &ShardAdmin::MemberAddress { id, address: address.clone() })).await?;
+            crate::core::shard::members::may_join(id).await?;
             raft_apply::change_members(|c, _| Ok(!c.voters.contains(&id) && c.learners.insert(id))).await?;
+            crate::core::shard::members::settle();
             Ok(format!("member {id} at {address} follows the group as a learner; SHOW SHARD MEMBERS says how far"))
         }
         #[cfg(feature = "sharding_raft")]
@@ -2800,6 +2833,7 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
         })?;
     let schema = table.schema();
     let settings = crate::filter_settings();
+    let index_keys = index_keys(database, name).await?;
 
     let mut out = Vec::new();
     let mut position = 0u64;
@@ -2823,6 +2857,7 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
         let is_primary = primary_key.as_ref().is_some_and(|key| key.columns.iter().any(|c| c.eq_ignore_ascii_case(&field.name)));
         let in_unique_key = schema.unique_keys.iter().any(|k| {
             !k.is_deleted
+                && k.exclusion.is_none()
                 && k.columns
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&field.name))
@@ -2861,14 +2896,72 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
             Cell::Flag(field.is_unique || in_unique_key),
             Cell::Flag(is_primary),
             Cell::Text(default),
-            Cell::Flag(resolved.indexed),
+            Cell::Flag({
+                // A name with a space is held apart from how it is written,
+                // and an index may be listed with either.
+                let written = shown(&field.name);
+                !field.is_deleted && index_keys.iter().any(|k| names_column(k, &field.name) || names_column(k, &written))
+            }),
             Cell::Flag(resolved.zone_bounds),
             Cell::Text(json_table),
             Cell::Flag(field.is_deleted),
+            Cell::Flag(resolved.indexed),
         ]));
     }
 
     Ok(out)
+}
+
+/// What each index of the table `name` is over, as `pg_indexes` lists them:
+/// the text between the parentheses after `USING btree`, without a partial
+/// index's condition.
+async fn index_keys(database: &Arc<Database>, name: &str) -> Result<Vec<String>, String> {
+    let Some(relation) = database.relation(name) else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for (_, definition) in crate::core::rql::catalog_views::index_definitions(name, &relation)? {
+        let keys = definition.find(" USING ").and_then(|using| {
+            let open = using + definition[using..].find('(')?;
+            let close = crate::core::sql_scan::matching_close(&definition, open)?;
+            Some(definition[open + 1..close].to_string())
+        });
+        out.extend(keys);
+    }
+    let declared = Box::pin(crate::core::rql::declared_indexes::load(database, None)).await;
+    out.extend(declared.into_iter().filter(|d| d.table == *name).map(|d| d.items));
+    Ok(out)
+}
+
+/// Whether the key list `keys` of an index names `column`: as a key, or in
+/// an expression (`lower(name)`, `(doc->>'k')`). A string, a type after `::`
+/// and a function's name are no columns.
+fn names_column(keys: &str, column: &str) -> bool {
+    let b = keys.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let end = crate::core::sql_scan::quoted_end(b, i, b'"');
+            let quoted = keys[i + 1..end].strip_suffix('"').unwrap_or(&keys[i + 1..end]);
+            if quoted.replace("\"\"", "\"") == column {
+                return true;
+            }
+            i = end;
+        } else if let Some(end) = crate::core::sql_scan::skip_quoted(b, i) {
+            i = end;
+        } else if crate::core::sql_scan::is_identifier_byte(b[i]) || b[i] >= 0x80 {
+            let start = i;
+            while i < b.len() && (crate::core::sql_scan::is_identifier_byte(b[i]) || b[i] >= 0x80) {
+                i += 1;
+            }
+            let called = keys[i..].trim_start().starts_with('(');
+            let of_a_type = keys[..start].trim_end().ends_with("::");
+            if !called && !of_a_type && keys[start..i].eq_ignore_ascii_case(column) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// A view's columns, as its query describes them. What only a stored column
@@ -2910,6 +3003,7 @@ async fn described_columns(database: &Arc<Database>, view: &crate::core::rql::vi
                 Cell::Flag(false),
                 Cell::Flag(false),
                 Cell::Text(String::new()),
+                Cell::Flag(false),
                 Cell::Flag(false),
             ])
         })
@@ -3893,6 +3987,30 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "delete_marks",
+        hot: true,
+        set_with: "SET CONFIG analytics.delete_marks = off",
+        options: "on, off",
+        help: "whether a DELETE with a condition notes the rows it takes out of a column-only table's row groups, which a server before 1.2.10 cannot read, or writes each group that holds one again without them (rows noted already are left out either way; VACUUM FULL takes them away)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "update_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.update_groups = off",
+        options: "on, off",
+        help: "whether an UPDATE of 4096 rows or more of a column-only table writes them from row group to row group, or takes each through the row files (triggers, RETURNING, CHECK constraints and assigned keys go through those either way)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "merge_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.merge_groups = off",
+        options: "on, off",
+        help: "whether small row groups of a column-only table are put together in the background, and those that lost a quarter of their rows written again without them",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "row_group_rows",
         hot: true,
         set_with: "SET CONFIG analytics.row_group_rows = 8192",
@@ -4262,6 +4380,18 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "compress_text") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "delete_marks") => if crate::core::columnar::marks::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "delete_marks") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "update_groups") => if crate::core::columnar::store::regroup::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "update_groups") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "merge_groups") => if crate::core::columnar::store::rewrite::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "merge_groups") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "row_group_rows") => crate::core::columnar::group::rows_most().to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -4879,6 +5009,36 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
+                "delete_marks" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::marks::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "update_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::regroup::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "merge_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::rewrite::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
                 "row_group_rows" => {
                     let n: usize = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
                     Ok(format!("{key} is now {}", crate::core::columnar::group::set_rows_most(n)))
@@ -5097,6 +5257,13 @@ pub(crate) fn declared_type(
     schema: &crate::core::row::schema::TableSchema,
 ) -> String {
     use crate::core::rql::type_modifier::TextTypmod;
+    match crate::core::rql::type_modifier::catalogue_type_of(field) {
+        Some(26) => return "OID".to_string(),
+        Some(18) => return "\"char\"".to_string(),
+        Some(19) => return "NAME".to_string(),
+        Some(oid) => return crate::core::rql::type_modifier::reg_name(oid).unwrap_or("oid").to_ascii_uppercase(),
+        None => {}
+    }
     // `literal_type`: a `timestamp` column is named as one.
     let base = field.literal_type();
     match (&base, field.text_typmod()) {
@@ -5130,6 +5297,7 @@ pub fn sql_type_name(db_type: &DbType) -> &'static str {
         DbType::JSONB => "JSONB",
         DbType::JSONTEXT => "JSON",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => "RECORD",
         DbType::I8 => "TINYINT",
         DbType::I16 => "SMALLINT",
         DbType::I32 => "INTEGER",
@@ -5216,7 +5384,7 @@ fn reset_query_stats() -> Result<String, String> {
 /// a session (an internal statement), the database's own alone.
 #[cfg(feature = "query_stats")]
 fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
-    match crate::core::cancel::viewer() {
+    match crate::core::cancel::reader() {
         Some(v) if v.superuser => true,
         Some(v) => in_database == database && username.is_none_or(|u| u == v.user),
         None => in_database == database,
@@ -5262,6 +5430,17 @@ fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String
         .collect())
 }
 
+/// `error`, the latest failure of a shape, for the running session: a role
+/// that is not a superuser reads that of its own statement alone, and of
+/// another's the code beside it.
+#[cfg(feature = "query_stats")]
+fn error_shown(error: String, of: &str) -> String {
+    match crate::core::cancel::reader() {
+        Some(v) if !v.superuser && v.user != of => String::new(),
+        _ => error,
+    }
+}
+
 /// One row per statement shape, the most expensive in total first.
 #[cfg(feature = "query_stats")]
 fn query_stats(database: &str) -> Result<Vec<Row>, String> {
@@ -5291,7 +5470,7 @@ fn query_stats(database: &str) -> Result<Vec<Row>, String> {
                 Cell::Text(agg.query),
                 Cell::Text(agg.database),
                 Cell::Text(agg.last_sqlstate),
-                Cell::Text(agg.last_error),
+                Cell::Text(error_shown(agg.last_error, &agg.last_error_of)),
             ])
         })
         .collect())
@@ -5407,12 +5586,31 @@ mod tests {
                 assert!(!may_see("shop", "other", Some("alice")), "another database's");
                 assert!(may_see("shop", "shop", None), "a statement with no role recorded, in its own database");
                 assert!(!may_see("shop", "other", None));
+                assert_eq!(error_shown("no".into(), "alice"), "no");
+                assert_eq!(error_shown("no".into(), "bob"), "", "another role's error");
             })
             .await;
         let root = Viewer { user: "root".into(), superuser: true };
         VIEWER
             .scope(root, async {
                 assert!(may_see("shop", "other", Some("bob")), "a superuser sees every one");
+                assert_eq!(error_shown("no".into(), "bob"), "no");
+            })
+            .await;
+        // After a `SET ROLE`, as the role it names.
+        let root = Viewer { user: "root".into(), superuser: true };
+        VIEWER
+            .scope(root, async {
+                use crate::core::cancel::{other_reader, reading_as};
+                assert!(other_reader("root", true).is_none());
+                let bob = other_reader("bob", false);
+                reading_as(bob, async {
+                    assert!(may_see("shop", "shop", Some("bob")));
+                    assert!(!may_see("shop", "shop", Some("root")) && !may_see("shop", "other", Some("bob")));
+                    assert!(other_reader("bob", false).is_none() && other_reader("root", true).is_some());
+                })
+                .await;
+                assert!(may_see("shop", "other", Some("bob")));
             })
             .await;
         assert!(may_see("shop", "shop", Some("bob")));
@@ -5714,6 +5912,74 @@ mod tests {
             "a single-directory database grew per-location rows: {:?}",
             metrics
         );
+    }
+
+    #[test]
+    fn an_index_names_its_columns_and_nothing_else() {
+        for (keys, column) in [
+            ("a, f", "f"),
+            ("lower(b)", "b"),
+            ("(c->>'k')", "c"),
+            ("to_tsvector('english'::regconfig, COALESCE(d, ''::text))", "d"),
+            ("\"Mixed \"\"q\"\"\" DESC", "Mixed \"q\""),
+            ("v vector_l2_ops", "v"),
+        ] {
+            assert!(names_column(keys, column), "{keys}: {column}");
+        }
+        for (keys, column) in [("lower(b)", "lower"), ("(c->>'k')", "k"), ("COALESCE(d, ''::text)", "text"), ("created_at", "created"), ("\"A\"", "a")] {
+            assert!(!names_column(keys, column), "{keys}: {column}");
+        }
+    }
+
+    /// `is_indexed` said whether the scan filters are built for a column, so
+    /// it was true for every column of every table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn show_columns_says_which_columns_an_index_has() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(Database::new(dir.path().to_str().expect("a UTF-8 path")).await);
+        for sql in [
+            "CREATE TABLE ixc (id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c BIGINT UNIQUE, d BIGINT)",
+            "CREATE INDEX ixc_a ON ixc (a)",
+        ] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).expect("a statement");
+            let out = crate::core::rql::executor::execute(purpose, database.clone()).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out));
+        }
+        let statement = Introspect::Columns("ixc".to_string());
+        let fields = result_fields(&statement).expect("columns");
+        let at = |name: &str| fields.iter().position(|(n, _)| n == name).expect("a column of the answer");
+        let rows = columns(&database, "ixc").await.expect("show columns");
+        let flag = |row: &Row, name: &str| row.columns[at(name)].data.into_slice()[0] != 0;
+        let indexed: Vec<bool> = rows.iter().map(|r| flag(r, "is_indexed")).collect();
+        assert_eq!(indexed, [true, true, false, true, false]);
+        assert_eq!(fields.len(), rows[0].columns.len());
+        assert!(rows.iter().all(|r| flag(r, "filter_indexed")), "the scan filters are on by default");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_statistics_count_open_transactions() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(Database::new(dir.path().to_str().expect("a UTF-8 path")).await);
+        let transactions = &database.transactions;
+        assert_eq!(transactions.open_count(), 0);
+        let block = transactions.begin();
+        let other = transactions.begin();
+        // A savepoint is part of its transaction, not one of its own.
+        transactions.begin_savepoint(block);
+        assert_eq!(transactions.open_count(), 2);
+        let reported = metrics(&database).await;
+        for name in ["open_transactions", "oldest_transaction_seconds"] {
+            assert!(reported.contains(&name.to_string()), "`{name}` went missing");
+        }
+        transactions.commit(other);
+        transactions.commit(block);
+        assert_eq!(transactions.open_count(), 0);
     }
 
     /// What a customer of a shared server is told: its database's figures,

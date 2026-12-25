@@ -150,7 +150,7 @@ impl PgOp {
                     | DbType::TSRANGE
                     | DbType::TSTZRANGE
                     | DbType::DATERANGE
-            ),
+            ) || (matches!(self, PgOp::Overlaps) && matches!(db_type, DbType::INET | DbType::CIDR)),
         }
     }
 }
@@ -193,6 +193,10 @@ pub fn evaluate(
         PgOp::NetContainedByOrEq => inet_relation(left, right, false, true),
         PgOp::NetContains => inet_relation(right, left, false, false),
         PgOp::NetContainsOrEq => inet_relation(right, left, false, true),
+        // Two networks have an address in common when one holds the other.
+        PgOp::Overlaps if matches!(left_type, DbType::INET | DbType::CIDR) => {
+            Some(inet_relation(left, right, false, true)? || inet_relation(right, left, false, true)?)
+        }
         PgOp::TextMatch => Some(text_match(left, right)),
         PgOp::KeyExists | PgOp::KeyExistsAny | PgOp::KeyExistsAll => {
             let _ = (left_type, right_type);
@@ -328,6 +332,14 @@ fn structural(
                 if op != PgOp::Contains {
                     return None;
                 }
+                // A number that says its own scale may have more places than a
+                // key keeps.
+                if element == DbType::DECIMAL
+                    && *right_type == DbType::DECIMAL
+                    && crate::core::value_codec::is_numeric_cell_with_scale(right)
+                {
+                    return pg_types::numrange_contains_cell(left, right);
+                }
                 // A `tsrange`'s element is a `timestamp`, whose text drops an
                 // offset.
                 let as_text = if *t == DbType::TSRANGE { DbType::TIMESTAMP } else { element.clone() };
@@ -447,7 +459,8 @@ fn element_key_of(element: &DbType, as_text: &DbType, actual: &DbType, bytes: &[
             if !matches!(actual, DbType::DATETIME) {
                 return None;
             }
-            raw - crate::core::value_codec::PG_EPOCH_OFFSET_US as i128
+            // (An infinity is the end of the range on both.)
+            i64::try_from(raw).map_or(raw, |us| i128::from(crate::core::value_codec::timestamp_wire_us(us)))
         }
         DbType::DATE => {
             if !matches!(actual, DbType::DATE) {

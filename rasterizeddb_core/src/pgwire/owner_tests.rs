@@ -20,6 +20,9 @@ pub(super) struct Session {
 
 pub(super) fn session(db: &Arc<Database>) -> Session {
     let catalog = DatabaseCatalog::single(db.clone());
+    // Its superuser administers the server, as of a catalogue that was
+    // opened: refused otherwise once another test has opened one.
+    crate::core::policy_hooks::set_operator_database(&db.name);
     let auth = AuthConfig {
         method: crate::auth::AuthMethod::Trust,
         ..AuthConfig::default()
@@ -50,6 +53,8 @@ pub(super) fn session(db: &Arc<Database>) -> Session {
 /// someone to read it.
 pub(super) async fn send(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
     let Session { state, server, client } = s;
+    // Its `now()`, as the message loop stamps each statement.
+    state.message_us = crate::core::statement_clock::wall_us();
     let run = async {
         Box::pin(execute_recorded(db, state, server, sql, &[], false, None))
             .await

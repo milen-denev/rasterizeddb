@@ -73,10 +73,44 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
             out.push_str(&bare);
             continue;
         }
-        let masked = mask_operators(piece);
-        let toks = lex(masked.as_deref().unwrap_or(piece))?;
+        // A term that reads no such column is as it was: the lexer below has
+        // no word for an `ARRAY[…]`.
+        if !names_ci(piece, columns) {
+            out.push_str(constants_alone(piece).as_deref().unwrap_or(piece));
+            continue;
+        }
+        if is_the_evaluators(piece) {
+            out.push_str(piece);
+            continue;
+        }
+        let whole = piece;
+        let quantified = quantified_comparisons(piece, columns);
+        let piece = quantified.as_deref().unwrap_or(piece);
+        let bracketed = cast_conditions(piece);
+        let read = bracketed.as_deref().unwrap_or(piece);
+        let masked = mask_operators(read);
         let touched = Cell::new(false);
-        let rendered = condition(&toks, columns, &touched)?.join(" ");
+        let toks = match lex(masked.as_deref().unwrap_or(read)) {
+            // `array[name] = array['BOB']`: the lexer has no word for it, and
+            // the evaluator compares the elements by their keys.
+            Err(_) if builds_an_array(whole) => {
+                out.push_str(&as_the_evaluators(whole.trim()));
+                continue;
+            }
+            read => read,
+        };
+        let rendered = toks.and_then(|toks| condition(&toks, columns, &touched));
+        let rendered = match rendered {
+            Ok(rendered) => rendered.join(" "),
+            // One operand by its bytes decides for all of a comparison, which
+            // the evaluator follows where this has no form for it
+            // (`rql::collated`): a pattern, an array of several.
+            Err(e) if !e.contains(ONE_BOUND) && by_the_bytes_within(whole) => {
+                out.push_str(&as_the_evaluators(whole.trim()));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if !touched.get() {
             out.push_str(piece);
         } else if masked.is_some() {
@@ -86,6 +120,351 @@ pub(crate) fn rewrite_with(clause: &str, columns: &dyn Columns) -> Result<String
         }
     }
     Ok(out)
+}
+
+/// `piece`, which reads no such column, with each `'x' COLLATE "C"`
+/// (`(CASE WHEN TRUE THEN 'x' END)`) as the literal, which an index is
+/// searched by; `None` when it has none.
+fn constants_alone(piece: &str) -> Option<String> {
+    const WRITTEN: &str = "(CASE WHEN TRUE THEN '";
+    if !piece.contains(WRITTEN) || crate::core::sql_scan::contains_ignore_ascii_case(piece, b"select") {
+        return None;
+    }
+    let bytes = piece.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        // (Not the parentheses of a call or an `IN`.)
+        let alone = bytes[i..].starts_with(WRITTEN.as_bytes())
+            && !piece[..i].trim_end().bytes().last().is_some_and(crate::core::sql_scan::is_identifier_byte);
+        let literal = i + WRITTEN.len() - 1;
+        if alone
+            && let Some(end) = crate::core::sql_scan::skip_quoted(bytes, literal)
+            && let Some(rest) = piece.get(end..).and_then(|r| r.trim_start().strip_prefix("END)"))
+        {
+            out.push_str(&piece[copied..i]);
+            out.push_str(&piece[literal..end]);
+            copied = piece.len() - rest.len();
+            i = copied;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&piece[copied..]);
+    Some(out)
+}
+
+/// What a `BETWEEN` with one bound by the bytes is refused with: its two
+/// comparisons differ, and the evaluator makes them alike.
+const ONE_BOUND: &str = "BETWEEN with COLLATE \"C\" on one of its bounds";
+
+/// The condition `piece` as a `CASE`, which the evaluator reads whole.
+fn as_the_evaluators(piece: &str) -> String {
+    format!("CASE WHEN ({piece}) THEN TRUE WHEN NOT ({piece}) THEN FALSE END = TRUE")
+}
+
+/// Whether `piece` has an `ARRAY[…]` in it and no subquery, which is none of
+/// the evaluator's forms.
+fn builds_an_array(piece: &str) -> bool {
+    let bytes = piece.as_bytes();
+    let (mut builds, mut i) = (false, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        let end = name_end(bytes, i);
+        if end == i {
+            i += 1;
+            continue;
+        }
+        let word = &piece[i..end];
+        if word.eq_ignore_ascii_case("SELECT") {
+            return false;
+        }
+        builds |= word.eq_ignore_ascii_case("ARRAY") && piece[end..].trim_start().starts_with('[');
+        i = end;
+    }
+    builds
+}
+
+/// Whether `piece` was written by [`as_the_evaluators`]: a clause may be
+/// rewritten twice.
+fn is_the_evaluators(piece: &str) -> bool {
+    let piece = piece.trim();
+    let open = "CASE WHEN ".len();
+    piece.starts_with("CASE WHEN (")
+        && matching_close(piece.as_bytes(), open).is_some_and(|close| piece == as_the_evaluators(&piece[open + 1..close]))
+}
+
+/// Whether `piece` has a `(CASE WHEN TRUE THEN x END)` in it, `x COLLATE
+/// "C"`, and is not a comparison of two values, which [`comparison`] writes
+/// itself. A subquery is none of the evaluator's forms.
+fn by_the_bytes_within(piece: &str) -> bool {
+    let words = |text: &str, wanted: &[&str]| {
+        let mut words = text.split_ascii_whitespace();
+        wanted.iter().all(|w| words.next().is_some_and(|x| x.eq_ignore_ascii_case(w)))
+    };
+    let bytes = piece.as_bytes();
+    let (mut marked, mut i) = (false, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        let end = name_end(bytes, i);
+        if end == i {
+            i += 1;
+            continue;
+        }
+        if piece[i..end].eq_ignore_ascii_case("SELECT") {
+            return false;
+        }
+        marked |= piece[i..end].eq_ignore_ascii_case("CASE") && words(&piece[i..], &["CASE", "WHEN", "TRUE", "THEN"]);
+        i = end;
+    }
+    if !marked {
+        return false;
+    }
+    let one = |side: &[Tok]| side.len() == 1 || is_by_the_bytes(side);
+    !lex(piece).is_ok_and(|toks| {
+        operator(&toks).is_some_and(|(start, end, op)| {
+            !matches!(op.as_str(), "~" | "in" | "between" | "like" | "ilike" | "similar") && one(&toks[..start]) && one(&toks[end..])
+        })
+    })
+}
+
+/// Where the name that begins at `at` ends, its qualifier and quotes with it.
+fn name_end(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end < bytes.len() {
+        if bytes[end] == b'"' {
+            end = crate::core::sql_scan::quoted_end(bytes, end, b'"').max(end + 1);
+        } else if bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.' | b'$') || bytes[end] >= 0x80 {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    end.min(bytes.len())
+}
+
+/// Whether a name in `piece` may be a column with a nondeterministic
+/// collation, a name with blanks around its point included.
+fn names_ci(piece: &str, columns: &dyn Columns) -> bool {
+    let bytes = piece.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        let end = name_end(bytes, i);
+        if end == i {
+            i += 1;
+            continue;
+        }
+        let word = &piece[i..end];
+        if word.starts_with('.') || word.ends_with('.') || columns.ci(word).is_some() {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
+/// `piece` with each `column op ANY (array)` (`SOME`, `ALL`) over a column
+/// with a nondeterministic collation written so that the rest of this pass
+/// reads it; `None` when it has none. A list written out is an `IN`, or a
+/// comparison for each element. Any other array is the evaluator's
+/// (`rql::collated`): the comparison becomes a `CASE`, which it reads whole.
+fn quantified_comparisons(piece: &str, columns: &dyn Columns) -> Option<String> {
+    if !["any", "some", "all"].iter().any(|k| crate::core::sql_scan::contains_ignore_ascii_case(piece, k.as_bytes())) {
+        return None;
+    }
+    let bytes = piece.as_bytes();
+    let mut out = String::new();
+    // The last name read, and the word before it, `None` after anything else
+    // than a parenthesis.
+    let mut name: Option<(usize, usize)> = None;
+    let mut before = true;
+    let (mut copied, mut i, mut cases) = (0usize, 0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            (name, before) = (None, false);
+            continue;
+        }
+        let end = name_end(bytes, i);
+        if end > i {
+            let word = &piece[i..end];
+            if word.eq_ignore_ascii_case("CASE") {
+                cases += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                cases = cases.saturating_sub(1);
+            }
+            let joins = ["AND", "OR", "NOT", "WHERE", "ON"].iter().any(|k| word.eq_ignore_ascii_case(k));
+            // What a `CASE` compares is the evaluator's as it is.
+            name = (before && !joins && cases == 0).then_some((i, end));
+            before = joins;
+            i = end;
+            continue;
+        }
+        let op = ["<>", "!=", "<=", ">=", "=", "<", ">"].into_iter().find(|op| piece[i..].starts_with(op));
+        if let (Some(op), Some((from, to))) = (op, name)
+            && let Some((written, close)) = quantified(&piece[from..to], op, piece, i + op.len(), columns)
+        {
+            out.push_str(&piece[copied..from]);
+            out.push_str(&written);
+            copied = close + 1;
+            i = close + 1;
+            (name, before) = (None, false);
+            continue;
+        }
+        name = None;
+        before = bytes[i] == b'(';
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&piece[copied..]);
+    Some(out)
+}
+
+/// `column op ANY (…)`, whose quantifier begins past the blanks at `at` of
+/// `piece`, as [`quantified_comparisons`] writes it, and where its closing
+/// parenthesis is.
+fn quantified(column: &str, op: &str, piece: &str, at: usize, columns: &dyn Columns) -> Option<(String, usize)> {
+    let (_, strength) = columns.ci(column)?;
+    if strength.orders_only() {
+        return None;
+    }
+    let bytes = piece.as_bytes();
+    let at = at + piece[at..].len() - piece[at..].trim_start().len();
+    let word_end = name_end(bytes, at);
+    let word = &piece[at..word_end];
+    let all = word.eq_ignore_ascii_case("ALL");
+    if !(all || word.eq_ignore_ascii_case("ANY") || word.eq_ignore_ascii_case("SOME")) {
+        return None;
+    }
+    let open = word_end + piece[word_end..].len() - piece[word_end..].trim_start().len();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_close(bytes, open)?;
+    let inner = piece[open + 1..close].trim();
+    let starts = |w: &str| {
+        let end = name_end(inner.as_bytes(), 0);
+        inner[..end].eq_ignore_ascii_case(w)
+    };
+    if inner.is_empty() || inner.starts_with('(') || starts("SELECT") || starts("WITH") || starts("VALUES") {
+        return None;
+    }
+    let written = match listed(inner) {
+        // Of no elements: decided whatever the column holds, NULL too.
+        Some(items) if items.is_empty() => if all { "1 = 1" } else { "1 = 0" }.to_string(),
+        Some(items) if (op == "=" && !all) || (matches!(op, "<>" | "!=") && all) => {
+            format!("{column} {}IN ({})", if all { "NOT " } else { "" }, items.join(", "))
+        }
+        Some(items) => {
+            let each: Vec<String> = items.iter().map(|item| format!("{column} {op} {item}")).collect();
+            format!("({})", each.join(if all { " AND " } else { " OR " }))
+        }
+        None => {
+            let whole = format!("{column} {op} {word} ({inner})");
+            format!("CASE WHEN ({whole}) THEN TRUE WHEN NOT ({whole}) THEN FALSE END = TRUE")
+        }
+    };
+    Some((written, close))
+}
+
+/// The elements of an array written out, `ARRAY['a', $1]` or `'{a,b}'`, a
+/// cast to an array of text after it included. `None` for any other array.
+fn listed(inner: &str) -> Option<Vec<String>> {
+    let texts = |rest: &str| {
+        let rest = rest.trim();
+        rest.is_empty()
+            || rest.strip_prefix("::").and_then(|t| t.trim().strip_suffix("[]")).is_some_and(|t| {
+                ["text", "varchar", "character varying"].iter().any(|name| t.trim().eq_ignore_ascii_case(name))
+            })
+    };
+    let items = if inner.starts_with('\'') {
+        let end = crate::core::sql_scan::skip_quoted(inner.as_bytes(), 0)?;
+        if !texts(inner.get(end..)?) {
+            return None;
+        }
+        super::predicate_rewrite::pg_array_elements(&inner[..end])?
+    } else {
+        let end = name_end(inner.as_bytes(), 0);
+        let list = inner[end..].trim_start();
+        let last = list.rfind(']')?;
+        // (`[]` of a cast is not the list's end.)
+        let last = if list[..last].ends_with('[') { list[..last].rfind(']')? } else { last };
+        if !inner[..end].eq_ignore_ascii_case("ARRAY") || !list.starts_with('[') || !texts(&list[last + 1..]) {
+            return None;
+        }
+        let body = &list[1..last];
+        let items: Vec<String> = crate::core::sql_scan::split_top_level(body, b',').into_iter().map(str::to_string).collect();
+        // An array of arrays, or a slice among them.
+        if items.iter().any(|item| item.contains('[') && !item.starts_with('\'')) {
+            return None;
+        }
+        items
+    };
+    Some(items)
+}
+
+/// `piece` with each condition a cast is made of, `(a = 'x')::int`, as the
+/// `CASE` it means; `None` when it has none. The lexer drops a cast's
+/// parentheses, and the comparison inside was read as one with `'x'::int`.
+fn cast_conditions(piece: &str) -> Option<String> {
+    use crate::core::rql::expr::{is_predicate, joins_conditions};
+    if !piece.contains(')') || !piece.contains("::") {
+        return None;
+    }
+    let bytes = piece.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        // Not a call's parentheses.
+        let groups = bytes[i] == b'('
+            && !piece[..i].trim_end().as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'));
+        if groups
+            && let Some(close) = matching_close(bytes, i)
+            && piece[close + 1..].trim_start().starts_with("::")
+        {
+            let inner = piece[i + 1..close].trim();
+            if is_predicate(inner) || joins_conditions(inner) {
+                out.push_str(&piece[copied..i]);
+                out.push_str(&format!("CASE WHEN {inner} THEN TRUE WHEN NOT ({inner}) THEN FALSE END"));
+                copied = close + 1;
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&piece[copied..]);
+    Some(out)
 }
 
 /// `term` with each `COLLATE "C"` (or `POSIX`, `ucs_basic`) taken out, when
@@ -549,6 +928,9 @@ pub(crate) trait Columns {
     /// reads instead, and the collation; `None` when it is no column with a
     /// nondeterministic one.
     fn ci(&self, raw: &str) -> Option<(String, Strength)>;
+
+    /// Whether the columns `a` and `b` are of one relation.
+    fn of_one_relation(&self, a: &str, b: &str) -> bool;
 }
 
 impl Columns for SmallVec<[SchemaField; 20]> {
@@ -561,6 +943,10 @@ impl Columns for SmallVec<[SchemaField; 20]> {
             _ => "",
         };
         Some((format!("{qualifier}{}", collation::ident(&companion.name)), strength))
+    }
+
+    fn of_one_relation(&self, a: &str, b: &str) -> bool {
+        resolve_column(a, self).is_some() && resolve_column(b, self).is_some()
     }
 }
 
@@ -586,6 +972,20 @@ impl Columns for Relations<'_> {
         let (companion, strength) = collation::companion(&field.name, fields)?;
         Some((format!("{}.{}", collation::ident(label), collation::ident(&companion.name)), strength))
     }
+
+    fn of_one_relation(&self, a: &str, b: &str) -> bool {
+        let of = |raw: &str| {
+            let (qualifier, column) = match raw.rsplit_once('.') {
+                Some((q, c)) => (Some(q.trim_matches('"')), c.trim_matches('"')),
+                None => (None, raw.trim_matches('"')),
+            };
+            self.0.iter().position(|(label, fields)| {
+                qualifier.is_none_or(|q| q.eq_ignore_ascii_case(label))
+                    && fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))
+            })
+        };
+        of(a).is_some_and(|at| of(b) == Some(at))
+    }
 }
 
 /// A column operand: the companion it reads instead, and the collation.
@@ -594,14 +994,25 @@ fn ci_column(toks: &[Tok], schema: &dyn Columns) -> Option<(String, Strength)> {
     schema.ci(raw)
 }
 
+/// How a token changes the depth: a parenthesis, or a `CASE … END`, whose
+/// conditions are the evaluator's (`rql::collated`).
+fn nests(t: &Tok) -> i32 {
+    match t {
+        Tok::LPar => 1,
+        Tok::RPar => -1,
+        t if t.is_keyword("case") => 1,
+        t if t.is_keyword("end") => -1,
+        _ => 0,
+    }
+}
+
 fn depth_split<'a>(toks: &'a [Tok], at_word: &dyn Fn(&Tok, &[Tok], usize) -> bool) -> Vec<(usize, usize)> {
     // (start, end) of each piece between separators at depth 0.
     let mut pieces = Vec::new();
     let (mut depth, mut start) = (0i32, 0usize);
     for (i, t) in toks.iter().enumerate() {
         match t {
-            Tok::LPar => depth += 1,
-            Tok::RPar => depth -= 1,
+            t if nests(t) != 0 => depth += nests(t),
             _ if depth == 0 && at_word(t, toks, i) => {
                 pieces.push((start, i));
                 start = i + 1;
@@ -623,8 +1034,7 @@ fn condition(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Result
         let mut pending = false;
         for (i, t) in toks.iter().enumerate() {
             match t {
-                Tok::LPar => depth += 1,
-                Tok::RPar => depth -= 1,
+                t if nests(t) != 0 => depth += nests(t),
                 _ if depth == 0 && t.is_keyword("between") => pending = true,
                 _ if depth == 0 && pending && t.is_keyword("and") => {
                     between_open[i] = true;
@@ -705,8 +1115,7 @@ fn operator(toks: &[Tok]) -> Option<(usize, usize, String)> {
     let mut depth = 0i32;
     for (i, t) in toks.iter().enumerate() {
         match t {
-            Tok::LPar => depth += 1,
-            Tok::RPar => depth -= 1,
+            t if nests(t) != 0 => depth += nests(t),
             _ if depth != 0 => {}
             Tok::Sym(s) if matches!(s.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => {
                 return Some((i, i + 1, s.clone()));
@@ -765,12 +1174,170 @@ fn folded(toks: &[Tok], strength: Strength) -> Vec<String> {
     out
 }
 
+/// `toks` without the parentheses around the whole of it.
+fn unwrapped(mut toks: &[Tok]) -> &[Tok] {
+    while matches!(toks.first(), Some(Tok::LPar)) && closing(toks, 0) == Some(toks.len() - 1) {
+        toks = &toks[1..toks.len() - 1];
+    }
+    toks
+}
+
+/// Whether `toks` is one `CASE … END`.
+fn is_case(toks: &[Tok]) -> bool {
+    let toks = unwrapped(toks);
+    if !toks.first().is_some_and(|t| t.is_keyword("case")) {
+        return false;
+    }
+    let mut depth = 0i32;
+    toks.iter().position(|t| {
+        depth += nests(t);
+        depth == 0
+    }) == Some(toks.len() - 1)
+}
+
+/// Whether a value that the `CASE … END` in `toks` gives reads a
+/// nondeterministic column. One read in its conditions alone gives the
+/// answer no collation: `CASE WHEN a = 'x' THEN 1 ELSE 0 END = 1`.
+fn case_gives_ci(toks: &[Tok], schema: &dyn Columns) -> bool {
+    let toks = unwrapped(toks);
+    if toks.len() < 2 {
+        return false;
+    }
+    let inner = &toks[1..toks.len() - 1];
+    let part = |t: &Tok| ["when", "then", "else"].iter().any(|k| t.is_keyword(k));
+    depth_split(inner, &|t, _, _| part(t))
+        .into_iter()
+        .any(|(a, b)| a > 0 && !inner[a - 1].is_keyword("when") && reads_ci(&inner[a..b], schema))
+}
+
+/// `CASE WHEN TRUE THEN x END`: `x` by its bytes, as an explicit `COLLATE
+/// "C"` is written.
+fn is_by_the_bytes(toks: &[Tok]) -> bool {
+    let toks = unwrapped(toks);
+    is_case(toks)
+        && toks.len() > 5
+        && toks[1].is_keyword("when")
+        && toks[2].is_keyword("true")
+        && toks[3].is_keyword("then")
+        && depth_split(&toks[4..toks.len() - 1], &|t, _, _| t.is_keyword("else") || t.is_keyword("when")).len() == 1
+}
+
+/// Whether `toks` is text under an explicit `COLLATE "C"`: such a `CASE`, or
+/// text made from one (`c COLLATE "C" || 'x'`), which PostgreSQL gives the
+/// same collation.
+fn explicitly_bytes(toks: &[Tok]) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
+    let mut toks = unwrapped(toks);
+    if let Some((Tok::Sym(cast), before)) = toks.split_last()
+        && cast.starts_with("::")
+    {
+        toks = unwrapped(before);
+    }
+    if !toks.iter().any(|t| t.is_keyword("case")) {
+        return Ok(false);
+    }
+    if is_by_the_bytes(toks) {
+        return Ok(true);
+    }
+    let mut inner = toks;
+    let mut pieces = depth_split(toks, &|t, _, _| t.is_keyword(CONCAT));
+    if pieces.len() == 1 {
+        let call = matches!(toks, [Tok::Word(name), Tok::LPar, ..] if TEXT_CALLS.iter().any(|c| name.eq_ignore_ascii_case(c)))
+            && closing(toks, 1) == Some(toks.len() - 1);
+        if !call {
+            return Ok(false);
+        }
+        inner = &toks[2..toks.len() - 1];
+        pieces = depth_split(inner, &|t, _, _| matches!(t, Tok::Comma));
+    }
+    for (start, end) in pieces {
+        if explicitly_bytes(&inner[start..end])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The same of what a column is compared with: an `IN` list with one such
+/// item is all compared so. `Err` for a `BETWEEN` with one such bound, whose
+/// two comparisons differ.
+fn compared_with_bytes(right: &[Tok], op: &str) -> Result<bool, String> {
+    if !right.iter().any(|t| t.is_keyword("case")) {
+        return Ok(false);
+    }
+    match op {
+        "in" => {
+            let Some(close) = matches!(right.first(), Some(Tok::LPar)).then(|| closing(right, 0)).flatten() else {
+                return explicitly_bytes(right);
+            };
+            for (start, end) in depth_split(&right[1..close], &|t, _, _| matches!(t, Tok::Comma)) {
+                if explicitly_bytes(&right[1..close][start..end])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "between" => {
+            let start = usize::from(right.first().is_some_and(|t| t.is_keyword("symmetric")));
+            let body = &right[start..];
+            let mut said = Vec::new();
+            for (from, to) in depth_split(body, &|t, _, _| t.is_keyword("and")) {
+                said.push(explicitly_bytes(&body[from..to])?);
+            }
+            match (said.contains(&true), said.contains(&false)) {
+                (true, true) => Err("BETWEEN with COLLATE \"C\" on one of its bounds, over a column with a \
+                                     case-insensitive collation, is not supported yet"
+                    .to_string()),
+                (all, _) => Ok(all),
+            }
+        }
+        // (The pattern alone: its `ESCAPE` is no part of the text.)
+        "like" | "ilike" | "similar" => {
+            let pattern = depth_split(right, &|t, _, _| t.is_keyword("escape")).first().map_or(right.len(), |p| p.1);
+            explicitly_bytes(&right[..pattern])
+        }
+        _ => explicitly_bytes(right),
+    }
+}
+
+/// A side that is `'x' COLLATE "C"` as the literal alone (with its `ESCAPE`),
+/// for a comparison whose other side says it is by the bytes.
+fn literal_alone(side: &[Tok]) -> Option<Vec<String>> {
+    let end = side.iter().position(|t| t.is_keyword("escape")).unwrap_or(side.len());
+    if !is_by_the_bytes(&side[..end]) {
+        return None;
+    }
+    let [_, _, _, _, Tok::Str(text), _] = unwrapped(&side[..end]) else { return None };
+    let mut out = vec![text.clone()];
+    out.extend(render(&side[end..]));
+    Some(out)
+}
+
+/// Whether `toks` ends in a cast to a text type, `a::text`, which the lexer
+/// gives as one symbol.
+fn casts_to_text(toks: &[Tok]) -> bool {
+    let Some(Tok::Sym(cast)) = unwrapped(toks).last() else { return false };
+    cast.strip_prefix("::")
+        .is_some_and(|name| ["text", "varchar", "char", "bpchar"].iter().any(|t| name.eq_ignore_ascii_case(t)))
+}
+
+/// The comparison `toks` as a `CASE`, which the evaluator reads whole.
+fn evaluated(toks: &[Tok]) -> Vec<String> {
+    let written = render(toks);
+    let mut out = vec!["CASE WHEN (".to_string()];
+    out.extend(written.iter().cloned());
+    out.push(") THEN TRUE WHEN NOT (".to_string());
+    out.extend(written);
+    out.push(") THEN FALSE END = TRUE".to_string());
+    out
+}
+
 /// One comparison, on keys when an operand is a nondeterministic column.
 fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Result<Vec<String>, String> {
     // A regular expression over such a column, as `lower_regex_operators`
     // spelled it.
     for (i, t) in toks.iter().enumerate() {
-        if t.is_keyword("regexp_like")
+        if (t.is_keyword("regexp_like") || t.is_keyword(crate::core::rql::check::REGEXP_OPERATOR))
             && matches!(toks.get(i + 1), Some(Tok::LPar))
             && let Some(close) = closing(toks, i + 1)
             && reads_ci(&toks[i + 2..close], schema)
@@ -783,9 +1350,32 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
     };
     let (left, right) = (&toks[..op_start], &toks[op_end..]);
     let (l, r) = (ci_column(left, schema), ci_column(right, schema));
+    // An explicit `COLLATE "C"` on either side outranks a column's own.
+    let by_the_bytes = explicitly_bytes(left)? || compared_with_bytes(right, &op)?;
     if l.is_none() && r.is_none() {
         if (op == "~" || op == "similar") && (reads_ci(left, schema) || reads_ci(right, schema)) {
             return Err(regex_refused());
+        }
+        if by_the_bytes {
+            let (a, b) = (literal_alone(left), literal_alone(right));
+            if a.is_none() && b.is_none() {
+                return Ok(render(toks));
+            }
+            touched.set(true);
+            // Text made from such a column says so itself now.
+            let side = |literal: Option<Vec<String>>, side: &[Tok]| -> Result<Vec<String>, String> {
+                Ok(match literal {
+                    Some(literal) => literal,
+                    None if reads_ci(side, schema) && !explicitly_bytes(side)? => {
+                        vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))]
+                    }
+                    None => render(side),
+                })
+            };
+            let mut out = side(a, left)?;
+            out.extend(render(&toks[op_start..op_end]));
+            out.extend(side(b, right)?);
+            return Ok(out);
         }
         // Text made from such a column is text under the column's
         // collation (`name || '!' = 'BOB!'` and `COALESCE(name, '') LIKE
@@ -797,12 +1387,50 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         };
         if let Some(strength) = strength {
             touched.set(true);
+            // `coalesce(name, '') = code`: a call beside a bare column of its
+            // row is the evaluator's, as below.
+            let beside = |side: &[Tok], other: &[Tok]| {
+                let [Tok::Word(own)] = unwrapped(side) else { return false };
+                other.iter().any(|t| matches!(t, Tok::Word(w) if schema.of_one_relation(own, w)))
+            };
+            if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") && (beside(left, right) || beside(right, left)) {
+                return Ok(evaluated(toks));
+            }
             let mut out = folded(left, strength);
             out.extend(render(&toks[op_start..op_end]));
             out.extend(other_side(right, &op, strength)?);
             return Ok(out);
         }
+        // Text under the column's collation in a form this does not follow,
+        // a `CASE` or a cast to text: the whole comparison is the
+        // evaluator's, which does (`rql::collated`).
+        // (Not a `CASE` of truth values, `… END = TRUE`: it has no collation.)
+        let truth = matches!(right, [t] if t.is_keyword("true") || t.is_keyword("false"));
+        let followed = |side: &[Tok]| {
+            let gives = (is_case(side) && case_gives_ci(side, schema)) || (casts_to_text(side) && reads_ci(side, schema));
+            !truth && gives && !is_by_the_bytes(side)
+        };
+        if followed(left) || followed(right) {
+            touched.set(true);
+            return Ok(evaluated(toks));
+        }
         return Ok(render(toks));
+    }
+    // An explicit `COLLATE "C"` on the other side: the column's bytes, in a
+    // form no pass moves onto its key.
+    if by_the_bytes {
+        let bytes = |side: &[Tok], ci: bool| {
+            if ci {
+                vec![format!("(CASE WHEN TRUE THEN {} END)", render(side).join(" "))]
+            } else {
+                literal_alone(side).unwrap_or_else(|| render(side))
+            }
+        };
+        touched.set(true);
+        let mut out = bytes(left, l.is_some());
+        out.extend(render(&toks[op_start..op_end]));
+        out.extend(bytes(right, r.is_some()));
+        return Ok(out);
     }
     // A `uuid` in SQL Server's order changes only what orders it: its
     // equality, IN, DISTINCT FROM stay on the column (and its index).
@@ -817,6 +1445,20 @@ fn comparison(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Resul
         // matches without case (or accents) as the collation does (T-SQL's
         // bracket LIKE, `SIMILAR TO` here). Any other form is refused.
         return Err(regex_refused());
+    }
+    // Compared with a column of its own row that has no key (`name = code`,
+    // `name IN (code, 'x')`): no scan reads that, and the evaluator does.
+    if !orders_only && l.is_some() != r.is_some() {
+        let (column, other) = if l.is_some() { (left, right) } else { (right, left) };
+        let selects = matches!(other, [Tok::LPar, first, ..] if first.is_keyword("select") || first.is_keyword("with"));
+        let beside = |t: &Tok| {
+            matches!((unwrapped(column), t), ([Tok::Word(own)], Tok::Word(w)) if schema.of_one_relation(own, w))
+        };
+        let listed = matches!(op.as_str(), "in" | "between");
+        if !selects && (listed || unwrapped(other).len() == 1) && other.iter().any(beside) {
+            touched.set(true);
+            return Ok(evaluated(toks));
+        }
     }
     touched.set(true);
     let mut out = Vec::new();
@@ -884,6 +1526,11 @@ fn other_side(right: &[Tok], op: &str, strength: Strength) -> Result<Vec<String>
                     Some(at) if at > 0 => &item[..at],
                     _ => item,
                 };
+                // Its column is by its bytes, and this one by its key:
+                // neither was given for the comparison, and neither wins.
+                if explicitly_bytes(item)? {
+                    return Err("could not determine which collation to use for string hashing".to_string());
+                }
                 let mut out = vec!["(".to_string()];
                 out.extend(render(&inner[..start]));
                 out.extend(folded(item, strength));
@@ -995,6 +1642,56 @@ mod tests {
         assert_eq!(r("name = upper(code)"), "__ci_name = __rdb_ci_key( upper ( code ) )");
         assert_eq!(r("name IS NOT DISTINCT FROM 'X'"), "__ci_name IS NOT DISTINCT FROM 'x'");
         assert_eq!(r("name IS NULL"), "name IS NULL");
+        // With a column of its own row that has no key.
+        for piece in ["coalesce ( name , 'x' ) = code", "name = code", "t.code LIKE t.name", "name IN ( code , 'x' )"] {
+            let whole = format!("CASE WHEN ( {piece} ) THEN TRUE WHEN NOT ( {piece} ) THEN FALSE END = TRUE");
+            assert_eq!(r(piece), whole);
+            assert_eq!(r(&whole), whole);
+        }
+        // What a CASE compares is the evaluator's, and one of the column's
+        // text is compared there whole.
+        assert_eq!(r("CASE WHEN name = 'Q' AND code = 'x' THEN 1 ELSE 0 END = 1"), "CASE WHEN name = 'Q' AND code = 'x' THEN 1 ELSE 0 END = 1");
+        assert_eq!(r("(name = 'Q')::int = 1"), "(name = 'Q')::int = 1");
+        assert_eq!(
+            r("CASE WHEN id > 0 THEN name END = 'Q'"),
+            "CASE WHEN ( CASE WHEN id > 0 THEN name END = 'Q' ) THEN TRUE WHEN NOT ( CASE WHEN id > 0 THEN name END = 'Q' ) THEN FALSE END = TRUE"
+        );
+        assert_eq!(
+            r("name::text = 'Q'"),
+            "CASE WHEN ( name ::text = 'Q' ) THEN TRUE WHEN NOT ( name ::text = 'Q' ) THEN FALSE END = TRUE"
+        );
+        // An array: a list written out is compared item by item, any other
+        // is the evaluator's.
+        assert_eq!(r("name = ANY(ARRAY['Q', $1])"), "__ci_name IN ( 'q' , __rdb_ci_key( $1 ) )");
+        assert_eq!(r("NOT (id = 1 OR name <> ALL ('{Q,\"a b\"}'::text[]))"), "NOT ( id = 1 OR __ci_name NOT IN ( 'q' , 'a b' ) )");
+        assert_eq!(r("name < SOME (ARRAY['Q', 'R']::text[])"), "( __ci_name < 'q' OR __ci_name < 'r' )");
+        assert_eq!(r("name = ANY ('{}')"), "1 = 0");
+        assert_eq!(
+            r("name = ANY(string_to_array(code, ','))"),
+            "CASE WHEN (name = ANY (string_to_array(code, ','))) THEN TRUE WHEN NOT (name = ANY (string_to_array(code, ','))) THEN FALSE END = TRUE"
+        );
+        assert_eq!(r("name = 'Q' AND code = ANY(ARRAY['Q'])"), "__ci_name = 'q' AND code = ANY(ARRAY['Q'])");
+        // An explicit byte collation outranks the column's.
+        assert_eq!(r("name = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN name END) = 'Q'");
+        assert_eq!(
+            r("name NOT LIKE (CASE WHEN TRUE THEN 'Q!%' END) ESCAPE '!'"),
+            "(CASE WHEN TRUE THEN name END) NOT LIKE 'Q!%' ESCAPE '!'"
+        );
+        assert_eq!(r("lower(name) = (CASE WHEN TRUE THEN 'Q' END)"), "(CASE WHEN TRUE THEN lower ( name ) END) = 'Q'");
+        assert_eq!(r("code = (CASE WHEN TRUE THEN 'Q'  END) AND id = 1"), "code = 'Q' AND id = 1");
+        assert_eq!(r("code = lower(CASE WHEN TRUE THEN 'Q' END)"), "code = lower(CASE WHEN TRUE THEN 'Q' END)");
+        assert_eq!(r("(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'"), "(CASE WHEN TRUE THEN name END) || 'a' = 'Qa'");
+        assert_eq!(
+            r("name IN ('x', (CASE WHEN TRUE THEN 'Q' END))"),
+            "(CASE WHEN TRUE THEN name END) IN ( 'x' , ( CASE WHEN TRUE THEN 'Q' END ) )"
+        );
+        assert!(rewrite("name BETWEEN (CASE WHEN TRUE THEN 'a' END) AND 'b'", &schema()).is_err());
+        // What this has no form for is the evaluator's, once.
+        for piece in ["name ~ (CASE WHEN TRUE THEN 'Q' END)", "(name ~ (CASE WHEN TRUE THEN 'Q' END) OR id = 3)"] {
+            let whole = format!("CASE WHEN ({piece}) THEN TRUE WHEN NOT ({piece}) THEN FALSE END = TRUE");
+            assert_eq!(r(piece), whole);
+            assert_eq!(r(&whole), whole);
+        }
         // Text made from the column is compared under its collation.
         assert_eq!(r("upper(name) = 'BOB'"), "__rdb_ci_key( upper ( name ) ) = 'bob'");
         assert_eq!(r("COALESCE(name, '') NOT LIKE '%OB'"), "__rdb_ci_key( COALESCE ( name , '' ) ) NOT LIKE '%ob'");
@@ -1029,6 +1726,19 @@ mod tests {
         assert_eq!(r("(id # 1) = 0 OR name = 'Bob'"), "( id # 1 ) = 0 OR __ci_name = 'bob'");
     }
 
+    #[test]
+    fn an_array_made_of_the_column_is_the_evaluators() {
+        for term in ["array[name] = array['BOB']", "NOT (array[name] && array['b'])", "array[name] @> array['b'] OR name = 'x'"] {
+            let written = as_the_evaluators(term);
+            assert_eq!(r(term), written);
+            // Rewritten twice, it stays.
+            assert_eq!(r(&written), written);
+        }
+        assert_eq!(r("name = 'array[x]'"), "__ci_name = 'array[x]'");
+        // One that does not name such a column is left as written.
+        assert_eq!(r("array[id] = array[1] AND name = 'Bob'"), "array[id] = array[1] AND __ci_name = 'bob'");
+    }
+
     /// A `uuid` in SQL Server's order is keyed only where it is ordered:
     /// its equality stays on the column (and its index).
     #[test]
@@ -1050,12 +1760,15 @@ mod tests {
         // `name ~ 'b'` arrives as the `regexp_like` comparison
         // `check::lower_regex_operators` makes of it.
         assert!(rewrite("regexp_like(name, 'b') = TRUE", &s).unwrap_err().contains("regular expressions"));
+        assert!(rewrite("(__rdb_regexp(name, 'b') = TRUE)", &s).unwrap_err().contains("regular expressions"));
         assert!(rewrite("name IN (SELECT a, b FROM t)", &s).unwrap_err().contains("IN (SELECT"));
         assert_eq!(
             rewrite("name NOT IN (SELECT DISTINCT u.n AS x FROM t u WHERE u.k = 1)", &s).unwrap(),
             "__ci_name NOT IN ( SELECT DISTINCT __rdb_ci_key( u.n ) FROM t u WHERE u.k = 1 )"
         );
         assert!(rewrite("name = tag", &s).unwrap_err().contains("could not determine which collation"));
+        let hashed = rewrite("name IN (SELECT (CASE WHEN TRUE THEN u.n END) AS n FROM t u)", &s).unwrap_err();
+        assert_eq!(hashed, "could not determine which collation to use for string hashing");
     }
 }
 

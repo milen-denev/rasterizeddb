@@ -429,6 +429,11 @@ pub(super) async fn pass(database: &Arc<Database>) {
         if let Err(e) = rollups::fence(database, rollup) {
             log::warn!("analytics: \"{}\": {e}", view.name);
         }
+        // In a Raft group every member is sent what one adds up.
+        #[cfg(feature = "sharding_raft")]
+        if !crate::core::shard::members::does_upkeep() {
+            continue;
+        }
         let wait = every(rollup, 0) as i64 * 1_000_000;
         let key = (database.id, rollup.store.clone());
         let last = TURNED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();

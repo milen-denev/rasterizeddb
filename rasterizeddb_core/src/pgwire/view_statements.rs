@@ -2,6 +2,7 @@
 //! engine (`core::rql::views` holds the catalogue and the expansion).
 
 use super::*;
+use crate::core::rql::view_settings::{ViewOptions, ViewSettings};
 use crate::core::rql::views::{self, TableDdl, ViewDef, ViewKind, ViewStatement};
 
 /// The last `CommandComplete` tag in a run's output, or "" when there is none.
@@ -67,14 +68,25 @@ pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionS
     run_held(database, state, sql, client_text).await
 }
 
-async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str, client_text: bool) -> io::Result<Result<String, String>> {
+fn run_held<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+    client_text: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    // The type is hidden: a statement within a statement is past the compiler's recursion limit.
+    Box::pin(async move {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_client = std::mem::replace(&mut state.client_text, client_text);
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
-    let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true))).await;
+    let before = super::told_keys::body_begins(state, sql, client_text);
+    let zone = state.zone;
+    let run = Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true));
+    let ran = function_settings::in_zone(zone, internal_run(run)).await;
+    super::told_keys::body_ends(state, before);
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -87,6 +99,7 @@ async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str,
         return Ok(Err(message));
     }
     Ok(Ok(last_command_tag(sink.get_ref())))
+    })
 }
 
 /// [`run_internal`] of a statement the engine wrote for tables by their own
@@ -125,12 +138,14 @@ pub(super) async fn open_own_block(database: &Arc<Database>, state: &mut Session
 /// `ROLLBACK` takes it back. Run as a plain internal statement, a
 /// materialized view's table, a temporary table or a rename survived the
 /// block's ROLLBACK.
-pub(super) fn run_internal_ddl(
-    database: &Arc<Database>,
-    state: &mut SessionState,
-    sql: &str,
-) -> super::OnTheHeap<impl std::future::Future<Output = io::Result<Result<String, String>>>> {
-    Box::pin(run_ddl_held(database, state, sql, false))
+pub(super) fn run_internal_ddl<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<String, String>>> + Send + 'a>> {
+    Box::pin(async move {
+    run_ddl_held(database, state, sql, false).await
+    })
 }
 
 /// [`run_internal_ddl`] for DDL that carries a query a client wrote (a
@@ -192,7 +207,7 @@ async fn run_for_view_described(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,
-) -> io::Result<Result<Vec<String>, String>> {
+) -> io::Result<Result<Vec<(String, DbType)>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let client_text = state.role_rights();
     let was_internal = std::mem::replace(&mut state.view_internal, true);
@@ -209,11 +224,13 @@ async fn run_for_view_described(
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
-    Ok(Ok(row_description_names(sink.get_ref())))
+    Ok(Ok(row_description_columns(sink.get_ref())))
 }
 
-/// The column names of the first `RowDescription` in a run's output.
-fn row_description_names(bytes: &[u8]) -> Vec<String> {
+/// The columns of the first `RowDescription` in a run's output: their names,
+/// and whether each is a record or an array of them (any other is a text
+/// here).
+fn row_description_columns(bytes: &[u8]) -> Vec<(String, DbType)> {
     let mut at = 0;
     while at + 5 <= bytes.len() {
         let kind = bytes[at];
@@ -221,33 +238,25 @@ fn row_description_names(bytes: &[u8]) -> Vec<String> {
         let end = (at + 1 + len).min(bytes.len());
         if kind == b'T' && at + 7 <= end {
             let count = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]) as usize;
-            let mut names = Vec::with_capacity(count);
+            let mut columns = Vec::with_capacity(count);
             let mut i = at + 7;
             for _ in 0..count {
                 let Some(nul) = bytes[i..end].iter().position(|b| *b == 0) else {
                     break;
                 };
-                names.push(String::from_utf8_lossy(&bytes[i..i + nul]).into_owned());
+                let name = String::from_utf8_lossy(&bytes[i..i + nul]).into_owned();
+                // The type's number stands after the table's and the column's.
+                let oid = bytes.get(i + nul + 7..i + nul + 11).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                let ty = [DbType::RECORD, DbType::ARRAYOF(DbType::RECORD.to_byte())].into_iter().find(|ty| ty.pg_oid() == oid);
+                columns.push((name, ty.unwrap_or(DbType::STRING)));
                 // The name, its NUL, and 18 bytes of type information.
                 i += nul + 1 + 18;
             }
-            return names;
+            return columns;
         }
         at = end.max(at + 5);
     }
     Vec::new()
-}
-
-/// Reports a failure a [`run_internal`] statement already recorded, or one
-/// of the steps around it, which record nothing: the block fails either way.
-async fn report_run_failure<S>(state: &mut SessionState, stream: &mut S, message: &str) -> io::Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    if state.transaction.as_ref().is_some_and(|t| !t.failed) {
-        return fail_statement(state, stream, sqlstate_for(message), message).await;
-    }
-    refuse_message(&mut state.error_in_batch, stream, sqlstate_for(message), message).await
 }
 
 fn read_only(state: &SessionState) -> bool {
@@ -261,6 +270,16 @@ async fn relation_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>)
         || crate::core::rql::catalog_views::is_catalog_view(name)
         || crate::core::rql::catalog_views::is_catalog_view(&format!("information_schema.{name}"))
         || views::lookup(database, name, tx).await.ok().flatten().is_some()
+}
+
+/// `name` as the table of that name is registered, if there is one. One with a
+/// capital was in quotes, and is no other: `DROP … "Mv"` is not of `mv`.
+fn as_kept(database: &Database, name: &mut String) {
+    if !name.bytes().any(|b| b.is_ascii_uppercase())
+        && let Some(key) = database.resolve_key(name)
+    {
+        *name = key;
+    }
 }
 
 /// The view statements: `CREATE [OR REPLACE] [MATERIALIZED] VIEW`, `DROP
@@ -288,10 +307,22 @@ async fn run_view_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let statement = match parsed {
+    let mut statement = match parsed {
         Ok(statement) => statement,
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    // A materialized view is found as its table is, whatever its capitals:
+    // `CREATE MATERIALIZED VIEW Mv` kept them through 1.2.9, and a script's
+    // `REFRESH MATERIALIZED VIEW Mv` is to go on working.
+    match &mut statement {
+        ViewStatement::Drop { names, kind: ViewKind::Materialized, .. } => {
+            for name in names {
+                as_kept(database, name);
+            }
+        }
+        ViewStatement::Refresh { name, .. } | ViewStatement::Rename { from: name, kind: ViewKind::Materialized, .. } => as_kept(database, name),
+        _ => {}
+    }
     let verb = match &statement {
         ViewStatement::Create { kind: ViewKind::View, .. } => "CREATE VIEW",
         ViewStatement::Create { .. } => "CREATE MATERIALIZED VIEW",
@@ -300,6 +331,7 @@ where
         ViewStatement::Refresh { .. } => "REFRESH MATERIALIZED VIEW",
         ViewStatement::Rename { kind: ViewKind::View, .. } => "ALTER VIEW",
         ViewStatement::Rename { .. } => "ALTER MATERIALIZED VIEW",
+        ViewStatement::Options { .. } | ViewStatement::RenameColumn { .. } | ViewStatement::ColumnDefault { .. } => "ALTER VIEW",
     };
     if read_only(state) {
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
@@ -314,6 +346,8 @@ where
             ViewStatement::Drop { names, .. } => names.clone(),
             ViewStatement::Refresh { name, .. } => vec![name.clone()],
             ViewStatement::Rename { from, .. } => vec![from.clone()],
+            ViewStatement::Options { name, .. } => vec![name.clone()],
+            ViewStatement::RenameColumn { view, .. } | ViewStatement::ColumnDefault { view, .. } => vec![view.clone()],
             ViewStatement::Create { name, or_replace: true, .. } => vec![name.clone()],
             ViewStatement::Create { .. } => Vec::new(),
         };
@@ -322,8 +356,8 @@ where
         }
     }
     match statement {
-        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every } => {
-            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every).await
+        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings } => {
+            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every, invoker, settings).await
         }
         ViewStatement::Drop { names, kind, if_exists, cascade } => {
             drop_views(database, state, stream, names, kind, if_exists, cascade, verb).await
@@ -332,7 +366,212 @@ where
         ViewStatement::Rename { from, to, kind, if_exists } => {
             rename_view(database, state, stream, &from, &to, Some(kind), if_exists, verb).await
         }
+        ViewStatement::Options { name, if_exists, options } => {
+            alter_settings(database, state, stream, &name, if_exists, ViewChange::Options(options), verb).await
+        }
+        ViewStatement::ColumnDefault { view, column, value, if_exists } => {
+            alter_settings(database, state, stream, &view, if_exists, ViewChange::Default { column, value }, verb).await
+        }
+        ViewStatement::RenameColumn { view, from, to, if_exists } => {
+            Box::pin(rename_view_column(database, state, stream, &view, &from, &to, if_exists, verb)).await
+        }
     }
+}
+
+/// `ALTER VIEW name RENAME COLUMN from TO to`, or `ALTER TABLE` (`verb`): the
+/// view's query under other names, and the views that read the column, which
+/// go on showing what they showed.
+async fn rename_view_column<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: &str,
+    from: &str,
+    to: &str,
+    if_exists: bool,
+    verb: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    let tx = state.current_tx();
+    let view = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) => view,
+        Ok(None) if database.has_table(name) => {
+            return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{name}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
+        }
+        Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    if view.kind != ViewKind::View {
+        let noun = view.kind.noun();
+        return fail_statement(state, stream, "0A000", &format!("RENAME COLUMN of a {noun} is not supported here")).await;
+    }
+    let Some(at) = view.columns.iter().position(|c| c == from) else {
+        return fail_statement(state, stream, "42703", &format!("column \"{from}\" does not exist")).await;
+    };
+    if view.columns.iter().any(|c| c == to) {
+        return fail_statement(state, stream, "42701", &format!("column \"{to}\" of relation \"{name}\" already exists")).await;
+    }
+    if let Err((code, message)) = crate::core::rql::policies::rename_column(database, name, from, to, tx, false).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    let mut columns = view.columns.clone();
+    columns[at] = to.to_string();
+    let mut settings = view.settings.clone();
+    settings.defaults.iter_mut().filter(|(c, _)| c == from).for_each(|(c, _)| *c = to.to_string());
+    let next = ViewDef { definition: views::with_columns_named(&view.definition, &view.columns, &columns), columns, settings, ..view.clone() };
+    let mut followed = Vec::new();
+    match views::rename_column(database, &[name], from, to, Some(name), tx).await {
+        Ok(renamed) => {
+            for one in renamed {
+                let shown = match views::lookup(database, &one.name, tx).await {
+                    Ok(Some(before)) => described(database, &before, tx).await,
+                    _ => None,
+                };
+                followed.push(Followed { view: one, shown });
+            }
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    }
+    // The view, those that follow it, its comments and its grants: together.
+    let own_block = state.transaction.is_none();
+    if own_block && let Err(e) = open_own_block(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let tx = state.current_tx();
+    let mut result = views::store(database, &next, true, tx).await.map_err(|e| (sqlstate_for(&e).to_string(), e));
+    if result.is_ok() {
+        result = after_columns_change(database, tx, &ColumnChange::Renamed(followed)).await;
+    }
+    if result.is_ok() {
+        let rest = crate::core::rql::policies::rename_column(database, name, from, to, tx, true).await;
+        result = rest.map_err(|(code, message)| (code.to_string(), message));
+    }
+    if own_block {
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok()
+            && let Err((code, message)) = ended
+        {
+            result = Err((code.to_string(), message));
+        }
+    }
+    match result {
+        Ok(()) => send_command_complete(stream, verb).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
+}
+
+/// What an `ALTER VIEW` changes beside the view's query.
+enum ViewChange {
+    Options(ViewOptions),
+    Default { column: String, value: Option<String> },
+}
+
+/// `ALTER VIEW v SET (…)`, or of a column's default; `ALTER TABLE` too
+/// (`verb`).
+async fn alter_settings<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: &str,
+    if_exists: bool,
+    change: ViewChange,
+    verb: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    let tx = state.current_tx();
+    let mut view = match views::lookup(database, name, tx).await {
+        Ok(Some(view)) => view,
+        Ok(None) if database.has_table(name) => {
+            return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "42P01", format!("relation \"{name}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
+        }
+        Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{name}\" does not exist")).await,
+        Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+    };
+    if view.kind != ViewKind::View {
+        return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
+    }
+    let was = view.clone();
+    match change {
+        ViewChange::Options(options) => {
+            view.invoker = options.invoker.unwrap_or(view.invoker);
+            view.settings = view.settings.with(&options);
+            if view.settings.check.is_some()
+                && options.check.is_some()
+                && let Some((code, message)) = super::view_writes::check_option_refusal(database, &view, tx).await
+            {
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+        ViewChange::Default { column, value } => {
+            let column = crate::core::sql_scan::shown_capitals(&column).into_owned();
+            if !view.columns.contains(&column) {
+                return fail_statement(state, stream, "42703", &format!("column \"{column}\" of relation \"{name}\" does not exist")).await;
+            }
+            if let Some(value) = &value
+                && let Some((code, message)) = Box::pin(super::view_writes::default_refusal(database, state, &view, &column, value)).await?
+            {
+                return fail_statement(state, stream, &code, &message).await;
+            }
+            view.settings.set_default(&column, value);
+        }
+    }
+    if view != was {
+        if let Err(e) = views::store(database, &view, true, tx).await {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
+    }
+    send_command_complete(stream, verb).await
+}
+
+/// The first of a view's columns `fields` that is a record, or an array of
+/// them, which is no column's type: where it is, and the type's name. The
+/// row of a table has a type and may be one, but in a view that keeps rows
+/// (a table here, whose columns have no such type).
+async fn pseudo_typed(
+    database: &Arc<Database>,
+    kind: ViewKind,
+    query: &str,
+    tx: Option<TxId>,
+    fields: &[(String, DbType)],
+) -> Option<(usize, &'static str)> {
+    let records: Vec<(usize, &'static str)> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, ty))| match ty.pg_oid() {
+            2249 => Some((at, "record")),
+            2287 => Some((at, "record[]")),
+            _ => None,
+        })
+        .collect();
+    let first = *records.first()?;
+    if kind != ViewKind::View {
+        return Some(first);
+    }
+    // A function may give a table's row, and a temporary table's row is
+    // described as a record: neither is known here to be one.
+    if query.contains(crate::core::rql::cte::SESSION_TABLE_PREFIX) || crate::core::rql::functions::may_call_a_routine(database, query).await {
+        return None;
+    }
+    let told = crate::core::rql::wire_types::told(database, query, tx, fields).await;
+    records.into_iter().find(|(at, _)| told.as_ref().and_then(|t| t.get(*at)).is_none_or(Option::is_none))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -348,10 +587,16 @@ async fn create_view<S>(
     if_not_exists: bool,
     with_data: bool,
     every: Option<String>,
+    invoker: bool,
+    mut settings: ViewSettings,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // One that is replaced: whoever reads it is done first.
+    if or_replace && let Err((code, message)) = rights_in_force::change_view(database, state, &name).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let tx = state.current_tx();
     let existing = match views::lookup(database, &name, tx).await {
         Ok(existing) => existing,
@@ -374,27 +619,66 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
+    let without = super::sql_prepare::Prepared { types: Vec::new(), body: query.as_str().into(), _kept: None };
+    if let Err((code, message)) = super::sql_prepare::bind("", &without, &[]) {
+        return fail_statement(state, stream, code, &message).await;
+    }
+
+    // What a rollup computes and keeps is made of its query's parts: they
+    // are in the engine's own types.
+    let query = if kind == ViewKind::Rollup {
+        match Box::pin(crate::core::rql::user_types::run_view(database, &query, tx)).await {
+            Ok(text) => text.unwrap_or(query),
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        query
+    };
+
     // Every relation the query names must exist, and must not be the view.
     let deps = views::query_deps(&query);
-    if deps.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
-        return fail_statement(
-            state,
-            stream,
-            "42P17",
-            &format!("infinite recursion detected: the query of view \"{name}\" reads the view itself"),
-        )
-        .await;
+    // A temporary table (its own name by now) is its session's and goes with
+    // it; a view is kept, for every session and on every node, unless it is
+    // temporary too (`temp_views::as_meant`).
+    let temporary = views::is_temporary(&name);
+    if !(temporary && kind == ViewKind::View)
+        && let Some(dep) = deps.iter().find(|d| d.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX))
+    {
+        let message = match kind {
+            ViewKind::View => {
+                let own = state.temp_tables.iter().find(|t| t.real.eq_ignore_ascii_case(dep)).map_or("a temporary table", |t| t.name.as_str());
+                format!("view \"{name}\" over the temporary relation \"{own}\" would be a temporary view, which is not supported here")
+            }
+            _ => "materialized views must not use temporary tables or views".to_string(),
+        };
+        return fail_statement(state, stream, "0A000", &message).await;
+    }
+    // (One that is replaced may be read by its new query: that is told when
+    // it is read, as in PostgreSQL.)
+    // (Asked with its names folded, as a query of its own is.)
+    let asked = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
+    if let Err(e) = Box::pin(rights_in_force::hold_query(database, state, &asked)).await {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     for dep in &deps {
         if !relation_exists(database, dep, tx).await {
             return fail_statement(state, stream, "42P01", &format!("relation \"{dep}\" does not exist")).await;
         }
     }
-    // The creator must hold SELECT on what the view reads, as PostgreSQL
-    // asks: the view's readers read it with its owner's rights, so a view
-    // over a table its creator could not read was a way to read any table.
-    if let Some((code, message)) = privilege_statements::check(database, state, &query).await {
-        return fail_statement(state, stream, code, &message).await;
+    // What a materialized view keeps is read now, by its creator. A view's
+    // owner is asked whenever it is read, and not here, as in PostgreSQL.
+    // But for the engine's own tables, which no reading of a view asks for.
+    let unreadable = privilege_statements::check(database, state, &asked).await;
+    if let Some((code, message)) = &unreadable {
+        use crate::core::rql::privileges::{engine_relation, is_protected_catalog, load_shared};
+        let kept_from_all = |dep: &String| is_protected_catalog(dep) || dep.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX);
+        let asked_later = kind == ViewKind::View
+            && !deps.iter().any(kept_from_all)
+            && ["table ", "view ", "sequence "].iter().any(|noun| message.strip_prefix("permission denied for ").is_some_and(|m| m.starts_with(noun)))
+            && load_shared(database, tx).await.is_ok_and(|rows| !deps.iter().any(|dep| engine_relation(&rows, dep)));
+        if !asked_later {
+            return fail_statement(state, stream, code, message).await;
+        }
     }
 
     // Its bare constants are read now, in this session's zone, and not in
@@ -408,16 +692,34 @@ where
         }
     };
 
+    // A name of its condition that is no column was found by whoever read it.
+    // (What tells it is made for queries that failed, and takes the `u` of
+    // `current_user u` for one: the query is asked, below.)
+    let undefined = Box::pin(super::undefined_when_prepared(database, state, &query)).await;
+
     // The columns, as the query describes them.
-    let expanded = match views::expand(database, &query, tx, Default::default()).await {
-        Ok(text) => text.unwrap_or_else(|| query.clone()),
+    let read = crate::core::sql_scan::fold_unquoted_identifiers(&query).into_owned();
+    let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &read, tx)).await {
+        Ok(text) => text.unwrap_or(read),
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
+    // `"A"` is not the column `a` (`rql::exact_names`).
+    if let Some(message) = crate::core::rql::exact_names::refused(database, &typed, &|_| None, &|_| None) {
+        return fail_statement(state, stream, "42703", &message).await;
+    }
+    // (What a materialized view reads through another is that one's owner's to
+    // read. The marks are good while its table is filled below.)
+    let marks = crate::core::rql::view_marks::Marks::new(database);
+    let options = views::ExpandOptions { marks: Some(&marks), ..Default::default() };
+    let expanded = match views::expand(database, &typed, tx, options).await {
+        Ok(text) => text.unwrap_or(typed),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let expanded = if kind == ViewKind::Rollup { crate::core::rql::rollups::counted(&expanded) } else { expanded };
-    let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
-        Ok(Some((fields, true))) if !fields.is_empty() => fields.into_iter().map(|(n, _)| n).collect(),
-        Ok(_) => {
-            // Not describable without running: run it for no rows, which
+    let described: Vec<(String, DbType)> = match Box::pin(describe_query(database, &expanded)).await {
+        Ok(Some((fields, true))) if !fields.is_empty() && undefined.is_none() => fields,
+        Ok(given) => {
+            // Not describable without running, or in doubt: run it for no rows, which
             // reports the query's own error, or its columns.
             // A `WITH` stays outside the derived table (`SELECT * FROM (WITH
             // …)` is not read here): its definitions, then the outer query
@@ -432,8 +734,13 @@ where
                 }
                 _ => format!("SELECT * FROM ({expanded}) AS __view_probe LIMIT 0"),
             };
+            let given = given.and_then(|(fields, whole)| (whole && !fields.is_empty()).then_some(fields));
+            // (An error of the run may show a value.)
+            if let Some((code, message)) = unreadable {
+                return fail_statement(state, stream, code, &message).await;
+            }
             match run_for_view_described(database, state, &probe).await? {
-                Ok(columns) if !columns.is_empty() => columns,
+                Ok(columns) if given.is_some() || !columns.is_empty() => given.unwrap_or(columns),
                 Ok(_) => {
                     return fail_statement(
                         state,
@@ -443,13 +750,21 @@ where
                     )
                     .await;
                 }
-                Err(e) => return report_run_failure(state, stream, &e).await,
+                Err(e) => {
+                    let (code, message) = undefined.unwrap_or_else(|| (sqlstate_for(&e), e));
+                    return fail_statement(state, stream, code, &message).await;
+                }
             }
         }
-        Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
+        Err(e) => {
+            let (code, message) = undefined.unwrap_or_else(|| ("XX000", e.to_string()));
+            return fail_statement(state, stream, code, &message).await;
+        }
     };
-    let inner: Vec<String> = described;
-    let mut names = inner.clone();
+    // (Two that differ only by case are told apart by stand-ins until here,
+    // `rql::case_marks`.)
+    let inner: Vec<String> = described.iter().map(|(n, _)| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
+    let mut names: Vec<String> = inner.iter().map(|n| crate::core::rql::cte::unnumbered(n).to_string()).collect();
     if let Some(list) = &columns {
         if list.len() > names.len() {
             return fail_statement(
@@ -461,7 +776,8 @@ where
             .await;
         }
         for (at, column) in list.iter().enumerate() {
-            names[at] = column.clone();
+            // (The list has their stand-ins too: `("x", "X")`.)
+            names[at] = crate::core::sql_scan::shown_capitals(column).into_owned();
         }
     }
     let mut seen: Vec<&str> = Vec::new();
@@ -471,25 +787,23 @@ where
         }
         seen.push(n);
     }
-    // A column list renames positionally: an outer select over the query,
-    // reading each inner column by the name it is described with.
-    let renamed = names != inner;
-    if renamed {
-        let mut inner_seen: Vec<&str> = Vec::new();
-        for n in &inner {
-            if inner_seen.contains(&n.as_str()) {
-                return fail_statement(
-                    state,
-                    stream,
-                    "0A000",
-                    &format!("a view whose query returns the column \"{n}\" twice cannot be renamed by a column list yet"),
-                )
-                .await;
-            }
-            inner_seen.push(n);
-        }
+    if let Some((at, ty)) = Box::pin(pseudo_typed(database, kind, &query, tx, &described)).await {
+        let name = names.get(at).map_or("?", String::as_str);
+        return fail_statement(state, stream, "42P16", &format!("column \"{name}\" has pseudo-type {ty}")).await;
     }
-    let definition = if renamed {
+    // A column list renames positionally: an outer select over the query,
+    // reading each inner column by the name it is described with, or by its
+    // place where the query has a name twice (`(a, b) AS SELECT 1, 2`).
+    let renamed = names != inner;
+    let twice = inner.iter().enumerate().any(|(at, n)| {
+        let n = crate::core::rql::cte::unnumbered(n);
+        inner[..at].iter().any(|before| crate::core::rql::cte::unnumbered(before) == n)
+    });
+    let definition = if renamed && twice {
+        let listed: Vec<String> = names.iter().map(|n| views::quote_ident(n)).collect();
+        let items: Vec<String> = listed.iter().map(|n| format!("__v.{n} AS {n}")).collect();
+        format!("SELECT {} FROM ({}) AS __v ({})", items.join(", "), query, listed.join(", "))
+    } else if renamed {
         let items: Vec<String> = inner
             .iter()
             .zip(&names)
@@ -512,21 +826,47 @@ where
                     state,
                     stream,
                     "42P16",
-                    &format!("cannot change name of view column \"{old}\" to \"{new}\""),
+                    &format!(
+                        "cannot change name of view column \"{old}\" to \"{new}\" (HINT: Use ALTER VIEW ... RENAME COLUMN ... to change name of view \
+                         column instead)"
+                    ),
                 )
                 .await;
             }
         }
+        // And its type. (Not where the old query is described no more.)
+        let was = described_fields(database, existing, tx).await.unwrap_or_default();
+        if was.len() == existing.columns.len()
+            && !crate::core::statement_clock::front_end()
+            && let Some(at) = (0..was.len()).find(|&at| was[at].1.pg_oid() != described[at].1.pg_oid())
+        {
+            let shown = |ty: &DbType| match ty {
+                DbType::ARRAYOF(of) => format!("{}[]", crate::core::tokenizer::predicate_rewrite::operator_type_name(&DbType::from_byte(*of))),
+                ty => crate::core::tokenizer::predicate_rewrite::operator_type_name(ty).to_string(),
+            };
+            let message =
+                format!("cannot change data type of view column \"{}\" from {} to {}", names[at], shown(&was[at].1), shown(&described[at].1));
+            return fail_statement(state, stream, "42P16", &message).await;
+        }
     }
 
     if kind == ViewKind::Rollup {
-        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None };
+        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None, invoker: false, settings };
         return match super::declared_partition_statements::rollups::create(database, state, view, &query, every, with_data).await? {
             Ok(()) => send_command_complete(stream, "CREATE MATERIALIZED VIEW").await,
             Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
-    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None };
+    // (Replaced, a view keeps its columns' defaults and no option.)
+    if let Some(existing) = &existing {
+        settings.defaults = existing.settings.defaults.clone();
+    }
+    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None, invoker, settings };
+    if view.settings.check.is_some()
+        && let Some((code, message)) = super::view_writes::check_option_refusal(database, &view, tx).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let tag = if kind == ViewKind::Materialized {
         // The table, filled by the query (expanded, so a view it reads is
         // read as one), then its row.
@@ -542,13 +882,17 @@ where
         // keeps, for everyone who may read it.
         match run_ddl_as_caller(database, state, &ctas).await? {
             Ok(tag) => tag,
-            Err(e) => return report_run_failure(state, stream, &e).await,
+            Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         }
     } else {
         "CREATE VIEW".to_string()
     };
     if let Err(e) = views::store(database, &view, existing.is_some(), tx).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    // (Whichever way the statement came here.)
+    if temporary && existing.is_none() {
+        Box::pin(privilege_statements::record_owner(database, state, &view.name)).await;
     }
     // A materialized view reports its rows as `SELECT n`, as PostgreSQL's.
     let tag = if kind == ViewKind::View || tag.starts_with("SELECT") { tag } else { "SELECT 0".to_string() };
@@ -558,7 +902,7 @@ where
 /// The views to drop for `names`: each named one (checked to be of `kind`),
 /// and with `cascade` every view that reads one of them, transitively; the
 /// dependents first. `Err` for a refusal.
-async fn drop_order(
+pub(super) async fn drop_order(
     database: &Arc<Database>,
     names: &[String],
     kind: Option<ViewKind>,
@@ -566,24 +910,21 @@ async fn drop_order(
     cascade: bool,
     tx: Option<TxId>,
 ) -> Result<Vec<ViewDef>, views::Refusal> {
-    let all = views::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
+    let all = views::load_every(database, tx).await.map_err(|e| ("XX000", e))?;
     let mut targets: Vec<ViewDef> = Vec::new();
     for name in names {
-        match all.iter().find(|v| v.name == *name) {
-            Some(view) => {
-                if let Some(kind) = kind
-                    && !view.kind.is(kind)
-                {
-                    return Err(("42809", format!("\"{name}\" is not a {}", kind.noun())));
-                }
-                targets.push(view.clone());
-            }
+        let found = all.iter().find(|v| v.name == *name);
+        if let Some(kind) = kind
+            && !found.is_some_and(|v| v.kind.is(kind))
+            && let Some(refusal) = super::index_statements::wrong_kind(database, name, kind.noun(), tx).await
+        {
+            return Err(refusal);
+        }
+        match found {
+            Some(view) => targets.push(view.clone()),
             None if if_exists => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
                 crate::core::notice::push("NOTICE", "00000", format!("{noun} \"{name}\" does not exist, skipping"));
-            }
-            None if kind.is_some() && database.has_table(name) => {
-                return Err(("42809", format!("\"{name}\" is not a {}", kind.unwrap_or(ViewKind::View).noun())));
             }
             None => {
                 let noun = kind.unwrap_or(ViewKind::View).noun();
@@ -639,6 +980,10 @@ where
 {
     let tx = state.current_tx();
     for view in order {
+        if let Err(e) = rights_in_force::lock_view(database, state, &view.name).await {
+            fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+            return Ok(Err(()));
+        }
         if let Err(e) = views::remove(database, &view.name, tx).await {
             fail_statement(state, stream, sqlstate_for(&e), &e).await?;
             return Ok(Err(()));
@@ -649,18 +994,19 @@ where
             return Ok(Err(()));
         }
         if view.kind == ViewKind::Materialized {
+            // (Its own name: a temporary table may hide it.)
             let sql = format!("DROP TABLE {}", views::quote_ident(&view.name));
-            if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-                report_run_failure(state, stream, &e).await?;
+            if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
+                fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
         if let Some(rollup) = &view.rollup {
             let was = std::mem::replace(&mut state.system_catalog, true);
-            let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
+            let dropped = run_resolved_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
             state.system_catalog = was;
             if let Err(e) = dropped? {
-                report_run_failure(state, stream, &e).await?;
+                fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                 return Ok(Err(()));
             }
         }
@@ -682,6 +1028,13 @@ async fn drop_views<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Locked before what reads them is looked for: a view made meanwhile is
+    // found, or dropped with them.
+    for name in &names {
+        if let Err((code, message)) = rights_in_force::change_view(database, state, name).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     let tx = state.current_tx();
     let order = match drop_order(database, &names, Some(kind), if_exists, cascade, tx).await {
         Ok(order) => order,
@@ -728,14 +1081,15 @@ where
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
         let columns = view.columns.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
-        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({}) AS __refresh", view.definition));
+        let query = crate::core::sql_scan::fold_unquoted_identifiers(&view.definition);
+        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({query}) AS __refresh"));
     }
     // Outside a block the two run as one transaction of their own, so no
     // reader sees the view emptied between them.
     let own_block = state.transaction.is_none();
     if own_block {
         if let Err(e) = open_own_block(database, state).await? {
-            return report_run_failure(state, stream, &e).await;
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     let previous = state.refreshing_materialized.replace(name.clone());
@@ -748,7 +1102,11 @@ where
     };
     let mut ran = Ok(Ok(String::new()));
     for sql in statements.iter().filter(|_| failure.is_none()) {
+        // Its names are the permanent relations', whatever temporary table of
+        // the session has one of them.
+        state.names_resolved = true;
         ran = run_as_caller(database, state, sql).await;
+        state.names_resolved = false;
         if !matches!(ran, Ok(Ok(_))) {
             break;
         }
@@ -767,7 +1125,7 @@ where
         }
     }
     match failure {
-        Some(e) => report_run_failure(state, stream, &e).await,
+        Some(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
         None => send_command_complete(stream, "REFRESH MATERIALIZED VIEW").await,
     }
 }
@@ -788,16 +1146,19 @@ async fn rename_view<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if let Err((code, message)) = rights_in_force::change_view(database, state, from).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let tx = state.current_tx();
     let view = match views::lookup(database, from, tx).await {
         Ok(Some(view)) => view,
-        Ok(None) if if_exists => {
-            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
-            return send_command_complete(stream, verb).await;
-        }
         Ok(None) if database.has_table(from) => {
             let noun = kind.unwrap_or(ViewKind::View).noun();
             return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {noun}")).await;
+        }
+        Ok(None) if if_exists => {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
+            return send_command_complete(stream, verb).await;
         }
         Ok(None) => return fail_statement(state, stream, "42P01", &format!("relation \"{from}\" does not exist")).await,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
@@ -807,15 +1168,19 @@ where
     {
         return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {}", kind.noun())).await;
     }
-    if database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
+    // One that is temporary stays so, under a name beside its own.
+    let own = views::is_temporary(from).then(|| crate::core::rql::temp_views::beside(from, to)).flatten();
+    let to = own.as_deref().unwrap_or(to);
+    if own.is_some() && state.temp_tables.iter().any(|t| t.real == to)
+        || database.has_table(to) && !(view.kind == ViewKind::Materialized && to == from)
         || matches!(views::lookup(database, to, tx).await, Ok(Some(_)))
     {
         return fail_statement(state, stream, "42P07", &format!("relation \"{to}\" already exists")).await;
     }
     if view.kind == ViewKind::Materialized {
         let sql = format!("ALTER TABLE {} RENAME TO {}", views::quote_ident(from), views::quote_ident(to));
-        if let Err(e) = run_internal_ddl(database, state, &sql).await? {
-            return report_run_failure(state, stream, &e).await;
+        if let Err(e) = run_resolved_ddl(database, state, &sql).await? {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
     }
     if let Err(e) = views::rename(database, from, to, tx).await {
@@ -825,7 +1190,9 @@ where
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     #[cfg(feature = "columnar")]
-    if let Err(e) = super::declared_partition_statements::settling::view_renamed(database, tx, from, to).await {
+    if own.is_none()
+        && let Err(e) = super::declared_partition_statements::settling::view_renamed(database, tx, from, to).await
+    {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
     send_command_complete(stream, verb).await
@@ -856,13 +1223,20 @@ pub(super) struct Followed {
 /// The columns `view`'s query is described with; `None` when it cannot be
 /// without running it.
 async fn described(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<String>> {
-    let expanded = views::expand(database, &view.definition, tx, Default::default()).await.ok()?;
-    let mut text = expanded.unwrap_or_else(|| view.definition.clone());
+    Some(described_fields(database, view, tx).await?.into_iter().map(|(n, _)| n).collect())
+}
+
+/// [`described`], with the columns' types.
+async fn described_fields(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<(String, DbType)>> {
+    let typed = Box::pin(crate::core::rql::user_types::run_view(database, &view.definition, tx)).await.ok()?;
+    let typed = typed.unwrap_or_else(|| view.definition.clone());
+    let expanded = views::expand(database, &typed, tx, Default::default()).await.ok()?;
+    let mut text = expanded.unwrap_or(typed);
     if view.kind == ViewKind::Rollup {
         text = crate::core::rql::rollups::counted(&text);
     }
     match Box::pin(describe_query(database, &text)).await {
-        Ok(Some((fields, true))) if !fields.is_empty() => Some(fields.into_iter().map(|(n, _)| n).collect()),
+        Ok(Some((fields, true))) if !fields.is_empty() => Some(fields),
         _ => None,
     }
 }
@@ -898,13 +1272,13 @@ pub(super) async fn column_change(
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word);
     let Some(table) = tables.first().copied() else { return ColumnChange::Unseen };
-    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE")) || !database.has_table(views::VIEW_TABLE) {
+    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE") || holds(b"EXPRESSION")) || !views::has_any(database) {
         return ColumnChange::Unseen;
     }
     // (What does not parse is the engine's to refuse.)
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return ColumnChange::Unseen };
-    let all = match views::load(database, None, tx).await {
+    let all = match views::load_every(database, tx).await {
         Ok(all) => all,
         Err(e) => return ColumnChange::Refused("XX000", e),
     };
@@ -922,7 +1296,10 @@ pub(super) async fn column_change(
     };
     let mut going: Vec<String> = Vec::new();
     for action in &actions {
+        let computes_anew = matches!(&action.action, AlterAction::AlterColumn { detail, .. }
+            if crate::core::rql::executor::set_expression::clause(detail).is_some());
         let column = match &action.action {
+            AlterAction::AlterColumn { name, .. } if computes_anew => name,
             AlterAction::RenameColumn { from, .. } => from,
             AlterAction::DropColumn { name, .. } => name,
             AlterAction::AlterColumn { name, detail } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => name,
@@ -966,6 +1343,9 @@ pub(super) async fn column_change(
         let naming: Vec<&ViewDef> = readers
             .iter()
             .copied()
+            // (A view reads the values there are; what a rollup keeps was made
+            // of the ones before.)
+            .filter(|v| !computes_anew || v.rollup.is_some())
             .filter(|v| tables.iter().any(|t| columns.iter().any(|c| views::names_column(&v.definition, t, c, &has))))
             .collect();
         let Some(view) = naming.first() else { continue };
@@ -985,6 +1365,15 @@ pub(super) async fn column_change(
                     format!(
                         "cannot drop column {column} of table {table} because other objects depend on it: {noun} {view} depends on column \
                          {column} of table {table} (use DROP ... CASCADE to drop the dependent objects too)"
+                    ),
+                );
+            }
+            _ if computes_anew => {
+                return ColumnChange::Refused(
+                    "0A000",
+                    format!(
+                        "ALTER COLUMN {column} SET EXPRESSION is not supported while the rollup \"{view}\" reads the column: drop the \
+                         rollup first and make it again afterwards"
                     ),
                 );
             }
@@ -1047,6 +1436,7 @@ async fn expand_and_lock(
         statement_snapshot::under(now, views::expand(database, stmt, tx, options))
     };
     let mut read_at = Settled::mark_of(database, views::VIEW_TABLE);
+    let mut temporary_at = database.views.temporary.generation();
     let mut expanded = expand().await?;
     // (A block that failed answers nothing, and waits for nobody.)
     if expanded.is_none() || state.transaction.as_ref().is_some_and(|t| t.failed) {
@@ -1056,10 +1446,11 @@ async fn expand_and_lock(
         let Some(text) = expanded.as_deref() else { break };
         let locked = crate::core::rql::executor::lock_statement_set(database, text).await;
         locked.map_err(|e| (sqlstate_for(&e), e))?;
-        if read_at.still(database) {
+        if read_at.still(database) && database.views.temporary.generation() == temporary_at {
             break;
         }
         read_at = Settled::mark_of(database, views::VIEW_TABLE);
+        temporary_at = database.views.temporary.generation();
         let again = expand().await?;
         if again == expanded {
             break;
@@ -1123,6 +1514,16 @@ where
     }
     if read_only(state) {
         fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+        return Ok(true);
+    }
+    // It is run below as the engine's own: what its USING reads is asked here,
+    // which a client's block has not done yet. (A PL/pgSQL call is run before
+    // the scan where that is possible, as what a superuser may call.)
+    if policy_paths::works_out_values(database, stmt)
+        && let Some((code, message)) = Box::pin(policy_paths::kept_values_refusal(database, state, stmt)).await
+        && (policy_paths::held_role(state) || code != "0A000" || !message.starts_with("PL/pgSQL function "))
+    {
+        fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
     // A policy that cannot follow the rename refuses it, as it does where no
@@ -1195,6 +1596,32 @@ where
     Ok(true)
 }
 
+/// The refusal of a `TRUNCATE` of what is no table: a view, a materialized one
+/// too, a sequence or an index. Asked before any right to it, as PostgreSQL
+/// does.
+pub(super) async fn truncate_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<views::Refusal> {
+    let Some(Ok(truncate)) = crate::core::rql::truncate::parse(stmt) else { return None };
+    let tx = state.current_tx();
+    for name in &truncate.tables {
+        let table = database.resolve_key(name).is_some();
+        let other = match views::lookup(database, name, tx).await {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                !table && (crate::core::rql::sequence_catalog::exists(database, name, tx).await || database.index_owner(name).is_some())
+            }
+            Err(e) => return Some(("XX000", e)),
+        };
+        if other {
+            return Some(("42809", format!("\"{name}\" is not a table")));
+        }
+        // (One that is nowhere is refused by who runs the statement.)
+        if !table {
+            return None;
+        }
+    }
+    None
+}
+
 /// The view guards on table DDL: a table may not take a view's name, `DROP
 /// TABLE` and `ALTER TABLE` of a view are refused (as PostgreSQL's 42809) or,
 /// for a rename, done as the view's, a table views read is not dropped from
@@ -1227,12 +1654,10 @@ where
         TableDdl::Drop { names, cascade, .. } => {
             let found = views::views_among(database, &names, tx).await.unwrap_or_default();
             if let Some(view) = found.first() {
-                let hint = match view.kind {
-                    ViewKind::View => "DROP VIEW",
-                    ViewKind::Materialized | ViewKind::Rollup => "DROP MATERIALIZED VIEW",
-                };
-                fail_statement(state, stream, "42809", &format!("\"{}\" is not a table (use {hint} to remove it)", view.name))
-                    .await?;
+                let (code, message) = super::index_statements::wrong_kind(database, &view.name, "table", tx)
+                    .await
+                    .unwrap_or_else(|| ("42809", format!("\"{}\" is not a table", view.name)));
+                fail_statement(state, stream, code, &message).await?;
                 return Ok(true);
             }
             let tables: Vec<String> = names.iter().filter(|n| database.has_table(n)).cloned().collect();
@@ -1240,7 +1665,7 @@ where
                 return Ok(false);
             }
             // The views reading the tables, which go first with CASCADE.
-            let all = views::load(database, None, tx).await.unwrap_or_default();
+            let all = views::load_every(database, tx).await.unwrap_or_default();
             let readers: Vec<String> = all
                 .iter()
                 .filter(|v| v.deps.iter().any(|d| tables.iter().any(|t| t.eq_ignore_ascii_case(d))))
@@ -1285,10 +1710,38 @@ where
         }
         TableDdl::Alter { name, rename_to } => {
             if let Ok(Some(view)) = views::lookup(database, &name, tx).await {
+                let options = if view.kind == ViewKind::View { views::altered_options(stmt) } else { None };
                 match rename_to {
                     Some(to) => {
                         let verb = "ALTER TABLE";
                         rename_view(database, state, stream, &name, &to, None, false, verb).await?;
+                    }
+                    None if let Some((code, message)) = super::alter_forms::not_on_a(view.kind.noun(), &name, stmt) => {
+                        fail_statement(state, stream, code, &message).await?;
+                    }
+                    None if options.is_some() => {
+                        if read_only(state) {
+                            fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+                            return Ok(true);
+                        }
+                        if let Some((code, message)) = privilege_statements::require_view_owner(database, state, std::slice::from_ref(&name)).await {
+                            fail_statement(state, stream, code, &message).await?;
+                            return Ok(true);
+                        }
+                        match options {
+                            Some(Ok(ViewStatement::Options { options, .. })) => {
+                                alter_settings(database, state, stream, &name, false, ViewChange::Options(options), "ALTER TABLE").await?;
+                            }
+                            Some(Ok(ViewStatement::ColumnDefault { column, value, .. })) => {
+                                let change = ViewChange::Default { column, value };
+                                Box::pin(alter_settings(database, state, stream, &name, false, change, "ALTER TABLE")).await?;
+                            }
+                            Some(Ok(ViewStatement::RenameColumn { from, to, .. })) => {
+                                Box::pin(rename_view_column(database, state, stream, &name, &from, &to, false, "ALTER TABLE")).await?;
+                            }
+                            Some(Err((code, message))) => fail_statement(state, stream, code, &message).await?,
+                            _ => {}
+                        }
                     }
                     None => {
                         let noun = view.kind.noun();
@@ -1296,7 +1749,11 @@ where
                             state,
                             stream,
                             "42809",
-                            &format!("\"{name}\" is not a table (ALTER {} supports RENAME TO)", noun.to_ascii_uppercase()),
+                            &format!(
+                                "\"{name}\" is not a table (ALTER {} supports RENAME TO{})",
+                                noun.to_ascii_uppercase(),
+                                if view.kind == ViewKind::View { ", RENAME COLUMN, ALTER COLUMN … DEFAULT and SET (…) of its options" } else { "" }
+                            ),
                         )
                         .await?;
                     }
@@ -1319,7 +1776,7 @@ where
             match run_internal_ddl(database, state, stmt).await? {
                 Ok(_) => {}
                 Err(e) => {
-                    report_run_failure(state, stream, &e).await?;
+                    fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);
                 }
             }

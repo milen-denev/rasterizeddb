@@ -572,8 +572,8 @@ point changes. Code: `Table::update_rows_moving` (`core/row/table.rs`),
   depending on the order rows are visited. Never a silent duplicate: every
   landed row is checked against every visible row.
 - **`ON CONFLICT DO UPDATE` still refuses a move**, as PostgreSQL does (0A000,
-  "invalid ON UPDATE specification: the result tuple would appear in a
-  different partition than the original tuple"): the generated `UPDATE` runs
+  "invalid ON UPDATE specification", and as DETAIL "The result tuple would appear
+  in a different partition than the original tuple."): the generated `UPDATE` runs
   marked with its depth (`CONFLICT_UPDATE_DEPTH`), so statements its
   foreign-key actions run one level down are not marked.
 - **Not moved**: a partitioned target of `UPDATE … FROM` changing its key is
@@ -3271,7 +3271,7 @@ with a 125-byte name on both kinds:
   - A record an older binary wrote ASCII-filtered (`mykey`) cannot be
     dropped by its original name (`"my key"`: 42704), only by the stored
     one.
-  - `EXCLUDE` is accepted and not stored, so a DROP of it gets 42704.
+  - `EXCLUDE` was accepted and not stored. (Enforced since 1.2.10.)
   - After `RENAME TO`, a one-column primary key is matched as
     `<new>_pkey`, where PostgreSQL keeps the constraint's name
     `<old>_pkey`. A composite one keeps its sidecar name `<old>_pkey`, so

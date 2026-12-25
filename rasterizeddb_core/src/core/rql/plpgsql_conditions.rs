@@ -313,6 +313,25 @@ pub(crate) fn unknown_condition(body: &[PlStmt]) -> Option<(&'static str, String
     })
 }
 
+/// The refusal of a `RETURN NEXT` or a `RETURN QUERY` in `body`, that of a
+/// function which returns no set: PostgreSQL finds it where the body is
+/// written, and not only when it is run.
+pub(crate) fn set_returned(body: &[PlStmt]) -> Option<(&'static str, String)> {
+    crate::core::stack_limit::must();
+    let refused = |what: &str| Some(("42804", format!("cannot use RETURN {what} in a non-SETOF function")));
+    body.iter().find_map(|stmt| match stmt {
+        PlStmt::ReturnNext(_) => refused("NEXT"),
+        PlStmt::ReturnQuery { .. } => refused("QUERY"),
+        PlStmt::Block { body, handlers } => set_returned(body).or_else(|| handlers.iter().find_map(|(_, run)| set_returned(run))),
+        PlStmt::If { branches, otherwise } | PlStmt::Case { branches, otherwise, .. } => {
+            branches.iter().find_map(|(_, run)| set_returned(run)).or_else(|| set_returned(otherwise))
+        }
+        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } | PlStmt::Named { body, .. } => set_returned(body),
+        PlStmt::Scoped { block, .. } => set_returned(std::slice::from_ref(&**block)),
+        _ => None,
+    })
+}
+
 /// What is refused of a body where it is written: [`unknown_condition`], and
 /// an `EXIT` or a `CONTINUE` with nothing to leave.
 pub(crate) fn refused_body(body: &[PlStmt]) -> Option<(&'static str, String)> {

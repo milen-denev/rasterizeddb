@@ -31,6 +31,17 @@ mod extra;
 use crate::core::cancel::must_turn;
 mod languages;
 pub use languages::{Config, LANGUAGE_DERIVE_VERSION};
+
+/// The dictionaries behind the configurations, each with its oid: `simple`'s
+/// own, and a language's, which `initdb` numbers just before its
+/// configuration.
+pub(crate) fn dictionaries() -> Vec<(i64, String)> {
+    Config::all()
+        .into_iter()
+        .map(|(oid, name)| if name == "simple" { (3765, name.to_string()) } else { (oid - 1, format!("{name}_stem")) })
+        .collect()
+}
+
 pub use extra::{headline, phrase_tsquery, query_nodes, query_tree, ts_rank_cd};
 
 /// PostgreSQL's `english.stop`, the words dropped from both sides.

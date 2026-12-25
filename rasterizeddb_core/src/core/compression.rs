@@ -260,6 +260,21 @@ pub fn clause_in(tokens: &[&str]) -> Option<Result<Option<i32>, String>> {
     Some(parse_method(&method))
 }
 
+/// PostgreSQL's table options that change nothing here.
+const IGNORED: &[&str] = &[
+    "fillfactor",
+    "parallel_workers",
+    "user_catalog_table",
+    "vacuum_index_cleanup",
+    "vacuum_truncate",
+    "log_autovacuum_min_duration",
+    "oids",
+    "toast_tuple_target",
+    "security_barrier",
+    "security_invoker",
+    "check_option",
+];
+
 /// What a table's storage options (`CREATE TABLE … WITH (…)`, `ALTER TABLE
 /// … SET (…)`) ask of compression: `Some(level)` / `Some(None)` when they
 /// name `row_compression` (a method, or `none`), `None` when they do not.
@@ -269,19 +284,6 @@ pub fn clause_in(tokens: &[&str]) -> Option<Result<Option<i32>, String>> {
 ///
 /// `inner` is the text between the group's parentheses.
 pub fn row_compression_option(inner: &str) -> Result<Option<Option<i32>>, String> {
-    const IGNORED: &[&str] = &[
-        "fillfactor",
-        "parallel_workers",
-        "user_catalog_table",
-        "vacuum_index_cleanup",
-        "vacuum_truncate",
-        "log_autovacuum_min_duration",
-        "oids",
-        "toast_tuple_target",
-        "security_barrier",
-        "security_invoker",
-        "check_option",
-    ];
     let mut found = None;
     for option in crate::core::rql::lexer_ct::split_definitions(inner) {
         let option = option.trim();
@@ -301,9 +303,29 @@ pub fn row_compression_option(inner: &str) -> Result<Option<Option<i32>>, String
             });
         } else if !(IGNORED.contains(&key.as_str()) || key.starts_with("autovacuum_") || key.starts_with("toast.")) {
             return Err(format!("unrecognized parameter \"{key}\""));
+        } else {
+            option_in_bounds(&key, value)?;
         }
     }
     Ok(found)
+}
+
+/// The refusal of a value no such option takes, one that is ignored too.
+pub fn option_in_bounds(option: &str, value: Option<&str>) -> Result<(), String> {
+    let (low, high) = match option {
+        "fillfactor" => (10, 100),
+        "parallel_workers" => (0, 1024),
+        "toast_tuple_target" => (128, 8160),
+        _ => return Ok(()),
+    };
+    let Some(value) = value.map(|v| v.trim_matches('\'')) else { return Ok(()) };
+    match value.parse::<i64>() {
+        Err(_) => Err(format!("22023: invalid value for integer option \"{option}\": {value}")),
+        Ok(n) if (low..=high).contains(&n) => Ok(()),
+        Ok(_) => Err(format!(
+            "22023: value {value} out of bounds for option \"{option}\" (DETAIL: Valid values are between \"{low}\" and \"{high}\".)"
+        )),
+    }
 }
 
 /// The method as `pg_attribute.attcompression` and `pg_class.reloptions`
@@ -466,22 +488,21 @@ pub mod sidecar {
     }
 
     /// Reads a table's dictionaries and registers each.
-    pub async fn load<S: StorageIO>(schema_io: &Arc<S>) {
-        let io = schema_io.create_new(crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX)).await;
+    pub async fn load<S: StorageIO>(schema_io: &Arc<S>) -> std::io::Result<()> {
+        let file = crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX);
+        let io = crate::core::torn_tail::open_sidecar(&**schema_io, file.clone()).await?;
         let len = io.get_len().await;
         if len == 0 {
-            return;
+            return Ok(());
         }
         let mut bytes = vec![0u8; len as usize];
-        if let Err(e) = io.read_data_into_buffer(&mut 0, &mut bytes).await {
-            log::error!("Could not read the compression dictionaries of {}: {}", schema_io.get_name(), e);
-            return;
-        }
+        io.read_data_into_buffer(&mut 0, &mut bytes).await.map_err(|e| crate::core::torn_tail::unread(&file, &e))?;
         for dictionary in parse(&bytes) {
             if let Err(e) = super::register(Arc::new(dictionary)) {
                 log::error!("{} ({})", e, schema_io.get_name());
             }
         }
+        Ok(())
     }
 
     /// Adds `dictionary`'s record to the statement's sidecar writes.

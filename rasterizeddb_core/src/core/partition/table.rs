@@ -1216,7 +1216,7 @@ impl PartitionedTable {
         header.validate().map_err(invalid)?;
 
         files::require_existing(&root, &[files::map_file(uid, 0), files::ids_file(uid)])?;
-        let log = MapLogFile::create(StdArc::new(seed.create_new(files::map_file(uid, 0)).await)).await?;
+        let log = MapLogFile::create(StdArc::new(seed.try_create_new(files::map_file(uid, 0)).await?)).await?;
         let mut records = vec![
             Record::Header(header),
             Record::Locations(vec![root_str]),
@@ -1235,7 +1235,7 @@ impl PartitionedTable {
         }
         // One transaction, one sync, for all of them.
         log.append_all_durable(&records).await?;
-        IdSource::create(Arc::new(seed.create_new(files::ids_file(uid)).await)).await?;
+        IdSource::create(Arc::new(seed.try_create_new(files::ids_file(uid)).await?)).await?;
         Ok(())
     }
 
@@ -1330,7 +1330,7 @@ impl PartitionedTable {
         // The live generation (§3.2): the highest a compaction sealed.
         let generation = files::live_generation(root, uid)?;
         files::require_existing(root, &[files::map_file(uid, generation)]).map_err(e)?;
-        let map_io = StdArc::new(ctx.seed.create_new(files::map_file(uid, generation)).await);
+        let map_io = StdArc::new(ctx.seed.try_create_new(files::map_file(uid, generation)).await.map_err(e)?);
         let (log, replay) = MapLogFile::open(map_io).await.map_err(e)?;
         *torn = replay.torn.as_ref().map(|t| t.reason.clone());
         let state = replay.state;
@@ -1353,12 +1353,12 @@ impl PartitionedTable {
         let spec = spec_from_header(state.header(), &shell.schema)?;
 
         files::require_existing(root, &[files::ids_file(uid)]).map_err(e)?;
-        let ids_io = Arc::new(ctx.seed.create_new(files::ids_file(uid)).await);
+        let ids_io = Arc::new(ctx.seed.try_create_new(files::ids_file(uid)).await.map_err(e)?);
         let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(e)?);
         // The `SERIAL` reservations (§10), created here for a table that
         // has none yet: one made before phase 3 P5a, or a new one.
         files::ensure_seq_file(root, uid).map_err(e)?;
-        let seq_io = StdArc::new(ctx.seed.create_new(files::seq_file(uid)).await);
+        let seq_io = StdArc::new(ctx.seed.try_create_new(files::seq_file(uid)).await.map_err(e)?);
         let serials = SerialSource::open(ctx.db_id, seq_io).await.map_err(e)?;
         // No entry the defaults stopped reading survives an open: a crash
         // after a RENAME's commit and before its reopen pruned it.
@@ -1517,7 +1517,7 @@ impl PartitionedTable {
                     // retired its partitions first: nothing opens a second
                     // instance of a file set through it beside the new one.
                     old.retired.store(true, Ordering::SeqCst);
-                    let ids_io = Arc::new(old.seed.create_new(files::ids_file(self.uid)).await);
+                    let ids_io = Arc::new(old.seed.try_create_new(files::ids_file(self.uid)).await.map_err(|e| e.to_string())?);
                     let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(|e| e.to_string())?);
                     // The slots from the map as the log has it now: the old
                     // instance's after a schema change, a new layout after a
@@ -1838,13 +1838,23 @@ impl PartitionedTable {
     /// The visibility rule for a statement under `tx`, from the database's
     /// one manager: step 1 of §4.4, taken before [`Self::epoch`].
     pub fn visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.kept_visibility_for(tx))
+    }
+
+    fn kept_visibility_for(&self, tx: TxId) -> Visibility {
         Visibility::for_snapshot(self.transactions.snapshot(tx), self.transactions.clone())
+    }
+
+    /// `Table::renewed` for a partitioned table.
+    pub(crate) fn renewed(&self, seen: Visibility) -> Visibility {
+        self.shell.renewed(seen)
     }
 
     /// `Table::statement_visibility` for a partitioned table: the snapshot
     /// its write's statement already read under, if it read first.
     pub fn statement_visibility(&self, tx: TxId) -> Option<Visibility> {
-        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.kept_visibility_for(tx))
+            .map(|seen| self.renewed(seen))
     }
 
     /// The rule for `tx` as of now, ignoring a snapshot it has pinned, as
@@ -1860,7 +1870,12 @@ impl PartitionedTable {
     /// read of that statement shares (`statement_snapshot`), else a new one.
     /// A partitioned table is always versioned, so this is never `All`.
     pub fn read_visibility_for(&self, tx: TxId) -> Visibility {
-        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.visibility_for(tx))
+        self.renewed(self.shared_visibility_for(tx))
+    }
+
+    /// `Table::shared_visibility_for` for a partitioned table.
+    pub(crate) fn shared_visibility_for(&self, tx: TxId) -> Visibility {
+        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.kept_visibility_for(tx))
     }
 
     /// The current map epoch, counted (`load_full`, never `load`): step 2 of

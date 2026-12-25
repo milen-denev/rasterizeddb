@@ -852,12 +852,11 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         let e = rows(&db, &mut s, sql).await.expect_err(sql);
         assert_eq!(sqlstate_of(&e), "42803", "{sql}: {e}");
     }
-    // Refused, not guessed: the value inside a select-list expression
-    // (PostgreSQL: 21, 6, NULL, NULL for k = 1, 2, 3, NULL).
-    let e = rows(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k")
-        .await
-        .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // The value inside a select-list expression.
+    assert_eq!(
+        one(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k ORDER BY k").await,
+        vec![r(&[Some("1"), Some("21")]), r(&[Some("2"), Some("6")]), r(&[Some("3"), None]), r(&[None, None])]
+    );
     // Ordered by the value without selecting it: computed beside the key
     // over a derived table (`distinct_on::rewrite_grouped_order`), where a
     // grouped join alone refused it. PostgreSQL's answer.
@@ -865,16 +864,16 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         one(&db, &mut s, "SELECT k FROM gt GROUP BY k ORDER BY (SELECT max(v) FROM gu WHERE gu.k = gt.k) NULLS FIRST, k").await,
         vec![r(&[Some("3")]), r(&[None]), r(&[Some("2")]), r(&[Some("1")])]
     );
-    // Refused, not guessed: an aggregate compared with the value in one
-    // HAVING term (PostgreSQL: (1,2),(2,1),(3,1),(NULL,1)).
-    let e = rows(
-        &db,
-        &mut s,
-        "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
-    )
-    .await
-    .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // An aggregate compared with the value in one HAVING term.
+    assert_eq!(
+        one(
+            &db,
+            &mut s,
+            "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
+        )
+        .await,
+        vec![r(&[Some("1"), Some("2")]), r(&[Some("2"), Some("1")]), r(&[Some("3"), Some("1")]), r(&[None, Some("1")])]
+    );
 }
 
 /// A grouped query sorted by an aggregate its select list has under a cast
@@ -961,6 +960,12 @@ async fn between_with_a_null_bound_or_symmetric_answers_as_postgresql_does() {
 async fn refused_23503(db: &Arc<Database>, s: &mut Session, sql: &str) {
     let e = rows(db, s, sql).await.expect_err(sql);
     assert_eq!(sqlstate_of(&e), "23503", "{sql}: {e}");
+}
+
+/// A statement refused by a `RESTRICT` action (23001).
+async fn refused_23001(db: &Arc<Database>, s: &mut Session, sql: &str) {
+    let e = rows(db, s, sql).await.expect_err(sql);
+    assert_eq!(sqlstate_of(&e), "23001", "{sql}: {e}");
 }
 
 /// `id, p` of every row of `table`, in id order, `p` as text or "-".
@@ -1070,9 +1075,9 @@ async fn self_referencing_foreign_key_is_checked_at_the_end_of_an_update_or_dele
         ok(&db, &mut s, "INSERT INTO rs VALUES (1, 1), (2, 3), (3, 2), (4, 4), (5, 4)").await;
         ok(&db, &mut s, "UPDATE rs SET id = 10, p = 10 WHERE id = 1").await;
         // Row 5 still references 4.
-        refused_23503(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
+        refused_23001(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs WHERE id IN (2, 3)").await;
-        refused_23503(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
+        refused_23001(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs").await;
         assert_eq!(id_p(&db, &mut s, "rs").await, "");
     })
@@ -1110,7 +1115,7 @@ async fn self_referencing_foreign_key_inside_a_block() {
 
 /// Runs `COPY table FROM STDIN` with `data` (text format) as the client's
 /// rows, and returns its tag or its error.
-async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
+pub(super) async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
     use tokio::io::AsyncWriteExt;
     // The client's CopyData and CopyDone, ahead of the statement that reads
     // them (the duplex holds them).
@@ -1887,8 +1892,9 @@ async fn composite_foreign_key_actions_match_postgres() {
             ),
             ("INSERT INTO p VALUES (4, 4)", at(&[], "INSERT 0 1")),
             ("INSERT INTO cr VALUES (1, 4, 4)", at(&[], "INSERT 0 1")),
-            ("UPDATE p SET y = 5 WHERE x = 4", err("23503")),
-            ("DELETE FROM p WHERE x = 4", err("23503")),
+            // (A key of RESTRICT has a code of its own.)
+            ("UPDATE p SET y = 5 WHERE x = 4", err("23001")),
+            ("DELETE FROM p WHERE x = 4", err("23001")),
             // MATCH FULL with a partial SET NULL: the action's own row breaks
             // the key, as in PostgreSQL.
             (
