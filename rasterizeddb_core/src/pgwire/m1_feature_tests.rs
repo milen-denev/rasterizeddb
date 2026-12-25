@@ -375,3 +375,29 @@ async fn a_merge_writes_the_rows_of_its_clauses_by_turns() {
     ])
     .await;
 }
+
+/// A subquery that looks a row up by a text is asked for many texts at a
+/// time: only equal bytes are one text, but in a `character(n)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_is_looked_up_for_many_rows() {
+    agree(&[
+        ("create table d(k text primary key, c char(4), w varchar(400), v int)", &[]),
+        ("insert into d values ('a', 'a', 'a', 1), ('A', 'b', 'b', 2), ('a ', 'c', 'c', 3), ('it''s', 'd', 'd', 4), ('', 'e', 'e', 5), (repeat('z', 300), 'f', 'z', 6)", &[]),
+        ("create table t(id int primary key, b text, c char(4), w varchar(400))", &[]),
+        ("insert into t values (1, 'a', 'a', 'a'), (2, 'A', 'b', 'it''s'), (3, 'a ', 'c', 'a '), (4, 'it''s', 'x', ''), (5, '', null, 'q'), (6, null, 'f', null), (7, 'nosuch', 'a', 'a'), (8, 'a', 'b', 'A')", &[]),
+        ("select id, (select v from d where d.k = t.b) from t order by id", &["1,1", "2,2", "3,3", "4,4", "5,5", "6,NULL", "7,NULL", "8,1"]),
+        ("select id, (select v from d where d.k = t.w) from t order by id", &["1,1", "2,4", "3,3", "4,5", "5,NULL", "6,NULL", "7,1", "8,2"]),
+        ("select id, (select v from d where d.c = t.c) from t order by id", &["1,1", "2,2", "3,3", "4,NULL", "5,NULL", "6,6", "7,1", "8,2"]),
+        ("select id, (select v from d where d.k = t.c) from t order by id", &["1,1", "2,NULL", "3,NULL", "4,NULL", "5,NULL", "6,NULL", "7,1", "8,NULL"]),
+        ("insert into t values (9, repeat('z', 300), 'a', 'a')", &[]),
+        ("select id, (select v from d where d.k = t.b) from t where id > 6 order by id", &["7,NULL", "8,1", "9,6"]),
+        ("create function ft(x text) returns int language sql stable as 'select v from d where k = x'", &[]),
+        ("select sum(ft(b)), sum(ft(w)) from t", &["22,17"]),
+        ("select id, (select k from d where d.k = t.b order by v desc limit 1) from t where id < 5 order by id", &["1,a", "2,A", "3,a ", "4,it's"]),
+        ("create table m(k text, v int)", &[]),
+        ("insert into m values ('a', 1), ('a', 2), ('A', 3)", &[]),
+        ("select id, (select v from m where m.k = t.b) from t order by id", &["!21000"]),
+        ("select id, (select v from m where m.k = t.b) from t where id in (2, 3) order by id", &["2,3", "3,NULL"]),
+    ])
+    .await;
+}
