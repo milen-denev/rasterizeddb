@@ -56,7 +56,7 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             // owner of every table was refused for one of them, and a
             // superuser's grant gave it away.
             let mut all: Vec<String> =
-                database.relation_names().into_iter().filter(|n| !crate::core::rql::catalog_views::is_internal(n)).collect();
+                database.relation_names().into_iter().filter(|n| !privileges::engine_relation(n) && !n.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)).collect();
             all.extend(crate::core::rql::views::load(database, None, tx).await.unwrap_or_default().into_iter().map(|v| v.name));
             Resolved { keys: all.into_iter().map(pair).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
         }
@@ -108,6 +108,14 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             Resolved { keys, valid: privileges::ROUTINE_PRIVILEGES, label: "function" }
         }
     }))
+}
+
+/// Of the tables `GRANT` or `REVOKE … ON ALL TABLES` names, leaves out those
+/// whose name begins with `__` and that are not `me`'s: earlier releases left
+/// out every such table, and the statement of a role that owns all the others
+/// ran.
+fn leave_out_others(tables: &mut Vec<(String, String)>, rows: &[AclRow], me: &str) {
+    tables.retain(|(name, _)| !name.starts_with("__") || privileges::owns(rows, me, name));
 }
 
 /// A GRANT's or REVOKE's broker objects (`TOPIC`, `QUEUE`, `EXCHANGE`, `ALL
@@ -381,9 +389,13 @@ where
     let result: Result<&'static str, (&'static str, String)> = async {
         match statement {
             PrivilegeStatement::Grant { privileges: privs, target, grantees, grantable } => {
-                let Some(Resolved { keys: tables, valid, label }) = resolve_target(database, target, tx).await? else {
+                let all = target == Target::AllTablesInSchema;
+                let Some(Resolved { keys: mut tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("GRANT");
                 };
+                if all && !admin {
+                    leave_out_others(&mut tables, &rows, &me);
+                }
                 let privs = privileges::privileges_for(privs, valid)
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
                 for grantee in &grantees {
@@ -456,9 +468,13 @@ where
                 Ok("GRANT")
             }
             PrivilegeStatement::Revoke { privileges: privs, target, grantees, grant_option_only, cascade } => {
-                let Some(Resolved { keys: tables, valid, label }) = resolve_target(database, target, tx).await? else {
+                let all = target == Target::AllTablesInSchema;
+                let Some(Resolved { keys: mut tables, valid, label }) = resolve_target(database, target, tx).await? else {
                     return Ok("REVOKE");
                 };
+                if all && !admin {
+                    leave_out_others(&mut tables, &rows, &me);
+                }
                 let privs = privileges::privileges_for(privs, valid)
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
                 // PostgreSQL answers a role that holds no grant option on the
@@ -551,6 +567,16 @@ where
                                 (None, _) => {}
                             }
                         }
+                    }
+                    // One every role could use, taken from PUBLIC by its name.
+                    if label == "table"
+                        && !all
+                        && !grant_option_only
+                        && grantees.iter().any(|g| g == "public")
+                        && privs.iter().any(|p| matches!(p.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE"))
+                        && privileges::open_to_all(&rows, table)
+                    {
+                        privileges::close_to_public(database, table, &privs, &me, tx).await.map_err(|e| fail("XX000", e))?;
                     }
                 }
                 Ok("REVOKE")
@@ -819,8 +845,9 @@ where
 /// Fails closed: an ACL that cannot be read refuses, and a relation with no
 /// owner is nobody's but a superuser's (`privileges::allows`). A name that is
 /// no relation (a CTE's, an alias) needs nothing, and the engine's own
-/// relations (`__…`, which only its rewrites write) are not asked about: the
-/// catalogue guard keeps clients off its catalogues before this.
+/// relations (`__rdb_…`, which only its rewrites write) are not asked about:
+/// the catalogue guard keeps clients off its catalogues before this
+/// ([`not_asked`]).
 pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {
         return None;
@@ -1043,7 +1070,7 @@ async fn references_refusal(database: &Arc<Database>, rows: &[AclRow], me: &str,
         } else {
             continue;
         };
-        if privileges::allows(rows, me, &name, "REFERENCES") {
+        if privileges::open_to_all(rows, &name) || privileges::allows(rows, me, &name, "REFERENCES") {
             continue;
         }
         let mut columns = Vec::new();
@@ -1239,7 +1266,7 @@ async fn check_reading(
         Vec::new()
     };
     for r in crate::core::rql::lock_set::relation_references(stmt) {
-        if engines_own(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+        if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
         // What this reference does, from the keyword written before it, so
@@ -1408,9 +1435,10 @@ fn object_with_a_blank(stmt: &str) -> Option<String> {
 /// statements it writes: a catalogue, which the catalogue guard keeps clients
 /// off, or a statement's own temporary. A table a client made under such a
 /// name has an owner, and is asked about as any, but for SQL Server's `##t`,
-/// which is every session's (`mssql::conn`, `temp_name`).
-fn engines_own(rows: &[AclRow], name: &str) -> bool {
-    if name.starts_with("__rdb_tmp_tds_global_") {
+/// which is every session's (`mssql::conn`, `temp_name`), and one an earlier
+/// release made (`privileges::open_to_all`).
+fn not_asked(rows: &[AclRow], name: &str) -> bool {
+    if name.starts_with("__rdb_tmp_tds_global_") || privileges::open_to_all(rows, name) {
         return true;
     }
     ["__rdb_", crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::rql::catalog_views::TEMP_PREFIX]
@@ -1494,7 +1522,9 @@ async fn maintenance_refusal(
         };
         for name in lock.tables {
             let name = database.resolve_key(&name).unwrap_or(name);
-            if relation_exists(database, &name, tx).await && !enough.iter().any(|p| privileges::allows(rows, me, &name, p)) {
+            if !privileges::open_to_all(rows, &name)
+                && relation_exists(database, &name, tx).await
+                && !enough.iter().any(|p| privileges::allows(rows, me, &name, p)) {
                 return Some(("42501", format!("permission denied for table {name}")));
             }
         }
@@ -2535,7 +2565,7 @@ fn view_owner_refusal<'a>(
             return None;
         }
         for r in crate::core::rql::lock_set::relation_references(&view.definition) {
-            if engines_own(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+            if not_asked(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                 continue;
             }
             if !privileges::allows(rows, owner, &r.name, privilege) {
@@ -2616,7 +2646,7 @@ pub(crate) async fn definer_refusal_of(
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
-                if engines_own(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
+                if not_asked(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
                 if !privileges::allows(&rows, owner, &r.name, "SELECT") {
@@ -2753,6 +2783,9 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     if let Err(e) = privileges::put(database, &owner, tx).await {
         log::warn!("the owner of \"{name}\" could not be recorded: {e}");
         return;
+    }
+    if let Err(e) = privileges::mark_asked(database, name, &me, tx).await {
+        log::warn!("\"{name}\" could not be marked as one whose rights are asked: {e}");
     }
     // A sequence takes its own kind's defaults; a table, a view or a
     // materialized view the tables' (R2).

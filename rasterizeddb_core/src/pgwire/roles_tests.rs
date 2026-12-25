@@ -1381,3 +1381,58 @@ async fn a_columns_grants_go_with_it() {
     refused(&db, &mut s, "SELECT b FROM gt").await;
     refused(&db, &mut s, "SELECT d FROM gt").await;
 }
+
+/// A client's table whose name begins with two underscores keeps what every
+/// role could do with it in the releases that made it, until its owner takes
+/// that from PUBLIC. One made now is asked about as any, and a grant on all
+/// tables covers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_with_two_underscores_is_granted_with_all_tables() {
+    use crate::core::rql::privileges;
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["migrator", "app", "other", "alice"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO migrator, alice").await;
+    act_as(&mut s, Some("migrator"));
+    ok(&db, &mut s, "CREATE TABLE \"__EFMigrationsHistory\" (id INT)").await;
+    ok(&db, &mut s, "CREATE TABLE \"__new\" (id INT)").await;
+    // As an earlier release left it.
+    let filter = format!("relation = '__EFMigrationsHistory' AND privilege = '{}'", privileges::ASKED);
+    privileges::delete_where(&db, &filter, None).await.unwrap();
+    // A role that owns every other table grants on all of them, as before.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE hers (id INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app").await;
+    act_as(&mut s, Some("app"));
+    for sql in [
+        "SELECT id FROM \"__EFMigrationsHistory\"",
+        "INSERT INTO \"__EFMigrationsHistory\" VALUES (1)",
+        "BEGIN",
+        "LOCK TABLE \"__EFMigrationsHistory\" IN ACCESS EXCLUSIVE MODE",
+        "COMMIT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in ["DROP TABLE \"__EFMigrationsHistory\"", "SELECT id FROM \"__new\""] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO app").await;
+    act_as(&mut s, Some("migrator"));
+    ok(&db, &mut s, "ALTER TABLE \"__new\" RENAME TO \"__newer\"").await;
+    ok(&db, &mut s, "REVOKE INSERT ON \"__EFMigrationsHistory\" FROM PUBLIC").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "SELECT id FROM \"__EFMigrationsHistory\"").await;
+    for sql in ["INSERT INTO \"__EFMigrationsHistory\" VALUES (2)", "SELECT id FROM \"__newer\""] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, Some("migrator"));
+    ok(&db, &mut s, "REVOKE ALL ON \"__EFMigrationsHistory\" FROM PUBLIC").await;
+    act_as(&mut s, Some("other"));
+    refused(&db, &mut s, "SELECT id FROM \"__EFMigrationsHistory\"").await;
+    act_as(&mut s, Some("app"));
+    ok(&db, &mut s, "SELECT id FROM \"__EFMigrationsHistory\"").await;
+    ok(&db, &mut s, "SELECT id FROM \"__newer\"").await;
+}
