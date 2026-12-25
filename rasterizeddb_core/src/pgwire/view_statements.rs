@@ -386,7 +386,8 @@ where
         Ok(text) => text.unwrap_or_else(|| query.clone()),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
-    let marked = crate::core::rql::functions::marked_for(database, &expanded, &state.writers(), tx);
+    let writers = state.writers();
+    let marked = crate::core::rql::functions::marked_for(database, &expanded, &writers, tx);
     let expanded = match Box::pin(marked).await {
         Ok(marked) => marked.unwrap_or(expanded),
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
