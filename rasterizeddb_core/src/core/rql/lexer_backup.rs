@@ -41,6 +41,9 @@ pub enum BackupStatement {
     DropMark(String),
     /// `SHOW CLUSTER MARKS`.
     ShowMarks,
+    /// `SHOW CLUSTER PREPARED`: the prepared transactions of every database
+    /// the backup holds, which `rdb-shard backup` waits for.
+    ShowPrepared,
     /// Apply the retention policy now.
     Prune,
     /// Take a fresh full snapshot and delete every earlier generation.
@@ -102,6 +105,9 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
         "CLUSTER" if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("BACKUP")) => parse_mark(&words).map(Some),
         "SHOW" if words.len() == 3 && words[1].eq_ignore_ascii_case("CLUSTER") && words[2].eq_ignore_ascii_case("MARKS") => {
             Ok(Some(BackupStatement::ShowMarks))
+        }
+        "SHOW" if words.len() == 3 && words[1].eq_ignore_ascii_case("CLUSTER") && words[2].eq_ignore_ascii_case("PREPARED") => {
+            Ok(Some(BackupStatement::ShowPrepared))
         }
         "VERIFY" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUP") => {
             parse_verify_backup(&words).map(Some)
@@ -469,6 +475,7 @@ mod tests {
         assert_eq!(ok("CLUSTER BACKUP MARK 'm'"), BackupStatement::Mark { name: "m".into(), epoch: None, wait: true });
         assert_eq!(ok("CLUSTER BACKUP DROP MARK 'm'"), BackupStatement::DropMark("m".into()));
         assert_eq!(ok("SHOW CLUSTER MARKS"), BackupStatement::ShowMarks);
+        assert_eq!(ok("show cluster prepared;"), BackupStatement::ShowPrepared);
         assert!(parse("CLUSTER BACKUP MARK m").is_err());
         assert!(parse("CLUSTER BACKUP MARK 'm' EPOCH x").is_err());
         assert!(parse("CLUSTER orders USING orders_pkey").unwrap().is_none());

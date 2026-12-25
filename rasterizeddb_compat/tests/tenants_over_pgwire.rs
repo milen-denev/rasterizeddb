@@ -220,7 +220,7 @@ async fn the_backup_marks_are_the_operators_to_see() {
     let (server, operator) = start(&["acme"]).await;
     let clerk = Client::connect(&server, "acme", "clerk", "pw").await;
     let inside = Client::connect(&server, "acme", "rasterized", "boot").await;
-    for sql in ["SHOW CLUSTER MARKS", "show cluster marks;", "/* a */ SHOW/**/CLUSTER/**/MARKS"] {
+    for sql in ["SHOW CLUSTER MARKS", "show cluster marks;", "/* a */ SHOW/**/CLUSTER/**/MARKS", "SHOW CLUSTER PREPARED"] {
         assert_eq!(clerk.refusal(sql).await.0, "42501", "{sql}");
         assert_eq!(inside.refusal(sql).await.0, "42501", "{sql}: a superuser of the customer's database");
     }

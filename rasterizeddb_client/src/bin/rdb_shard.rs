@@ -53,9 +53,10 @@
 //! first takes a full snapshot. Then each shard's archive is flushed
 //! (`BACKUP WAL`) to drain the backlog, and, with commit decisions held on the
 //! anchor shard (`SHARD HOLD COMMITS`) and every decided two-phase commit
-//! finished everywhere, each shard's log is flushed again: that flush is the
-//! shard's point. The hold lasts until every shard's clock has left the
-//! second of its point, so no later flush can share it, and is then released.
+//! finished everywhere, in every database of the backup, each shard's log is
+//! flushed again: that flush is the shard's point. The hold lasts until every
+//! shard's clock has left the second of its point, so no later flush can share
+//! it, and is then released.
 //! No two-phase transaction is committed on one shard at its point and not on
 //! another; one prepared and undecided is rolled back at the restore (`rdb-shard
 //! resolve`). Single-shard transactions are not held: each shard's point is
@@ -2406,6 +2407,7 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
             println!("shard {id}: snapshot taken");
         }
     }
+    let parts = parts_of(&map, &shards, options).await;
     // The backlog first, without holding anything, so the flushes under the
     // hold are short.
     for (id, c) in &shards {
@@ -2413,7 +2415,7 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
     }
     let mut hold = Hold::take(anchor, home).await?;
     let cut = async {
-        hold.settle(&shards).await?;
+        hold.settle(&parts).await?;
         let mut points = Vec::new();
         for (id, c) in &shards {
             hold.renew().await?;
@@ -2450,6 +2452,105 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
     std::fs::rename(&tmp, out).map_err(|e| format!("{out}: {e}"))?;
     println!("cluster backup written to {out}");
     Ok(())
+}
+
+/// Where a shard's prepared transactions are read, of every database its
+/// backup holds ([`Hold::settle`]).
+enum Parts<'a> {
+    /// `SHOW CLUSTER PREPARED` lists them all.
+    Shard(&'a Client),
+    /// A server older than 1.2.10 lists those of the connection's database
+    /// alone: the tool's own, and a connection to each of the others.
+    Databases(&'a Client, Vec<(String, Client)>),
+}
+
+impl Parts<'_> {
+    /// Each one's global id, and ` in database …` where that is known.
+    async fn prepared(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        match self {
+            Parts::Shard(c) => {
+                for r in c.run("SHOW CLUSTER PREPARED").await?.iter() {
+                    if let Some(gid) = r.get::<Option<String>>(1)? {
+                        out.push((gid, format!(" in database {}", r.get::<String>(0)?)));
+                    }
+                }
+            }
+            Parts::Databases(own, others) => {
+                let others = others.iter().map(|(name, c)| (c, format!(" in database {name}")));
+                for (c, place) in std::iter::once((*own, String::new())).chain(others) {
+                    let prepared: Vec<(String, i64)> = c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await?;
+                    out.extend(prepared.into_iter().map(|(gid, _)| (gid, place.clone())));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// How to read the prepared transactions of each of `shards`. Asked before
+/// commits are held: connections take their time. What an older server does
+/// not let the tool read is said, and does not keep it from being backed up.
+async fn parts_of<'a>(map: &ShardMap, shards: &'a [(ShardId, Client)], options: &Options) -> Vec<(ShardId, Parts<'a>)> {
+    let mut out = Vec::new();
+    for (id, c) in shards {
+        // Every database has a row, so an answer without one is of a server
+        // that does not know the statement.
+        if c.run("SHOW CLUSTER PREPARED").await.is_ok_and(|rows| rows.get(0).is_some_and(|r| r.len() >= 2)) {
+            out.push((*id, Parts::Shard(c)));
+            continue;
+        }
+        let (others, shut) = match other_databases(c).await {
+            Ok(names) => {
+                open_each(names, async |name: String| {
+                    let mut o = options.clone();
+                    o.database = Some(name);
+                    connect(map, *id, &o).await
+                })
+                .await
+            }
+            Err(e) => (Vec::new(), vec![format!("every database but the one connected to (SHOW DATABASES: {e})")]),
+        };
+        if !shut.is_empty() {
+            eprintln!(
+                "rdb-shard: warning: shard {id} does not list the prepared transactions of all its databases (a server older than \
+                 1.2.10), and these could not be asked: {}. A transaction over several shards that commits there during the backup \
+                 may be in it on some shards only",
+                shut.join("; ")
+            );
+        }
+        out.push((*id, Parts::Databases(c, others)));
+    }
+    out
+}
+
+/// The server's databases but the one `c` is connected to.
+async fn other_databases(c: &Client) -> Result<Vec<String>> {
+    let rows = c.run("SHOW DATABASES").await?;
+    let mut names = Vec::new();
+    for r in rows.iter() {
+        // Its last column: whether it is this connection's.
+        if !r.get::<bool>(5)? {
+            names.push(r.get(0)?);
+        }
+    }
+    Ok(names)
+}
+
+/// Opens every one of `names`: those that opened, and what kept the others
+/// shut.
+async fn open_each<C, E: std::fmt::Display>(
+    names: Vec<String>,
+    mut open: impl AsyncFnMut(String) -> std::result::Result<C, E>,
+) -> (Vec<(String, C)>, Vec<String>) {
+    let (mut opened, mut shut) = (Vec::new(), Vec::new());
+    for name in names {
+        match open(name.clone()).await {
+            Ok(c) => opened.push((name, c)),
+            Err(e) => shut.push(format!("{name} ({e})")),
+        }
+    }
+    (opened, shut)
 }
 
 /// Commit decisions held on the anchor shard (`SHARD HOLD COMMITS`), over a
@@ -2492,15 +2593,15 @@ impl Hold {
         Ok(())
     }
 
-    /// Waits until every commit already decided is finished on every shard.
-    async fn settle(&mut self, shards: &[(ShardId, Client)]) -> std::result::Result<(), String> {
+    /// Waits until every commit already decided is finished on every shard, in
+    /// every database `parts` reads.
+    async fn settle(&mut self, parts: &[(ShardId, Parts<'_>)]) -> std::result::Result<(), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         loop {
             let mut in_flight = Vec::new();
-            for (id, c) in shards {
-                let prepared: Vec<(String, i64)> =
-                    c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("shard {id}: {e}"))?;
-                for (gid, _) in prepared {
+            for (id, of) in parts {
+                self.renew().await?;
+                for (gid, place) in of.prepared().await.map_err(|e| format!("shard {id}: {e}"))? {
                     let quoted = gid.replace('\'', "''");
                     let decided: Vec<(String,)> = self
                         .anchor
@@ -2508,7 +2609,7 @@ impl Hold {
                         .await
                         .map_err(|e| format!("anchor shard {}: {e}", self.home))?;
                     if decided.first().is_some_and(|(d,)| d == "commit") {
-                        in_flight.push(format!("{gid} on shard {id}"));
+                        in_flight.push(format!("{gid} on shard {id}{place}"));
                     }
                 }
             }
@@ -2593,9 +2694,10 @@ async fn backup_mark(name: &str, args: &Args, options: &Options) -> std::result:
             println!("shard {id}: snapshot taken");
         }
     }
+    let parts = parts_of(&map, &shards, options).await;
     let mut hold = Hold::take(connect(&map, home, options).await?, home).await?;
     let taken = async {
-        hold.settle(&shards).await?;
+        hold.settle(&parts).await?;
         for (id, c) in &shards {
             hold.renew().await?;
             c.run(&format!("CLUSTER BACKUP MARK '{quoted}' EPOCH {} NOWAIT", map.epoch()))
@@ -2906,7 +3008,15 @@ async fn resolve(args: &Args, options: &Options) -> std::result::Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::end_prepared;
+    use super::{end_prepared, open_each};
+
+    #[tokio::test]
+    async fn a_database_that_does_not_take_the_login_is_named_and_keeps_no_other_from_being_asked() {
+        let names = ["a", "shut", "z"].map(str::to_string).to_vec();
+        let (opened, shut) = open_each(names, async |name: String| if name == "shut" { Err("no such role") } else { Ok(name.len()) }).await;
+        assert_eq!(opened, [("a".to_string(), 1), ("z".to_string(), 1)]);
+        assert_eq!(shut, ["shut (no such role)"]);
+    }
 
     #[tokio::test]
     async fn one_that_cannot_be_ended_does_not_keep_the_others_waiting() {

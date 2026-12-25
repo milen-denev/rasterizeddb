@@ -464,6 +464,7 @@ mod tests {
             "SHOW CONFIG;",
             "SHOW BACKUP STATUS",
             "SHOW CLUSTER MARKS",
+            "SHOW CLUSTER PREPARED",
             "SHOW STORAGE",
             "SHOW STORAGE LOCATIONS",
         ] {

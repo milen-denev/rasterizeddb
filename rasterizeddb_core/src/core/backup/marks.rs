@@ -292,6 +292,26 @@ impl BackupService {
         Ok(found || archived)
     }
 
+    /// Every prepared transaction of every database that is backed up, by the
+    /// database's name (`default` for the root one, as in
+    /// [`BackupMark::points`]) and its global id. A database without one has a
+    /// row all the same, with none: who asks sees which databases were read.
+    pub fn prepared_everywhere(&self) -> io::Result<Vec<(String, Option<String>)>> {
+        // What keeps a storage location from being named concerns its tables,
+        // not the databases.
+        let (streams, _) = self.log_streams_checked();
+        let mut out = Vec::new();
+        for (key, _) in streams.iter().filter(|(k, _)| !k.starts_with(LOCATION_KEY_PREFIX)) {
+            let name = if key.is_empty() { "default" } else { key };
+            let gids = prepared_gids(&self.database_dir_of(key))?;
+            if gids.is_empty() {
+                out.push((name.to_string(), None));
+            }
+            out.extend(gids.into_iter().map(|gid| (name.to_string(), Some(gid))));
+        }
+        Ok(out)
+    }
+
     /// Every mark, oldest first: archived ones, and whether a snapshot in
     /// the catalogue can still be restored to each; then those waiting.
     pub async fn marks(&self) -> io::Result<Vec<(BackupMark, bool, bool)>> {
@@ -339,6 +359,16 @@ fn prepared_in(dir: &Path) -> io::Result<Vec<Undecided>> {
             Ok((gid, t.tx, t.savepoints, held))
         })
         .collect()
+}
+
+#[cfg(feature = "sharding_2pc")]
+fn prepared_gids(dir: &Path) -> io::Result<Vec<String>> {
+    Ok(crate::core::database::prepared_in(dir).map_err(io::Error::other)?.into_keys().collect())
+}
+
+#[cfg(not(feature = "sharding_2pc"))]
+fn prepared_gids(_dir: &Path) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 /// `p`'s line in the restored `rdb_prepared`.

@@ -151,6 +151,38 @@ async fn a_mark_between_an_outcome_and_the_end_of_its_line_holds_the_outcome() {
     crate::core::wal::remove_for(&path_str(&to));
 }
 
+/// `rdb-shard backup` waits for the decided transactions of every database
+/// in the backup, not of the one it is connected to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_prepared_transactions_of_every_database_are_listed() {
+    init_globals();
+    let s3 = fake_s3::start();
+    let base = tempfile::tempdir().unwrap();
+    let (root, shop) = (path_str(base.path()), path_str(&base.path().join("shop")));
+    let db = Arc::new(Database::new(&root).await);
+    std::fs::create_dir_all(&shop).unwrap();
+    let other = Arc::new(Database::new(&shop).await);
+    ok(&other, "CREATE TABLE t (id INT)").await;
+    let service = BackupService::connect(config(&s3, 0), &root).await.expect("connect");
+    let none = |name: &str| (name.to_string(), None);
+    assert_eq!(service.prepared_everywhere().unwrap(), [none("default"), none("shop")]);
+    #[cfg(feature = "sharding_2pc")]
+    {
+        let tx = other.transactions.begin();
+        let out = execute_in_txn(recognize_query_purpose("INSERT INTO t (id) VALUES (1)").unwrap(), other.clone(), tx).await;
+        assert_ne!(out.first(), Some(&3), "{}", String::from_utf8_lossy(&out[1..]));
+        other.prepare_transaction(tx, "rdb2pc:gw:1", || Ok(())).unwrap();
+        let listed = service.prepared_everywhere().unwrap();
+        assert_eq!(listed, [none("default"), ("shop".to_string(), Some("rdb2pc:gw:1".to_string()))]);
+        other.finish_prepared("rdb2pc:gw:1", true, None, || {}).unwrap();
+        assert_eq!(service.prepared_everywhere().unwrap(), [none("default"), none("shop")]);
+    }
+    drop(db);
+    drop(other);
+    crate::core::wal::remove_for(&root);
+    crate::core::wal::remove_for(&shop);
+}
+
 /// A mark goes with the last snapshot it can be restored from, and one
 /// taken with no snapshot before it is never called restorable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
