@@ -1339,6 +1339,65 @@ async fn the_rights_of_a_functions_name_are_those_of_its_overloads() {
     assert!(privileges::is_definer(&rows, &key_of(&rows, "function", "f", 2)), "{rows:?}");
 }
 
+/// Statements that change the grants of one function's overloads at once keep
+/// its owner and what was revoked from PUBLIC, and each other's grants; so
+/// does a settling that finds an overload without rows of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grants_on_the_overloads_of_a_function_at_once_keep_its_rights() {
+    use crate::core::rql::privileges::{self, AclRow};
+    use crate::core::rql::routine_rights::{key_of, settle};
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "x1", "x2"]).await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT 2'",
+        "REVOKE EXECUTE ON FUNCTION f FROM PUBLIC",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let held = |rows: &[AclRow]| {
+        for args in [1, 2] {
+            let key = key_of(rows, "function", "f", args);
+            assert!(privileges::owns(rows, "alice", &key) && !privileges::may_execute(rows, "nobody", &key), "{rows:?}");
+        }
+    };
+    let grants = |role: &'static str| {
+        let db = db.clone();
+        async move {
+            let mut s = session(&db);
+            act_as(&mut s, Some("alice"));
+            for _ in 0..15 {
+                ok(&db, &mut s, &format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {role}")).await;
+                ok(&db, &mut s, &format!("REVOKE EXECUTE ON FUNCTION f(int) FROM {role}")).await;
+            }
+        }
+    };
+    let (one, two) = (tokio::spawn(grants("x1")), tokio::spawn(grants("x2")));
+    one.await.unwrap();
+    two.await.unwrap();
+    let rows = privileges::load(&db, None).await.unwrap();
+    held(&rows);
+    for role in ["x1", "x2"] {
+        assert!(!privileges::may_execute(&rows, role, &key_of(&rows, "function", "f", 1)), "{role}: {rows:?}");
+        assert!(privileges::may_execute(&rows, role, &key_of(&rows, "function", "f", 2)), "{role}: {rows:?}");
+    }
+    // What another node's settling left of a GRANT: rows, and no marker.
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION f TO x1, x2").await;
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION f FROM x1, x2").await;
+    let left = AclRow {
+        relation: "@function/2:f".into(),
+        grantee: "x1".into(),
+        privilege: "EXECUTE".into(),
+        grantor: "alice".into(),
+        grantable: false,
+    };
+    privileges::put(&db, &left, None).await.unwrap();
+    settle(&db, "function", "f", None).await.unwrap();
+    held(&privileges::load(&db, None).await.unwrap());
+}
+
 /// A LOCK asks for a right that fits its mode, a VACUUM of a table for its
 /// owner or a role that may MAINTAIN it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

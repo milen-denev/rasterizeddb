@@ -249,7 +249,10 @@ pub async fn dropped(database: &Arc<Database>, kind: &str, name: &str, tx: Optio
 }
 
 /// Gives each overload of `name` rows of its own, for some to be changed
-/// before [`settle`]; `false` when there is one, whose are the name's.
+/// before [`settle`]; `false` when there is one, whose are the name's. A
+/// statement that is in no block holds `privileges::naming_all` of the names
+/// from before the first of these to after the last [`settle`]: another's
+/// `settle` between the two would take the rows it is about to change away.
 pub async fn tell_apart(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<bool, String> {
     let there = there(database, kind, name, tx).await?;
     if there.len() < 2 {
@@ -261,18 +264,22 @@ pub async fn tell_apart(database: &Arc<Database>, kind: &str, name: &str, tx: Op
 }
 
 /// After the own rows of overloads of `name` were changed: the name's are
-/// their sum again.
+/// their sum again. They stay as they are when an overload has no rows of its
+/// own any more ([`OVERLOAD`]): what is left is not all the name's rights.
 pub async fn settle(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
     let key = name_key(kind, name);
-    let mut sets = Overloads::new();
+    let (mut sets, mut marked) = (Overloads::new(), BTreeSet::new());
     for row in privileges::load(database, tx).await? {
         let Some((_, args, _)) = overload_of(&row.relation).filter(|(k, _, n)| *k == kind && *n == name) else { continue };
         let set = sets.entry(args).or_default();
-        if row.privilege != OVERLOAD {
+        if row.privilege == OVERLOAD {
+            marked.insert(args);
+        } else {
             set.push(AclRow { relation: key.clone(), ..row });
         }
     }
-    if sets.is_empty() {
+    sets.retain(|args, _| marked.contains(args));
+    if sets.is_empty() || there(database, kind, name, tx).await?.iter().any(|args| !marked.contains(args)) {
         return Ok(());
     }
     write(database, kind, name, &sets, false, tx).await

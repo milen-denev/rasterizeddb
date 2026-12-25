@@ -135,7 +135,7 @@ async fn routines_named(database: &Arc<Database>, target: &Target, tx: Option<Tx
 /// each with its name, and the ACL as it is then; refused where `me` (`None`:
 /// a superuser) may not. An overload has rows of its own from here on, and
 /// its name is put into `apart`: `routine_rights::settle` is due when the
-/// statement has ended.
+/// statement has ended, and `held` is let go after that.
 async fn routines_apart(
     database: &Arc<Database>,
     rows: &std::sync::Arc<Vec<AclRow>>,
@@ -143,9 +143,27 @@ async fn routines_apart(
     privs: &[String],
     me: Option<&str>,
     apart: &mut Vec<(&'static str, String)>,
+    held: &mut Vec<tokio::sync::MutexGuard<'static, ()>>,
     tx: Option<TxId>,
 ) -> Result<(Vec<(String, String)>, std::sync::Arc<Vec<AclRow>>), (&'static str, String)> {
-    use crate::core::rql::routine_rights::{key_of, tell_apart};
+    use crate::core::rql::routine_rights::{key_of, name_key, tell_apart};
+    if routines.is_empty() {
+        return Ok((Vec::new(), rows.clone()));
+    }
+    let mut names: Vec<(&'static str, String)> = routines.iter().map(|r| (r.kind, r.name.clone())).collect();
+    names.sort();
+    names.dedup();
+    // (A block keeps row locks.) The rows as they are once no other
+    // statement changes them.
+    let fresh = match tx {
+        None => {
+            let keys: Vec<String> = names.iter().map(|(kind, name)| name_key(kind, name)).collect();
+            held.extend(privileges::naming_all(database, &keys).await);
+            privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?
+        }
+        Some(_) => rows.clone(),
+    };
+    let rows = &fresh;
     if let Some(me) = me {
         for r in &routines {
             let key = key_of(rows, r.kind, &r.name, r.args);
@@ -154,9 +172,6 @@ async fn routines_apart(
             }
         }
     }
-    let mut names: Vec<(&'static str, String)> = routines.iter().map(|r| (r.kind, r.name.clone())).collect();
-    names.sort();
-    names.dedup();
     for (kind, name) in names {
         if tell_apart(database, kind, &name, tx).await.map_err(|e| ("XX000", e))? {
             apart.push((kind, name));
@@ -448,6 +463,8 @@ where
     let fail = |code: &'static str, message: String| (code, message);
     // The names of the functions whose overloads were told apart for this.
     let mut apart: Vec<(&'static str, String)> = Vec::new();
+    // No other statement writes their rights until this one has ended.
+    let mut held = Vec::new();
     let mut result: Result<&'static str, (&'static str, String)> = async {
         match statement {
             PrivilegeStatement::Grant { privileges: privs, target, grantees, grantable } => {
@@ -467,7 +484,7 @@ where
                     }
                 }
                 let asked = (!admin).then_some(me.as_str());
-                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, tx)).await?;
+                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, &mut held, tx)).await?;
                 tables.extend(of_routines);
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
@@ -545,7 +562,7 @@ where
                 let privs = privileges::privileges_for(privs, valid)
                     .map_err(|p| fail("0LP01", format!("invalid privilege type {p} for {label}")))?;
                 let asked = (!admin).then_some(me.as_str());
-                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, tx)).await?;
+                let (of_routines, rows) = Box::pin(routines_apart(database, &rows, routines, &privs, asked, &mut apart, &mut held, tx)).await?;
                 tables.extend(of_routines);
                 // PostgreSQL answers a role that holds no grant option on the
                 // schema with a warning and changes nothing; so does this.
@@ -856,6 +873,17 @@ where
                         return Err(fail("42501", format!("permission denied to reassign objects: must be able to SET ROLE \"{r}\"")));
                     }
                 }
+                // The names of these functions have the owner their overloads
+                // share, which may be another now.
+                apart = crate::core::rql::routine_rights::names_told_apart(&rows);
+                let rows = if tx.is_none() && !apart.is_empty() {
+                    let keys: Vec<String> =
+                        apart.iter().map(|(kind, name)| crate::core::rql::routine_rights::name_key(kind, name)).collect();
+                    held.extend(privileges::naming_all(database, &keys).await);
+                    privileges::load_shared(database, tx).await.map_err(|e| fail("XX000", e))?
+                } else {
+                    rows.clone()
+                };
                 let owned: Vec<AclRow> =
                     rows.iter().filter(|r| r.privilege == "OWNER" && from.contains(&r.grantee)).cloned().collect();
                 // What they were left, but for what is given an owner here.
@@ -863,9 +891,6 @@ where
                     from.contains(&r.grantee) && !owned.iter().any(|o| o.relation == r.relation)
                 });
                 privileges::hand_over_left(database, left, &to, tx).await.map_err(|e| fail("XX000", e))?;
-                // The names of these functions have the owner their overloads
-                // share, which may be another now.
-                apart = crate::core::rql::routine_rights::names_told_apart(&rows);
                 for r in owned {
                     privileges::forget_owner(database, &r.relation, tx).await.map_err(|e| fail("XX000", e))?;
                     let row = AclRow { relation: r.relation, grantee: to.clone(), privilege: "OWNER".into(), grantor: me.clone(), grantable: false };
@@ -923,6 +948,7 @@ where
             result = Err(("XX000", e));
         }
     }
+    drop(held);
     match result {
         Ok(tag) => send_command_complete(stream, tag).await,
         Err((code, message)) => fail_statement(state, stream, code, &message).await,

@@ -1326,11 +1326,29 @@ pub async fn forget_relation(database: &Arc<Database>, name: &str, tx: Option<Tx
 /// each statement by itself, do not take each other's. Not for a statement in
 /// a block, which keeps row locks between the two.
 pub(crate) async fn naming(database: &Database, name: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    NAMING[naming_slot(database, name)].lock().await
+}
+
+static NAMING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+
+fn naming_slot(database: &Database, name: &str) -> usize {
     use std::hash::{Hash, Hasher};
-    static NAMING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (database.id, name).hash(&mut hasher);
-    NAMING[(hasher.finish() % 64) as usize].lock().await
+    (hasher.finish() % 64) as usize
+}
+
+/// [`naming`] of several names, held together: each lock once, and all in one
+/// order, whoever takes them.
+pub(crate) async fn naming_all(database: &Database, names: &[String]) -> Vec<tokio::sync::MutexGuard<'static, ()>> {
+    let mut slots: Vec<usize> = names.iter().map(|name| naming_slot(database, name)).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut held = Vec::with_capacity(slots.len());
+    for slot in slots {
+        held.push(NAMING[slot].lock().await);
+    }
+    held
 }
 
 /// Sets role attribute `attr` of `role` to `value`, or clears it for
