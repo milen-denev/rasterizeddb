@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Collections;
+using System.Data;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -175,6 +176,39 @@ internal static class LiteralWriter
                 throw new NotSupportedException(
                     $"a parameter of type {value.GetType()} has no SQL literal in this driver; convert it to a supported type (text, a number, bool, Guid, a date/time type, byte[], or an array of those)");
         }
+    }
+
+    /// <summary>
+    /// The cast <paramref name="value"/> needs where a placeholder keeps its type (<see cref="Places"/>).
+    /// <paramref name="declared"/> is the parameter's own <see cref="DbType"/>, which an integer may be given
+    /// under: a 5 declared <c>Decimal</c> is one.
+    /// </summary>
+    public static ReadOnlySpan<byte> Cast(object? value, DbType? declared, Keeps keeps)
+    {
+        var typed = keeps is not (Keeps.Bare or Keeps.Wide);
+        var whole = value is int or long or short or byte or sbyte or ushort or uint or ulong;
+        if ((whole && declared is DbType.Decimal or DbType.VarNumeric or DbType.Currency)
+            || (value is decimal number && number.Scale == 0))
+        {
+            return typed ? "::numeric"u8 : default;
+        }
+
+        if (whole && declared is DbType.Double)
+        {
+            return typed ? "::float8"u8 : default;
+        }
+
+        if (value is double floating)
+        {
+            return !typed || double.IsFinite(floating) ? default : "::float8"u8;
+        }
+
+        var bigint = value is long or uint
+            || (value is ulong unsigned && unsigned <= long.MaxValue)
+            || (value is Int128 wide && wide >= long.MinValue && wide <= long.MaxValue)
+            || (value is BigInteger big && big >= long.MinValue && big <= long.MaxValue)
+            || (whole && declared is DbType.Int64);
+        return bigint && keeps is (Keeps.Typed or Keeps.Wide) ? "::bigint"u8 : default;
     }
 
     public static void WriteBool(ByteWriter w, bool value) => w.Write(value ? "true"u8 : "false"u8);

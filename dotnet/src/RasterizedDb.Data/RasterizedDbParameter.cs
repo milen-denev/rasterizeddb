@@ -141,6 +141,12 @@ public class RasterizedDbParameter : DbParameter
         LiteralWriter.WriteObject(writer, value);
     }
 
+    /// <summary>
+    /// The cast the value needs where a placeholder keeps its type, or nothing: a whole decimal alone is an
+    /// integer (<c>5 / 2</c> is 2), a small <c>long</c> is one that overflows, and <c>'NaN'</c> is a text.
+    /// </summary>
+    internal ReadOnlySpan<byte> Cast(Keeps keeps) => keeps == Keeps.Bare ? default : LiteralWriter.Cast(Value, _dbType, keeps);
+
     internal RasterizedDbParameter CloneParameter() => (RasterizedDbParameter)MemberwiseClone();
 }
 

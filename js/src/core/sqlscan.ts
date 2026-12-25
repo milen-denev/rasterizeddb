@@ -4,12 +4,15 @@
  * offsets, which is what the `\x01EXEC;` form's spans count.
  */
 import { encodeUtf8 } from './bytes.js';
+import { BARE, markPlaces } from './places.js';
 
 export interface Span {
   start: number;
   end: number;
   /** Zero-based parameter index. */
   param: number;
+  /** Whether a value here keeps its type (`places.ts`). */
+  keeps: number;
 }
 
 export interface ScannedSql {
@@ -39,10 +42,13 @@ function scan(sql: string): ScannedSql {
   let paramCount = 0;
   let second = -1;
   let sawSemicolon = -1;
+  // Strings, quoted names and comments, and the byte each is blanked with.
+  const skipped: [from: number, to: number, fill: number][] = [];
   const n = b.length;
   let i = 0;
   while (i < n) {
     const c = b[i]!;
+    const from = i;
     if (sawSemicolon >= 0 && second < 0 && c !== 0x20 && c !== 0x0a && c !== 0x0d && c !== 0x09 && c !== 0x3b) {
       // A comment after the last statement is not a second statement.
       if (!(c === 0x2d && b[i + 1] === 0x2d) && !(c === 0x2f && b[i + 1] === 0x2a)) second = i;
@@ -107,7 +113,7 @@ function scan(sql: string): ScannedSql {
           let v = 0;
           while (j < n && b[j]! >= 0x30 && b[j]! <= 0x39) v = v * 10 + (b[j++]! - 0x30);
           if (v >= 1) {
-            spans.push({ start: i, end: j, param: v - 1 });
+            spans.push({ start: i, end: j, param: v - 1, keeps: BARE });
             if (v > paramCount) paramCount = v;
           }
           i = j;
@@ -130,14 +136,28 @@ function scan(sql: string): ScannedSql {
             k++;
           }
           i = k;
+          skipped.push([from, i, 0x27]);
         } else i++;
         break;
       }
       default:
         i++;
     }
+    if (c !== 0x24 && i > from + 1) skipped.push([from, i, c === 0x27 || c === 0x22 ? c : 0x20]);
+  }
+  if (spans.length > 0) {
+    const masked = b.slice();
+    for (const [from, to, fill] of skipped) masked.fill(fill, from, to);
+    markPlaces(byteText(b), byteText(masked), spans);
   }
   return { utf8: b, spans, paramCount, secondStatementAt: second };
+}
+
+/** A character per byte, so that an index is a byte offset. */
+function byteText(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i += 4096) s += String.fromCharCode(...b.subarray(i, i + 4096));
+  return s;
 }
 
 function isIdent(c: number): boolean {
