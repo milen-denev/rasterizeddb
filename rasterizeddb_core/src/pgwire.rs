@@ -10852,6 +10852,22 @@ fn watch_step(
     }
 }
 
+/// `query` as the text path has it when it looks at its names: without its
+/// comments, and with a quoted name's spaces as they are kept
+/// (`rewrite_statement_text`).
+fn as_kept(query: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let plain = if query.contains("--") || query.contains("/*") {
+        Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query))
+    } else {
+        Cow::Borrowed(query)
+    };
+    match crate::core::sql_scan::spaced_identifiers(&plain) {
+        Some(text) => Cow::Owned(text),
+        None => plain,
+    }
+}
+
 async fn execute_watched<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -10875,17 +10891,22 @@ where
         .as_ref()
         .and_then(|l| l.iter().map(|x| pr::literal_class(x)).collect());
 
+    // What is asked below of the statement's names is asked of the text the
+    // text path reads: its comments out, and the names as they are kept.
+    let asked = as_kept(query);
+    let asked = asked.as_ref();
+
     // A temporary table hides the table of its name for this session
     // (`temp_tables`), and only the text path's rewrite knows it: a parse
     // learned before the temporary table was made names the real one. Such a
     // statement runs as text, and nothing is learned or forgotten for it.
-    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, query).is_some();
+    let names_a_temporary = !state.temp_tables.is_empty() && temp_tables::rewrite(&state.temp_tables, asked).is_some();
     // Nor a statement naming a catalogue: the text path guards and masks
     // it, and a learned parse would do neither.
-    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(query);
+    let names_a_catalogue = crate::core::rql::privileges::may_name_catalog(asked);
     // Nor one naming a table with an encrypted column: only the text path
     // is guarded against computing on its ciphertext.
-    let names_encrypted = crate::core::column_crypto::touches(database, query);
+    let names_encrypted = crate::core::column_crypto::touches(database, asked);
     let step = match watched_slot(state, database, &key, true) {
         _ if names_a_temporary || names_a_catalogue || names_encrypted => WatchStep::Text,
         None => WatchStep::Text,
@@ -10897,7 +10918,7 @@ where
     // parse learned before it lost the privilege. A refusal runs the text,
     // which answers it.
     let step = match step {
-        WatchStep::Run(_) if privilege_statements::check(database, state, query).await.is_some() => WatchStep::Text,
+        WatchStep::Run(_) if privilege_statements::check(database, state, asked).await.is_some() => WatchStep::Text,
         // Row-level security (R3) puts its predicates in on the text path
         // too: a parse learned without them would read every row.
         WatchStep::Run(_)
@@ -10905,7 +10926,7 @@ where
                 && !matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
@@ -10951,19 +10972,19 @@ where
             && !read_only
             && !crate::core::write_floor::is_low()
             && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
-            && privilege_statements::check(database, state, query).await.is_none()
+            && privilege_statements::check(database, state, asked).await.is_none()
             && (state.principal.may_administer()
                 || matches!(
                     crate::core::rql::policies::context(
                         database,
-                        query,
+                        asked,
                         &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
                         state.current_tx(),
                     )
                     .await,
                     Ok(None)
                 ))
-            && trigger_exec::triggered_write(database, state, query).await.is_none();
+            && trigger_exec::triggered_write(database, state, asked).await.is_none();
         match write {
             Write::Run(kind, text) if plain => {
                 state.learned_write = Some((query.to_string(), kind, text));

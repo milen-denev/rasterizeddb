@@ -1519,3 +1519,54 @@ async fn a_relation_is_asked_for_beside_labels_that_are_words_of_the_language() 
         assert_eq!(ok(&db, &mut s, sql).await, 0, "{sql}");
     }
 }
+
+/// A statement that has been run often is asked for as the first time was,
+/// for a table with a space in its name too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_statement_on_a_spaced_name_follows_grants_and_policies() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["app"]).await;
+    ok(&db, &mut s, "CREATE TABLE \"w s\" (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO \"w s\" (id, v) VALUES (1, 1)").await;
+    ok(&db, &mut s, "GRANT SELECT, UPDATE ON \"w s\" TO app").await;
+    let (read, write) = ("SELECT v FROM \"w s\" WHERE id = 1", "UPDATE \"w s\" SET v = 2 WHERE id = 1");
+    act_as(&mut s, Some("app"));
+    for _ in 0..8 {
+        assert_eq!(watched(&db, &mut s, read).await, Ok(1));
+        assert_eq!(watched(&db, &mut s, write).await, Ok(0));
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE \"w s\" ENABLE ROW LEVEL SECURITY").await;
+    act_as(&mut s, Some("app"));
+    assert_eq!(watched(&db, &mut s, read).await, Ok(0));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE \"w s\" DISABLE ROW LEVEL SECURITY").await;
+    ok(&db, &mut s, "REVOKE SELECT, UPDATE ON \"w s\" FROM app").await;
+    act_as(&mut s, Some("app"));
+    for sql in [read, write] {
+        let e = watched(&db, &mut s, sql).await.unwrap_err();
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+}
+
+/// Runs `sql` as a prepared statement without parameters runs.
+async fn watched(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
+    use tokio::io::AsyncReadExt;
+    s.state.statement_failed = false;
+    let key = Watched::Text(sql.into());
+    Box::pin(execute_watched(db, &mut s.state, &mut s.server, key, sql, Some(Vec::new()), &[], false)).await.unwrap();
+    let mut rows = 0;
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'D' => rows += 1,
+            b'C' => return Ok(rows),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
