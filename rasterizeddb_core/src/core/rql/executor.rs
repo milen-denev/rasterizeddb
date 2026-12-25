@@ -26470,6 +26470,10 @@ pub(crate) async fn lock_statement_set(database: &Arc<Database>, sql: &str) -> R
     if let Some(asking) = crate::core::rights::leave_out_unasked(database, &mut set) {
         asking.await;
     }
+    // Nor what a DDL on a table left out takes with it, its children.
+    if set.is_empty() {
+        return Ok(());
+    }
     let parents: Vec<(String, TableMode)> = set
         .iter()
         .filter(|(_, mode)| *mode == TableMode::RowExclusive)

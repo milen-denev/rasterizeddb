@@ -671,9 +671,10 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
     let (db, mut s) = with_kept(K).await;
     ok(&db, &mut s, "CREATE TABLE swept (id INT PRIMARY KEY)").await;
     ok(&db, &mut s, "GRANT TRUNCATE ON swept TO worker").await;
+    ok(&db, &mut s, &format!("CREATE TABLE {K}_child (id INT PRIMARY KEY, k INT REFERENCES {K} (id))")).await;
     let mut holder = session(&db);
     ok(&db, &mut holder, "BEGIN").await;
-    ok(&db, &mut holder, &format!("LOCK TABLE {K} IN ACCESS EXCLUSIVE MODE")).await;
+    ok(&db, &mut holder, &format!("LOCK TABLE {K}, {K}_child IN ACCESS EXCLUSIVE MODE")).await;
     act_as(&mut s, Some("worker"));
     ok(&db, &mut s, "SET lock_timeout = 2000").await;
     // (A wait for the holder would end as 55P03.)
@@ -688,6 +689,9 @@ async fn a_lock_is_asked_about_before_it_is_waited_for() {
         assert!(e.contains("42501"), "{sql}: {e}");
         ok(&db, &mut s, "ROLLBACK").await;
     }
+    // Nor are its children's. (By itself: a block sets the table aside first.)
+    let e = refused(&db, &mut s, &format!("ALTER TABLE {K} RENAME COLUMN id TO i")).await;
+    assert!(e.contains("42501"), "{e}");
     ok(&db, &mut holder, "ROLLBACK").await;
     for sql in ["BEGIN", "LOCK TABLE mine", "LOCK TABLE swept IN SHARE MODE", "LOCK TABLE mine, swept IN ACCESS SHARE MODE", "COMMIT"] {
         ok(&db, &mut s, sql).await;
