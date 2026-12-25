@@ -2305,6 +2305,10 @@ async fn a_column_only_table_that_cannot_be_opened_says_why() {
         ok(&db, &mut s, sql).await;
     }
     // The check of the text says nothing of the table: the open refuses it.
+    // (But for the mode that refuses nothing.)
+    if crate::core::rights::shadowing() {
+        return;
+    }
     roles(&db, &mut s, &["stranger"]).await;
     crate::core::rights::test_hooks::pass_over("guard_cwo");
     act_as(&mut s, Some("stranger"));
