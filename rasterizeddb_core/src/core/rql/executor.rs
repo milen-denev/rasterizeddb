@@ -18286,10 +18286,13 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         }
         let mut restarted = Vec::new();
         for table in &tables {
-            let owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
+            let mut owned = match Box::pin(crate::core::rql::sequence_catalog::restarted_with(database, table, tx)).await {
                 Ok(owned) => owned,
                 Err(e) => return ddl_error(&e),
             };
+            // A temporary table's have no row that tells them.
+            let temporaries = crate::core::rql::sequence_catalog::temporaries_of(database.id, table);
+            owned.extend(temporaries.iter().filter_map(|name| crate::core::rql::sequence_catalog::temporary_def(database, name)));
             for def in owned {
                 restarted.push(def.name.clone());
                 if let Err(e) = Box::pin(crate::core::rql::sequence_catalog::restart(database, def, tx)).await {
