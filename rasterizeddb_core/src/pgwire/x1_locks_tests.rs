@@ -185,3 +185,55 @@ async fn writers_of_many_rows_and_lockers_of_one_lose_nothing() {
     }
     assert_eq!(column(&ok(&db, &mut s, "select v from t where id in (1, 1400) order by id").await), ["10", "50"]);
 }
+
+/// The buckets of one stretch of time go together where the rows a view keeps
+/// of them do not say whose they are; a reader of one delays both. A view of
+/// another owner over the same table keeps each once too.
+///
+/// Mutation: the bucket nobody reads goes alone: after the start the view
+/// counts the other one's rows twice.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_whose_owner_is_held_counts_each_bucket_once_after_a_start() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let db = db().await;
+    let (mut s, mut reader) = (session(&db), session(&db));
+    for sql in [
+        "CREATE ROLE ow",
+        "CREATE ANALYTICS TABLE bv (ts TIMESTAMPTZ NOT NULL, k INT NOT NULL, v INT) \
+         WITH (partition_interval = '1 day', partition_by = 'k', partitions = 2)",
+        "CREATE MATERIALIZED VIEW bv_k WITH (refresh = 'continuous') AS SELECT k, count(*) AS c FROM bv GROUP BY k",
+        "CREATE MATERIALIZED VIEW bv_free WITH (refresh = 'continuous') AS SELECT k, count(*) AS c FROM bv GROUP BY k",
+        "INSERT INTO bv SELECT TIMESTAMPTZ '2026-01-01 05:00+00', g, 1 FROM generate_series(1, 8) g",
+        "REFRESH MATERIALIZED VIEW bv_k",
+        "REFRESH MATERIALIZED VIEW bv_free",
+        "GRANT SELECT ON bv TO ow",
+        "ALTER MATERIALIZED VIEW bv_k OWNER TO ow",
+        "CREATE POLICY every_row ON bv USING (true)",
+        "ALTER TABLE bv ENABLE ROW LEVEL SECURITY",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let buckets = "SELECT relname FROM pg_class WHERE relname LIKE 'bv_p%' ORDER BY 1";
+    let names = column(&ok(&db, &mut s, buckets).await);
+    assert_eq!(names.len(), 2, "{names:?}");
+    for read in [&names[1], &names[0]] {
+        ok(&db, &mut reader, "BEGIN").await;
+        ok(&db, &mut reader, &format!("SELECT count(*) FROM {read}")).await;
+        ok(&db, &mut s, "ALTER TABLE bv SET (retention = '1 day')").await;
+        pass_now(&db).await;
+        // As after a start: what the stores have is not known any more.
+        db.views.rollups.clear();
+        for view in ["bv_k", "bv_free"] {
+            assert_eq!(column(&ok(&db, &mut s, &format!("SELECT sum(c) FROM {view}")).await), ["8"], "{view} beside a reader of {read}");
+        }
+        assert_eq!(column(&ok(&db, &mut s, buckets).await), names);
+        ok(&db, &mut reader, "COMMIT").await;
+    }
+    pass_now(&db).await;
+    db.views.rollups.clear();
+    assert!(ok(&db, &mut s, buckets).await.is_empty());
+    for view in ["bv_k", "bv_free"] {
+        assert_eq!(column(&ok(&db, &mut s, &format!("SELECT sum(c) FROM {view}")).await), ["8"], "{view}");
+    }
+}
