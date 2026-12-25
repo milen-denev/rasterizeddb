@@ -534,3 +534,20 @@ async fn a_temporary_table_hides_a_permanent_one_while_it_is_there() {
     ])
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_counter_is_asked_of_a_column_that_is_there() {
+    in_order(&[""], &[
+        ("A create table gx (a int, b serial)", ""),
+        ("A create view gv as select a from gx", ""),
+        ("A select pg_get_serial_sequence('GX', 'b')", "public.gx_b_seq"),
+        ("A select pg_get_serial_sequence('gx', 'a')", "NULL"),
+        ("A select pg_get_serial_sequence('gv', 'a')", "NULL"),
+        ("A select pg_get_serial_sequence('gx', 'nosuch')", "!42703 column \"nosuch\" of relation \"gx\" does not exist"),
+        ("A select pg_get_serial_sequence('nosuch', 'a')", "!42P01 relation \"nosuch\" does not exist"),
+        ("A alter table gx alter a add generated always as identity", "!55000 column \"a\" of relation \"gx\" must be declared NOT NULL"),
+        ("A alter table gx alter a drop identity", "!55000 column \"a\" of relation \"gx\" is not an identity column"),
+        ("A alter table gx alter a drop identity if exists", ""),
+    ])
+    .await;
+}

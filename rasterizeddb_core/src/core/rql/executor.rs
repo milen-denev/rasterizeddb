@@ -31731,7 +31731,7 @@ async fn alter_table_action(
                 if crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_none() {
                     let message = format!("column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name);
                     if rest.is_empty() {
-                        return ddl_error(&message);
+                        return ddl_error(&format!("55000: {message}"));
                     }
                     crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
                     return ddl_ok(0);
@@ -32073,7 +32073,7 @@ fn set_generated(
         .ok_or_else(unsupported)?;
     let expression = if rest.is_empty() {
         if column_default::identity_of(&field.name, &schema.defaults).is_none() {
-            return Err(format!("column \"{}\" of relation \"{table}\" is not an identity column", field.name));
+            return Err(format!("55000: column \"{}\" of relation \"{table}\" is not an identity column", field.name));
         }
         column_default::expression_for(&field.name, &schema.defaults).unwrap_or_default().to_string()
     } else {
@@ -32138,15 +32138,15 @@ fn add_identity(
         return Err("identity column type must be smallint, integer, or bigint".to_string());
     }
     if column_default::identity_of(&field.name, &schema.defaults).is_some() {
-        return Err(format!("column \"{}\" of relation \"{table}\" is already an identity column", field.name));
+        return Err(format!("55000: column \"{}\" of relation \"{table}\" is already an identity column", field.name));
     }
     let current = schema.defaults.iter().rev().find(|d| d.column.eq_ignore_ascii_case(&field.name));
     if current.is_some_and(|d| !d.is_deleted && !d.expression.is_empty()) {
-        return Err(format!("column \"{}\" of relation \"{table}\" already has a default value", field.name));
+        return Err(format!("55000: column \"{}\" of relation \"{table}\" already has a default value", field.name));
     }
     if crate::core::rql::nullable::is_nullable(&field.name, &schema.fields) {
         return Err(format!(
-            "column \"{}\" of relation \"{table}\" must be declared NOT NULL before identity can be added",
+            "55000: column \"{}\" of relation \"{table}\" must be declared NOT NULL before identity can be added",
             field.name
         ));
     }

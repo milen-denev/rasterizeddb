@@ -578,7 +578,7 @@ async fn prepare_calls(
     // the sequence it is given.
     let given = if lower_has(b"pg_get_serial_sequence") {
         let explicit = sequence_catalog::load(database, None, tx).await.unwrap_or_default();
-        Some(fold_serial_sequence(database, &explicit, stmt))
+        Some(fold_serial_sequence(database, &explicit, stmt)?)
     } else {
         None
     };
@@ -708,8 +708,8 @@ fn strip_computed_regclass(stmt: &str) -> Option<String> {
 
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:
 /// the sequence the column's default reads (`'public.t_id_seq'`), or one
-/// `OWNED BY` it, or NULL.
-fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &str) -> String {
+/// `OWNED BY` it, or NULL. A table or a column that is not there is refused.
+fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &str) -> Result<String, (&'static str, String)> {
     let lower = stmt.to_ascii_lowercase();
     let mut out = String::with_capacity(stmt.len());
     let mut cursor = 0;
@@ -794,6 +794,22 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                     .find(|d| same(&d.owned_by, &format!("{table}.{column}")))
                     .map(|d| d.name.clone())
             });
+        if answer.is_none() && !crate::core::rql::catalog_views::is_catalog_view(&table) && !database.views.contains(&table) {
+            let shown = crate::core::sql_scan::shown_spaces;
+            let Some(kept) = database.relation_names().into_iter().find(|t| same(t, &table)) else {
+                if explicit.iter().any(|d| same(&d.name, &table)) {
+                    return Err(("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown(&column), shown(&table))));
+                }
+                return Err(("42P01", format!("relation \"{}\" does not exist", shown(&table))));
+            };
+            let there = database.schema_view(&kept).is_none_or(|view| {
+                let hidden = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].contains(&column.as_str());
+                hidden || view.schema().fields.iter().any(|f| !f.is_deleted && same(&f.name, &column))
+            });
+            if !there {
+                return Err(("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown(&column), shown(&table))));
+            }
+        }
         out.push_str(&stmt[cursor..at]);
         match answer {
             Some(seq) => {
@@ -810,7 +826,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         from = cursor;
     }
     out.push_str(&stmt[cursor..]);
-    out
+    Ok(out)
 }
 
 /// Table DDL that bears on sequences: a table may not take a sequence's
