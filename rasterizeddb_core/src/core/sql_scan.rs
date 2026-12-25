@@ -1462,7 +1462,7 @@ pub fn block_comment_end(bytes: &[u8], start: usize) -> usize {
 /// the end alone, so a statement and what is left of it after its first words
 /// are cut off read the same.
 #[derive(Default)]
-pub(crate) struct CommentEnds {
+pub struct CommentEnds {
     /// Once a comment was not closed: each later `/*` and `*/` by position,
     /// with where the comment around it ends (`usize::MAX`: it does not).
     /// Without it a text full of such comments is read through for each one.
@@ -1472,7 +1472,7 @@ pub(crate) struct CommentEnds {
 impl CommentEnds {
     /// Index just past the block comment opening at `start`. Asked in the
     /// order of the text.
-    pub(crate) fn end(&mut self, bytes: &[u8], start: usize) -> usize {
+    pub fn end(&mut self, bytes: &[u8], start: usize) -> usize {
         let body = (start + 2).min(bytes.len());
         let nested = match &self.closes {
             Some(closes) => Self::closing(closes, body),
