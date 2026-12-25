@@ -3725,6 +3725,7 @@ async fn route_insert(
     // partition is known, and they are taken apart some at a time.
     let mut wire: Vec<u8> = Vec::new();
     let mut wire_at = 0;
+    let mut types: Vec<u32> = Vec::new();
     // Each row as its tuple's pieces, the key among them or to be added.
     let mut rows: Vec<Vec<String>> = Vec::new();
     // What the tuples have of the named columns when there is no list.
@@ -3757,7 +3758,9 @@ async fn route_insert(
                 Err(e) => return Ok(Err(engine(e))),
             };
             wire_at = each_message(&found).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum();
-            let given = decode(&found[..wire_at]).names.len();
+            let described = decode(&found[..wire_at]);
+            types = described.types;
+            let given = described.names.len();
             if given > named.len() {
                 return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
             }
@@ -3768,6 +3771,18 @@ async fn route_insert(
         }
     }
     let from_query = matches!(shape.source, InsertSource::Query(_));
+    let tuple_of = |message: &[u8]| -> Vec<String> {
+        super::copy::data_row_fields(message)
+            .into_iter()
+            .zip(&named)
+            .enumerate()
+            .map(|(at, (value, column))| {
+                let value = value.map(|v| String::from_utf8_lossy(v).into_owned());
+                let cast = field(&loaded.fields, column).and_then(cast_of);
+                routed_literal(&value, types.get(at).copied().unwrap_or(0), cast)
+            })
+            .collect()
+    };
     // Each key column's place in a tuple, when the tuples carry it.
     let carried: Vec<Option<usize>> = key_at.iter().map(|at| at.filter(|at| *at < width)).collect();
     // The key columns the tuples leave out whose one default was computed:
@@ -3858,16 +3873,7 @@ async fn route_insert(
                 if kind != b'D' {
                     continue;
                 }
-                rows.push(
-                    super::copy::data_row_fields(message)
-                        .into_iter()
-                        .zip(&named)
-                        .map(|(value, column)| {
-                            let value = value.map(|v| String::from_utf8_lossy(v).into_owned());
-                            routed_literal(&value, field(&loaded.fields, column).and_then(cast_of))
-                        })
-                        .collect(),
-                );
+                rows.push(tuple_of(message));
             }
             wire_at = if taken == 0 { wire.len() } else { wire_at + taken };
         }
@@ -3943,6 +3949,22 @@ async fn route_insert(
             .collect();
         for (i, mut row) in rows.drain(..).enumerate() {
             let Some(partition) = parent.route(&keys[i]) else {
+                // A value its column cannot hold is told first.
+                let given: Vec<Vec<String>> = match &shape.source {
+                    InsertSource::Values { tuples, .. } => tuples
+                        .iter()
+                        .map(|span| crate::core::sql_scan::split_top_level(&stmt[span.clone()], b',').into_iter().map(|p| p.trim().to_string()).collect())
+                        .collect(),
+                    InsertSource::Defaults { .. } => Vec::new(),
+                    InsertSource::Query(_) => each_message(&wire)
+                        .filter(|(kind, _)| *kind == b'D')
+                        .take(number as usize + 1)
+                        .map(|(_, message)| tuple_of(message))
+                        .collect(),
+                };
+                if let Some(e) = Box::pin(unfit_value(database, state, loaded, &named, &given, !from_query)).await? {
+                    return Ok(Err(e));
+                }
                 crate::core::rql::failing_row::at_tuple(&parent.name, i);
                 return Ok(Err(no_partition(loaded, &texts[i])));
             };
@@ -4056,6 +4078,69 @@ async fn route_insert(
         1 => Rewrite::Text(statements.texts.remove(0)),
         counted => Rewrite::Many { statements, verb: "INSERT", counted },
     }))
+}
+
+/// What the engine refuses the first value of `rows` with that its column of
+/// `named` cannot hold (22003, 22P02, 22001); `client` when a client wrote
+/// them. Asked once a row has no partition: PostgreSQL computes a row before
+/// it looks for one. A key that is an expression was computed already.
+async fn unfit_value(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    named: &[String],
+    rows: &[Vec<String>],
+    client: bool,
+) -> io::Result<Option<Failure>> {
+    let columns: Vec<Option<(&SchemaField, &str, bool)>> = named
+        .iter()
+        .map(|name| {
+            let column = field(&loaded.fields, name)?;
+            let cast = rounding_cast(column, &loaded.schema).or_else(|| cast_of(column))?;
+            Some((column, cast, loaded.parent.keys.iter().any(|k| k.eq_ignore_ascii_case(name))))
+        })
+        .collect();
+    let mut asked: Vec<(String, &str)> = Vec::new();
+    let mut of: Vec<&SchemaField> = Vec::new();
+    for row in rows {
+        for (written, column) in row.iter().zip(&columns) {
+            let Some((column, cast, key)) = *column else { continue };
+            let fits = match dp::plain_literal(written) {
+                Some(None) => true,
+                Some(Some(value)) => match cast {
+                    "smallint" => value.parse::<i16>().is_ok(),
+                    "integer" => value.parse::<i32>().is_ok(),
+                    "bigint" => value.parse::<i64>().is_ok(),
+                    "text" => column.text_typmod().is_none(),
+                    _ => false,
+                },
+                None => key || written.eq_ignore_ascii_case("DEFAULT"),
+            };
+            if !fits {
+                asked.push((written.clone(), cast));
+                of.push(column);
+            }
+        }
+    }
+    for (asked, of) in asked.chunks(VALUES_PER_QUERY).zip(of.chunks(VALUES_PER_QUERY)) {
+        // (Its privileges were asked already, as a query's of the rows.)
+        let was = std::mem::replace(&mut state.partition_internal, true);
+        let ran = evaluate(database, state, asked, client).await;
+        state.partition_internal = was;
+        let values = match ran? {
+            Ok(values) => values,
+            Err(e) => return Ok(Some(e)),
+        };
+        for (column, value) in of.iter().zip(&values) {
+            if column.db_type == crate::core::db_type::DbType::STRING
+                && let Some(value) = value
+                && let Err(e) = crate::core::rql::type_modifier::assign_bytes(column, value.as_bytes())
+            {
+                return Ok(Some(engine(e)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The most bytes of a query's rows taken apart at once, and of the tuples
@@ -4178,11 +4263,17 @@ async fn key_values(
 /// row. A text, a whole number and a boolean are written bare: the column
 /// they go into gives them the type a cast would, and a row of bare values
 /// is read far faster than a row of casts. Every other type keeps its cast.
-fn routed_literal(value: &Option<String>, cast: Option<&str>) -> String {
+/// One of the type `oid` that the assignment changes is cast from it: a
+/// fraction is rounded into an integer, a boolean's text is a word.
+fn routed_literal(value: &Option<String>, oid: u32, cast: Option<&str>) -> String {
     match (value, cast) {
         (None, _) => "NULL".to_string(),
+        (Some(v), Some("text")) if oid == 16 => if v == "t" { "'true'" } else { "'false'" }.to_string(),
         (Some(v), Some("text")) => format!("'{}'", v.replace('\'', "''")),
         (Some(v), Some("smallint" | "integer" | "bigint")) if whole_number(v) => v.clone(),
+        (Some(_), Some(to @ ("smallint" | "integer" | "bigint"))) if matches!(oid, 700 | 701 | 1700) => {
+            format!("CAST({} AS {to})", literal(value, super::trigger_exec::cast_of_oid(oid)))
+        }
         _ => literal(value, cast),
     }
 }

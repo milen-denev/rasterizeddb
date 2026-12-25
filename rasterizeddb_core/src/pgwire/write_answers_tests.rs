@@ -1267,3 +1267,36 @@ async fn do_nothing_beside_a_row_the_snapshot_does_not_show() {
         }
     }
 }
+
+/// A value its column cannot hold is told before a row's missing partition,
+/// and a query's fraction is rounded into an integer column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_is_refused_before_the_partition_is_looked_for() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rp (id INT, a SMALLINT, d DATE, n NUMERIC(4,1), c VARCHAR(3), t TEXT) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut s, "CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (10) TO (20)").await;
+    for (sql, code) in [
+        ("INSERT INTO rp VALUES (50, 99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 'x')", "22P02"),
+        ("INSERT INTO rp VALUES (50, 1, 'zz')", "22007"),
+        ("INSERT INTO rp VALUES (50, 1, NULL, 99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 1, NULL, 1, 'abcd')", "22001"),
+        ("INSERT INTO rp VALUES (99999999999, 1)", "22003"),
+        ("INSERT INTO rp (a) VALUES (99999)", "22003"),
+        ("INSERT INTO rp VALUES (50, 40000 + 0)", "22003"),
+        ("INSERT INTO rp VALUES (1, 1), (50, 1), (2, 'x')", "22P02"),
+        ("INSERT INTO rp SELECT 50, 99999", "22003"),
+        ("INSERT INTO rp SELECT g, 99999 FROM generate_series(5, 51) g", "22003"),
+        ("INSERT INTO rp SELECT 50, 1, NULL, NULL, 'abcde'", "22001"),
+        ("INSERT INTO rp SELECT g * 30, 1, NULL, NULL, repeat('a', g::int) FROM generate_series(1, 5) g", "23514"),
+        ("INSERT INTO rp VALUES (50, 1, '2020-01-01', 1.25, 'abc  ', 'x')", "23514"),
+        ("INSERT INTO rp DEFAULT VALUES", "23514"),
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, code, "{sql}");
+    }
+    ok(&db, &mut s, "INSERT INTO rp SELECT g, 2.5::float8, NULL, NULL, NULL, true FROM generate_series(5, 15, 10) g").await;
+    ok(&db, &mut s, "INSERT INTO rp SELECT 1.7, 2.5").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, a, t FROM rp ORDER BY id").await, ["2,3,NULL", "5,2,true", "15,2,true"]);
+}
