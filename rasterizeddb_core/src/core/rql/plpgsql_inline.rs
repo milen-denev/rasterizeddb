@@ -50,6 +50,7 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
             return None;
         }
         let (ty, constant, not_null) = crate::core::rql::plpgsql_statements::plain_type(ty);
+        let ty = if ty == crate::core::rql::plpgsql_statements::RESULT { return_type } else { ty };
         // An expression refuses no NULL.
         if not_null || is_row(name, ty, body) {
             return None;

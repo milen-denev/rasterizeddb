@@ -341,6 +341,8 @@ mod n1_catalog_tests;
 #[cfg(test)]
 mod n1_function_tests;
 #[cfg(test)]
+mod o1_name_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
@@ -4632,6 +4634,9 @@ struct SessionState {
     /// Where in the bodies that ran the error under way was raised, the
     /// innermost first (`plpgsql_context`), until the client is told.
     raised_in: Vec<String>,
+    /// The bodies under way and the statement each is at, the outermost
+    /// first, while one may ask (`plpgsql_context::enter`).
+    called_in: Vec<(usize, Vec<String>)>,
     /// An error of a `COMMIT`, worded for the session's role already: while
     /// the block's own tables and grants were still there to ask.
     key_settled: Option<String>,
@@ -5270,6 +5275,7 @@ impl SessionState {
             failing_row: None,
             copy_place: None,
             raised_in: Vec::new(),
+            called_in: Vec::new(),
             key_settled: None,
             body_text: None,
             error_base: Some(0),

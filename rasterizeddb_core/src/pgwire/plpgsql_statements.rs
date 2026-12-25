@@ -568,6 +568,7 @@ pub(super) async fn diagnostics(
                 None if ctx.trigger.function == "inline_code_block" => ("0".to_string(), 20),
                 None => (crate::core::rql::catalog_model::routine_oid(&ctx.trigger.function, &[]).to_string(), 20),
             },
+            "PG_CONTEXT" => (super::plpgsql_context::now(state), 25),
             "RETURNED_SQLSTATE" => (taken(vars, TAKEN_CODE).unwrap_or("").to_string(), 25),
             "MESSAGE_TEXT" => (taken(vars, TAKEN_MESSAGE).unwrap_or("").to_string(), 25),
             "PG_EXCEPTION_CONTEXT" => (context_taken(vars).to_string(), 25),

@@ -326,7 +326,11 @@ impl Routine {
     /// The body to be run, the lines counted as they were written.
     pub(crate) fn parse_to_run(&self) -> Result<super::triggers::PlBlock, Refusal> {
         let before = self.around.0.bytes().filter(|b| *b == b'\n').count();
-        super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))
+        let mut block = super::triggers::parse_to_run(&format!("{}{}", "\n".repeat(before), self.body))?;
+        for (_, ty, _) in block.declarations.iter_mut().filter(|(_, ty, _)| ty == super::plpgsql_statements::RESULT) {
+            *ty = self.return_type.clone();
+        }
+        Ok(block)
     }
 
     /// The kind and the attributes as the `kind` column keeps them: `f` or
@@ -572,6 +576,9 @@ impl CallParameters {
 
 impl FunctionRegistry {
     fn add(&self, routine: &Routine) {
+        if routine.language == "plpgsql" && crate::core::sql_scan::contains_ignore_ascii_case(&routine.body, b"PG_CONTEXT") {
+            super::plpgsql_statements::ASKS_CONTEXT.store(true, Ordering::Relaxed);
+        }
         let rows = routine.may_give_rows();
         self.names.entry(routine.name.clone()).and_modify(|r| *r |= rows).or_insert(rows);
         if routine.variadic || routine.left_out() > 0 {

@@ -78,6 +78,14 @@ fn closes(text: &str) -> bool {
 /// block begin, its label standing as the type: no variable is called so.
 pub(crate) const LABEL: &str = "#label";
 
+/// PostgreSQL's name of the variable of a function's result, and the type it
+/// is declared with until the function is known (`Routine::parse_to_run`).
+pub(crate) const RESULT: &str = "$0";
+
+/// Whether a body asked for `PG_CONTEXT`: only then does each statement of a
+/// body say where it is before it runs (`plpgsql_context::enter`).
+pub(crate) static ASKS_CONTEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `x ALIAS FOR y`: the two names.
 pub(crate) fn alias(decl: &str) -> Option<(String, String)> {
     let mut words = decl.split_whitespace();
@@ -304,15 +312,17 @@ pub(crate) fn diagnostics(item: &str) -> Result<PlStmt, Refusal> {
         ]
         .contains(&what.as_str());
         let of_statement = ["ROW_COUNT", "PG_ROUTINE_OID"].contains(&what.as_str());
-        let known = if stacked { of_error } else { of_statement };
+        if what == "PG_CONTEXT" {
+            ASKS_CONTEXT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let known = what == "PG_CONTEXT" || if stacked { of_error } else { of_statement };
         match what.as_str() {
             _ if known => {}
             _ if of_error || of_statement => {
                 let which = if stacked { "STACKED" } else { "CURRENT" };
                 return Err(("42601", format!("diagnostics item {what} is not allowed in GET {which} DIAGNOSTICS")));
             }
-            // (The lines of a body are not kept.)
-            "PG_CONTEXT" => return Err(("0A000", format!("PL/pgSQL GET DIAGNOSTICS {what} is not supported yet"))),
+
             _ => return Err(("42601", format!("unrecognized GET DIAGNOSTICS item at or near \"{}\"", piece[at + 1..].trim()))),
         }
         items.push((target, what));
@@ -466,6 +476,10 @@ mod tests {
         let PlStmt::SelectInto { targets, query, .. } = &block.body[1] else { panic!("{:?}", block.body[1]) };
         assert_eq!((targets.as_slice(), query.contains("a AS x"), query.contains("t.x = 'x'")), (&["new.b".to_string()][..], true, true));
         assert_eq!(parse_plpgsql("BEGIN DECLARE x ALIAS FOR y; BEGIN NULL; END; END").unwrap_err().0, "0A000");
+        // The result is a variable, under the first of its names.
+        let block = parse_plpgsql("DECLARE r ALIAS FOR $0; q ALIAS FOR $0; BEGIN q := 1; RETURN r; END").unwrap();
+        assert_eq!(block.declarations, [("r".to_string(), RESULT.to_string(), None)]);
+        assert_eq!(block.body[0], PlStmt::Assign { target: "r".into(), expr: "1".into() });
     }
 
     #[test]
