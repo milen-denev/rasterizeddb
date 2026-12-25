@@ -2662,7 +2662,9 @@ impl Session {
         if shard == own || self.txn.status == b'E' || !names_a_table(text) {
             return Ok(own);
         }
-        if is_plain_read(text) {
+        // (What a string holds may be run too, and a write is not to run
+        // outside the block unseen.)
+        if reads_alone(|| crate::split::words_in_quotes_too(text)) {
             return Ok(shard);
         }
         Err((
@@ -4537,15 +4539,11 @@ fn refuted_before_effect(reply: &[u8]) -> bool {
 }
 
 /// Whether `text` names a table (reads or writes one): a word FROM, INTO,
-/// UPDATE, JOIN or TABLE outside quotes. `SAVEPOINT a`, `SELECT 1` and
-/// `SELECT now()` do not.
+/// UPDATE, JOIN or TABLE outside comments. `SAVEPOINT a`, `SELECT 1` and
+/// `SELECT now()` do not. One in quotes counts: a `DO` body is a string, behind
+/// another statement too, and so is a query given to a function.
 fn names_a_table(text: &str) -> bool {
-    let names = |w: &str| is_one_of(w, &["from", "into", "update", "join", "table"]);
-    // A body is a quoted string, and what it runs is in it.
-    if begins_with_word(past_comments(text), &["do", "create"]) {
-        return text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(names);
-    }
-    sql_words(text).any(names)
+    crate::split::words_in_quotes_too(text).any(|w| is_one_of(w, &["from", "into", "update", "join", "table"]))
 }
 
 /// The words of `text` outside its quotes and comments, read one at a time: a
@@ -4561,11 +4559,16 @@ fn is_one_of(word: &str, words: &[&str]) -> bool {
 /// A read that takes no lock and changes nothing: SELECT, WITH, TABLE,
 /// VALUES or SHOW, with no FOR UPDATE/SHARE and no data-changing word.
 fn is_plain_read(text: &str) -> bool {
-    if !sql_words(text).next().is_some_and(|w| is_one_of(w, &["select", "with", "table", "values", "show"])) {
+    reads_alone(|| sql_words(text))
+}
+
+/// [`is_plain_read`] of a statement's `words`.
+fn reads_alone<'a, W: Iterator<Item = &'a str>>(words: impl Fn() -> W) -> bool {
+    if !words().next().is_some_and(|w| is_one_of(w, &["select", "with", "table", "values", "show"])) {
         return false;
     }
     let mut after_for = false;
-    for w in sql_words(text) {
+    for w in words() {
         let locks = after_for && is_one_of(w, &["update", "share", "no", "key"]);
         if locks || is_one_of(w, &["insert", "update", "delete", "merge", "truncate"]) {
             return false;
@@ -4759,6 +4762,25 @@ pub(crate) mod tests {
         assert!(!is_plain_read("SELECT * FROM t -- a\rFOR /* b */ UPDATE"));
         assert!(names_a_table("DO $$ BEGIN UPDATE t SET a = 1; END $$") && !names_a_table("SAVEPOINT a /* from b */"));
         assert!(!names_a_table("SAVEPOINT a") && !names_a_table("SELECT 1") && !names_a_table("SELECT now()"));
+    }
+
+    /// Without two-phase commit, what a block on shard 2 does with a statement
+    /// for the home shard.
+    #[test]
+    fn a_write_in_a_string_does_not_leave_its_block_unseen() {
+        let mut s = session_of(crate::config::Config { two_phase: false, ..Default::default() }, None);
+        (s.txn.status, s.txn.shard) = (b'T', Some(2));
+        for sql in [
+            "SELECT 1; DO $$ BEGIN UPDATE plans SET n = 1; END $$",
+            "DO $$ BEGIN UPDATE plans SET n = 1; END $$",
+            "SELECT run('UPDATE plans SET n = 1')",
+            "UPDATE plans SET n = 1",
+        ] {
+            assert_eq!(s.within_block(0, sql).unwrap_err().0, "0A000", "{sql}");
+        }
+        for (sql, on) in [("SELECT n FROM plans -- update\r", 0), ("SELECT count_of('SELECT 1 FROM plans')", 0), ("SAVEPOINT a -- from", 2), ("SELECT 1", 2)] {
+            assert_eq!(s.within_block(0, sql).unwrap(), on, "{sql}");
+        }
     }
 
     #[test]
