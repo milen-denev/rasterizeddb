@@ -16029,7 +16029,7 @@ impl HeldUpserts {
         let spec = row_data.on_conflict_update.as_ref()?;
         let target = target?;
         let schema = target.schema();
-        if schema.special.is_special() {
+        if schema.special.is_special() || join_write_per_row_only(&schema.name) {
             return None;
         }
         // As `apply_conflict_update` reads it.
