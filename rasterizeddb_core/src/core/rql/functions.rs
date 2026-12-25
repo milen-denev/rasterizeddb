@@ -788,6 +788,26 @@ pub(crate) fn unlent_calls(sql: &str, made: &dyn Fn(&str) -> bool, kept: &[std::
     out
 }
 
+/// Whether `name`, which stands after `before` and before a parenthesis, is a
+/// relation's or a word of the grammar's, and the parenthesis a list of
+/// columns: `INSERT INTO t (a)`, `REFERENCES t (a)`, `PARTITION BY RANGE (a)`.
+fn lists_columns(before: &str, name: &str) -> bool {
+    let mut words = before.rsplit(|c: char| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase);
+    match words.next().as_deref() {
+        Some("INTO" | "TABLE" | "REFERENCES") => true,
+        Some("EXISTS") => words.next().as_deref() == Some("NOT") && words.next().as_deref() == Some("IF"),
+        Some("BY") => matches!(name, "range" | "list" | "hash") && words.next().as_deref() == Some("PARTITION"),
+        Some("PRIMARY" | "FOREIGN") => name == "key",
+        Some("USING") => name == "hash",
+        // `CREATE INDEX i ON t (a)`, where a join's `ON f(a)` is a call.
+        Some("ON") => crate::core::sql_scan::starts_with_keyword(before.trim_start(), "CREATE") && !before.contains('(') && {
+            let index = |w: String| w == "INDEX";
+            words.any(index)
+        },
+        _ => false,
+    }
+}
+
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here).
@@ -840,7 +860,7 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if bytes.get(k) != Some(&b'(') || !names(&word) {
+            if bytes.get(k) != Some(&b'(') || !names(&word) || lists_columns(&sql[..qualified_by.as_ref().map_or(start, |(q, _)| *q)], &word) {
                 continue;
             }
             let Some(close) = crate::core::sql_scan::matching_close(sql, k) else {
@@ -1815,5 +1835,25 @@ mod tests {
         let calls = calls_in("SELECT f(1, (2)), 'f(3)', t.f(4), public.f(5), \"f\"(6) FROM x", &names);
         let found: Vec<(String, Vec<String>)> = calls.into_iter().map(|c| (c.name, c.args)).collect();
         assert_eq!(found, [("f".into(), vec!["1".into(), "(2)".into()]), ("f".into(), vec!["5".into()]), ("f".into(), vec!["6".into()])]);
+    }
+
+    #[test]
+    fn a_list_of_columns_is_no_call() {
+        let found = |sql: &str| calls_in(sql, &|n: &str| ["sal", "hash", "range", "key"].contains(&n)).len();
+        for sql in [
+            "INSERT INTO sal (name) VALUES (1)",
+            "INSERT INTO public.sal (name) VALUES (1)",
+            "CREATE TABLE sal (id int, PRIMARY KEY (id))",
+            "CREATE TABLE IF NOT EXISTS sal (id int)",
+            "CREATE TABLE t (id int REFERENCES sal (id))",
+            "CREATE TABLE t (id int) PARTITION BY RANGE (id)",
+            "CREATE UNIQUE INDEX i ON sal (id)",
+            "CREATE INDEX i ON t USING hash (id)",
+        ] {
+            assert_eq!(found(sql), 0, "{sql}");
+        }
+        for sql in ["SELECT sal(1)", "SELECT * FROM a JOIN b ON sal(a.x) = b.x", "SELECT 1 ORDER BY range(2)", "INSERT INTO t (a) VALUES (sal(1))"] {
+            assert_eq!(found(sql), 1, "{sql}");
+        }
     }
 }
