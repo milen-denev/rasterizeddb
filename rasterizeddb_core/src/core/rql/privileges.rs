@@ -1330,13 +1330,24 @@ pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Opti
     let all = load(database, tx).await?;
     // One that was asked about is under a name with `__` too.
     let mark = to.starts_with("__") && !to.starts_with("__rdb_") && !open_to_all(&all, relation);
+    let marked = |name: &str| all.iter().any(|r| r.relation == name && r.privilege == ASKED);
+    let (was_marked, is_marked) = (marked(relation), marked(to));
     let mut rows: Vec<AclRow> = all.into_iter().filter(|r| r.relation == relation && r.privilege != ASKED).collect();
+    // None: one without an owner, or one whose rows are under the new name
+    // already (a materialized view's, moved with its table). What is there
+    // stays.
+    if rows.is_empty() {
+        if mark && !is_marked {
+            put(database, &asked_row(to, "public"), tx).await?;
+        }
+        if was_marked {
+            delete_where(database, &format!("relation = {}", crate::auth::quote(relation)), tx).await?;
+        }
+        return Ok(());
+    }
     if mark {
         let by = owner_of(&rows, relation).unwrap_or("public").to_string();
         rows.push(asked_row(relation, &by));
-    }
-    if rows.is_empty() {
-        return Ok(());
     }
     // (And whatever an object gone by now left under the new name.)
     for name in [relation, to] {
@@ -2079,6 +2090,13 @@ mod legacy_owner_tests {
         let rows = load(&db, None).await.unwrap();
         assert_eq!(owner_of(&rows, "__made"), Some("boss"));
         assert!(!open_to_all(&rows, "__made") && !allows(&rows, "app", "__made", "SELECT"));
+        // A second rename of the same object takes nothing away.
+        for _ in 0..2 {
+            rename(&db, "legacy_free", "__free", None).await.unwrap();
+            let rows = load(&db, None).await.unwrap();
+            assert_eq!(owner_of(&rows, "__free"), Some("boss"));
+            assert!(allows(&rows, "app", "__free", "SELECT") && !open_to_all(&rows, "__free"));
+        }
     }
 
     #[test]
