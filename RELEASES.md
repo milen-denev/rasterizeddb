@@ -68,7 +68,7 @@ This release keeps the databases of different customers on one server further ap
 ### Every server
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
-- **A function named by a word that is syntax before a parenthesis** (`in`, `any`, `values`, `table`) **is called with its name in quotes**, as in PostgreSQL: `"in"(1)`.
+- **A word that PostgreSQL keeps for its grammar does not call a function by its bare name**: `in (1)`, `cast(…)`, `values (…)` and a type's length, `varchar(5)`, are what they are in PostgreSQL also where a database has a function called so. Call it with its name in quotes, `"in"(1)`, or as `public.in(1)`. Where the word can only be a call (`both(1)`, `coalesce(a, b)`), the bare name goes on calling the function for its owner, and for everyone when a superuser owns it.
 - **A function that a job of the server calls runs as its owner**: one in the query of a continuous materialized view, when the job brings the view up to date. It reads and writes what its owner may.
 - **`DISCARD ALL` is refused in a `SECURITY DEFINER` body** (25001).
 - **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.

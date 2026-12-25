@@ -11,9 +11,15 @@
 //!   ([`KEYWORDS`]), but where its syntax cannot stand
 //!   (`Sites::may_be_called`). `left`, `right`, `like` and the others that
 //!   may name a function are not among them.
+//!   Those written as a call is ([`AS_A_CALL`], `coalesce(…)`) are none
+//!   either where only their grammar can be meant (`position(a IN b)`).
 //! - its place, quoted or not: the name before a column list (`INSERT INTO
 //!   t (`, an alias's `AS a (x, y)`, a `WITH` query's), a type with a
 //!   modifier, or a word that is syntax there (`ON CONFLICT (`, `SET (`).
+//!
+//! What is left of those words may be a routine's, by the rule for the names
+//! the engine answers (`functions::is_engines`): its owner's to call by the
+//! bare word, or every role's when a superuser owns it.
 //!
 //! In doubt it stays a call, as it was: a function's call that is not seen
 //! would be a statement refused.
@@ -36,6 +42,32 @@ const KEYWORDS: [&str; 107] = [
 
 fn is_keyword(word: &str) -> bool {
     KEYWORDS.binary_search(&word).is_ok()
+}
+
+/// The words of category `C` that are written as a function's call is,
+/// sorted: the grammar's, and by their arguments alone told from one.
+const AS_A_CALL: [&str; 34] = [
+    "coalesce", "extract", "greatest", "json", "json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg",
+    "json_query", "json_scalar", "json_serialize", "json_table", "json_value", "least", "merge_action", "normalize", "nullif",
+    "overlay", "position", "substring", "treat", "trim", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest",
+    "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
+
+/// Whether PostgreSQL keeps the unquoted `word` from being a function's name.
+pub(crate) fn is_the_grammars(word: &str) -> bool {
+    is_keyword(word) || AS_A_CALL.binary_search(&word).is_ok()
+}
+
+/// Those of them that `pg_catalog` has a function by the name of: in quotes,
+/// they are its, and any other a routine's.
+const IN_THE_CATALOGUE: [&str; 17] = [
+    "bit", "char", "current_user", "extract", "interval", "json_object", "normalize", "numeric", "overlay", "position",
+    "session_user", "substring", "system_user", "time", "timestamp", "varchar", "xmlexists",
+];
+
+/// Whether `word`, in quotes, can only be a routine's name.
+pub(crate) fn is_a_routines_in_quotes(word: &str) -> bool {
+    is_the_grammars(word) && !IN_THE_CATALOGUE.contains(&word)
 }
 
 /// Reserved words no grammar writes before a parenthesis: there one is a call
@@ -153,6 +185,9 @@ impl<'a> Sites<'a> {
         if bare && is_keyword(&word) && !self.may_be_called(name, &word) {
             return true;
         }
+        if bare && AS_A_CALL.contains(&word.as_str()) && self.has_its_grammar(name, &word) {
+            return true;
+        }
         self.is_named(first, name) || (bare && self.is_syntax(name, &word))
     }
 
@@ -163,6 +198,22 @@ impl<'a> Sites<'a> {
             "both" | "leading" | "trailing" => !(at > 0 && self.is_mark(at - 1, b'(') && self.before(at - 1, 1) == "trim"),
             _ => NEVER_BEFORE_ONE.contains(&word),
         }
+    }
+
+    /// Whether what is in the parentheses after the `word` at `at`, one of
+    /// [`AS_A_CALL`], is no list of arguments: `substring(a FROM 1)`,
+    /// `xmlforest(a AS b)`.
+    fn has_its_grammar(&self, at: usize, word: &str) -> bool {
+        const WORDS: [&str; 10] =
+            ["as", "both", "for", "from", "leading", "passing", "placing", "returning", "similar", "trailing"];
+        let open = at + 1;
+        let close = self.tokens[open].pair.unwrap_or(self.tokens.len());
+        (open + 1..close).filter(|t| self.tokens[*t].within == Some(open)).any(|t| {
+            let inner = self.word(t);
+            // (`a IS DISTINCT FROM b`, `t.for`.)
+            (WORDS.contains(&inner.as_str()) && self.before(t, 1) != "distinct" && !self.is_mark(t - 1, b'.'))
+                || (word == "position" && inner == "in")
+        })
     }
 
     fn is_mark(&self, at: usize, mark: u8) -> bool {
@@ -326,6 +377,10 @@ impl<'a> Sites<'a> {
             // `WHEN NOT MATCHED THEN INSERT (a) VALUES`.
             "insert" => before == "then" && matches!(after.as_str(), "values" | "overriding"),
             "sets" => before == "grouping",
+            // `now() AT TIME ZONE ('UTC')`.
+            "zone" => before == "time",
+            // `a LIKE b ESCAPE ('!')`: after the pattern, a value.
+            "escape" => self.follows_a_value(at),
             "cube" | "rollup" => self.in_group_by(at),
             "materialized" => before == "not" && self.before(at, 2) == "as",
             "force_quote" | "force_not_null" | "force_null" => self.opening(at, 1)[0] == "copy",
@@ -339,6 +394,22 @@ impl<'a> Sites<'a> {
             "copy" => after == "to",
             "reindex" => matches!(after.as_str(), "index" | "table" | "schema" | "database" | "system"),
             _ => false,
+        }
+    }
+
+    /// Whether the token before `at` ends a value. (That a `)` does is told by
+    /// [`Sites::is_named`].)
+    fn follows_a_value(&self, at: usize) -> bool {
+        const NONE: [&str; 39] = [
+            "all", "and", "as", "between", "by", "call", "case", "default", "distinct", "else", "elsif", "from", "function", "having",
+            "if", "ilike", "in", "is", "join", "lateral", "like", "limit", "not", "offset", "on", "or", "perform", "return", "returning",
+            "select", "symmetric", "then", "to", "until", "using", "values", "when", "where", "while",
+        ];
+        let Some(last) = at.checked_sub(1).filter(|last| *last >= self.tokens[at].statement) else { return false };
+        match self.tokens[last].kind {
+            Kind::Quoted | Kind::Literal | Kind::Mark(b']') => true,
+            Kind::Word => !NONE.contains(&self.word(last).as_str()),
+            Kind::Mark(_) => false,
         }
     }
 
@@ -386,6 +457,10 @@ mod tests {
     #[test]
     fn the_keywords_are_sorted_and_leave_the_ones_that_name_functions() {
         assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]), "binary search needs them sorted");
+        assert!(AS_A_CALL.windows(2).all(|w| w[0] < w[1]), "and these");
+        assert!(AS_A_CALL.iter().all(|w| !is_keyword(w) && is_the_grammars(w)));
+        assert!(IN_THE_CATALOGUE.iter().all(|w| is_the_grammars(w) && !is_a_routines_in_quotes(w)));
+        assert!(is_a_routines_in_quotes("in") && is_a_routines_in_quotes("coalesce") && !is_a_routines_in_quotes("lower"));
         for word in ["in", "table", "values", "any", "some", "all", "array", "case", "check", "with", "where"] {
             assert!(is_keyword(word), "{word}");
         }
@@ -416,6 +491,40 @@ mod tests {
         assert!(no_call("SELECT TRIM( TRAILING ('x') FROM a)", "TRAILING"));
         for sql in ["SELECT left(a, 1)", "SELECT 1 + left(a, 1)", "SELECT a FROM t WHERE left(a, 1) = 'x'"] {
             assert!(!no_call(sql, "left"), "{sql}");
+        }
+    }
+
+    /// A type with its length is one wherever it stands, and a word written
+    /// as a call is a call but where its arguments say otherwise.
+    #[test]
+    fn a_word_of_the_grammar_is_none_as_a_type_or_with_its_own_arguments() {
+        for (sql, word) in [
+            ("CREATE TABLE x (a varchar(5))", "varchar"),
+            ("SELECT a::varchar(5) FROM x", "varchar"),
+            ("SELECT CAST(a AS char (5)) FROM x", "char"),
+            ("SELECT cast(a AS int)", "cast"),
+            ("SELECT a, row(1, 2)", "row"),
+            ("SELECT timestamp(3) '2024-01-01'", "timestamp"),
+            ("SELECT a FROM x GROUP BY GROUPING SETS (a) HAVING grouping(a) = 0", "grouping"),
+            ("SELECT position('a' IN b)", "position"),
+            ("SELECT substring(b FROM 1 FOR 2)", "substring"),
+            ("SELECT overlay(b PLACING 'c' FROM 1)", "overlay"),
+            ("SELECT extract(year FROM now())", "extract"),
+            ("SELECT trim(both 'x' FROM b)", "trim"),
+            ("SELECT json_value(a, '$.b' RETURNING int)", "json_value"),
+        ] {
+            assert!(no_call(sql, word), "{sql}");
+        }
+        for (sql, word) in [
+            ("SELECT coalesce(a, 1)", "coalesce"),
+            ("SELECT position(a, b)", "position"),
+            ("SELECT substring((SELECT b FROM x), 1)", "substring"),
+            ("SELECT nullif(a IS DISTINCT FROM b, true)", "nullif"),
+            ("SELECT \"cast\"(1)", "\"cast\""),
+            ("SELECT \"position\"(1)", "\"position\""),
+            ("SELECT public.varchar(5)", "public.varchar"),
+        ] {
+            assert!(!no_call(sql, word), "{sql}");
         }
     }
 
@@ -553,6 +662,11 @@ mod tests {
             ("REVOKE UPDATE (b) ON x FROM y", "UPDATE"),
             ("MERGE INTO x USING y ON (a = b) WHEN NOT MATCHED THEN INSERT (a) VALUES (1)", "INSERT"),
             ("EXPLAIN (ANALYZE) SELECT 1", "EXPLAIN"),
+            ("SELECT now() AT TIME ZONE ('UTC')", "ZONE"),
+            ("SELECT a LIKE 'x' ESCAPE ('!')", "ESCAPE"),
+            ("SELECT a LIKE b ESCAPE ('!')", "ESCAPE"),
+            ("SELECT a LIKE $1 ESCAPE ('!')", "ESCAPE"),
+            ("SELECT a LIKE f(c) ESCAPE ('!')", "ESCAPE"),
             ("COPY (SELECT 1) TO STDOUT", "COPY"),
             ("COPY x TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (a))", "FORCE_QUOTE"),
         ] {
@@ -564,6 +678,9 @@ mod tests {
             ("SELECT a FROM x JOIN y ON conflict(x.a)", "conflict"),
             ("SELECT a FROM x JOIN y ON conflict(x.a) WHERE a > 1", "conflict"),
             ("SELECT over(1)", "over"),
+            ("SELECT a, zone(1)", "zone"),
+            ("SELECT DISTINCT ON (a) escape(b) FROM x", "escape"),
+            ("SELECT a FROM x WHERE a LIKE 'x' AND escape(b) = 'c'", "escape"),
             ("SELECT a FROM x WHERE set(1) = 2", "set"),
             ("SELECT cube(1) FROM x GROUP BY a", "cube"),
             ("SELECT a FROM x GROUP BY a ORDER BY cube(a)", "cube"),

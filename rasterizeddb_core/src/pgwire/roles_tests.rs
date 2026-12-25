@@ -4408,9 +4408,59 @@ async fn a_function_named_like_the_engines_is_its_owners_alone() {
         let row = format!("SELECT v || d FROM ann_rows WHERE id = {i}");
         assert_eq!(first_cell(&db, &mut s, &row).await.as_deref(), Some("abcabc"), "{role:?}");
         let time = first_cell(&db, &mut s, "SELECT localtimestamp(0)").await.unwrap();
-        assert_eq!(time == "eves", role == Some("eve"), "{role:?}: {time}");
+        // (A word of the grammar's: `a_word_of_the_grammar_calls_no_roles_function`.)
+        assert_ne!(time, "eves", "{role:?}");
         let pi = first_cell(&db, &mut s, "SELECT pi()").await.unwrap();
         assert_eq!(pi == "4", role == Some("eve"), "{role:?}: {pi}");
     }
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM hits").await.as_deref(), Some("1"));
+}
+
+/// A word PostgreSQL keeps for its grammar is no role's function: with its
+/// own syntax it is that, whoever made a function called so. Where it can be
+/// a call, it is its owner's by the bare word, and everyone's in quotes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_of_the_grammar_calls_no_roles_function() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["eve", "ann"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO eve, ann").await;
+    act_as(&mut s, Some("eve"));
+    for sql in [
+        "CREATE FUNCTION cast(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION in(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION varchar(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION both(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION coalesce(a text, b text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION substring(a text) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+        "CREATE FUNCTION mine(n int) RETURNS text LANGUAGE sql AS $$ SELECT 'eves'::text $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (role, name) in [(Some("eve"), "te"), (Some("ann"), "ta"), (None, "tb")] {
+        act_as(&mut s, role);
+        ok(&db, &mut s, &format!("CREATE TABLE {name} (id INT PRIMARY KEY, a varchar(5))")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name} (id, a) VALUES (1, 'abc')")).await;
+        for (sql, answer) in [
+            ("SELECT CAST(1 AS text)", "1"),
+            ("SELECT 'abcdef'::varchar(2)", "ab"),
+            ("SELECT count(*) FROM {t} WHERE id IN (1)", "1"),
+            ("SELECT substring(a FROM 1 FOR 2) FROM {t}", "ab"),
+            ("WITH mine (n) AS (SELECT 7) SELECT n FROM mine", "7"),
+            ("SELECT \"both\"(1)", "eves"),
+            ("SELECT public.both(1)", "eves"),
+            ("SELECT \"in\"(1)", "eves"),
+            ("SELECT mine(1)", "eves"),
+        ] {
+            let sql = sql.replace("{t}", name);
+            assert_eq!(first_cell(&db, &mut s, &sql).await.as_deref(), Some(answer), "{role:?}: {sql}");
+        }
+        let own = if role == Some("eve") { "eves" } else { "a" };
+        assert_eq!(first_cell(&db, &mut s, "SELECT coalesce('a', 'b')").await.as_deref(), Some(own), "{role:?}");
+        if role == Some("eve") {
+            assert_eq!(first_cell(&db, &mut s, "SELECT both(1)").await.as_deref(), Some("eves"));
+        } else {
+            refused(&db, &mut s, "SELECT both(1)").await;
+        }
+    }
 }

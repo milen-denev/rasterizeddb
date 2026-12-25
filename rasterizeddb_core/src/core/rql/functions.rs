@@ -35,7 +35,9 @@
 //! is told by who wrote it: before a call is looked for, those a text's
 //! writer means by a routine of its own are marked in it ([`marked_for`]),
 //! and so are those of each body and each view's query put in it. A call of
-//! such a name with no mark is the engine's, whoever runs the statement.
+//! such a name with no mark is the engine's, whoever runs the statement. A
+//! word of the grammar's (`in`, `coalesce`) is held as such a name, where it
+//! can be a call at all (`call_sites`); in quotes it is the routine's.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -687,8 +689,9 @@ struct Call {
     name: String,
     args: Vec<String>,
     at: Vec<usize>,
-    /// Written `public.f(…)`: never the engine's own function.
-    in_public: bool,
+    /// Written `public.f(…)`, or `"in"(…)` for a word of the grammar's:
+    /// never the engine's own function.
+    of_a_routine: bool,
 }
 
 /// After the name of a call: it is of the routine, not of the engine's own
@@ -712,12 +715,14 @@ fn is_known(database: &Database, name: &str) -> bool {
 /// Whether the engine answers calls of `name` (as [`ident`] reads it) itself,
 /// or reads the word before a parenthesis as syntax (`IN (…)`, `numeric(…)`).
 /// `engine_function_names.txt` has those the expression evaluator's own lists
-/// do not: aggregates, the session's functions, types and keywords. A word
-/// that is only grammar, and in some places ([`is_grammar`]) or never before a
-/// parenthesis, is not there: a function of the name is every role's.
+/// do not: aggregates, the session's functions and types. So is each word that
+/// PostgreSQL keeps from being a function's name, where it may be a call here
+/// (`call_sites`: `both(1)`). One that is grammar in some places alone
+/// (`filter`) is not: a function of the name is every role's.
 pub(crate) fn is_engines(name: &str) -> bool {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| include_str!("engine_function_names.txt").lines().map(str::trim).collect()).contains(name)
+        || super::call_sites::is_the_grammars(name)
         || name.starts_with("__rdb_")
         || !name.bytes().any(|b| b.is_ascii_uppercase())
             && (crate::core::rql::expr::is_function(name) || crate::core::rql::table_functions::is_row_function(name))
@@ -771,7 +776,7 @@ async fn marked_of(database: &Arc<Database>, sql: &str, writers: &[String], tx: 
         };
         let key = crate::core::rql::routine_rights::key_for(&rows, routine);
         let own = crate::core::rql::privileges::owner_of(&rows, &key).is_some_and(|owner| writers.iter().any(|w| w == owner));
-        if call.in_public || own || is_everyones(database, &rows, routine, tx).await {
+        if call.of_a_routine || own || is_everyones(database, &rows, routine, tx).await {
             put.push((name_end(sql, &call), OF_ITS_WRITER.to_string()));
         }
     }
@@ -857,7 +862,7 @@ async fn of_routines(database: &Arc<Database>, found: Vec<Call>, tx: Option<TxId
         let (name, of_its_writer) = unmarked(&written);
         if is_engines(name) {
             let routines = load(database, Some(name), tx).await.map_err(|e| ("XX000", e))?;
-            let called = Called { name: name.to_string(), args: call.args.len(), of_its_writer: of_its_writer || call.in_public };
+            let called = Called { name: name.to_string(), args: call.args.len(), of_its_writer: of_its_writer || call.of_a_routine };
             if called_function(database, &routines, &called, &rows, tx).await.is_none() {
                 continue;
             }
@@ -882,7 +887,7 @@ pub(crate) fn called_with(database: &Database, sql: &str) -> Vec<Called> {
     let known = |n: &str| is_known(database, n);
     let called = |c: Call| {
         let (name, of_its_writer) = unmarked(&c.name);
-        Called { name: name.to_string(), args: c.args.len(), of_its_writer: of_its_writer || c.in_public }
+        Called { name: name.to_string(), args: c.args.len(), of_its_writer: of_its_writer || c.of_a_routine }
     };
     let mut out: Vec<Called> = calls_in(sql, &known).into_iter().map(called).collect();
     out.sort();
@@ -998,61 +1003,6 @@ pub(crate) fn unlent_calls(sql: &str, made: &dyn Fn(&str) -> bool, kept: &[std::
     out
 }
 
-/// Whether `name`, which stands after `before` and before a parenthesis, is a
-/// relation's or a word of the grammar's, and the parenthesis a list of
-/// columns: `INSERT INTO t (a)`, `REFERENCES t (a)`, `PARTITION BY RANGE (a)`.
-fn lists_columns(before: &str, name: &str) -> bool {
-    let mut words = before.rsplit(|c: char| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase);
-    match words.next().as_deref() {
-        Some("INTO" | "TABLE" | "REFERENCES") => true,
-        Some("EXISTS") => words.next().as_deref() == Some("NOT") && words.next().as_deref() == Some("IF"),
-        Some("BY") => matches!(name, "range" | "list" | "hash") && words.next().as_deref() == Some("PARTITION"),
-        Some("PRIMARY" | "FOREIGN") => name == "key",
-        Some("USING") => name == "hash",
-        // `CREATE INDEX i ON t (a)`, where a join's `ON f(a)` is a call.
-        Some("ON") => crate::core::sql_scan::starts_with_keyword(before.trim_start(), "CREATE") && !before.contains('(') && {
-            let index = |w: String| w == "INDEX";
-            words.any(index)
-        },
-        _ => false,
-    }
-}
-
-/// `text` before its last word, and the word in capitals: empty where
-/// `text` ends with something else.
-fn last_word(text: &str) -> (&str, String) {
-    let text = text.trim_end();
-    let start = text.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map_or(0, |at| {
-        at + text[at..].chars().next().map_or(1, char::len_utf8)
-    });
-    (&text[..start], text[start..].to_ascii_uppercase())
-}
-
-/// Whether `name`, which stands after `before` and before a parenthesis, is
-/// the grammar's there, though a function may have the name elsewhere:
-/// `FILTER (WHERE …)`, `AT TIME ZONE (…)`, `ON CONFLICT (…)`, `ESCAPE (…)`.
-fn is_grammar(before: &str, name: &str) -> bool {
-    match name {
-        "filter" => before.trim_end().ends_with(')'),
-        "zone" => last_word(before).1 == "TIME",
-        "conflict" => {
-            let (rest, word) = last_word(before);
-            word == "ON" && rest.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("INTO"))
-        }
-        // After the pattern, a value.
-        "escape" => match last_word(before).1.as_str() {
-            "" => before.trim_end().ends_with(['\'', '"', ')', ']']),
-            word => ![
-                "SELECT", "DISTINCT", "ALL", "AND", "OR", "NOT", "WHERE", "HAVING", "WHEN", "THEN", "ELSE", "CASE", "BY", "ON", "IN", "LIKE",
-                "ILIKE", "TO", "FROM", "JOIN", "LATERAL", "BETWEEN", "SYMMETRIC", "RETURNING", "RETURN", "USING", "DEFAULT", "IF", "ELSIF",
-                "WHILE", "UNTIL", "PERFORM", "CALL", "FUNCTION", "LIMIT", "OFFSET", "VALUES", "IS", "AS",
-            ]
-            .contains(&word),
-        },
-        _ => false,
-    }
-}
-
 /// Every `name(…)` in `sql` outside literals, quoted identifiers and
 /// comments, whose name is one of `names` and which is not qualified by
 /// another relation (`t.f(…)` is no call here), and stands where a call can
@@ -1107,10 +1057,7 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
             while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if bytes.get(k) != Some(&b'(') || !names(&word) || lists_columns(&sql[..qualified_by.as_ref().map_or(start, |(q, _)| *q)], &word) {
-                continue;
-            }
-            if b != b'"' && qualified_by.is_none() && is_grammar(&sql[..start], &word) {
+            if bytes.get(k) != Some(&b'(') || !names(&word) {
                 continue;
             }
             let from = qualified_by.as_ref().map_or(start, |(q, _)| *q);
@@ -1126,9 +1073,12 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
                 .filter(|a| !a.is_empty())
                 .map(|a| (a.as_ptr() as usize - sql.as_ptr() as usize, a.to_string()))
                 .unzip();
-            let in_public = qualified_by.as_ref().is_some_and(|(_, q)| q == "public");
+            let of_a_routine = match &qualified_by {
+                Some((_, q)) => q == "public",
+                None => b == b'"' && super::call_sites::is_a_routines_in_quotes(&word),
+            };
             let span_start = qualified_by.map_or(start, |(q, _)| q);
-            out.push(Call { span: span_start..close + 1, name: word, args, at, in_public });
+            out.push(Call { span: span_start..close + 1, name: word, args, at, of_a_routine });
             continue;
         }
         i += 1;
@@ -2005,7 +1955,7 @@ async fn inline_marked(
             .map(|c| {
                 let (name, mark) = marked(&c.name).map_or_else(|| (c.name.clone(), None), |(name, mark)| (name, Some(mark)));
                 let name = unmarked(&name).0.to_string();
-                (Call { span: c.span.clone(), name, args: c.args.clone(), at: c.at.clone(), in_public: c.in_public }, mark)
+                (Call { span: c.span.clone(), name, args: c.args.clone(), at: c.at.clone(), of_a_routine: c.of_a_routine }, mark)
             })
             .collect();
         if calls.is_empty() {
@@ -2300,7 +2250,7 @@ mod tests {
     fn calls_are_found_outside_literals() {
         let names = |n: &str| n == "f";
         let calls = calls_in("SELECT f(1, (2)), 'f(3)', t.f(4), public.f(5), \"f\"(6) FROM x", &names);
-        assert_eq!(calls.iter().map(|c| c.in_public).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!(calls.iter().map(|c| c.of_a_routine).collect::<Vec<_>>(), [false, true, false]);
         let found: Vec<(String, Vec<String>)> = calls.into_iter().map(|c| (c.name, c.args)).collect();
         assert_eq!(found, [("f".into(), vec!["1".into(), "(2)".into()]), ("f".into(), vec!["5".into()]), ("f".into(), vec!["6".into()])]);
     }
@@ -2363,6 +2313,10 @@ mod tests {
         ] {
             assert!(is_engines(name), "{name}");
         }
+        // Words PostgreSQL keeps from being a function's name.
+        for name in ["both", "treat", "xmlelement", "json_table", "desc"] {
+            assert!(is_engines(name), "{name}");
+        }
         for name in ["greet", "initials", "rdb_mine", "Lower", "lower_of_its_writer", "search", "filter", "zone", "conflict", "escape", "isnull"] {
             assert!(!is_engines(name), "{name}");
         }
@@ -2389,5 +2343,7 @@ mod tests {
         assert_eq!(called("INSERT INTO t (a) VALUES (f(1), left('ab', 1))"), ["f", "left"]);
         assert_eq!(called("CREATE INDEX i ON t (f(a))"), ["f"]);
         assert_eq!(called("SELECT \"in\"(1), f(2) AS b FROM g(3) AS h (c)"), ["in", "f", "g"]);
+        let of_a_routine = |sql: &str| calls_in(sql, &every).iter().map(|c| c.of_a_routine).collect::<Vec<_>>();
+        assert_eq!(of_a_routine("SELECT \"in\"(1), \"lower\"('A'), \"varchar\"(5), both(1), public.both(1)"), [true, false, false, false, true]);
     }
 }

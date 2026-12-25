@@ -2061,7 +2061,7 @@ async fn an_argument_of_a_function_called_as_a_clause_reads_nothing_of_the_body(
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("42703"), "{sql}: {e}");
     }
-    assert_eq!(ok(&db, &mut s, "SELECT id FROM mine WHERE greet(using(v)) = v || 'ann'").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM mine WHERE greet(\"using\"(v)) = v || 'ann'").await, 2);
 }
 
 /// A name the engine answers is, in an argument and in a body that is lent,
