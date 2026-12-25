@@ -848,6 +848,10 @@ These are not checked. While a 1.2.9 node is among them:
 - Do not insert into a table with a stored generated column on a 1.2.10 node.
   A 1.2.9 node refuses the row, from another 1.2.9 node as well, and with the
   `abort` policy the stream stops there until it is upgraded.
+- Write a parent row before the rows that reference it, in a transaction with
+  `DEFERRABLE` foreign keys and in one `INSERT` too, and do not call sequence
+  functions (`nextval`, `currval`, `setval`) in statements on the 1.2.9 node.
+  The stream stops at such a statement, between two 1.2.9 nodes as well.
 - Do not declare `EXCLUDE` constraints or `DEFERRABLE` keys on the 1.2.9 node. It
   takes them and does not enforce them, and a 1.2.10 peer does.
 - Row security policies are kept by a 1.2.9 node and not enforced there.
