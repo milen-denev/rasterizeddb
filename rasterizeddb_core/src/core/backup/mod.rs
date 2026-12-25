@@ -3687,6 +3687,7 @@ impl BackupService {
         if self.config.verify_interval_secs > 0 {
             let service = self.clone();
             let interval = Duration::from_secs(service.config.verify_interval_secs);
+            remove_cut_off_checks(Path::new(service.location()));
             tokio::spawn(async move {
                 // The last outcome survives a restart in `/metrics`, and the
                 // first check is measured from the last one (`first_delay`).
@@ -4261,6 +4262,24 @@ impl BackupService {
         }
     }
 
+    /// Refuses a check whose copy would fill the disk it is made on, which by
+    /// default is the one the live files are on: the copy's size, and a tenth
+    /// of the disk left free. A disk whose space cannot be read refuses none.
+    async fn room_for_a_check(&self, scratch: &Path) -> Result<(), String> {
+        let needed = {
+            let manifest = self.manifest.lock().await;
+            manifest.snapshots_newest_first().first().map_or(0, |s| s.uncompressed_bytes)
+        };
+        let disk = scratch.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new("."));
+        let disk = disk.to_string_lossy();
+        let (Some(free), Some(total)) =
+            (crate::core::storage::available_bytes(&disk), crate::core::storage::total_bytes(&disk))
+        else {
+            return Ok(());
+        };
+        no_room(needed, free, total).map_or(Ok(()), |why| Err(format!("{why} at {disk}; nothing was restored")))
+    }
+
     async fn verify_inner(
         &self,
         scratch: Option<std::path::PathBuf>,
@@ -4287,6 +4306,7 @@ impl BackupService {
         if resolved(&scratch).starts_with(resolved(live)) {
             return Err("the scratch directory must be outside the one this server runs from".to_string());
         }
+        self.room_for_a_check(&scratch).await?;
         let report = match restore_from(self.config(), &scratch, target).await {
             Ok(report) => report,
             Err(e) => {
@@ -4666,8 +4686,65 @@ mod bundle_tests {
     }
 }
 
+/// Why a copy of `needed` bytes is not made on a disk with `free` of `total`
+/// bytes free, if it is not.
+fn no_room(needed: u64, free: u64, total: u64) -> Option<String> {
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    let wanted = needed.saturating_add(total / 10);
+    (free < wanted).then(|| {
+        format!(
+            "not enough disk space to check the backup: its copy takes {} MiB, a tenth of the disk stays free, and {} MiB are free",
+            mib(needed),
+            mib(free)
+        )
+    })
+}
+
+/// Removes the copies that checks of the backup of `live` left beside it when
+/// the server ended during them. Called at a start, before the first check.
+fn remove_cut_off_checks(live: &Path) {
+    let (Some(parent), Some(base)) = (live.parent(), live.file_name().and_then(|n| n.to_str())) else { return };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let copy = format!(".{base}.verify-backup-");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // `restore::staging_beside` names the half-built one.
+        let made = match name.strip_suffix(".restore-partial") {
+            Some(staged) => staged.strip_prefix('.').and_then(|n| n.strip_prefix(&copy)),
+            None => name.strip_prefix(&copy),
+        };
+        let ours = made.is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            info!("Removing {}: a backup check was cut off there", entry.path().display());
+            crate::core::database::catalog::remove_eventually(&entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_check_leaves_a_tenth_of_the_disk_free() {
+        assert!(super::no_room(3400, 3800, 10000).is_some());
+        assert!(super::no_room(3400, 4400, 10000).is_none());
+    }
+
+    #[test]
+    fn copies_of_checks_that_were_cut_off_are_removed() {
+        let root = std::env::temp_dir().join(format!("rdb_cut_off_checks_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gone = [".data.verify-backup-18ee", "..data.verify-backup-18ef.restore-partial"];
+        let kept = ["data", ".other.verify-backup-18ee", ".data.verify-backup-mine", "..data.restore-partial"];
+        for dir in gone.iter().chain(&kept) {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        super::remove_cut_off_checks(&root.join("data"));
+        assert!(gone.iter().all(|dir| !root.join(dir).exists()));
+        assert!(kept.iter().all(|dir| root.join(dir).is_dir()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     /// A broker partition's `.idx` or `.seg` removed while the snapshot
