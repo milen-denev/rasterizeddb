@@ -315,7 +315,9 @@ fn cast_counts(whole: &str, text: &str, db_type: &DbType) -> bool {
     match db_type {
         DbType::DECIMAL => integer() || float(),
         DbType::F32 | DbType::F64 => integer(),
-        DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => integer() || float() || is(&["numeric", "decimal", "date"]),
+        DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => {
+            integer() || float() || is(&["numeric", "decimal", "date", "bool", "boolean", "time", "timestamp", "timestamptz", "uuid"])
+        }
         ty => is_integer_type(ty) && float(),
     }
 }
@@ -876,8 +878,9 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         return Ok("NULL".to_string());
     };
     // A wall clock is written without an offset, so a `timestamptz` column
-    // reads it in the session's zone; an instant below keeps its own.
-    if zoned
+    // reads it in the session's zone; an instant below keeps its own. A text
+    // column's has none in any zone.
+    if (zoned || matches!(db_type, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)))
         && matches!(made, DbType::DATETIME | DbType::TIMESTAMP)
         && (*made == DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr))
         && let Ok(us) = <[u8; 8]>::try_from(bytes.as_slice())
@@ -1280,6 +1283,10 @@ mod tests {
             ("'01'::int", &DbType::STRING, "'1'"),
             ("'2024-1-2'::date", &DbType::STRING, "'2024-01-02'"),
             ("'01'::text", &DbType::STRING, "'01'"),
+            ("'t'::bool", &DbType::STRING, "'true'"),
+            ("'4:5'::time", &DbType::STRING, "'04:05:00'"),
+            ("'2024-1-2'::timestamp", &DbType::STRING, "'2024-01-02 00:00:00'"),
+            ("'2024-1-2'::timestamptz", &DbType::STRING, "'2024-01-02 00:00:00+00'"),
             ("NULL::int", &numeric, "NULL"),
         ] {
             assert_eq!(evaluate(text, ty, NO_DB).as_deref(), Ok(value), "{text} of {ty:?}");
