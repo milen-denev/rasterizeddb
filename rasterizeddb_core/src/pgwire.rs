@@ -329,6 +329,8 @@ mod schema_statement_tests;
 #[cfg(test)]
 mod j3_routine_tests;
 #[cfg(test)]
+mod k1_function_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod exclusion_tests;
@@ -16854,6 +16856,29 @@ where
     // Not one in a declaration, which every row evaluates again: run here,
     // its one value was the DEFAULT of every row.
     let declares = crate::core::rql::stored_calls::is_declaration(stmt);
+    // One that writes, an item of a list by itself: run for each row there is.
+    let run_by_item;
+    let _kept_items;
+    let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
+        match Box::pin(trigger_exec::run_by_item(database, state, stmt)).await? {
+            Ok(None) => stmt,
+            Ok(Some((text, values, own_block))) => {
+                crate::core::rql::prepared::note_rewritten();
+                run_by_item = text;
+                _kept_items = values;
+                if own_block {
+                    // (Its tables have their own names by now.)
+                    state.names_resolved = true;
+                    state.through = through;
+                    return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, &run_by_item, result_formats, omit_description)).await;
+                }
+                run_by_item.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
+    };
     let plpgsql_ran;
     let ran = if declares { Ok(trigger_exec::RanCalls::None) } else { trigger_exec::run_plpgsql_calls(database, state, stmt).await? };
     let stmt = match ran {
@@ -16885,6 +16910,24 @@ where
                 run_by_row = text;
                 _kept_rows = rows;
                 run_by_row.as_str()
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
+    };
+    // One that gives a value and cannot be put in the statement: run for the
+    // arguments there are, its values kept too.
+    let run_by_value;
+    let _kept_values;
+    let stmt = if !declares && crate::core::rql::functions::has_functions(database) {
+        match Box::pin(trigger_exec::run_by_value(database, state, stmt, None)).await? {
+            Ok(None) => stmt,
+            Ok(Some((text, values))) => {
+                crate::core::rql::prepared::note_rewritten();
+                run_by_value = text;
+                _kept_values = values;
+                run_by_value.as_str()
             }
             Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
         }
@@ -17164,6 +17207,7 @@ where
     }
     let expanded_views;
     let _kept_view_rows;
+    let _kept_view_values;
     let mut stores_read = false;
     let mut view_locks_several = false;
     let stmt = if crate::core::rql::views::has_any(database) {
@@ -17231,6 +17275,24 @@ where
                             crate::core::rql::statement_snapshot::rewind(snapshots_before);
                             _kept_view_rows = rows;
                             with_rows
+                        }
+                        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+                    }
+                } else {
+                    text
+                };
+                // And one that gives a value.
+                let text = if (reader.is_none() || of_views.is_some()) && crate::core::rql::functions::has_functions(database) {
+                    let text = match Box::pin(crate::core::rql::functions::named_calls(database, &text, state.current_tx())).await {
+                        Ok(full) => full.unwrap_or(text),
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                    };
+                    match Box::pin(trigger_exec::run_by_value(database, state, &text, of_views.as_ref())).await? {
+                        Ok(None) => text,
+                        Ok(Some((with_values, values))) => {
+                            crate::core::rql::statement_snapshot::rewind(snapshots_before);
+                            _kept_view_values = values;
+                            with_values
                         }
                         Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
                     }

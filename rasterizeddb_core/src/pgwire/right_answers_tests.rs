@@ -1474,9 +1474,10 @@ async fn a_materialized_view_over_anothers_view_is_its_owners_to_refresh() {
     .await;
 }
 
-/// PostgreSQL runs a volatile function for each row; here one with constant
-/// arguments runs once, so that a body for which it matters is refused there
-/// (0A000) and writes nothing. The other answers are PostgreSQL 18's.
+/// PostgreSQL runs a volatile function for each row, and so does a whole item
+/// of a select list here. Elsewhere one with constant arguments runs once, so
+/// that a body for which it matters is refused there (0A000) and writes
+/// nothing. The other answers are PostgreSQL 18's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_writes_is_not_run_once_for_many_rows() {
     let by_row = |name: &str| {
@@ -1509,16 +1510,17 @@ async fn a_body_that_writes_is_not_run_once_for_many_rows() {
             ("", "SELECT n, adds(1) AS m FROM (SELECT 7 AS n) q", "7|7; SELECT 1"),
             ("", "SELECT id, counts(4) AS n FROM t WHERE counts(1) = 4 ORDER BY id LIMIT 2", "1|7; 2|7; SELECT 2"),
             ("", "UPDATE t SET a = counts(0)", "UPDATE 5"),
-            ("", "SELECT id, adds(1) FROM t", adds),
+            ("", "SELECT id, adds(1) FROM t ORDER BY id", "1|8; 2|9; 3|10; 4|11; 5|12; SELECT 5"),
             ("", "SELECT id FROM t WHERE adds(1) > 0", adds),
             ("", "UPDATE t SET a = adds(1) WHERE a = 3", adds),
             ("", "DELETE FROM t WHERE tries(1) = 0", tries),
-            ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", draws),
+            ("", "INSERT INTO t SELECT id + 10, draws(2) FROM t", "INSERT 0 5"),
+            ("", "SELECT id FROM t WHERE draws(2) > 0", draws),
             ("", "INSERT INTO t VALUES (8, 1), (9, 1) RETURNING adds(1)", adds),
             ("", "WITH q AS (SELECT adds(1) AS n FROM t) SELECT max(n) FROM q", adds),
-            ("", "SELECT count(*) FROM told", "7; SELECT 1"),
-            ("", "SELECT count(*), sum(a) FROM t", "5|15; SELECT 1"),
-            ("", "SELECT nextval('sq')", "1; SELECT 1"),
+            ("", "SELECT count(*) FROM told", "12; SELECT 1"),
+            ("", "SELECT count(*), sum(a) FROM t", "10|45; SELECT 1"),
+            ("", "SELECT nextval('sq')", "11; SELECT 1"),
         ],
     )
     .await;

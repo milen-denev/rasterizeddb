@@ -211,7 +211,7 @@ async fn run_each(
 /// and any other to the role's. The functions it calls are put in as the
 /// statement's own will be, EXECUTE and what they read asked of the role.
 /// Only this query runs so: the body it is for asks its own rights.
-async fn read_of_views(
+pub(super) async fn read_of_views(
     database: &Arc<Database>,
     state: &mut SessionState,
     query: &str,

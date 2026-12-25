@@ -26,7 +26,7 @@ pub(crate) fn statements(body: &str) -> Vec<String> {
 
 /// Whether `text` is a query that writes nothing itself: what may stand in
 /// another statement.
-fn is_query(text: &str) -> bool {
+pub(crate) fn is_query(text: &str) -> bool {
     let text = after_leading_comments(text).trim_start();
     if starts_with_keyword(text, "WITH") {
         let (toks, _) = crate::core::rql::lock_set::tokens_spanned(text);
@@ -149,6 +149,17 @@ pub(super) async fn of(database: &Arc<Database>, routine: &Routine, tx: Option<T
     Ok(Some(Routine { body, arg_names, declared, language: "plpgsql".to_string(), ..routine.clone() }))
 }
 
+/// The PL/pgSQL body that runs `routine` for the rows of a statement that
+/// calls it; `None` where its call is put in.
+pub(super) async fn for_rows(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<Option<Routine>, Refusal> {
+    if let Some(run) = of(database, routine, tx).await? {
+        return Ok(Some(run));
+    }
+    let runs = routine.language == "plpgsql"
+        && (functions::body_of(routine).is_err() || calls_one_that_is_run(database, routine, tx).await?);
+    Ok(runs.then(|| routine.clone()))
+}
+
 /// Whether `routine`, whose `search_path` has the permanent relations first,
 /// calls a function while the session has a temporary one of a permanent's
 /// name: what it calls looks where it does, and put in it would not.
@@ -159,8 +170,12 @@ fn calls_past_temporaries(database: &Database, routine: &Routine) -> bool {
         && !functions::called_routines(database, &routine.body).is_empty()
 }
 
-/// Whether what `routine` calls, however deep, has one that cannot be put in.
+/// Whether what `routine` calls, however deep, has one that cannot be put in,
+/// or is itself.
 async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<bool, Refusal> {
+    if functions::calls_itself(routine) {
+        return Ok(true);
+    }
     let mut read = vec![routine.name.clone()];
     let mut bodies = vec![routine.body.clone()];
     while let Some(body) = bodies.pop() {
@@ -176,7 +191,8 @@ async fn calls_one_that_is_run(database: &Arc<Database>, routine: &Routine, tx: 
                 if called.kind != RoutineKind::Function || called.language == crate::core::js::LANGUAGE || called.return_type == "trigger" {
                     continue;
                 }
-                if functions::body_of(&called).is_err() || called.runs_under_settings() {
+                let around = functions::calls_function(&called.body, &routine.name, &|args| routine.takes(args));
+                if around || functions::calls_itself(&called) || functions::body_of(&called).is_err() || called.runs_under_settings() {
                     return Ok(true);
                 }
                 bodies.push(called.body);

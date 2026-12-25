@@ -54,10 +54,13 @@ mod returned_rows;
 mod reg_variables;
 #[path = "set_calls.rs"]
 mod set_calls;
+#[path = "value_calls.rs"]
+mod value_calls;
 #[path = "view_instead.rs"]
 pub(super) mod view_instead;
 pub(super) use plpgsql_statements::run_procedure;
 pub(super) use set_calls::{OfViews, run_by_row};
+pub(super) use value_calls::{run_by_item, run_by_value};
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -2470,8 +2473,9 @@ fn stopped(reason: crate::core::row::error::EvalError) -> Failure {
     (super::sqlstate_for(reason.as_str()).to_string(), reason.as_str().to_string())
 }
 
-/// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
-const MAX_FUNCTION_DEPTH: u32 = 64;
+/// The deepest functions call each other whatever the stack is, which may end
+/// them before (PostgreSQL stops at its stack depth alone).
+const MAX_FUNCTION_DEPTH: u32 = 400;
 /// The deepest triggers fire each other whatever the stack is. It is the
 /// stack that ends a chain, after some 350 firings on a worker's 32 MB.
 const MAX_FIRING_DEPTH: u32 = 1000;
