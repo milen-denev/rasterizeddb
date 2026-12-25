@@ -513,7 +513,7 @@ fn in_blocks(simd: rasterizeddb_asm::Simd, width: usize, blocks: &[u8], bytes: &
 /// The fewest equalities an `OR` folds into [`Node::In`].
 const SET_AT: usize = 16;
 
-/// The most texts of one `OR` the prefilter looks for.
+/// The most equalities with texts of one `OR` the prefilter looks for.
 const TEXTS_AT_MOST: usize = 96;
 
 impl Node {
@@ -1539,10 +1539,11 @@ fn compile(
                 return set;
             }
             // Each text is compared on its own, over the whole batch: past
-            // this many, the set the rows are tested with is cheaper.
+            // this many, the set the rows are tested with is cheaper. (There
+            // is no such set of `LIKE` patterns.)
             let is_text = |c: &MaskExpr| {
                 matches!(c, MaskExpr::Pred(p) if p.write_order >= EXTRA_BASE
-                    && matches!(also.extras.get((p.write_order - EXTRA_BASE) as usize), Some(Extra::Text { .. })))
+                    && matches!(also.extras.get((p.write_order - EXTRA_BASE) as usize), Some(Extra::Text { test: TextTest::Compare(rasterizeddb_asm::cmp::Cmp::Eq), .. })))
             };
             if children.len() > TEXTS_AT_MOST && children.iter().filter(|c| is_text(c)).count() > TEXTS_AT_MOST {
                 *exact = false;
