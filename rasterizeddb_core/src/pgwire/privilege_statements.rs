@@ -1578,7 +1578,7 @@ async fn check_reading(
             if let Some(refusal) = expression_refusal(database, rows, me, &r.name, privilege, rest) {
                 return Some(refusal);
             }
-            if let Some(refusal) = Box::pin(index_refusal(database, rows, me, tx, &r.name, privilege, rest)).await {
+            if let Some(refusal) = Box::pin(computed_index_refusal(database, rows, me, tx, &r.name, privilege, rest)).await {
                 return Some(refusal);
             }
         }
@@ -1616,7 +1616,7 @@ pub(super) async fn defaults_refusal(database: &Arc<Database>, me: &str, tx: Opt
             if let Some(refusal) = expression_refusal(database, &rows, me, &r.name, privilege, rest) {
                 return Some(refusal);
             }
-            if let Some(refusal) = Box::pin(index_refusal(database, &rows, me, tx, &r.name, privilege, rest)).await {
+            if let Some(refusal) = Box::pin(computed_index_refusal(database, &rows, me, tx, &r.name, privilege, rest)).await {
                 return Some(refusal);
             }
         }
@@ -1662,7 +1662,7 @@ fn names_one_of(text: &str, assigned: &[String]) -> bool {
 
 /// [`expression_refusal`] for the indexes over an expression or a part of the
 /// rows, which the table's schema does not have (`rql::declared_indexes`).
-async fn index_refusal(
+async fn computed_index_refusal(
     database: &Arc<Database>,
     rows: &[AclRow],
     me: &str,
@@ -1734,7 +1734,7 @@ pub(super) async fn update_of_no_row(database: &Arc<Database>, state: &mut Sessi
     let Ok(rows) = privileges::load_shared(database, tx).await else { return Ok(None) };
     let me = state.principal.name.as_str();
     if expression_refusal(database, &rows, me, &target.name, "UPDATE", rest).is_none()
-        && Box::pin(index_refusal(database, &rows, me, tx, &target.name, "UPDATE", rest)).await.is_none()
+        && Box::pin(computed_index_refusal(database, &rows, me, tx, &target.name, "UPDATE", rest)).await.is_none()
     {
         return Ok(None);
     }
