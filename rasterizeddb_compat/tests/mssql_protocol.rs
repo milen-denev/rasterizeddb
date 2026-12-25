@@ -4731,10 +4731,18 @@ async fn tiberius_a_write_over_a_join_writes_the_joined_rows() {
         ("DELETE a FROM Pj a LEFT JOIN Pn ON a.Id = Pn.I WHERE Pn.I IS NULL AND a.Id = 3", vec![1, 2, 4]),
         ("DELETE Pj FROM (Pj JOIN Pn ON Pj.Id = Pn.I)", vec![1, 4]),
         ("DELETE dbo.Pj FROM Pn JOIN dbo.Pj ON Pj.Id = Pn.I + 2", vec![1]),
-        ("DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = a.Id) x", vec![1]),
     ] {
         batch(&mut c, sql).await.unwrap();
         assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), ids, "{sql}");
+    }
+    // A DELETE over APPLY is refused, and every row stays.
+    batch(&mut c, "INSERT INTO Pj VALUES (2, 2), (3, 3)").await.unwrap();
+    for sql in [
+        "DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = a.Id) x",
+        "DELETE a FROM Pj a CROSS APPLY (SELECT I FROM Pn WHERE Pn.I = 2) x WHERE a.Id = 3",
+    ] {
+        assert!(batch(&mut c, sql).await.is_err(), "{sql}");
+        assert_eq!(int(&batch(&mut c, "SELECT Id FROM Pj ORDER BY Id").await.unwrap()[0]), [1, 2, 3], "{sql}");
     }
     // By a key of two columns.
     batch(
