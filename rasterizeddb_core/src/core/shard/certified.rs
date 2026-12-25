@@ -48,6 +48,9 @@ struct Origin {
     db: u64,
     keys: Vec<Key>,
     decided: Option<(u64, Verdict)>,
+    /// Tells the commit path of the decision: it may be waiting for the
+    /// answer to a later proposal of the same transaction.
+    told: Option<tokio::sync::oneshot::Sender<u64>>,
 }
 /// Indexes of this node's passed entries whose transactions have not
 /// committed yet.
@@ -223,6 +226,9 @@ pub fn claim(database: &str, origin_tx: u64, index: u64, verdict: &Verdict) -> b
                 PENDING.lock().insert(index);
             }
             slot.decided = Some((index, verdict.clone()));
+            if let Some(told) = slot.told.take() {
+                let _ = told.send(index);
+            }
             true
         }
         _ => false,
@@ -401,6 +407,35 @@ pub(super) fn as_every_member_applies(database: &Database, ops: Vec<super::captu
     (sent, !stated.is_empty())
 }
 
+/// How long a decided commit still waits for the answer to its proposal,
+/// which follows the decision at once when both are of one entry.
+const ANSWER: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Proposes `command` and waits for the answer, or until entry `told` has
+/// decided the transaction. That one may be of an attempt before this one
+/// (a repeated COMMIT PREPARED), and this one's come after another member's
+/// entry, which is not applied here before the transaction has committed:
+/// waited for, the two waited for each other.
+async fn proposed(
+    group: &super::raft_group::Group,
+    command: Vec<u8>,
+    told: tokio::sync::oneshot::Receiver<u64>,
+) -> Result<u64, super::raft_group::GroupError> {
+    let mut answer = std::pin::pin!(group.propose_any(command));
+    let decided = async {
+        match told.await {
+            Ok(index) => index,
+            // (Not dropped while the commit path waits.)
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = answer.as_mut() => answer,
+        index = decided => tokio::time::timeout(ANSWER, answer).await.unwrap_or(Ok(index)),
+    }
+}
+
 /// The origin's commit (module docs). `Ok(Some(index))` when an entry passed
 /// (the caller commits, through `raft_apply::OwnCommit`); `Ok(None)` when the
 /// family wrote nothing to replicate.
@@ -434,9 +469,15 @@ pub fn propose_commit(
     let cert = Cert { snapshot: snapshot.unwrap_or(0), keys };
     let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert) };
     let key = (database.name.clone(), tx);
+    let (tell, told) = tokio::sync::oneshot::channel();
     ORIGINS.insert(
         key.clone(),
-        Origin { db: database.id, keys: command.cert.as_ref().map(|c| c.keys.clone()).unwrap_or_default(), decided: None },
+        Origin {
+            db: database.id,
+            keys: command.cert.as_ref().map(|c| c.keys.clone()).unwrap_or_default(),
+            decided: None,
+            told: Some(tell),
+        },
     );
     log::debug!(
         "certified: tx {tx} of {} proposes {:?}, {} key(s), snapshot {}",
@@ -454,7 +495,7 @@ pub fn propose_commit(
         command.cert.as_ref().map_or(0, |c| c.keys.len()),
         command.cert.as_ref().map_or(0, |c| c.snapshot)
     );
-    let proposed = run_block(group.propose_any(super::capture::encode(&command)));
+    let proposed = run_block(proposed(group, super::capture::encode(&command), told));
     // Removed whatever happened: decided, the decision is ours to honour;
     // undecided, the apply will find nobody and write the images itself.
     let verdict = ORIGINS.remove(&key).and_then(|(_, o)| o.decided);

@@ -344,6 +344,78 @@ async fn an_entry_waits_for_this_nodes_commit_before_it() {
     assert_eq!(value(&db, 2).await, Some(2));
 }
 
+/// A commit whose transaction an entry has decided goes on, though the answer
+/// to its proposal cannot come before it has: an entry between the two waits
+/// for the commit.
+///
+/// Mutation: `claim` does not tell the commit path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decided_commit_does_not_wait_for_its_answer() {
+    use super::super::certified;
+    use super::super::certify::Verdict;
+    use super::super::raft_group::{Group, Options, Transport};
+    const LONG: std::time::Duration = std::time::Duration::from_secs(10);
+    struct Nobody;
+    impl Transport for Nobody {
+        fn send(&self, _: u64, _: rasterizeddb_raft::Message) {}
+    }
+    /// Decides the transaction and is not done before it has committed.
+    struct Decides;
+    impl StateMachine for Decides {
+        fn apply(&mut self, index: Index, command: &[u8]) -> Result<(), String> {
+            let c = capture::decode(command)?;
+            assert!(certified::claim(&c.database, c.origin_tx, index, &Verdict::Pass));
+            let started = std::time::Instant::now();
+            while certified::pending_own(index + 1) {
+                if started.elapsed() > LONG {
+                    return Err("the commit waits for the answer".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn point(&mut self) -> (Index, Vec<u8>) {
+            (0, Vec::new())
+        }
+        fn checkpoint(&mut self, _: Index) -> Option<(Index, Vec<u8>)> {
+            None
+        }
+        fn restore(&mut self, _: &SnapshotMeta, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), DATABASE).await.unwrap();
+    let guard = catalog.connect(DATABASE).unwrap();
+    let db = guard.database().clone();
+    exec(&db, "CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL)", None).await.unwrap();
+    let (store, restored) = super::super::raft_store::RaftStore::open(&dir.path().join("raft")).unwrap();
+    let alone = rasterizeddb_raft::Config::new([1]);
+    let group =
+        Group::start(1, store, restored, alone, Default::default(), Box::new(Decides), std::sync::Arc::new(Nobody), Options::default());
+    while group.read_index().await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Insert { table: "t".to_string(), row: row(&db, 1, 1) });
+    let started = std::time::Instant::now();
+    let index = certified::propose_commit(&db, &group, 1, &[(tx, true)], tx).unwrap().unwrap();
+    let took = started.elapsed();
+    certified::own_settled(index);
+    db.transactions.abort(tx);
+    assert!(took < LONG / 2, "it waited {took:?}");
+    tokio::time::timeout(LONG, async {
+        while group.status().applied < index {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the apply goes on");
+    assert_eq!(group.halted(), None);
+}
+
 /// This node's own entry whose commit failed after the group had accepted it
 /// is not waited for: the next entry of another leader is refused, which
 /// halts the replica and says why. Waited for, it kept the machine locked
