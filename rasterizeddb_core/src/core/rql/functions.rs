@@ -3716,8 +3716,9 @@ fn call_text_of(
         Some(body) => body,
         None => body_of(routine)?,
     };
-    let body = substitute(&body, routine, args)?;
     let maybe_null = null_test(routine, args)?;
+    let unread = if in_from { None } else { unread_folds(routine, &body, args, maybe_null.as_deref())? };
+    let body = substitute(&body, routine, args)?;
     if in_from {
         let body = under_declared_names(routine, body, args)?;
         let body = from.value.as_ref().and_then(|name| value_named(&body, name, from.own.as_deref())).unwrap_or(body);
@@ -3760,17 +3761,22 @@ fn call_text_of(
     } else {
         first_row_only(body, many)
     };
+    let reading = |value: String| match &unread {
+        Some(read) => format!("(CASE WHEN {read} THEN ({value}) END)"),
+        None => value,
+    };
     if routine.return_type == "void" && routine.language != "plpgsql" {
+        let value = reading(value);
         return Ok(nothing_of(&value));
     }
     if routine.return_type == "void" {
-        let value = format!("(CASE WHEN ({value}) IS NULL THEN CAST('' AS text) ELSE '' END)");
+        let value = format!("(CASE WHEN ({}) IS NULL THEN CAST('' AS text) ELSE '' END)", reading(value));
         return Ok(match maybe_null {
             Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
             None => value,
         });
     }
-    let value = cast_as(routine, &value, &routine.return_type)?;
+    let value = reading(cast_as(routine, &value, &routine.return_type)?);
     Ok(match maybe_null {
         Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
         None => value,
@@ -3804,6 +3810,54 @@ fn first_row_only(body: String, many: bool) -> String {
     };
     let rows = rows || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| at(kw).is_some());
     if many || sorted || rows { format!("{body} LIMIT 1") } else { body }
+}
+
+/// A condition that is always so and reads each of `args` that is an
+/// aggregate's and that neither `body` nor `tested` ([`null_test`]) reads: the
+/// query a call `f(sum(a))` is in gives one row for a group, whatever `f`
+/// makes of the sum. `None` where there is no such argument.
+fn unread_folds(routine: &Routine, body: &str, args: &[String], tested: Option<&str>) -> Result<Option<String>, Refusal> {
+    let folds: Vec<usize> = (0..args.len())
+        .filter(|&n| folds_rows(&args[n]) && !tested.is_some_and(|tested| tested.contains(args[n].as_str())))
+        .collect();
+    if folds.is_empty() {
+        return Ok(None);
+    }
+    let mark = |n: usize| format!("__rdb_given_{n}_");
+    let marks: Vec<String> = (0..args.len()).map(mark).collect();
+    let read = substitute(body, routine, &marks)?;
+    let tests: Vec<String> = folds
+        .into_iter()
+        .filter(|&n| !read.contains(&mark(n)))
+        .map(|n| format!("(({}) IS NULL) IS NOT NULL", args[n]))
+        .collect();
+    Ok((!tests.is_empty()).then(|| tests.join(" AND ")))
+}
+
+/// Whether `arg` calls an aggregate outside its subqueries.
+fn folds_rows(arg: &str) -> bool {
+    use super::distinct_on::may_call_an_aggregate;
+    use super::lock_set::{Tok, is_kw, past_parens, tokens_spanned};
+    if !may_call_an_aggregate(arg) {
+        return false;
+    }
+    let (toks, spans) = tokens_spanned(arg);
+    let mut own = String::with_capacity(arg.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < toks.len() {
+        let query = toks[i] == Tok::Punct('(')
+            && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES"].iter().any(|w| is_kw(t, w)));
+        if !query {
+            i += 1;
+            continue;
+        }
+        let past = past_parens(&toks, i).max(i + 1);
+        own.push_str(&arg[copied..spans[i].start]);
+        copied = spans.get(past - 1).map_or(arg.len(), |s| s.end);
+        i = past;
+    }
+    own.push_str(&arg[copied..]);
+    may_call_an_aggregate(&own)
 }
 
 /// Whether an argument of a strict function's call is NULL, as a condition:
