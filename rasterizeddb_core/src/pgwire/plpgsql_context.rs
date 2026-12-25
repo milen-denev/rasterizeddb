@@ -96,6 +96,14 @@ fn of_expression(
     });
 }
 
+/// Adds the one expression that failed of a statement that has several: only
+/// where it was worked out is it known which.
+pub(super) fn of_part(state: &mut SessionState, ctx: &Context<'_>, code: &str, text: &str, vars: &[(String, String, Option<String>)]) {
+    if !ctx.placed.load(Ordering::Relaxed) {
+        of_expression(state, ctx, code, text, None, vars);
+    }
+}
+
 /// Adds the place of `stmts[at]`, which failed with `code`. Not of one that
 /// has no line: an `EXECUTE` runs what it computed, and that one has it.
 pub(super) fn of_statement(
@@ -119,17 +127,12 @@ pub(super) fn of_statement(
         }
         return;
     }
-    let first_of = |texts: &[&String]| texts.iter().find(|text| is_planned(ctx, text, vars)).map(|text| text.to_string());
     let expression = match stmt {
         PlStmt::Assign { expr, .. } => Some(expr.clone()),
         PlStmt::Return(Some(expr)) | PlStmt::ReturnNext(Some(expr)) => Some(expr.clone()),
         PlStmt::While { cond: Some(cond), .. } => Some(cond.clone()),
         PlStmt::Leave { when: Some(when), .. } => Some(when.clone()),
-        PlStmt::Case { operand, .. } => Some(operand.clone()),
-        PlStmt::If { branches, .. } => first_of(&branches.iter().map(|(cond, _)| cond).collect::<Vec<_>>()),
-        PlStmt::ForRange { from, to, step, .. } => first_of(&[from, to].into_iter().chain(step).collect::<Vec<_>>()),
-        // (The error it raises is its own.)
-        PlStmt::Raise { args, .. } if code == "22012" => first_of(&args.iter().collect::<Vec<_>>()),
+        // (The others have several: [`of_part`].)
         _ => None,
     };
     if let Some(expression) = expression {

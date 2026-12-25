@@ -1533,7 +1533,10 @@ async fn run_each(
                             break;
                         }
                         Ok(_) => {}
-                        Err(e) => return Ok(Err(e)),
+                        Err(e) => {
+                            plpgsql_context::of_part(state, ctx, &e.0, cond, vars);
+                            return Ok(Err(e));
+                        }
                     }
                 }
                 let body = taken.unwrap_or(otherwise);
@@ -1640,9 +1643,13 @@ async fn run_each(
             }
             PlStmt::Case { operand, branches, otherwise } => {
                 let rows = (new.as_ref(), old.as_ref());
-                let operand = match Box::pin(plpgsql_statements::operand(database, state, ctx, operand, rows, vars)).await? {
+                let written = operand;
+                let operand = match Box::pin(plpgsql_statements::operand(database, state, ctx, written, rows, vars)).await? {
                     Ok(operand) => operand,
-                    Err(e) => return Ok(Err(e)),
+                    Err(e) => {
+                        plpgsql_context::of_part(state, ctx, &e.0, written, vars);
+                        return Ok(Err(e));
+                    }
                 };
                 let mut taken = otherwise;
                 for (tested, body) in branches {
@@ -1800,7 +1807,10 @@ async fn run_each(
                             Err(_) => return Ok(Err(("22P02".into(), format!("invalid input syntax for type integer: \"{v}\"")))),
                         },
                         Ok(None) => return Ok(Err(("22004".into(), "a bound of a FOR loop cannot be null".into()))),
-                        Err(e) => return Ok(Err(e)),
+                        Err(e) => {
+                            plpgsql_context::of_part(state, ctx, &e.0, expr, vars);
+                            return Ok(Err(e));
+                        }
                     };
                 }
                 let [from, to, step] = bounds;
