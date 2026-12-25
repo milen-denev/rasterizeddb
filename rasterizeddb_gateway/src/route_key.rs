@@ -504,7 +504,7 @@ impl Session {
                     let Some((name, text)) = pg::parse_parse(m) else { return noted };
                     parsed.retain(|(n, _)| *n != name);
                     // (Any other text of the name hides an earlier one.)
-                    parsed.push((name, if is_noted(text) { text } else { "" }));
+                    parsed.push((name, if is_noted(text) || self.strings.may_be_set(text) { text } else { "" }));
                     if parsed.len() > 64 {
                         parsed.remove(0);
                     }
@@ -515,7 +515,7 @@ impl Session {
                         Some((_, text)) => *text,
                         None => self.statements.get(bind.statement).map_or("", |s| &*s.text),
                     };
-                    if !text.is_empty() && is_noted(text) {
+                    if !text.is_empty() && (is_noted(text) || self.strings.may_be_set(text)) {
                         noted.push(text.to_string());
                     }
                 }

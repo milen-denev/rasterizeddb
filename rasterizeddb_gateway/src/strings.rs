@@ -24,6 +24,8 @@ enum Change {
     Local(bool),
     Ends { commit: bool },
     At(Savepoint),
+    /// It may have set it, to what is not read here.
+    Unread,
 }
 
 /// The setting while a block that changed it is open.
@@ -31,10 +33,20 @@ enum Change {
 struct Block {
     /// Before the block.
     before: bool,
-    /// Once it is committed.
-    session: bool,
-    /// Each savepoint made since: the value then, and [`Self::session`].
-    savepoints: Vec<(String, bool, bool)>,
+    /// Once it is committed. `None` where that is not known: what it was, if
+    /// its shard says nothing else.
+    session: Option<bool>,
+    /// What it is now is not known either.
+    unsure: bool,
+    /// Each savepoint made since: the value then, [`Self::session`] and
+    /// [`Self::unsure`].
+    savepoints: Vec<(String, bool, Option<bool>, bool)>,
+}
+
+impl Block {
+    fn new(off: bool) -> Block {
+        Block { before: off, session: Some(off), unsure: false, savepoints: Vec::new() }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,10 +71,49 @@ fn is_off(value: &str) -> Option<bool> {
     }
 }
 
-/// The change a `SET` or `RESET` of the setting by its name makes.
+/// The function that sets as `SET` does.
+const SET_CONFIG: &str = "set_config";
+
+/// Where `text` has `word`, a name with a `_` in it, in any case.
+fn places<'a>(text: &'a str, word: &'static str) -> impl Iterator<Item = usize> + 'a {
+    let before = word.find('_').unwrap_or(0);
+    text.match_indices('_').filter_map(move |(at, _)| {
+        let from = at.checked_sub(before)?;
+        text.as_bytes().get(from..from + word.len())?.eq_ignore_ascii_case(word.as_bytes()).then_some(from)
+    })
+}
+
+/// Whether `text`, which [`change_of`] does not read, may set it all the same:
+/// with `set_config`, unless that names another setting, or in a `DO` body.
+fn may_set(text: &str) -> bool {
+    if places(text, NAME).next().is_some() {
+        return begins_with_word(past_comments(text), &["do"]) || places(text, SET_CONFIG).next().is_some();
+    }
+    places(text, SET_CONFIG).any(|at| {
+        let args = split::past(&text[at + SET_CONFIG.len()..]).strip_prefix('(').map(split::past);
+        !args.is_some_and(|args| args.starts_with('\''))
+    })
+}
+
+/// Whether `text` is `SELECT set_config(…`.
+fn is_set_config(text: &str) -> bool {
+    if !begins_with_word(text, &["select"]) {
+        return false;
+    }
+    let called = split::past(&text[6..]);
+    let called = match called.get(..11) {
+        Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &called[11..],
+        _ => called,
+    };
+    called.get(..SET_CONFIG.len()).is_some_and(|f| f.eq_ignore_ascii_case(SET_CONFIG))
+}
+
+/// The change a `SET` or `RESET` of the setting by its name makes, or a
+/// `SELECT set_config(…)` of it with nothing else.
 fn change_of(text: &str) -> Option<Change> {
     let text = past_comments(text);
-    if !begins_with_word(text, &["set", "reset"]) {
+    let called = is_set_config(text);
+    if !called && !begins_with_word(text, &["set", "reset"]) {
         return None;
     }
     let one = split::one(text)?;
@@ -70,6 +121,17 @@ fn change_of(text: &str) -> Option<Change> {
         return None;
     }
     let one = one.replace('=', " = ").replace(['\'', '"'], " ").to_ascii_lowercase();
+    if called {
+        let one = one.replace(['(', ')', ','], " ");
+        let words: Vec<&str> = one.split_whitespace().collect();
+        return match words.as_slice() {
+            ["select", _, NAME, v, local] => match (is_off(v)?, is_off(local)?) {
+                (off, true) => Some(Change::Session(off)),
+                (off, false) => Some(Change::Local(off)),
+            },
+            _ => None,
+        };
+    }
     let words: Vec<&str> = one.split_whitespace().collect();
     match words.as_slice() {
         ["reset", NAME] => Some(Change::Session(false)),
@@ -85,14 +147,38 @@ pub(crate) fn sets(text: &str) -> bool {
 }
 
 impl Strings {
-    /// `text` is about to run.
+    /// It is off, was in this block, or may be once what was asked is done.
+    fn touched(&self) -> bool {
+        self.off || self.block.is_some() || !self.asked.is_empty()
+    }
+
+    /// Whether `text` may set it as [`sets`] does not see, where that matters.
+    pub(crate) fn may_be_set(&self, text: &str) -> bool {
+        self.touched() && may_set(text)
+    }
+
+    /// `text`, one statement or several, is about to run.
     /// `failed`: in a block that failed, which `COMMIT` rolls back.
-    pub(crate) fn ask(&mut self, text: &str, failed: bool) {
+    pub(crate) fn ask(&mut self, text: &str, mut failed: bool) {
+        if !self.touched() && places(text, NAME).next().is_none() {
+            return;
+        }
+        for one in split::statements(text) {
+            // (The `;` and the END in such a body are the function's.)
+            if begins_with_word(past_comments(one), &["create"]) && split::words(one).any(|(_, w)| w.eq_ignore_ascii_case("atomic")) {
+                break;
+            }
+            self.ask_one(one, failed);
+            failed &= !matches!(self.asked.last(), Some(Change::Ends { .. }));
+        }
+    }
+
+    fn ask_one(&mut self, text: &str, failed: bool) {
         let change = match local_of(text) {
             Local::Discard => Some(Change::Session(false)),
             Local::End { commit } => Some(Change::Ends { commit: commit && !failed }),
             Local::SessionSet | Local::SetLocal => change_of(text),
-            Local::Routed => savepoint_of(text).map(Change::At),
+            Local::Routed => savepoint_of(text).map(Change::At).or_else(|| change_of(text)).or_else(|| may_set(text).then_some(Change::Unread)),
             _ => None,
         };
         self.asked.extend(change);
@@ -108,16 +194,21 @@ impl Strings {
             }
             match change {
                 Change::Session(v) => {
-                    self.block.get_or_insert(Block { before: off, session: off, savepoints: Vec::new() }).session = v;
+                    let b = self.block.get_or_insert_with(|| Block::new(off));
+                    (b.session, b.unsure) = (Some(v), false);
                     off = v;
                 }
                 Change::Local(v) => {
-                    self.block.get_or_insert(Block { before: off, session: off, savepoints: Vec::new() });
+                    self.block.get_or_insert_with(|| Block::new(off)).unsure = false;
                     off = v;
+                }
+                Change::Unread => {
+                    let b = self.block.get_or_insert_with(|| Block::new(off));
+                    (b.session, b.unsure) = (None, true);
                 }
                 Change::Ends { commit } => {
                     if let Some(b) = self.block.take() {
-                        off = if commit { b.session } else { b.before };
+                        off = b.session.filter(|_| commit).unwrap_or(b.before);
                     }
                 }
                 Change::At(savepoint) => {
@@ -127,7 +218,7 @@ impl Strings {
                             if b.savepoints.len() == SAVEPOINTS {
                                 b.savepoints.remove(0);
                             }
-                            b.savepoints.push((name, off, b.session));
+                            b.savepoints.push((name, off, b.session, b.unsure));
                         }
                         Savepoint::Released(name) => {
                             let at = b.savepoints.iter().rposition(|(n, ..)| *n == name).unwrap_or(0);
@@ -136,11 +227,11 @@ impl Strings {
                         // One not remembered is older than the change.
                         Savepoint::BackTo(name) => match b.savepoints.iter().rposition(|(n, ..)| *n == name) {
                             Some(at) => {
-                                (off, b.session) = (b.savepoints[at].1, b.savepoints[at].2);
+                                (off, b.session, b.unsure) = (b.savepoints[at].1, b.savepoints[at].2, b.savepoints[at].3);
                                 b.savepoints.truncate(at + 1);
                             }
                             None => {
-                                (off, b.session) = (b.before, b.before);
+                                (off, b.session, b.unsure) = (b.before, Some(b.before), false);
                                 b.savepoints.clear();
                             }
                         },
@@ -149,7 +240,7 @@ impl Strings {
             }
         }
         if !open && let Some(b) = self.block.take() {
-            off = if ok { b.session } else { b.before };
+            off = b.session.filter(|_| ok).unwrap_or(b.before);
         }
         off
     }
@@ -185,10 +276,11 @@ impl Session {
     /// The refusal of a text with a string that a client means otherwise than
     /// it is read, as a shard refuses it: before the gateway reads anything
     /// out of it, or sends a part of it. A batch that changes the setting is
-    /// its shard's to judge.
+    /// its shard's to judge, and so is a text where it is not known here.
     pub(crate) fn unread_escape<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Result<(), (&'static str, String)> {
-        let changes = |c: &Change| matches!(c, Change::Session(_) | Change::Local(_));
-        if !self.strings.off || self.strings.asked.iter().any(changes) || !texts.into_iter().any(split::backslash_in_plain_string) {
+        let changes = |c: &Change| matches!(c, Change::Session(_) | Change::Local(_) | Change::Unread);
+        let unsure = self.strings.block.as_ref().is_some_and(|b| b.unsure);
+        if !self.strings.off || unsure || self.strings.asked.iter().any(changes) || !texts.into_iter().any(split::backslash_in_plain_string) {
             return Ok(());
         }
         Err((
@@ -217,8 +309,23 @@ mod tests {
             ("SET search_path = off", None),
             ("SET standard_conforming_strings = off; SELECT 1", None),
             ("SELECT 'SET standard_conforming_strings = off'", None),
+            ("SELECT set_config('standard_conforming_strings', 'off', true)", Some(Change::Local(true))),
+            ("select/* a */PG_CATALOG.set_config( 'Standard_conforming_strings','on',false ) ;", Some(Change::Session(false))),
+            ("SELECT set_config('standard_conforming_strings', $1, true)", None),
+            ("SELECT set_config('app.org', 'off', true)", None),
         ] {
             assert_eq!(change_of(sql), is, "{sql}");
+        }
+        for (sql, may) in [
+            ("SELECT set_config('standard_conforming_strings', $1, true)", true),
+            ("SELECT 1, SET_CONFIG ( $1, $2, true)", true),
+            ("DO $$ BEGIN SET standard_conforming_strings = on; END $$", true),
+            ("DO $$ BEGIN PERFORM set_config(n, 'on', true); END $$", true),
+            ("SELECT set_config( 'app.org', $1, true)", false),
+            ("SELECT current_setting('standard_conforming_strings')", false),
+            ("SELECT a_b, _set FROM t_é", false),
+        ] {
+            assert_eq!(may_set(sql), may, "{sql}");
         }
     }
 
@@ -271,6 +378,39 @@ mod tests {
         assert!(s.off && !s.done(true, false), "a failed block's COMMIT rolls it back");
     }
 
+    /// What a request of several statements, or `set_config`, does in a block,
+    /// where the shard says nothing of it.
+    #[test]
+    fn it_is_followed_through_several_statements() {
+        const OFF: &str = "SET standard_conforming_strings = off";
+        // (The requests, whether a block is open behind each, and what is known
+        // then: off, on, or neither.)
+        for (sql, is) in [
+            (&[(OFF, false), ("BEGIN; SET LOCAL standard_conforming_strings = on", true)][..], Some(false)),
+            (&[(OFF, false), ("BEGIN", true), ("SELECT set_config('standard_conforming_strings','on',true)", true)], Some(false)),
+            (&[(OFF, false), ("BEGIN; SET LOCAL standard_conforming_strings = on", true), ("SELECT 1; COMMIT", false)], Some(true)),
+            (&[("BEGIN; SET standard_conforming_strings = off", true)], Some(true)),
+            (&[("BEGIN; SET standard_conforming_strings = off;", true), ("ROLLBACK; SELECT 1", false)], Some(false)),
+            (&[("BEGIN; SET standard_conforming_strings = off; COMMIT; BEGIN", true), ("ROLLBACK", false)], Some(true)),
+            (&[(OFF, false), ("BEGIN", true), ("SELECT set_config($1, $2, true)", true)], None),
+            (&[(OFF, false), ("BEGIN", true), ("SELECT set_config($1, $2, true)", true), ("COMMIT", false)], Some(true)),
+            (&[(OFF, false), ("BEGIN; SAVEPOINT a", true), ("SELECT set_config($1, $2, true)", true), ("ROLLBACK TO a", true)], Some(true)),
+            (&[(OFF, false), ("BEGIN; SELECT set_config($1, $2, true)", true), ("SET LOCAL standard_conforming_strings = on", true)], Some(false)),
+            (&[("BEGIN; SET standard_conforming_strings = off", true), ("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END; SELECT 1", true), ("ROLLBACK", false)], Some(false)),
+        ] {
+            let mut s = Strings::default();
+            for (text, open) in sql {
+                s.ask(text, false);
+                s.off = s.done(true, *open);
+            }
+            let unsure = s.block.as_ref().is_some_and(|b| b.unsure);
+            assert_eq!((!unsure).then_some(s.off), is, "{sql:?}");
+        }
+        let mut s = Strings::default();
+        s.ask("SELECT 'a;b'; INSERT INTO t VALUES (1)", false);
+        assert!(s.asked.is_empty(), "nothing is kept of a session that has no use for it");
+    }
+
     fn told(s: &Session) -> Vec<String> {
         pg::messages(&s.out)
             .map(|(t, m)| match t {
@@ -303,5 +443,15 @@ mod tests {
         // Whatever set it: the shard's word.
         s.strings_ran(true, b'I', Some(""));
         assert_eq!(told(&s), ["standard_conforming_strings on"]);
+        // In a block too, before the request's answer ends.
+        s.out.clear();
+        s.strings.ask("BEGIN; SET standard_conforming_strings = off", false);
+        pg::ready(&mut s.out, b'T');
+        s.strings_ran(true, b'T', None);
+        assert_eq!(told(&s), ["standard_conforming_strings off", "Z"]);
+        assert!(texts(&s, "SELECT 'a\\'"));
+        s.strings.ask("SELECT set_config($1, $2, true)", false);
+        s.strings_ran(true, b'T', None);
+        assert!(!texts(&s, "SELECT 'a\\'"), "its shard knows, and judges it");
     }
 }
