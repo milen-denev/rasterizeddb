@@ -12732,6 +12732,14 @@ where
         && !state.statement_failed
         && let Some(ddl) = ddl
     {
+        // (A new name is kept in small letters where it was written without
+        // quotes: known now that the table has it.)
+        let ddl = match ddl {
+            crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } => {
+                crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(database.resolve_key(&to).unwrap_or(to)) }
+            }
+            other => other,
+        };
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // (Before the grants on a renamed column take its new name.)

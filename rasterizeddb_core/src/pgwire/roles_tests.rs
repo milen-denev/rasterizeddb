@@ -873,6 +873,32 @@ async fn a_table_made_under_a_renamed_settled_sides_name_is_given_no_rows() {
     assert_eq!(ok(&db, &mut s, "SELECT * FROM ci_settled").await, 0);
 }
 
+/// A table renamed to a name written in capitals, which is kept in small
+/// letters, keeps its owner, grants and policies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_renamed_to_a_name_in_capitals_keeps_its_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "reader"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("maker"));
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY)",
+        "INSERT INTO plain VALUES (1), (2)",
+        "ALTER TABLE plain ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY one ON plain FOR SELECT TO reader USING (id = 1)",
+        "GRANT SELECT ON plain TO reader",
+        "ALTER TABLE plain RENAME TO NewName",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM newname").await, 2);
+    act_as(&mut s, Some("reader"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM newname").await, 1);
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DROP TABLE newname").await;
+}
+
 /// A settling table with capitals in its name is dropped and renamed in the
 /// catalogue as any other: the next table of the name, another role's, has
 /// none of its rows moved.

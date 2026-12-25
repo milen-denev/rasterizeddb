@@ -713,8 +713,7 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
             .flat_map(|n| [format!("DELETE FROM {TABLE} WHERE lower(tbl) = {n}"), format!("UPDATE {TABLE} SET whole = tbl WHERE lower(settled) = {n}")])
             .collect(),
         TableDdl::Alter { name, rename_to: Some(to) } => {
-            // (The name it is kept under now.)
-            let (from, to) = (quote(&name.to_ascii_lowercase()), quote(&database.resolve_key(to).unwrap_or_else(|| to.clone())));
+            let (from, to) = (quote(&name.to_ascii_lowercase()), quote(to));
             vec![
                 format!("UPDATE {TABLE} SET whole = {to} WHERE lower(tbl) = {from} AND lower(whole) = {from}"),
                 format!("UPDATE {TABLE} SET tbl = {to} WHERE lower(tbl) = {from}"),
