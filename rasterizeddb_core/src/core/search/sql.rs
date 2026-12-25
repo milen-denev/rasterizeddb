@@ -789,6 +789,7 @@ fn read_call(
         prefix,
         ratio,
         neighbours,
+        measured: true,
         columns: columns
             .iter()
             .zip(lexicons)
@@ -1060,7 +1061,8 @@ pub(crate) fn held_conditions(
 /// The search whose name is the token `at`, over the table `table` whose
 /// search columns are `decls`, written under the table's own name and with
 /// no bound on the rows its meaning side proposes: other conditions choose
-/// among them. `None` when it is anything but what [`rewrite_query`] writes.
+/// among them. Its options are as [`unmeasured`] writes them. `None` when it
+/// is anything but what [`rewrite_query`] writes.
 #[allow(clippy::too_many_arguments)]
 fn own_search(
     sql: &str,
@@ -1104,6 +1106,7 @@ fn own_search(
         return None;
     }
     options.neighbours = 0;
+    options.measured = false;
     Some(format!(
         "({}({}, {}{out}) = TRUE)",
         super::MATCH_FUNCTION,
@@ -1445,6 +1448,29 @@ pub(crate) fn companion_item(label: Option<&str>, name: &str, kind: Kind) -> Str
     format!("CAST({of}{} AS {sql_type}) AS {}", quoted(name), quoted(name))
 }
 
+/// The functions a rewritten statement calls, each with its options first.
+const CALLS: [&str; 4] = [super::MATCH_FUNCTION, super::SCORE_FUNCTION, super::HIGHLIGHT_FUNCTION, super::SNIPPET_FUNCTION];
+
+/// Whether the token `at` is the options of one of [`CALLS`].
+fn is_options(toks: &[Tok<'_>], at: usize) -> bool {
+    at >= 2 && toks[at] == Tok::Other && toks[at - 1] == Tok::Punct('(') && CALLS.iter().any(|f| lock_set::is_kw(&toks[at - 2], f))
+}
+
+/// The options of every search call of `sql` (tokens `toks`) written so that
+/// the scores leave the figures of the whole table out
+/// (`Options::measured`): where each stands, and what is to stand there.
+pub(crate) fn unmeasured(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    for at in (0..toks.len()).filter(|&at| is_options(toks, at)) {
+        let Some(mut options) = unquoted_literal(&sql[spans[at].clone()]).and_then(|o| Options::decode(&o)) else { continue };
+        if options.measured {
+            options.measured = false;
+            out.push((spans[at].clone(), crate::core::value_codec::quote_sql(&options.encode())));
+        }
+    }
+    out
+}
+
 /// `sql`, a rewritten statement that searches the partitioned table
 /// `parent`, with each search's lexicons those of `partitions`: the parent
 /// holds no row, so its own have no word, and a search asked with them
@@ -1504,11 +1530,7 @@ pub(crate) fn with_lexicons_of(database: &Database, sql: &str, parent: &str, par
     // By token, so a text the statement searches for is never taken for one.
     let mut out = sql.to_string();
     for at in (0..toks.len()).rev() {
-        const CALLS: [&str; 4] = [super::MATCH_FUNCTION, super::SCORE_FUNCTION, super::HIGHLIGHT_FUNCTION, super::SNIPPET_FUNCTION];
-        if at >= 2
-            && toks[at] == Tok::Other
-            && toks[at - 1] == Tok::Punct('(')
-            && CALLS.iter().any(|f| lock_set::is_kw(&toks[at - 2], f))
+        if is_options(&toks, at)
             && let Some((_, is)) = renamed.iter().find(|(was, _)| *was == sql[spans[at].clone()])
         {
             out.replace_range(spans[at].clone(), is);
@@ -1758,7 +1780,7 @@ mod tests {
         let own = held(CALL, "docs", true);
         assert_eq!(
             own.search.as_deref(),
-            Some("(__rdb_search_match('k|1|1|1|0.5|0|s:-:7', 'a OR b', docs.body, docs.__sts_body) = TRUE)")
+            Some("(__rdb_search_match('K|1|1|1|0.5|0|s:-:7', 'a OR b', docs.body, docs.__sts_body) = TRUE)")
         );
         assert!(own.plain);
         assert!(held(CALL, "docs", false).search.is_none(), "a bare name beside another relation");
@@ -1781,6 +1803,16 @@ mod tests {
             let found = held(other, "docs", true);
             assert!(found.search.is_none() && !found.plain, "{other}");
         }
+    }
+
+    #[test]
+    fn every_call_of_a_statement_is_unmeasured() {
+        let sql = "SELECT __rdb_search_score('k|1|1|1|0.5|100|s:-:7', 'k|1', body, __sts_body), 'k|1|1|1|0.5|100|s:-:7' FROM docs WHERE \
+                   __rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'k|1', body, __sts_body) = TRUE";
+        let (toks, spans) = lock_set::tokens_spanned(sql);
+        let edits = unmeasured(sql, &toks, &spans);
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|(span, is)| sql[span.clone()] == *"'k|1|1|1|0.5|100|s:-:7'" && is == "'K|1|1|1|0.5|100|s:-:7'"), "{edits:?}");
     }
 
     #[test]

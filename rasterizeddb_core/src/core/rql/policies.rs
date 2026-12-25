@@ -1881,6 +1881,11 @@ fn rewrite_within(
     let mut targets: Vec<String> = Vec::new();
     // Written by the rewrite of `search(...)`, before this one.
     let searches = stmt.contains(crate::core::search::MATCH_FUNCTION);
+    // Whether a table held to policies may be one that is searched.
+    let mut searches_held = false;
+    let searchable = |name: &str| {
+        ctx.database.schema_view(name).is_some_and(|view| view.schema().fields.iter().any(|f| crate::core::search::is_companion(&f.name)))
+    };
     // The items a reference to a held table's name reads.
     let mut shadowing: Vec<usize> = Vec::new();
     // What the queries group by besides, where a table became a derived one.
@@ -1892,6 +1897,7 @@ fn rewrite_within(
             let read = &marked.read;
             let owner = Actor { role: &read.owner.role, superuser: read.owner.superuser };
             let governed = ctx.holding(&owner, &r.name);
+            searches_held |= searches && !governed.is_empty() && searchable(&r.name);
             let quoted = quote_ident(&r.name);
             let whole = if marked.own { whole_read(&toks, marked.label) } else { None };
             viewed.extend(token_at(&spans, r.span.start));
@@ -1988,6 +1994,7 @@ fn rewrite_within(
         if governed.is_empty() {
             continue;
         }
+        searches_held |= searches && searchable(&r.name);
         let Some(at) = token_at(&spans, r.span.start) else {
             return Err(("0A000", format!("table {} with row-level security is read in a way that cannot be held to its policies", r.name)));
         };
@@ -2202,6 +2209,10 @@ fn rewrite_within(
     let reads = relations_read(added());
     names.extend(targets.iter().map(|table| table.to_ascii_lowercase()));
     replaced.extend(grouped);
+    if searches_held {
+        // The figures a score is worked out with are of every row.
+        replaced.extend(crate::core::search::sql::unmeasured(stmt, &toks, &spans));
+    }
     replaced.extend(renamed_items(stmt, &toks, &spans, &references, &items, &names, &shadowing, &viewed));
     // Every edit at its place in the original text, applied from the last:
     // a replacement may stand after the WHERE (a subquery in it) as well as

@@ -137,6 +137,33 @@ async fn a_search_under_a_policy_finds_the_roles_own_rows() {
     }
 }
 
+/// What a role's own rows score does not move with the rows it cannot see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_score_is_of_the_rows_the_policies_let_through() {
+    const SCORES: &[&str] = &[
+        "SELECT id, search_score() FROM docs WHERE search(body, 'password invoice', match => 'any') ORDER BY search_score() DESC, id LIMIT 5",
+        "SELECT id, search_score() FROM docs WHERE search(body, 'password invoice', match => 'any') AND kind::int > 0 ORDER BY id",
+        "SELECT d.id, search_score() FROM docs d JOIN own o ON o.tid = d.tenant_id WHERE search(d.body, 'password invoice', match => 'any') ORDER BY d.id",
+    ];
+    let db = db().await;
+    let mut s = session(&db);
+    tenants(&db, &mut s).await;
+    let mut before = Vec::new();
+    for sql in SCORES {
+        let rows = ok(&db, &mut s, sql).await;
+        assert_eq!(rows.len(), 3, "{sql}: {rows:?}");
+        before.push(rows);
+    }
+    act_as(&mut s, None);
+    for i in 0..20 {
+        ok(&db, &mut s, &format!("INSERT INTO docs VALUES ('h{i}', 1, 'x', 'invoice {}')", "of a hidden text ".repeat(i))).await;
+    }
+    act_as(&mut s, Some("app"));
+    for (sql, before) in SCORES.iter().zip(before) {
+        assert_eq!(ok(&db, &mut s, sql).await, before, "{sql}");
+    }
+}
+
 /// An argument left out is an error of the statement, not of the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_with_no_column_is_an_error() {

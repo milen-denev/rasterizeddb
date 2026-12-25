@@ -79,6 +79,11 @@ pub struct Options {
     pub ratio: f32,
     /// Rows the semantic side proposes.
     pub neighbours: usize,
+    /// Scores weigh a word by how many of the table's texts have it, and a
+    /// text by their mean length. `false` for a table held to row-level
+    /// security, whose figures are of rows the reader may not see: every
+    /// word then weighs the same.
+    pub measured: bool,
     pub columns: Vec<ColumnOptions>,
 }
 
@@ -94,13 +99,15 @@ pub struct ColumnOptions {
 }
 
 impl Options {
-    /// As one literal: `h|1|1|1|0.5|100|e:s:12,13|s:-:14`.
+    /// As one literal: `h|1|1|1|0.5|100|e:s:12,13|s:-:14`; the mode is a
+    /// capital letter where the scores are not `measured`.
     pub fn encode(&self) -> String {
         let mode = match self.mode {
             Mode::Keyword => 'k',
             Mode::Semantic => 's',
             Mode::Hybrid => 'h',
         };
+        let mode = if self.measured { mode } else { mode.to_ascii_uppercase() };
         let mut out = format!(
             "{mode}|{}|{}|{}|{}|{}",
             u8::from(self.all),
@@ -118,10 +125,13 @@ impl Options {
 
     pub fn decode(text: &str) -> Option<Options> {
         let mut parts = text.split('|');
-        let mode = match parts.next()? {
-            "k" => Mode::Keyword,
-            "s" => Mode::Semantic,
-            "h" => Mode::Hybrid,
+        let (mode, measured) = match parts.next()? {
+            "k" => (Mode::Keyword, true),
+            "s" => (Mode::Semantic, true),
+            "h" => (Mode::Hybrid, true),
+            "K" => (Mode::Keyword, false),
+            "S" => (Mode::Semantic, false),
+            "H" => (Mode::Hybrid, false),
             _ => return None,
         };
         let flag = |p: Option<&str>| match p? {
@@ -155,9 +165,12 @@ impl Options {
         if columns.is_empty() {
             return None;
         }
-        Some(Options { mode, all, typos, prefix, ratio, neighbours, columns })
+        Some(Options { mode, all, typos, prefix, ratio, neighbours, measured, columns })
     }
 }
+
+/// The mean length of a text, in words, where the table's own is not told.
+const UNMEASURED_LENGTH: f32 = 16.0;
 
 /// One word of the text.
 #[derive(Debug, Clone, PartialEq)]
@@ -475,7 +488,7 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
             documents += d;
             length_sum += f64::from(mean) * d as f64;
         }
-        let mean_length = if documents == 0 { 1.0 } else { ((length_sum / documents as f64) as f32).max(1.0) };
+        let mean_length = if !options.measured { UNMEASURED_LENGTH } else if documents == 0 { 1.0 } else { ((length_sum / documents as f64) as f32).max(1.0) };
         let count_of = |term: &str| own.iter().map(|l| u64::from(l.count(term))).sum::<u64>();
         let mut words = Vec::with_capacity(parsed.words.len());
         for word in &parsed.words {
@@ -489,7 +502,8 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
                 let lexeme_length = lexeme.chars().count();
                 // A word no text has is the likelier misspelling: it is
                 // forgiven by its typed length, which stemming may have cut.
-                let limit = if exact == 0 {
+                // (Whether one has it is a figure of the table as well.)
+                let limit = if exact == 0 || !options.measured {
                     lexicon::forgiven(word.text.chars().count()).max(lexicon::forgiven(lexeme_length))
                 } else {
                     lexicon::forgiven(lexeme_length)
@@ -527,7 +541,11 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
             merged.truncate(1 + lexicon::MAX_FUZZY + lexicon::MAX_PREFIX);
             let in_texts: u64 = merged.iter().map(|v| v.2).sum::<u64>().min(documents);
             // BM25's weight of a term by how many texts have it.
-            let idf = (1.0 + (documents.saturating_sub(in_texts) as f32 + 0.5) / (in_texts as f32 + 0.5)).ln().max(0.05);
+            let idf = if options.measured {
+                (1.0 + (documents.saturating_sub(in_texts) as f32 + 0.5) / (in_texts as f32 + 0.5)).ln().max(0.05)
+            } else {
+                1.0
+            };
             let mut variants: Vec<Variant> = merged.into_iter().map(|(term, keeps, _)| Variant { item: gin_lexeme_item(&term), keeps }).collect();
             variants.sort_by_key(|v| v.item);
             variants.dedup_by_key(|v| v.item);
@@ -1068,6 +1086,7 @@ mod tests {
             prefix: true,
             ratio: 0.5,
             neighbours: 100,
+            measured: true,
             columns: lexicons.iter().map(|l| ColumnOptions { simple: false, semantic: false, unread: false, lexicons: vec![l.id()] }).collect(),
         }
     }
@@ -1218,14 +1237,36 @@ mod tests {
             prefix: false,
             ratio: 0.25,
             neighbours: 300,
+            measured: true,
             columns: vec![
                 ColumnOptions { simple: false, semantic: true, unread: false, lexicons: vec![12, 13] },
                 ColumnOptions { simple: true, semantic: false, unread: true, lexicons: vec![] },
             ],
         };
         assert_eq!(o.encode(), "h|0|1|0|0.25|300|e:s:12,13|s:v:");
+        assert_eq!(Options::decode(&o.encode()), Some(o.clone()));
+        let o = Options { measured: false, ..o };
+        assert_eq!(o.encode(), "H|0|1|0|0.25|300|e:s:12,13|s:v:");
         assert_eq!(Options::decode(&o.encode()), Some(o));
         assert_eq!(Options::decode("x|1"), None);
+    }
+
+    /// Unmeasured, a text scores the same whatever the other texts are.
+    #[test]
+    fn a_score_can_leave_the_other_texts_out() {
+        let scored = |others: &[&str], measured: bool| {
+            let mut texts = vec!["the dark knight"];
+            texts.extend(others);
+            let (lexicon, docs) = indexed(&texts, false);
+            let mut o = options(&[&lexicon]);
+            o.all = false;
+            o.measured = measured;
+            let compiled = compile(&o, "dark castle", &no_model).unwrap();
+            score(&compiled, &[RowColumn { text: Some(texts[0]), terms: Doc::read(&docs[0]), vector: None }])
+        };
+        let others = ["dark", "dark and dark", "a dark night in a rather longer text than the others are"];
+        assert_eq!(scored(&[], false), scored(&others, false));
+        assert_ne!(scored(&[], true), scored(&others, true));
     }
 
     #[test]

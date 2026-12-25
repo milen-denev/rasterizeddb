@@ -243,12 +243,13 @@ or `NOT` the rows the policies let through are read and searched one by one.
   function, a cast or a subquery beside the search, or a join, the found
   rows are first copied, with their vectors. Index the column the policy
   compares.
-- **Scores count hidden rows a little.** How rare a word is, and how long a
-  text usually is, are figures of the whole table, as are the words that
-  typing errors are corrected to and unfinished words completed with. A
-  role sees no row and no text it may not, but the score of its own rows
-  can move when rows it does not see change. Where that matters, give each
-  tenant a table or a partition of its own.
+- **Scores do not use the figures of the whole table.** How rare a word is,
+  and how long a text usually is, would be told by rows the role does not
+  see: every word weighs the same, and a text is long or short against a
+  fixed length. The scores of a role held to policies are therefore not those
+  of the table's owner. The words that typing errors are corrected to and
+  unfinished words completed with are the whole table's; where there are very
+  many, the ones the most texts have are taken.
 - A search is refused, with `0A000`, over rows that come without the
   column's search data: a `WITH` query, or a view or derived table that
   joins, groups, makes distinct or renames the column. Put the search inside
