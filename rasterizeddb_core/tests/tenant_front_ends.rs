@@ -404,6 +404,16 @@ async fn scenario(dir: &Path) {
     tds.sock.write_all(&both).await.unwrap();
     tds.acknowledged(sql).await;
 
+    // A superuser of a customer's database makes no other there.
+    let acme = catalog.get("acme").unwrap();
+    let role = Role { name: "chief".into(), verifier: Some(build_scram_verifier("pw")), can_login: true, is_superuser: true };
+    let answer = executor::execute(recognize_query_purpose(&role.insert_statement()).unwrap(), acme).await;
+    assert_ne!(answer.first(), Some(&3), "chief: {}", String::from_utf8_lossy(&answer));
+    let mut chief = MySql::login(&my, "chief", "pw", "acme").await.ok().expect("acme's superuser");
+    let got = chief.refusal("GRANT chief TO 'clerk'").await;
+    assert_eq!(got.0, 1142, "{got:?}");
+    assert!(chief.query("GRANT open TO 'clerk'").await.is_ok());
+
     // A customer's connection limit holds on these ports.
     let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");
     assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));

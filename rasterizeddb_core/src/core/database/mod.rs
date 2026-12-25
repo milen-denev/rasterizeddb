@@ -8448,13 +8448,33 @@ async fn process_native_request_plain(
                     return error_response(&e);
                 }
 
-                if !native_admin(&context, &principal, session).await {
+                let admin = native_admin(&context, &principal, session).await;
+                if !admin {
                     // Its own password, or a CREATEROLE role's (R2).
                     if let Err(e) =
                         crate::auth::role_statement_permitted(&context.database, &principal.user, &statement, None).await
                     {
                         return error_response(&format!("permission denied: {} is not a superuser ({e})", principal));
                     }
+                }
+
+                // Where a tenancy policy holds this session to its database,
+                // who is a superuser is not its to change.
+                let ctx = crate::core::policy_hooks::SessionContext {
+                    role: &principal.user,
+                    database: &context.database.name,
+                    protocol: "native",
+                    superuser: admin,
+                };
+                let refused = crate::pgwire::superuser_changes::role_statement(
+                    &context.database,
+                    &ctx,
+                    crate::core::policy_hooks::Standing::Login,
+                    &statement,
+                    None,
+                );
+                if let Some((_, message)) = Box::pin(refused).await {
+                    return error_response(&message);
                 }
 
                 let method = crate::auth::AuthMethod::ScramSha256;

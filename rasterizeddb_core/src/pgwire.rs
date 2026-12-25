@@ -60,6 +60,7 @@ mod advisory;
 mod pg_dump;
 mod sql_prepare;
 mod policy_paths;
+pub(crate) mod superuser_changes;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -14849,6 +14850,9 @@ where
         match parsed {
             Err(e) => fail_statement(state, stream, "42601", &e).await?,
             Ok(statement) => {
+                if let Some((code, message)) = Box::pin(superuser_changes::of_role(database, state, &statement)).await {
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 let tag = statement.tag();
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.

@@ -460,6 +460,9 @@ where
         Ok(rows) => rows,
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
+    if let Some((code, message)) = Box::pin(super::superuser_changes::of_privileges(database, state, &rows, &statement)).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let fail = |code: &'static str, message: String| (code, message);
     // The names of the functions whose overloads were told apart for this.
     let mut apart: Vec<(&'static str, String)> = Vec::new();
