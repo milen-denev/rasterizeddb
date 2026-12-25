@@ -187,6 +187,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         };
         let (name, name_end) =
             read.filter(|(name, _)| !name.is_empty()).ok_or_else(|| "a WITH clause names no query".to_string())?;
+        // Without quotes a name is one plain word.
+        if let Some(wrong) = rest[..name_end].chars().find(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+            && !rest.starts_with('"')
+        {
+            return Err(format!("syntax error at or near \"{wrong}\""));
+        }
         let mut after_name = rest[name_end..].trim_start();
         let mut columns = None;
         if after_name.starts_with('(') {
@@ -5438,6 +5444,36 @@ mod tests {
         let (defs, _) = split_with("WITH a (x, \"y\") AS (SELECT 1, 2) SELECT x FROM a").expect("split").expect("a WITH");
         assert_eq!(defs[0].columns.as_deref(), Some(&["x".to_string(), "y".to_string()][..]));
         assert!(split_with("WITH a (x, ) AS (SELECT 1, 2) SELECT x FROM a").is_err());
+        // Fewer names than columns rename the first ones; more is 42P10.
+        assert_eq!(renamed(vec!["?column?".into(), "b".into()], &defs[0]).unwrap(), ["x", "y"]);
+        let one = CteDef { name: "t".into(), body: String::new(), columns: Some(vec!["k".into()]), recursive: false };
+        assert_eq!(renamed(vec!["a".into(), "b".into()], &one).unwrap(), ["k", "b"]);
+        assert!(renamed(vec![], &one).unwrap_err().contains("has 0 columns available but 1 columns specified"));
+    }
+
+    #[test]
+    fn a_quoted_with_name_is_read_to_its_closing_quote() {
+        let sql = "WITH \"x\tAS\t(DELETE\tFROM\tt\tRETURNING\tid),\ty\" AS (SELECT 1) SELECT 1";
+        let (defs, rest) = split_with(sql).expect("split").expect("a WITH");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "x\tAS\t(DELETE\tFROM\tt\tRETURNING\tid),\ty");
+        assert_eq!((defs[0].body.as_str(), rest.as_str()), ("SELECT 1", "SELECT 1"));
+        let (defs, _) = split_with("WITH \"A b\"(\"c\") AS (SELECT 1) SELECT 1").expect("split").expect("a WITH");
+        assert_eq!((defs[0].name.as_str(), defs[0].columns.as_deref()), ("A b", Some(&["c".to_string()][..])));
+        for sql in [
+            "WITH \"x AS (SELECT 1) SELECT 1",
+            "WITH \"\" AS (SELECT 1) SELECT 1",
+            "WITH x\"y\" AS (SELECT 1) SELECT 1",
+            "WITH x;y AS (SELECT 1) SELECT 1",
+            "WITH a (\"x) AS (SELECT 1), b(y\") AS (SELECT 1) SELECT 1",
+        ] {
+            assert!(split_with(sql).is_err(), "{sql}");
+        }
+        // Moved to the front, such a name keeps its quotes.
+        assert_eq!(
+            hoist_insert_with("INSERT INTO t WITH \"a-b\" AS (SELECT 1 AS n) SELECT n FROM \"a-b\"").as_deref(),
+            Some("WITH \"a-b\" AS (SELECT 1 AS n) INSERT INTO t SELECT n FROM \"a-b\"")
+        );
     }
 
     #[test]
@@ -5466,11 +5502,6 @@ mod tests {
         ] {
             assert_eq!(split_with(sql).unwrap_err(), format!("syntax error at or near \"{near}\""), "{sql}");
         }
-        // Fewer names than columns rename the first ones; more is 42P10.
-        assert_eq!(renamed(vec!["?column?".into(), "b".into()], &defs[0]).unwrap(), ["x", "y"]);
-        let one = CteDef { name: "t".into(), body: String::new(), columns: Some(vec!["k".into()]), recursive: false };
-        assert_eq!(renamed(vec!["a".into(), "b".into()], &one).unwrap(), ["k", "b"]);
-        assert!(renamed(vec![], &one).unwrap_err().contains("has 0 columns available but 1 columns specified"));
     }
 
     #[test]
