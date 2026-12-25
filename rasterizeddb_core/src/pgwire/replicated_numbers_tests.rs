@@ -108,10 +108,10 @@ async fn a_peer_has_the_numbers_a_statement_asked_for() {
         &[
             "CREATE SEQUENCE sq START 10",
             "CREATE TABLE n (id INT PRIMARY KEY, a BIGINT, b BIGINT)",
-            "INSERT INTO n VALUES (nextval('sq'), currval('sq') * 2, 0)",
+            "INSERT INTO n VALUES (nextval('sq'), currval('sq') * 2, 0) RETURNING currval('sq')",
             "INSERT INTO n VALUES (nextval('sq'), lastval(), 1), (nextval('sq'), lastval(), 1)",
             "UPDATE n SET a = nextval('sq') WHERE id = 10",
-            "UPDATE n SET b = currval('sq')",
+            "UPDATE n SET b = currval('sq') RETURNING id, lastval()",
             "DELETE FROM n WHERE id = currval('sq') - 1",
         ],
         "SELECT string_agg(concat_ws(':', id, a, b), ',' ORDER BY id) FROM n",
@@ -124,6 +124,30 @@ async fn a_peer_has_the_numbers_a_statement_asked_for() {
     let mut s = session(&nodes[0]);
     let refused = q(&nodes[0], &mut s, "UPDATE n SET a = nextval('sq')").await.expect_err("one for each row");
     assert!(refused.contains("C0A000\0"), "{refused}");
+    // Nor can it be called there by a name that only the row has.
+    let refused = q(&nodes[0], &mut s, "UPDATE n SET a = nextval(concat('s', b)) WHERE id = 10").await.expect_err("read from the row");
+    assert!(refused.contains("C0A000\0"), "{refused}");
+}
+
+/// Breaks when only a default that names the sequence itself is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_has_the_numbers_a_defaults_function_took() {
+    let nodes = pair().await;
+    let [here, there] = after(
+        &nodes,
+        "m1",
+        &[
+            "CREATE SEQUENCE sq",
+            "CREATE FUNCTION nx() RETURNS BIGINT LANGUAGE sql AS $$ SELECT nextval('sq') + 100 $$",
+            "CREATE TABLE n (id INT PRIMARY KEY, a BIGINT DEFAULT nx())",
+            "INSERT INTO n (id) VALUES (1), (2)",
+            "INSERT INTO n VALUES (3, DEFAULT)",
+        ],
+        "SELECT string_agg(id || ':' || a, ',' ORDER BY id) FROM n",
+    )
+    .await;
+    assert_eq!(here, "1:101,2:102,3:103");
+    assert_eq!(there, here);
 }
 
 /// Breaks when a key that waits for the COMMIT, or for the end of the
@@ -146,6 +170,7 @@ async fn a_peer_takes_a_child_before_its_parent() {
             "INSERT INTO p VALUES (7)",
             "COMMIT",
             "BEGIN",
+            "SET CONSTRAINTS ALL DEFERRED",
             "DELETE FROM p",
             "INSERT INTO p VALUES (7)",
             "COMMIT",
@@ -199,6 +224,7 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
         "UPDATE tt SET id = id + 10 WHERE id > 1",
         "DELETE FROM tt WHERE id = 12",
         "INSERT INTO r SELECT id FROM tt",
+        "UPDATE r SET id = id + 1 WHERE id IN (SELECT id FROM tt WHERE id > 1)",
         "ALTER TABLE tt ADD COLUMN a INT",
         "TRUNCATE tt",
         "DROP TABLE tt",
@@ -206,6 +232,6 @@ async fn a_peer_goes_on_without_a_sessions_temporary_table() {
         ok(&nodes[0], &mut s, sql).await;
     }
     let [here, there] = after(&nodes, "m2", &[], "SELECT string_agg(id::text, ',' ORDER BY id) FROM r").await;
-    assert_eq!(here, "1,13");
+    assert_eq!(here, "1,14");
     assert_eq!(there, here);
 }

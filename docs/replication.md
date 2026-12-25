@@ -111,7 +111,8 @@ Three details that matter for correctness:
   counter follows it. (Before 1.2.10 each node counted for itself, and a rolled
   back insert was enough for one key to name two different rows.) An `UPDATE`
   that calls `nextval` or `setval` is sent whole, so it is refused (`0A000`)
-  unless it names one row by its primary key.
+  unless it names one row by its primary key. So is one that reads the
+  sequence's name from the row.
 - **The statement recorded is the one that ran.** Where the engine rewrites a
   statement — a JSON document decomposed into its shadow table — capture happens
   at the leaf, after the rewrite, so a generated UUID travels as a literal
@@ -761,8 +762,8 @@ the statement, or use `UUID` keys.
 
 **A session's temporary tables** are made on the peers too, in memory, since a
 later write may read them. A peer that is restarted has lost them: statements
-that write only such a table are passed over from then on, and an `UPDATE` or
-`DELETE` of a permanent table that reads one stops the stream.
+that write only such a table are passed over from then on. A write of a
+permanent table that reads one is sent with the values it read.
 
 ### 9.2 What authentication does not cover
 

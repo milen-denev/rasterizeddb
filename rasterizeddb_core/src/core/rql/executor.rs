@@ -36636,7 +36636,11 @@ fn note_write(database: &Arc<Database>, tx: TxId, depth: usize, sql: &str, table
         return;
     }
     if depth == 0 {
-        database.replication.note_statement(tx, sql, table);
+        let sent = match crate::core::rql::replicated_values::drawn::is_sent(database, tx, depth) {
+            true => crate::core::rql::replicated_values::drawn::without_answer(sql),
+            false => sql,
+        };
+        database.replication.note_statement(tx, sent, table);
         // A shard's Raft group carries schema changes as statements, in
         // order with the row images (sharding-plan.md B3, Schema entries).
         #[cfg(feature = "sharding_raft")]
@@ -37468,10 +37472,12 @@ async fn insert_row_resolved(
         }
     };
     if let Some(sql) = statement {
-        // (Read again, it is held to what a client may write.)
-        let sql = match drawn_rewrite {
-            Some(_) => crate::core::rql::replicated_values::drawn::told(schema, sql.into()).into_owned(),
-            None => sql,
+        // (Read again, it is held to what a client may write, and the clause
+        // that allowed it was taken out.)
+        let sql = if identity_rewrite.is_some() || drawn_rewrite.is_some() {
+            crate::core::rql::replicated_values::drawn::told(schema, sql.into()).into_owned()
+        } else {
+            sql
         };
         let Some(rewritten) = recognize_query_purpose(&sql) else {
             return ddl_error("could not parse the statement after JSON mapping");

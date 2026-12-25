@@ -103,7 +103,8 @@ fn with_numbers(sql: &str, spans: Vec<Range<usize>>) -> Option<String> {
 /// of every sequence its row takes one of, by a default or by a call; `None`
 /// when it takes none.
 pub(crate) fn of_insert(database: u64, row_data: &InsertRowData, schema: &TableSchema) -> Result<Option<InsertRowData>, String> {
-    let numbered = schema.defaults.iter().any(|d| !d.is_deleted && !calls(&d.expression).is_empty());
+    // (A function's default may take one since the function was replaced.)
+    let numbered = schema.defaults.iter().any(|d| !d.is_deleted && (d.written.is_some() || !calls(&d.expression).is_empty()));
     if !numbered && calls(&row_data.query).is_empty() {
         return Ok(None);
     }
@@ -160,9 +161,19 @@ pub(crate) fn told<'a>(schema: &TableSchema, text: Cow<'a, str>) -> Cow<'a, str>
     }
 }
 
+/// `sql`, a write that ran here, without a `RETURNING` list that calls a
+/// sequence function: a peer has no session to answer it for, and answers
+/// nobody.
+pub(crate) fn without_answer(sql: &str) -> &str {
+    match lexer_ir::returning_split(sql) {
+        Some((head, list)) if !calls(list).is_empty() => head.trim_end(),
+        _ => sql,
+    }
+}
+
 /// The `UPDATE` or `DELETE` `sql`, whose relation is the only one it reads,
 /// with the numbers its calls of sequence functions give; `None` when it has
-/// none. A `RETURNING` list is left alone: it changes no row.
+/// none. A `RETURNING` list is left alone: it changes no row ([`without_answer`]).
 pub(crate) fn of_write(database: &Database, sql: &str) -> Result<Option<String>, String> {
     let mut calls = calls(sql);
     if calls.is_empty() {
@@ -173,6 +184,12 @@ pub(crate) fn of_write(database: &Database, sql: &str) -> Result<Option<String>,
     if calls.iter().any(|(_, moves)| *moves) && !crate::core::rql::executor::writes_at_most_one_row(database, sql) {
         return Err("0A000: a sequence's next numbers in a statement that may write more than one row would go to other rows on \
                     the nodes replicating it: replication sends the statement, not the rows. Name one row by its primary key"
+            .to_string());
+    }
+    let reads_the_row = |call: &str| crate::core::rql::expr::parse(&format!("CAST({call} AS TEXT)"), &[]).is_err();
+    if calls.iter().any(|(span, _)| reads_the_row(&sql[span.clone()])) {
+        return Err("0A000: a sequence function whose arguments are read from the row is not supported in an UPDATE or DELETE on \
+                    a node that sends its statements to others: they have no session to call it in. Write the sequence's name"
             .to_string());
     }
     Ok(with_numbers(sql, calls.into_iter().map(|(span, _)| span).collect()))
@@ -199,6 +216,18 @@ mod tests {
             "SELECT \"nextval\"('s'), $$nextval('s')$$",
         ] {
             assert!(found(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_asks_a_sequence_is_not_sent() {
+        for (sql, sent) in [
+            ("INSERT INTO t (a) VALUES (1) RETURNING a, currval('s')", "INSERT INTO t (a) VALUES (1)"),
+            ("DELETE FROM t RETURNING LASTVAL()", "DELETE FROM t"),
+            ("UPDATE t SET a = 1 RETURNING a, 'lastval()'", "UPDATE t SET a = 1 RETURNING a, 'lastval()'"),
+            ("UPDATE t SET a = 1", "UPDATE t SET a = 1"),
+        ] {
+            assert_eq!(without_answer(sql), sent);
         }
     }
 
