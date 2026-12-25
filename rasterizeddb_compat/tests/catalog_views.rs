@@ -279,7 +279,7 @@ async fn information_schema_columns_match_postgresql() {
         "an|tstzrange|tstzrange|NULL|NULL|NULL|NULL|NULL|YES",
         "ao|daterange|daterange|NULL|NULL|NULL|NULL|NULL|YES",
         "ap|ARRAY|_text|NULL|NULL|NULL|NULL|NULL|YES",
-        "aq|ARRAY|_text|NULL|NULL|NULL|NULL|NULL|YES",
+        "aq|ARRAY|_int4|NULL|NULL|NULL|NULL|NULL|YES",
         "ar|integer|int4|NULL|32|0|2|NULL|NO",
         "ass|character|bpchar|1|NULL|NULL|NULL|NULL|YES",
         "at|timestamp without time zone|timestamp|NULL|NULL|NULL|NULL|3|YES",
