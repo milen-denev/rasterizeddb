@@ -2237,6 +2237,7 @@ impl Database {
                 continue;
             }
 
+            let files_in = seed.index_store_dir();
             let mut table = Table::new(&table_name, seed, vec![]).await;
             // Its schema did not load, so every column is missing. Left out of
             // the live map for the same reason an unopenable backend is: a
@@ -2247,7 +2248,9 @@ impl Database {
                     "table '{}' is left unopened: its schema could not be read",
                     table_name
                 );
-                not_open.hold(&table_name, &transactions, &partition_maintenance);
+                if unopened::may_hold_rows(location, files_in.as_deref(), &table_name) {
+                    not_open.hold(&table_name, &transactions, &partition_maintenance);
+                }
                 continue;
             }
             // A ledger table or vault this process cannot guard stays closed:

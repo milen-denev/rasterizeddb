@@ -11,6 +11,10 @@
 //! now and every ten minutes, and in `SHOW DATABASE STATS`
 //! (`forgetting_held_by`).
 //!
+//! It ends at the start that opens the table, or that finds no rows of it in
+//! the database's own directory ([`may_hold_rows`]). There is no statement for
+//! it: `DROP TABLE` knows only the tables that are open.
+//!
 //! Nothing on disk: the next start leaves the table unopened again, or opens
 //! it, and either way it registers before anything is forgotten.
 
@@ -21,6 +25,24 @@ use super::Database;
 use crate::core::mvcc::TransactionManager;
 use crate::core::mvcc::transaction::ForgetHandle;
 use crate::core::partition::maintenance::Scheduler;
+
+/// Whether the files of table `name` in `dir` may hold a row, and with it a
+/// stamp to keep the outcome of. Not when the row and pointer files are empty
+/// or gone in the database's own directory, `location`: that one is here, or
+/// nothing would be open. In any other place the disk may be away and an open
+/// have made the files anew.
+pub(super) fn may_hold_rows(location: &str, dir: Option<&std::path::Path>, name: &str) -> bool {
+    let Some(dir) = dir.filter(|dir| crate::core::partition::files::same_dir(location, &dir.to_string_lossy())) else {
+        return true;
+    };
+    // Each with what is still staged for it.
+    [".db", ".db.tmp", "_pointers.db", "_pointers.db.tmp"].iter().any(|suffix| {
+        match std::fs::metadata(dir.join(format!("{name}{suffix}"))) {
+            Ok(file) => file.len() != 0,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    })
+}
 
 struct Hold {
     /// Dropping it lets forgetting go on.
@@ -44,7 +66,8 @@ impl Unopened {
         let handle = transactions.register_table();
         log::warn!(
             "table \"{name}\" is not open: forgetting the outcomes of old transactions waits for it (at id {}), and \
-             the transaction status log grows until it opens or is dropped",
+             the transaction status log grows until a start opens it, or finds no rows of it \
+             (docs/introspection.md, forgetting_held_by)",
             handle.horizon()
         );
         scheduler.register_broken(name, StdArc::downgrade(&token));

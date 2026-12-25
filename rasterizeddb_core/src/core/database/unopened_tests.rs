@@ -116,6 +116,36 @@ async fn a_table_left_unopened_at_start_holds_forgetting_back() {
     close(&[&dir], db);
 }
 
+/// A catalogue row with no rows on disk holds nothing back: there is no stamp
+/// whose outcome could be asked for, and nothing would ever end the hold.
+///
+/// Mutation: `may_hold_rows` always true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_whose_files_are_gone_holds_nothing_back() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = open(&dir).await;
+    exec(&db, "CREATE TABLE far (id BIGINT)").await;
+    let x = fill(&db, "far").await;
+    close(&[&dir], db);
+
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "far.db" || name == "far.db.tmp" || name.starts_with("far_") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    // Twice: the first start makes the files again, empty.
+    for _ in 0..2 {
+        let db = open(&dir).await;
+        assert!(!db.has_table("far"));
+        assert!(held(&db).is_empty(), "{:?}", held(&db));
+        let forgotten = forget(&db).await;
+        assert!(forgotten > x, "forgotten below {forgotten} only: something still holds the horizon at {x}");
+        close(&[&dir], db);
+    }
+}
+
 /// The same for a table on a storage location that is missing for a while.
 #[cfg(feature = "storage_pools")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
