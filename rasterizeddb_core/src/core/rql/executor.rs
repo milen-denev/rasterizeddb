@@ -10055,6 +10055,8 @@ async fn delete_using_join(
     // A batch of rows to a statement, as `UPDATE … FROM` writes them and for
     // the same reason: a statement per row paid a log sync per row.
     let batching = returning.is_none() && !join_write_per_row_only(table);
+    // No batch's write is the statement's last (`Database::may_commit_ahead`).
+    database.transactions.forbid_in_place(tx);
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         if !batching || chunk.len() < 2 {
             deleted +=

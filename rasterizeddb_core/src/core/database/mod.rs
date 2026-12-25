@@ -2770,6 +2770,11 @@ impl Database {
         if crate::core::ledger_hooks::installed() || self.replication.is_active() {
             return false;
         }
+        // One that writes through statements of its own (`UPDATE … FROM`, a
+        // batch of rows to each): the first of them is not the last write.
+        if !self.transactions.is_statement_scoped(tx) {
+            return false;
+        }
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() || crate::core::shard::certified::enabled() {
             return false;

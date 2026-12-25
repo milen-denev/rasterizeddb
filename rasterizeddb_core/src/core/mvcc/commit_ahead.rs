@@ -21,7 +21,9 @@
 //!
 //! - the autocommit loop opens a [`scope`] for a top-level `UPDATE`/`DELETE`
 //!   that waits for its sync, with the closure that checks the database
-//!   (`Database::may_commit_ahead`) and writes the record;
+//!   (`Database::may_commit_ahead`) and writes the record.
+//!   Not for one that writes through statements of its own, which says so by
+//!   `TransactionManager::forbid_in_place`;
 //! - the statement [`arm`]s it for the one table call it makes, when it has
 //!   no work after that call (no `RETURNING`, no foreign-key work);
 //! - the table marks its last storage commit ([`at_last_commit`]), when the

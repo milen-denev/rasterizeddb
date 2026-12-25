@@ -135,11 +135,41 @@ async fn a_keyed_write_of_a_partitioned_table_takes_one_sync() {
     close(&dir, db);
 }
 
+/// `UPDATE … FROM` and `DELETE … USING` write a batch of rows to a statement
+/// of their own, and are whole over a cut between two of those as well.
+///
+/// Mutation: `may_commit_ahead` does not ask `is_statement_scoped`; the first
+/// batch commits the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_between_the_batches_of_a_joined_write_keeps_it_whole() {
+    let more = [
+        "INSERT INTO os SELECT g, g, 'w' || g FROM generate_series(20, 599) g",
+        "CREATE TABLE src (id BIGINT PRIMARY KEY, n BIGINT)",
+        "INSERT INTO src SELECT g, g FROM generate_series(0, 599) g",
+    ];
+    let joined = [
+        "UPDATE os SET n = s.n + 1000 FROM src s WHERE s.id = os.id",
+        "UPDATE os SET s = 'a text a good deal longer than the one it replaces' FROM src s WHERE s.id = os.id AND s.id > 0",
+        "DELETE FROM os USING src s WHERE s.id = os.id AND s.id > 0",
+    ];
+    cut_inside_of(PLAIN, &more, &joined, 60).await;
+}
+
 async fn cut_inside(ddl: &str) {
+    cut_inside_of(ddl, &[], STATEMENTS, STATEMENTS.len() as u64).await;
+}
+
+/// Cuts each of the first `most` syncs of the log under `statements`, run
+/// after `more`.
+async fn cut_inside_of(ddl: &str, more: &[&str], statements: &[&str], most: u64) {
     let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024);
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("db");
     let db = seeded_as(&dir, "one_sync_cut", ddl).await;
+    for sql in more {
+        exec(&db, sql).await.unwrap();
+    }
+    db.sync_durable().unwrap();
     let mut states = vec![rows(&db, "SELECT id, n, s FROM os").await.unwrap()];
 
     let rec = Recorder::start(&dir);
@@ -147,10 +177,10 @@ async fn cut_inside(ddl: &str) {
     let watch = crate::core::sync_audit::watch(&dir);
     // Which statement each sync of the log belongs to, as the run finds it.
     let mut owner_of_sync: Vec<usize> = Vec::new();
-    let guards: Vec<_> = (1..=STATEMENTS.len() as u64)
+    let guards: Vec<_> = (1..=most)
         .map(|nth| failpoint::arm("sync:wal.log", &dir, nth, rec.cut_action(format!("{nth}"), sink.clone())))
         .collect();
-    for (at, sql) in STATEMENTS.iter().enumerate() {
+    for (at, sql) in statements.iter().enumerate() {
         exec(&db, sql).await.unwrap();
         for _ in 0..log_syncs(&watch) {
             owner_of_sync.push(at);
@@ -169,7 +199,7 @@ async fn cut_inside(ddl: &str) {
         .drain(..)
         .filter_map(|p| p.map_err(|why| eprintln!("{why}")).ok())
         .collect();
-    assert!(points.len() >= owner_of_sync.len().min(STATEMENTS.len()) / 2, "too many cuts were disturbed: {}", points.len());
+    assert!(points.len() >= owner_of_sync.len().min(most as usize) / 2, "too many cuts were disturbed: {}", points.len());
     let img = base.path().join("image");
     let (mut before, mut after) = (0, 0);
     let mut problems = Vec::new();
@@ -180,7 +210,7 @@ async fn cut_inside(ddl: &str) {
         };
         for seed in 0..seeds {
             point.write_image(seed, &img);
-            let label = format!("sync {nth} ({}) seed {seed}", STATEMENTS[statement]);
+            let label = format!("sync {nth} ({}) seed {seed}", statements[statement]);
             match open(&img, "one_sync_cut").await {
                 Err(e) => problems.push(format!("{label}: does not open: {e}")),
                 Ok(db) => {
