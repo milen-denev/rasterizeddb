@@ -46,6 +46,7 @@ pub(super) async fn held_refusal_of(
         if let Ok(Some(inlined)) = functions::inline_calls(database, &text, tx, None, false).await {
             text = inlined;
         }
+        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         match views::expand(database, &text, tx, views::ExpandOptions { writing_materialized: None }).await {
             Ok(None) => {}
             Ok(Some(expanded)) => {
@@ -56,7 +57,9 @@ pub(super) async fn held_refusal_of(
             }
             Err(refusal) => return Some(refusal),
         }
-        // A body's `TABLE t` as the SELECT it is.
+        // A body's names as the catalogue keeps them, and its `TABLE t` as the
+        // SELECT it is.
+        text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
         text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
         match policies::context(database, &text, &actor, tx).await {
             Ok(None) => {}

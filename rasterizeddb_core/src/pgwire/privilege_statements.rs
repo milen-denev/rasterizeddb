@@ -955,6 +955,8 @@ async fn declared_query_refusal(
 ) -> Option<(&'static str, String)> {
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
     let tx = state.current_tx();
+    let kept = crate::core::sql_scan::spaced_identifiers(query);
+    let query = kept.as_deref().unwrap_or(query);
     let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
     let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(query)).into_owned();
     let asks = Asks { asked: named_before, own: &own, engines: false };
@@ -976,7 +978,11 @@ pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &Sessi
     }
     let me = state.principal.name.as_str();
     match crate::core::rql::functions::inline_calls(database, query, state.current_tx(), Some(me), true).await {
-        Ok(Some(text)) => check(database, state, &crate::core::sql_scan::statement_shorthands(&text)).await,
+        Ok(Some(text)) => {
+            // (A body is as its writer wrote it, spaces in names included.)
+            let text = crate::core::sql_scan::spaced_identifiers(&text).unwrap_or(text);
+            check(database, state, &crate::core::sql_scan::statement_shorthands(&text)).await
+        }
         Err(refusal) if refusal.0 == "42501" => Some(refusal),
         Ok(None) | Err(_) => None,
     }

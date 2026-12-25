@@ -2208,6 +2208,49 @@ async fn a_declaration_reads_with_the_rights_of_its_role() {
     ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;
 }
 
+/// So is a query whose branches have parentheses of their own, and what a
+/// function reads of a table with a space in its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declaration_reads_every_branch_and_every_name_of_its_queries() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker",
+        "CREATE TABLE open_t (id INT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE closed_t (id INT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE \"open s\" (id INT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE \"closed s\" (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO open_t (id, v) VALUES (1, 'o')",
+        "INSERT INTO \"open s\" (id, v) VALUES (1, 's')",
+        "GRANT SELECT ON open_t, \"open s\" TO maker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY)").await;
+    for (name, table) in [("open", "open_t"), ("closed", "closed_t")] {
+        for (kind, body) in [
+            ("s", format!("SELECT v FROM \"{name} s\" WHERE id = 1")),
+            ("b", format!("(SELECT v FROM {table} WHERE id = 1) UNION SELECT v FROM {table} WHERE id = 1")),
+        ] {
+            ok(&db, &mut s, &format!("CREATE FUNCTION {name}_{kind}() RETURNS text LANGUAGE sql AS '{body}'")).await;
+        }
+    }
+    let branches = "((SELECT v FROM open_t WHERE id = 1) UNION SELECT v FROM {t} WHERE id = 1)";
+    for (n, value) in [branches, "(SELECT v FROM \"{n} s\" WHERE id = 1)", "{n}_s()", "{n}_b()"].into_iter().enumerate() {
+        for head in ["CREATE TABLE n{} (id INT PRIMARY KEY, a TEXT", "ALTER TABLE base ADD COLUMN n{} TEXT"] {
+            let end = if head.starts_with("CREATE") { ")" } else { "" };
+            let sql = format!("{head} DEFAULT {value}{end}").replace("{}", &n.to_string());
+            let e = refused(&db, &mut s, &sql.replace("{t}", "closed_t").replace("{n}", "closed")).await;
+            assert!(e.contains("permission denied"), "{sql}: {e}");
+            ok(&db, &mut s, &sql.replace("{t}", "open_t").replace("{n}", "open")).await;
+        }
+    }
+    ok(&db, &mut s, "INSERT INTO n2 (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT a FROM n2").await.as_deref(), Some("s"));
+}
+
 /// The queries any other DDL holds are read with the rights of its role too,
 /// and one that is refused changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

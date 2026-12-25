@@ -1618,7 +1618,11 @@ fn scan_with_labels(toks: &[Tok<'_>], labels: &mut Vec<usize>) -> Vec<Found> {
             }
         }
         if is_any(toks, i, &["UNION", "INTERSECT", "EXCEPT"]) && begins_clause(toks, i) {
-            depth!().labels = false;
+            let depth = depth!();
+            depth.labels = false;
+            // `ARRAY((SELECT …) UNION SELECT …)`: a query's branches, not
+            // the arguments of a call.
+            depth.call = false;
         }
         if is_kw(t, "SELECT") && !in_call && depth!().list.is_none() {
             depth!().labels = true;
@@ -1997,6 +2001,15 @@ pub(crate) fn declared_queries(sql: &str) -> (Vec<String>, bool) {
     (queries_between(sql, &toks, &spans), false)
 }
 
+/// Whether a query's first branch stands in parentheses at `i`, the rest of
+/// the query after them (`(SELECT …) UNION SELECT …`, `(SELECT …) LIMIT 1`).
+fn opens_a_branch(toks: &[Tok<'_>], i: usize) -> bool {
+    let inner = toks[i..].iter().take_while(|t| **t == Tok::Punct('(')).count();
+    inner > 0
+        && opens_a_query(toks.get(i + inner))
+        && is_any(toks, past_parens(toks, i), &["UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"])
+}
+
 /// The outermost queries `text` holds in parentheses, each as it stands
 /// between them.
 pub(crate) fn queries_in(text: &str) -> Vec<String> {
@@ -2008,7 +2021,8 @@ fn queries_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
-        if toks[i] != Tok::Punct('(') || !opens_a_query(toks.get(i + 1)) {
+        let queries = toks[i] == Tok::Punct('(') && (opens_a_query(toks.get(i + 1)) || opens_a_branch(toks, i + 1));
+        if !queries {
             i += 1;
             continue;
         }
@@ -2397,6 +2411,19 @@ mod tests {
         ] {
             assert_eq!(queries(sql), of(&["SELECT max(v) FROM t WHERE (id) = 1", "TABLE u"], false), "{sql}");
         }
+        // One whose first branch has parentheses of its own is one query.
+        let branches = "(SELECT 'a') UNION ALL SELECT v FROM t";
+        for sql in [
+            "CREATE TABLE n (id int, a text DEFAULT ({}))",
+            "CREATE TABLE n (id int, a text[] DEFAULT ARRAY({}))",
+            "CREATE TABLE n (id int, a text DEFAULT coalesce((({})), 'x'))",
+            "ALTER TABLE n ADD COLUMN a text CHECK (a IN ({}))",
+            "CREATE INDEX i ON n ((a || ({})))",
+        ] {
+            assert_eq!(queries(&sql.replace("{}", branches)), of(&[branches], false), "{sql}");
+        }
+        assert_eq!(queries("CREATE TABLE n (a int DEFAULT ((SELECT 1) + (SELECT 2)))"), of(&["SELECT 1", "SELECT 2"], false));
+        assert_eq!(set("SELECT ARRAY((SELECT 'a') UNION ALL SELECT v FROM t)"), s(&[("t", AS)]));
         assert_eq!(queries("CREATE TABLE n AS SELECT f(a) FROM t"), of(&["SELECT f(a) FROM t"], true));
         for sql in [
             "CREATE TABLE n (id int DEFAULT (1), a text DEFAULT ' (SELECT 1)')",
