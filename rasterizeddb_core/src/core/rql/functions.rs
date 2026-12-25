@@ -1059,7 +1059,7 @@ pub(crate) fn object_identifier(routine: &Routine, ty: &str) -> Option<&'static 
 /// Makes the table the routines are kept in, when there is none yet.
 pub(crate) async fn ensure_catalogue(database: &Arc<Database>) -> Result<(), String> {
     if !database.has_table(FUNCTION_TABLE) {
-        run(database, FUNCTION_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, FUNCTION_TABLE, run(database, FUNCTION_TABLE_DDL, None).await)?;
     }
     Ok(())
 }

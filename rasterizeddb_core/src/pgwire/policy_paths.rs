@@ -517,10 +517,14 @@ async fn schema_change_in_block(
         return Ok(Err(e));
     }
     let mark = database.block_ddl_len(root);
+    let held_before = database.exclusive_names();
     let ran = match Box::pin(drop_table_refusal(database, state, sql)).await? {
         Some(message) => Err(message),
         None => view_statements::run_ddl_as_caller(database, state, sql).await?,
     };
+    if matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. })) {
+        database.release_absent(&held_before);
+    }
     if let Err(message) = &ran {
         // A handler may take the error, and its savepoint must not drop a
         // table this statement did not make.

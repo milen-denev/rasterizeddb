@@ -812,7 +812,7 @@ where
     let (merge, defs) = if defs.iter().any(|d| d.name == merge.target) { apart(merge, defs) } else { (merge, defs) };
     let merge = compared_on_keys(database, merge, &defs);
     let mut into = MergeInto::Table;
-    let schema = if database.views.contains(&merge.target)
+    let mut schema = if database.views.contains(&merge.target)
         && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &merge.target, state.current_tx()).await
     {
         // Said as an UPDATE of one is.
@@ -840,6 +840,20 @@ where
         if let Err(e) = super::view_statements::open_own_block(database, state).await? {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
+    }
+    // Its columns, as they are once no `ALTER TABLE` can change them.
+    if into == MergeInto::Table {
+        let mode = crate::core::mvcc::table_locks::TableMode::RowExclusive;
+        let locked = database.lock_table(&merge.target, crate::core::mvcc::owner::ensure(), mode).await;
+        let now = database.schema_view(&merge.target).map(|view| view.schema().clone());
+        schema = match (locked, now) {
+            (Ok(()), Some(now)) => now,
+            (Ok(()), None) => {
+                let gone = ("42P01".to_string(), format!("relation \"{}\" does not exist", merge.target));
+                return answer(database, state, stream, own_block, Err(gone)).await;
+            }
+            (Err(e), _) => return answer(database, state, stream, own_block, Err(failure(e))).await,
+        };
     }
     // What its triggers raise is sent with the reply, and not lost with a
     // statement run in between (`notice::hold`).

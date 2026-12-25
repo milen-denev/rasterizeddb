@@ -526,7 +526,7 @@ pub async fn users_of(database: &Arc<Database>, function: &str, tx: Option<TxId>
 pub async fn store(database: &Arc<Database>, trigger: &TriggerDef, replace: bool, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(TRIGGER_TABLE) {
-        run(database, TRIGGER_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, TRIGGER_TABLE, run(database, TRIGGER_TABLE_DDL, None).await)?;
     }
     if replace {
         run(database, &format!("DELETE FROM {TRIGGER_TABLE} WHERE id = {}", quote(&trigger.id())), tx).await?;

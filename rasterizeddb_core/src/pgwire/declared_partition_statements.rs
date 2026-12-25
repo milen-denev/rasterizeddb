@@ -2044,12 +2044,11 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
     })
 }
 
-/// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
-/// parents first and then the other tables, the order every statement on a
-/// parent locks in: while it waits for a reader it holds nothing that reader
-/// needs. Nothing for a `DROP` that names no parent. The foreign keys onto
-/// the parent of a partition that goes alone go first with `cascade`, or
-/// refuse the statement.
+/// Takes ACCESS EXCLUSIVE on every name a `DROP TABLE` has, the parents
+/// first and then the other tables, the order every statement on a parent
+/// locks in: while it waits for a reader it holds nothing that reader needs.
+/// The foreign keys onto the parent of a partition that goes alone go first
+/// with `cascade`, or refuse the statement.
 pub(super) async fn lock_dropped(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -2061,7 +2060,14 @@ pub(super) async fn lock_dropped(
     {
         return Ok(Err(e));
     }
-    Ok(lock_dropped_parents(database, state, names).await)
+    if let Err(e) = lock_dropped_names(database, state, names).await {
+        return Ok(Err(e));
+    }
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(Ok(()));
+    }
+    // A partition made while this waited for its name has such keys too.
+    keys_onto_dropped(database, state, names, cascade).await
 }
 
 /// The foreign keys that name the parent of a partition among `names`, which
@@ -2115,19 +2121,15 @@ async fn keys_onto_dropped(
     Ok(Ok(()))
 }
 
-async fn lock_dropped_parents(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
-    let (parents, others): (Vec<&String>, Vec<&String>) =
-        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
-    if parents.is_empty() {
-        // Nor does what belongs to a table go before the lock on it is had:
-        // outside a block it would stay gone where the wait fails.
-        if state.current_tx().is_none() {
-            for name in others {
-                lock_parent(database, name, TableMode::AccessExclusive).await?;
-            }
-        }
-        return Ok(());
-    }
+/// What belongs to a table (its owner, its place among the partitions) goes
+/// before the table does, so its name is locked before that: also in a
+/// block, and one no table has yet. A `CREATE` that was not committed was
+/// waited for only by the drop itself: the table went, and what was
+/// committed with it stayed, a partition that is listed and is not there.
+async fn lock_dropped_names(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+    let (parents, mut others): (Vec<&String>, Vec<&String>) =
+        names.iter().partition(|n| database.has_table(n) && database.declared_partitions.contains(n));
+    others.sort_unstable();
     for name in &parents {
         lock_parent(database, name, TableMode::AccessExclusive).await?;
     }
@@ -2142,6 +2144,18 @@ async fn lock_dropped_parents(database: &Arc<Database>, state: &SessionState, na
     }
     for name in others {
         lock_parent(database, name, TableMode::AccessExclusive).await?;
+        // Under a snapshot from before the wait its row is not seen, and
+        // would stay.
+        if let Some(tx) = state.current_tx()
+            && database.has_table(dp::PART_TABLE)
+            && !dp::is_no_partition(database, name)
+        {
+            let now = dp::parent_of(database, name, Some(tx));
+            let now = crate::core::rql::statement_snapshot::under(as_of_now(database, state), now).await.map_err(engine)?;
+            if now.is_some() && dp::parent_of(database, name, Some(tx)).await.map_err(engine)?.is_none() {
+                return Err(refuse("40001", format!("the partition \"{name}\" was made while its DROP waited; run it again")));
+            }
+        }
     }
     Ok(())
 }
@@ -2862,6 +2876,13 @@ async fn rewrite_once(
             // Dropped as this was planned. Its name's lock comes when the one
             // who dropped it is done, and the list is without it then.
             tri!(database.lock_names(&gone, owner).await.map_err(engine));
+            // Kept, they were in the way of whoever makes the partition
+            // again, this statement itself too.
+            for (partition, mode) in gone.iter().filter(|(p, _)| !database.has_table(p)) {
+                if let Some(o) = owner {
+                    database.row_locks.table_locks().release_mode(o.owner, &database.lock_key(partition), *mode);
+                }
+            }
             if before.take().is_some() {
                 statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
             }
@@ -3995,6 +4016,20 @@ async fn route_insert(
     }
     if !returning {
         statements.rows.clear();
+    }
+    // A partition's own `DROP TABLE` does not lock the parent: one of these
+    // may have gone since the rows were given their places.
+    let mut wanted: Vec<(String, TableMode)> = Vec::new();
+    for partition in &statements.into {
+        if !wanted.iter().any(|(name, _)| name == partition) {
+            wanted.push((partition.clone(), TableMode::RowExclusive));
+        }
+    }
+    if let Err(e) = database.tables_for(&wanted, crate::core::mvcc::owner::ensure()).await {
+        return Ok(Err(engine(e)));
+    }
+    if let Some((gone, _)) = wanted.iter().find(|(name, _)| !database.has_table(name)) {
+        return Ok(Err(refuse("40001", format!("the partition \"{gone}\" was dropped while a row was written to it; run it again"))));
     }
     Ok(Ok(match statements.texts.len() {
         1 => Rewrite::Text(statements.texts.remove(0)),

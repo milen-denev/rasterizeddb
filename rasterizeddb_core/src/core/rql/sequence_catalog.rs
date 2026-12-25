@@ -504,7 +504,7 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
 pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option<&str>, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(SEQUENCE_TABLE) {
-        run(database, SEQUENCE_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, SEQUENCE_TABLE, run(database, SEQUENCE_TABLE_DDL, None).await)?;
     }
     let sql = match previous {
         Some(previous) => format!(

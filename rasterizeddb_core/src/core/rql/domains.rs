@@ -672,7 +672,7 @@ pub(crate) async fn load_own(database: &Arc<Database>, names: Option<&[String]>,
 pub async fn store(database: &Arc<Database>, domain: &Domain, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(DOMAIN_TABLE) {
-        crate::core::rql::user_types::run(database, DOMAIN_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, DOMAIN_TABLE, crate::core::rql::user_types::run(database, DOMAIN_TABLE_DDL, None).await)?;
     }
     let sql = format!(
         "INSERT INTO {DOMAIN_TABLE} (name, definition) VALUES ({}, {})",

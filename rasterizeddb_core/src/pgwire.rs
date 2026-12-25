@@ -12208,6 +12208,7 @@ where
                             {
                                 in_use = Box::pin(cursors::in_use(database, change)).await;
                             }
+                            let held_before = if ddl.is_some() { database.exclusive_names() } else { Vec::new() };
                             // A DROP TABLE runs at the block's commit, so a
                             // ROLLBACK keeps the table (`deferred_drops`).
                             if ddl.is_some() && !read_only && !state.view_internal {
@@ -12236,6 +12237,7 @@ where
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }
+                                        database.release_absent(&held_before);
                                         transactional = true;
                                         return send_command_complete(stream, "DROP TABLE").await;
                                     }
@@ -15018,6 +15020,13 @@ where
         && let Err((code, message)) = Box::pin(declared_partition_statements::lock_dropped(database, state, names, *cascade)).await?
     {
         fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
+    // Whose a table is that was made while this waited for its name.
+    if matches!(ddl, crate::core::rql::views::TableDdl::Drop { .. })
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)

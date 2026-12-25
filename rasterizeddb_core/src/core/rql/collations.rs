@@ -339,7 +339,7 @@ pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
 pub async fn store(database: &Arc<Database>, collation: &Collation, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(COLLATION_TABLE) {
-        run(database, COLLATION_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, COLLATION_TABLE, run(database, COLLATION_TABLE_DDL, None).await)?;
     }
     let sql = format!(
         "INSERT INTO {COLLATION_TABLE} (name, provider, locale, strength) VALUES ({}, {}, {}, {})",

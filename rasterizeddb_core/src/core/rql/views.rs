@@ -1143,7 +1143,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
     if !database.has_table(VIEW_TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
         // block holds nothing.
-        run(database, VIEW_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, VIEW_TABLE, run(database, VIEW_TABLE_DDL, None).await)?;
     }
     let columns = view.columns.join("\n");
     let code = match &view.rollup {

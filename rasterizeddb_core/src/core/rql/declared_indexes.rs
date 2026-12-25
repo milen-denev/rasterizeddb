@@ -633,7 +633,7 @@ pub async fn store(database: &Arc<Database>, declared: &Declared, tx: Option<TxI
     }
     let internal = |e: String| ("XX000", e);
     if !database.has_table(DECL_TABLE) {
-        run(database, DECL_TABLE_DDL, None).await.map_err(internal)?;
+        crate::core::rql::user_types::there_now(database, DECL_TABLE, run(database, DECL_TABLE_DDL, None).await).map_err(internal)?;
     }
     let sql = format!(
         "INSERT INTO {DECL_TABLE} (name, tbl, items, predicate) VALUES ({}, {}, {}, {})",

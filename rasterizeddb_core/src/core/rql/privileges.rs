@@ -1379,7 +1379,7 @@ pub async fn put(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Re
         return database.views.temporary.put_right(database, row, tx);
     }
     if !database.has_table(ACL_TABLE) {
-        run(database, ACL_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, ACL_TABLE, run(database, ACL_TABLE_DDL, None).await)?;
     }
     // One statement, an upsert: two nodes that each write the same row (as
     // every node does for its owners at its first start) converge in any
