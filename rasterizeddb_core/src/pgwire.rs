@@ -20243,6 +20243,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("40001: the replication group has no leader") {
         return "40001";
     }
+    // Partitions another transaction dropped or made meanwhile
+    // (`declared_partition_statements`), as MERGE and a function pass them on.
+    if has("was dropped while a row was written to it; run it again")
+        || has("were dropped while the statement waited; run it again")
+        || has("was made while its DROP waited; run it again")
+    {
+        return "40001";
+    }
     // A write in a body run in a read-only transaction (`read_only_message`).
     if m.starts_with("cannot execute ") && m.ends_with(" in a read-only transaction") {
         return "25006";

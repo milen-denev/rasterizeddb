@@ -260,6 +260,46 @@ async fn an_insert_whose_partition_is_dropped_meanwhile_may_be_run_again() {
     assert!(again.contains("23514"), "{again}");
 }
 
+/// The same through a MERGE, whose errors reach the client as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_whose_partition_is_dropped_meanwhile_may_be_run_again() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE gm (a INT) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut x, "CREATE TABLE gm1 PARTITION OF gm FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE gm1").await;
+    let merge = "MERGE INTO gm USING (VALUES (1)) AS s(a) ON gm.a = s.a WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a)";
+    let stored = spawn(&db, session(&db), merge);
+    tokio::time::sleep(SETTLE).await;
+    assert!(!stored.is_finished(), "the MERGE did not wait");
+    ok(&db, &mut x, "COMMIT").await;
+    let (_, out) = within("the MERGE", stored).await.unwrap();
+    assert!(out.as_ref().is_err_and(|e| e.contains("40001")), "{out:?}");
+}
+
+/// A partitioned table made in a block over a name another block drops waits
+/// for that block, and goes with its own ROLLBACK as a plain table does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitioned_table_over_a_name_being_dropped_is_rolled_back() {
+    let db = db().await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE TABLE pn (a INT)").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "DROP TABLE pn").await;
+    let mut y = session(&db);
+    ok(&db, &mut y, "BEGIN").await;
+    let made = spawn(&db, y, "CREATE TABLE pn (a INT) PARTITION BY RANGE (a)");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!made.is_finished(), "the CREATE did not wait for the DROP");
+    ok(&db, &mut x, "COMMIT").await;
+    let (mut y, out) = within("the CREATE", made).await.unwrap();
+    out.unwrap();
+    ok(&db, &mut y, "ROLLBACK").await;
+    let e = send(&db, &mut x, "SELECT * FROM pn").await.unwrap_err();
+    assert!(e.contains("42P01"), "{e}");
+}
+
 /// `DROP TABLE IF EXISTS t; CREATE TEMP TABLE t` in blocks beside each other:
 /// a name no table has is not kept locked, written in a function too. One
 /// the block renamed a table from is.

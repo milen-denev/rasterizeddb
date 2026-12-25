@@ -604,7 +604,7 @@ impl Database {
         // while the statement waited for it, another block's `CREATE` or
         // `DROP` of it ended, and this one's undo then dropped the other's
         // table, or left its own. (Over a table that is there, `CREATE TABLE
-        // AS` and those the wire makes of other statements wait for no one.)
+        // AS` waits for no one.)
         let created = created_or_kept(sql);
         // `IF NOT EXISTS` over a table that is there waits for its readers no
         // more than PostgreSQL's does, and keeps nothing.
@@ -614,9 +614,7 @@ impl Database {
             return Ok(true);
         }
         if let Some((name, kept)) = created
-            && (self.relation(&name).is_none()
-                || crate::core::rql::ctas::parse(sql).is_none()
-                    && crate::core::rql::declared_partitions::parse_statement(sql).is_none())
+            && (self.relation(&name).is_none() || crate::core::rql::ctas::parse(sql).is_none())
         {
             let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
             let held = self.exclusive_held(&name);
