@@ -22366,7 +22366,7 @@ async fn publish_block(
 /// commit is durable already, so one that fails cannot fail it: it is
 /// logged, and its intent stays for the next open to finish
 /// (`block_ddl::Recovered::DropCommitted`), as one a crash cut short is.
-async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
+pub(crate) async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
     let mut any = false;
     for drop in database.block_drops_take(root, None) {
         any = true;
@@ -22403,7 +22403,7 @@ async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::T
 ///
 /// Dropped at once, a rolled-back `DROP TABLE` destroyed the table and its
 /// rows; the only warning went to the server log.
-fn deferred_drops(
+pub(crate) fn deferred_drops(
     database: &Database,
     root: crate::core::mvcc::TxId,
     stmt: &str,
@@ -22474,7 +22474,7 @@ fn deferred_drops(
 
 /// The table a block's `CREATE TABLE` creates, when the block has a drop of
 /// that name pending.
-fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
+pub(crate) fn created_over_pending_drop(database: &Database, root: crate::core::mvcc::TxId, stmt: &str) -> Option<String> {
     let words: Vec<&str> = stmt.split_whitespace().take(7).collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     // `CREATE TABLE`, `CREATE LEDGER TABLE`, `CREATE VAULT`: each makes a

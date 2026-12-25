@@ -997,9 +997,9 @@ async fn apply_one(
     }
 
     // A statement that is not a plain row write (a schema change) takes locks
-    // that the records waiting in the group may hold their side of, and is
-    // not undone by an abort. It runs with nothing waiting, and is synced
-    // before anything follows it.
+    // that the records waiting in the group may hold their side of, and its
+    // undo ends with a sync of its own. It runs with nothing waiting, and is
+    // synced before anything follows it.
     let plain = record
         .statements
         .iter()
@@ -1008,43 +1008,33 @@ async fn apply_one(
         group.finish(database, replication, from_node, outcomes);
     }
 
-    // A schema change makes itself durable as it goes, over several syncs,
-    // and is not undone by an abort. So there is no place to write its
-    // position that a power cut cannot separate from it: written after, as
-    // for a row write, the table was there and the position was not in 36
-    // crash images of 160, the origin offered the `CREATE` again, it was
-    // refused as already existing, and the stream stalled until someone
-    // stepped in; written before, the position was there and the table was
-    // not in 46, which nothing would ever have reported.
+    // A schema change makes itself durable as it goes, over several syncs. It
+    // is undone with the record's transaction all the same, on a failure and
+    // after a crash, as one in a client's block is ([`keep_aside`]). Left in
+    // place by a record that then failed, it was met by the same record when
+    // that came again, refused as already existing, and the stream stood
+    // still until someone stepped in.
     //
-    // What can be made durable ahead of it is the fact that it was started.
-    // A record that is nothing but schema changes is marked as in flight
-    // before it runs. If the node stops before the record's position is
-    // settled, the next start finds the mark, and when the origin offers the
-    // record again, a statement of it that fails because its work is already
-    // there is taken as done.
-    let schema_only = record
-        .statements
-        .iter()
-        .all(|statement| !super::manager::plain_row_write(statement));
+    // A few are made at once and undone by nothing. What can be made durable
+    // ahead of one of those is the fact that it was started: the record is
+    // marked as in flight before it runs. Until the record is applied, by
+    // this process or after a restart, a schema change of it that fails
+    // because its work is already there is taken as done. (A node of 1.2.9
+    // marked every record of nothing but schema changes, and left what it
+    // had made in place.)
     let stood = applied.high_water(record.origin);
-    let resumed = schema_only && applied.schema_in_flight(record.origin, record.seq);
-    if schema_only {
-        if let Err(e) = applied.mark_schema(record.origin, record.seq) {
-            outcomes.push(refuse(
-                &record,
-                ApplyStatus::Failed,
-                format!("the applied position could not be written: {}", e),
-            ));
-            return;
-        }
-    }
-    // The mark is taken back whenever the record is not applied.
-    let take_back = || {
-        if schema_only {
-            if let Err(e) = applied.rollback(record.origin, stood) {
-                warn!("Could not take the applied position back: {}", e);
-            }
+    let mut resumed = !plain && applied.schema_in_flight(record.origin, record.seq);
+    let mut marked = false;
+    // One of those has been made by a try of this record.
+    let mut stays = false;
+    // The mark goes when the record is not applied, unless its work stays.
+    let take_back = |to: u64, in_flight: bool| {
+        let back = match in_flight {
+            true => applied.rollback_in_flight(record.origin, to, record.seq),
+            false => applied.rollback(record.origin, to),
+        };
+        if let Err(e) = back {
+            warn!("Could not take the applied position back: {}", e);
         }
     };
 
@@ -1059,6 +1049,7 @@ async fn apply_one(
     let mut tries = 0usize;
     let mut keys_wait = true;
     let (tx, owner) = loop {
+        resumed |= stays;
         // Partitions it makes that this node has made for rows of its own.
         // (Read again at each try: one of them may have been committed.)
         let made_here = match super::partitions::made_here(database, &record.statements).await {
@@ -1152,6 +1143,34 @@ async fn apply_one(
                 break;
             };
 
+            let schema = !super::manager::plain_row_write(statement);
+            let steps = database.block_ddl_len(tx);
+            let mut at_once = false;
+            let mut refused = None;
+            if schema {
+                match Box::pin(keep_aside(database, tx, statement, record.statements.len() == 1)).await {
+                    Ok(Kept::Aside) => {}
+                    Ok(Kept::Later) => continue,
+                    Ok(Kept::Nothing) => at_once = true,
+                    Ok(Kept::Refused(message)) => refused = Some(message),
+                    // A lock lost, or a disk without room for the copy: no
+                    // conflict, and never passed over as one.
+                    Err(e) => {
+                        failure = Some(format!("{} (`{}`)", e, truncate(statement)));
+                        transient = true;
+                        break;
+                    }
+                }
+            }
+            if at_once && !marked {
+                if let Err(e) = applied.mark_schema(record.origin, record.seq) {
+                    failure = Some(format!("the applied position could not be written: {}", e));
+                    transient = true;
+                    break;
+                }
+                marked = true;
+            }
+
             // The peer's statement temporaries arrive as its `CREATE TABLE
             // __cte_…`, which only the peer's own CTE could have issued.
             let run = crate::core::rql::cte::allowing_temporaries(crate::core::mvcc::owner::under(
@@ -1168,18 +1187,26 @@ async fn apply_one(
             if put_off.checks != 0 && keys_wait {
                 run = Box::pin(crate::core::rql::executor::one_of_several_writes(None, &mut keys, run));
             }
-            let response = match clock {
-                None => run.await,
-                Some(clock) => crate::core::statement_clock::scope(clock, run).await,
-            };
-            if response.first() == Some(&3) {
-                let message = String::from_utf8_lossy(&response[1..]).to_string();
+            if refused.is_none() {
+                let response = match clock {
+                    None => run.await,
+                    Some(clock) => crate::core::statement_clock::scope(clock, run).await,
+                };
+                refused = (response.first() == Some(&3)).then(|| String::from_utf8_lossy(&response[1..]).to_string());
+            } else {
+                drop(run);
+            }
+            stays |= at_once && refused.is_none();
+            if let Some(message) = refused {
+                if schema {
+                    database.block_ddl_unmade(tx, steps, crate::pgwire::sqlstate_for(&message));
+                }
                 if lost_a_lock(&message) {
                     failure = Some(format!("{} (`{}`)", message, truncate(statement)));
                     transient = true;
                     break;
                 }
-                if (resumed || creates_system_catalogue(statement)) && already_done(&message) {
+                if schema && (resumed || creates_system_catalogue(statement)) && already_done(&message) {
                     info!(
                         "Transaction {}:{} was being applied when this node last stopped; `{}` is \
                          already in place ({}), and is taken as done",
@@ -1221,6 +1248,11 @@ async fn apply_one(
                             message,
                             truncate(statement)
                         );
+                        // What it had changed of the schema when it failed.
+                        if schema && let Err(e) = Box::pin(database.block_ddl_rollback_to(tx, steps)).await {
+                            failure = Some(e);
+                            break;
+                        }
                     }
                     ConflictPolicy::Abort => {
                         failure = Some(format!("{} (`{}`){}", message, truncate(statement), made_here.hint));
@@ -1277,6 +1309,10 @@ async fn apply_one(
         // What is waiting goes to disk first: the flush below is this
         // transaction's, and must not be what carries the others' outcomes.
         group.finish(database, replication, from_node, outcomes);
+        // Its schema changes first, under the locks it still holds.
+        if !plain {
+            Box::pin(database.block_ddl_abort(tx)).await;
+        }
         // `Database::abort_transaction`, not the manager's `abort`: the latter
         // ended the transaction but left its row locks in the lock table and
         // its capture buffers behind (finding L2).
@@ -1304,11 +1340,13 @@ async fn apply_one(
             }
             // Not applied and not advanced past: the sender delivers it again.
             warn!(
-                "Transaction {}:{} kept losing locks to local work ({}); it will be \
-                 delivered again",
+                "Transaction {}:{} kept failing for no fault of its own, a lock lost to local \
+                 work as a rule ({}); it will be delivered again",
                 record.origin, record.seq, message
             );
-            take_back();
+            if marked {
+                take_back(stood, resumed || stays);
+            }
             outcomes.push(refuse(&record, ApplyStatus::Failed, message));
             return;
         }
@@ -1321,7 +1359,9 @@ async fn apply_one(
              the conflict policy to skip.",
             record.origin, record.seq, message
         );
-        take_back();
+        if marked {
+            take_back(stood, resumed || stays);
+        }
         outcomes.push(refuse(&record, ApplyStatus::Conflict, message));
         return;
     };
@@ -1338,10 +1378,7 @@ async fn apply_one(
     let give_up = |why: String, group: &mut Group, outcomes: &mut Vec<ApplyOutcome>| {
         database.abort_transaction(tx);
         group.finish(database, replication, from_node, outcomes);
-        let before = applied.high_water(record.origin).min(before);
-        if let Err(e) = applied.rollback(record.origin, before) {
-            warn!("Could not take the applied position back: {}", e);
-        }
+        take_back(applied.high_water(record.origin).min(before), resumed || stays);
         if let Err(e) = database.transactions.flush() {
             warn!("Could not make the aborted outcome durable: {}", e);
         }
@@ -1353,6 +1390,9 @@ async fn apply_one(
     // A transaction that wrote no row has no durable outcome to ask about
     // later; its step is written as one that holds if the steps before it do.
     if let Err(e) = applied.begin(record.origin, record.seq, if wrote { tx } else { 0 }) {
+        if !plain {
+            Box::pin(database.block_ddl_abort(tx)).await;
+        }
         let outcome = give_up(format!("the applied position could not be written: {}", e), group, outcomes);
         owner.release();
         outcomes.push(outcome);
@@ -1364,12 +1404,18 @@ async fn apply_one(
     // disk. Whether this node may take writes is not asked: this one's origin
     // has taken it.
     if let Err(e) = database.commit_applied_transaction(tx) {
+        if !plain {
+            Box::pin(database.block_ddl_abort(tx)).await;
+        }
         let outcome = give_up(format!("the applied rows could not be made durable: {}", e), group, outcomes);
         owner.release();
         outcomes.push(outcome);
         return;
     }
     if let Err(e) = database.transactions.flush_deferred() {
+        if !plain {
+            Box::pin(database.block_ddl_abort(tx)).await;
+        }
         let outcome = give_up(format!("the transaction outcome could not be recorded: {}", e), group, outcomes);
         owner.release();
         outcomes.push(outcome);
@@ -1387,14 +1433,87 @@ async fn apply_one(
         status: ApplyStatus::Applied,
         message: String::new(),
     });
-    group.waiting.push(Waiting {
-        owner: Some(owner),
-        record,
-        answer: outcomes.len() - 1,
-    });
-    if !plain {
-        group.finish(database, replication, from_node, outcomes);
+    let (origin, answer) = (record.origin, outcomes.len() - 1);
+    // Its tables stay locked until what it kept aside is settled, below.
+    let (owner, held) = if plain { (Some(owner), None) } else { (None, Some(owner)) };
+    group.waiting.push(Waiting { owner, record, answer });
+    let Some(held) = held else { return };
+    group.finish(database, replication, from_node, outcomes);
+    if outcomes[answer].status == ApplyStatus::Applied {
+        // Durable: its drops run now, as a block's do after its commit, and
+        // the copies go.
+        if !database.block_drops_pending(tx).is_empty() {
+            replication.enter_apply(tx, origin);
+            let drops = crate::pgwire::run_deferred_drops(database, tx);
+            let kind = crate::core::mvcc::owner::OwnerKind::Replication;
+            Box::pin(crate::core::mvcc::owner::under(&database.transactions, tx, kind, drops)).await;
+            replication.leave_apply(tx);
+        }
+        Box::pin(database.block_ddl_commit(tx)).await;
+    } else {
+        // Durable or not, nobody knows: the next start undoes its schema
+        // changes, or finishes them, by the outcome it finds.
+        database.block_ddl_left(tx);
     }
+    held.release();
+}
+
+/// How a schema change of a peer's record is undone if the record fails.
+enum Kept {
+    /// What it replaces is kept aside, or it has no more than rows.
+    Aside,
+    /// A `DROP TABLE`: it runs once the record is durable.
+    Later,
+    /// It is made at once, and nothing undoes it.
+    Nothing,
+    /// It would fail with this.
+    Refused(String),
+}
+
+/// Before `sql`, a schema change of a peer's record, runs in `tx`: what it
+/// changes is kept aside as for one in a client's block
+/// (`database::block_ddl`), so that the record is applied whole or not at
+/// all, a crash in the middle included. `alone`: the record has no more.
+async fn keep_aside(database: &Arc<Database>, tx: crate::core::mvcc::TxId, sql: &str, alone: bool) -> Result<Kept, String> {
+    use crate::core::database::block_ddl;
+    use crate::core::rql::cte::{SESSION_TABLE_PREFIX, TEMP_TABLE_PREFIX};
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    if starts_with_keyword(after_leading_comments(sql).trim_start(), "TRUNCATE") {
+        return Ok(Kept::Aside);
+    }
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let keep = async {
+        match crate::pgwire::deferred_drops(database, tx, sql) {
+            // (A peer's temporary table that is gone here: the statement
+            // passes it over.)
+            Some(Err(_)) if sql.contains(SESSION_TABLE_PREFIX) => return Ok::<Kept, String>(Kept::Aside),
+            Some(Err((_, message))) => return Ok(Kept::Refused(message)),
+            Some(Ok(drops)) => {
+                // A statement's own temporary table, made and dropped in one
+                // record: undone, there is none.
+                let own = |table: &str| table.starts_with(TEMP_TABLE_PREFIX) && database.block_only_created(tx, table);
+                if drops.iter().all(|(table, _)| own(table)) {
+                    return Ok(Kept::Aside);
+                }
+                Box::pin(database.block_drop_defer(tx, drops)).await?;
+                return Ok(Kept::Later);
+            }
+            None => {}
+        }
+        if let Some(name) = crate::pgwire::created_over_pending_drop(database, tx, sql) {
+            Box::pin(block_ddl::set_aside(database, tx, &name)).await?;
+        }
+        if alone && block_ddl::found_done_by_name(database, sql) {
+            return Ok(Kept::Nothing);
+        }
+        let kept = match alone {
+            true => Box::pin(database.block_ddl_prepare_alone(tx, sql)).await?,
+            false => Box::pin(database.block_ddl_prepare(tx, sql)).await?,
+        };
+        Ok(if kept { Kept::Aside } else { Kept::Nothing })
+    };
+    crate::core::mvcc::owner::under(&database.transactions, tx, crate::core::mvcc::owner::OwnerKind::Replication, keep).await
 }
 
 /// Runs a key/value record's effects against this database's store.
@@ -1775,6 +1894,99 @@ mod tests {
         .await;
         assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
         assert_eq!(rows("SELECT id FROM kc WHERE pid = 2").await, 1);
+    }
+
+    async fn run_here(database: &Arc<Database>, sql: &str) {
+        let response = crate::core::rql::executor::execute(recognize_query_purpose(sql).unwrap(), database.clone()).await;
+        assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+
+    fn has_column(database: &Arc<Database>, table: &str, column: &str) -> bool {
+        database
+            .schema_view(table)
+            .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
+    }
+
+    /// A record whose last statement fails leaves none of the schema changes
+    /// before it, so that it can be applied once the reason is gone. They
+    /// stayed, and the stream stood still on "already exists".
+    ///
+    /// Mutation: `apply_one` without `block_ddl_abort`.
+    #[tokio::test]
+    async fn a_record_that_fails_takes_its_schema_changes_back() {
+        let database = database().await;
+        create_table(&database).await;
+        let replication = database.replication.clone();
+        let whole = || {
+            record(
+                2,
+                1,
+                vec![
+                    "ALTER TABLE repl_t ADD COLUMN extra INTEGER",
+                    "CREATE TABLE made (id INTEGER)",
+                    "CREATE INDEX repl_t_name ON repl_t (name)",
+                    "INSERT INTO made (id) VALUES (1)",
+                    "INSERT INTO nowhere (id) VALUES (1)",
+                ],
+            )
+        };
+        for _ in 0..2 {
+            let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
+            assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
+            assert!(outcome.message.contains("nowhere"), "{}", outcome.message);
+            assert!(!database.has_table("made"));
+            assert!(!has_column(&database, "repl_t", "extra"));
+            assert_eq!(database.index_owner("repl_t_name"), None);
+            assert_eq!(replication.applied().high_water(2), 0);
+        }
+        run_here(&database, "CREATE TABLE nowhere (id INTEGER)").await;
+        let outcome = apply_record(&database, &replication, whole(), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert!(database.has_table("made") && has_column(&database, "repl_t", "extra"));
+        assert_eq!(database.index_owner("repl_t_name").as_deref(), Some("repl_t"));
+    }
+
+    /// A table that a record drops is there until the record is durable: one
+    /// that fails further on keeps it, with its rows. And one made again
+    /// under the name in the same record is the new one.
+    #[tokio::test]
+    async fn a_table_a_failed_record_drops_is_kept() {
+        let database = database().await;
+        create_table(&database).await;
+        let replication = database.replication.clone();
+        run_here(&database, "INSERT INTO repl_t (id, name) VALUES (1, 'ada')").await;
+        let dropping = |then: &'static str| record(2, 1, vec!["DROP TABLE repl_t", then]);
+        let outcome = apply_record(&database, &replication, dropping("INSERT INTO nowhere (id) VALUES (1)"), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Conflict, "{}", outcome.message);
+        assert_eq!(row_count(&database).await, 1, "the table went with a record that was not applied");
+
+        let outcome = apply_record(&database, &replication, dropping("CREATE TABLE repl_t (id INTEGER, other INTEGER)"), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert!(has_column(&database, "repl_t", "other") && !has_column(&database, "repl_t", "name"));
+        assert_eq!(row_count(&database).await, 0);
+
+        let outcome = apply_record(&database, &replication, record(2, 2, vec!["DROP TABLE repl_t"]), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert!(!database.has_table("repl_t"));
+        assert!(database.relation_names().iter().all(|name| !name.starts_with("__txd_")), "the table set aside stayed");
+    }
+
+    /// Under `skip`, the statement that fails is passed over and the schema
+    /// changes around it stay.
+    #[tokio::test]
+    async fn a_statement_passed_over_leaves_the_schema_changes_around_it() {
+        let database = database().await;
+        create_table(&database).await;
+        let replication = database.replication.clone();
+        skip_policy(&replication);
+        let statements = vec![
+            "CREATE TABLE made (id INTEGER)",
+            "ALTER TABLE nowhere ADD COLUMN a INTEGER",
+            "ALTER TABLE repl_t ADD COLUMN extra INTEGER",
+        ];
+        let outcome = apply_record(&database, &replication, record(2, 1, statements), NO_SENDER).await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert!(database.has_table("made") && has_column(&database, "repl_t", "extra"));
     }
 
     /// Replication apply runs under a named owner, its transaction's root,

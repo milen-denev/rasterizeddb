@@ -2963,7 +2963,6 @@ impl Database {
 
     /// Forgets the DDL steps of `tx`, which stays committed though its log
     /// failed: nobody undoes them, and their intents tell the next start.
-    #[cfg(feature = "sharding_raft")]
     pub(crate) fn block_ddl_left(&self, tx: crate::core::mvcc::TxId) {
         std::mem::forget(self.block_ddl.remove(&tx));
     }

@@ -521,6 +521,45 @@ fn declares_alone(sql: &str, rows: bool) -> bool {
         && parse_alter_table_actions(sql).is_ok_and(|plans| !plans.is_empty() && plans.iter().all(|p| declares(&p.action)))
 }
 
+/// Whether `sql`, all that a peer's transaction does, is whole by itself and
+/// is found done by its name when it comes again: one column added or
+/// dropped, or a unique index with a name. A copy of the rows, which may be
+/// most of the disk, is not taken for one of these.
+pub(crate) fn found_done_by_name(database: &Database, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions_tagged};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let words: Vec<String> = sql.split_whitespace().take(8).map(str::to_ascii_uppercase).collect();
+    let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w == word);
+    if is(0, "CREATE") && is(1, "UNIQUE") && is(2, "INDEX") {
+        let mut i = 3;
+        if is(i, "CONCURRENTLY") {
+            i += 1;
+        }
+        if is(i, "IF") {
+            i += 3;
+        }
+        return !is(i, "ON");
+    }
+    // These become several changes, and the first stayed when a later failed.
+    let becomes_several = ["search_text", "COLLATE"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !is(0, "ALTER") || becomes_several {
+        return false;
+    }
+    let Ok(changes) = parse_alter_table_actions_tagged(sql) else { return false };
+    // (A constraint written on the column goes with it when it fails.)
+    let mut own = changes.iter().filter(|(_, inline)| !inline);
+    let (Some((change, _)), None) = (own.next(), own.next()) else { return false };
+    let Some(view) = database.schema_view(&change.table_name) else { return false };
+    // (What is computed from a dropped column goes with it, one by one.)
+    !view.schema().special.is_column_only()
+        && match &change.action {
+            AlterAction::AddColumn { json: false, generated: None, .. } => true,
+            AlterAction::DropColumn { cascade: false, .. } => view.schema().generated.iter().all(|g| g.is_deleted),
+            _ => false,
+        }
+}
+
 impl Database {
     /// Whether `table` is one a block can hold aside and put back: a plain
     /// table on any backend (a key/value store's objects are copied through
@@ -607,7 +646,6 @@ impl Database {
     /// [`Self::block_ddl_prepare`] for a statement that is all its block has:
     /// of one that writes nothing but the schema ([`declares_alone`]) no row
     /// file is copied.
-    #[cfg(feature = "sharding_raft")]
     pub(crate) async fn block_ddl_prepare_alone(&self, root: TxId, sql: &str) -> Result<bool, String> {
         self.ddl_prepare(root, sql, true).await
     }
@@ -682,9 +720,27 @@ impl Database {
             self.hold_aside(root, table, *set).await?;
         }
         for table in created {
-            self.register(root, Undo::Drop { table }, true)?;
+            // (One in memory is not there after a crash.)
+            let lasting = !table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+            self.register(root, Undo::Drop { table }, lasting)?;
         }
         Ok(true)
+    }
+
+    /// Whether all that the open block `root` did to the schema of `table` is
+    /// to make it.
+    pub(crate) fn block_only_created(&self, root: TxId, table: &str) -> bool {
+        let Some(steps) = self.block_ddl.get(&root) else { return false };
+        let mut created = false;
+        for step in steps.iter() {
+            match &step.undo {
+                Undo::Drop { table: t } if t.eq_ignore_ascii_case(table) => created = true,
+                Undo::Restore { table: t, .. } | Undo::Swapped { table: t, .. } if t.eq_ignore_ascii_case(table) => return false,
+                Undo::Renamed { from, to } if from.eq_ignore_ascii_case(table) || to.eq_ignore_ascii_case(table) => return false,
+                _ => {}
+            }
+        }
+        created
     }
 
     /// Keeps that block `root` was to make `name` and found it there: no undo

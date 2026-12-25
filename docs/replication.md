@@ -474,30 +474,26 @@ start each origin's position is its last settled one, moved along its intents
 for as long as each one's transaction committed: exactly the last transaction
 whose rows are there, including when the cut fell part-way through a batch.
 
-A **schema change** is the exception to "written first": it makes itself
-durable over several syncs and is not undone by an abort, so a power cut can
-always leave it done and its position not (35 crash images of 160 in the test
-for it). What is written ahead of it instead is a mark that it was started. A
-node that stops part-way finds the mark at its next start, and when the origin
-offers the record again, a statement of it that fails because its work is
-already there (the table exists, the column exists, the table is already gone)
-is taken as done. Only for that one record, and only after a restart found it
-in flight: at any other time such a failure is a conflict.
+A **schema change** makes itself durable over several syncs, so it is undone
+with its transaction as one in a client's `BEGIN … COMMIT` is: what it replaces
+is kept aside until the record is durable, a table it makes is dropped again,
+and a `DROP TABLE` runs only once the record is. A record that fails at its
+last statement, or that a crash cuts short, therefore leaves nothing of the
+ones before it, whatever it mixes, and is applied when the origin offers it
+again. (A 1.2.9 node leaves such changes in place: the record then fails with
+"already exists", and the link reports `stalled`. Upgrading the node does not
+take back what is there already; a fresh base copy does, §9.5.)
 
-The mark covers a record made of schema changes only. A transaction block
-that **mixes schema changes with row writes** is tied to its transaction like
-any other record, and a node that stops part-way through applying one can come
-back with the schema change done and the position before it. The origin then
-offers the block again, its `CREATE` or `ALTER` fails as already done, and the
-link reports `stalled` with that error. That is the expected shape of this
-case (22 crash images of 50 in the test for it), and it is a visible stop, not
-a divergence: in no image was the position ahead of the table or its rows, and
-none applied a row twice. The stream stays stopped for as long as the
-half-applied schema change is on the stalled node; giving that node a fresh
-base copy from the origin (§9.5) clears it. Undoing the change there with a
-statement of your own is not the way out, since on a replicating node that
-statement is itself sent to the origin. Keeping schema changes in their own
-statements, outside blocks that also write rows, avoids the case altogether.
+Room for this: a change that rewrites a table's rows on a peer takes a copy of
+the table for as long as the record runs. A transaction of nothing but one
+`ADD COLUMN`, `DROP COLUMN` or named `CREATE UNIQUE INDEX` takes none.
+
+Those, `SET TABLESPACE` and the conversions between a plain and a partitioned
+table are made at once. A mark that one was started is written ahead of it.
+Until the record is applied, a schema change of it that fails because its work
+is already there (the column exists, the table is already gone) is taken as
+done: only for that one record, and at any other time such a failure is a
+conflict.
 
 **A log sync that fails** under an applied batch is treated as a failed commit
 sync is everywhere else: the write-ahead log refuses further commits until the
