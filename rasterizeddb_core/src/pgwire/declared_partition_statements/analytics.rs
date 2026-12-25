@@ -366,6 +366,7 @@ async fn make_them(
         let (partition, _, _) = named(database, &name, kind, options.time_unit, spot, from, to);
         // Another session's `CREATE` or `DROP` of that name may be waited
         // for, and the row have its partition then.
+        let held_before = database.exclusive_held(&partition);
         if let Err(e) = lock_parent(database, &partition, TableMode::AccessExclusive).await {
             return Ok(Err(e));
         }
@@ -376,6 +377,10 @@ async fn make_them(
         };
         missing.retain(|spot| !has(&loaded.parent, *spot));
         if missing.first() != Some(&spot) || database.has_table(&partition) {
+            // The other's: its readers do not wait for this block.
+            if !held_before && let Some(o) = crate::core::mvcc::owner::ensure() {
+                database.row_locks.table_locks().release_mode(o.owner, &database.lock_key(&partition), TableMode::AccessExclusive);
+            }
             continue;
         }
         let [low, high] = [from, to].map(|v| end_text(kind, options.time_unit, v));
@@ -409,7 +414,8 @@ async fn make_them(
         if let Err(e) = privileges::put(database, &row, state.current_tx()).await {
             return Ok(Err(engine(e)));
         }
-        *loaded = match load(database, state, &name).await {
+        // As of now, as above: the partitions found there stay.
+        *loaded = match load_now(database, state, &name).await {
             Ok(Some(again)) => again,
             Ok(None) => return Ok(Err(not_partitioned(database, &name))),
             Err(e) => return Ok(Err(e)),
