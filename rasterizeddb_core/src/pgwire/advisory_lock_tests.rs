@@ -435,3 +435,60 @@ async fn a_prepared_transaction_is_ended_by_its_own_role() {
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
+
+/// The role of a prepared transaction follows `ALTER ROLE … RENAME` and
+/// `DROP ROLE`, in a block once it commits.
+#[cfg(feature = "sharding_2pc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepared_transaction_follows_its_role() {
+    use super::roles_tests::{act_as, refused, roles};
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "role2pcname").await);
+    let mut s = session(&db);
+    roles(&db, &mut s, &["ada", "bob"]).await;
+    ok(&db, &mut s, "CREATE TABLE a (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "GRANT INSERT ON a TO ada, bob").await;
+    for (id, role, gid) in [(1, "ada", "one"), (2, "ada", "two"), (3, "ada", "three"), (4, "bob", "four")] {
+        act_as(&mut s, Some(role));
+        for sql in ["BEGIN".to_string(), format!("INSERT INTO a VALUES ({id})"), format!("PREPARE TRANSACTION '{gid}'")] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    // Each step, then the role `one`, `two` and `three` are of by it.
+    let steps: [(&[&str], &str, &str); 4] = [
+        (&["BEGIN", "ALTER ROLE ada RENAME TO eve", "ROLLBACK"], "ada", ""),
+        (&["ALTER ROLE ada RENAME TO eve", "CREATE ROLE ada LOGIN"], "eve", "one"),
+        (&["BEGIN", "ALTER ROLE eve RENAME TO kim", "COMMIT", "CREATE ROLE eve LOGIN"], "kim", "two"),
+        (&["BEGIN", "SAVEPOINT p", "ALTER ROLE kim RENAME TO lee", "ROLLBACK TO p", "COMMIT"], "kim", "three"),
+    ];
+    for (sqls, role, ended) in steps {
+        act_as(&mut s, None);
+        for sql in sqls {
+            ok(&db, &mut s, sql).await;
+        }
+        for other in ["ada", "eve", "lee", "bob"].into_iter().filter(|o| *o != role) {
+            act_as(&mut s, Some(other));
+            let e = refused(&db, &mut s, "COMMIT PREPARED 'three'").await;
+            assert!(e.contains("42501"), "{sqls:?} {other}: {e}");
+        }
+        if !ended.is_empty() {
+            act_as(&mut s, Some(role));
+            ok(&db, &mut s, &format!("COMMIT PREPARED '{ended}'")).await;
+        }
+    }
+    act_as(&mut s, None);
+    for sql in ["REVOKE INSERT ON a FROM bob", "DROP ROLE bob", "CREATE ROLE bob LOGIN"] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    let e = refused(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ROLLBACK PREPARED 'four'").await;
+    assert_eq!(cell(&db, &mut s, "SELECT count(*) FROM a").await, "3");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}

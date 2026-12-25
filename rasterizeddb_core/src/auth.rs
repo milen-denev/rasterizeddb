@@ -2039,6 +2039,18 @@ pub async fn execute_role_statement(
     execute_role_statement_in(database, statement, method, None).await
 }
 
+/// The transactions role `from` prepared follow its new name `to`, or its
+/// `DROP` (`None`), once that is committed: a block's when it commits
+/// (`pgwire::commit_block`).
+pub(crate) fn prepared_role_changed(database: &crate::core::database::Database, from: &str, to: Option<&str>) {
+    #[cfg(feature = "sharding_2pc")]
+    if let Err(e) = database.prepared_role_changed(from, to) {
+        log::error!("the transactions role \"{from}\" prepared do not follow its change: {e}");
+    }
+    #[cfg(not(feature = "sharding_2pc"))]
+    let _ = (database, from, to);
+}
+
 /// [`execute_role_statement`] as part of transaction `tx`, an open block's:
 /// its write to the catalogue is the block's, so a `ROLLBACK` takes it back
 /// as PostgreSQL's does. Run as a statement of its own, a role a rolled-back
@@ -2198,7 +2210,11 @@ pub async fn execute_role_statement_in(
             .await?;
             crate::core::rql::privileges::rename_role(database, &name, &to, tx).await?;
             // The row-level security policies that name it, too.
-            crate::core::rql::policies::rename_role(database, &name, &to, tx).await
+            crate::core::rql::policies::rename_role(database, &name, &to, tx).await?;
+            if tx.is_none() {
+                prepared_role_changed(database, &name, Some(&to));
+            }
+            Ok(())
         }
         RoleStatement::AlterPassword { name, password } => {
             if lookup_role_in(database, &name, tx).await.is_none() {
@@ -2245,7 +2261,11 @@ pub async fn execute_role_statement_in(
                 &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)),
                 tx,
             )
-            .await
+            .await?;
+            if tx.is_none() {
+                prepared_role_changed(database, &name, None);
+            }
+            Ok(())
         }
     }
 }
