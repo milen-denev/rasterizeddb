@@ -2285,3 +2285,55 @@ async fn an_address_and_a_time_are_their_text_in_a_text_and_a_document() {
     ok(&db, &mut s, &format!("UPDATE lt_t SET t = {t}, f = {f}, u = {u}, j = {j} FROM lt_s x WHERE x.id = lt_t.id")).await;
     assert_eq!(one(&db, &mut s, "SELECT t, f, u, j FROM lt_t").await, want);
 }
+
+/// An array of the joined source keeps its elements' type.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_array() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ua_t (id INT PRIMARY KEY, n INT, m INT, f TEXT, a INT[], w TEXT[])").await;
+    ok(&db, &mut s, "CREATE TABLE ua_s (id INT PRIMARY KEY, a INT[], w TEXT[])").await;
+    ok(&db, &mut s, "INSERT INTO ua_t (id) VALUES (1), (2)").await;
+    ok(&db, &mut s, "INSERT INTO ua_s VALUES (1, '{1,2}', '{x,y z}'), (2, NULL, NULL)").await;
+    ok(
+        &db,
+        &mut s,
+        "UPDATE ua_t SET n = array_length(x.a, 1), m = x.a[2], f = CASE WHEN 2 = ANY(x.a) THEN 'in' ELSE 'out' END, \
+         a = x.a || 3, w = x.w || 'q'::text FROM ua_s x WHERE x.id = ua_t.id AND x.id = 1",
+    )
+    .await;
+    assert_eq!(
+        one(&db, &mut s, "SELECT n, m, f, a, w FROM ua_t WHERE id = 1").await,
+        vec![r(&[Some("2"), Some("2"), Some("in"), Some("{1,2,3}"), Some("{x,\"y z\",q}")])]
+    );
+    ok(&db, &mut s, "UPDATE ua_t SET n = array_length(x.a, 1) FROM ua_s x WHERE x.id = ua_t.id AND x.id = 2").await;
+    assert_eq!(one(&db, &mut s, "SELECT n FROM ua_t WHERE id = 2").await, vec![r(&[None])]);
+}
+
+/// A `numeric` of the joined source is one when it is NULL, and when it is a
+/// whole number: `trunc` of it, which the SQL Server front end writes for a
+/// whole-number column, keeps every digit.
+#[tokio::test]
+async fn an_update_from_computes_with_the_sources_numeric() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE un_t (id INT PRIMARY KEY, d BIGINT, h NUMERIC(9,2))").await;
+    ok(&db, &mut s, "CREATE TABLE un_s (id INT PRIMARY KEY, d NUMERIC(18,0), h NUMERIC(9,2))").await;
+    ok(&db, &mut s, "INSERT INTO un_t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)").await;
+    ok(&db, &mut s, "INSERT INTO un_s VALUES (1, 9007199254740993, 1.5), (2, NULL, NULL), (3, -7, -1.5)").await;
+    ok(&db, &mut s, "UPDATE un_t SET d = trunc(s.d), h = trunc(s.h) FROM un_s s WHERE s.id = un_t.id").await;
+    let sql = "SELECT id, d, h FROM un_t ORDER BY id";
+    assert_eq!(
+        one(&db, &mut s, sql).await,
+        vec![
+            r(&[Some("1"), Some("9007199254740993"), Some("1.00")]),
+            r(&[Some("2"), None, None]),
+            r(&[Some("3"), Some("-7"), Some("-1.00")]),
+        ]
+    );
+    ok(&db, &mut s, "UPDATE un_t SET h = s.d / 2 FROM un_s s WHERE s.id = un_t.id AND s.id = 3").await;
+    assert_eq!(one(&db, &mut s, "SELECT h FROM un_t WHERE id = 3").await, vec![r(&[Some("-3.50")])]);
+    // Of a derived source, whose types are not known, all NULL.
+    ok(&db, &mut s, "UPDATE un_t SET d = trunc(q.d) FROM (SELECT id, d FROM un_s WHERE id = 2) q WHERE q.id = un_t.id").await;
+    assert_eq!(one(&db, &mut s, "SELECT d FROM un_t WHERE id = 2").await, vec![r(&[None])]);
+}
