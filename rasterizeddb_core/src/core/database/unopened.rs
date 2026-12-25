@@ -17,7 +17,8 @@
 //! One that is lost for good goes with `DROP TABLE <name> FORCE`
 //! (`Database::drop_unopened`), without which the hold had no end. The word
 //! is asked for because what is dropped cannot be looked at: the disk may
-//! only be away, and the table may be one a ledger's policy keeps.
+//! only be away, and the table may be one a ledger's policy keeps. One with no
+//! rows on disk holds nothing back ([`may_hold_rows`]).
 
 use std::collections::HashMap;
 use std::io;
@@ -34,10 +35,10 @@ use crate::core::mvcc::transaction::ForgetHandle;
 use crate::core::partition::maintenance::Scheduler;
 
 struct Hold {
-    /// Dropping it lets forgetting go on.
-    _handle: ForgetHandle,
+    /// Dropping it lets forgetting go on. `None` of a table that has no rows.
+    _handle: Option<ForgetHandle>,
     /// Lives as long as the scheduler is to name the table.
-    _token: StdArc<()>,
+    _token: Option<StdArc<()>>,
 }
 
 /// What a table that is not open turned out to hold, as far as its files can
@@ -50,6 +51,24 @@ struct Remains {
     shadows: Vec<String>,
 }
 
+/// Whether the files of table `name` in `dir` may hold a row, and with it a
+/// stamp to keep the outcome of. Not when the row and pointer files are empty
+/// or gone in the database's own directory, `location`: that one is here, or
+/// nothing would be open. In any other place the disk may be away and an open
+/// have made the files anew.
+pub(super) fn may_hold_rows(location: &str, dir: Option<&std::path::Path>, name: &str) -> bool {
+    let Some(dir) = dir.filter(|dir| crate::core::partition::files::same_dir(location, &dir.to_string_lossy())) else {
+        return true;
+    };
+    // Each with what is still staged for it.
+    [".db", ".db.tmp", "_pointers.db", "_pointers.db.tmp"].iter().any(|suffix| {
+        match std::fs::metadata(dir.join(format!("{name}{suffix}"))) {
+            Ok(file) => file.len() != 0,
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    })
+}
+
 /// By name.
 #[derive(Default)]
 pub(super) struct Unopened(HashMap<String, Hold>);
@@ -58,7 +77,7 @@ impl Unopened {
     /// `name` is not open and may be again. Said with what it holds back; why
     /// it is not open, the caller has said.
     pub(super) fn hold(&mut self, name: &str, transactions: &TransactionManager, scheduler: &StdArc<Scheduler>) {
-        if self.0.contains_key(name) {
+        if self.0.get(name).is_some_and(|hold| hold._handle.is_some()) {
             return;
         }
         let token = StdArc::new(());
@@ -77,7 +96,13 @@ impl Unopened {
             );
         }
         scheduler.register_broken(name, StdArc::downgrade(&token));
-        self.0.insert(name.to_string(), Hold { _handle: handle, _token: token });
+        self.0.insert(name.to_string(), Hold { _handle: Some(handle), _token: Some(token) });
+    }
+
+    /// `name` is not open and has no rows on disk ([`may_hold_rows`]): it is
+    /// known, for its `DROP TABLE ... FORCE`, and holds nothing back.
+    pub(super) fn without_rows(&mut self, name: &str) {
+        self.0.entry(name.to_string()).or_insert(Hold { _handle: None, _token: None });
     }
 }
 
