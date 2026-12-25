@@ -77,7 +77,8 @@ fn code_of(routine: &Routine, bound: &Bound) -> String {
 
 /// What a name of [`code_of`] means; `None` for a function's own name.
 pub(super) fn one_of(name: &str) -> Option<One> {
-    let (own, rest) = (shown(name), name.rfind(OF).map(|at| &name[at + OF.len()..])?);
+    // (Not `shown`: one of `pg_temp` is looked for under the name it is kept by.)
+    let (own, rest) = name.rfind(OF).map(|at| (&name[..at], &name[at + OF.len()..]))?;
     let (types, bound) = rest.split_once("__").unwrap_or((rest, "0_0"));
     let types: Option<Vec<String>> = types.split('_').filter(|c| !c.is_empty()).map(type_of_code).collect();
     let (element, compatible) = bound.split_once('_')?;
@@ -347,7 +348,7 @@ struct Candidate {
 /// The parameter each argument is given to; the names are those written
 /// before them. `None` where the call cannot be of `routine`.
 fn places(routine: &Routine, at: usize, names: &[Option<String>], variadic: bool) -> Option<Candidate> {
-    let types: Vec<String> = routine.arg_types.iter().map(|ty| printed(&[functions::base_type(&routine.types, ty)]).concat()).collect();
+    let types: Vec<String> = routine.arg_types.iter().map(|ty| printed(&[functions::told_type(&routine.types, ty)]).concat()).collect();
     let most = types.len();
     let by_place = names.iter().take_while(|name| name.is_none()).count();
     if variadic && !routine.variadic || routine.variadic && !variadic && by_place < names.len() {
@@ -662,8 +663,12 @@ async fn argument_types(database: &Arc<Database>, text: &str, call: &Call, tx: O
 
 /// The type of an expression that reads no column, where it says it.
 pub(super) fn by_itself(value: &str) -> Option<String> {
-    let read = super::enum_order::typing(&format!("SELECT pg_typeof({value})"), &|_| None);
-    read.arguments.last().and_then(|(_, ty)| ty.clone())
+    const CALL: &str = "SELECT pg_typeof(";
+    let value = value.trim();
+    let read = super::enum_order::typing(&format!("{CALL}{value})"), &|_| None);
+    // Of the value as a whole: a call in it may be read where it is not.
+    let whole = CALL.len()..CALL.len() + value.len();
+    read.arguments.into_iter().find(|(span, _)| *span == whole).and_then(|(_, ty)| ty)
 }
 
 /// The type of `value`, the columns in it written as values of their types, as
@@ -713,7 +718,7 @@ async fn with_calls_as_values(database: &Arc<Database>, text: &str, target: &std
                 let Ok(Some(rows)) = functions::rows_of(database, routine, Some(alias)) else { continue };
                 edits.push((call.span.clone(), rows_as_query(&rows.columns, item.aliased, &call.name)));
             }
-            None => edits.push((call.span.clone(), format!("CAST(NULL AS {})", functions::base_type(&routine.types, &routine.return_type)))),
+            None => edits.push((call.span.clone(), format!("CAST(NULL AS {})", functions::told_type(&routine.types, &routine.return_type)))),
         }
     }
     for item in items.iter().filter(|item| !known(&item.name) && item.name != "unnest" && apart(&item.span)) {
@@ -785,6 +790,18 @@ mod tests {
     }
 
     #[test]
+    fn an_enum_type_is_told_from_text() {
+        let mood = crate::core::rql::user_types::EnumType { name: "mood".to_string(), labels: vec!["ok".to_string()] };
+        let types = std::sync::Arc::new(vec![crate::core::rql::domains::Domain::of_enum(&mood)]);
+        let mut found = routines(&["f(a mood) returns int", "f(a text) returns text"]);
+        found.iter_mut().for_each(|r| r.types = types.clone());
+        assert_eq!(picked(&found, &["mood"]), Ok("mood returns int".to_string()));
+        assert_eq!(picked(&found, &["text"]), Ok("text returns text".to_string()));
+        assert_eq!(picked(&found, &["unknown"]), Ok("text returns text".to_string()));
+        assert_eq!(functions::told_type(&types, "mood[]"), "mood[]");
+    }
+
+    #[test]
     fn a_polymorphic_type_is_that_of_what_is_given() {
         let found = routines(&["f(a anyarray, b anyelement) returns anyarray"]);
         assert_eq!(picked(&found, &["integer[]", "integer"]), Ok("integer[],integer returns integer[]".to_string()));
@@ -816,6 +833,10 @@ mod tests {
         assert_eq!((read[0].arg_types.join(","), read[0].return_type.as_str()), ("integer[],mood,text".to_string(), "integer[]"));
         assert_eq!(read[0].called_as(), name);
         assert!(one_of("f").is_none());
+        let mut own = found[0].clone();
+        own.name = crate::core::rql::temp_views::real_name(7, "f");
+        let name = code_of(&own, &bound);
+        assert_eq!((shown(&name), one_of(&name).unwrap().name), ("f", own.name));
     }
 
     #[test]
@@ -829,6 +850,7 @@ mod tests {
             ("'{1}'::int[]", Some("integer[]")),
             ("ARRAY[1, 2]", Some("integer[]")),
             ("a", None),
+            ("a + length(1)", None),
         ] {
             assert_eq!(by_itself(value).as_deref(), expected, "{value}");
         }

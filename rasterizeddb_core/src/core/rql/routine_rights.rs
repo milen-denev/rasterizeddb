@@ -27,9 +27,11 @@ fn signed(noun: &str, name: &str, types: &[String]) -> String {
 
 /// What the rights on `routine` are asked for by ([`kept_under`]).
 pub(crate) fn key(routine: &Routine) -> String {
-    // (The types of a polymorphic one are the call's by now.)
-    if !routine.called.is_empty() {
-        return format!("@{}:{}", routine.kind.noun(), routine.called);
+    // (The types of a polymorphic one are the call's by now: those it was
+    // declared with are in the name it is called by.)
+    if let Some((name, types)) = overloads::signature_of(&routine.called) {
+        let given: Vec<String> = types.into_iter().enumerate().filter(|(n, _)| !routine.is_out(*n)).map(|(_, ty)| ty).collect();
+        return signed(routine.kind.noun(), &name, &given);
     }
     signed(routine.kind.noun(), &routine.name, &routine.input_types())
 }
@@ -249,5 +251,15 @@ mod tests {
         assert!(privileges::is_definer(&rows, "@function:f"), "one of them is");
         assert_eq!((listed(&rows, "@function:f"), listed(&rows, "@function:f(integer)")), (None, Some("f")));
         assert_eq!(kept_under(&rows, "t(a)"), "t(a)");
+    }
+
+    #[test]
+    fn a_procedure_that_is_told_by_its_types_has_its_own_rights() {
+        let sql = "CREATE PROCEDURE p(IN a int, OUT b text) LANGUAGE sql AS 'SELECT 1'";
+        let Some(Ok(functions::RoutineStatement::Create { mut routine, .. })) = functions::parse_routine_statement(sql) else { panic!("{sql}") };
+        let own = key(&routine);
+        assert_eq!(own, "@procedure:p(integer)");
+        routine.called = "p__rdb_of_17_19".to_string();
+        assert_eq!(key(&routine), own);
     }
 }

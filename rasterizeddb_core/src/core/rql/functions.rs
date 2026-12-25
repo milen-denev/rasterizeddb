@@ -1617,6 +1617,23 @@ pub(super) fn base_type(types: &[Domain], ty: &str) -> String {
     base
 }
 
+/// What a value of the declared type `ty` is told by where functions are chosen
+/// by type: a domain what it is over, an enum type itself.
+pub(super) fn told_type(types: &[Domain], ty: &str) -> String {
+    use crate::core::rql::user_types;
+    let mut told = ty.to_string();
+    for _ in 0..MAX_DEPTH {
+        let name = type_name(&told);
+        let Some(d) = types.iter().find(|d| d.name == name) else { break };
+        let array = if told.contains('[') { "[]" } else { "" };
+        if d.checks.first().is_some_and(|(check, _)| check == user_types::CONSTRAINT_PREFIX) {
+            return format!("{}{array}", user_types::display_name(&d.name));
+        }
+        told = format!("{}{array}", type_text(&d.base));
+    }
+    told
+}
+
 /// `value` cast to `ty`, a type `routine` is declared with. The engine has no
 /// cast to an enum type or a domain: a cast to what it is kept as, held to
 /// its labels or checks. (The elements of an array of one are not.)
@@ -3584,6 +3601,7 @@ fn first_row_only(body: String, many: bool) -> String {
         }
         _ => at("VALUES") == Some(0),
     };
+    let rows = rows || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| at(kw).is_some());
     if many || sorted || rows { format!("{body} LIMIT 1") } else { body }
 }
 

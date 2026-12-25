@@ -604,3 +604,32 @@ async fn a_function_of_pg_temp_is_its_sessions_own() {
     ])
     .await;
 }
+
+/// What tells one function from another of its name: an enum type from text,
+/// one of `pg_temp` from a public one; and the first row of a body of several
+/// queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_told_by_an_enum_and_by_its_schema() {
+    agree(&[
+        ("create type mood as enum ('sad', 'ok')", &[]),
+        ("create table tm(id int, m mood)", &[]),
+        ("insert into tm values (1, 'ok')", &[]),
+        ("create function f1(m mood, n int) returns text language sql as $$select 'mood,int'$$", &[]),
+        ("create function f1(m mood, n text) returns text language sql as $$select 'mood,text'$$", &[]),
+        ("create function f2(m mood) returns text language sql as $$select 'mood'$$", &[]),
+        ("create function f2(m text) returns text language sql as $$select 'text'$$", &[]),
+        ("select f1(m, 1), f1(m, 'a'::text), f2(m), f2('ok'), f2('ok'::mood), f2('x'::text) from tm", &["mood,int,mood,text,mood,text,mood,text"]),
+        ("create function pt(a anyelement) returns text language sql as $$select 'public'$$", &[]),
+        ("create function pg_temp.pt(a anyelement) returns anyelement language sql as 'select $1'", &[]),
+        ("select pg_temp.pt(3), pt(3), pg_temp.pt('q'::text)", &["3,public,q"]),
+        ("create function pg_temp.po(a int) returns text language sql as $$select 'int'$$", &[]),
+        ("create function pg_temp.po(a text) returns text language sql as $$select 'text'$$", &[]),
+        ("select pg_temp.po(3), pg_temp.po('q'::text)", &["int,text"]),
+        ("create function u1() returns int language sql as 'select 7 union all select 8'", &[]),
+        ("create function u2() returns bigint language sql as 'select count(*) from tm union all select 5'", &[]),
+        ("create function u3() returns int language sql as 'select 1 except select 1'", &[]),
+        ("create function u4() returns int language sql as 'select 2 union select 1 order by 1'", &[]),
+        ("select u1(), u2(), u3(), u4()", &["7,1,NULL,1"]),
+    ])
+    .await;
+}
