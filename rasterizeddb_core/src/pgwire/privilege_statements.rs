@@ -2905,6 +2905,37 @@ pub(super) async fn index_refusal(database: &Arc<Database>, state: &SessionState
     object_ddl_refusal(database, &rows_with_own(&rows, me, &own), me, stmt, tx).await
 }
 
+/// The refusal of an `ALTER TABLE … RENAME TO` the name of a table that is
+/// there and that the role does not own: told before the new name is locked,
+/// or the role would wait for that table and hold up all who come after. (Its
+/// own it may wait for: another session may be dropping it.) Not of a table
+/// the block has dropped, whose name is free to it.
+pub(super) async fn taken_name_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    ddl: &crate::core::rql::views::TableDdl,
+) -> Option<(&'static str, String)> {
+    let crate::core::rql::views::TableDdl::Alter { name, rename_to: Some(to) } = ddl else {
+        return None;
+    };
+    if state.principal.may_administer() || !database.has_table(name) {
+        return None;
+    }
+    let taken = database.resolve_key(to)?;
+    let tx = state.current_tx();
+    if taken == *name || sequence_statements::dropped_in_block(database, tx).iter().any(|gone| gone.eq_ignore_ascii_case(&taken)) {
+        return None;
+    }
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let rows = rows_with_own(&rows, state.principal.name.as_str(), &own);
+    (!privileges::owns(&rows, state.principal.name.as_str(), &taken))
+        .then(|| ("42P07", format!("relation \"{taken}\" already exists")))
+}
+
 /// Ownership of the objects that are not relations, and of what is built on
 /// a table (roles plan R1):
 /// - `CREATE INDEX … ON t` and `DROP INDEX`: the table's owner;

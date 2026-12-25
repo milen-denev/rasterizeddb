@@ -802,6 +802,50 @@ async fn a_blocks_index_is_asked_about_before_its_table_is_locked() {
     ok(&db, &mut holder, "ROLLBACK").await;
 }
 
+/// A table is not renamed to the name of another role's, and the role does
+/// not wait for that table to be told so. The name of one it has dropped in
+/// the block is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_to_anothers_table_is_refused_before_it_is_locked() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["worker"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO worker").await;
+    ok(&db, &mut s, "CREATE TABLE theirs (id INT PRIMARY KEY)").await;
+    let mut holder = session(&db);
+    ok(&db, &mut holder, "BEGIN").await;
+    ok(&db, &mut holder, "LOCK TABLE theirs IN ACCESS SHARE MODE").await;
+    act_as(&mut s, Some("worker"));
+    ok(&db, &mut s, "SET lock_timeout = 2000").await;
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY)").await;
+    // (A wait for the holder would end as 55P03.)
+    for block in [false, true] {
+        for sql in ["ALTER TABLE mine RENAME TO theirs", "ALTER TABLE mine RENAME TO \"theirs\""] {
+            if block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            let e = refused(&db, &mut s, sql).await;
+            assert!(e.contains("42P07"), "{sql}: {e}");
+            if block {
+                ok(&db, &mut s, "ROLLBACK").await;
+            }
+        }
+    }
+    ok(&db, &mut holder, "ROLLBACK").await;
+    // A table rebuilt under its name, as migrations do.
+    for sql in [
+        "INSERT INTO mine VALUES (1)",
+        "BEGIN",
+        "CREATE TABLE mine_new (id INT PRIMARY KEY)",
+        "DROP TABLE mine",
+        "ALTER TABLE mine_new RENAME TO mine",
+        "COMMIT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM mine").await, 0);
+}
+
 /// A statement is described by its text and by what its role may read: the
 /// same whatever rows a table it may not read holds, or policies keep from
 /// it.

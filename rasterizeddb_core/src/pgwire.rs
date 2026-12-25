@@ -12568,6 +12568,11 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(true);
     }
+    // A rename locks its new name too, whoever's table has it.
+    if let Some((code, message)) = Box::pin(privilege_statements::taken_name_refusal(database, state, &ddl)).await {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     if database.has_table(crate::core::rql::sequence_catalog::SEQUENCE_TABLE)
         && sequence_statements::guard_table_ddl(database, state, stream, stmt, &ddl).await?
     {
