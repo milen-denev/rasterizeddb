@@ -8849,6 +8849,9 @@ async fn describe_query_text(
         false => None,
     };
     let stmt = with_collations.as_deref().unwrap_or(stmt);
+    // `(SELECT sum(t.a))` over `t` (`rql::outer_aggregates`), as it runs.
+    let of_groups = crate::core::rql::outer_aggregates::rewrite_in(database, stmt, &|_| None).ok().flatten();
+    let stmt = of_groups.as_deref().unwrap_or(stmt);
     // `CALL p(…)`: the row of its `OUT` and `INOUT` parameters, if any.
     if let Some(text) = crate::core::rql::functions::described_call(database, stmt).await {
         return Box::pin(describe_query(database, &text)).await;

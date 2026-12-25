@@ -7,6 +7,11 @@
 //! Asked of the statement as the client wrote it: a function's body put in
 //! place of its call may hold one (`max($1)`, with `t.id` for its argument),
 //! which is the body's own.
+//!
+//! A subquery with no `FROM` has no columns of its own, so an aggregate of any
+//! column in one is an outer query's: `SELECT (SELECT sum(t.id)) FROM t` is
+//! `SELECT (sum(t.id)) FROM t` (`from_less_values::folds_as_values`). One that
+//! is more than its value is written over the groups, as the others are.
 
 use super::distinct_on::{AGGREGATES, figure_name, may_call_an_aggregate, norm};
 use super::lateral::binds_name;
@@ -21,20 +26,25 @@ pub(crate) type Refusal = (&'static str, String);
 type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<String>>;
 
 /// `sql` with each such aggregate computed in the query it is of; `None` when
-/// it holds none.
-pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Result<Option<String>, Refusal> {
+/// it holds none. `own` tells of the names that may be functions of the
+/// database.
+pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>, own: &dyn Fn(&str) -> bool) -> Result<Option<String>, Refusal> {
     // Asked for every statement: a parenthesis that opens a query, first.
     let nests = memchr::memchr_iter(b'(', sql.as_bytes()).any(|open| {
         let inner = sql.as_bytes()[open + 1..].trim_ascii_start();
         inner.len() > 6 && inner[..6].eq_ignore_ascii_case(b"SELECT")
     });
-    const PARTS: &[&str] = &["max", "min", "sum", "avg", "count", "_agg", "bool_", "bit_", "every", "stddev", "var", "any_value"];
+    const PARTS: &[&str] = &["max", "min", "sum", "avg", "count", "_agg", "bool_", "bit_", "every", "stddev", "var", "any_value", "percentile_", "mode"];
     if !nests || !PARTS.iter().any(|name| contains_ignore_ascii_case(sql, name.as_bytes())) {
         return Ok(None);
     }
     // A bare name is qualified where it is an outer column's.
     let mut text = super::outer_columns::qualify(sql, columns_of).unwrap_or_else(|| sql.to_string());
     let mut changed = false;
+    if let Some(inlined) = super::from_less_values::folds_as_values(&text, own) {
+        text = inlined;
+        changed = true;
+    }
     for round in 1..=16 {
         let next = {
             let read = Read::of(&text);
@@ -60,10 +70,12 @@ struct Found {
 
 /// A call of an aggregate.
 struct Call<'a> {
-    /// Its tokens, `FILTER` among them.
+    /// Its tokens, `WITHIN GROUP` and `FILTER` among them.
     range: Range<usize>,
     /// The qualifiers of the columns it reads; `None` where one has none.
     of: Option<Vec<&'a str>>,
+    /// Whether it reads a column with no qualifier.
+    bare: bool,
 }
 
 /// What stands for the outer query's columns once it is grouped.
@@ -157,26 +169,36 @@ impl<'a> Read<'a> {
         {
             return None;
         }
-        let past = past_parens(toks, i + 1);
-        // A `FILTER` is read with the argument.
-        let filter = toks.get(past).is_some_and(|t| is_kw(t, "FILTER")) && toks.get(past + 1) == Some(&Tok::Punct('('));
-        let end = if filter { past_parens(toks, past + 1) } else { past };
-        if toks.get(end).is_some_and(|t| is_kw(t, "OVER") || is_kw(t, "WITHIN")) {
+        // `WITHIN GROUP (…)` and `FILTER (…)` are read with the arguments.
+        let is = |at: usize, word: &str| toks.get(at).is_some_and(|t| is_kw(t, word));
+        let mut end = past_parens(toks, i + 1);
+        loop {
+            let open = if is(end, "WITHIN") && is(end + 1, "GROUP") {
+                end + 2
+            } else if is(end, "FILTER") {
+                end + 1
+            } else {
+                break;
+            };
+            if toks.get(open) != Some(&Tok::Punct('(')) {
+                break;
+            }
+            end = past_parens(toks, open);
+        }
+        if is(end, "OVER") {
             return None;
         }
-        let mut of = qualifiers(toks, i + 2..past.saturating_sub(1));
-        if filter {
-            of = of.zip(qualifiers(toks, past + 2..end.saturating_sub(1))).map(|(mut of, more)| {
-                of.extend(more);
-                of
-            });
-        }
-        Some(Call { range: i..end, of })
+        let of = qualifiers(toks, i + 2..end);
+        let bare = of.is_none() && reads_a_bare_name(toks, i + 2..end);
+        Some(Call { range: i..end, of, bare })
     }
 
     /// The query an aggregate in the subquery `query` is of, where that is one
     /// around it: the nearest that has a column it reads.
     fn owner(&self, query: &Range<usize>, call: &Call<'_>) -> Option<Found> {
+        if call.bare {
+            return self.owner_of_a_bare_name(query);
+        }
         let of = call.of.as_ref().filter(|of| !of.is_empty())?;
         let mut own = query.clone();
         loop {
@@ -191,16 +213,62 @@ impl<'a> Read<'a> {
         }
     }
 
+    /// [`Self::owner`] of an aggregate over a name whose table is not told
+    /// (`outer_columns` qualifies the others): in a subquery with no `FROM` it
+    /// is a column of the nearest query around it that has one.
+    fn owner_of_a_bare_name(&self, query: &Range<usize>) -> Option<Found> {
+        let reads_rows = |query: &Range<usize>| {
+            find_at_depth(&self.toks, query.clone(), |t| {
+                is_kw(&self.toks[t], "FROM") && !(t > 0 && is_kw(&self.toks[t - 1], "DISTINCT"))
+            })
+            .is_some()
+        };
+        let mut own = query.clone();
+        while !reads_rows(&own) {
+            let (around, open) = self.outside(&own)?;
+            if reads_rows(&around) {
+                // (A derived table or a `WITH` query reads nothing around it.)
+                let read = !matches!(self.clause(&around, open).1, "" | "FROM");
+                return read.then_some(Found { around, open });
+            }
+            own = around;
+        }
+        None
+    }
+
     fn first_of_an_outer_query(&self) -> Option<Found> {
         (1..self.toks.len()).find_map(|i| {
             let call = self.call(i)?;
             let query = query_around(&self.toks, i);
-            // (One without a `FROM` is read as the outer query's already.)
-            let reads = query.start > 0
-                && is_kw(&self.toks[query.start], "SELECT")
-                && find_at_depth(&self.toks, query.clone(), |t| is_kw(&self.toks[t], "FROM")).is_some();
+            let reads = query.start > 0 && is_kw(&self.toks[query.start], "SELECT");
             if reads { self.owner(&query, &call) } else { None }
         })
+    }
+
+    /// Whether `toks[t]`, the word of a clause, opens one: `IS DISTINCT FROM`,
+    /// `DISTINCT ON (…)` and `WITHIN GROUP` do not.
+    fn opens_a_clause(&self, t: usize) -> bool {
+        let toks = &self.toks;
+        !(t > 0
+            && (is_kw(&toks[t - 1], "DISTINCT") && (is_kw(&toks[t], "FROM") || is_kw(&toks[t], "ON"))
+                || is_kw(&toks[t - 1], "WITHIN") && is_kw(&toks[t], "GROUP")))
+    }
+
+    /// The clause of the query `around` its token `open` stands in, and the
+    /// last `SELECT` before that.
+    fn clause(&self, around: &Range<usize>, open: usize) -> (Option<usize>, &'static str) {
+        const CLAUSES: &[&str] =
+            &["SELECT", "FROM", "ON", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "SET", "VALUES", "RETURNING"];
+        let (mut select, mut clause, mut from) = (None, "", around.start);
+        let word = |t: usize| CLAUSES.iter().find(|w| is_kw(&self.toks[t], w)).copied();
+        while let Some(at) = find_at_depth(&self.toks, from..open, |t| word(t).is_some() && self.opens_a_clause(t)) {
+            clause = word(at).unwrap_or("");
+            if clause == "SELECT" {
+                select = Some(at);
+            }
+            from = at + 1;
+        }
+        (select, clause)
     }
 
     /// The query that has the relation `name` for `toks[i]`: the nearest
@@ -221,27 +289,11 @@ impl<'a> Read<'a> {
         let unsupported = |what: &str| {
             ("0A000", format!("an aggregate of an outer query in a subquery is not supported {what}; compute it in a derived table of that query"))
         };
-        // (`IS DISTINCT FROM`, `DISTINCT ON (…)` and `WITHIN GROUP` open no
-        // clause.)
-        let opens = |t: usize| {
-            !(t > 0
-                && (is_kw(&toks[t - 1], "DISTINCT") && (is_kw(&toks[t], "FROM") || is_kw(&toks[t], "ON"))
-                    || is_kw(&toks[t - 1], "WITHIN") && is_kw(&toks[t], "GROUP")))
-        };
         let at_depth = |from: usize, to: usize, words: &[&str]| {
-            find_at_depth(toks, from..to, |t| words.iter().any(|w| is_kw(&toks[t], w)) && opens(t))
+            find_at_depth(toks, from..to, |t| words.iter().any(|w| is_kw(&toks[t], w)) && self.opens_a_clause(t))
         };
         // The clause of the query the subquery stands in.
-        const CLAUSES: &[&str] =
-            &["SELECT", "FROM", "ON", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "SET", "VALUES", "RETURNING"];
-        let (mut select, mut clause, mut from) = (None, "", around.start);
-        while let Some(at) = at_depth(from, found.open, CLAUSES) {
-            clause = CLAUSES.iter().find(|w| is_kw(&toks[at], w)).copied().unwrap_or("");
-            if clause == "SELECT" {
-                select = Some(at);
-            }
-            from = at + 1;
-        }
+        let (select, clause) = self.clause(around, found.open);
         match clause {
             "WHERE" | "RETURNING" | "VALUES" => return Err(not_here(clause)),
             "GROUP" => return Err(not_here("GROUP BY")),
@@ -593,6 +645,34 @@ fn qualifiers<'a>(toks: &[Tok<'a>], range: std::ops::Range<usize>) -> Option<Vec
     Some(found)
 }
 
+/// Whether `toks[range]`, a call's arguments and what is read with them, names
+/// a column without its table outside a query of its own.
+fn reads_a_bare_name(toks: &[Tok<'_>], range: Range<usize>) -> bool {
+    let mut i = range.start;
+    while i < range.end {
+        let opens = toks[i] == Tok::Punct('(')
+            && toks.get(i + 1).is_some_and(|t| ["SELECT", "WITH", "VALUES"].iter().any(|w| is_kw(t, w)));
+        if opens {
+            i = past_parens(toks, i);
+            continue;
+        }
+        let Tok::Word { text, quoted } = &toks[i] else {
+            i += 1;
+            continue;
+        };
+        let before = i.checked_sub(1).map(|p| &toks[p]);
+        let after = toks.get(i + 1);
+        // (A type, `CAST(a AS mood)` and `a::mood`; a call; `date '…'`.)
+        let named = !before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':')) || is_kw(t, "AS"))
+            && !matches!(after, Some(Tok::Punct('(' | '.') | Tok::Other));
+        if named && (*quoted || !KEYWORDS.iter().any(|k| text.eq_ignore_ascii_case(k))) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The first aggregate or window call of `sql` that stands where PostgreSQL
 /// takes none (`WHERE count(*) > 1`, `sum(max(a))`): its byte, and the refusal.
 /// Asked once a statement has failed, as each reader words it its own way.
@@ -738,7 +818,8 @@ pub(crate) fn rewrite_in(
     sql: &str,
     real: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<String>, Refusal> {
-    rewrite(sql, &|name: &str| super::table_column_lists::columns_in(database, real(name).as_deref().unwrap_or(name)))
+    let columns = |name: &str| super::table_column_lists::columns_in(database, real(name).as_deref().unwrap_or(name));
+    rewrite(sql, &columns, &|name: &str| database.functions.may_hold(name))
 }
 
 #[cfg(test)]
@@ -751,7 +832,7 @@ mod tests {
             "u" => Some(vec!["k".to_string(), "total".to_string()]),
             _ => None,
         };
-        rewrite(sql, &columns)
+        rewrite(sql, &columns, &|_| false)
     }
 
     fn run(sql: &str) -> bool {
@@ -775,6 +856,22 @@ mod tests {
             (
                 "SELECT (SELECT max(t.id) FROM u) FROM t UNION ALL SELECT 5 ORDER BY 1",
                 "SELECT (SELECT __outer_1.a1 FROM u) AS \"max\" FROM (SELECT max(t.id) AS a1 FROM t) AS __outer_1 UNION ALL SELECT 5 ORDER BY 1",
+            ),
+            // With no `FROM` of its own: the value, where it is no more.
+            ("SELECT (SELECT sum(t.id)) FROM t", "SELECT (sum(t.id)) AS \"sum\" FROM t"),
+            ("SELECT n, (SELECT sum(id) + 1 AS s) FROM t GROUP BY n", "SELECT n, (sum(t.id) + 1) AS \"s\" FROM t GROUP BY n"),
+            ("SELECT (SELECT sum(x.a)) FROM (VALUES (1), (2)) x(a)", "SELECT (sum(x.a)) AS \"sum\" FROM (VALUES (1), (2)) x(a)"),
+            ("SELECT n FROM t GROUP BY n HAVING (SELECT sum(t.id)) > 1 ORDER BY (SELECT max(t.id))", "SELECT n FROM t GROUP BY n HAVING (sum(t.id)) > 1 ORDER BY (max(t.id))"),
+            ("SELECT u.k, (SELECT (SELECT sum(t.id)) FROM t WHERE t.n = u.k) FROM u", "SELECT u.k, (SELECT (sum(t.id)) AS \"sum\" FROM t WHERE t.n = u.k) FROM u"),
+            ("SELECT (SELECT (SELECT sum(t.id))) FROM t", "SELECT ((sum(t.id))) AS \"sum\" FROM t"),
+            ("SELECT (SELECT sum(t.id) LIMIT 1) AS s FROM t", "SELECT (SELECT __outer_1.a1 LIMIT 1) AS s FROM (SELECT sum(t.id) AS a1 FROM t) AS __outer_1"),
+            (
+                "SELECT (SELECT sum(t.id) + count(*)) AS s FROM t",
+                "SELECT (SELECT __outer_1.a1 + count(*)) AS s FROM (SELECT sum(t.id) AS a1 FROM t) AS __outer_1",
+            ),
+            (
+                "SELECT EXISTS (SELECT sum(a)) AS e FROM v",
+                "SELECT EXISTS (SELECT __outer_1.a1) AS e FROM (SELECT sum(a) AS a1 FROM v) AS __outer_1",
             ),
         ] {
             assert_eq!(written(sql).unwrap().as_deref(), Some(over), "{sql}");
@@ -832,6 +929,8 @@ mod tests {
             ("SELECT *, (SELECT max(t.id) FROM u) FROM t", "42803", "column \"t.id\" must appear"),
             ("SELECT (SELECT max(t.id) FROM u WHERE t.n = 1) FROM t", "42803", "subquery uses ungrouped column \"t.n\""),
             ("SELECT id FROM t WHERE id = (SELECT max(t.id) FROM u)", "42803", "not allowed in WHERE"),
+            ("SELECT id FROM t WHERE id = (SELECT max(t.id))", "42803", "not allowed in WHERE"),
+            ("UPDATE t SET n = (SELECT max(t.id))", "42803", "not allowed in UPDATE"),
             ("UPDATE t SET n = (SELECT max(t.id) FROM u)", "42803", "not allowed in UPDATE"),
             ("SELECT k FROM u JOIN t ON t.id = (SELECT max(t.id) FROM u z)", "42803", "not allowed in JOIN conditions"),
             ("SELECT (SELECT max(t.id) FROM u) FROM t FOR UPDATE", "0A000", "FOR UPDATE is not allowed"),
@@ -856,6 +955,9 @@ mod tests {
             "SELECT (SELECT max(\"T\".id) FROM u) FROM \"T\"",
             "SELECT (SELECT count(t.*) FROM u) FROM t",
             "SELECT (SELECT max(t.id) FROM u WHERE EXISTS (SELECT 1 FROM t)) FROM t",
+            "SELECT (SELECT count(t.n)) FROM t",
+            "SELECT (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.id) FROM u) FROM t",
+            "SELECT (SELECT count(*) FILTER (WHERE t.id > 1)) FROM t",
         ] {
             assert!(run(sql), "{sql}");
         }
@@ -869,8 +971,11 @@ mod tests {
             "SELECT (SELECT __outer_1.a1 FROM u) FROM (SELECT max(t.id) AS a1 FROM t) AS __outer_1",
             "SELECT (SELECT count(*) FROM u WHERE u.k = t.id) FROM t",
             "SELECT (SELECT max(1) FROM u) FROM t",
-            "SELECT (SELECT count(t.n)) FROM t",
             "SELECT (SELECT max(t.id) OVER () FROM u LIMIT 1) FROM t",
+            "SELECT (SELECT sum(1)), (SELECT count(*)), (SELECT sum(t.id) OVER ()) FROM t",
+            "SELECT (SELECT sum(id))",
+            "SELECT x.a FROM t, (SELECT sum(z) AS a) x",
+            "WITH x AS (SELECT sum(z) AS a) SELECT a FROM x",
             "SELECT (SELECT max(t.id) FROM t) FROM t",
             "SELECT (SELECT max(\"t\".id) FROM \"t\") FROM t",
             "SELECT (SELECT max(t.id) FILTER (WHERE u.k > 1) FROM u) FROM t",

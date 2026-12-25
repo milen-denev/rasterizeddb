@@ -21,7 +21,10 @@
 //! once, not for each row.
 //!
 //! A query with no `FROM` whose list has a window function or an aggregate,
-//! wherever it stands, is given the relation of one row as well.
+//! wherever it stands, is given the relation of one row as well: not a
+//! subquery whose aggregate reads a column, which is the outer query's
+//! (`rql::outer_aggregates`). In a function's body the columns are its
+//! parameters, and it is the body's own ([`body_with_its_folds`]).
 
 use super::distinct_on::{AGGREGATES, figure_name};
 use super::outer_columns::KEYWORDS;
@@ -63,16 +66,45 @@ const NO_COLUMN: &[&str] = &["CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA"
 /// where it has none.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     let own = |name: &str| database.functions.may_hold(name);
-    match folds_over_one_row(sql) {
-        Some(text) => Some(rewrite(&text, &own).unwrap_or(text)),
-        None => rewrite(sql, &own),
+    match folds_over_one_row(sql, None) {
+        Some(text) => Some(rewrite(&text, &own, Aggregates::Kept).unwrap_or(text)),
+        None => rewrite(sql, &own, Aggregates::Kept),
     }
+}
+
+/// The body of a function that is put in place of its call, with the relation
+/// of one row for each window and each aggregate of a query with no `FROM`:
+/// one of `parameters`, whose arguments may read the calling query's rows, is
+/// folded for each call. One of the body's own columns is placed as a
+/// statement's is. `None` where it has none.
+pub(super) fn body_with_its_folds(body: &str, parameters: &[String]) -> Option<String> {
+    let folded = folds_over_one_row(body, Some(parameters));
+    let placed = folds_as_values(folded.as_deref().unwrap_or(body), &|_| false);
+    placed.or(folded)
+}
+
+/// `sql` with the value of each subquery with no `FROM` whose aggregates are of
+/// a query around it, `(SELECT sum(t.a))`, where it stands in that query's
+/// list, `HAVING` or `ORDER BY`. `None` where it has none.
+pub(super) fn folds_as_values(sql: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
+    rewrite(sql, own, Aggregates::Placed)
+}
+
+/// Which subqueries [`rewrite`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aggregates {
+    /// Those whose aggregates are of a query around them, and no other.
+    Placed,
+    /// Every one; an aggregate in one within another is left.
+    Kept,
 }
 
 /// `SELECT count(*) OVER ()`, `SELECT string_agg('a', ',')`: the one row such
 /// a query has as a relation, for the window or the aggregate to read. `None`
-/// where `sql` has neither without a `FROM`.
-fn folds_over_one_row(sql: &str) -> Option<String> {
+/// where `sql` has neither without a `FROM`. `parameters`, where it is the body
+/// of a function: they are no columns, and nor is any name where no query
+/// around has a `FROM`.
+fn folds_over_one_row(sql: &str, parameters: Option<&[String]>) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"over") && !(contains_aggregate_call(sql) && contains_ignore_ascii_case(sql, b"select")) {
         return None;
     }
@@ -91,9 +123,9 @@ fn folds_over_one_row(sql: &str) -> Option<String> {
                 }
                 i = t.next(i);
             }
-            select.map(|select| (select, at, hi))
+            select.map(|select| (select, at, lo, hi))
         });
-        let Some((select, at, hi)) = query else { continue };
+        let Some((select, at, lo, hi)) = query else { continue };
         let end = t.find(at, hi, SETS).unwrap_or(hi);
         // The first of `words` that begins a clause: not `DISTINCT ON (a)` or
         // `timestamp WITH time zone`.
@@ -112,10 +144,26 @@ fn folds_over_one_row(sql: &str) -> Option<String> {
         if t.find(select + 1, end, &["FROM", "INTO"]).is_some() {
             continue;
         }
+        if !t.is(over, "OVER") {
+            let past = past_call(&t, over);
+            // (A window's is read at its `OVER`.)
+            if t.is(past, "OVER") {
+                continue;
+            }
+            let of_another = lo > 0
+                && match parameters {
+                    Some(_) => rows_around(&t, lo - 1),
+                    None => place_of(&t, lo - 1).is_some(),
+                }
+                && folds_a_column(&t, over, past, parameters.unwrap_or_default());
+            if of_another {
+                continue;
+            }
+        }
         let clauses = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "ON", "RETURNING", "WITH"];
         let list_end = clause(&clauses).unwrap_or(end);
         // (Of the whole row these are values, `no_from::one_row_aggregates`.)
-        let value = !t.is(over, "OVER") && t.is_any(over, &["count", "max", "min"]);
+        let value = parameters.is_none() && !t.is(over, "OVER") && t.is_any(over, &["count", "max", "min"]);
         if value && list_end == end && !t.is(t.t[over + 1].mate + 1, "FILTER") {
             continue;
         }
@@ -129,9 +177,54 @@ fn folds_over_one_row(sql: &str) -> Option<String> {
     (!edits.is_empty()).then(|| with_edits(sql, edits))
 }
 
+/// Past the call of the function at `i`: its arguments, and the `WITHIN GROUP
+/// (…)` and `FILTER (…)` that follow them.
+fn past_call(t: &Text<'_>, i: usize) -> usize {
+    let mut end = t.t[i + 1].mate + 1;
+    loop {
+        let open = if t.is(end, "WITHIN") && t.is(end + 1, "GROUP") {
+            end + 2
+        } else if t.is(end, "FILTER") {
+            end + 1
+        } else {
+            return end;
+        };
+        if !t.paren(open) {
+            return end;
+        }
+        end = t.t[open].mate + 1;
+    }
+}
+
+/// Whether the aggregate called at `i`, whose call ends at `past`, reads a
+/// column: a name of `parameters` is none.
+fn folds_a_column(t: &Text<'_>, i: usize, past: usize, parameters: &[String]) -> bool {
+    let call = t.span(i + 1, past);
+    let Some(read) = Text::new(call) else { return false };
+    let given = |i: usize| {
+        read.kind(i) == Some(Kind::Word)
+            && read.kind(i + 1) != Some(Kind::Dot)
+            && !(i > 0 && read.kind(i - 1) == Some(Kind::Dot))
+            && parameters.iter().any(|p| !p.is_empty() && read.is(i, p))
+    };
+    let edits: Vec<(usize, usize, String)> =
+        (0..read.t.len()).filter(|&i| given(i)).map(|i| (read.t[i].start, read.t[i].end, "0".to_string())).collect();
+    if edits.is_empty() {
+        return names_a_column(&read, 0, read.t.len());
+    }
+    Text::new(&with_edits(call, edits)).is_some_and(|read| names_a_column(&read, 0, read.t.len()))
+}
+
+/// Whether a query around the parenthesis `open` has a `FROM`.
+fn rows_around(t: &Text<'_>, open: usize) -> bool {
+    t.levels(open).into_iter().any(|(lo, hi, _)| {
+        t.find(lo, hi, &["SELECT"]).is_some_and(|select| t.find(select, hi, &["FROM"]).is_some())
+    })
+}
+
 /// [`rewrite_in`]; `own` tells of the names that may be functions of the
 /// database.
-fn rewrite(sql: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
+fn rewrite(sql: &str, own: &dyn Fn(&str) -> bool, aggregates: Aggregates) -> Option<String> {
     if !may_have_one(sql) {
         return None;
     }
@@ -149,8 +242,9 @@ fn rewrite(sql: &str, own: &dyn Fn(&str) -> bool) -> Option<String> {
             if edits.last().is_some_and(|(from, to, _)| *from < end && *to > t.t[open].start) {
                 continue;
             }
-            let edit = if t.is(open + 1, "SELECT") { value_of(&t, open, own) } else { None };
-            if let Some(edit) = edit.or_else(|| set_of_rows(&t, open)) {
+            let edit = if t.is(open + 1, "SELECT") { value_of(&t, open, own, aggregates) } else { None };
+            let set = || if aggregates == Aggregates::Kept { set_of_rows(&t, open) } else { None };
+            if let Some(edit) = edit.or_else(set) {
                 edits.push(edit);
             }
         }
@@ -277,7 +371,7 @@ enum Place {
 
 /// The edit that puts the value of the subquery in the parenthesis `open` in
 /// its place.
-fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(usize, usize, String)> {
+fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool, aggregates: Aggregates) -> Option<(usize, usize, String)> {
     let close = t.t[open].mate;
     let mut list = open + 2;
     if t.find(list, close, &["FROM", "INTO"]).is_some() || t.find(list, close, SETS).is_some() {
@@ -321,7 +415,13 @@ fn value_of(t: &Text<'_>, open: usize, own: &dyn Fn(&str) -> bool) -> Option<(us
         folds_around |= folds;
     }
     // An aggregate of columns around it is of the query those are in.
-    if folds_around && (whole || within_a_subquery(t, open)) {
+    if aggregates == Aggregates::Placed {
+        // (Elsewhere it may not stand: `outer_aggregates` says so.)
+        let stands = clause_around(t, open).is_some_and(|c| t.is_any(c, &["SELECT", "HAVING", "ORDER"]));
+        if !folds_around || whole || !stands || !rows_around(t, open) {
+            return None;
+        }
+    } else if folds_around && (whole || within_a_subquery(t, open)) {
         return None;
     }
     // `ORDER BY (id)` may name an output column, which the subquery does not.
@@ -482,7 +582,16 @@ fn is_a_value(t: &Text<'_>, open: usize) -> bool {
 
 /// The word of the clause the token `at` stands in, at its own level.
 fn clause_of(t: &Text<'_>, at: usize) -> Option<usize> {
-    let lo = t.levels(at)[0].0;
+    clause_from(t, t.levels(at)[0].0, at)
+}
+
+/// [`clause_of`], of the nearest level around `at` that has one.
+fn clause_around(t: &Text<'_>, at: usize) -> Option<usize> {
+    t.levels(at).into_iter().find_map(|(lo, _, at)| clause_from(t, lo, at))
+}
+
+/// The last word of a clause from `lo` to the token `at` of its level.
+fn clause_from(t: &Text<'_>, lo: usize, at: usize) -> Option<usize> {
     crate::core::cancel::text_read(at - lo);
     let mut found = None;
     let mut i = lo;
@@ -606,11 +715,11 @@ fn more_than_a_value(expression: &str, own: &dyn Fn(&str) -> bool) -> Option<(bo
     let (mut more, mut folds_around) = (false, false);
     for i in calls(&t) {
         let name = t.name(i)?;
-        let close = t.t[i + 1].mate;
-        if own(&name) || super::select_sets::built_in(&name).is_some() || t.is(close + 1, "OVER") {
+        let past = past_call(&t, i);
+        if own(&name) || super::select_sets::built_in(&name).is_some() || t.is(past, "OVER") {
             more = true;
-        } else if contains_aggregate_call(&format!("{name}()")) {
-            match names_a_column(&t, i + 2, close) {
+        } else if AGGREGATES.contains(&name.as_str()) || contains_aggregate_call(&format!("{name}()")) {
+            match folds_a_column(&t, i, past, &[]) {
                 true => folds_around = true,
                 false => more = true,
             }
@@ -624,7 +733,40 @@ mod tests {
     use super::*;
 
     fn seen(sql: &str) -> String {
-        rewrite(sql, &|name| name == "f1").unwrap_or_else(|| "as written".to_string())
+        rewrite(sql, &|name| name == "f1", Aggregates::Kept).unwrap_or_else(|| "as written".to_string())
+    }
+
+    #[test]
+    fn an_aggregate_of_a_column_is_not_of_the_subquery() {
+        const ROW: &str = " FROM (SELECT 1 AS __rdb_none) AS __rdb_rows";
+        for sql in [
+            "SELECT (SELECT sum(t.a)) FROM t",
+            "SELECT (SELECT sum(1) FILTER (WHERE t.a > 1)) FROM t",
+            "SELECT (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.a)) FROM t",
+        ] {
+            assert_eq!(folds_over_one_row(sql, None), None, "{sql}");
+        }
+        for (sql, expected) in [
+            ("SELECT (SELECT sum(1)) FROM t", format!("SELECT (SELECT sum(1){ROW}) FROM t")),
+            ("SELECT (SELECT sum(t.a) OVER ()) FROM t", format!("SELECT (SELECT sum(t.a) OVER (){ROW}) FROM t")),
+        ] {
+            assert_eq!(folds_over_one_row(sql, None).as_deref(), Some(expected.as_str()), "{sql}");
+        }
+        // A body's names are its parameters.
+        let parameters = ["x".to_string()];
+        for (body, expected) in [
+            ("SELECT max(x)", format!("SELECT max(x){ROW}")),
+            ("SELECT count(*) + x WHERE x > 1", format!("SELECT count(*) + x{ROW} WHERE x > 1")),
+            ("SELECT (SELECT sum(x)) + 1", format!("SELECT (SELECT sum(x){ROW}) + 1")),
+            ("SELECT (SELECT sum($1)) FROM t", format!("SELECT (SELECT sum($1){ROW}) FROM t")),
+            ("SELECT (SELECT sum(x)) FROM t", format!("SELECT (SELECT sum(x){ROW}) FROM t")),
+            ("SELECT (SELECT sum(t.a)) + x FROM t", "SELECT (sum(t.a)) + x FROM t".to_string()),
+        ] {
+            assert_eq!(body_with_its_folds(body, &parameters).as_deref(), Some(expected.as_str()), "{body}");
+        }
+        for body in ["SELECT max(x) FROM t", "SELECT x + 1"] {
+            assert_eq!(body_with_its_folds(body, &parameters), None, "{body}");
+        }
     }
 
     #[test]
@@ -721,10 +863,10 @@ mod tests {
             ("SELECT 1 IS DISTINCT FROM count(*) OVER ()", format!("SELECT 1 IS DISTINCT FROM count(*) OVER (){ROW}")),
             ("SELECT count(*) OVER (), rank() OVER () UNION SELECT 1, n FROM t", format!("SELECT count(*) OVER (), rank() OVER (){ROW} UNION SELECT 1, n FROM t")),
         ] {
-            assert_eq!(folds_over_one_row(sql).as_deref(), Some(expected.as_str()), "{sql}");
+            assert_eq!(folds_over_one_row(sql, None).as_deref(), Some(expected.as_str()), "{sql}");
         }
         for sql in ["SELECT count(*) OVER () FROM t", "SELECT over FROM t", "SELECT a OVER, 1", "SELECT (SELECT max(a) FROM t), count(*) OVER () FROM t"] {
-            assert_eq!(folds_over_one_row(sql), None, "{sql}");
+            assert_eq!(folds_over_one_row(sql, None), None, "{sql}");
         }
     }
 

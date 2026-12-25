@@ -3630,6 +3630,13 @@ pub(crate) async fn read_view_columns(database: &Arc<Database>, names: Vec<Strin
 
 /// The query a function's call is put in as, its parameters by name.
 pub(super) fn body_of(routine: &Routine) -> Result<String, Refusal> {
+    let body = body_as_written(routine)?;
+    // An aggregate of the arguments alone is of the body's one row, and not of
+    // the rows of the query the call stands in.
+    Ok(super::from_less_values::body_with_its_folds(&body, &routine.arg_names).unwrap_or(body))
+}
+
+fn body_as_written(routine: &Routine) -> Result<String, Refusal> {
     Ok(match routine.language.as_str() {
         "sql" if !super::run_form::is_one_query(&routine.body) => {
             return Err((
