@@ -1054,6 +1054,36 @@ async fn a_correlated_write_without_a_key() {
     assert_eq!(cells(&db, &mut s, "SELECT a, b FROM k ORDER BY a").await, ["2,2", "3,3", "4,4", "4,4"]);
 }
 
+/// A query of `DO UPDATE` reads the proposed row, in a table with row
+/// triggers and beside a `RETURNING` of the row as it was too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_of_do_update_reads_the_proposed_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    all_answer(&db, &mut s, &[
+        ("CREATE TABLE u (k INT, c INT)", None),
+        ("INSERT INTO u VALUES (1, 5), (2, 6), (3, 7)", None),
+        ("CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)", None),
+        ("INSERT INTO t VALUES (1, 1, 0), (2, 1, 0)", None),
+        (
+            "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET v = (SELECT c FROM u WHERE u.k = excluded.g) RETURNING old.v, new.v",
+            Some(&["0,6"]),
+        ),
+        ("CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'", None),
+        ("CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION pass()", None),
+        (
+            "INSERT INTO t VALUES (1, 3, 1), (2, 3, 1) ON CONFLICT (id) DO UPDATE SET v = (SELECT c FROM u WHERE k = excluded.g) + t.id \
+             WHERE EXISTS (SELECT 1 FROM u WHERE k = excluded.id) RETURNING *",
+            Some(&["1,1,8", "2,1,9"]),
+        ),
+        (
+            "INSERT INTO t VALUES (1, 1, 1), (2, 1, 1) ON CONFLICT (id) DO UPDATE SET (v, g) = (SELECT c, k FROM u WHERE k = excluded.id ORDER BY c LIMIT 1) RETURNING *",
+            Some(&["1,1,5", "2,2,6"]),
+        ),
+    ])
+    .await;
+}
+
 /// The partitions of a table are written as its one table is: a row query is
 /// run once for all of them, or for each row it reads, and a `STABLE` function
 /// sees none of them written.
