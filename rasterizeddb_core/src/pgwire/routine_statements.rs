@@ -74,15 +74,18 @@ where
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await.map(|()| None);
             }
-            let is_new;
-            let existing = match functions::load(database, Some(&routine.name), tx).await {
-                Ok(found) => {
-                    // The owner and the grants are those of the name.
-                    is_new = !found.iter().any(|r| r.kind == routine.kind);
-                    found.into_iter().find(|r| r.arg_types.len() == routine.arg_types.len())
-                }
+            let named = match functions::load(database, Some(&routine.name), tx).await {
+                Ok(named) => named,
                 Err(e) => return fail_statement(state, stream, "XX000", &e).await.map(|()| None),
             };
+            // The owner and the grants are those of the name.
+            let is_new = !named.iter().any(|r| r.kind == routine.kind);
+            let existing = named.iter().find(|r| r.same_types(&routine)).cloned();
+            match &existing {
+                Some(existing) => routine.row = existing.row.clone(),
+                None => routine.key_beside(&named),
+            }
+            routine.several = named.iter().any(|r| r.arg_types.len() == routine.arg_types.len() && !r.same_types(&routine));
             if let Some(existing) = &existing {
                 if !or_replace {
                     return fail_statement(
@@ -108,6 +111,17 @@ where
                     return fail_statement(state, stream, code, &message).await.map(|()| None);
                 }
             }
+            // (A declaration names the function it calls and keeps no types.)
+            if existing.is_none()
+                && let Some(user) = declared_with_either(database, state, &routine, &named)
+            {
+                let message = format!(
+                    "a second function {} that the calls of {user} may be of is not supported: they are told by the number of \
+                     their arguments",
+                    routine.name
+                );
+                return fail_statement(state, stream, "0A000", &message).await.map(|()| None);
+            }
             if let Some((code, message)) = Box::pin(refused_parameters(database, state, &routine)).await? {
                 return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
@@ -120,8 +134,9 @@ where
                 }
             }
             if state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
-                && let Some((code, message)) = crate::core::rql::run_form::mismatch(&routine)
+                && let Some((code, message)) = crate::core::rql::run_form::mismatch(database, &routine, true)
             {
+                state.raised_in.push(format!("SQL function \"{}\"", routine.name));
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
             // The internal call of a JavaScript function, written by hand in a
@@ -139,6 +154,10 @@ where
                 && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
                 && let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body).or_else(|| {
                     (!routine.returns_set).then(|| crate::core::rql::plpgsql_conditions::set_returned(&block.body)).flatten()
+                }).or_else(|| {
+                    let takes_none = routine.returns_set || routine.return_type.eq_ignore_ascii_case("void");
+                    let refused = || crate::core::rql::plpgsql_conditions::value_not_taken(&block.body, routine.returns_set);
+                    (routine.kind == RoutineKind::Function && takes_none).then(refused).flatten()
                 }).or_else(|| {
                     let outputs = !routine.out_variables().is_empty();
                     outputs.then(|| crate::core::rql::plpgsql_conditions::value_returned(&block.body)).flatten()
@@ -191,17 +210,31 @@ where
             {
                 return fail_statement(state, stream, &code, &message).await.map(|()| None);
             }
-            if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
+            let stored = match functions::store(database, &routine, existing.is_some(), tx).await {
+                Ok(()) if routine.several => functions::note_several(database, &routine.name, tx).await,
+                stored => stored,
+            };
+            if let Err(e) = stored {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
             // SECURITY DEFINER as a marker beside its owner; a replacement
             // without it runs as its callers again.
             let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-            let key = format!("@{kind}:{}", routine.name);
-            if is_new && let Err(e) = super::privilege_statements::own_new(database, state, kind, &routine.name).await {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
-            }
-            if let Err(e) = mark_definer(database, state, &key, security_definer, tx).await {
+            // A second one of the name has rights of its own.
+            let beside = existing.is_none() && !is_new;
+            let rights = async {
+                if beside {
+                    crate::core::rql::routine_rights::apart(database, kind, &routine.name, Some(&routine), tx).await?;
+                }
+                let key = crate::core::rql::routine_rights::standing(database, &routine, tx).await?;
+                if is_new || beside {
+                    let name = key.split_once(':').map_or(routine.name.as_str(), |(_, name)| name);
+                    super::privilege_statements::own_new(database, state, kind, name).await?;
+                }
+                mark_definer(database, state, &key, security_definer, tx).await?;
+                crate::core::rql::routine_rights::settle(database, kind, &routine.name, tx).await
+            };
+            if let Err(e) = rights.await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
             }
             Ok(Some(verb))
@@ -211,28 +244,27 @@ where
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message(verb)).await.map(|()| None);
             }
-            for (name, arity) in targets {
+            for (name, types) in targets {
                 let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
                 let overloads = found.len();
                 let of_the_kind = found.iter().filter(|r| r.kind == kind).count();
-                // PostgreSQL takes its types with the `OUT` ones or without.
-                let given = |r: &functions::Routine| (0..r.arg_types.len()).filter(|n| !r.is_out(*n)).count();
                 let matching: Vec<_> = found
                     .into_iter()
-                    .filter(|r| r.kind == kind && arity.is_none_or(|n| r.arg_types.len() == n || given(r) == n))
+                    .filter(|r| r.kind == kind && types.as_ref().is_none_or(|types| r.is_of(types)))
                     .collect();
+                let shown = types.as_ref().map_or_else(String::new, |types| types.join(", "));
                 if matching.is_empty() {
                     if if_exists {
                         crate::core::notice::push(
                             "NOTICE",
                             "00000",
-                            format!("{} {}() does not exist, skipping", kind.noun(), name),
+                            format!("{} {name}({shown}) does not exist, skipping", kind.noun()),
                         );
                         continue;
                     }
-                    return fail_statement(state, stream, "42883", &format!("{} {}() does not exist", kind.noun(), name)).await.map(|()| None);
+                    return fail_statement(state, stream, "42883", &format!("{} {name}({shown}) does not exist", kind.noun())).await.map(|()| None);
                 }
-                if arity.is_none() && matching.len() > 1 {
+                if types.is_none() && matching.len() > 1 {
                     return fail_statement(
                         state,
                         stream,
@@ -251,18 +283,17 @@ where
                     {
                         return fail_statement(state, stream, &code, &message).await.map(|()| None);
                     }
-                    if let Err(e) = functions::remove(database, routine, tx).await {
+                    let removed = match functions::remove(database, routine, tx).await {
+                        Ok(()) if routine.several => functions::note_several(database, &routine.name, tx).await,
+                        removed => removed,
+                    };
+                    if let Err(e) = removed {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
                     }
                     // Its owner, grants and PUBLIC marker go with the last of
                     // the name: kept, a routine made later under it had them
                     // all, and gone too early, PUBLIC might call the others.
-                    if matching.len() < of_the_kind {
-                        continue;
-                    }
-                    let kind = if routine.kind == RoutineKind::Procedure { "procedure" } else { "function" };
-                    let filter = format!("relation = {}", crate::auth::quote(&format!("@{kind}:{}", routine.name)));
-                    if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
+                    if let Err(e) = crate::core::rql::routine_rights::forget(database, routine, matching.len() == of_the_kind, tx).await {
                         return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
                     }
                 }
@@ -314,6 +345,19 @@ async fn refused_parameters(
     state: &mut SessionState,
     routine: &functions::Routine,
 ) -> io::Result<Option<super::trigger_exec::Failure>> {
+    let tx = state.current_tx();
+    let columns = routine.table_columns().ok().flatten().unwrap_or_default();
+    let of_columns = columns.iter().map(|(_, ty)| ty.as_str());
+    let given = routine.arg_types.iter().map(String::as_str).chain(routine.declared.iter().map(|d| d.ty.as_str())).chain(of_columns);
+    // (A procedure returns none, a function of `OUT` parameters theirs.)
+    let returned = Some(routine.return_type.as_str()).filter(|ty| !ty.is_empty() && !ty.starts_with("table(") && routine.declared.is_empty());
+    for (ty, returned) in given.map(|ty| (ty, false)).chain(returned.map(|ty| (ty, true))) {
+        match Box::pin(crate::core::rql::reg_casts::no_type_of_a_routine(database, ty, returned, tx)).await {
+            Ok(None) => {}
+            Ok(Some((code, message))) => return Ok(Some((code.into(), message))),
+            Err(e) => return Ok(Some(("XX000".into(), e))),
+        }
+    }
     let is_a_row = |ty: &str| ty == "record" || crate::core::rql::expr::cast_target(ty).is_none() && database.schema_view(ty).is_some();
     let outputs = routine.out_columns();
     let of_a_row = outputs.iter().find(|(mode, _, ty)| is_a_row(ty) && (outputs.len() > 1 || *mode == 'b' || ty == "record"));
@@ -376,7 +420,7 @@ pub(super) async fn may_call(
     }
     // Unreadable, refused: no checks are skipped (R0).
     let allowed = crate::core::rql::privileges::load_shared(database, state.current_tx()).await.is_ok_and(|rows| {
-        crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@procedure:{}", routine.name))
+        crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &crate::core::rql::routine_rights::key(routine))
     });
     if allowed { Ok(()) } else { Err(("42501", format!("permission denied for procedure {}", routine.name))) }
 }
@@ -395,7 +439,7 @@ async fn run_sql_procedure(
     // A SECURITY DEFINER procedure's body runs as its owner, but its
     // arguments are the caller's: computed first, or a query written as one
     // would read with the owner's rights.
-    let key = format!("@procedure:{}", routine.name);
+    let key = crate::core::rql::routine_rights::key(routine);
     let definer = match crate::core::rql::privileges::load_settled(database, state.current_tx()).await {
         Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
         Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
@@ -463,6 +507,7 @@ async fn run_sql_procedure(
     let last = statements.len();
     let mut ran = Ok(Ok(Vec::new()));
     let mut refused: Option<super::trigger_exec::Failure> = None;
+    let mut failed = 0;
     // Each of its statements reads a replication slot for itself.
     #[cfg(feature = "logical_replication")]
     let slots = crate::core::rql::slot_changes::Body::begin();
@@ -483,9 +528,11 @@ async fn run_sql_procedure(
             Box::pin(policy_paths::run_client_statement(database, state, sql)).await.map(|ran| ran.map(|_| Vec::new()))
         };
         if !matches!(ran, Ok(Ok(_))) {
+            failed = n + 1;
             break;
         }
     }
+    let mut raised_in = std::mem::take(&mut state.raised_in);
     policy_paths::leave_body(state, around);
     super::function_settings::leave(state, settings);
     policy_paths::leave_definer(state, before);
@@ -496,6 +543,10 @@ async fn run_sql_procedure(
             return Ok(Err(owned(e)));
         }
     }
+    if failed > 0 && routine.language == "sql" {
+        raised_in.push(format!("SQL function \"{}\" statement {failed}", routine.name));
+        state.raised_in = raised_in;
+    }
     // (A refusal made before a statement ran has failed no block yet.)
     Ok(match ran? {
         Ok(row) if row.len() != outputs => {
@@ -504,4 +555,17 @@ async fn run_sql_procedure(
         Ok(row) => Ok(row),
         Err(e) => Err(refused.unwrap_or_else(|| super::trigger_exec::failure(e))),
     })
+}
+
+/// A declaration of a table whose call, by its number of arguments, may be of
+/// `routine` and of one of `named`, the functions of its name.
+fn declared_with_either(database: &Database, state: &SessionState, routine: &functions::Routine, named: &[functions::Routine]) -> Option<String> {
+    use crate::core::rql::stored_calls::{User, users_of};
+    let functions = || named.iter().filter(|r| r.kind == RoutineKind::Function);
+    if routine.kind != RoutineKind::Function || functions().next().is_none() {
+        return None;
+    }
+    let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let either = |args: usize| routine.takes(args) && functions().any(|r| r.takes(args));
+    users_of(database, &routine.name, &either, &going).iter().find(|user| !matches!(user, User::Unused { .. })).map(User::told)
 }

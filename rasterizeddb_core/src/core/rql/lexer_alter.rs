@@ -980,6 +980,19 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             } else {
                 detail
             };
+            // Any other word was taken for a change that asks for nothing.
+            let words: Vec<&str> = detail.split_whitespace().collect();
+            let known = |i: usize, of: &[&str]| words.get(i).is_some_and(|w| w.starts_with('(') || of.iter().any(|k| w.eq_ignore_ascii_case(k)));
+            if !known(0, &["TYPE", "ADD", "DROP", "SET", "RESET", "RESTART"]) || words[0].starts_with('(') {
+                return Err(near(words.first()));
+            }
+            const SET: [&str; 19] = [
+                "NOT", "DATA", "DEFAULT", "EXPRESSION", "STATISTICS", "STORAGE", "COMPRESSION", "GENERATED", "INCREMENT", "START", "MINVALUE", "MAXVALUE",
+                "NO", "CACHE", "CYCLE", "RESTART", "SEQUENCE", "AS", "OWNED",
+            ];
+            if words[0].eq_ignore_ascii_case("SET") && !known(1, &SET) && !words.get(1).is_some_and(|w| w.to_ascii_uppercase().ends_with("LOGGED")) {
+                return Err(near(words.get(1)));
+            }
             AlterAction::AlterColumn { name, detail }
         }
         // Storage tuning and constraint validation: accepted, not acted on.

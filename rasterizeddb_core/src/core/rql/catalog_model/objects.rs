@@ -739,6 +739,7 @@ impl ProcRow {
 /// `proacl` of the routine kept under `key`: PUBLIC's default EXECUTE and
 /// the owner's own, then each grant; empty while both stand alone.
 fn routine_acl(acl: &[AclRow], key: &str) -> Vec<String> {
+    let key: &str = &crate::core::rql::routine_rights::kept_under(acl, key);
     let rows: Vec<&AclRow> = acl.iter().filter(|a| a.relation == key).collect();
     let closed = rows.iter().any(|a| a.privilege == privileges::NOEXECUTE);
     let grants: Vec<&&AclRow> = rows.iter().filter(|a| a.privilege == "EXECUTE" && a.grantee != "public").collect();
@@ -769,6 +770,8 @@ pub(super) async fn procs(
     let routines = Box::pin(crate::core::rql::functions::load(database, None, tx)).await.unwrap_or_default();
     routines
         .into_iter()
+        // (A session's own in `pg_temp`: a dump has none.)
+        .filter(|r| crate::core::rql::temp_views::shown_name(&r.name).is_none())
         .map(|r| {
             let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
             // Every parameter, as declared: mode, name, type.
@@ -836,7 +839,7 @@ pub(super) async fn procs(
             };
             let table_columns: Vec<(String, i64)> =
                 table.unwrap_or_default().into_iter().map(|(n, ty)| (n, types.oid_named(&ty))).collect();
-            let key = format!("@{}:{}", if procedure { "procedure" } else { "function" }, r.name);
+            let key = crate::core::rql::routine_rights::key(r);
             ProcRow {
                 oid: routine_oid(&r.name, &r.arg_types),
                 owner: privileges::owner_of(acl, &key)

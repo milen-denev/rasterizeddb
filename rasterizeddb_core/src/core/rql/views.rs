@@ -498,7 +498,7 @@ pub fn with_columns_named(definition: &str, shown: &[String], names: &[String]) 
     written().unwrap_or_else(|| {
         let items: Vec<String> =
             shown.iter().zip(names).map(|(old, new)| format!("__v.{} AS {}", quote_ident(old), quote_ident(new))).collect();
-        format!("SELECT {} FROM ({definition}) AS __v", items.join(", "))
+        super::item_names::with_unnamed(format!("SELECT {} FROM ({definition}) AS __v", items.join(", ")))
     })
 }
 

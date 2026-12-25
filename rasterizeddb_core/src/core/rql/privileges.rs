@@ -62,6 +62,7 @@ pub enum Target {
     AllSequencesInSchema,
     /// `FUNCTION f(…), PROCEDURE p, ROUTINE r` (R2): EXECUTE. `kind` is
     /// `function`, `procedure` or `routine` (either).
+    /// Each as it is written, its types after its name or not.
     Routines { kind: &'static str, names: Vec<String> },
     AllRoutinesInSchema { kind: &'static str },
     /// `TOPIC a, b` or `QUEUE a` (a queue is a topic): PRODUCE, CONSUME.
@@ -357,6 +358,7 @@ pub async fn follow_owner(
 /// (`@function:name`, `@procedure:name`): its owner may, PUBLIC may unless
 /// a [`NOEXECUTE`] marker says otherwise, and a grantee of EXECUTE may.
 pub fn may_execute(rows: &[AclRow], role: &str, key: &str) -> bool {
+    let key: &str = &super::routine_rights::kept_under(rows, key);
     let acting = roles_of(rows, role);
     if owner_of(rows, key).is_some_and(|o| acting.iter().any(|r| r == o)) {
         return true;
@@ -390,7 +392,8 @@ pub const DEFINER: &str = "DEFINER";
 
 /// Whether the routine kept under `key` is `SECURITY DEFINER`.
 pub fn is_definer(rows: &[AclRow], key: &str) -> bool {
-    rows.iter().any(|r| r.relation == key && r.privilege == DEFINER)
+    let own = super::routine_rights::kept_under(rows, key);
+    rows.iter().any(|r| r.relation == *own && r.privilege == DEFINER) || super::routine_rights::one_is_definer(rows, key)
 }
 
 /// A privilege written with columns, `SELECT(a,b)`: the privilege and its
@@ -504,7 +507,7 @@ fn ident(word: &str) -> String {
     }
 }
 
-fn name_of(word: &str) -> String {
+pub(crate) fn name_of(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
@@ -614,8 +617,6 @@ fn target_of(text: &str) -> Target {
             return Target::AllRoutinesInSchema { kind };
         }
     }
-    // A routine named with its argument types, `f(integer, text)`: the
-    // name alone, as routines are kept by name here.
     let names_of = |list: &str| -> Vec<String> {
         crate::core::sql_scan::split_top_level(list, b',')
             .into_iter()
@@ -643,7 +644,8 @@ fn target_of(text: &str) -> Target {
     }
     for (prefix, kind) in [("FUNCTION ", "function"), ("PROCEDURE ", "procedure"), ("ROUTINE ", "routine")] {
         if upper.starts_with(prefix) {
-            return Target::Routines { kind, names: names_of(&t[prefix.len()..]) };
+            let written = crate::core::sql_scan::split_top_level(&t[prefix.len()..], b',').into_iter().map(|n| n.trim().to_string());
+            return Target::Routines { kind, names: written.filter(|n| !n.is_empty()).collect() };
         }
     }
     for kind in ["SEQUENCE", "ALL SEQUENCES", "FUNCTION", "ALL FUNCTIONS", "PROCEDURE", "ALL PROCEDURES", "ROUTINE", "SCHEMA", "DATABASE", "LANGUAGE", "TYPE", "DOMAIN", "FOREIGN", "LARGE OBJECT", "TABLESPACE", "PARAMETER"] {
@@ -1854,7 +1856,8 @@ pub fn held_name<'n>(rows: &[AclRow], relation: &'n str) -> std::borrow::Cow<'n,
 
 /// `relation`'s owner, `None` for one created before owners were recorded.
 pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
-    let relation = held_name(rows, relation);
+    let relation = super::routine_rights::kept_under(rows, relation);
+    let relation = held_name(rows, &relation);
     rows.iter().find(|r| r.privilege == "OWNER" && r.relation == *relation).map(|r| r.grantee.as_str())
 }
 
@@ -1919,6 +1922,7 @@ pub fn owns(rows: &[AclRow], role: &str, relation: &str) -> bool {
 /// holder of it `WITH GRANT OPTION`. An unowned relation's privileges are
 /// only a superuser's to give.
 pub fn may_grant(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
+    let relation: &str = &super::routine_rights::kept_under(rows, relation);
     let acting = roles_of(rows, role);
     match standing_owner_of(rows, relation) {
         None => false,
@@ -2194,7 +2198,7 @@ mod r2r3_tests {
     #[test]
     fn r2r3_targets_parse_by_kind() {
         assert_eq!(target_of("SEQUENCE s1, public.s2"), Target::Sequences(vec!["s1".into(), "s2".into()]));
-        assert_eq!(target_of("FUNCTION f(integer), g"), Target::Routines { kind: "function", names: vec!["f".into(), "g".into()] });
+        assert_eq!(target_of("FUNCTION f(integer), g"), Target::Routines { kind: "function", names: vec!["f(integer)".into(), "g".into()] });
         assert_eq!(target_of("ALL SEQUENCES IN SCHEMA public"), Target::AllSequencesInSchema);
         assert!(matches!(parse_privilege_statement("REVOKE SELECT ON t FROM u CASCADE"), Some(Ok(PrivilegeStatement::Revoke { cascade: true, .. }))));
         assert!(matches!(

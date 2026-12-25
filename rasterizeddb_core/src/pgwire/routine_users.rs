@@ -61,15 +61,17 @@ pub(super) fn drop_with_users<'a>(database: &'a Arc<Database>, state: &'a mut Se
         {
             return Ok(Err(refusal));
         }
-        if let Err(e) = functions::remove(database, routine, tx).await {
+        let removed = match functions::remove(database, routine, tx).await {
+            Ok(()) if routine.several => functions::note_several(database, &routine.name, tx).await,
+            removed => removed,
+        };
+        if let Err(e) = removed {
             return failed(e);
         }
         // The owner and the grants are those of the name.
-        if of_the_name.iter().filter(|r| r.kind == routine.kind).count() == 1 {
-            let filter = format!("relation = {}", crate::auth::quote(&format!("@{}:{}", routine.kind.noun(), routine.name)));
-            if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, tx).await {
-                return failed(e);
-            }
+        let last = of_the_name.iter().filter(|r| r.kind == routine.kind).count() == 1;
+        if let Err(e) = crate::core::rql::routine_rights::forget(database, routine, last, tx).await {
+            return failed(e);
         }
         Ok(Ok(()))
     })
@@ -200,7 +202,12 @@ async fn find(database: &Arc<Database>, state: &SessionState, routine: &Routine,
     let runs = |t: &triggers::TriggerDef| t.function == routine.name && routine.arg_types.is_empty();
     let triggers = triggers.into_iter().filter(|t| runs(t) || calls(&t.when)).collect();
     let all = views::load_every(database, tx).await?;
-    let found: Vec<ViewDef> = all.iter().filter(|v| calls(&v.definition)).cloned().collect();
+    let mut found: Vec<ViewDef> = Vec::new();
+    for view in all.iter().filter(|v| calls(&v.definition)) {
+        if last || !routine.several || crate::core::rql::overloads::is_called(database, &view.definition, routine, tx).await {
+            found.push(view.clone());
+        }
+    }
     let mut readers: Vec<(String, String)> = Vec::new();
     let mut seen: Vec<&str> = found.iter().map(|v| v.name.as_str()).collect();
     let mut at = 0;

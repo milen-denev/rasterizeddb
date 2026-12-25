@@ -841,7 +841,7 @@ where
             .zip(&names)
             .map(|(from, to)| format!("__v.{} AS {}", views::quote_ident(from), views::quote_ident(to)))
             .collect();
-        format!("SELECT {} FROM ({}) AS __v", items.join(", "), query)
+        crate::core::rql::item_names::with_unnamed(format!("SELECT {} FROM ({}) AS __v", items.join(", "), query))
     } else {
         query.clone()
     };

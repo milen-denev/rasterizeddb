@@ -1564,7 +1564,11 @@ async fn run_each(
                 // As the function's type holds it: 3.7 of an `integer` one is 4.
                 let returns = vars.iter().find(|(name, _, _)| name == plpgsql_statements::RETURNS).map(|(_, ty, _)| ty.clone());
                 let returns = returns.filter(|ty| !ty.eq_ignore_ascii_case("void")).unwrap_or_default();
-                return Ok(Box::pin(trigger_records::fit(database, state, &returns, &from, value)).await?.map(|v| Some(Returned::Value(v))));
+                let fitted = Box::pin(trigger_records::fit(database, state, &returns, &from, value)).await?;
+                if fitted.is_err() {
+                    plpgsql_context::of_body(state, ctx, " while casting return value to function's return type");
+                }
+                return Ok(fitted.map(|v| Some(Returned::Value(v))));
             }
             PlStmt::Return(expr) => {
                 let returned = match expr.as_deref().map(|e| e.trim().to_ascii_uppercase()) {
@@ -1934,7 +1938,9 @@ async fn run_each(
                         Ok(found) => found,
                         Err(e) => {
                             let failure = failure_of(state, e, triggers::is_utility(first_word(text)));
-                            plpgsql_context::of_text(state, &failure.0, text);
+                            if !plpgsql_context::is_sql(ctx) {
+                                plpgsql_context::of_text(state, &failure.0, text);
+                            }
                             return Ok(Err(failure));
                         }
                     };
@@ -2658,7 +2664,7 @@ pub(super) async fn run_function(
     vars.push((plpgsql_statements::ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
     // The body from here on, its arguments the caller's: with the caller's
     // rights and policies, or a SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", routine.name)).await {
+    let before = match policy_paths::enter_definer(database, state, &crate::core::rql::routine_rights::key(routine)).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -3043,7 +3049,7 @@ async fn fire_one(
     // The body is a client's text, also when the write that fired it is the
     // engine's: with the rights and policies of who wrote the row, or a
     // SECURITY DEFINER function's owner's.
-    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", trigger.function)).await {
+    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}()", trigger.function)).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
@@ -6650,7 +6656,7 @@ where
                         return fail_statement(state, stream, code, &message).await;
                     }
                 };
-                if !crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@function:{}", routine.name)) {
+                if !crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &crate::core::rql::routine_rights::key(&routine)) {
                     return fail_statement(state, stream, "42501", &format!("permission denied for function {}", routine.name)).await;
                 }
             }

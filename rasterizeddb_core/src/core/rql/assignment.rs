@@ -448,6 +448,28 @@ pub(crate) fn known_types(database: &Database, query: &str) -> Option<Vec<Option
     Some(kinds.into_iter().map(|k| if let Typed::Known(oid) = k { Some(oid) } else { None }).collect())
 }
 
+/// The type of each result column of `query`, one as it is written, no value
+/// put in for a parameter: a string's and `NULL`'s, which nothing gives
+/// another, is `text`.
+pub(crate) fn written_types(database: &Database, query: &str) -> Option<Vec<Option<i64>>> {
+    // (The branches of a set operation settle on a type together.)
+    if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| crate::core::rql::join::find_keyword(query, k, 0).is_some()) {
+        return None;
+    }
+    let (items, sources) = select_items(query)?;
+    let of = |item: &&str| {
+        let item = item.trim();
+        if is_string(item) || item.eq_ignore_ascii_case("NULL") {
+            return Some(25);
+        }
+        if !item.is_empty() && item.bytes().all(|b| b.is_ascii_digit()) && item.parse::<i32>().is_ok() {
+            return Some(23);
+        }
+        declared_type(database, sources, item).filter(|oid| *oid != STRINGS_JOINED)
+    };
+    Some(items.iter().map(of).collect())
+}
+
 /// The items of one `SELECT`, without their aliases, and what follows its
 /// `FROM`; `None` for `DISTINCT ON`, a `*` item, or what is no SELECT.
 fn select_items(source: &str) -> Option<(Vec<&str>, Option<&str>)> {

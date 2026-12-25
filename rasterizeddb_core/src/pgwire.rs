@@ -339,6 +339,8 @@ mod m1_feature_tests;
 #[cfg(test)]
 mod n1_catalog_tests;
 #[cfg(test)]
+mod n1_function_tests;
+#[cfg(test)]
 mod r15_joinfile_tests;
 #[cfg(test)]
 mod older_peer_tests;
@@ -6869,6 +6871,8 @@ async fn describe_in_session(
         _ => None,
     };
     let query = bound.as_deref().unwrap_or(query);
+    let routines = temp_tables::with_temporary_routines(database, state, query);
+    let query = routines.as_deref().unwrap_or(query);
     // A temporary table is described under its real name, as it runs.
     let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
     let query = temp_rewritten.as_deref().unwrap_or(query);
@@ -12114,6 +12118,10 @@ where
         }
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     };
+    // Nor is one asked for, or an owner noted, of a permanent function of the
+    // name.
+    let routines = if prepared.is_none() { temp_tables::with_temporary_routines(database, state, stmt) } else { None };
+    let stmt = routines.as_deref().unwrap_or(stmt);
     // What the session's temporary views, and `pg_temp`, make of it: a
     // `CREATE TEMP VIEW` is the `CREATE VIEW` of its real name from here on.
     let as_given = stmt;
@@ -12181,6 +12189,9 @@ where
     // that name, and `DROP TABLE t` of a temporary `t` dropped the
     // partitions of the permanent one.
     let written = if is_meant { as_given } else { stmt };
+    if let Some(message) = temp_tables::mixed_reference(database, &state.temp_tables, stmt) {
+        return fail_statement(state, stream, "42P16", message).await;
+    }
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
     // A table's DDL under the name it is kept by (`stored_ddl`): the guards
@@ -20534,6 +20545,16 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if one_shard::is_refusal(message) {
         return "RDB02";
     }
+    // A sequence's options (`sequence_catalog`), its bounds among them.
+    if m.starts_with("increment must not be zero")
+        || m.starts_with("minvalue (")
+        || m.starts_with("maxvalue (")
+        || m.starts_with("start value (")
+        || m.starts_with("restart value (")
+        || m.starts_with("cache (")
+    {
+        return "22023";
+    }
     // Exclusion constraints (`rql::exclusion`).
     if has("violates exclusion constraint") || has("could not create exclusion constraint") {
         return "23P01";
@@ -21351,7 +21372,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "55000"
     } else if has("setval: value") && has("is out of bounds for sequence") {
         "22003"
-    } else if has("both default and identity specified") || has("both identity and generation expression") || has("drop identity instead") {
+    } else if has("both default and identity specified")
+        || has("multiple identity specifications")
+        || has("both identity and generation expression")
+        || has("conflicting null/not null declarations")
+        || has("conflicting or redundant options")
+        || has("drop identity instead")
+        || m.ends_with("is an identity column")
+    {
         // PostgreSQL's codes for an identity declaration it refuses.
         "42601"
     } else if has("identity column type must be") {

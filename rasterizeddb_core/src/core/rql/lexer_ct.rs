@@ -446,7 +446,9 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 };
             let col_def = col_def_owned.as_str();
-            let computed_too = identity.is_some() && crate::core::rql::generated::split_clause(col_def).1.is_some();
+            // (Either clause written after it is left in.)
+            let identity_again = identity.is_some() && crate::core::rql::sequence::split_identity_clause(col_def).is_ok_and(|(_, again)| again.is_some());
+            let generated_too = identity.is_some() && (generated_expression.is_some() || crate::core::rql::generated::split_clause(col_def).1.is_some());
 
             // The DEFAULT clause is taken out before the type and constraints
             // are read, so its expression cannot be mistaken for either.
@@ -508,6 +510,17 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             let serial = crate::core::rql::sequence::serial_type(&type_phrase);
             let constraints =
                 parse_constraints(&tokens[1 + tokens_used..], serial.is_some() || identity.is_some());
+            // `NULL` beside what makes the column NOT NULL. (Not that of a
+            // `DEFAULT`, taken out above, or of `ON DELETE SET NULL`.)
+            let written = &tokens[1 + tokens_used..];
+            let says_null = |i: usize| {
+                let after = i.checked_sub(1).map(|before| written[before].to_ascii_uppercase());
+                written[i].eq_ignore_ascii_case("NULL") && matches!(after.as_deref(), None | Some("NULL" | "KEY" | "UNIQUE"))
+            };
+            if !constraints.nullable && (0..written.len()).any(says_null) {
+                rejection.replace(format!("conflicting NULL/NOT NULL declarations for column \"{name}\" of table \"{table_name}\""));
+                return None;
+            }
             // `b INT UNIQUE NULLS NOT DISTINCT`: the flag on a column is a
             // plain UNIQUE, so this one is a key of the table over the one
             // column, under the name written or the one it would have had.
@@ -652,10 +665,11 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
 
             if identity.is_some() {
                 // PostgreSQL's checks, in its words.
-                let refusal = if computed_too {
-                    Some(format!(
-                        "both identity and generation expression specified for column \"{name}\" of table \"{table_name}\""
-                    ))
+                let of = format!("for column \"{name}\" of table \"{table_name}\"");
+                let refusal = if identity_again {
+                    Some(format!("multiple identity specifications {of}"))
+                } else if generated_too {
+                    Some(format!("both identity and generation expression specified {of}"))
                 } else if default_expression.is_some() {
                     Some(format!(
                         "both default and identity specified for column \"{name}\" of table \"{table_name}\""

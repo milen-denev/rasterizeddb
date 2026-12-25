@@ -32724,11 +32724,11 @@ async fn alter_table_action(
             // An identity column's default is its sequence; PostgreSQL
             // refuses to set or drop it (42601).
             if crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_some() {
-                return ddl_error(&format!(
-                    "column \"{}\" of relation \"{}\" is an identity column (use ALTER TABLE ... ALTER COLUMN \
-                     ... DROP IDENTITY instead)",
-                    name, plan.table_name
-                ));
+                let hint = match expression {
+                    None => " (HINT: Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.)",
+                    Some(_) => "",
+                };
+                return ddl_error(&format!("column \"{name}\" of relation \"{}\" is an identity column{hint}", plan.table_name));
             }
             let own = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)).map(|f| f.literal_type());
             let expression = expression.map(|e| {
@@ -32893,6 +32893,13 @@ async fn alter_table_action(
             // is usually the one the column already has — a statement that asks
             // for no change, and used to be refused as unsupported.
             if first == "TYPE" {
+                let of_identity = crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_some();
+                if of_identity
+                    && let Ok((to, _)) = crate::core::rql::lexer_alter::parse_column_type(&words[1..])
+                    && !crate::core::rql::sequence::identity_type_ok(&to)
+                {
+                    return ddl_error("identity column type must be smallint, integer, or bigint");
+                }
                 if let Err(e) = repeated::members_convert(database, &schema, &field, &detail, tx) {
                     return ddl_error(&e);
                 }

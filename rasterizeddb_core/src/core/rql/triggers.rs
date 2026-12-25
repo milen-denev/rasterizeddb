@@ -928,6 +928,22 @@ pub(crate) fn parse_to_run(body: &str) -> Result<PlBlock, Refusal> {
     read_body(body, true)
 }
 
+/// The line of a body on which the variable `name` is declared; `None` where
+/// it is not found, or several are.
+pub(crate) fn line_of_declaration(body: &str, name: &str) -> Option<usize> {
+    let plain = without_comments(body);
+    if line_ends(plain.as_bytes()) != line_ends(body.as_bytes()) {
+        return None;
+    }
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(&plain);
+    let starts = |i: usize| i > 0 && (toks[i - 1] == crate::core::rql::lock_set::Tok::Punct(';') || crate::core::rql::lock_set::is_kw(&toks[i - 1], "DECLARE"));
+    // (`x := 1` after a `;` is an assignment.)
+    let is_type = |i: usize| matches!(toks.get(i + 1), Some(crate::core::rql::lock_set::Tok::Word { .. }));
+    let mut found = (0..toks.len()).filter(|&i| starts(i) && is_type(i) && matches!(&toks[i], crate::core::rql::lock_set::Tok::Word { text, .. } if text.eq_ignore_ascii_case(name)));
+    let at = found.next()?;
+    found.next().is_none().then(|| line_ends(&plain.as_bytes()[..spans[at].start]) + 1)
+}
+
 fn line_ends(text: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', text).count()
 }

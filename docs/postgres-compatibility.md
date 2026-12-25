@@ -244,6 +244,8 @@ are `bigint` and `text`, so:
 - a session's temporary tables and views are listed by the catalogues and by
   `information_schema` to that session alone, in the schema `pg_temp_3`;
   `CREATE TABLE pg_temp.t` makes one too, and so does `CREATE VIEW pg_temp.v`.
+  `CREATE FUNCTION pg_temp.f()` makes a function that `pg_temp.f()` alone calls,
+  gone with the session's temporary tables; `pg_proc` does not list it.
   A sequence there is refused (0A000);
 - the results of a function made with `CREATE FUNCTION` are described as `bigint`
   and `text`, and one that returns `void` as `void`; an enum is `text`, below.

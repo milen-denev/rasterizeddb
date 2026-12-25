@@ -1645,12 +1645,18 @@ pub(crate) fn whole_rows_with_hidden(body: &str, database: &Database) -> Option<
 /// for, as text; and the most rows it may return. The first row of each
 /// value is that value's row. When it cannot be run, or returns more, the
 /// runs are made instead. Returns whether the batch filled the relation.
+///
+/// `keys` are the outer values of each run and `body_of` writes the item with
+/// them; `ready` is every row it has for them, where they are known already
+/// (`lateral::looked_up`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_keyed_relation(
     described: &str,
     temp: &str,
     labels: Option<&[String]>,
-    runs: &[(String, Vec<String>)],
+    keys: &[Vec<String>],
+    body_of: &(dyn Fn(usize) -> String + Sync),
+    ready: Option<KeyedRows>,
     batch: Option<(&str, usize)>,
     // An aggregate item as one grouped query for every outer value
     // (`lateral::grouped_body`): its own columns, then each outer column's
@@ -1693,13 +1699,17 @@ pub(crate) async fn build_keyed_relation(
     // are copied out.
     let mut nested_temps: Vec<String> = Vec::new();
     let filled = fill_keyed_relation(
-        runs, batch, grouped, key_count, width, &own, &mut names, described, temp, &subject, &mut nested_temps, database, tx,
+        keys, body_of, ready, batch, grouped, key_count, width, &own, &mut names, described, temp, &subject, &mut nested_temps, database, tx,
         temps,
     )
     .await;
     drop_temps(database, &nested_temps, tx).await;
     filled
 }
+
+/// The rows of a keyed relation, each with its keys after its own columns, and
+/// the scales of the item's columns.
+pub(crate) type KeyedRows = (Vec<crate::core::row::row::Row>, Option<Vec<u32>>);
 
 /// The rows of a keyed relation from its item's grouped query
 /// (`lateral::grouped_body`): a group's row keyed by its values, and every
@@ -1709,13 +1719,13 @@ pub(crate) async fn build_keyed_relation(
 async fn grouped_rows(
     body: &str,
     described: &str,
-    runs: &[(String, Vec<String>)],
+    runs: &[Vec<String>],
     key_count: usize,
     width: usize,
     nested_temps: &mut Vec<String>,
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
-) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
+) -> Result<KeyedRows, String> {
     let run = |text: String| async move { crate::core::rql::executor::run_query_rows_scaled(&text, database, tx).await };
     let nested = Box::pin(materialize_derived(body, database, tx)).await?;
     let text = match nested {
@@ -1774,7 +1784,7 @@ async fn grouped_rows(
             rows.push(row);
         }
     }
-    for (_, keys) in runs {
+    for keys in runs {
         let keys: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
         if seen.contains(&keys) {
             continue;
@@ -1796,7 +1806,9 @@ async fn grouped_rows(
 /// creates named in `nested_temps` for the caller to drop.
 #[allow(clippy::too_many_arguments)]
 async fn fill_keyed_relation(
-    runs: &[(String, Vec<String>)],
+    runs: &[Vec<String>],
+    body_of: &(dyn Fn(usize) -> String + Sync),
+    ready: Option<KeyedRows>,
     batch: Option<(&str, usize)>,
     grouped: Option<&str>,
     key_count: usize,
@@ -1813,13 +1825,18 @@ async fn fill_keyed_relation(
 ) -> Result<bool, String> {
     // With no run there are no keys to count; an empty relation still has
     // its key columns (`Column '__lat_k1' not found` otherwise).
-    let key_count = runs.first().map_or(key_count, |(_, keys)| keys.len());
+    let key_count = runs.first().map_or(key_count, Vec::len);
     let mut rows: Vec<crate::core::row::row::Row> = Vec::new();
     let mut scales: Option<Vec<u32>> = None;
     // Every outer value's rows at once, the first of each kept. Refused,
     // failed or past its cap, the item is run a value at a time below.
     let mut batched = false;
-    if let Some(body) = grouped {
+    if let Some((got, got_scales)) = ready.filter(|(got, _)| got.iter().all(|row| row.columns.len() == width + key_count)) {
+        rows = got;
+        scales = got_scales;
+        batched = true;
+    }
+    if let Some(body) = grouped.filter(|_| !batched) {
         match grouped_rows(body, described, runs, key_count, width, nested_temps, database, tx).await {
             Ok((got, got_scales)) => {
                 rows = got;
@@ -1828,15 +1845,6 @@ async fn fill_keyed_relation(
             }
             Err(e) => log::debug!("{subject}: asked as one grouped query it failed ({e}); run for each"),
         }
-    }
-    // Runs with no body: past `lateral::MAX_TUPLES`, which only the grouped
-    // query may answer.
-    if !batched && runs.iter().any(|(body, _)| body.is_empty()) {
-        return Err(format!(
-            "{subject} would run for {} distinct outer values, more than the {} this supports",
-            runs.len(),
-            crate::core::rql::lateral::MAX_TUPLES
-        ));
     }
     if let Some((body, cap)) = batch.filter(|_| key_count == 1 && !batched) {
         let nested = Box::pin(materialize_derived(body, database, tx)).await.ok().flatten();
@@ -1881,7 +1889,7 @@ async fn fill_keyed_relation(
     // The rows of every run are kept until the table is filled.
     let mut held = crate::core::large_memory::held_by(&rows)?;
     let mut held_bytes = 0u64;
-    for (body, keys) in runs.iter().filter(|_| !batched) {
+    for (at, keys) in runs.iter().enumerate().filter(|_| !batched) {
         // Asked before each run: one over a small table is too short to ask
         // for itself, and a grouped query or a batch that was stopped above
         // is not one to run a value at a time.
@@ -1889,8 +1897,9 @@ async fn fill_keyed_relation(
         // A `WITH` inside that read the outer row (a recursion over it): its
         // value is written in now, so it is built as any other one is. The
         // recursion was read as a table ("Table not found").
-        let with = hoist_nested_with(body);
-        let body = with.as_deref().unwrap_or(body);
+        let body = body_of(at);
+        let with = hoist_nested_with(&body);
+        let body = with.as_deref().unwrap_or(&body);
         let built = Box::pin(materialize(body, database, tx)).await?;
         let body: std::borrow::Cow<'_, str> = match built {
             Some(m) => {

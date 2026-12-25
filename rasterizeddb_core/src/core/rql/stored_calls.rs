@@ -144,7 +144,9 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         // its arguments by name.
         let mut full = false;
         for call in calls.iter().rev() {
-            if let Some(next) = functions::completed(&text, call, &routines[&call.name]).map_err(|(_, e)| e)? {
+            let meant = super::overloads::of_a_declaration(call, &routines[&call.name]).map_err(|(_, e)| e)?;
+            let found = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
+            if let Some(next) = functions::completed(&text, call, found).map_err(|(_, e)| e)? {
                 crate::core::stack_limit::fits_text(most, next.len()).map_err(|(_, e)| e)?;
                 text = next;
                 full = true;
@@ -158,7 +160,8 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         let names = super::call_scope::Text::new(&text);
         let mut written = text.len();
         for call in calls.iter().rev() {
-            let named = &routines[&call.name];
+            let meant = super::overloads::of_a_declaration(call, &routines[&call.name]).map_err(|(_, e)| e)?;
+            let named = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
             let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
             let Some(routine) = routine else { continue };
             let value = functions::stored_call_text(&names, call, routine).map_err(|(_, e)| e)?;
@@ -311,7 +314,8 @@ impl Functions {
             if !super::table_defaults::holds_a_query(&resolved) && !super::table_defaults::asks_the_session(&resolved) {
                 continue;
             }
-            let named = &routines[&call.name];
+            let meant = super::overloads::of_a_declaration(&call, &routines[&call.name]).map_err(|(_, e)| e)?;
+            let named = meant.as_ref().map_or(routines[&call.name].as_slice(), std::slice::from_ref);
             // With what it leaves out, each of its arguments in its place.
             let own = functions::Call { span: 0..written.len(), ..call.clone() };
             let full = functions::completed(written, &own, named).map_err(|(_, e)| e)?;
@@ -927,6 +931,9 @@ mod tests {
             language: "sql".to_string(),
             body: body.to_string(),
             around: Default::default(),
+            called: String::new(),
+            row: String::new(),
+            several: false,
             strict: false,
             volatility: 'v',
             types: StdArc::default(),

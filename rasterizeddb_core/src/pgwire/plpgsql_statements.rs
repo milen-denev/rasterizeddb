@@ -216,7 +216,10 @@ pub(super) async fn declare(
 ) -> io::Result<Result<(), Failure>> {
     let mut made = 0;
     let done = declare_each(database, state, ctx, declarations, rows, vars, &mut made).await?;
-    if done.is_err() {
+    if let Err((code, _)) = &done {
+        if let Some(declared) = declarations.get(made) {
+            super::plpgsql_context::of_declaration(state, ctx, declared, code, vars);
+        }
         undeclare(vars, &declarations[..made]);
     }
     Ok(done)
@@ -826,7 +829,7 @@ async fn procedure_body(
     }
     let oid = crate::core::rql::catalog_model::routine_oid(&routine.name, &routine.arg_types);
     vars.push((ROUTINE_OID.to_string(), "bigint".to_string(), Some(oid.to_string())));
-    let key = format!("@procedure:{}", routine.name);
+    let key = crate::core::rql::routine_rights::key(routine);
     let before = match policy_paths::enter_definer(database, state, &key).await {
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),

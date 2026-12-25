@@ -472,8 +472,8 @@ fn answer_of(function: &str, args: &str, session: &Session) -> Option<String> {
             "has_any_column_privilege" => {
                 p::allows(acl, &role, object, privilege) || !p::granted_columns(acl, &role, object, privilege).is_empty()
             }
-            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &format!("@function:{object}"), privilege),
-            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &format!("@function:{object}")),
+            "has_function_privilege" if with_grant => p::may_grant(acl, &role, &crate::core::rql::routine_rights::key_of("function", object), privilege),
+            "has_function_privilege" => privilege == "EXECUTE" && p::may_execute(acl, &role, &crate::core::rql::routine_rights::key_of("function", object)),
             // The database a session is in, by its ACL: CONNECT and
             // TEMPORARY are PUBLIC's until revoked, CREATE a grantee's.
             "has_database_privilege" if with_grant => {

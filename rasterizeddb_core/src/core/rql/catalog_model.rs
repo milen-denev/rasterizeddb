@@ -857,11 +857,11 @@ pub(crate) struct GrantRow {
 fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<GrantRow> {
     use crate::core::rql::privileges::{self, ROUTINE_PRIVILEGES, SEQUENCE_PRIVILEGES, TABLE_PRIVILEGES};
     let kind_of = |object: &str| -> Option<(&'static str, &'static [&'static str], String)> {
-        if let Some(name) = object.strip_prefix("@function:") {
-            return Some(("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
+        if object.starts_with("@function:") {
+            return crate::core::rql::routine_rights::listed(acl, object).map(|name| ("FUNCTION", ROUTINE_PRIVILEGES, name.to_string()));
         }
-        if let Some(name) = object.strip_prefix("@procedure:") {
-            return Some(("PROCEDURE", ROUTINE_PRIVILEGES, name.to_string()));
+        if object.starts_with("@procedure:") {
+            return crate::core::rql::routine_rights::listed(acl, object).map(|name| ("PROCEDURE", ROUTINE_PRIVILEGES, name.to_string()));
         }
         let rel = rels.iter().find(|r| r.name == object)?;
         Some(if rel.kind == "S" { ("SEQUENCE", SEQUENCE_PRIVILEGES, rel.name.clone()) } else { ("TABLE", TABLE_PRIVILEGES, rel.name.clone()) })
@@ -1175,7 +1175,9 @@ impl Model {
         let owner = user.and_then(|u| self.roles.iter().find(|r| r.name == u)).map_or(BOOTSTRAP_ROLE, |r| r.oid);
         for (name, real) in own {
             let Some(relation) = database.relation(real) else {
-                if let Some(def) = crate::core::rql::sequence_catalog::temporary_def(database, real) {
+                // (A column's own is listed with its table.)
+                let of_a_column = crate::core::rql::sequence_catalog::is_of_a_column(database.id, real);
+                if let Some(def) = crate::core::rql::sequence_catalog::temporary_def(database, real).filter(|_| !of_a_column) {
                     let oid = oid_of(real);
                     self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
                         name: def.name,
@@ -1218,6 +1220,11 @@ impl Model {
             let (bytes, tuples, index_bytes) = sizes.get(real).copied().unwrap_or((0, -1, 0));
             for (counter, column) in crate::core::rql::sequence_catalog::temporary_counters(database, real) {
                 let Some(shown) = crate::core::rql::temp_views::shown_name(&counter) else { continue };
+                // (A `CREATE TEMP SEQUENCE`'s that a default reads is no column's.)
+                let kept = crate::core::rql::sequence_catalog::temporary_def(database, &counter);
+                if kept.is_some() && !crate::core::rql::sequence_catalog::is_of_a_column(database.id, &counter) {
+                    continue;
+                }
                 let Some(of) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column)) else { continue };
                 let (data_type, max) = match of.type_oid {
                     21 => ("smallint", i16::MAX as i64),
@@ -1229,13 +1236,16 @@ impl Model {
                 self.sequences.push(crate::core::rql::catalog_views::SequenceRow {
                     name: counter.clone(),
                     data_type: data_type.to_string(),
-                    start: 1,
-                    min: 1,
-                    max,
-                    increment: 1,
-                    cycle: false,
-                    cache: 1,
-                    last: crate::core::rql::sequence::current(database.id, &counter).filter(|v| *v > 0),
+                    start: kept.as_ref().map_or(1, |def| def.start),
+                    min: kept.as_ref().map_or(1, |def| def.min),
+                    max: kept.as_ref().map_or(max, |def| def.max),
+                    increment: kept.as_ref().map_or(1, |def| def.increment),
+                    cycle: kept.as_ref().is_some_and(|def| def.cycle),
+                    cache: kept.as_ref().map_or(1, |def| def.cache),
+                    last: match &kept {
+                        Some(def) => def.is_called.then_some(def.last_value),
+                        None => crate::core::rql::sequence::current(database.id, &counter).filter(|v| *v > 0),
+                    },
                     table: Some(real.clone()),
                 });
                 self.temporaries.push(temporary_sequence(oid, shown, owner));

@@ -617,6 +617,7 @@ pub(super) async fn enter_definer(
             return Ok(Some(begin_definer(state)));
         }
         let name = key.rsplit(':').next().unwrap_or(key);
+        let name = name.split('(').next().unwrap_or(name);
         return Err(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
     };
     Ok(Some(become_role(database, state, owner).await))

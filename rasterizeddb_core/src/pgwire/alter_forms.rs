@@ -848,6 +848,23 @@ async fn identity_changed(
     if options.is_empty() {
         return Ok(None);
     }
+    // The counter is one of 64 bits, and the column may be narrower.
+    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
+    let of = match field.map(|f| f.literal_type()) {
+        Some(DbType::I16) => Some(("smallint", i64::from(i16::MIN), i64::from(i16::MAX))),
+        Some(DbType::I32) => Some(("integer", i64::from(i32::MIN), i64::from(i32::MAX))),
+        _ => None,
+    };
+    if let Some((ty, least, most)) = of {
+        for pair in options.windows(2) {
+            let bound = pair[0].to_ascii_uppercase();
+            if let ("MINVALUE" | "MAXVALUE", Ok(n)) = (bound.as_str(), pair[1].parse::<i64>())
+                && !(least..=most).contains(&n)
+            {
+                return Err(("22023", format!("{bound} ({n}) is out of range for sequence data type {ty}")));
+            }
+        }
+    }
     let kind = kind.map(|kind| format!("{head} ALTER COLUMN {quoted} SET {kind}"));
     Ok(Some(kind.into_iter().chain([format!("ALTER SEQUENCE {quoted_sequence} {}", options.join(" "))]).collect()))
 }
@@ -855,13 +872,20 @@ async fn identity_changed(
 /// The statement that gives the identity column's sequence `name` the options
 /// of the group `( … )`; `None` where they are what it has anyway, or name
 /// another sequence, which the engine refuses.
-fn counted_by(name: &str, group: &str) -> Result<Option<String>, Failure> {
+pub(super) fn counted_by(name: &str, group: &str) -> Result<Option<String>, Failure> {
     use crate::core::rql::sequence_catalog::{SequenceOptions, SequenceStatement, beyond_a_counter, parse_sequence_statement};
     let mut options = words(group.trim().trim_start_matches('(').trim_end_matches(')'));
     if let Some(at) = options.windows(2).position(|w| w[0].eq_ignore_ascii_case("SEQUENCE") && w[1].eq_ignore_ascii_case("NAME")) {
         if options.get(at + 2).map(|named| crate::core::rql::sequence::sequence_name_of(named)).as_deref() != Some(name) {
             return Ok(None);
         }
+        options.drain(at..at + 3);
+    }
+    // Its type is the column's, and so it is its column's own.
+    if options.iter().any(|w| w.eq_ignore_ascii_case("AS")) {
+        return Err(("42601", "conflicting or redundant options".to_string()));
+    }
+    if let Some(at) = options.windows(3).position(|w| w.join(" ").eq_ignore_ascii_case("OWNED BY NONE")) {
         options.drain(at..at + 3);
     }
     let sql = format!("ALTER SEQUENCE {} {}", quote_ident(name), options.join(" "));
