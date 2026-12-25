@@ -8107,7 +8107,7 @@ impl DirectEndpoint {
             session: crate::pgwire::SessionSlot::default(),
             notices: std::sync::atomic::AtomicBool::new(false),
             admission: tokio::sync::OnceCell::new(),
-        admitted: Default::default(),
+            admitted: Default::default(),
             activity: std::sync::OnceLock::new(),
             peer: None,
             mode: StdArc::default(),

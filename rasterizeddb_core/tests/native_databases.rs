@@ -541,29 +541,37 @@ async fn a_login_does_not_follow_a_name_to_another_database() {
         drop(idle);
         admin.simple_query("DROP DATABASE dev WITH (FORCE)").await.unwrap();
 
-        let idle = server.password("bob", "bobs-password", Some("kopa")).await.unwrap();
-        let held = StdArc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-        let login = PasswordAuthenticator::new("bob", "bobs-password").in_database("kopa").held(held.clone());
-        let tcp = server.tcp.clone();
-        let late = tokio::spawn(async move {
-            let mut client = rastcp::client::TcpClientBuilder::new(&tcp)
+        // Bare connections: `Client` would log in again, with a password
+        // that is also the new database's.
+        let bob = async |login: PasswordAuthenticator| {
+            let mut client = rastcp::client::TcpClientBuilder::new(&server.tcp)
                 .timeout(Duration::from_secs(30))
-                .authenticator(StdArc::new(login))
+                .authenticator(StdArc::new(login.in_database("kopa")))
                 .build()
                 .await
                 .unwrap();
             client.connect().await.expect("the password is that of the database it began with");
-            client.send(b"\x01SIMPLE;SELECT count(*) FROM v".to_vec()).await.unwrap()
-        });
-        held.0.notified().await;
-        admin.simple_query("DROP DATABASE kopa WITH (FORCE)").await.unwrap();
-        admin.simple_query("CREATE DATABASE kopa").await.unwrap();
-        make().await;
-        held.1.notify_one();
-        let late = simple_text(&late.await.unwrap());
-        assert!(late.contains("57P01"), "{late}");
-        let e = count(&idle, "v").await.expect_err("another database").to_string();
-        assert!(e.contains("57P01"), "{e}");
+            client
+        };
+        let read = || b"\x01SIMPLE;SELECT count(*) FROM v".to_vec();
+        let mut idle = bob(PasswordAuthenticator::new("bob", "bobs-password")).await;
+        let held = StdArc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let late = bob(PasswordAuthenticator::new("bob", "bobs-password").held(held.clone()));
+        let change = async {
+            held.0.notified().await;
+            admin.simple_query("DROP DATABASE kopa WITH (FORCE)").await.unwrap();
+            admin.simple_query("CREATE DATABASE kopa").await.unwrap();
+            make().await;
+            held.1.notify_one();
+        };
+        let (mut late, ()) = tokio::join!(late, change);
+        for old in [&mut idle, &mut late] {
+            let answer = simple_text(&old.send(read()).await.unwrap());
+            assert!(answer.contains("57P01"), "{answer}");
+        }
+        let mut new = bob(PasswordAuthenticator::new("bob", "bobs-password")).await;
+        let answer = simple_text(&new.send(read()).await.unwrap());
+        assert!(!answer.contains("57P01") && answer.contains("SELECT 1"), "{answer}");
     })
     .await;
 }

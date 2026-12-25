@@ -60,13 +60,16 @@ async fn a_dropped_customers_sessions_end_first() {
     assert!(e.contains("57P01"), "{e}");
     sleeping.await.unwrap().expect_err("its statement was ended");
     assert!(db.connect_with(login("acme")).await.is_err(), "it does not log in again");
-    // The name goes to another customer, whose data an old login does not see.
-    operator.query("CREATE TENANT acme OWNER acme_owner PASSWORD 'a-long-Password-1'").await.unwrap();
-    let next = db.connect_with(login("acme")).await.unwrap();
+    // The name goes to another customer, whose data an old login does not
+    // see. Their password is another: a client whose connection was closed
+    // logs in again by itself.
+    operator.query("CREATE TENANT acme OWNER acme_owner PASSWORD 'another-Password-2'").await.unwrap();
+    let theirs = Options { login: Login::password("acme_owner", "another-Password-2"), ..login("acme") };
+    let next = db.connect_with(theirs).await.unwrap();
     next.execute("CREATE TABLE theirs (id INT PRIMARY KEY)", &[]).await.unwrap();
     for old in [&unused, &idle] {
         let e = old.query("SELECT id FROM theirs", &[]).await.map(|_| ()).expect_err("a login to the database that was dropped").to_string();
-        assert!(e.contains("57P01"), "{e}");
+        assert!(e.contains("57P01") || e.contains("password authentication failed"), "{e}");
     }
 
     // Another customer, and the operator, go on.
