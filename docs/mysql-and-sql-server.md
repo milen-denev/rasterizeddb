@@ -80,6 +80,8 @@ switched to this one.
 | `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE … VALUES(c)`, `AS new` | `ON CONFLICT [(key)] DO NOTHING / DO UPDATE … excluded.c` |
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
+| `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `/*!80036 … */` | its text; a comment when its version is above the server's |
 | multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING` |
 | `other.t` in a write, where `other` is another database of the server | refused (1235): `USE` that database first |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |

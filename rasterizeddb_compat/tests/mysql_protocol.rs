@@ -2517,3 +2517,28 @@ async fn mysql_a_left_join_update_keeps_its_subqueries() {
         assert_eq!(x, values, "{sql}");
     }
 }
+
+/// A SET list is assigned from left to right: a column assigned before is
+/// read as it was assigned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_set_list_reads_what_it_assigned() {
+    use sqlx::Executor;
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE lw (id INT PRIMARY KEY, a INT, v INT)").await.unwrap();
+    c.execute("INSERT INTO lw VALUES (1, 0, 0), (2, 1, 0), (3, 1, 0)").await.unwrap();
+    for (sql, values) in [
+        ("UPDATE lw SET a = a + 1, v = a WHERE id = 2", [0, 2, 0]),
+        ("UPDATE lw SET a = 2.6, v = a * 10 WHERE id = 3", [0, 2, 30]),
+        ("UPDATE lw SET v = a, a = 7 WHERE id = 3", [0, 2, 3]),
+        ("UPDATE lw SET v = 5 WHERE id = 1 /*!99999 OR 1 = 1 */", [5, 2, 3]),
+    ] {
+        assert_eq!(c.execute(sql).await.unwrap().rows_affected(), 1, "{sql}");
+        let v: Vec<i32> = sqlx::query_scalar("SELECT v FROM lw ORDER BY id").fetch_all(&mut c).await.unwrap();
+        assert_eq!(v, values, "{sql}");
+    }
+    let done = sqlx::query("UPDATE lw SET a = ?, v = a + 1 WHERE id = ?").bind(40).bind(1).execute(&mut c).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let v: i32 = sqlx::query_scalar("SELECT v FROM lw WHERE id = 1").fetch_one(&mut c).await.unwrap();
+    assert_eq!(v, 41);
+}
