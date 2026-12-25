@@ -1465,8 +1465,13 @@ fn asked_row(relation: &str, by: &str) -> AclRow {
 
 /// `REVOKE revoked ON relation FROM PUBLIC` of a relation that is
 /// [`open_to_all`]: PUBLIC keeps the rest of what every role could do, as
-/// grants, and the relation is asked about from now on.
+/// grants, and the relation is asked about from now on. One without an owner
+/// (what an import of an earlier release made) becomes `by`'s, a superuser's:
+/// no grant on a relation counts without an owner ([`allows`]).
 pub async fn close_to_public(database: &Arc<Database>, relation: &str, revoked: &[String], by: &str, tx: Option<TxId>) -> Result<(), String> {
+    if owner_of(&load_shared(database, tx).await?, relation).is_none() {
+        put(database, &AclRow { grantee: by.to_string(), privilege: "OWNER".to_string(), ..asked_row(relation, by) }, tx).await?;
+    }
     for privilege in OPEN.iter().filter(|p| !revoked.iter().any(|r| r == *p)) {
         put(database, &AclRow { privilege: privilege.to_string(), ..asked_row(relation, by) }, tx).await?;
     }
@@ -2064,6 +2069,8 @@ mod legacy_owner_tests {
         assert!(!open_to_all(&rows, "__history"));
         assert!(rows.iter().any(|r| r.relation == "__history" && r.privilege == "SELECT" && r.grantee == "public"));
         assert!(!rows.iter().any(|r| r.relation == "__history" && r.privilege == "INSERT"));
+        assert_eq!(owner_of(&rows, "__history"), Some("boss"));
+        assert!(allows(&rows, "app", "__history", "SELECT") && !allows(&rows, "app", "__history", "INSERT"));
         // One this release made has the marker, and gets an owner as any.
         run(&db, "CREATE TABLE __made (a INT)").await;
         delete_where(&db, "relation = '__made'", None).await.unwrap();
