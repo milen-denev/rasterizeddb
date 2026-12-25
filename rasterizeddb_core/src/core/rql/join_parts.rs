@@ -134,6 +134,12 @@ impl<'a> Given<'a> {
         self.answer
     }
 
+    /// Whether the answer ends at `error`, met after rows of it: they are
+    /// given first.
+    fn ends_at(&self, error: &str) -> bool {
+        self.own && (self.sent || self.answer.len() > 1) && late_error::keep(error)
+    }
+
     /// Adds the rows of `combined`; `false` when no more are wanted. `large`:
     /// they are worked out off the runtime's worker (`cancel::computing`).
     pub(crate) async fn add(&mut self, plan: &JoinPlan, combined: &Joined<'_>, large: bool) -> Result<bool, String> {
@@ -144,7 +150,7 @@ impl<'a> Given<'a> {
             let (answer, room) = (&mut self.answer, &mut self.room);
             let more = match computing(large, || pieces.fill(combined, answer, size, room)) {
                 Ok(more) => more,
-                Err(e) if self.own && (self.sent || self.answer.len() > 1) && late_error::keep(&e) => return Ok(false),
+                Err(e) if self.ends_at(&e) => return Ok(false),
                 Err(e) => return Err(e),
             };
             if let Some(stream) = self.to
@@ -296,7 +302,12 @@ impl<'a> Parts<'a> {
         let wanted = {
             let (plan, sets) = (self.plan, &self.sets);
             let large = is_long(sets);
-            let combined = computing(large, || combine(plan, sets))?;
+            let combined = match computing(large, || combine(plan, sets)) {
+                Ok(combined) => combined,
+                // (A condition over the joined rows: those of the parts before.)
+                Err(e) if self.given.ends_at(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            };
             self.given.add(plan, &combined, large).await?
         };
         // Its memory is the next one's.
@@ -459,6 +470,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error of a later part comes after the rows of those before it, for
+    /// who takes them in parts; with no row before it, it is the answer.
+    #[tokio::test]
+    async fn an_error_after_rows_ends_them() {
+        let ends = |own: bool, rows: &'static [u8], error: &'static str| async move {
+            let mut given = Given::new(own, None);
+            given.answer.extend_from_slice(rows);
+            late_error::watching(async { given.ends_at(error) }).await
+        };
+        assert_eq!(ends(true, &[1], "division by zero").await, (true, Some("division by zero".to_string())));
+        assert_eq!(ends(true, &[], "division by zero").await, (false, None));
+        assert_eq!(ends(false, &[1], "division by zero").await, (false, None));
+        assert_eq!(ends(true, &[1], "57014: canceling statement due to user request").await, (false, None));
+    }
 
     #[test]
     fn a_part_is_as_large_as_the_others_and_fits_the_budget() {

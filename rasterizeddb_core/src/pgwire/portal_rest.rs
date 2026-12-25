@@ -98,8 +98,8 @@ where
     let mut out: Vec<u8> = Vec::new();
     let full = |rows: i32| max_rows > 0 && rows == max_rows;
     let page = loop {
-        let row = match result.held.next_tag() {
-            Ok(Some(tag)) => tag == b'D',
+        let (row, end) = match result.held.next_tag() {
+            Ok(Some(tag)) => (tag == b'D', tag == b'C'),
             Ok(None) => break Page::Ended,
             Err(message) => break Page::Failed(message),
         };
@@ -107,6 +107,8 @@ where
             break Page::Suspended;
         }
         match result.held.next() {
+            // The error is the end, though something was said after this one.
+            Ok(_) if end && result.failure.is_some() => {}
             Ok(message) => out.extend_from_slice(message.unwrap_or(&[])),
             Err(message) => break Page::Failed(message),
         }
@@ -347,5 +349,12 @@ mod tests {
         assert_eq!(sent.last(), Some(&4), "no CommandComplete");
         assert!(matches!(send_page(&mut sent, &mut result, 2).await.unwrap(), Page::Ended));
         assert!(result.failure.is_some());
+        // Nor with a message after it.
+        let mut capture = Capture::new(&db, &mut nobody, false);
+        capture.write_all(&[all, message(b'N', b"n")].concat()).await.unwrap();
+        let mut result = capture.finish(Some(("22012", "division by zero".to_string()))).unwrap();
+        sent.clear();
+        assert!(matches!(send_page(&mut sent, &mut result, 0).await.unwrap(), Page::Ended));
+        assert_eq!(sent, [message(b'D', b"1"), message(b'D', b"2"), message(b'N', b"n")].concat());
     }
 }
