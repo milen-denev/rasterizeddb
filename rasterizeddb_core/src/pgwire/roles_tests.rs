@@ -727,6 +727,66 @@ async fn a_role_has_a_settling_table_of_its_own() {
     }
 }
 
+/// The settling job moves rows to the settled side alone: a table another
+/// role made under its name, once it was dropped, is given none, and is not
+/// dropped with the settling table. A side whose table was given to another
+/// role is the side still.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_under_the_settled_sides_name_is_given_no_rows() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker, other").await;
+    // Dropped by itself and in a block; the other role reads the open side,
+    // and so may make the view of both as well.
+    for (name, drop) in [("ca", &["DROP TABLE ca_settled CASCADE"][..]), ("cb", &["BEGIN", "DROP TABLE cb_settled CASCADE", "COMMIT"][..])] {
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("CREATE SETTLING TABLE {name} (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name} VALUES (1, true), (2, false)")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {name} TO other")).await;
+        for sql in drop {
+            ok(&db, &mut s, sql).await;
+        }
+        ok(&db, &mut s, &format!("SETTLE TABLE {name}")).await;
+        act_as(&mut s, Some("other"));
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_settled (id INT, done BOOLEAN)")).await;
+        ok(&db, &mut s, &format!("GRANT INSERT ON {name}_settled TO maker")).await;
+        ok(&db, &mut s, &format!("CREATE VIEW {name}_all AS SELECT id FROM {name} UNION ALL SELECT id FROM {name}_settled")).await;
+        act_as(&mut s, Some("maker"));
+        let e = refused(&db, &mut s, &format!("SETTLE TABLE {name}")).await;
+        assert!(e.contains("42501"), "{e}");
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}")).await, 2, "no row went");
+        act_as(&mut s, Some("other"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_settled")).await, 0);
+        ok(&db, &mut s, &format!("DROP VIEW {name}_all")).await;
+        act_as(&mut s, Some("maker"));
+        ok(&db, &mut s, &format!("DROP SETTLING TABLE {name}")).await;
+        act_as(&mut s, Some("other"));
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {name}_settled")).await, 0, "another's table stays");
+    }
+    // Made again by its owner, it is the side again.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE cc (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO cc VALUES (1, true)").await;
+    ok(&db, &mut s, "DROP TABLE cc_settled CASCADE").await;
+    ok(&db, &mut s, "CREATE TABLE cc_settled (id INT, done BOOLEAN)").await;
+    ok(&db, &mut s, "SETTLE TABLE cc").await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM cc_settled").await, 1);
+    // Given to another role, with the settled side left to its maker.
+    ok(&db, &mut s, "CREATE SETTLING TABLE cd (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE cd OWNER TO other").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "INSERT INTO cd VALUES (1, true)").await;
+    ok(&db, &mut s, "SETTLE TABLE cd").await;
+    act_as(&mut s, Some("maker"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM cd_settled").await, 1);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "DROP SETTLING TABLE cd").await;
+    refused(&db, &mut s, "SELECT * FROM cd_settled").await;
+}
+
 /// A settling table dropped in a block is one no longer: the next table of
 /// its name, another role's, has none of its rows moved.
 #[cfg(feature = "columnar")]
