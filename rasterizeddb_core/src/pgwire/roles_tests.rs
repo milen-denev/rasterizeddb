@@ -2395,6 +2395,27 @@ async fn a_declaration_reads_with_the_rights_of_its_role() {
     ok(&db, &mut s, "CREATE TABLE lent (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given)").await;
     ok(&db, &mut s, "INSERT INTO lent (id) VALUES (1)").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT a FROM lent").await.as_deref(), Some("c"));
+    for (table, sql) in [
+        ("lent_temp", "CREATE TEMP TABLE lent_temp (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given)"),
+        ("given_temp", "CREATE TEMP TABLE given_temp (id INT PRIMARY KEY, b given)"),
+        ("lent_like", "CREATE TABLE lent_like (LIKE base, b given)"),
+        ("lent", "ALTER TABLE lent ADD COLUMN d given"),
+        ("lent", "ALTER TABLE lent ALTER COLUMN b SET DEFAULT lent_f()"),
+    ] {
+        ok(&db, &mut s, sql).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} (id) VALUES (7)")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT b FROM {table} WHERE id = 7")).await.as_deref(), Some("c"), "{sql}");
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id = 7")).await;
+    }
+    // Neither lends the table to what the role writes itself.
+    for sql in [
+        "CREATE TABLE no1 (id INT PRIMARY KEY, a TEXT DEFAULT lent_f(), b given, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1))",
+        "CREATE TEMP TABLE no2 (id INT PRIMARY KEY, b given, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1))",
+        "CREATE TABLE no3 (LIKE lent, c TEXT DEFAULT (SELECT v FROM closed_t WHERE id = 1), e given)",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
     // A superuser's own declarations are as they were.
     act_as(&mut s, None);
     ok(&db, &mut s, "CREATE TABLE sup (id INT PRIMARY KEY, a TEXT DEFAULT closed_f())").await;

@@ -13236,6 +13236,16 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
+    // A table made below by a statement of its own is asked about again by
+    // that one: with the domains' queries in it, as if the role had written
+    // them. It is given the domains by name then.
+    let untyped = stmt;
+    let by_name = !state.principal.may_administer()
+        && with_types.as_deref().is_some_and(|typed| {
+            use crate::core::rql::lock_set::{declared_queries, is_declaration};
+            let (own, source) = if is_declaration(untyped) { declared_queries(untyped) } else { (Vec::new(), true) };
+            !source && declared_queries(typed).0.len() > own.len()
+        });
     let stmt = with_types.as_deref().unwrap_or(stmt);
     // `obj_description` / `col_description` from the stored comments.
     let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
@@ -13263,7 +13273,7 @@ where
         let source = |name: &str| {
             temps.iter().find(|t| !resolved && t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone())
         };
-        crate::core::rql::create_like::expand(database, stmt, &source)
+        crate::core::rql::create_like::expand(database, if by_name { untyped } else { stmt }, &source)
     };
     // It reads them: PostgreSQL asks SELECT of who copies a table's columns.
     if like.is_some()
@@ -13296,7 +13306,7 @@ where
         }
         None => {}
     }
-    if temp_tables::handle_create(database, state, stream, stmt).await? {
+    if temp_tables::handle_create(database, state, stream, if by_name { untyped } else { stmt }).await? {
         return Ok(());
     }
     if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "DISCARD") {
