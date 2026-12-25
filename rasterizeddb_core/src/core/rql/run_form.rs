@@ -161,11 +161,16 @@ fn as_run(database: &Database, routine: &Routine, returned: Option<String>) -> R
 /// The PL/pgSQL body that runs `routine`, an SQL function of one query with a
 /// `WITH`, where an argument of its call reads a column: put into the
 /// statement, its items would read a row they cannot see. `None` for any
-/// other, and for one with no `WITH RECURSIVE` where the call is not `inside`
-/// a query of the statement's: a `LATERAL` item reads that.
+/// other, for one whose items read no parameter, and for one with no `WITH
+/// RECURSIVE` where the call is not `inside` a query of the statement's: a
+/// `LATERAL` item reads that.
 pub(super) fn of_a_with(database: &Database, routine: &Routine, inside: bool) -> Result<Option<Routine>, Refusal> {
     let body = after_leading_comments(&routine.body).trim_start();
     if routine.language != "sql" || !starts_with_keyword(body, "WITH") || !is_one_query(body) {
+        return Ok(None);
+    }
+    let items = &body[..crate::core::rql::join::find_keyword(body, "SELECT", 0).unwrap_or(body.len())];
+    if functions::substitute(items, routine, &vec!["NULL".to_string(); routine.arg_types.len()])? == items {
         return Ok(None);
     }
     let recursive = starts_with_keyword(body["WITH".len()..].trim_start(), "RECURSIVE");

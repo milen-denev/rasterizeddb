@@ -213,6 +213,9 @@ async fn a_function_of_a_with_is_called_for_each_row() {
         ("create function sub7() returns table(p int, q int) language sql stable as $$ with w(x) as (values (1)) (select x a, 2 b from w) union select 3, 4 $$", &[]),
         ("select p from sub7() order by 1", &["1", "3"]),
         ("select e.id, s.q from e, sub7() s where e.id = s.p order by 1", &["1,2", "3,4"]),
+        // One whose items read no parameter is put in.
+        ("create function sub8(r int) returns bigint language sql stable as $$ with recursive w(n) as (select 1 union all select n + 1 from w where n < 3) select count(*) from w where n > r $$", &[]),
+        ("select id, sub8(id) from e order by 1", &["1,2", "2,1", "3,0", "4,0"]),
         ("create view vs as select e.id, (select count(*) from sub1(e.id)) as n from e", &[]),
         ("select * from vs order by 1", &["1,4", "2,3", "3,1", "4,1"]),
         ("create function cnt1(r int) returns bigint language sql stable as $$ with recursive q as (select e.id from e where e.id=r union all select e.id from e join q on e.boss=q.id) select count(*) from q $$", &[]),
