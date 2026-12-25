@@ -2205,15 +2205,8 @@ async fn drop_role_privileges(
         return Ok(());
     }
     for n in &names {
-        let [tables, sequences, functions] = privileges::default_relations(n);
-        let filter = format!(
-            "grantee = {q} OR relation = {member} OR relation = {tables} OR relation = {sequences} OR relation = {functions}",
-            q = quote(n),
-            member = quote(&format!("@role:{n}")),
-            tables = quote(&tables),
-            sequences = quote(&sequences),
-            functions = quote(&functions),
-        );
+        let defaults: String = privileges::default_relations(n).iter().map(|d| format!(" OR relation = {}", quote(d))).collect();
+        let filter = format!("grantee = {} OR relation = {}{defaults}", quote(n), quote(&format!("@role:{n}")));
         privileges::delete_where(database, &filter, tx).await?;
     }
     Ok(())

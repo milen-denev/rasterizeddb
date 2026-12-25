@@ -939,13 +939,15 @@ fn column_grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel], gra
 }
 
 /// Each role's default privileges per kind (`@default:role[:kind]`), as
-/// aclitems, PUBLIC's EXECUTE taken away where a marker says so.
-fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<(i64, &'static str, Vec<String>)> {
+/// aclitems, PUBLIC's EXECUTE taken away where a marker says so; and those
+/// given `IN SCHEMA`, with what they add alone.
+fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<DefaultAcl> {
     use crate::core::rql::privileges::{DefaultKind, NOEXECUTE};
     let mut out = Vec::new();
     for role in roles {
-        for (kind, letter) in [(DefaultKind::Tables, "r"), (DefaultKind::Sequences, "S"), (DefaultKind::Functions, "f")] {
-            let key = kind.relation(&role.name);
+        let kinds = [(DefaultKind::Tables, "r"), (DefaultKind::Sequences, "S"), (DefaultKind::Functions, "f")];
+        for (kind, letter, in_schema) in [false, true].into_iter().flat_map(|of| kinds.map(|(kind, letter)| (kind, letter, of))) {
+            let key = if in_schema { kind.relation_in_schema(&role.name) } else { kind.relation(&role.name) };
             let rows: Vec<&crate::core::rql::privileges::AclRow> = acl.iter().filter(|a| a.relation == key).collect();
             if rows.is_empty() {
                 continue;
@@ -963,7 +965,7 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
             }
             // PostgreSQL lists what an object gets in all, the owner's own
             // among it: a dump writes what is missing here as a REVOKE.
-            if kind == DefaultKind::Functions && !rows.iter().any(|r| r.privilege == NOEXECUTE) {
+            if !in_schema && kind == DefaultKind::Functions && !rows.iter().any(|r| r.privilege == NOEXECUTE) {
                 items.push(format!("=X/{}", acl_name(&role.name)));
             }
             let own = match kind {
@@ -971,16 +973,24 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
                 DefaultKind::Sequences => "rwU",
                 _ => "arwdDxtm",
             };
-            items.push(format!("{0}={own}/{0}", acl_name(&role.name)));
+            if !in_schema {
+                items.push(format!("{0}={own}/{0}", acl_name(&role.name)));
+            }
             for (grantee, letters) in by_grantee {
                 let grantee = if grantee == "public" { String::new() } else { acl_name(grantee) };
                 items.push(format!("{grantee}={letters}/{}", acl_name(&role.name)));
             }
-            out.push((role.oid, letter, items));
+            if !items.is_empty() {
+                out.push((role.oid, if in_schema { NS_PUBLIC } else { 0 }, letter, items));
+            }
         }
     }
     out
 }
+
+/// A row of `pg_default_acl`: the role, the schema (0 for every), the kind of
+/// object and the items.
+type DefaultAcl = (i64, i64, &'static str, Vec<String>);
 
 /// Where `pg_auth_members` row oids start: above the fixed catalogue oids,
 /// below the hashed oids of user objects' usual range.
@@ -1042,7 +1052,7 @@ pub(crate) struct Model {
     pub policies: Vec<crate::core::rql::policies::Policy>,
     /// Default privileges, as `pg_default_acl` lists them: (owner oid,
     /// object type letter, aclitems).
-    pub default_acls: Vec<(i64, &'static str, Vec<String>)>,
+    pub default_acls: Vec<DefaultAcl>,
     pub procs: Vec<ProcRow>,
     /// The enum types and the domains.
     pub types: UserTypes,
@@ -1401,12 +1411,12 @@ impl Model {
         tables.iter().filter(since).flat_map(|name| names_of_table(name)).collect()
     }
 
-    /// Each default ACL's oid, role, kind of object and items.
-    pub fn default_acl_rows(&self) -> impl Iterator<Item = (i64, i64, &'static str, &[String])> + '_ {
+    /// Each default ACL's oid, role, schema, kind of object and items.
+    pub fn default_acl_rows(&self) -> impl Iterator<Item = (i64, i64, i64, &'static str, &[String])> + '_ {
         self.default_acls
             .iter()
             .enumerate()
-            .map(|(i, (role, kind, items))| (DEFAULT_ACL_OID_BASE + i as i64, *role, *kind, items.as_slice()))
+            .map(|(i, (role, schema, kind, items))| (DEFAULT_ACL_OID_BASE + i as i64, *role, *schema, *kind, items.as_slice()))
     }
 
     pub fn role_name(&self, oid: i64) -> Option<String> {
@@ -4709,7 +4719,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             .collect(),
         "pg_default_acl" => model
             .default_acl_rows()
-            .map(|(oid, role, kind, items)| vec![V::I(oid), V::I(role), V::I(0), t(kind), V::TA(items.to_vec())])
+            .map(|(oid, role, schema, kind, items)| vec![V::I(oid), V::I(role), V::I(schema), t(kind), V::TA(items.to_vec())])
             .collect(),
         "pg_auth_members" => model
             .memberships

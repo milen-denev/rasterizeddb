@@ -319,3 +319,36 @@ async fn a_constraint_keeps_its_comment() {
     ])
     .await;
 }
+
+/// `ALTER DEFAULT PRIVILEGES … IN SCHEMA` adds to the role's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_privilege_of_a_schema_is_kept_apart() {
+    agree(&[
+        ("create role o1_da", &[]),
+        ("create role o1_db", &[]),
+        ("alter default privileges in schema public grant select on tables to o1_da", &[]),
+        ("alter default privileges grant select, insert on tables to o1_db", &[]),
+        ("alter default privileges in schema public grant execute on functions to o1_da", &[]),
+        ("alter default privileges in schema public revoke execute on functions from public", &[]),
+        ("create function dpg() returns int language sql as 'select 1'", &[]),
+        ("select has_function_privilege('o1_db', 'dpg()', 'execute')", &["t"]),
+        ("alter default privileges revoke execute on functions from public", &[]),
+        ("alter default privileges in schema public, public revoke select on tables from o1_db", &[]),
+        ("select defaclnamespace <> 0, defaclobjtype, array_to_string(defaclacl, ',') like '%o1_da=%', array_to_string(defaclacl, ',') like '%o1_db=%', cardinality(defaclacl) from pg_default_acl order by 1, 2", &["f,f,f,f,1", "f,r,f,t,2", "t,f,t,f,1", "t,r,t,f,1"]),
+        ("create table dp1(a int)", &[]),
+        ("select has_table_privilege('o1_da', 'dp1', 'select'), has_table_privilege('o1_db', 'dp1', 'select'), has_table_privilege('o1_db', 'dp1', 'insert')", &["t,t,t"]),
+        ("create function dpf() returns int language sql as 'select 1'", &[]),
+        ("select has_function_privilege('o1_da', 'dpf()', 'execute'), has_function_privilege('o1_db', 'dpf()', 'execute')", &["t,f"]),
+        ("alter default privileges in schema public grant execute on functions to public", &[]),
+        ("create function dph() returns int language sql as 'select 1'", &[]),
+        ("select has_function_privilege('o1_db', 'dph()', 'execute')", &["t"]),
+        ("alter default privileges in schema public grant usage on schemas to o1_da", &["!0LP01"]),
+        ("drop table dp1", &[]),
+        ("drop owned by o1_da, o1_db", &[]),
+        ("select count(*) from pg_default_acl where array_to_string(defaclacl, ',') like '%o1_d%'", &["0"]),
+        ("drop role o1_da, o1_db", &[]),
+        ("alter default privileges grant execute on functions to public", &[]),
+        ("alter default privileges in schema public revoke execute on functions from public", &[]),
+    ])
+    .await;
+}

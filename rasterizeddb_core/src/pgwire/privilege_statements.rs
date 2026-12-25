@@ -810,7 +810,7 @@ where
                 }
                 Ok("REVOKE ROLE")
             }
-            PrivilegeStatement::DefaultPrivileges { for_role, grant, privileges: privs, grantees, kind, grant_option } => {
+            PrivilegeStatement::DefaultPrivileges { for_role, in_schema, grant, privileges: privs, grantees, kind, grant_option } => {
                 let role = for_role.unwrap_or_else(|| me.clone());
                 if !admin && role != me {
                     return Err(fail("42501", "permission denied to change default privileges".to_string()));
@@ -818,15 +818,16 @@ where
                 if kind == privileges::DefaultKind::Other {
                     return Ok("ALTER DEFAULT PRIVILEGES");
                 }
-                let relation = kind.relation(&role);
+                let relation = if in_schema { kind.relation_in_schema(&role) } else { kind.relation(&role) };
                 for grantee in grantees.iter().chain(std::iter::once(&role)) {
                     must_be_role(database, &rows, &me, grantee, tx).await?;
                 }
                 for grantee in &grantees {
                     for p in &privs {
                         // PUBLIC's EXECUTE: the default is to have it, so
-                        // a REVOKE is a marker the creation copies.
-                        if p == "EXECUTE" && grantee == "public" {
+                        // a REVOKE is a marker the creation copies. (One in a
+                        // schema takes back what was granted there.)
+                        if p == "EXECUTE" && grantee == "public" && !in_schema {
                             if grant_option {
                                 if grant {
                                     return Err(fail("0LP01", "grant options can only be granted to roles".to_string()));
@@ -2401,8 +2402,8 @@ pub(super) async fn own_new(database: &Arc<Database>, state: &SessionState, kind
     // A function or procedure takes its creator's default privileges for
     // functions (R2), PUBLIC's EXECUTE marker among them.
     if kind == "function" || kind == "procedure" {
-        let defaults = privileges::DefaultKind::Functions.relation(me);
-        for d in privileges::load_shared(database, tx).await?.iter().filter(|r| r.relation == defaults) {
+        let rows = privileges::load_shared(database, tx).await?;
+        for d in privileges::DefaultKind::Functions.given_by(me, &rows) {
             let row = AclRow { relation: relation.clone(), grantor: me.clone(), ..d.clone() };
             privileges::put(database, &row, tx).await?;
         }
@@ -2919,15 +2920,12 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
         .await
         .is_ok_and(|s| !s.is_empty());
     let kind = if is_sequence { privileges::DefaultKind::Sequences } else { privileges::DefaultKind::Tables };
-    let relation = kind.relation(&me);
-    let defaults: Vec<AclRow> = privileges::load(database, tx)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.relation == relation)
-        .collect();
+    let rows = privileges::load(database, tx).await.unwrap_or_default();
+    // (An option given by one of the two is not taken by the other.)
+    let mut defaults = kind.given_by(&me, &rows);
+    defaults.sort_by_key(|d| d.grantable);
     for d in defaults {
-        let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: d.grantable };
+        let row = AclRow { relation: name.to_string(), grantor: me.clone(), ..d.clone() };
         let _ = privileges::put(database, &row, tx).await;
     }
 }
