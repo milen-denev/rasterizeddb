@@ -54,7 +54,7 @@ pub(crate) struct Listed {
 
 /// The session's prepared statements: `PREPARE`'s and the protocol's, but for
 /// its unnamed one.
-pub(super) async fn listed(database: &std::sync::Arc<super::Database>, state: &super::SessionState) -> Vec<Listed> {
+pub(super) async fn listed(database: &rclite::Arc<super::Database>, state: &super::SessionState) -> Vec<Listed> {
     use crate::core::rql::catalog_model::{regtype_name, type_oid_by_name};
     // (PostgreSQL makes a plan for the values five times first, and none for
     // a statement without any.)
