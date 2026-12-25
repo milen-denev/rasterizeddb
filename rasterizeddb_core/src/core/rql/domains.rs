@@ -1101,11 +1101,11 @@ mod tests {
 
     #[test]
     fn a_domain_named_like_an_engines_type_is_the_one_in_public() {
-        let defs = [parse_definition("text", "int CHECK (VALUE > 0)").unwrap(), parse_definition("citext", "text").unwrap()];
+        let defs = [parse_definition("text", "int CHECK (VALUE > 0)").unwrap(), parse_definition("citext", "text").unwrap(), parse_definition("money", "numeric(12,2) CHECK (VALUE >= 0)").unwrap()];
         for sql in ["SELECT 'a'::text", "SELECT CAST('a' AS \"text\")", "SELECT 'a'::pg_catalog.text", "CREATE TABLE t (a text)"] {
             assert_eq!(rewrite_with(sql, &defs).unwrap(), None, "{sql}");
         }
-        for sql in ["SELECT 1::public.text", "SELECT 'a'::citext", "CREATE TABLE t (a public.text)"] {
+        for sql in ["SELECT 1::public.text", "SELECT 'a'::citext", "SELECT 5::money", "CREATE TABLE t (a money)", "CREATE TABLE t (a public.text)"] {
             assert!(rewrite_with(sql, &defs).unwrap().is_some(), "{sql}");
         }
     }

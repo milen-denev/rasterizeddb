@@ -593,16 +593,17 @@ pub fn rewrite_with(sql: &str, defs: &[EnumType], columns: &[(String, String, St
 
 /// Whether `name` is a type of the engine's own, which it means wherever it
 /// is written without a schema, as PostgreSQL finds `pg_catalog` first: a
-/// domain or an enum of that name is `public.name`. Each is read in a cast
-/// (or is PostgreSQL's too): a database may have made one the engine takes
-/// for a column alone (`citext`) to cast to it.
+/// domain or an enum of that name is `public.name`. Not those PostgreSQL has
+/// and the engine does not cast to (`money`, `name`, `regrole`,
+/// `regnamespace`), or takes for a column alone (`citext`): a database may
+/// have made one to have it.
 pub(crate) fn is_engines_type(name: &str) -> bool {
     const TYPES: &[&str] = &[
         "bigint", "bigserial", "bit", "bool", "boolean", "box", "bpchar", "bytea", "char", "character", "cidr", "circle", "date",
         "daterange", "decimal", "double", "float", "float4", "float8", "halfvec", "inet", "int", "int2", "int4", "int4range", "int8",
-        "int8range", "integer", "interval", "json", "jsonb", "line", "lseg", "macaddr", "macaddr8", "money", "name", "numeric",
-        "numrange", "oid", "path", "point", "polygon", "real", "regclass", "regconfig", "regnamespace", "regproc", "regprocedure",
-        "regrole", "regtype", "serial", "serial2", "serial4", "serial8", "smallint", "smallserial", "sparsevec", "text", "time",
+        "int8range", "integer", "interval", "json", "jsonb", "line", "lseg", "macaddr", "macaddr8", "numeric",
+        "numrange", "oid", "path", "point", "polygon", "real", "regclass", "regconfig", "regproc", "regprocedure",
+        "regtype", "serial", "serial2", "serial4", "serial8", "smallint", "smallserial", "sparsevec", "text", "time",
         "timestamp", "timestamptz", "timetz", "tsquery", "tsrange", "tstzrange", "tsvector", "uuid", "varbit", "varchar", "vector",
     ];
     TYPES.binary_search(&name).is_ok()
