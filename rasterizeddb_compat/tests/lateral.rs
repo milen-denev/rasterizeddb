@@ -167,13 +167,14 @@ async fn each_form_answers_as_postgresql_does() {
     assert!(rows(&c, "SHOW TABLES").await.iter().all(|t| !t.contains("__cte_")));
 }
 
-/// What is refused: RIGHT and FULL joins; and an item's own error is
-/// PostgreSQL's. A `*` shows the items' columns, and no key beside them.
+/// What is refused: a RIGHT or FULL join's item that reads the other side;
+/// and an item's own error is PostgreSQL's. A `*` shows the items' columns, and no key beside them.
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals_and_errors() {
     let (_server, c) = server().await;
     for (sql, sqlstate) in [
-        ("SELECT c.name FROM lc c RIGHT JOIN LATERAL (SELECT 1 AS x) s ON true", "0A000"),
+        ("SELECT c.name FROM lc c RIGHT JOIN LATERAL (SELECT c.id AS x) s ON true", "42P10"),
+        ("SELECT c.name FROM lc c FULL JOIN LATERAL generate_series(1, c.id) s ON true", "42P10"),
         ("SELECT c.name, o.v FROM lc c CROSS JOIN LATERAL (SELECT 1 / (c.id - 2) AS v) o", "22012"),
     ] {
         assert_eq!(code(&c, sql).await, sqlstate, "{sql}");

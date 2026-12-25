@@ -6,6 +6,7 @@
 use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::{Session, session};
 use super::r14_undo_tests::notices;
+use super::param_type_tests::described;
 use super::type_round_tests::{answers, once_in, said};
 use super::*;
 
@@ -80,4 +81,86 @@ async fn an_enum_is_told_by_its_name() {
         ("SELECT pg_typeof(s.y), pg_typeof(array_agg(s.y)) FROM (SELECT y FROM en) s GROUP BY s.y", "\"my mood\"|\"my mood\"[]"),
     ])
     .await;
+}
+
+const JOINED: &[&str] = &[
+    "CREATE TABLE a (id int, x int){u}",
+    "CREATE TABLE b (id int, y int, x int){u}",
+    "INSERT INTO a VALUES (1, 10), (2, 20), (3, NULL)",
+    "INSERT INTO b VALUES (2, 5, 20), (3, 6, 1), (4, 7, 9)",
+];
+
+/// Breaks when a position, or a key that merges two columns, is read as its
+/// text alone: a comparison is no term of an `ORDER BY`, `id + 1` no column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_position_and_a_merged_key_of_a_join_are_computed() {
+    answers(JOINED, &[
+        ("SELECT a.x = b.x FROM a JOIN b ON a.id = b.id ORDER BY 1", "t / NULL"),
+        ("SELECT a.x = b.x, count(*) FROM a JOIN b ON a.id = b.id GROUP BY 1 ORDER BY 1 DESC", "NULL|1 / t|1"),
+        ("SELECT id, count(*) FROM a FULL JOIN b USING (id) GROUP BY id ORDER BY id", "1|1 / 2|1 / 3|1 / 4|1"),
+        ("SELECT id + 1, count(*) FROM a FULL JOIN b USING (id) GROUP BY id ORDER BY 1", "2|1 / 3|1 / 4|1 / 5|1"),
+        ("SELECT a.id FROM a FULL JOIN b USING (id) GROUP BY id",
+            "!42803 column \"a.id\" must appear in the GROUP BY clause or be used in an aggregate function"),
+    ])
+    .await;
+}
+
+/// Breaks when a `*` over `USING` loses or repeats a column for the function
+/// joined beside it, or a list's own name is not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_using_list_stands_beside_a_function_and_has_a_name() {
+    answers(JOINED, &[
+        ("SELECT * FROM a JOIN b USING (id) CROSS JOIN LATERAL generate_series(1, a.id) g ORDER BY 1, g",
+            "2|20|5|20|1 / 2|20|5|20|2 / 3|NULL|6|1|1 / 3|NULL|6|1|2 / 3|NULL|6|1|3"),
+        ("SELECT id, n FROM a FULL JOIN b USING (id) CROSS JOIN LATERAL generate_series(1, id) AS g(n) WHERE id < 3 ORDER BY 1, n",
+            "1|1 / 2|1 / 2|2"),
+        ("SELECT id, u.id, a.id, b.id FROM a FULL JOIN b USING (id) AS u ORDER BY 1", "1|1|1|NULL / 2|2|2|2 / 3|3|3|3 / 4|4|NULL|4"),
+        ("SELECT u.* FROM a FULL JOIN b USING (id) AS u ORDER BY 1", "1 / 2 / 3 / 4"),
+        ("SELECT * FROM a JOIN b USING (id) AS u WHERE u.id = 2", "2|20|5|20"),
+        ("SELECT u.x FROM a FULL JOIN b USING (id) AS u", "!42703 column u.x does not exist"),
+        ("SELECT * FROM a JOIN b USING (id) AS a", "!42712 table name \"a\" specified more than once"),
+    ])
+    .await;
+}
+
+/// Breaks when an item that reads nothing outside itself is refused for the
+/// join it is in, or one that does is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_or_full_join_takes_a_lateral_item_that_reads_nothing_outside() {
+    answers(JOINED, &[
+        ("SELECT * FROM a RIGHT JOIN LATERAL (SELECT 1 AS k, 2 AS m) l ON a.id = l.k", "1|10|1|2"),
+        ("SELECT * FROM a RIGHT JOIN LATERAL generate_series(1, 5) l ON a.id = l ORDER BY l",
+            "1|10|1 / 2|20|2 / 3|NULL|3 / NULL|NULL|4 / NULL|NULL|5"),
+        ("SELECT * FROM a FULL JOIN LATERAL (SELECT 1 AS k) l ON a.id = l.k ORDER BY 1", "1|10|1 / 2|20|NULL / 3|NULL|NULL"),
+    ])
+    .await;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE a (id int, x int)").await;
+    let reads = "SELECT * FROM a RIGHT JOIN LATERAL (SELECT a.id AS k) l ON true";
+    assert_eq!(said(q(&db, &mut s, reads).await), "!42P10 invalid reference to FROM-clause entry for table \"a\"");
+    let why = "The combining JOIN type must be INNER or LEFT for a LATERAL reference.|-";
+    assert_eq!(detail(&db, &mut s, reads).await, why);
+}
+
+/// Breaks when a list over a `*` of several tables names a column twice, or
+/// one in a CTE's body is run but described as no columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_list_names_what_a_star_shows() {
+    let nested = "WITH c AS (SELECT * FROM generate_series(1, 2) s), w AS (SELECT * FROM (SELECT * FROM c) x(k)) SELECT k FROM w ORDER BY k";
+    let tables = &[
+        "CREATE TABLE ua (id int, p int){u}",
+        "CREATE TABLE ub (id int, q int){u}",
+        "INSERT INTO ua VALUES (1, 2), (3, 4)",
+        "INSERT INTO ub VALUES (1, 10), (4, 40)",
+    ];
+    answers(tables, &[
+        ("SELECT a, b, c, d FROM (SELECT * FROM ua, ub) x(a, b, c, d) ORDER BY a, c", "1|2|1|10 / 1|2|4|40 / 3|4|1|10 / 3|4|4|40"),
+        ("SELECT x.c, x.a FROM (SELECT * FROM ua JOIN ub ON ua.id = ub.id) x(a, b, c)", "1|1"),
+        (nested, "1 / 2"),
+    ])
+    .await;
+    let db = db().await;
+    let mut s = session(&db);
+    assert_eq!(described(&db, &mut s, nested).await, Ok((vec![], Some(vec![("k".to_string(), 23)]))));
 }

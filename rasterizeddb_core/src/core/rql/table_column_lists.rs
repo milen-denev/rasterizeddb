@@ -358,6 +358,15 @@ fn star_list(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Opt
         }
         let Some(columns) = super::outer_columns::output_columns(sql, body_at, close, columns_of) else { continue };
         let twice = columns.iter().enumerate().any(|(n, c)| columns[..n].contains(c));
+        // `(SELECT * FROM t, u) x(a, b, c, d)`, whose columns have one name
+        // twice: named where the `*` stands, by their relations.
+        if twice
+            && alias != ARRAY_ALIAS
+            && names.len() <= columns.len()
+            && let Some(named) = star_named(body, &names, columns.len(), columns_of)
+        {
+            return Some(format!("{}({named}) AS {alias}{}", &sql[..open], &sql[list_close + 1..]));
+        }
         if names.len() > columns.len() || twice || alias == ARRAY_ALIAS && columns.len() != 1 {
             continue;
         }
@@ -378,6 +387,75 @@ fn star_list(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Opt
         ));
     }
     None
+}
+
+/// `body`, a `SELECT` of `width` columns, with each `*` of its list as the
+/// columns it stands for, `t."id"`, the first of them all named by `names`.
+/// `None` where one's are not known here, a `USING` or `NATURAL` merges some,
+/// or one name would still stand for two. A name given here is not one its
+/// `ORDER BY` or `DISTINCT ON` may read: under one, they are given outside it.
+fn star_named(body: &str, names: &[&str], width: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let from = find_keyword(body, "FROM", 0)?;
+    let source = &body[from + "FROM".len()..super::lateral::clause_end_of_from(body)];
+    if ["USING", "NATURAL"].iter().any(|w| find_keyword(source, w, 0).is_some())
+        || ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| find_keyword(body, w, 0).is_some())
+    {
+        return None;
+    }
+    let relations = super::join_write::source_relations(source);
+    let list = super::cte::without_set_quantifier(&body["SELECT".len()..from]);
+    let head = body[..from - list.len()].trim_end();
+    let sorted = head.ends_with(')') || find_keyword(body, "ORDER", from).is_some();
+    let mut items: Vec<(String, Option<String>)> = Vec::with_capacity(width);
+    for item in split_top_level(list, b',') {
+        let Some(qualifier) = item.strip_suffix('*').map(str::trim_end).filter(|q| q.is_empty() || q.ends_with('.')) else {
+            if sorted {
+                return None;
+            }
+            let (expr, alias) = super::lexer_query::split_alias(item);
+            items.push((expr.trim().to_string(), alias.or_else(|| Some(super::join::pg_column_name(expr)))));
+            continue;
+        };
+        let of = qualifier.trim_end_matches('.').trim().trim_matches('"');
+        let read: Vec<_> = relations.iter().filter(|r| of.is_empty() || r.label.eq_ignore_ascii_case(of)).collect();
+        if read.is_empty() || !of.is_empty() && read.len() > 1 {
+            return None;
+        }
+        for r in read {
+            if r.written.is_empty() || !r.columns.is_empty() {
+                return None;
+            }
+            for column in columns_of(r.table.as_deref()?)? {
+                items.push((format!("{}.{}", r.written, crate::core::rql::views::quote_ident(&column)), Some(column)));
+            }
+        }
+    }
+    if items.len() != width {
+        return None;
+    }
+    let mut shown: Vec<String> = Vec::with_capacity(width);
+    let mut outside: Vec<String> = Vec::new();
+    let mut given: Vec<String> = Vec::with_capacity(width);
+    for (n, (expr, own)) in items.into_iter().enumerate() {
+        let name = names.get(n).map(|name| name.to_string()).or_else(|| own.map(|own| crate::core::rql::views::quote_ident(&own)))?;
+        let plain = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(quoted) => quoted.to_string(),
+            None => name.to_ascii_lowercase(),
+        };
+        if given.contains(&plain) {
+            return None;
+        }
+        given.push(plain);
+        if sorted {
+            shown.push(format!("{expr} AS __c{n}"));
+            outside.push(format!("__c{n} AS {name}"));
+        } else {
+            shown.push(format!("{expr} AS {name}"));
+        }
+    }
+    let named = format!("{head} {} {}", shown.join(", "), &body[from..]);
+    Some(if sorted { format!("SELECT {} FROM ({named}) AS __listed", outside.join(", ")) } else { named })
 }
 
 /// [`rewrite`] over `database`'s tables, their visible columns.
@@ -499,9 +577,37 @@ mod tests {
             "SELECT x.a FROM (SELECT * FROM ga) AS x(a, b, c, d)",
             // `LATERAL`, without the word.
             "SELECT x.a FROM t, (SELECT * FROM ga WHERE ga.id = t.id) AS x(a)",
-            "SELECT x.a FROM (SELECT *, 1 AS id FROM ga) AS x(a)",
+            // One name for two columns, which nothing tells apart.
+            "SELECT x.a FROM (SELECT * FROM ga g, ga h) AS x(a)",
+            "SELECT x.a FROM (SELECT *, 1 AS id FROM ga ORDER BY id) AS x(a)",
         ] {
             assert_eq!(rewrite(kept, &columns), None, "{kept}");
+        }
+    }
+
+    /// Breaks when a `*` that gives one name twice keeps its list, or a name
+    /// of the list is what the `ORDER BY` inside reads.
+    #[test]
+    fn a_list_over_a_star_of_several_tables_names_each_column() {
+        for (sql, there) in [
+            (
+                "SELECT x.a FROM (SELECT * FROM ga g, ga JOIN ga h ON true WHERE g.v = 1) AS x(a, b, c, d, e, f, i, j, k)",
+                r#"SELECT x.a FROM (SELECT g."id" AS a, g."name" AS b, g."v" AS c, ga."id" AS d, ga."name" AS e, ga."v" AS f, h."id" AS i, h."name" AS j, h."v" AS k FROM ga g, ga JOIN ga h ON true WHERE g.v = 1) AS x"#,
+            ),
+            (
+                "SELECT x.a FROM (SELECT *, 1 AS id FROM ga) AS x(a)",
+                r#"SELECT x.a FROM (SELECT ga."id" AS a, ga."name" AS "name", ga."v" AS "v", 1 AS "id" FROM ga) AS x"#,
+            ),
+            (
+                "SELECT x.v FROM (SELECT g.*, h.id, h.name FROM ga g, ga h) x(v, b, c, d, e)",
+                r#"SELECT x.v FROM (SELECT g."id" AS v, g."name" AS b, g."v" AS c, h.id AS d, h.name AS e FROM ga g, ga h) AS x"#,
+            ),
+            (
+                "SELECT x.v FROM (SELECT g.*, h.* FROM ga g, ga h ORDER BY g.v LIMIT 1) x(v, b, c, d, e, f)",
+                r#"SELECT x.v FROM (SELECT __c0 AS v, __c1 AS b, __c2 AS c, __c3 AS d, __c4 AS e, __c5 AS f FROM (SELECT g."id" AS __c0, g."name" AS __c1, g."v" AS __c2, h."id" AS __c3, h."name" AS __c4, h."v" AS __c5 FROM ga g, ga h ORDER BY g.v LIMIT 1) AS __listed) AS x"#,
+            ),
+        ] {
+            assert_eq!(rewrite(sql, &columns).as_deref(), Some(there), "{sql}");
         }
     }
 

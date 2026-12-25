@@ -4428,6 +4428,24 @@ pub(crate) async fn with_columns_listed(
     Ok(Some(columns_named(&sql[..start], inner, &columns, &names, alias, after)))
 }
 
+/// [`with_columns_listed`] for a derived table described already, of
+/// `columns`; `None` for a list it is refused for too.
+pub(crate) fn columns_listed(
+    sql: &str,
+    start: usize,
+    end: usize,
+    inner: &str,
+    alias: &str,
+    columns: &[(String, DbType)],
+) -> Option<String> {
+    let (names, after) = crate::core::rql::count_over_derived::past_column_list(&sql[end..]);
+    let columns: Vec<String> =
+        columns.iter().map(|(name, _)| name.clone()).filter(|name| !crate::core::rql::nullable::is_hidden(name)).collect();
+    let twice = columns.iter().enumerate().any(|(n, column)| columns[..n].contains(column));
+    (!names.is_empty() && names.len() <= columns.len() && !twice)
+        .then(|| columns_named(&sql[..start], inner, &columns, &names, alias, after))
+}
+
 /// The text [`with_columns_listed`] gives, between `before` and `after`.
 fn columns_named(before: &str, inner: &str, columns: &[String], names: &[&str], alias: &str, after: &str) -> String {
     let items: Vec<String> = columns

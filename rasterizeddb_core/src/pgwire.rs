@@ -9497,6 +9497,17 @@ async fn describe_over_derived(
     let mut rewritten = text.to_string();
     let mut all = relations.to_vec();
     let mut found = false;
+    // A call or a `VALUES` beside an earlier CTE (`FROM a, generate_series(1,
+    // 2) AS g(n)`), as `describe_query` names one: described by nothing, the
+    // statement was one of no columns.
+    for _ in 0..16usize {
+        let Some(item) = crate::core::rql::table_functions::next_item(&rewritten) else { break };
+        let Ok(columns) = crate::core::rql::table_functions::columns_of(&item) else { break };
+        let scratch = format!("__described_fn_{}", all.len());
+        rewritten = format!("{}{scratch} {}{}", &rewritten[..item.start], item.alias, &rewritten[item.end..]);
+        all.push((scratch, scratch_fields(&columns)));
+        found = true;
+    }
     for _ in 0..16usize {
         let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
             break;
@@ -9511,6 +9522,12 @@ async fn describe_over_derived(
         let Some(columns) = columns else {
             return Ok(None);
         };
+        // `x(a, b)` over a `*`, as the executor names its columns
+        // (`cte::with_columns_listed`, which knows no earlier CTE).
+        if let Some(listed) = crate::core::rql::cte::columns_listed(&rewritten, start, end, &inner, &alias, &columns) {
+            rewritten = listed;
+            continue;
+        }
         // Under a name of its own, with the alias kept: described as `t2 t2`
         // it was the real table `t2` where one exists (Grafana names its
         // derived table t2), whose columns the statement does not read, and
@@ -20751,6 +20768,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `t AS x (a, b, c)` over two columns: `invalid_column_reference`.
     if has(" columns available but ") && has(" columns specified") {
+        return "42P10";
+    }
+    // `USING (…) AS a` beside a relation `a`: `duplicate_alias`.
+    if m.starts_with("table name ") && has("specified more than once") {
+        return "42712";
+    }
+    // A `RIGHT` or `FULL JOIN LATERAL` item that reads the other side:
+    // `invalid_column_reference` too (`rql::lateral`).
+    if has("the combining join type must be inner or left for a lateral reference") {
         return "42P10";
     }
     if has("malformed array literal") || has("malformed range literal") || has("invalid input value for enum") {
