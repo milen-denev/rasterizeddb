@@ -1705,7 +1705,7 @@ fn rewrite_keyed(
             if padded(o) {
                 format!("({key} = 'v' || {} OR ({key} = 'n' AND {o}.{c} IS NULL))", by_its_bytes(o, c, collated(o, c)))
             } else {
-                format!("{key} = coalesce('v' || {o}.{c}::text, 'n')")
+                format!("{key} = coalesce('v' || {}, 'n')", by_its_bytes(o, c, collated(o, c)))
             }
         })
         .collect();
