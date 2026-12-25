@@ -35,7 +35,7 @@ fn is_found(database: &Database, ty: &str, name: &str) -> bool {
     if ty == "regtype" {
         let element = name.strip_suffix("[]").unwrap_or(name);
         return crate::core::rql::catalog_model::type_oid_by_name(name) != 0
-            || reg_casts::relation_name(element).is_some_and(|n| database.types.contains(&n) || database.domains.contains(&n));
+            || reg_casts::relation_name(element).is_some_and(|n| reg_casts::names_a_type(database, &n));
     }
     reg_casts::relation_name(name).is_some_and(|n| {
         own_temporaries::holds(&n)

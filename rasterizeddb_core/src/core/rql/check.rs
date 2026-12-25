@@ -1698,7 +1698,12 @@ fn text_already(operand: &str, text_column: &dyn Fn(&str) -> bool) -> bool {
         return true;
     }
     if let Some(at) = bare.rfind("->>").max(bare.rfind("#>>")) {
-        return !bare[at..].contains("::");
+        // (`length(j ->> 'k')` is none: the key ends it.)
+        let key = bare[at + 3..].trim();
+        return match key.starts_with('\'') {
+            true => crate::core::sql_scan::quoted_end(key.as_bytes(), 0, b'\'') == key.len(),
+            false => !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()),
+        };
     }
     let name = bare.rsplit('.').next().unwrap_or(bare).trim_matches('"');
     let one_name = !name.is_empty()
@@ -1972,6 +1977,7 @@ mod tests {
         let c = |text: &str| normalize_over(text, &fields);
         assert_eq!(c("(n + 1)::text = u"), "CAST((n + 1) AS text) = u");
         assert_eq!(c("u || n::text = u::text"), "u || CAST(n AS text) = u");
+        assert_eq!(c("length(j ->> 'k')::text = u"), "CAST(length(j ->> 'k') AS text) = u");
         assert_eq!(c("n::bigint::text <> '5'"), "CAST(n::bigint AS text) <> '5'");
         assert_eq!(c("(length(u))::character varying = 'n::text'"), "CAST((length(u)) AS character varying) = 'n::text'");
         for text in ["(u)::text = 'a'::text", "u::text = ANY ((ARRAY['a'::varchar, 'b'::varchar])::text[])", "(j ->> 'k')::text = 'a'", "n::varchar(2) = u"] {

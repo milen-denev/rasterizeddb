@@ -463,9 +463,9 @@ fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<
     let same = |text: &str| REG_TYPES.into_iter().find(|ty| text.trim().eq_ignore_ascii_case(ty));
     let is_text = |text: &str| ["text", "varchar", "character", "char", "bpchar", "name"].iter().any(|word| starts_with_keyword(text, word));
     // (`char` alone is of one.)
-    let has_length = |text: &str| match text.split_once('(') {
-        Some(_) => true,
-        None => !["text", "varchar", "name"].iter().any(|word| starts_with_keyword(text, word)),
+    let has_length = |text: &str| match ["text", "varchar", "name"].iter().find(|word| starts_with_keyword(text, word)) {
+        Some(word) => text[word.len()..].trim_start().starts_with('('),
+        None => true,
     };
     loop {
         let after = sql[end..].trim_start();
@@ -480,7 +480,7 @@ fn plain_constant(sql: &str, from: usize, to: usize) -> Option<(std::ops::Range<
                     continue;
                 }
                 // Cut to its length, it is the name that is cut.
-                None if kind.is_some() && is_text(ty) && has_length(&ty[..ty.find([')', ',', ':']).unwrap_or(ty.len())]) => {
+                None if kind.is_some() && is_text(ty) && has_length(ty) => {
                     on = "::text".to_string();
                     changed = true;
                 }
