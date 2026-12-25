@@ -421,6 +421,60 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
     }
 }
 
+/// `expr` where the blanks at the end of a `character` value count: an
+/// argument of `format` or of a JSON builder, `octet_length`, the left of
+/// `LIKE` and `~`. (Not an array's element: stored into a `text[]` it is
+/// without them.) A cast to `bpchar` with no length, which a trigger's
+/// `NEW.k` and a `MERGE`'s columns are written with, is the text it was
+/// given; anywhere else it is read without them. A column and a cast with a
+/// length are left as they are.
+fn with_own_blanks(expr: Expr) -> Expr {
+    crate::core::stack_limit::must();
+    use crate::core::rql::type_modifier::TextTypmod;
+    if bpchar_width(&expr) != Some(0) {
+        return expr;
+    }
+    let each = |args: Vec<Expr>| -> Vec<Expr> { args.into_iter().map(with_own_blanks).collect() };
+    match expr {
+        Expr::TypmodCast { value, typmod: typmod @ CastTypmod::Text(TextTypmod::Bpchar(0)) } => match *value {
+            Expr::Cast(inner, DbType::STRING) if static_type(&inner) == DbType::STRING => with_own_blanks(*inner),
+            value => Expr::TypmodCast { value: Box::new(value), typmod },
+        },
+        Expr::Coalesce(args) => Expr::Coalesce(each(args)),
+        Expr::Least(args) => Expr::Least(each(args)),
+        Expr::Greatest(args) => Expr::Greatest(each(args)),
+        Expr::Case { whens, otherwise } => Expr::Case {
+            whens: whens.into_iter().map(|(when, then)| (when, with_own_blanks(then))).collect(),
+            otherwise: otherwise.map(|e| Box::new(with_own_blanks(*e))),
+        },
+        // Compared without them.
+        Expr::NullIf(value, other) => {
+            let shown = with_own_blanks((*value).clone());
+            let gone = Cond::Cmp(Condition {
+                left: Box::new(Expr::NullIf(value, other)),
+                cmp: Cmp::IsNull,
+                right: None,
+                wide: Default::default(),
+            });
+            Expr::Case { whens: vec![(gone, Expr::Null)], otherwise: Some(Box::new(shown)) }
+        }
+        other => other,
+    }
+}
+
+/// [`with_own_blanks`] of the arguments of `func` that PostgreSQL takes as
+/// the type they are, not as text.
+fn with_blanks_kept(func: crate::core::rql::pg_functions::PgFunc, args: Vec<Expr>) -> Vec<Expr> {
+    use crate::core::rql::pg_functions::PgFunc::*;
+    // How many arguments are text before the first of them.
+    let text = match func {
+        Concat | JsonBuildObject | JsonBuildObjectText | JsonBuildArray | JsonBuildArrayText | ToJson | ToJsonText => 0,
+        ConcatWs | Format => 1,
+        _ => return args,
+    };
+    args.into_iter().enumerate().map(|(n, arg)| if n < text { arg } else { with_own_blanks(arg) }).collect()
+}
+
 /// A function taking arguments, as opposed to the nullary [`ScalarFunc`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextFunc {
@@ -2547,6 +2601,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     } else {
                         TextFunc::Length
                     };
+                    if func == TextFunc::OctetLength {
+                        args = args.into_iter().map(with_own_blanks).collect();
+                    }
                     Ok(Expr::Call(func, args))
                 }
                 "CURRENT_SCHEMA" => {
@@ -2815,6 +2872,10 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if !(2..=3).contains(&args.len()) {
                         return Err("regexp_like takes a text, a pattern and optionally flags".to_string());
                     }
+                    // `NEW.k ~ 'x'`, written as this call: `~` reads the
+                    // blanks of its left side.
+                    let value = with_own_blanks(args.remove(0));
+                    args.insert(0, value);
                     let func = match upper_name.as_str() {
                         "REGEXP_LIKE" => TextFunc::RegexpLike,
                         "__CHECK_REGEXP_LIKE" => TextFunc::CheckRegexpLike,
@@ -2864,7 +2925,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 }
                 _ => {
                     if let Some(found) = crate::core::rql::pg_functions::lookup(&upper_name, args.len()) {
-                        return Ok(Expr::Call(TextFunc::Pg(found?), args));
+                        let func = found?;
+                        return Ok(Expr::Call(TextFunc::Pg(func), with_blanks_kept(func, args)));
                     }
                     if let Some((func, _)) = crate::core::rql::aggregate::ScalarFunc::parse(name) {
                         if !args_text.trim().is_empty() {
@@ -3559,7 +3621,7 @@ fn like_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, St
             if func == TextFunc::ILike { "~~*" } else { "~~" }
         ));
     }
-    let call = Expr::Call(func, vec![left, pattern]);
+    let call = Expr::Call(func, vec![with_own_blanks(left), pattern]);
     let cond = Cond::Cmp(Condition {
         left: Box::new(call),
         cmp: Cmp::Eq,
