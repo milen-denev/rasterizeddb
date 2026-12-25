@@ -2133,6 +2133,18 @@ impl<'a> Reader<'a> {
                 return;
             }
         }
+        // A `NULL` is no row: the other is one value, whatever its fields are.
+        let null = |(lo, hi): (usize, usize)| hi == lo + 1 && self.is(lo, "NULL");
+        if null(left) != null(right) {
+            let row = if null(left) { right } else { left };
+            if self.may_be_a_row(row, named)
+                && self.query_around(row.0).is_some()
+                && let Some(record) = self.row_with(row.0, row.1, true)
+            {
+                edits.push(self.replaced(row.0, row.1, record_call(&record)));
+            }
+            return;
+        }
         self.as_records(left, right, named, edits);
     }
 
@@ -2184,6 +2196,13 @@ impl<'a> Reader<'a> {
         text.to_string()
     }
 
+    /// Whether the operand in `lo..hi` is a written row or has a relation's
+    /// name. (A column's name is not looked for in the whole text.)
+    fn may_be_a_row(&self, (lo, hi): (usize, usize), named: &std::collections::HashSet<String>) -> bool {
+        let last = if hi > lo + 1 { hi.saturating_sub(3) } else { lo };
+        self.is_written(lo) || self.name(last).is_some_and(|n| named.contains(&n))
+    }
+
     fn as_records(
         &self,
         left: (usize, usize),
@@ -2191,12 +2210,7 @@ impl<'a> Reader<'a> {
         named: &std::collections::HashSet<String>,
         edits: &mut Vec<Edit>,
     ) {
-        // (A column's name is not looked for in the whole text.)
-        let may_be = |(lo, hi): (usize, usize)| {
-            let last = if hi > lo + 1 { hi.saturating_sub(3) } else { lo };
-            self.is_written(lo) || self.name(last).is_some_and(|n| named.contains(&n))
-        };
-        if !may_be(left) || !may_be(right) || self.query_around(left.0).is_none() {
+        if !self.may_be_a_row(left, named) || !self.may_be_a_row(right, named) || self.query_around(left.0).is_none() {
             return;
         }
         let (Some(l), Some(r)) = (self.row_with(left.0, left.1, true), self.row_with(right.0, right.1, true)) else { return };
@@ -2521,7 +2535,28 @@ fn may_be_a_value(b: &[u8]) -> bool {
             return true;
         }
     }
-    has_a_lone_name(b, subquery) || returns_a_written_row(b)
+    has_a_lone_name(b, subquery) || returns_a_written_row(b) || tells_a_list_apart(b)
+}
+
+/// Whether `IS [NOT] DISTINCT` stands after a parenthesis: `(a, b)` beside a
+/// `NULL`.
+fn tells_a_list_apart(b: &[u8]) -> bool {
+    let word = |at: usize| {
+        let from = at + b[at..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let end = name_end(b, from);
+        (&b[from..end], end)
+    };
+    memchr::memchr_iter(b')', b).any(|k| {
+        let (is, end) = word(k + 1);
+        if !is.eq_ignore_ascii_case(b"is") {
+            return false;
+        }
+        let (mut next, end) = word(end);
+        if next.eq_ignore_ascii_case(b"not") {
+            next = word(end).0;
+        }
+        next.eq_ignore_ascii_case(b"distinct")
+    })
 }
 
 /// Whether `old` or `new` stands after a `RETURNING` without a column.
@@ -3212,6 +3247,15 @@ mod tests {
                 "SELECT ROW(id, a) IS DISTINCT FROM ROW(1, NULL) FROM a",
                 format!("SELECT (id IS DISTINCT FROM 1 OR {A} IS DISTINCT FROM NULL) FROM a"),
             ),
+            (
+                "SELECT ROW(1, 2) IS DISTINCT FROM NULL",
+                "SELECT __rdb_record('f1', 1, 'f2', 2) IS DISTINCT FROM NULL".to_string(),
+            ),
+            (
+                "SELECT id FROM a WHERE (id, name) IS NOT DISTINCT FROM NULL",
+                "SELECT id FROM a WHERE __rdb_record('f1', id, 'f2', name) IS NOT DISTINCT FROM NULL".to_string(),
+            ),
+            ("SELECT id FROM a WHERE a IS DISTINCT FROM NULL", format!("SELECT id FROM a WHERE {A} IS DISTINCT FROM NULL")),
             ("SELECT (a).name FROM a", "SELECT a.name FROM a".to_string()),
             ("SELECT (ROW(1, 2)).f2", "SELECT (2) AS f2".to_string()),
         ] {
