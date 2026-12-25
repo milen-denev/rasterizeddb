@@ -861,6 +861,14 @@ mod tests {
         assert!(matches!(classify_sql("SELECT 1"), Action::Data));
     }
 
+    /// PostgreSQL's SET CONSTRAINTS is a syntax error, as in MySQL.
+    #[test]
+    fn set_constraints_is_refused() {
+        for sql in ["SET CONSTRAINTS ALL DEFERRED", "SET CONSTRAINTS u IMMEDIATE"] {
+            assert!(matches!(classify_sql(sql), Action::Error(e) if e.code == 1064), "{sql}");
+        }
+    }
+
     /// Mutations: ANALYZE answered OK without its rows, the second table of
     /// the list lost, `SHOW GRANTS FOR` answered with one's own.
     #[test]

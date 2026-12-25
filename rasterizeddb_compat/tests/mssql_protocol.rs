@@ -5630,3 +5630,71 @@ async fn tiberius_temporary_tables_go_with_their_client() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
+
+/// INSERT … SELECT over rows no table holds: GENERATE_SERIES by SQL Server's
+/// column and by its alias, a VALUES list, unnest and a CTE that reads itself
+/// (T-SQL has no RECURSIVE), into a row and a column-only table. A missing
+/// column there is 207; it was 50000.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_insert_select_over_computed_rows() {
+    let s = start();
+    let pg = postgres(&s).await;
+    pg.batch_execute("CREATE TABLE gs_row (a INT); CREATE TABLE gs_col (a INT) USING column_only").await.unwrap();
+    let mut c = connect(&s).await;
+    let own = "WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 4)";
+    for table in ["gs_row", "gs_col"] {
+        for (sql, sum) in [
+            (format!("INSERT INTO {table} SELECT value FROM GENERATE_SERIES(1, 3)"), 6i64),
+            (format!("INSERT INTO {table} SELECT g FROM generate_series(1, 3) g"), 6),
+            (format!("INSERT INTO {table} SELECT x FROM (VALUES (1), (2)) v(x)"), 3),
+            (format!("INSERT INTO {table} SELECT CAST(u AS int) FROM unnest(string_to_array('4,5', ',')) u"), 9),
+            (format!("{own} INSERT INTO {table} SELECT i FROM n"), 10),
+        ] {
+            batch(&mut c, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let got: i64 = pg.query_one(&format!("SELECT sum(a) FROM {table}"), &[]).await.unwrap().get(0);
+            assert_eq!(got, sum, "{sql}");
+            pg.batch_execute(&format!("DELETE FROM {table}")).await.unwrap();
+        }
+    }
+    let e = batch(&mut c, "INSERT INTO gs_row SELECT nosuch FROM GENERATE_SERIES(1, 3)").await.unwrap_err();
+    assert_eq!(number(&e), Some(207), "{e}");
+}
+
+/// What drivers and tools SET at connect is taken; a name that is no option
+/// is 195 and a value the engine does not work by is refused, where both
+/// were passed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_set_options_are_answered_honestly() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "SET ANSI_NULLS ON; SET ANSI_NULLS OFF; SET ANSI_NULL_DFLT_ON ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; \
+         SET ANSI_DEFAULTS ON; SET QUOTED_IDENTIFIER ON; SET QUOTED_IDENTIFIER OFF; SET ARITHABORT ON; \
+         SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; SET CURSOR_CLOSE_ON_COMMIT OFF; \
+         SET TEXTSIZE 2147483647; SET LOCK_TIMEOUT 5000; SET DATEFORMAT mdy; SET DATEFORMAT dmy; SET DATEFIRST 7; \
+         SET LANGUAGE us_english; SET LANGUAGE N'us_english'; SET DEADLOCK_PRIORITY LOW; SET NOCOUNT ON; \
+         SET XACT_ABORT OFF; SET IMPLICIT_TRANSACTIONS OFF; SET STATISTICS IO, TIME OFF; \
+         SET NOEXEC OFF; SET PARSEONLY OFF; SET ROWCOUNT 0; SET QUERY_GOVERNOR_COST_LIMIT 0; SET NO_BROWSETABLE ON; \
+         SET ANSI_NULLS, QUOTED_IDENTIFIER, NOCOUNT ON; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+         SET TRAN ISOLATION LEVEL READ COMMITTED",
+    )
+    .await
+    .unwrap();
+    for sql in ["SET CONSTRAINTS ALL DEFERRED", "SET CONSTRAINTS u IMMEDIATE", "SET ROLE boss", "SET nosuch ON", "SET ANSI_NULLS, nosuch ON"] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(195), "{sql}: {e}");
+    }
+    for sql in ["SET CONCAT_NULL_YIELDS_NULL OFF", "SET NUMERIC_ROUNDABORT ON", "SET DATEFIRST 1", "SET LANGUAGE French"] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(40000), "{sql}: {e}");
+    }
+    for sql in [
+        "CREATE TABLE dk (a int, CONSTRAINT u UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE dk (a int UNIQUE DEFERRABLE)",
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(102), "{sql}: {e}");
+    }
+    assert_eq!(batch(&mut c, "SELECT 1").await.unwrap()[0][0].get::<i32, _>(0), Some(1));
+}

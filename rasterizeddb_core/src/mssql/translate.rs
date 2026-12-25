@@ -1767,6 +1767,113 @@ fn series(args: &[Vec<Token>], cx: &mut Cx) -> Result<String, TsqlError> {
     ))
 }
 
+/// `SELECT g FROM GENERATE_SERIES(1, 3) g`: PostgreSQL names the function's
+/// one column by its alias, SQL Server `value`. The bare alias is read as
+/// that column when the query, whose items start at `at`, has this one
+/// relation and no query inside, so that it can mean nothing else.
+fn series_by_alias(tokens: Vec<Token>, at: usize) -> Vec<Token> {
+    let Some(from) = find_top(&tokens, at, &["FROM"]) else { return tokens };
+    if !kw(&tokens, from + 1, "GENERATE_SERIES") || !tokens.get(from + 2).is_some_and(|t| t.is_op("(")) {
+        return tokens;
+    }
+    let Some(close) = matching_paren(&tokens, from + 2) else { return tokens };
+    let alias_at = close + 1 + usize::from(kw(&tokens, close + 1, "AS"));
+    let alias = match tokens.get(alias_at) {
+        Some(t) if !is_clause_word(t) => t.ident().map(str::to_string),
+        _ => None,
+    };
+    let Some(alias) = alias.filter(|a| !a.eq_ignore_ascii_case("value")) else { return tokens };
+    let last = tokens.get(alias_at + 1).is_none_or(|t| {
+        t.is_op(")") || ["WHERE", "GROUP", "HAVING", "ORDER", "OPTION", "OFFSET", "FOR"].iter().any(|w| t.is_word(w))
+    });
+    if !last || tokens[at..].iter().any(|t| t.is_word("SELECT")) {
+        return tokens;
+    }
+    let named = |t: &Token| t.ident().is_some_and(|n| n.eq_ignore_ascii_case(&alias));
+    let column = |part: &[Token]| -> Vec<Token> {
+        part.iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let qualified = k > 0 && part[k - 1].is_op(".");
+                let qualifies = part.get(k + 1).is_some_and(|n| n.is_op(".") || n.is_op("("));
+                if named(t) && !qualified && !qualifies {
+                    Token { tok: Tok::Word("value".into()), ..t.clone() }
+                } else {
+                    t.clone()
+                }
+            })
+            .collect()
+    };
+    let mut out = tokens[..at].to_vec();
+    for (k, item) in split_commas(&tokens[at..from]).into_iter().enumerate() {
+        if k > 0 {
+            out.push(Token::op(","));
+        }
+        if item.len() == 1 && named(&item[0]) {
+            out.extend([Token::word("value"), Token::word("AS"), item[0].clone()]);
+        } else if item.len() >= 3 && item[1].is_op("=") {
+            // T-SQL's `alias = expr`.
+            out.extend(item[..2].iter().cloned());
+            out.extend(column(&item[2..]));
+        } else {
+            let expr = split_alias(&item).0.len();
+            out.extend(column(&item[..expr]));
+            out.extend(item[expr..].iter().cloned());
+        }
+    }
+    out.extend(tokens[from..=alias_at].iter().cloned());
+    out.extend(column(&tokens[alias_at + 1..]));
+    out
+}
+
+/// `WITH c AS (… UNION ALL SELECT … FROM c)`: T-SQL has no word for a CTE
+/// that reads itself, where the engine, as PostgreSQL, takes the name for a
+/// table's without `RECURSIVE`. Put in when one of the CTEs does.
+fn recursive_with(mut tokens: Vec<Token>) -> Vec<Token> {
+    if !kw(&tokens, 0, "WITH") {
+        return tokens;
+    }
+    let mut at = 1;
+    while let Some(name) = tokens.get(at).and_then(|t| t.ident()) {
+        let mut open = at + 1;
+        if tokens.get(open).is_some_and(|t| t.is_op("(")) {
+            let Some(close) = matching_paren(&tokens, open) else { break };
+            open = close + 1;
+        }
+        if !kw(&tokens, open, "AS") || !tokens.get(open + 1).is_some_and(|t| t.is_op("(")) {
+            break;
+        }
+        let Some(close) = matching_paren(&tokens, open + 1) else { break };
+        if reads_itself(&tokens[open + 2..close], name) {
+            tokens.insert(1, Token::word("RECURSIVE"));
+            break;
+        }
+        if !tokens.get(close + 1).is_some_and(|t| t.is_op(",")) {
+            break;
+        }
+        at = close + 2;
+    }
+    tokens
+}
+
+/// Whether a CTE's `body` is a UNION with `name` in a FROM list of it.
+fn reads_itself(body: &[Token], name: &str) -> bool {
+    let mut in_from = false;
+    body.iter().any(|t| t.is_word("UNION"))
+        && body.iter().enumerate().any(|(k, t)| {
+            if t.is_word("FROM") {
+                in_from = true;
+            } else if ["SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "UNION"].iter().any(|w| t.is_word(w)) {
+                in_from = false;
+            }
+            let relation = k > 0
+                && (["FROM", "JOIN", "APPLY"].iter().any(|w| body[k - 1].is_word(w)) || in_from && body[k - 1].is_op(","));
+            relation
+                && t.ident().is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && !body.get(k + 1).is_some_and(|n| n.is_op(".") || n.is_op("("))
+        })
+}
+
 /// The number a binary literal's bytes write.
 fn hex_number(bytes: &[u8]) -> Token {
     Token::new(Tok::Num(bytes.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b)).to_string()))
@@ -5909,6 +6016,9 @@ fn rewrite_select_inner(
         i += 1;
     }
     let top = take_top(&mut tokens, i, cx)?;
+    if cx.relations.is_empty() && !cx.past_select_list {
+        tokens = series_by_alias(tokens, i);
+    }
     let end = find_top(
         &tokens,
         i,
@@ -8671,6 +8781,16 @@ fn index_columns(tokens: &[Token]) -> Result<Vec<String>, TsqlError> {
     Ok(out)
 }
 
+/// Refuses `[NOT] DEFERRABLE` and `INITIALLY …` among `tokens`, what stands
+/// after a key's columns: T-SQL has no such clause (102), and a key made
+/// without it is checked at once, not when the client asked.
+fn no_deferral(tokens: &[Token]) -> Result<(), TsqlError> {
+    match find_top(tokens, 0, &["DEFERRABLE", "INITIALLY"]) {
+        Some(at) => Err(TsqlError::syntax(format!("Incorrect syntax near '{}'.", render_text(&tokens[at..=at])))),
+        None => Ok(()),
+    }
+}
+
 /// A table constraint (PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK) or inline
 /// INDEX. Returns the definition, or the statement an index becomes.
 fn table_constraint(
@@ -8695,6 +8815,7 @@ fn table_constraint(
             let open = paren.ok_or_else(|| TsqlError::syntax("a key needs columns"))?;
             let close =
                 matching_paren(part, open).ok_or_else(|| TsqlError::syntax("unbalanced key"))?;
+            no_deferral(&part[close + 1..])?;
             let cols = index_columns(&part[open + 1..close])?;
             let kind = if head == "PRIMARY" {
                 "PRIMARY KEY"
@@ -8736,6 +8857,7 @@ fn table_constraint(
             let open = paren.ok_or_else(|| TsqlError::syntax("an index needs columns"))?;
             let close =
                 matching_paren(part, open).ok_or_else(|| TsqlError::syntax("unbalanced index"))?;
+            no_deferral(&part[close + 1..])?;
             let unique = part[p..open].iter().any(|t| t.is_word("UNIQUE"));
             let cols = index_columns(&part[open + 1..close])?;
             Ok((
@@ -9524,6 +9646,7 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
         .ok_or_else(|| TsqlError::syntax("CREATE INDEX needs columns"))?;
     let close =
         matching_paren(&tokens, open).ok_or_else(|| TsqlError::syntax("unbalanced column list"))?;
+    no_deferral(&tokens[close + 1..])?;
     let cols = index_columns(&tokens[open + 1..close])?;
     // From past the column list: started on its `)`, the search ran at
     // depth -1 and never found the WHERE, so every filtered index was built
@@ -10134,6 +10257,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             system: Vec::new(),
         }),
         "WITH" => {
+            let tokens = recursive_with(tokens);
             let main = find_top(&tokens, 1, &["SELECT", "INSERT", "UPDATE", "DELETE"]);
             let kind = match main.and_then(|m| tokens[m].upper()).as_deref() {
                 Some("SELECT") => Kind::Query,
@@ -10310,7 +10434,7 @@ fn rewrite_create_view(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<For
     if columns.is_empty() {
         columns = view_column_names(&tokens[body_at..]);
     }
-    let body = rewrite_select(sql, tokens[body_at..].to_vec(), cx, false)?;
+    let body = rewrite_select(sql, recursive_with(tokens[body_at..].to_vec()), cx, false)?;
     let mut system = record_names(&name, Some(&shown), &columns, &[], true);
     system.extend(record_definition(&name, &definition_text(sql, &tokens[at..])));
     Ok(Forward {
@@ -11098,6 +11222,67 @@ mod tests {
         assert!(tr(&e, "SELECT s.value FROM GENERATE_SERIES(5, 1) AS s").contains("generate_series(5, 1, -1)"));
         let sql = "SELECT value FROM GENERATE_SERIES(1)";
         assert_eq!(translate(sql, lex(sql).unwrap(), &e).unwrap_err().number, 174);
+    }
+
+    /// PostgreSQL's spelling of the function's column beside SQL Server's.
+    /// Mutation: without `series_by_alias` the item was "Column 'g' not
+    /// found".
+    #[test]
+    fn a_series_column_is_read_by_the_alias_too() {
+        let e = env();
+        let from = "from(selectcast(g.nasinteger)as\"value\"fromgenerate_series(1,3)asg(n))";
+        for (sql, want) in [
+            ("INSERT INTO t SELECT value FROM GENERATE_SERIES(1, 3)", format!("insertintotselectvalue{from}\"generate_series\"")),
+            ("INSERT INTO t SELECT g FROM generate_series(1, 3) g", format!("insertintotselectvalueas\"g\"{from}g")),
+            ("INSERT INTO t SELECT g AS a, g * 2 FROM generate_series(1, 3) AS g WHERE g > 1", format!("insertintotselectvalueas\"a\",value*2{from}asgwherevalue>1")),
+            ("INSERT INTO t SELECT g.value FROM generate_series(1, 3) g", format!("insertintotselectg.value{from}g")),
+        ] {
+            assert_eq!(squashed(&tr(&e, sql)), want, "{sql}");
+        }
+        // Another relation may have a column of that name.
+        let sql = squashed(&tr(&e, "INSERT INTO t SELECT g FROM generate_series(1, 3) g CROSS JOIN u"));
+        assert!(sql.starts_with("insertintotselectgfrom"), "{sql}");
+    }
+
+    /// Mutation: without `recursive_with` the CTE's own name was looked for
+    /// among the tables.
+    #[test]
+    fn a_cte_that_reads_itself_is_recursive() {
+        let e = env();
+        let own = "WITH c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3)";
+        for sql in [
+            format!("{own} SELECT n FROM c"),
+            format!("{own} INSERT INTO t SELECT n FROM c OPTION (MAXRECURSION 10)"),
+            format!("WITH a (x) AS (SELECT 1), {} SELECT n FROM c", &own[5..]),
+        ] {
+            let got = tr(&e, &sql);
+            assert!(got.starts_with("WITH RECURSIVE "), "{got}");
+        }
+        for sql in [
+            "WITH c AS (SELECT 1 AS n UNION ALL SELECT n FROM d) SELECT n FROM c",
+            "WITH c AS (SELECT a, c FROM d UNION ALL SELECT a, c FROM d) SELECT a FROM c",
+        ] {
+            assert!(!tr(&e, sql).contains("RECURSIVE"), "{sql}");
+        }
+    }
+
+    /// Mutation: without `no_deferral` the clause was dropped and the key
+    /// checked at once.
+    #[test]
+    fn a_deferred_key_is_refused() {
+        let e = env();
+        for sql in [
+            "CREATE TABLE k (a int, CONSTRAINT u UNIQUE (a) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE k (a int, PRIMARY KEY (a) INITIALLY DEFERRED)",
+            "CREATE TABLE k (a int UNIQUE DEFERRABLE)",
+            "CREATE TABLE k (a int CONSTRAINT u UNIQUE NOT DEFERRABLE)",
+            "ALTER TABLE k ADD CONSTRAINT u UNIQUE (a) DEFERRABLE",
+            "CREATE UNIQUE INDEX u ON k (a) DEFERRABLE",
+        ] {
+            assert_eq!(translate(sql, lex(sql).unwrap(), &e).unwrap_err().number, 102, "{sql}");
+        }
+        let sql = "CREATE TABLE k (a int, CONSTRAINT u UNIQUE CLUSTERED (a) WITH (FILLFACTOR = 90) ON [PRIMARY])";
+        assert!(tr(&e, sql).contains("UNIQUE ("), "its storage clauses go");
     }
 
     /// Flags in arithmetic, negated, compared from the right and as a CASE's

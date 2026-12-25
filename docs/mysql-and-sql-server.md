@@ -219,6 +219,18 @@ same document, so the index answers it:
 Tables whose names start with `__` are not listed by `SHOW TABLES`; a
 PostgreSQL client sees them.
 
+`INSERT … SELECT` reads any query: a table, a `VALUES ROW(…), ROW(…)` list, a
+recursive CTE, and the engine's own `generate_series(1, 3) g` and `unnest(…)`.
+`'x' || g` is `OR` unless `sql_mode` has `PIPES_AS_CONCAT`; a string there is
+error 1064, which names `CONCAT`.
+
+**Deferred constraints.** MySQL checks every key in its own statement and has
+no `DEFERRABLE` or `INITIALLY DEFERRED`: on a `PRIMARY KEY`, `UNIQUE` or index
+of `CREATE TABLE`, `ALTER TABLE` or `CREATE INDEX` they are error 1064, and so
+is `SET CONSTRAINTS`. After a foreign key's `REFERENCES …` the clause reaches
+the engine and is honoured. Declare a deferrable key over the PostgreSQL
+protocol.
+
 **Refused** (an error, never a different answer): stored functions, triggers
 and events (they would run inside the engine's queries), generated columns,
 `UPDATE`/`DELETE … LIMIT` on a table without a primary key, `SPATIAL` indexes,
@@ -303,6 +315,27 @@ client can create and drop its own (`EnsureCreated`, `EnsureDeleted`).
 Database names are found without case (`CREATE DATABASE [DenevColors]`
 makes `denevcolors`, which a login naming `DenevColors` opens), and a
 pooled connection's reset returns to the login's database after a `USE`.
+
+**SET options.** `NOCOUNT`, `XACT_ABORT`, `IMPLICIT_TRANSACTIONS`,
+`LOCK_TIMEOUT`, `ROWCOUNT`, `CONTEXT_INFO`, `FMTONLY`, `NOEXEC`, `PARSEONLY`,
+`SHOWPLAN_*` and `TRANSACTION ISOLATION LEVEL` do what they do there. The
+others that drivers and scripts send are accepted and change nothing, whatever
+their value: `ANSI_NULLS` (`= NULL` is never true), `QUOTED_IDENTIFIER`
+(`"x"` is always a name), the other `ANSI_*`, `ARITHABORT`, `ARITHIGNORE`,
+`TEXTSIZE`, `DATEFORMAT`, `DEADLOCK_PRIORITY`, `STATISTICS`,
+`IDENTITY_INSERT`, … Four are accepted at the value the engine works by and
+refused at another (error 40000): `CONCAT_NULL_YIELDS_NULL ON`,
+`NUMERIC_ROUNDABORT OFF`, `DATEFIRST 7`, `LANGUAGE us_english`. A name that is
+no option, `SET CONSTRAINTS` and `SET ROLE` among them, is error 195.
+
+**Deferred constraints.** T-SQL has none: `DEFERRABLE` or `INITIALLY DEFERRED`
+on a `PRIMARY KEY`, `UNIQUE` or index is error 102. After a foreign key's
+`REFERENCES …` the clause reaches the engine and is honoured.
+
+**Computed rows.** `GENERATE_SERIES(1, 3)` gives a column `value`, also inside
+`INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's
+spelling, works where it is the query's only relation. A CTE that reads itself
+is recursive without a word for it.
 
 **Limits and plans.** `SET ROWCOUNT n` (JDBC's `setMaxRows`) ends every
 result set after `n` rows until `SET ROWCOUNT 0` or the pooled connection's

@@ -20889,6 +20889,18 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
             && names_one_identifier(message)
     {
         "42703"
+    } else if has("column") && has("not found in schema") {
+        // The select list reader's words, met again where a query runs inside
+        // another statement (`INSERT … SELECT`, "subquery failed: Column 'g'
+        // not found in schema"), past the planner's own codes: a name that is
+        // no column, a cast to no type, or text it could not read.
+        if names_one_identifier(message) {
+            "42703"
+        } else if casts_to_unknown_type(message) {
+            "42704"
+        } else {
+            "42601"
+        }
     } else if has("constraint") && has("already exists") {
         // `duplicate_object`: a constraint's name is not a relation's,
         // though the message names its relation ("constraint \"c\" for
@@ -29212,6 +29224,9 @@ mod sqlstate_tests {
             ("relation 'nope' does not exist", "42P01"),
             ("Table not found", "42P01"),
             ("column 'nope' does not exist", "42703"),
+            ("subquery failed: Column 'g' not found in schema", "42703"),
+            ("subquery failed: Column 't.g' not found in schema", "42703"),
+            ("subquery failed: Column ''x' OR g' not found in schema", "42601"),
             ("operator does not exist: date = text", "42883"),
             (
                 "could not compile the query plan: operator does not exist: jsonb = integer",

@@ -43,6 +43,39 @@ const TOO_MANY_CONNECTIONS: &str =
     "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
 
+/// T-SQL's SET options that are accepted and change nothing here. Any name
+/// not known at all is error 195 (`Session::set_option`).
+const WITHOUT_EFFECT: &[&str] = &[
+    "ANSI_DEFAULTS",
+    "ANSI_NULLS",
+    "ANSI_NULL_DFLT_OFF",
+    "ANSI_NULL_DFLT_ON",
+    "ANSI_PADDING",
+    "ANSI_WARNINGS",
+    "ARITHABORT",
+    "ARITHIGNORE",
+    "CONCAT_NULL_YIELDS_NULL",
+    "CURSOR_CLOSE_ON_COMMIT",
+    "DATEFORMAT",
+    "DEADLOCK_PRIORITY",
+    "DISABLE_DEF_CNST_CHK",
+    "FIPS_FLAGGER",
+    "FORCEPLAN",
+    "IDENTITY_INSERT",
+    "NO_BROWSETABLE",
+    "NUMERIC_ROUNDABORT",
+    "OFFSETS",
+    "QUERY_GOVERNOR_COST_LIMIT",
+    "QUOTED_IDENTIFIER",
+    "REMOTE_PROC_TRANSACTIONS",
+    "RESULT_SET_CACHING",
+    "SHOWPLAN_ALL",
+    "SHOWPLAN_TEXT",
+    "SHOWPLAN_XML",
+    "STATISTICS",
+    "TEXTSIZE",
+];
+
 /// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
 /// batch that writes runs as one unit (`BatchUnit`) so that a compile error
 /// can leave it as if nothing ran: SQL Server compiles a batch whole and
@@ -4006,14 +4039,33 @@ impl Session {
     }
 
     async fn set_option(&mut self, tokens: &[Token], params: Option<&ParamCtx>) -> Result<Flow, TsqlError> {
+        // `SET ANSI_NULLS, QUOTED_IDENTIFIER ON`: each takes the value.
+        let mut options = vec![tokens.get(1).and_then(|t| t.upper()).unwrap_or_default()];
+        while tokens.get(options.len() * 2).is_some_and(|t| t.is_op(",")) {
+            options.push(tokens.get(options.len() * 2 + 1).and_then(|t| t.upper()).unwrap_or_default());
+        }
+        for option in &options {
+            self.set_one_option(option, options.len() > 1, tokens, params).await?;
+        }
+        Ok(Flow::Next)
+    }
+
+    /// `option` (upper case) of the SET statement `tokens`; `listed` when it
+    /// names several.
+    async fn set_one_option(
+        &mut self,
+        option: &str,
+        listed: bool,
+        tokens: &[Token],
+        params: Option<&ParamCtx>,
+    ) -> Result<(), TsqlError> {
         let words: Vec<String> = tokens.iter().skip(1).filter_map(|t| t.upper()).collect();
-        let first = words.first().cloned().unwrap_or_default();
         let on = || words.last().map(|w| w == "ON").unwrap_or(false);
-        match first.as_str() {
+        match option {
             "NOCOUNT" => self.nocount = on(),
             "XACT_ABORT" => self.xact_abort = on(),
             "IMPLICIT_TRANSACTIONS" => self.implicit_transactions = on(),
-            "TRANSACTION" => {
+            "TRANSACTION" | "TRAN" => {
                 let at = words.iter().position(|w| w == "LEVEL").ok_or_else(|| {
                     TsqlError::syntax("SET TRANSACTION ISOLATION LEVEL was expected")
                 })?;
@@ -4072,16 +4124,47 @@ impl Session {
             }
             "FMTONLY" => self.fmtonly = on(),
             "NOEXEC" => self.noexec = on(),
-            // Settled before the batch ran (`held_back`).
+            // Settled before the batch ran (`held_back`), which reads it alone.
+            "PARSEONLY" if listed && on() => return Err(TsqlError::unsupported("SET PARSEONLY ON in a list of options")),
             "PARSEONLY" => {}
             "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "SHOWPLAN_XML" if on() => return Err(plan::not_alone()),
-            // Accepted, with no effect here: ANSI_NULLS, QUOTED_IDENTIFIER,
-            // ANSI_WARNINGS, ANSI_PADDING, ARITHABORT, CONCAT_NULL_YIELDS_NULL,
-            // TEXTSIZE, DATEFORMAT, DATEFIRST, LANGUAGE, DEADLOCK_PRIORITY,
-            // STATISTICS, IDENTITY_INSERT, ...
-            _ => {}
+            // These would change answers the engine gives one way: taken at
+            // the value it works by, which drivers send, and refused at any
+            // other.
+            "CONCAT_NULL_YIELDS_NULL" if !on() => {
+                return Err(TsqlError::unsupported("SET CONCAT_NULL_YIELDS_NULL OFF"));
+            }
+            "NUMERIC_ROUNDABORT" if on() => return Err(TsqlError::unsupported("SET NUMERIC_ROUNDABORT ON")),
+            "DATEFIRST" => {
+                let day = self.evaluate(&tokens[2..], params).await?.text().unwrap_or_default();
+                if day.trim() != "7" {
+                    return Err(TsqlError::unsupported(format!("SET DATEFIRST {} (the week starts on day 7, Sunday)", day.trim())));
+                }
+            }
+            "LANGUAGE" => {
+                let name = match tokens.get(2).and_then(|t| t.ident()) {
+                    Some(n) => n.to_string(),
+                    None => self.evaluate(&tokens[2..], params).await?.text().unwrap_or_default(),
+                };
+                if !["us_english", "English"].iter().any(|n| n.eq_ignore_ascii_case(name.trim())) {
+                    return Err(TsqlError::unsupported(format!("SET LANGUAGE {} (us_english is)", name.trim())));
+                }
+            }
+            // `SET (…)` is the tail of an ALTER refused before it.
+            "" if tokens.get(1).is_some_and(|t| t.is_op("(")) => {}
+            "" => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'SET'.")),
+            o if WITHOUT_EFFECT.contains(&o) => {}
+            // `SET CONSTRAINTS ALL DEFERRED`, `SET ROLE r`: no T-SQL option.
+            // Passed over, it told a client that asked for something else
+            // that it was done.
+            _ => {
+                let written = tokens.iter().skip(1).filter_map(|t| t.ident()).find(|w| w.eq_ignore_ascii_case(option));
+                let mut e = TsqlError::new(195, format!("'{}' is not a recognized SET option.", written.unwrap_or(option)));
+                e.class = 15;
+                return Err(e);
+            }
         }
-        Ok(Flow::Next)
+        Ok(())
     }
 
     /// `0x…` or a binary variable's bytes; `None` for anything else.
