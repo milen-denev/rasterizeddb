@@ -3542,10 +3542,7 @@ fn call_text_of(
             None => expression.to_string(),
         }
     } else {
-        // Sorted, or the rows of a set, for the first of its rows to be the value.
-        let sorted = (many || crate::core::rql::join::find_phrase(&body, &["ORDER", "BY"], 0).is_some())
-            && ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().all(|kw| crate::core::rql::join::find_keyword(&body, kw, 0).is_none());
-        if sorted { format!("{body} LIMIT 1") } else { body }
+        first_row_only(body, many)
     };
     if routine.return_type == "void" {
         return Ok(format!("(({value}) IS NULL AND NULL)"));
@@ -3555,6 +3552,34 @@ fn call_text_of(
         Some(is_null) => format!("(CASE WHEN {is_null} THEN NULL ELSE {value} END)"),
         None => value,
     })
+}
+
+/// `body` with its first row alone, the value of a function that returns one:
+/// a query of more is no error there, as a subquery's is. `many`: it is known
+/// to give a set. A query that has one row is left as it is, which more of the
+/// passes after this read.
+fn first_row_only(body: String, many: bool) -> String {
+    let at = |kw: &str| crate::core::rql::join::find_keyword(&body, kw, 0);
+    if at("FOR").is_some() {
+        return body;
+    }
+    if ["LIMIT", "OFFSET", "FETCH"].iter().any(|kw| at(kw).is_some()) {
+        let one = at("LIMIT").is_some_and(|limit| body[limit + "LIMIT".len()..].trim() == "1");
+        return if one { body } else { format!("SELECT * FROM ({body}) AS __first LIMIT 1") };
+    }
+    let sorted = crate::core::rql::join::find_phrase(&body, &["ORDER", "BY"], 0).is_some();
+    let rows = match (at("SELECT"), at("FROM")) {
+        (Some(select), Some(from)) if select < from => {
+            let list = &body[select..from];
+            let nested = list["SELECT".len()..].to_ascii_uppercase().contains("SELECT");
+            at("GROUP").is_some()
+                || nested
+                || crate::core::rql::join::find_keyword(list, "OVER", 0).is_some()
+                || !super::distinct_on::calls_an_aggregate(list)
+        }
+        _ => at("VALUES") == Some(0),
+    };
+    if many || sorted || rows { format!("{body} LIMIT 1") } else { body }
 }
 
 /// Whether an argument of a strict function's call is NULL, as a condition:

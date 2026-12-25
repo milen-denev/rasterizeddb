@@ -516,3 +516,58 @@ async fn temporary_tables_have_foreign_keys_and_counters_of_their_own() {
     ])
     .await;
 }
+
+/// An argument's cast to its parameter's type is taken off an outer column that has the type.
+#[test]
+fn an_outer_column_loses_the_cast_to_its_own_type() {
+    let bare = |body: &str| crate::core::rql::lateral::without_casts_for_tests(body, "o");
+    for (body, read) in [
+        ("SELECT b FROM t WHERE a = CAST((o.a) AS integer) LIMIT 1", "SELECT b FROM t WHERE a = o.a LIMIT 1"),
+        ("SELECT b FROM t WHERE (CAST( ( (o.a) ) AS BIGINT ))=a", "SELECT b FROM t WHERE (o.a)=a"),
+        ("SELECT b FROM t WHERE a =(CAST( ( (o.a) ) AS BIGINT )) AND b > 0", "SELECT b FROM t WHERE a =o.a AND b > 0"),
+        ("SELECT b FROM t WHERE (o.a)::integer = a AND o.b::text = 'CAST((o.a) AS integer)'", "SELECT b FROM t WHERE (o.a)::integer = a AND o.b::text = 'CAST((o.a) AS integer)'"),
+        ("SELECT b FROM t WHERE a = o.a::integer", "SELECT b FROM t WHERE a = o.a"),
+        ("SELECT b FROM t WHERE a = CAST((o.a + 1) AS integer) AND x.o.a = 1", "SELECT b FROM t WHERE a = CAST((o.a + 1) AS integer) AND x.o.a = 1"),
+        ("SELECT b FROM t WHERE a = abs(o.a) AND c = CAST((o.a) AS numeric(4, 1))", "SELECT b FROM t WHERE a = abs(o.a) AND c = CAST((o.a) AS numeric(4, 1))"),
+    ] {
+        assert_eq!(bare(body), read, "{body}");
+    }
+}
+
+/// A function of one value answers with the first row of its query; called for many rows, it looks theirs up together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_of_one_value_gives_its_first_row() {
+    agree(&[
+        ("create table d(k int, v int)", &[]),
+        ("create index di on d(k)", &[]),
+        ("insert into d select i % 1500, i from generate_series(1,3000) i", &[]),
+        ("create table o(a int, b bigint, c smallint)", &[]),
+        ("insert into o select i, i, i from generate_series(1,2000) i", &[]),
+        ("create table u(id int primary key, v int)", &[]),
+        ("insert into u select i, i*2 from generate_series(1,2500) i", &[]),
+        ("create function h(int) returns int language sql stable as 'select v from d where k=$1'", &[]),
+        ("create function h2(int) returns int language sql stable as 'select v from d where k=$1 order by v desc limit 5'", &[]),
+        ("create function h3(int) returns int language sql stable as 'select v from d where k=$1 order by v offset 1'", &[]),
+        ("create function h4(int) returns bigint language sql stable as 'select count(*) from d where k=$1'", &[]),
+        ("create function h5(int) returns setof int language sql stable as 'select v from d where k=$1'", &[]),
+        ("create function h6(int) returns int language sql stable as 'with x as (select v from d where k=$1) select v from x order by v'", &[]),
+        ("create function h7(int) returns int language sql stable as 'select v from u where id=$1'", &[]),
+        ("create function h8(int) returns int language sql stable as 'values ($1), (2)'", &[]),
+        ("select h(1) is not null, h2(1), h3(1), h4(1), h6(1), h7(1), h8(1)", &["t,1501,1501,2,1,2,1"]),
+        ("select sum(h7(a)), count(h7(a)), min(h7(a)), max(h7(a)) from o", &["4002000,2000,2,4000"]),
+        ("select sum(h7(c)), count(h7(c)) from o", &["4002000,2000"]),
+        ("select count(h(a)), sum(h(a) % 1500) from o", &["1499,1124250"]),
+        ("select sum(h2(a)), sum(h3(a)), sum(h4(a)), sum(h6(a)), sum(h8(a)) from o where a > 1300 and a < 1600", &["577100,577100,398,278600,433550"]),
+        ("select count(*), sum(x) from o, lateral h5(o.a) x", &["2998,4497000"]),
+        ("select count(*) from (select h5(a) from o) s", &["2998"]),
+        ("select a, h7(a), h4(a), h2(a) from o where a in (1, 1499, 1500, 1999) order by a", &["1,2,2,1501", "1499,2998,2,2999", "1500,3000,0,NULL", "1999,3998,0,NULL"]),
+        ("select sum((select v from u where u.id = o.a)), sum((select v from u where u.id = o.b)), sum((select v from u where u.id = o.c)) from o", &["4002000,4002000,4002000"]),
+        ("select sum((select v from d where d.k = o.a)) from o", &["!21000"]),
+        ("select count(*), sum(x.v) from o left join lateral (select v from d where d.k = o.a) x on true", &["3499,4497000"]),
+        ("select count(*), sum(x.v) from o left join lateral (select v from d where d.k = o.a order by v desc limit 1) x on true", &["2000,3372750"]),
+        ("insert into o values (null, null, null)", &[]),
+        ("select count(*), count(x.v) from o left join lateral (select v from u where u.id = o.a) x on true", &["2001,2000"]),
+        ("select h7(a) from o where a is null", &["NULL"]),
+    ])
+    .await;
+}
