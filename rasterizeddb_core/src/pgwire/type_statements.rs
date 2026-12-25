@@ -534,11 +534,21 @@ async fn alter_domain(
                 return Ok(Err(("42710", format!("constraint \"{to}\" for domain {name} already exists"))));
             }
             for (table, column) in &columns {
+                // The column's constraint as it is kept: a query in the
+                // domain's was answered when the column was made.
+                let kept = database.schema_view(table).and_then(|v| {
+                    let name = check_name(column, from);
+                    v.schema().checks.iter().find(|c| !c.is_deleted && c.name == name).map(|c| c.expression.clone())
+                });
+                let kept = match kept {
+                    Some(kept) => kept,
+                    None if policy_paths::holds_a_query(&expr) => continue,
+                    None => domains::value_as(&expr, &quote_ident(column)),
+                };
                 statements.push(format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})",
+                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({kept})",
                     quote_ident(table),
-                    quote_ident(&check_name(column, to)),
-                    domains::value_as(&expr, &quote_ident(column))
+                    quote_ident(&check_name(column, to))
                 ));
                 if has_constraint(table, &check_name(column, from)) {
                     statements.push(format!(

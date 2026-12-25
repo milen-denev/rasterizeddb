@@ -888,6 +888,73 @@ pub(super) async fn declaration_refusal(
     }
 }
 
+/// The refusal of what the domains the declaration `stmt` names bring into
+/// it (`domains::queries_brought`), by the rights of each domain's owner,
+/// who wrote it: a superuser's may read anything. One with no owner on
+/// record is held to the session's role.
+pub(super) async fn domain_reads_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    resolved: bool,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    // (The query of a `CREATE TABLE … AS` is asked whole, as any is.)
+    if state.principal.may_administer() || crate::core::rql::lock_set::declared_queries(stmt).1 {
+        return None;
+    }
+    let tx = state.current_tx();
+    let brought = match crate::core::rql::domains::queries_brought(database, stmt, tx).await {
+        Ok(brought) if brought.is_empty() => return None,
+        Ok(brought) => brought,
+        Err(refusal) => return Some(refusal),
+    };
+    let rows = match privileges::load_shared(database, tx).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let none = std::collections::HashSet::new();
+    for (domain, queries) in brought {
+        let owner = match privileges::owner_of(&rows, &format!("@domain:{domain}")) {
+            Some(owner) if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) => continue,
+            Some(owner) => owner,
+            None => state.principal.name.as_str(),
+        };
+        for query in queries {
+            if let Some(refusal) = Box::pin(declared_query_refusal(database, state, owner, resolved, &none, &query, true)).await {
+                return Some(refusal);
+            }
+        }
+    }
+    None
+}
+
+/// The refusal of `query`, one a declaration holds, by the rights of `me`, no
+/// superuser; `named_before` are relations not asked for. With `policies`, a
+/// table whose policies hold `me` is refused too.
+async fn declared_query_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    me: &str,
+    resolved: bool,
+    named_before: &std::collections::HashSet<String>,
+    query: &str,
+    policies: bool,
+) -> Option<(&'static str, String)> {
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    let tx = state.current_tx();
+    let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, query) };
+    let query = crate::core::sql_scan::statement_shorthands(named.as_deref().unwrap_or(query)).into_owned();
+    let asks = Asks { asked: named_before, own: &own, engines: false };
+    if let Some(refusal) = Box::pin(check_reading(database, me, tx, &query, &asks)).await {
+        return Some(refusal);
+    }
+    if !policies {
+        return None;
+    }
+    let message = "an expression that reads a table with row-level security is not supported in a declaration";
+    Box::pin(super::policy_paths::held_refusal_of(database, me, tx, &[query], message)).await
+}
+
 /// The refusal of what the functions `query` calls read, by the rights of
 /// the session's role, which was asked for `query` itself.
 pub(super) async fn called_reads_refusal(database: &Arc<Database>, state: &SessionState, query: &str) -> Option<(&'static str, String)> {
@@ -949,18 +1016,9 @@ pub(super) async fn declared_reads_refusal(
             asked.swap_remove(at);
             continue;
         }
-        let query = temporaries(&query).unwrap_or(query);
-        let query = crate::core::sql_scan::statement_shorthands(&query).into_owned();
-        let asks = Asks { asked: &named_before, own: &own, engines: false };
-        if let Some(refusal) = Box::pin(check_reading(database, me, tx, &query, &asks)).await {
-            return Some(refusal);
-        }
         // (Of a `CREATE TABLE … AS` the policies are put in the query.)
-        if !source {
-            let message = "an expression that reads a table with row-level security is not supported in a declaration";
-            if let Some(refusal) = Box::pin(super::policy_paths::held_refusal_of(database, me, tx, &[query], message)).await {
-                return Some(refusal);
-            }
+        if let Some(refusal) = Box::pin(declared_query_refusal(database, state, me, resolved, &named_before, &query, !source)).await {
+            return Some(refusal);
         }
     }
     None

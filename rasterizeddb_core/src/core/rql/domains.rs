@@ -606,6 +606,39 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     rewrite_with(sql, &defs)
 }
 
+/// The queries the domains a declaration names bring into it, by domain:
+/// those of its base type and its checks, and of its default where the
+/// column has none of its own.
+pub(crate) async fn queries_brought(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<(String, Vec<String>)>, Refusal> {
+    ensure_loaded(database).await;
+    let mentioned = database.domains.mentioned_in(sql);
+    if mentioned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let defs = load(database, Some(&mentioned), tx).await.map_err(|e| refusal("XX000", e))?;
+    Ok(defs.iter().filter_map(|d| Some((d.name.clone(), brought_by(d, sql)?))).collect())
+}
+
+/// [`queries_brought`] by `domain`; `None` when it brings none.
+fn brought_by(domain: &Domain, sql: &str) -> Option<Vec<String>> {
+    // As each stands in a declaration: a check is written in parentheses.
+    let queries = |part: &str| crate::core::rql::lock_set::queries_in(&format!("({part})"));
+    let mut out = queries(&domain.base);
+    out.extend(domain.checks.iter().flat_map(|(_, expr)| queries(expr)));
+    let of_default = domain.default.as_deref().map(|d| (d, queries(d))).filter(|(_, found)| !found.is_empty());
+    if out.is_empty() && of_default.is_none() {
+        return None;
+    }
+    // (One that cannot be written out is refused where it is.)
+    let text = rewrite_with(sql, std::slice::from_ref(domain)).ok()??;
+    if let Some((default, found)) = of_default
+        && text.matches(default).count() > sql.matches(default).count()
+    {
+        out.extend(found);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// [`rewrite`] over the domains `defs`.
 pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusal> {
     if parse_domain_statement(sql).is_some() {
@@ -929,6 +962,21 @@ mod tests {
             DomainStatement::Drop { names: vec!["a".into(), "b".into()], if_exists: true, cascade: true }
         );
         assert!(parse_domain_statement("CREATE TABLE domain (x int)").is_none());
+    }
+
+    #[test]
+    fn a_domain_brings_the_queries_of_its_definition() {
+        let d = parse_definition("d", "text DEFAULT (SELECT v FROM t) CHECK (VALUE IN (SELECT w FROM u))").unwrap();
+        let brought = |sql: &str| brought_by(&d, sql).unwrap_or_default();
+        assert_eq!(brought("CREATE TABLE n (id int, c d)"), ["SELECT w FROM u", "SELECT v FROM t"]);
+        assert_eq!(brought("ALTER TABLE n ADD COLUMN c d DEFAULT 'x'"), ["SELECT w FROM u"]);
+        assert_eq!(brought("CREATE TABLE n (id int, c text DEFAULT 'x'::d)"), ["SELECT w FROM u"]);
+        assert!(brought("CREATE TABLE d (id int)").is_empty());
+        assert_eq!(brought_by(&posint(), "CREATE TABLE n (c posint)"), None);
+        for sql in ["CREATE DOMAIN d AS (int)", "CREATE DOMAIN d AS (SELECT v FROM t)", "CREATE DOMAIN d varchar((SELECT 1))"] {
+            assert_eq!(parse_domain_statement(sql).unwrap().unwrap_err().0, "42601", "{sql}");
+        }
+        assert!(parse_domain_statement("CREATE DOMAIN d AS numeric(10, 2)").unwrap().is_ok());
     }
 
     #[test]

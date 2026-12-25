@@ -1681,3 +1681,55 @@ async fn a_query_in_any_ddl_is_read_with_the_rights_of_its_role() {
     let e = refused(&db, &mut s, "CREATE DOMAIN d AS (SELECT v::int FROM closed_t WHERE id = 1)").await;
     assert!(e.contains("42601"), "{e}");
 }
+
+/// What a domain's definition reads follows the rights of the domain's owner
+/// at each use, whoever uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_domain_reads_with_the_rights_of_its_owner() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "user_role"]).await;
+    for sql in [
+        "GRANT CREATE ON SCHEMA public TO maker, user_role",
+        "CREATE TABLE src (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO src (id, v) VALUES (1, 'o')",
+        "GRANT SELECT ON src TO maker",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE DOMAIN first_v AS text DEFAULT (SELECT v FROM src WHERE id = 1)").await;
+    ok(&db, &mut s, "CREATE DOMAIN one_of AS text CHECK (VALUE IN (SELECT v FROM src))").await;
+    ok(&db, &mut s, "CREATE TABLE picked (id INT PRIMARY KEY, a one_of)").await;
+    // Another role uses it as its owner may.
+    act_as(&mut s, Some("user_role"));
+    ok(&db, &mut s, "CREATE TABLE a0 (id INT PRIMARY KEY, c first_v)").await;
+    ok(&db, &mut s, "INSERT INTO a0 (id) VALUES (1)").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT c FROM a0").await.as_deref(), Some("o"));
+    act_as(&mut s, None);
+    ok(&db, &mut s, "REVOKE SELECT ON src FROM maker").await;
+    for role in ["maker", "user_role"] {
+        act_as(&mut s, Some(role));
+        let e = refused(&db, &mut s, &format!("CREATE TABLE {role}_b (id INT PRIMARY KEY, c first_v)")).await;
+        assert!(e.contains("42501"), "{role}: {e}");
+        // A default of the column's own is read in its place.
+        ok(&db, &mut s, &format!("CREATE TABLE {role}_c (id INT PRIMARY KEY, c first_v DEFAULT 'x')")).await;
+        let e = refused(&db, &mut s, &format!("ALTER TABLE {role}_c ADD COLUMN d first_v")).await;
+        assert!(e.contains("42501"), "{role}: {e}");
+    }
+    // Its constraint is renamed as the columns keep it.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "ALTER DOMAIN one_of RENAME CONSTRAINT one_of_check TO listed").await;
+    ok(&db, &mut s, "INSERT INTO picked (id, a) VALUES (1, 'o')").await;
+    let e = refused(&db, &mut s, "INSERT INTO picked (id, a) VALUES (2, 'p')").await;
+    assert!(e.contains("listed"), "{e}");
+    // The policies of what it reads hold its owner.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON src TO maker").await;
+    act_as(&mut s, Some("user_role"));
+    ok(&db, &mut s, "CREATE TABLE a1 (id INT PRIMARY KEY, c first_v)").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "ALTER TABLE src ENABLE ROW LEVEL SECURITY").await;
+    act_as(&mut s, Some("user_role"));
+    refused(&db, &mut s, "CREATE TABLE a2 (id INT PRIMARY KEY, c first_v)").await;
+}

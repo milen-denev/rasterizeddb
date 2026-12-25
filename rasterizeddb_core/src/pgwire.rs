@@ -12926,6 +12926,15 @@ where
             return Ok(());
         }
     };
+    // What a domain's definition reads is read again where the domain is
+    // used: with its owner's rights.
+    if with_types.is_some()
+        && !state.principal.may_administer()
+        && crate::core::rql::lock_set::is_declaration(stmt)
+        && let Some((code, message)) = Box::pin(privilege_statements::domain_reads_refusal(database, state, resolved, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let stmt = with_types.as_deref().unwrap_or(stmt);
     // `obj_description` / `col_description` from the stored comments.
     let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
