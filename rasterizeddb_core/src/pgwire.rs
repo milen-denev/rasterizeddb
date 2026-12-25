@@ -11879,15 +11879,18 @@ where
     };
     // Before any pass puts a function's body, or a query's value, in it.
     if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
-        && let Some((code, message)) = crate::core::rql::declared_text::refusal(database, stmt)
+        && let Some(refused) = crate::core::rql::declared_text::refusal(database, stmt)
     {
+        // Whose the table is comes first, as in PostgreSQL.
+        let (code, message) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await.unwrap_or(refused);
         return fail_statement(state, stream, code, &message).await;
     }
     if !(state.view_internal || state.partition_internal || state.system_catalog || state.system_statement)
         && crate::core::rql::declared_text::is_index(stmt)
-        && let Some((code, message)) =
+        && let Some(refused) =
             Box::pin(crate::core::rql::declared_text::changing_function(database, stmt, state.current_tx())).await
     {
+        let (code, message) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await.unwrap_or(refused);
         return fail_statement(state, stream, code, &message).await;
     }
     // A client's own collations, by the engine's names (`rql::collations`).
