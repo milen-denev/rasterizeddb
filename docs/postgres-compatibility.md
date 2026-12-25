@@ -2663,9 +2663,13 @@ source) all run now and are no longer gaps. What is still missing:
   A `VOLATILE` function that reads the table its statement writes sees the rows
   written before its own in `VALUES`, in the list of an `INSERT … SELECT` (of
   each arm of a `UNION ALL` too, when nothing sorts or cuts the whole) and in
-  the `SET` of a write to one table. In a `WHERE`, in `UPDATE … FROM` and in a
-  write to a partitioned parent it may see the table as it was when the
-  statement began; use a trigger or a loop in PL/pgSQL where that matters.
+  the `SET` and the `WHERE` of an `UPDATE` or a `DELETE`, joined ones and those
+  of a partitioned parent included. It may still see the table as it was when
+  the statement began where it stands beside a query of the statement's own, in
+  a joined write of a table without a key or within a `WITH`, and in the
+  condition of an `UPDATE` that changes the partition key; use a trigger or a
+  loop in PL/pgSQL where that matters. Such a write is made a row at a time:
+  declare a function `STABLE` where it is not to see the rows written.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

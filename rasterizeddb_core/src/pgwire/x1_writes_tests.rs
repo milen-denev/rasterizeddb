@@ -120,3 +120,129 @@ async fn rows_alike_of_a_column_only_table() {
     ])
     .await;
 }
+
+/// A function in the condition of a write is asked of each row at its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_reads_the_rows_written_before() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create function f() returns bigint language sql as 'select count(*) from t'", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select count(*) into x from t; return x; end $$", &[]),
+        ("insert into t select a, 0 from generate_series(1, 5) a", &[]),
+        ("delete from t where f() > 3 returning id", &["1", "2"]),
+        ("truncate t", &[]),
+        ("insert into t select a, 0 from generate_series(1, 5) a", &[]),
+        ("delete from t where g() > 2 returning id", &["1", "2", "3"]),
+        ("truncate t", &[]),
+        ("insert into t select a, 0 from generate_series(1, 6) a", &[]),
+        ("delete from t where id > 1 and g() > 4 returning id", &["2", "3"]),
+        ("create table u (id int primary key, n bigint)", &[]),
+        ("create sequence sq", &[]),
+        ("create function f2() returns bigint language sql as 'select sum(n) from u'", &[]),
+        ("create function g2() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from u; return x; end $$", &[]),
+        ("insert into u values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update u set n = n + 1 where f2() < 6 returning id, n", &["1,2", "2,2"]),
+        ("truncate u", &[]),
+        ("insert into u values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update u set n = n + nextval('sq') where g2() < 7 and id < 4 returning id, n", &["1,2", "2,3"]),
+        ("select nextval('sq')", &["3"]),
+        ("truncate u", &[]),
+        ("insert into u values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update u set n = f2() where g2() < 8 returning id, n", &["1,4", "2,7"]),
+        ("update u set n = 100 / (n - n) where f2() < 0", &[]),
+    ])
+    .await;
+}
+
+/// The same of rows that are alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_over_rows_without_a_key() {
+    answers(&[
+        ("create table k (a int, v bigint)", &[]),
+        ("insert into k values (1, 1), (1, 1), (1, 1), (2, 5)", &[]),
+        ("create function s() returns bigint language sql as 'select sum(v) from k'", &[]),
+        ("create function s2() returns bigint language plpgsql as $$ begin return (select sum(v) from k); end $$", &[]),
+        ("update k set v = v + 1 where s() < 10", &[]),
+        ("select a, v from k order by 1, 2", &["1,1", "1,2", "1,2", "2,5"]),
+        ("truncate k", &[]),
+        ("insert into k values (1, 2), (1, 2), (1, 2), (1, 2)", &[]),
+        ("delete from k where s2() > 5", &[]),
+        ("select a, v from k order by 1, 2", &["1,2", "1,2"]),
+    ])
+    .await;
+}
+
+/// What a joined write sets, asks and returns by a function is of the rows
+/// written before each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_in_a_joined_write() {
+    answers(&[
+        ("create table t (id int primary key, n bigint)", &[]),
+        ("create table s (id int primary key, c int)", &[]),
+        ("create function f() returns bigint language sql as 'select sum(n) from t'", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from t; return x; end $$", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("insert into s values (1, 1), (2, 1), (3, 1)", &[]),
+        ("update t set n = f() + s.c from s where s.id = t.id", &[]),
+        ("select id, n from t order by id", &["1,5", "2,9", "3,17", "4,1"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update t set n = g() + s.c from s where s.id = t.id returning t.id, t.n, s.c, g()", &["1,5,1,8", "2,9,1,16", "3,17,1,32"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update t set n = t.n + 1 from s where s.id = t.id and f() < 6", &[]),
+        ("select id, n from t order by id", &["1,2", "2,2", "3,1", "4,1"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("update t set n = t.n + c from s where s.id = t.id and g() < 5", &[]),
+        ("select id, n from t order by id", &["1,2", "2,1", "3,1", "4,1"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("delete from t using s where s.id = t.id and f() > 3", &[]),
+        ("select id, n from t order by id", &["2,1", "3,1", "4,1"]),
+        ("truncate t", &[]),
+        ("insert into t values (1, 1), (2, 1), (3, 1), (4, 1)", &[]),
+        ("delete from t using s where s.id = t.id and g() > 2", &[]),
+        ("select id, n from t order by id", &["3,1", "4,1"]),
+    ])
+    .await;
+}
+
+/// A function in the condition of a write of a partitioned table, and in a
+/// joined one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_of_a_write_through_a_parent() {
+    answers(&[
+        ("create table p (id int primary key, n bigint) partition by range (id)", &[]),
+        ("create table p1 partition of p for values from (0) to (10)", &[]),
+        ("create table p2 partition of p for values from (10) to (20)", &[]),
+        ("create table s (id int primary key, c int)", &[]),
+        ("create function f() returns bigint language sql as 'select sum(n) from p'", &[]),
+        ("create function g() returns bigint language plpgsql as $$ declare x bigint; begin select sum(n) into x from p; return x; end $$", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("insert into s values (1, 1), (2, 1), (11, 1)", &[]),
+        ("update p set n = n + 1 where f() < 7", &[]),
+        ("select id, n from p order by id", &["1,2", "2,2", "11,2", "12,1"]),
+        ("truncate p", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("update p set n = p.n + 1 where g() < 6 and p.id > 1", &[]),
+        ("select id, n from p order by id", &["1,1", "2,2", "11,2", "12,1"]),
+        ("truncate p", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("delete from p where f() > 1", &[]),
+        ("select id, n from p order by id", &["12,1"]),
+        ("truncate p", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("delete from p where g() > 2", &[]),
+        ("select id, n from p order by id", &["11,1", "12,1"]),
+        ("truncate p", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("update p set n = f() + s.c from s where s.id = p.id", &[]),
+        ("select id, n from p order by id", &["1,5", "2,9", "11,17", "12,1"]),
+        ("truncate p", &[]),
+        ("insert into p values (1, 1), (2, 1), (11, 1), (12, 1)", &[]),
+        ("update p set n = g() + s.c from s where s.id = p.id and g() < 9", &[]),
+        ("select id, n from p order by id", &["1,5", "2,9", "11,1", "12,1"]),
+    ])
+    .await;
+}

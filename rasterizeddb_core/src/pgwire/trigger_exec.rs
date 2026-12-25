@@ -3898,6 +3898,115 @@ struct RowWrite {
     one_of: bool,
 }
 
+/// How a write whose rows were read without a lock finds one again: a
+/// condition that waits for the row's turn may leave it alone.
+struct Unlocked {
+    /// Its query up to the `FROM` list, and its condition.
+    select: String,
+    where_clause: String,
+    /// What the target's columns go by there, with its point.
+    point: String,
+    /// The columns whose new values it gives, after the row's own.
+    set: Vec<String>,
+}
+
+/// A row as it is once it is locked.
+enum Again {
+    Same,
+    Gone,
+    /// Written by another transaction since: what the query gives for it now,
+    /// after the types of that.
+    Changed(Vec<u32>, Vec<Vec<Option<String>>>),
+}
+
+impl Unlocked {
+    /// Locks the row `was` of `quoted` by its key.
+    async fn lock(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        quoted: &str,
+        schema: &crate::core::row::schema::TableSchema,
+        fields: &[crate::core::row::schema::SchemaField],
+        was: &Values,
+    ) -> io::Result<Result<Again, Failure>> {
+        let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+        let text = format!("SELECT {columns} FROM {quoted} WHERE {} FOR UPDATE", key_match(schema, fields, was));
+        // (The write's own lock: see [`locked_then_read`].)
+        let was_internal = std::mem::replace(&mut state.partition_internal, true);
+        let read = read_fresh(database, state, &text).await;
+        state.partition_internal = was_internal;
+        let now = match read? {
+            Ok(rows) => rows.rows.into_iter().next(),
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        let Some(now) = now else { return Ok(Ok(Again::Gone)) };
+        if fields.iter().zip(was).zip(&now).all(|((f, (_, was)), now)| compared(f, was) == compared(f, now)) {
+            return Ok(Ok(Again::Same));
+        }
+        let these = key_match_as(schema, fields, was, &self.point);
+        let condition = self.where_clause.get("WHERE".len()..).map(str::trim).filter(|c| !c.is_empty());
+        let both = condition.map_or_else(|| these.clone(), |c| format!("({c}) AND ({these})"));
+        Ok(match read_fresh(database, state, &format!("{} WHERE {both}", self.select)).await? {
+            Ok(rows) => Ok(Again::Changed(rows.types, rows.rows)),
+            Err(e) => Err(failure(e)),
+        })
+    }
+
+    /// `rows`, which [`Self::lock`] found, as the writes of `event` they are.
+    async fn writes(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        fields: &[crate::core::row::schema::SchemaField],
+        event: Event,
+        assigned: &[String],
+        types: &[u32],
+        rows: Vec<Vec<Option<String>>>,
+    ) -> io::Result<Result<Vec<RowWrite>, Failure>> {
+        let mut writes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let old: Values = fields.iter().zip(&row).map(|(f, v)| (f.name.clone(), v.clone())).collect();
+            let mut new = (event == Event::Update).then(|| old.clone());
+            if let Some(new) = &mut new {
+                let given = &row[fields.len().min(row.len())..];
+                let types = types.get(fields.len()..).unwrap_or_default();
+                if let Err(e) = give(database, state, fields, new, &self.set, types, given).await? {
+                    return Ok(Err(e));
+                }
+            }
+            let beside = row.get(fields.len() + self.set.len()..).map(<[Option<String>]>::to_vec).unwrap_or_default();
+            writes.push(RowWrite { event, old: Some(old), new, assigned: assigned.to_vec(), copies: None, fired: false, moved: None, beside, one_of: false });
+        }
+        Ok(Ok(writes))
+    }
+}
+
+/// Gives the `columns` of `new` the values `given`, of these `types`, as an
+/// assignment does.
+async fn give(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: &mut Values,
+    columns: &[String],
+    types: &[u32],
+    given: &[Option<String>],
+) -> io::Result<Result<(), Failure>> {
+    for (at, column) in columns.iter().enumerate() {
+        let Some(f) = field(fields, column) else { continue };
+        let value = given.get(at).cloned().flatten();
+        let value = match as_assigned(database, state, f, types.get(at).copied().unwrap_or(0), value).await? {
+            Ok(value) => value,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(cell) = new.iter_mut().find(|(n, _)| *n == f.name) {
+            cell.1 = value;
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// The `FROM` list and the `WHERE` a write finds its rows by, where they are
 /// read out of `held` first.
 fn read_held(
@@ -4149,6 +4258,17 @@ async fn fire_write(
     let mut beside: Vec<Beside> = Vec::new();
     // What an `UPDATE` sets that is worked out when the row's turn comes.
     let mut in_turn: Vec<later_calls::Own<'_>> = Vec::new();
+    // What of its condition is asked of a row then, what it sets only where
+    // that holds (a query for the row, and the columns it gives values to),
+    // and the columns it sets to their defaults.
+    let mut conditions: Vec<later_calls::Own<'_>> = Vec::new();
+    let condition_acts = fired.later().is_some_and(|later| later.condition_acts);
+    let mut set_then: Option<(String, String, Vec<String>)> = None;
+    let mut defaulted_then: Vec<&crate::core::row::schema::SchemaField> = Vec::new();
+    // The rows are read without a lock until then, and those a join gives
+    // twice are written once.
+    let mut unlocked: Option<Unlocked> = None;
+    let mut joined_written: std::collections::HashSet<String> = std::collections::HashSet::new();
     match event {
         // `trigger_whole::run_truncate`'s: it has several tables.
         Event::Truncate => return Ok(Err(("XX000".into(), "a TRUNCATE is not written row by row".into()))),
@@ -4219,7 +4339,31 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            if let (Some(list), Some(joined)) = (returning_list.as_deref(), target.joined) {
+            let list = if event == Event::Update {
+                match read_set(schema, fields, table, &format!("UPDATE t SET {}", target.set)) {
+                    Ok(list) => list,
+                    Err(e) => return Ok(Err(e)),
+                }
+            } else {
+                SetList { set: Vec::new(), defaulted: Vec::new(), by_word: Vec::new() }
+            };
+            for term in fired.later().map(|later| later.condition.clone()).unwrap_or_default() {
+                conditions.push(later_calls::Own::new(database, state, with, "", &term, true).await);
+            }
+            // Whether the rows of a join are each worked out at their turn.
+            let joined_in_turn = target.joined.is_some()
+                && began.is_none()
+                && fired.later().is_some_and(|later| !later.set.is_empty() || !later.condition.is_empty());
+            // What of the other relations it reads, beside the `RETURNING`.
+            let mut named: Vec<String> = returning_list.iter().cloned().collect();
+            if let Some(later) = fired.later().filter(|_| target.joined.is_some()) {
+                named.extend(later.set.iter().map(|(_, value)| value.clone()).chain(later.condition.iter().cloned()));
+                named.extend(
+                    list.set.iter().map(|(_, value)| value).filter(|v| joined_in_turn && crate::core::sql_scan::may_answer_anew(v)).cloned(),
+                );
+            }
+            let named = Some(named.join(", ")).filter(|named| !named.is_empty());
+            if let (Some(list), Some(joined)) = (named.as_deref(), target.joined) {
                 let from = format!("{}, {joined}", target.text);
                 let read = Box::pin(returned_beside(database, state, with, &from, joined, list, &known_as, fields));
                 match read.await? {
@@ -4237,14 +4381,6 @@ async fn fire_write(
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            let list = if event == Event::Update {
-                match read_set(schema, fields, table, &format!("UPDATE t SET {}", target.set)) {
-                    Ok(list) => list,
-                    Err(e) => return Ok(Err(e)),
-                }
-            } else {
-                SetList { set: Vec::new(), defaulted: Vec::new(), by_word: Vec::new() }
-            };
             let set = &list.set;
             by_word = list.by_word.clone();
             let where_clause = crate::core::rql::join::find_keyword(head, "WHERE", 0).map(|at| head[at..].to_string()).unwrap_or_default();
@@ -4253,6 +4389,12 @@ async fn fire_write(
             select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
             // What is worked out for each row before any is written.
             let mut each: Vec<later_calls::Own<'_>> = Vec::new();
+            // (Not a query, which reads as of the statement's start.)
+            let read_out = rls_check.is_some_and(|checks| checks.rows.is_some());
+            let waits = |expr: &str| {
+                !later_calls::asks(expr) && crate::core::rql::functions::called_routines(database, expr).is_empty()
+            };
+            let mut then: Vec<(String, String)> = Vec::new();
             for (i, (column, expr)) in set.iter().enumerate() {
                 let taken_out = fired.later().and_then(|l| l.set.iter().find(|(c, _)| c.eq_ignore_ascii_case(column)));
                 if let Some((_, expr)) = taken_out {
@@ -4265,6 +4407,16 @@ async fn fire_write(
                     select.push_str(&format!(", NULL AS __new_{i}"));
                     continue;
                 }
+                if !conditions.is_empty() && target.joined.is_none() && !read_out && waits(expr) {
+                    then.push((column.clone(), expr.clone()));
+                    select.push_str(&format!(", NULL AS __new_{i}"));
+                    continue;
+                }
+                if joined_in_turn && crate::core::sql_scan::may_answer_anew(expr) {
+                    in_turn.push(later_calls::Own::new(database, state, with, column, expr, false).await);
+                    select.push_str(&format!(", NULL AS __new_{i}"));
+                    continue;
+                }
                 // Rows no key tells apart would share the answer of a query.
                 if key_columns(schema).is_none() && target.joined.is_none() && later_calls::differs_by_row(expr, &target.text) {
                     each.push(later_calls::Own::new(database, state, with, column, expr, false).await);
@@ -4273,6 +4425,11 @@ async fn fire_write(
                 }
                 let own = of_each_row(schema, &target.text, &target.qualifier, target.joined.is_some(), expr);
                 select.push_str(&format!(", ({}) AS __new_{i}", own.as_deref().unwrap_or(expr)));
+            }
+            if !then.is_empty() {
+                let values = then.iter().map(|(_, expr)| format!("({expr})")).collect::<Vec<_>>().join(", ");
+                let columns = then.into_iter().map(|(column, _)| column).collect();
+                set_then = Some((format!("{with}SELECT {values} FROM {}", target.text), format!("{}.", target.qualifier), columns));
             }
             let named = beside.iter().flat_map(|b| b.columns.iter().map(move |(c, _)| (&b.label, c)));
             for (i, (label, column)) in named.enumerate() {
@@ -4313,6 +4470,17 @@ async fn fire_write(
             // every value it was read with (`row_match`).
             let key = key_columns(schema);
             lockable = key.is_some();
+            if lockable && began.is_none() && (!conditions.is_empty() || joined_in_turn) {
+                unlocked = Some(Unlocked {
+                    select: select.clone(),
+                    where_clause: where_clause.clone(),
+                    point: format!("{}.", target.qualifier),
+                    set: set.iter().map(|(column, _)| column.clone()).collect(),
+                });
+            }
+            if !conditions.is_empty() || joined_in_turn {
+                defaulted_then.clone_from(&list.defaulted);
+            }
             // The rows, and how many of each there are where that is known.
             let mut rows: Vec<(Vec<Option<String>>, Option<usize>)> = Vec::new();
             // Those with others like them that are given other values.
@@ -4328,7 +4496,9 @@ async fn fire_write(
                     // A locking read asks for UPDATE, which a role that may
                     // only delete has not (`locked_then_read` locks for it).
                     let may_lock = event == Event::Update || state.principal.may_administer();
-                    let gathered = if may_lock && began.is_none() && !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
+                    let gathered = if unlocked.is_some() {
+                        read_fresh(database, state, &format!("{select} {where_clause}")).await?.map(|rows| (rows.types, rows.rows))
+                    } else if may_lock && began.is_none() && !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
                         // One row by its key: read as it is locked.
                         read_fresh(database, state, &format!("{select} {where_clause} FOR UPDATE")).await?.map(|rows| (rows.types, rows.rows))
                     } else {
@@ -4409,6 +4579,7 @@ async fn fire_write(
             let apart_each = !each.is_empty()
                 || !in_turn.is_empty()
                 || condition.is_some()
+                || !conditions.is_empty()
                 || returns_each;
             let mut one_by_one: Vec<(&Vec<Option<String>>, Option<usize>, bool)> = Vec::with_capacity(rows.len());
             for (i, (row, copies)) in rows.iter().enumerate() {
@@ -4424,7 +4595,7 @@ async fn fire_write(
                     continue;
                 }
                 if let Some(condition) = &condition {
-                    match Box::pin(condition.value(database, state, with, &known_as, &old, fields, began.clone(), &mut Vec::new())).await? {
+                    match Box::pin(condition.value(database, state, with, &known_as, &old, fields, (&[][..], &[][..]), began.clone(), &mut Vec::new())).await? {
                         Ok((_, met)) if met.as_deref() == Some("t") => {}
                         Ok(_) => continue,
                         Err(e) => return Ok(Err(e)),
@@ -4436,7 +4607,7 @@ async fn fire_write(
                     for (i, (column, _)) in set.iter().enumerate() {
                         let (Some(f), at) = (field(fields, column), fields.len() + i) else { continue };
                         let (oid, value) = match each.iter().find(|own| own.column == *column) {
-                            Some(own) => match Box::pin(own.value(database, state, with, &known_as, &old, fields, began.clone(), &mut given)).await? {
+                            Some(own) => match Box::pin(own.value(database, state, with, &known_as, &old, fields, (&[][..], &[][..]), began.clone(), &mut given)).await? {
                                 Ok(found) => found,
                                 Err(e) => return Ok(Err(e)),
                             },
@@ -4452,6 +4623,7 @@ async fn fire_write(
                     }
                 }
                 if let Some(new) = &mut new
+                    && defaulted_then.is_empty()
                     && let Err(e) = Box::pin(set_defaults(database, state, schema, &list.defaulted, new)).await?
                 {
                     return Ok(Err(e));
@@ -4552,11 +4724,80 @@ async fn fire_write(
             }
         };
         let RowWrite { mut event, old, mut new, assigned, mut copies, fired: before_ran, mut moved, beside: joined_row, mut one_of } = next;
+        if !before_ran && let Some(was) = &old && (!conditions.is_empty() || unlocked.is_some()) {
+            let mut met = true;
+            // (Before and after: what an acting function does to the row
+            // itself is told from what another transaction did.)
+            for judged in [false, true] {
+                if judged {
+                    for condition in &conditions {
+                        let (joined, mut given) = ((beside.as_slice(), joined_row.as_slice()), Vec::new());
+                        met = match Box::pin(condition.value(database, state, with, &known_as, was, fields, joined, None, &mut given)).await? {
+                            Ok((_, answer)) => answer.as_deref() == Some("t"),
+                            Err(e) => return Ok(Err(e)),
+                        };
+                        if !met {
+                            break;
+                        }
+                    }
+                }
+                let Some(again) = unlocked.as_ref().filter(|_| met && (judged || condition_acts)) else { continue };
+                match Box::pin(again.lock(database, state, &quoted, schema, fields, was)).await? {
+                    Ok(Again::Same) => {}
+                    Ok(_) if judged && condition_acts => {
+                        let done = if event == Event::Delete { "deleted" } else { "updated" };
+                        return Ok(Err(("27000".into(), WRITTEN_BY_A_TRIGGER.replacen("updated", done, 1))));
+                    }
+                    Ok(Again::Gone) => met = false,
+                    Ok(Again::Changed(types, rows)) => {
+                        // It is judged again as it is now.
+                        match Box::pin(again.writes(database, state, fields, event, &assigned, &types, rows)).await? {
+                            Ok(rows) => rows.into_iter().rev().for_each(|row| work.push_front(row)),
+                            Err(e) => return Ok(Err(e)),
+                        }
+                        met = false;
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+                if !met {
+                    break;
+                }
+            }
+            if !met {
+                unwritten.remove(&held(was));
+                put_off = 0;
+                continue;
+            }
+        }
+        if !before_ran && event == Event::Update && let (Some(was), Some(new), Some((select, point, columns))) = (&old, &mut new, &set_then) {
+            let one = if lockable { "" } else { " LIMIT 1" };
+            let text = format!("{select} WHERE {}{one}", key_match_as(schema, fields, was, point));
+            let read = Box::pin(query_resolved(database, state, &text));
+            let found = match &began {
+                Some(began) => crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?,
+                None => fresh(read).await?,
+            };
+            let found = match found {
+                Ok(found) => found,
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            let Some(given) = found.rows.first() else {
+                return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
+            };
+            if let Err(e) = give(database, state, fields, new, columns, &found.types, given).await? {
+                return Ok(Err(e));
+            }
+        }
+        if !before_ran && event == Event::Update && !defaulted_then.is_empty() && let Some(new) = &mut new
+            && let Err(e) = Box::pin(set_defaults(database, state, schema, &defaulted_then, new)).await?
+        {
+            return Ok(Err(e));
+        }
         if !before_ran && event == Event::Update && let (Some(old), Some(new)) = (&old, &mut new) {
             let mut given = later_calls::RowsGiven::new();
             for own in &in_turn {
                 let Some(f) = field(fields, &own.column) else { continue };
-                let (oid, value) = match Box::pin(own.value(database, state, with, &known_as, old, fields, None, &mut given)).await? {
+                let (oid, value) = match Box::pin(own.value(database, state, with, &known_as, old, fields, (beside.as_slice(), joined_row.as_slice()), None, &mut given)).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -4568,6 +4809,14 @@ async fn fire_write(
                     cell.1 = value;
                 }
             }
+        }
+        // Joined to several rows, it is written for the first.
+        if !before_ran
+            && unlocked.is_some()
+            && let Some(was) = &old
+            && !joined_written.insert(key_match(schema, fields, was))
+        {
+            continue;
         }
         // Moved, and not taken where it was to go.
         let mut out_of_table = false;

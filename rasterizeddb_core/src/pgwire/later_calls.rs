@@ -24,6 +24,11 @@ pub(in crate::pgwire) struct LaterCalls {
     /// Values of an `INSERT`: which tuple of its `VALUES`, or which arm of its
     /// query ([`arms_of`]), and which value of that.
     pub(in crate::pgwire) values: Vec<((usize, usize), String)>,
+    /// What of the condition of an `UPDATE` or a `DELETE` is asked of a row
+    /// once it meets the rest, in this order.
+    pub(in crate::pgwire) condition: Vec<String>,
+    /// How often a function in `condition` is run shows.
+    pub(in crate::pgwire) condition_acts: bool,
 }
 
 /// [`LaterCalls`] of the parts of a `WITH`, by the names of their definitions
@@ -78,6 +83,125 @@ async fn to_be_run(database: &Arc<Database>, state: &SessionState, text: &str, w
         }
     }
     found
+}
+
+/// When an expression of a write is worked out for a row.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Turn {
+    /// With the rows, as of the statement's start.
+    Start,
+    /// At the row's turn: it may read what the statement writes.
+    Reads,
+    /// So too, and how often it is run shows.
+    Acts,
+}
+
+/// The [`Turn`] of `text`, part of a write of `written`, as [`to_be_run`]
+/// tells it, but of the functions that are put into it as well.
+async fn turn_of(database: &Arc<Database>, state: &SessionState, text: &str, written: &str) -> Turn {
+    use crate::core::rql::{functions, run_once};
+    let mut turn = Turn::Start;
+    if asks(text) {
+        return turn;
+    }
+    let tx = state.current_tx();
+    for name in functions::called_routines(database, text) {
+        let loaded = Box::pin(functions::load(database, Some(&name), tx)).await.unwrap_or_default();
+        for routine in &loaded {
+            let reads = contains_ignore_ascii_case(&routine.body, b"from");
+            if routine.returns_set || !matches!(routine.language.as_str(), "sql" | "plpgsql") || (routine.volatility != 'v' && reads) {
+                return Turn::Start;
+            }
+            if routine.volatility != 'v' {
+                continue;
+            }
+            let of = if Box::pin(run_once::may_act(database, &routine.body, tx)).await {
+                Turn::Acts
+            } else if Box::pin(functions::unsteady(database, &routine.body, tx)).await {
+                if is_put_in(routine) { Turn::Reads } else { Turn::Acts }
+            } else if Box::pin(reaches(database, routine, written, tx)).await {
+                Turn::Reads
+            } else {
+                Turn::Start
+            };
+            if of > turn {
+                turn = of;
+            }
+        }
+    }
+    turn
+}
+
+/// Whether `routine`, or what it calls, reads `written`, by its name or that
+/// of the table it is a partition of, or through a view.
+async fn reaches(database: &Arc<Database>, routine: &Routine, written: &str, tx: Option<TxId>) -> bool {
+    use crate::core::rql::{call_scope, declared_partitions, functions};
+    let parent = declared_partitions::noted_parent(database, written);
+    let mut read: Vec<String> = Vec::new();
+    let mut bodies = vec![routine.body.clone()];
+    while let Some(body) = bodies.pop() {
+        let names = |table: &str| contains_ignore_ascii_case(&body, table.as_bytes());
+        if names(written)
+            || parent.as_ref().is_some_and(|parent| names(parent))
+            || names("execute")
+            || call_scope::Text::new(&body).relations().iter().any(|n| database.names_a_view(n))
+            || read.len() > 64
+        {
+            return true;
+        }
+        for name in functions::called_routines(database, &body) {
+            if read.contains(&name) {
+                continue;
+            }
+            match Box::pin(functions::load(database, Some(&name), tx)).await {
+                Ok(found) if found.iter().all(|r| matches!(r.language.as_str(), "sql" | "plpgsql")) => {
+                    bodies.extend(found.into_iter().map(|r| r.body));
+                }
+                _ => return true,
+            }
+            read.push(name);
+        }
+    }
+    false
+}
+
+/// The terms of `condition` (what follows `WHERE`), all of which have to hold.
+fn terms_of(condition: &str) -> Vec<String> {
+    let mut whole = condition.trim();
+    while whole.starts_with('(') && crate::core::sql_scan::matching_close(whole, 0) == Some(whole.len() - 1) {
+        whole = whole[1..whole.len() - 1].trim();
+    }
+    match find_keyword(whole, "OR", 0) {
+        Some(_) => vec![whole.to_string()],
+        None => crate::core::rql::lateral::conjuncts(whole),
+    }
+}
+
+/// Whether PostgreSQL may leave a call in `term` out, for what stands beside
+/// it: what is run ahead of the term would be run all the same.
+fn may_skip_a_call(term: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
+    tokens_spanned(term).0.iter().any(|t| ["AND", "OR", "CASE", "COALESCE", "NULLIF", "GREATEST", "LEAST"].iter().any(|w| is_kw(t, w)))
+}
+
+/// How `text` names the relations `labels`: whether each has a column in it
+/// by its name, and whether one is there as a whole row.
+fn names_of(text: &str, labels: &[String]) -> (Vec<bool>, bool) {
+    use crate::core::rql::lock_set::{Tok, column_key, tokens_spanned};
+    let toks = tokens_spanned(text).0;
+    let (mut named, mut whole) = (vec![false; labels.len()], false);
+    for (i, tok) in toks.iter().enumerate() {
+        let Tok::Word { text, quoted } = tok else { continue };
+        let Some(at) = labels.iter().position(|l| *l == column_key(text, *quoted)) else { continue };
+        if i > 0 && toks[i - 1] == Tok::Punct('.') {
+            continue;
+        }
+        match (toks.get(i + 1), toks.get(i + 2)) {
+            (Some(Tok::Punct('.')), Some(Tok::Word { .. })) => named[at] = true,
+            _ => whole = true,
+        }
+    }
+    (named, whole)
 }
 
 /// Whether it shows how often `routine` is run: it writes, tells the client
@@ -330,6 +454,7 @@ impl LaterCalls {
         let (head, list) = lexer_ir::returning_split(text).unwrap_or((text, ""));
         let mut later = LaterCalls::default();
         let mut made = head.trim_end().to_string();
+        let joins = policies::write_target(head).is_some_and(|target| target.joined.is_some());
         if is("INSERT") {
             // (What only acts is run for each row by `run_by_item`; and what a
             // role may read of the row's source is not asked here.)
@@ -344,52 +469,155 @@ impl LaterCalls {
             }
         } else {
             let Some(target) = policies::write_target(head) else { return Ok(None) };
-            if target.joined.is_some() {
-                return Ok(None);
+            let known_as = match target.qualifier.trim().starts_with('"') {
+                true => crate::core::sql_scan::bare_name(&target.qualifier),
+                false => target.qualifier.trim().to_ascii_lowercase(),
+            };
+            let mut labels = vec![known_as.clone()];
+            if let Some(joined) = target.joined {
+                // Each row of the join is one of the target's by its key, and
+                // what it reads of the others is told by their names.
+                let keyed = database.schema_view(&table).is_some_and(|view| key_columns(view.schema()).is_some());
+                let Some(others) = joined_labels(joined).filter(|_| keyed && !part && merged_by(joined) == Merged::None) else {
+                    return Ok(None);
+                };
+                if others.iter().any(|l| *l == known_as || l == "old" || l == "new") {
+                    return Ok(None);
+                }
+                labels.extend(others);
             }
+            // The columns a value of which is written without its type, and so
+            // may be taken for another.
+            let untyped: Vec<String> = database.schema_view(&table).map_or_else(Vec::new, |view| {
+                let of = view.schema().fields.iter().filter(|f| !f.is_deleted && read_cast_of(f).is_none());
+                of.map(|f| f.name.clone()).collect()
+            });
+            let typed = |text: &str| {
+                untyped.is_empty()
+                    || !crate::core::rql::generated::words_of(text).iter().any(|(word, _)| untyped.iter().any(|c| c.eq_ignore_ascii_case(word)))
+            };
+            // What stands in `head` for what is taken out of it.
+            let mut taken: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+            let mut moves = false;
+            // One that acts is run as often as PostgreSQL runs it, for each
+            // row there is of a join of two relations it names.
+            let runs_for_each = |turn: Turn, text: &str| {
+                let (named, whole) = names_of(text, &labels);
+                !whole && (turn != Turn::Acts || labels.len() == 1 || (labels.len() == 2 && named.iter().all(|named| *named)))
+            };
             if is("UPDATE") {
                 let Some(assignments) = lexer_ur::assignments_of_update(head) else { return Ok(None) };
                 let start = target.set.as_ptr() as usize - head.as_ptr() as usize;
-                let (mut out, mut copied, mut at) = (String::new(), 0usize, start);
+                let mut at = start;
                 for (column, value) in assignments {
                     // `(a, b) = (…)`, or a value that is not there as it reads.
                     let found = head[at..].find(&value).map(|n| at + n);
                     let (Some(found), false) = (found, column.starts_with('(')) else { return Ok(None) };
                     at = found + value.len();
                     let of_key = keys.iter().any(|key| key.eq_ignore_ascii_case(&column));
+                    moves |= of_key;
+                    // (Beside a join those that are put in wait here too:
+                    // their queries would be joined.)
+                    let (own, waits) = match target.joined {
+                        None => (without_its_name(&value), to_be_run(database, state, &value, &table, true).await),
+                        Some(_) => {
+                            let turn = turn_of(database, state, &value, &table).await;
+                            // (Worked out for each row of the join, as an
+                            // item of its list.)
+                            (Some(value.clone()).filter(|_| !names_of(&value, &labels).1 && typed(&value)), turn != Turn::Start)
+                        }
+                    };
                     if !of_key
-                        && let Some(own) = without_its_name(&value)
-                        && to_be_run(database, state, &value, &table, true).await
+                        && waits
+                        && let Some(own) = own
                     {
-                        out.push_str(&head[copied..found]);
-                        out.push_str("NULL");
-                        copied = at;
+                        taken.push((found..at, "NULL".to_string()));
                         later.set.push((column, own));
                     }
                 }
-                out.push_str(head[copied..].trim_end());
-                made = out;
+            }
+            if moves && joins {
+                return Ok(None);
+            }
+            let where_at = find_keyword(head, "WHERE", 0);
+            let condition = where_at.map_or("", |at| &head[at + "WHERE".len()..]);
+            // (A row that is to move is found again by it. A comment would take
+            // what is written behind a term.)
+            if !moves
+                && !condition.contains("--")
+                && !condition.contains("/*")
+                && let Some(where_at) = where_at
+                && !starts_with_keyword(condition.trim_start(), "CURRENT")
+                && !functions::called_routines(database, condition).is_empty()
+            {
+                let mut stay: Vec<String> = Vec::new();
+                for term in terms_of(condition) {
+                    let turn = match contains_ignore_ascii_case(&term, b"tableoid") {
+                        true => Turn::Start,
+                        false => turn_of(database, state, &term, &table).await,
+                    };
+                    let own = match target.joined {
+                        None => without_its_name(&term),
+                        Some(_) => Some(term.clone()),
+                    };
+                    match own.filter(|_| turn != Turn::Start && typed(&term) && runs_for_each(turn, &term) && !(turn == Turn::Acts && may_skip_a_call(&term))) {
+                        Some(own) => {
+                            later.condition_acts |= turn == Turn::Acts;
+                            later.condition.push(own);
+                        }
+                        None => stay.push(term),
+                    }
+                }
+                // (An error of what it sets is of the rows it holds for.)
+                let may_fail = target.joined.is_some() && target.set.contains(['/', '%', ':']) && !later.condition_acts;
+                if may_fail {
+                    later.condition.clear();
+                } else if !later.condition.is_empty() {
+                    let stays = if stay.is_empty() { "TRUE".to_string() } else { stay.join(" AND ") };
+                    taken.push((where_at..head.len(), format!("WHERE {stays}")));
+                }
+            }
+            if !taken.is_empty() {
+                let (mut out, mut copied) = (String::new(), 0usize);
+                for (range, text) in &taken {
+                    out.push_str(&head[copied..range.start]);
+                    out.push_str(text);
+                    copied = range.end;
+                }
+                out.push_str(&head[copied..]);
+                made = out.trim_end().to_string();
             }
         }
         if !list.is_empty() {
             // (A partition may have its columns in another order, and is not
             // the table a row says it is of.)
             let by_partition = parent && (list.contains('*') || contains_ignore_ascii_case(list, b"tableoid"));
-            let own = without_its_name(list.trim()).filter(|_| !part && !by_partition);
+            let own = if joins { Some(list.trim().to_string()) } else { without_its_name(list.trim()) };
+            let own = own.filter(|_| !part && !by_partition);
             let waits = own.is_some() && to_be_run(database, state, list, &table, true).await;
             made.push_str(" RETURNING ");
             made.push_str(if waits { "*" } else { list.trim() });
             later.returning = own.filter(|_| waits);
         }
-        if later.set.is_empty() && later.returning.is_none() && later.values.is_empty() {
+        if later.set.is_empty() && later.returning.is_none() && later.values.is_empty() && later.condition.is_empty() {
             return Ok(None);
+        }
+        // Its partitions go by its name, which what was taken out reads.
+        if parent && joins {
+            let Some(r) = lock_set::relation_references(&made).into_iter().find(|r| r.is_written()) else { return Ok(None) };
+            if !r.aliased {
+                made.insert_str(r.span.end, &format!(" AS {}", quote_ident(&table)));
+            }
         }
         // The columns such an expression names are asked for no more.
         if policy_paths::held_role(state) {
-            let may = format!("SELECT has_table_privilege({}, 'SELECT')", literal(&Some(quote_ident(&table)), None));
-            match query(database, state, &may).await? {
-                Ok(rows) if rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t") => {}
-                _ => return Ok(None),
+            let read = lock_set::relation_references(text).into_iter().filter(|r| joins && !r.is_written()).map(|r| r.name);
+            for name in std::iter::once(table.clone()).chain(read) {
+                let may = format!("SELECT has_table_privilege({}, 'SELECT')", literal(&Some(quote_ident(&name)), None));
+                match query(database, state, &may).await? {
+                    Ok(rows) if rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t") => {}
+                    _ => return Ok(None),
+                }
             }
         }
         Ok(Some((format!("{}{made}", &stmt[..from]), later)))
@@ -732,8 +960,8 @@ impl<'a> Own<'a> {
         Own { column: column.to_string(), expression, of_row, as_caller, read }
     }
 
-    /// Its type and its value for the row `old`, which goes by `known_as`;
-    /// read under `began`, or as of now. `given` is what this row's others
+    /// Its type and its value for the row `old`, which goes by `known_as`,
+    /// and the row it is joined to; read under `began`, or as of now. `given` is what this row's others
     /// have asked.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn value(
@@ -744,6 +972,7 @@ impl<'a> Own<'a> {
         known_as: &str,
         old: &Values,
         fields: &[SchemaField],
+        (beside, joined_row): (&[Beside], &[Option<String>]),
         began: Option<crate::core::mvcc::Visibility>,
         given: &mut RowsGiven,
     ) -> io::Result<Result<(u32, Option<String>), Failure>> {
@@ -755,7 +984,7 @@ impl<'a> Own<'a> {
         {
             return Ok(Ok(of(types, row, column)));
         }
-        let row = ReturningRow { target: known_as, event: Event::Update, old: Some(old), new: Some(old), beside: &[] };
+        let row = ReturningRow { target: known_as, event: Event::Update, old: Some(old), new: Some(old), beside };
         let written = match project(&self.read, &self.expression, &row, fields) {
             Ok(written) => written,
             Err(e) => return Ok(Err(e)),
@@ -763,8 +992,10 @@ impl<'a> Own<'a> {
         let query = written.trim().strip_prefix('(').and_then(|q| q.strip_suffix(')')).filter(|_| self.of_row.is_some());
         let text = match query {
             Some(query) => format!("{with}{query}"),
-            None if self.column.is_empty() => format!("{with}SELECT CASE WHEN {written} THEN TRUE ELSE FALSE END"),
-            None => format!("{with}SELECT {written}"),
+            None if self.column.is_empty() => {
+                format!("{with}SELECT CASE WHEN {written} THEN TRUE ELSE FALSE END{}", beside_row(beside, joined_row))
+            }
+            None => format!("{with}SELECT {written}{}", beside_row(beside, joined_row)),
         };
         let run = async {
             match self.as_caller {
