@@ -509,6 +509,25 @@ impl Database {
         })
     }
 
+    /// Whether a table `name` is there and no one is making, dropping or
+    /// changing it: all that `CREATE TABLE IF NOT EXISTS` needs to know.
+    pub(crate) fn table_stands(&self, name: &str) -> bool {
+        (self.has_table(name) || self.is_partitioned(name))
+            && crate::core::mvcc::owner::ensure().is_none_or(|o| {
+                let (locks, key) = (self.row_locks.table_locks(), self.lock_key(name));
+                // (Only ACCESS EXCLUSIVE conflicts with this one.)
+                !locks.holds(o.owner, &key).contains(TableMode::AccessExclusive)
+                    && locks.conflicting_holder(o.owner, &key, TableMode::AccessShare).is_none()
+            })
+    }
+
+    /// Gives back the running statement's ACCESS EXCLUSIVE on `name`.
+    pub(crate) fn release_exclusive(&self, name: &str) {
+        if let Some(o) = crate::core::mvcc::owner::current() {
+            self.row_locks.table_locks().release_mode(o.owner, &self.lock_key(name), TableMode::AccessExclusive);
+        }
+    }
+
     /// The names the running statement's owner holds ACCESS EXCLUSIVE on.
     pub(crate) fn exclusive_names(&self) -> Vec<String> {
         crate::core::mvcc::owner::current().map_or_else(Vec::new, |o| self.row_locks.table_locks().exclusive_tables(o.owner))

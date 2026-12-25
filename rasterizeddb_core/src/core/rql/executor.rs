@@ -34701,11 +34701,17 @@ pub(crate) async fn lock_statement_set(database: &Arc<Database>, sql: &str) -> R
 /// table (they reach the name first; see `table_for`), and SHARE on every
 /// parent its foreign keys reference (finding L11: a child appearing beside
 /// a parent's DELETE or DDL in flight; SHARE for `alter_lock_set`'s reason).
-/// In name order.
+/// In name order. `Ok(true)` for `IF NOT EXISTS` over a table that is there,
+/// which keeps no lock on it.
 async fn lock_create_target(
     database: &Arc<Database>,
     create_table: &crate::core::rql::lexer_ct::CreateTable,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let name = &create_table.table_name;
+    if create_table.if_not_exists && database.table_stands(name) {
+        return Ok(create_table_already_satisfied(create_table, database));
+    }
+    let held = database.exclusive_held(name);
     let mut set = vec![(create_table.table_name.clone(), TableMode::AccessExclusive)];
     set.extend(
         create_table
@@ -34713,7 +34719,12 @@ async fn lock_create_target(
             .iter()
             .map(|fk| (fk.parent_table.clone(), TableMode::Share)),
     );
-    database.lock_names(&set, owner()).await
+    database.lock_names(&set, owner()).await?;
+    let there = create_table_already_satisfied(create_table, database);
+    if there && !held {
+        database.release_exclusive(name);
+    }
+    Ok(there)
 }
 
 /// Whether `sql` is an ALTER TABLE its arm refuses on a partitioned table
@@ -37490,9 +37501,10 @@ async fn execute_with_need_inner(
                 // ACCESS EXCLUSIVE on the new name and SHARE on each parent it
                 // references, before anything is checked or written (§7; see
                 // `lock_create_target`).
-                if let Err(e) = Box::pin(lock_create_target(&database, &create_table)).await {
-                    return ddl_error(&e);
-                }
+                let there = match Box::pin(lock_create_target(&database, &create_table)).await {
+                    Ok(there) => there,
+                    Err(e) => return ddl_error(&e),
+                };
                 // `IF NOT EXISTS` means an existing table is success. Checked
                 // before the create rather than by interpreting its failure,
                 // since `add_table` reports one error for every reason.
@@ -37502,7 +37514,7 @@ async fn execute_with_need_inner(
                 // `info!` here — purely for the format temporaries — overflowed
                 // it on a `CREATE TABLE IF NOT EXISTS` against an existing
                 // table. Anything new in this function belongs behind a call.
-                if create_table_already_satisfied(&create_table, &database) {
+                if there {
                     return ddl_ok(0);
                 }
                 let mut create_table = create_table;
